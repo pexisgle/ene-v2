@@ -20,6 +20,6 @@ python3 "$connect" rpc ene.host.v2.ChatService/GetHistory '{"companionId":"ene",
 "$host" stop smoke
 ```
 
-Use the Rust integration tests in `apps/ene-host/src/verification.rs` for provider, approval,
+Use the Rust integration tests in `apps/ene-host/src/verification_tests.rs` for provider, approval,
 device and persistence exercises. Do not copy the connection file or write its bearer token
 to logs. Use `VERIFY_RUN_DIR` only for scratch directories dedicated to these checks.

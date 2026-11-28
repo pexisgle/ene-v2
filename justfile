@@ -11,7 +11,7 @@ verify:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
 test:
-    cargo test --workspace --locked
+    cargo nextest run --workspace --locked
 
 build:
     cargo build --workspace --locked

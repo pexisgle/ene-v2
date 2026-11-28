@@ -3,15 +3,14 @@
 デスクトップに常駐するキャラクターとの会話から、調査や作業を依頼できる AI コンパニオンです。ホストが会話・記憶・作業を管理し、デスクトップが文字と音声の入出力、知覚、アバターを担当します。クライアントを閉じてもホストは稼働します。
 
 - [構想・仕様](docs/README.md)
-- [ワークスペース再実装の設計](REBUILD.md)
 - [ホスト API](docs/api.md)
 
 ## ビルドと起動
 
-`rust-toolchain.toml` の Rust、Buf、それぞれの OS の開発ライブラリを使います。Linux では Clang、LLD、ALSA、Wayland、X11、xkbcommon、Fontconfig、Vulkan が必要です。Nix では `nix develop` で開発シェルを起動できます。
+`rust-toolchain.toml` の Rust、Buf、`cargo-nextest`、それぞれの OS の開発ライブラリを使います。Linux では Clang、LLD、ALSA、Wayland、X11、xkbcommon、Fontconfig、Vulkan が必要です。Nix では `nix develop` で開発シェルを起動できます。
 
 ```sh
-cargo test --workspace
+cargo nextest run --workspace
 cargo clippy --workspace
 just run
 ```
@@ -79,7 +78,7 @@ MCP 接続は一覧を取得し、作業モデルに公開するツール名を�
 
 ```json
 {
-  "test": ["cargo", "test", "--workspace"],
+  "test": ["cargo", "nextest", "run", "--workspace"],
   "status": ["git", "status", "--short"]
 }
 ```

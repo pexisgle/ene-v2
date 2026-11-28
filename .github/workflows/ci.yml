@@ -50,15 +50,19 @@ jobs:
           buf lint
           cargo clippy --profile ci --locked -p ene-plugin --examples --target wasm32-unknown-unknown -- -D warnings
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       - name: Clippy
         run: |
           cargo clippy --profile ci --workspace --all-targets --all-features --locked -- \
             -D warnings
 
       - name: Tests
-        run: cargo test --profile ci --workspace --locked
+        run: cargo nextest run --profile ci --cargo-profile ci --workspace --locked
 
       - name: GPU tests
         if: runner.os == 'Linux'
         run: |
-          WGPU_BACKEND=vulkan cargo test --profile ci -p ene-vrm --locked --lib material::tests -- --ignored --nocapture --test-threads=1
+          WGPU_BACKEND=vulkan cargo nextest run --profile ci --cargo-profile ci -p ene-vrm --locked --lib --run-ignored only -E 'test(material::tests)' -j 1 --no-capture

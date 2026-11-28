@@ -22,11 +22,6 @@
 //!   `clippy::print_stderr`.
 //! - no `unsafe` in `apps/ene-desktop`: `#![forbid(unsafe_code)]` in its
 //!   `lib.rs` and `main.rs`.
-//!
-//! Two others moved to the tools built for them: crate-dependency bans
-//! (`ene-rpc` must not be reached from an L0 domain crate) are `[[bans.deny]]`
-//! entries in `deny.toml`, which reads the resolved dependency graph instead of
-//! scraping manifests.
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};

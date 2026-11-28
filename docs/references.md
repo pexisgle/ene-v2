@@ -358,8 +358,3 @@ deepseek-harness は、高度にモジュール化されたエージェント実
 | AIRI | [b40e3e87b149](https://github.com/moeru-ai/airi/commit/b40e3e87b149ea5fb75d4944440493829e601411) | README、Architecture構成図、Roadmap、DevLog |
 | nanobot | [66f5f2df1545](https://github.com/HKUDS/nanobot/commit/66f5f2df15455b34fc22e656bdc1ef3d4f32e328) | README、Architecture、Web Search設定ガイド、MCP設定ガイド |
 | OpenClaw | [2de50896b3e3](https://github.com/openclaw/openclaw/commit/2de50896b3e32abbd9bdc26aea1a62a6676d3bc0) | README、Gateway Architecture、Agent Runtimes、Memory Overview |
-
-
-## 旧 MVP 技術選定記録の保管先
-
-2026年10月1日時点の旧 MVP 技術選定・調査メモは [MVP 技術選定の旧調査記録](archive/mvp-tech-selection.md) へ分離して保管しています。
