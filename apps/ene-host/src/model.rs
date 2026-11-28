@@ -2,6 +2,7 @@ mod agent_platform;
 mod response;
 
 pub(crate) use agent_platform::publisher as google_publisher;
+pub(crate) use response::{ToolOutput, provider_error, truncate};
 
 use crate::{
     error::{ApiError, invalid},
@@ -34,7 +35,9 @@ pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
     voicevox: crate::voicevox::Engine,
     db: sqlx::SqlitePool,
+    state: std::path::PathBuf,
     pub vectors: crate::vectors::Vectors,
+    pub mcp: crate::mcp::Pool,
 }
 
 #[derive(Clone)]
@@ -58,7 +61,7 @@ enum Adapter {
 }
 
 impl Models {
-    pub(crate) fn new(db: sqlx::SqlitePool) -> Result<Self> {
+    pub(crate) fn new(db: sqlx::SqlitePool, state: std::path::PathBuf) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -66,7 +69,9 @@ impl Models {
             .build()?;
         Ok(Self {
             db,
+            state,
             vectors: crate::vectors::Vectors::default(),
+            mcp: crate::mcp::Pool::default(),
             voicevox: crate::voicevox::Engine::new(http.clone()),
             http,
         })
@@ -100,8 +105,9 @@ impl Models {
                 ErrorCode::Unauthenticated,
                 "credential does not match its provider",
             ))?;
+        let state = self.state.clone();
         let secret =
-            tokio::task::spawn_blocking(move || crate::keyring::entry(&account)?.get_password())
+            tokio::task::spawn_blocking(move || crate::keyring::get_secret(&state, &account))
                 .await??;
         Ok(Some(secret))
     }
@@ -111,16 +117,9 @@ impl Models {
         account: String,
         secret: Option<String>,
     ) -> Result<()> {
+        let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            let entry = crate::keyring::entry(&account)?;
-            if let Some(secret) = secret {
-                entry.set_password(&secret)?;
-            } else if let Err(error) = entry.delete_credential()
-                && !matches!(error, keyring_core::Error::NoEntry)
-            {
-                return Err(error);
-            }
-            Ok(())
+            crate::keyring::set_secret(&state, &account, secret.as_deref())
         })
         .await??;
         Ok(())
@@ -139,7 +138,26 @@ impl Models {
         let adapter = match connection.kind.as_known() {
             Some(ProviderKind::OpenaiCompatible) => {
                 let secret = self.credential(&connection).await?.unwrap_or_default();
-                let config = OpenAIConfig::new(secret).with_base_url(endpoint);
+                let config = if is_sakura(&connection) {
+                    use rig_core::providers::openai::wire::{
+                        Dialect, DimensionsField, Quirks, Route,
+                    };
+                    let mut quirks = Quirks::openai();
+                    quirks.completion_route = Route::Chat;
+                    quirks.embedding.requires_usage = false;
+                    quirks.embedding.dimensions = DimensionsField::Ignored;
+                    let dialect = Dialect::gateway(
+                        "sakura",
+                        "https://api.ai.sakura.ad.jp/v1",
+                        "SAKURA_AI_API_KEY",
+                    )
+                    .with_quirks(quirks);
+                    OpenAIConfig::with_key(&dialect, secret)
+                        .with_base_url(endpoint)
+                        .with_route(Route::Chat)
+                } else {
+                    OpenAIConfig::new(secret).with_base_url(endpoint)
+                };
                 Adapter::Compatible(Box::new(
                     config.connect(rig_reqwest::ReqwestClient::from(self.http.clone())),
                 ))
@@ -184,6 +202,46 @@ impl Models {
             http: self.http.clone(),
         })
     }
+
+    pub(crate) async fn verify_openrouter_key(&self, connection: &Connection) -> Result<()> {
+        if connection.adapter != "openrouter" {
+            return Ok(());
+        }
+        let secret = self.credential(connection).await?.ok_or(ApiError(
+            ErrorCode::Unauthenticated,
+            "OpenRouter API key is missing",
+        ))?;
+        let base = connection.endpoint.trim_end_matches('/');
+        let response = self
+            .http
+            .get(format!("{base}/key"))
+            .bearer_auth(secret)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| ApiError(ErrorCode::Unavailable, "configured provider unavailable"))?;
+        match response.status() {
+            status if status.is_success() => Ok(()),
+            http::StatusCode::UNAUTHORIZED => {
+                Err(ApiError(ErrorCode::Unauthenticated, "provider rejected credentials").into())
+            }
+            http::StatusCode::FORBIDDEN => {
+                Err(ApiError(ErrorCode::PermissionDenied, "provider denied access").into())
+            }
+            http::StatusCode::TOO_MANY_REQUESTS => {
+                Err(ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached").into())
+            }
+            _ => Err(ApiError(ErrorCode::Unavailable, "configured provider unavailable").into()),
+        }
+    }
+}
+
+fn is_sakura(connection: &Connection) -> bool {
+    connection.adapter == "sakura"
+        || connection
+            .endpoint
+            .to_ascii_lowercase()
+            .contains("api.ai.sakura.ad.jp")
 }
 
 pub(crate) fn receiver(connection: &Connection) -> Result<String> {
@@ -194,6 +252,18 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
     } else {
         None
     };
+    let mut env: Vec<(&str, &str)> = connection
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env.sort_unstable();
+    let mut headers: Vec<(&str, &str)> = connection
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    headers.sort_unstable();
     store::fingerprint(&(
         &connection.id,
         connection.kind,
@@ -203,6 +273,11 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
         &connection.entrypoint,
         &connection.command,
         &connection.args,
+        &connection.cwd,
+        &connection.secret_env_var,
+        &connection.auth_header,
+        env,
+        headers,
         effective_receiver,
     ))
 }
@@ -225,7 +300,11 @@ pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
 }
 
 pub(crate) fn native_provider(adapter: &str) -> Result<ProviderId> {
-    ProviderId::catalog(adapter)
+    let canonical = match adapter {
+        "gemini" => "gcp.gemini",
+        other => other,
+    };
+    ProviderId::catalog(canonical)
         .filter(|provider| provider.config("").is_some())
         .ok_or_else(|| invalid("unknown native provider"))
 }
@@ -390,40 +469,5 @@ impl Model {
             0 => 48_000,
             bytes => (bytes as usize).clamp(4096, 1_048_576),
         }
-    }
-}
-
-pub(crate) struct ToolOutput {
-    pub text: String,
-    pub frame: Option<ene_rpc::ScreenFrame>,
-}
-
-impl From<String> for ToolOutput {
-    fn from(text: String) -> Self {
-        Self { text, frame: None }
-    }
-}
-
-pub(crate) fn truncate(text: &str, limit: usize) -> &str {
-    &text[..text.floor_char_boundary(text.len().min(limit))]
-}
-
-pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
-    let status = match error {
-        ProviderError::InvalidAuthentication(_) => Some(http::StatusCode::UNAUTHORIZED),
-        ProviderError::ProviderResponse(response) => response.status,
-        _ => None,
-    };
-    match status {
-        Some(http::StatusCode::UNAUTHORIZED) => {
-            ApiError(ErrorCode::Unauthenticated, "provider rejected credentials").into()
-        }
-        Some(http::StatusCode::FORBIDDEN) => {
-            ApiError(ErrorCode::PermissionDenied, "provider denied access").into()
-        }
-        Some(http::StatusCode::TOO_MANY_REQUESTS) => {
-            ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached").into()
-        }
-        _ => ApiError(ErrorCode::Unavailable, "configured provider unavailable").into(),
     }
 }

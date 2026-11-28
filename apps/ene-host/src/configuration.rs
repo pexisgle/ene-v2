@@ -40,6 +40,7 @@ pub(crate) trait ConfigurationCommands {
     async fn put_companion(&mut self, request: w::CompanionChange) -> Result<w::Companion>;
     async fn put_connection(&mut self, request: w::ConnectionChange) -> Result<w::Connection>;
     async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy>;
+    async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule>;
     async fn set_credential(&mut self, request: w::CredentialChange) -> Result<w::Empty>;
     async fn delete_record(
         &mut self,
@@ -199,6 +200,7 @@ impl ConfigurationCommands for Actor {
             _ => return Err(invalid("unsupported provider configuration")),
         }
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
+        crate::mcp::validate_fields(&value)?;
         let old =
             store::get::<w::Connection>(&mut db, "connection", connection_id.as_str()).await?;
         let changed_receiver = old.as_ref().is_some_and(|old| {
@@ -225,7 +227,7 @@ impl ConfigurationCommands for Actor {
         }
         drop(db);
         value.revision = key.revision + 1;
-        save(
+        let saved = save(
             &self.db,
             "connection",
             key,
@@ -233,7 +235,9 @@ impl ConfigurationCommands for Actor {
             &hash,
             value,
         )
-        .await
+        .await?;
+        self.models.mcp.evict(connection_id.as_str()).await;
+        Ok(saved)
     }
 
     async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy> {
@@ -260,6 +264,41 @@ impl ConfigurationCommands for Actor {
         Ok(saved)
     }
 
+    async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule> {
+        let key = store::key(request.mutation.as_option())?;
+        let hash = store::fingerprint(&("put_rule", &request))?;
+        let mut value = request
+            .rule
+            .into_option()
+            .ok_or_else(|| invalid("rule required"))?;
+        let operation = value.operation.trim().to_owned();
+        if operation.is_empty() || operation.len() > 128 || operation.contains(char::is_whitespace)
+        {
+            return Err(invalid("valid rule operation pattern required"));
+        }
+        value.operation = operation;
+        if value.digest.trim().is_empty() {
+            value.digest = format!("op:{}", value.operation);
+        } else if value.digest.len() > 256 {
+            return Err(invalid("rule digest exceeds limit"));
+        }
+        if value.receiver.len() > 256 {
+            return Err(invalid("rule receiver exceeds limit"));
+        }
+        let mut db = self.db.acquire().await?;
+        if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
+            return Ok(saved);
+        }
+        drop(db);
+        let rule_id = value.digest.clone();
+        let saved = save(&self.db, "rule", key, &rule_id, &hash, value).await?;
+        if !self.approvals.is_empty() {
+            self.approvals.clear();
+            self.announce_snapshot().await?;
+        }
+        Ok(saved)
+    }
+
     async fn set_credential(&mut self, request: w::CredentialChange) -> Result<w::Empty> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&(
@@ -276,7 +315,10 @@ impl ConfigurationCommands for Actor {
         if connection.revision != key.revision {
             return Err(conflict("provider changed"));
         }
-        if connection.credential_env.is_some() || connection.kind == w::ProviderKind::McpStdio {
+        if connection.credential_env.is_some()
+            || (connection.kind == w::ProviderKind::McpStdio
+                && connection.secret_env_var.trim().is_empty())
+        {
             return Err(invalid(
                 "this provider does not accept a keychain credential",
             ));
@@ -320,6 +362,7 @@ impl ConfigurationCommands for Actor {
         let response = w::Empty::default();
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
+        self.models.mcp.evict(&connection.id).await;
         if let Some(previous) = previous {
             let models = self.models.clone();
             self.jobs.spawn(async move {
@@ -383,6 +426,9 @@ impl ConfigurationCommands for Actor {
         let response = w::Empty::default();
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
+        if kind == "connection" {
+            self.models.mcp.evict(&request.id).await;
+        }
         if let Some(slot) = retired {
             let models = self.models.clone();
             self.jobs.spawn(async move {

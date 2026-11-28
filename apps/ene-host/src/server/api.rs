@@ -161,17 +161,18 @@ impl w::HostService for Api {
     async fn subscribe(
         &self,
         _: RequestContext,
-        _: ServiceRequest<'_, w::SubscribeRequest>,
+        request: ServiceRequest<'_, w::SubscribeRequest>,
     ) -> ServiceResult<ServiceStream<w::Event>> {
+        let after = request.to_owned_message().after.into_option();
         let host = self.0.clone();
-        let (snapshot, mut events) = host
-            .call(|actor| {
-                Box::pin(async { Ok((actor.snapshot().await?, actor.events.subscribe())) })
-            })
+        let (initial, mut events) = host
+            .call(move |actor| Box::pin(async move { actor.subscribe_since(after).await }))
             .await
             .map_err(rpc)?;
         let stream: ServiceStream<w::Event> = Box::pin(async_stream::try_stream! {
-            yield snapshot_event(snapshot);
+            for event in initial {
+                yield event;
+            }
             loop {
                 let event = tokio::select! {
                     () = host.shutdown.cancelled() => break,

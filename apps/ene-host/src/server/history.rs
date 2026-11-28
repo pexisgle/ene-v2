@@ -36,6 +36,7 @@ pub(super) async fn reset_pending(state: &Path) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::raw_sql(
         "DELETE FROM records WHERE kind IN ('work','mind');
+         DELETE FROM memory_embeddings;
          DELETE FROM memories;
          DELETE FROM skills;
          DELETE FROM reflection_checkpoints;

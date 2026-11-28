@@ -200,6 +200,10 @@ pub(super) async fn call(
             clients.settings.put_policy(query).await?;
             settings = true;
         }
+        Action::PutRule(query) => {
+            clients.settings.put_rule(query).await?;
+            settings = true;
+        }
         Action::DeleteRule(query) => {
             clients.settings.delete_rule(query).await?;
             settings = true;
@@ -215,6 +219,9 @@ pub(super) async fn call(
         Action::PutCharacter(query) => {
             clients.state.put_character(query).await?;
         }
+        Action::DeleteCharacter(query) => {
+            clients.state.delete_character(query).await?;
+        }
         Action::DeleteCompanion(query) => {
             clients.state.delete_companion(query).await?;
         }
@@ -223,7 +230,7 @@ pub(super) async fn call(
         }
         Action::Preview(query) => {
             let preview = clients.state.preview(query).await?.into_owned();
-            updates.send(Update::Notice(preview.text)).await?;
+            updates.send(Update::PreviewReply(preview.text)).await?;
         }
         Action::Import(path) => {
             ensure!(

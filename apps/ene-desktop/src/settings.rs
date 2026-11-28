@@ -1,24 +1,32 @@
 mod administration;
+mod companions;
 mod connections;
 mod forms;
+mod plugins_section;
+mod save;
 mod voice;
 
 use connections::is_mcp;
-use gpui::base::Disableable as _;
 
 use crate::{
     network::{Action, mutation},
-    window::{BLUSH, INK, MILK, PETAL, Window, value},
+    ui::{
+        icons::{Icon, icon},
+        theme::Theme,
+    },
+    window::{Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
+use gpui::base::Disableable as _;
 use gpui::component::{
     button::{Button, ButtonVariants as _},
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div, px, rgb,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div,
+    px,
 };
 use std::path::PathBuf;
 
@@ -34,36 +42,113 @@ const ROLES: &[(Role, &str)] = &[
 ];
 
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Tab {
+pub(crate) enum Chapter {
     #[default]
-    Providers,
-    Character,
-    Policy,
-    Plugins,
+    Companions,
+    Connections,
     Voice,
+    Device,
 }
 
 #[derive(Clone, Copy)]
-enum Form {
+pub(super) enum Form {
     Provider,
     Character,
     Companion,
     Credential,
     Role,
     Policy,
+    Rule,
     Plugin,
     ClientPlugin,
     Package,
 }
 
+pub(super) enum FieldInput {
+    Line(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+
+impl FieldInput {
+    pub(super) fn text(&self, cx: &App) -> String {
+        match self {
+            Self::Line(input) => input.read(cx).value().trim().to_owned(),
+            Self::Multi(area) => area.read(cx).value().trim().to_owned(),
+        }
+    }
+
+    pub(super) fn unmask(&self, cx: &App) -> String {
+        match self {
+            Self::Line(input) => input.read(cx).unmask_value().to_string(),
+            Self::Multi(area) => area.read(cx).value().to_string(),
+        }
+    }
+
+    pub(super) fn set(&self, text: String, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+        match self {
+            Self::Line(input) => input.update(cx, |input, cx| input.set_value(text, window, cx)),
+            Self::Multi(area) => area.update(cx, |area, cx| area.set_value(text, window, cx)),
+        }
+    }
+
+    pub(super) fn render(&self) -> gpui::AnyElement {
+        match self {
+            Self::Line(input) => Input::new(input).into_any_element(),
+            Self::Multi(area) => Textarea::new(area).into_any_element(),
+        }
+    }
+}
+
+pub(super) struct FieldSpec {
+    pub label: &'static str,
+    pub value: String,
+    pub multiline: bool,
+    pub rows: usize,
+    pub masked: bool,
+}
+
+impl FieldSpec {
+    pub(super) fn line(label: &'static str, value: String) -> Self {
+        Self {
+            label,
+            value,
+            multiline: false,
+            rows: 1,
+            masked: false,
+        }
+    }
+
+    pub(super) fn masked(label: &'static str, value: String) -> Self {
+        Self {
+            label,
+            value,
+            multiline: false,
+            rows: 1,
+            masked: true,
+        }
+    }
+
+    pub(super) fn multi(label: &'static str, value: String, rows: usize) -> Self {
+        Self {
+            label,
+            value,
+            multiline: true,
+            rows,
+            masked: false,
+        }
+    }
+}
+
 pub(crate) struct Settings {
     pub data: w::Settings,
     pub models: Vec<String>,
+    pub mcp_tools: Vec<String>,
+    pub preview_reply: String,
     pub audit: Vec<w::AuditEntry>,
     pub(crate) voice: voice::VoiceTest,
-    tab: Tab,
+    chapter: Chapter,
     form: Option<Form>,
-    fields: Vec<(&'static str, Entity<InputState>)>,
+    fields: Vec<(&'static str, FieldInput)>,
     connection: w::Connection,
     character: w::Character,
     companion: w::Companion,
@@ -71,6 +156,10 @@ pub(crate) struct Settings {
     all_mcp_tools: bool,
     role: Role,
     full_access: bool,
+    rule_allow: bool,
+    export_profile: bool,
+    export_avatar: bool,
+    export_voice: bool,
 }
 
 impl Settings {
@@ -78,9 +167,11 @@ impl Settings {
         Self {
             data: w::Settings::default(),
             models: Vec::new(),
+            mcp_tools: Vec::new(),
+            preview_reply: String::new(),
             audit: Vec::new(),
             voice: voice::VoiceTest::new(window, cx),
-            tab: Tab::default(),
+            chapter: Chapter::Connections,
             form: None,
             fields: Vec::new(),
             connection: w::Connection::default(),
@@ -90,6 +181,30 @@ impl Settings {
             all_mcp_tools: false,
             role: Role::Dialogue,
             full_access: false,
+            rule_allow: true,
+            export_profile: true,
+            export_avatar: true,
+            export_voice: true,
+        }
+    }
+
+    /// Rebinds persistent settings inputs (like VoiceTest phrase) to the SettingsWindow itself
+    /// so keyboard focus and typing always work inside the settings window.
+    pub(crate) fn bind_window(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+        self.voice.rebind(window, cx);
+        self.form = None;
+        self.fields.clear();
+    }
+
+    pub(crate) fn set_field_value(
+        &self,
+        index: usize,
+        text: String,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Window>,
+    ) {
+        if let Some((_, input)) = self.fields.get(index) {
+            input.set(text, window, cx);
         }
     }
 
@@ -101,49 +216,109 @@ impl Settings {
         local: &crate::Local,
         managed: bool,
     ) -> impl IntoElement {
-        let nav = [
-            (Tab::Providers, "プロバイダー"),
-            (Tab::Character, "キャラクター"),
-            (Tab::Policy, "ポリシー"),
-            (Tab::Plugins, "プラグイン"),
-            (Tab::Voice, "音声テスト"),
-        ]
-        .into_iter()
-        .map(|(tab, label)| {
-            Button::new(label)
-                .label(label)
-                .when(self.tab == tab, Button::primary)
-                .on_click(cx.listener(move |window, _, _, cx| {
-                    window.editor().tab = tab;
-                    window.editor().form = None;
-                    cx.notify();
-                }))
-        });
-        let content = match self.tab {
-            Tab::Providers => self
-                .providers(snapshot, companion_id, cx)
-                .into_any_element(),
-            Tab::Character => self.characters(snapshot, cx).into_any_element(),
-            Tab::Policy => administration::policy(self, cx).into_any_element(),
-            Tab::Plugins => administration::plugins(self, cx, &local.plugins).into_any_element(),
-            Tab::Voice => self.voice.render(cx).into_any_element(),
+        let theme = Theme::strawberry_milk();
+        let chapters = [
+            (Chapter::Companions, "コンパニオン", Icon::Heart),
+            (Chapter::Connections, "接続", Icon::Plug),
+            (Chapter::Voice, "音声テスト", Icon::Volume),
+            (Chapter::Device, "この端末", Icon::Sliders),
+        ];
+        let sidebar = div()
+            .w(px(176.0))
+            .flex_none()
+            .h_full()
+            .bg(theme.bg_milk)
+            .border_r_1()
+            .border_color(theme.border_title)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .mb_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(Icon::Sparkles, 16., theme.accent))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme.accent_soft_fg)
+                            .child("ene 設定"),
+                    ),
+            )
+            .children(chapters.into_iter().map(|(chapter, label, kind)| {
+                let active = self.chapter == chapter;
+                div()
+                    .id(gpui::SharedString::from(format!("chapter-{label}")))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(if active {
+                        theme.bg_surface
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if active {
+                        theme.accent_soft_fg
+                    } else {
+                        theme.ink_muted
+                    })
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .child(icon(
+                        kind,
+                        15.,
+                        if active {
+                            theme.accent
+                        } else {
+                            theme.ink_muted
+                        },
+                    ))
+                    .child(div().text_sm().child(label))
+                    .on_click(cx.listener(move |window, _, _, cx| {
+                        let editor = window.editor();
+                        editor.chapter = chapter;
+                        editor.form = None;
+                        editor.fields.clear();
+                        cx.notify();
+                    }))
+            }));
+        let content = match self.chapter {
+            Chapter::Companions => {
+                companions::render(self, snapshot, companion_id, cx).into_any_element()
+            }
+            Chapter::Connections => {
+                connections::render(self, snapshot, companion_id, cx).into_any_element()
+            }
+            Chapter::Voice => self.voice.render(cx).into_any_element(),
+            Chapter::Device => {
+                administration::device_chapter(self, snapshot, companion_id, local, managed, cx)
+                    .into_any_element()
+            }
         };
         div()
             .flex()
-            .flex_col()
-            .min_h_0()
             .flex_1()
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .bg(rgb(MILK))
-                    .border_b_1()
-                    .border_color(rgb(PETAL))
-                    .flex()
-                    .gap_2()
-                    .children(nav),
-            )
+            .min_h_0()
+            .w_full()
+            .child(sidebar)
             .child(
                 div()
                     .id("settings-body")
@@ -153,104 +328,44 @@ impl Settings {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .p_4()
-                    .child(content)
+                    .p_5()
                     .children(self.form.map(|form| self.form(form, cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .border_t_1()
-                            .border_color(rgb(PETAL))
-                            .pt_3()
-                            .child("この端末の見守り")
-                            .child(action(
-                                "eyes",
-                                if local.eyes { "有効" } else { "無効" },
-                                Action::Eyes(!local.eyes),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child("アバターの大きさ")
-                            .children([75., 100., 125., 150.].into_iter().map(|scale| {
-                                Button::new(format!("avatar-scale-{scale}"))
-                                    .label(format!("{scale}%"))
-                                    .when(local.avatar_scale == scale, Button::primary)
-                                    .on_click(cx.listener(move |owner, _, _, cx| {
-                                        owner.apply_settings(Action::AvatarScale(scale), cx)
-                                    }))
-                            })),
-                    )
-                    .child(
-                        Button::new("workspace")
-                            .label(local.workspace.as_ref().map_or_else(
-                                || "作業フォルダーを選ぶ".to_owned(),
-                                |path| format!("作業フォルダー · {}", path.display()),
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx))),
-                    )
-                    .child(
-                        Button::new("reset-history")
-                            .label("履歴を消去")
-                            .when(!managed, |button| button.disabled(true))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.confirm_reset(window, cx)),
-                            ),
-                    )
-                    .when(crate::computer::available(), |view| {
-                        view.child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(if crate::computer::portal_session() {
-                                    "共有ポータルでの画面取得"
-                                } else {
-                                    "この端末の画面取得と操作"
-                                })
-                                .child(action(
-                                    "desktop-input",
-                                    if local.input { "有効" } else { "無効" },
-                                    Action::Input(!local.input),
-                                    cx,
-                                )),
-                        )
-                    }),
+                    .child(content),
             )
     }
 
-    fn open(
+    pub(super) fn open(
         &mut self,
         form: Form,
-        fields: impl IntoIterator<Item = (&'static str, String)>,
+        specs: impl IntoIterator<Item = FieldSpec>,
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
         self.form = Some(form);
-        self.fields = fields
+        self.fields = specs
             .into_iter()
-            .map(|(label, text)| {
-                (
-                    label,
-                    cx.new(|cx| {
+            .map(|spec| {
+                let input = if spec.multiline {
+                    FieldInput::Multi(cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .rows(spec.rows)
+                            .placeholder(spec.label)
+                            .default_value(spec.value)
+                    }))
+                } else {
+                    FieldInput::Line(cx.new(|cx| {
                         InputState::new(window, cx)
-                            .placeholder(label)
-                            .default_value(text)
-                            .masked(matches!(form, Form::Credential))
-                    }),
-                )
+                            .placeholder(spec.label)
+                            .default_value(spec.value)
+                            .masked(spec.masked)
+                    }))
+                };
+                (spec.label, input)
             })
             .collect();
     }
 
-    fn edit_provider(
+    pub(super) fn edit_provider(
         &mut self,
         provider: w::Connection,
         window: &mut GpuiWindow,
@@ -262,29 +377,60 @@ impl Settings {
             .filter(|kind| *kind != w::ProviderKind::Unspecified)
             .unwrap_or(w::ProviderKind::OpenaiCompatible);
         self.all_mcp_tools = provider.mcp_tools.all;
+        let mut env_lines: Vec<String> = provider
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        env_lines.sort();
+        let mut header_lines: Vec<String> = provider
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        header_lines.sort();
         let fields = [
-            ("名前", provider.name.clone()),
-            ("URL", provider.endpoint.clone()),
-            ("コマンド", provider.command.clone()),
-            ("引数（改行区切り）", provider.args.join("\n")),
-            ("プラグイン ID", provider.plugin_id.clone()),
-            ("エントリーポイント", provider.entrypoint.clone()),
-            (
+            FieldSpec::line("名前", provider.name.clone()),
+            FieldSpec::line("URL", provider.endpoint.clone()),
+            FieldSpec::line("コマンド", provider.command.clone()),
+            FieldSpec::multi("引数（1行に1つ）", provider.args.join("\n"), 3),
+            FieldSpec::line("プラグイン ID", provider.plugin_id.clone()),
+            FieldSpec::line("エントリーポイント", provider.entrypoint.clone()),
+            FieldSpec::line(
                 "認証用環境変数",
                 provider.credential_env.clone().unwrap_or_default(),
             ),
-            (
+            FieldSpec::line(
                 "許可するツール名（カンマ区切り）",
                 provider.mcp_tools.names.join(", "),
             ),
-            ("アダプター ID", provider.adapter.clone()),
-            ("詳細設定（JSON）", provider.options_json.clone()),
+            FieldSpec::line("アダプター ID", provider.adapter.clone()),
+            FieldSpec::multi("詳細設定（JSON）", provider.options_json.clone(), 2),
+            FieldSpec::line("作業ディレクトリ（cwd）", provider.cwd.clone()),
+            FieldSpec::multi(
+                "環境変数（KEY=VALUE を改行区切り）",
+                env_lines.join("\n"),
+                3,
+            ),
+            FieldSpec::line(
+                "秘密情報を渡す環境変数名（secret_env_var）",
+                provider.secret_env_var.clone(),
+            ),
+            FieldSpec::line(
+                "認証ヘッダー名（空欄時は Bearer）",
+                provider.auth_header.clone(),
+            ),
+            FieldSpec::multi(
+                "カスタムヘッダー（Name: Value を改行区切り）",
+                header_lines.join("\n"),
+                3,
+            ),
         ];
         self.connection = provider;
         self.open(Form::Provider, fields, window, cx);
     }
 
-    fn edit_character(
+    pub(super) fn edit_character(
         &mut self,
         character: w::Character,
         window: &mut GpuiWindow,
@@ -292,38 +438,39 @@ impl Settings {
     ) {
         let profile = &character.profile;
         let fields = [
-            ("名前", profile.name.clone()),
-            ("人格の核", profile.persona.clone()),
-            ("話し方", profile.speech.clone()),
-            ("性格の側面", profile.facets.join(" / ")),
-            ("会話例", profile.examples.join(" / ")),
-            ("背景", profile.background.join(" / ")),
-            ("表現語彙", profile.expressions.join(" / ")),
-            ("VRM パス", character.avatar.clone()),
-            ("声のプリセット", character.voice.clone()),
+            FieldSpec::line("名前", profile.name.clone()),
+            FieldSpec::multi("人格の核", profile.persona.clone(), 3),
+            FieldSpec::multi("話し方", profile.speech.clone(), 2),
+            FieldSpec::multi("性格の側面（改行区切り）", profile.facets.join("\n"), 3),
+            FieldSpec::multi("会話例（改行区切り）", profile.examples.join("\n"), 3),
+            FieldSpec::multi("背景（改行区切り）", profile.background.join("\n"), 3),
+            FieldSpec::multi("表現語彙（改行区切り）", profile.expressions.join("\n"), 2),
+            FieldSpec::line("VRM パス", character.avatar.clone()),
+            FieldSpec::line("声のプリセット", character.voice.clone()),
         ];
         self.character = character;
         self.open(Form::Character, fields, window, cx);
     }
 }
 
-fn section(label: &'static str, action: impl IntoElement) -> impl IntoElement {
+pub(super) fn section(label: &'static str, action: impl IntoElement) -> impl IntoElement {
+    let theme = Theme::strawberry_milk();
     div()
         .flex()
         .items_center()
         .justify_between()
-        .text_color(rgb(INK))
+        .text_color(theme.ink)
         .mb(px(4.0))
         .child(
             div()
-                .text_lg()
+                .text_base()
                 .font_weight(gpui::FontWeight::BOLD)
                 .child(label),
         )
         .child(action)
 }
 
-fn action(
+pub(super) fn action(
     id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
     action: Action,

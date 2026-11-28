@@ -2,6 +2,7 @@ use super::*;
 
 impl Settings {
     pub(super) fn form(&self, form: Form, cx: &Context<Window>) -> impl IntoElement {
+        let theme = Theme::strawberry_milk();
         let providers = [
             (w::ProviderKind::OpenaiCompatible, "OpenAI 互換"),
             (w::ProviderKind::Native, "専用 API"),
@@ -21,43 +22,160 @@ impl Settings {
                 }
                 match self.provider {
                     w::ProviderKind::McpStdio => {
-                        matches!(*index, 0 | 2 | 3 | 9) || (*index == 7 && !self.all_mcp_tools)
+                        matches!(*index, 0 | 2 | 3 | 9 | 10 | 11 | 12)
+                            || (*index == 7 && !self.all_mcp_tools)
                     }
                     w::ProviderKind::McpHttp => {
-                        matches!(*index, 0 | 1 | 6 | 9) || (*index == 7 && !self.all_mcp_tools)
+                        matches!(*index, 0 | 1 | 6 | 9 | 13 | 14)
+                            || (*index == 7 && !self.all_mcp_tools)
                     }
                     w::ProviderKind::Plugin => matches!(*index, 0 | 1 | 4 | 5 | 6 | 9),
                     w::ProviderKind::Native => matches!(*index, 0 | 1 | 6 | 8 | 9),
                     w::ProviderKind::Search => matches!(*index, 0 | 1 | 6 | 8),
                     w::ProviderKind::Voicevox => matches!(*index, 0 | 1),
-                    _ => matches!(*index, 0 | 1 | 6),
+                    _ => matches!(*index, 0 | 1 | 6 | 8),
                 }
             })
-            .map(|(_, (label, field))| {
+            .map(|(index, (label, field))| {
+                let is_vrm = matches!(form, Form::Character) && index == 7;
+                let is_folder = matches!(form, Form::Plugin | Form::ClientPlugin) && index == 0;
+                let is_pkg_path = matches!(form, Form::Package) && index == 0;
+                let is_export = is_pkg_path && !self.character.id.is_empty();
+                let export_name = format!(
+                    "{}.ene-character.json",
+                    if self.character.id.is_empty() {
+                        "character"
+                    } else {
+                        &self.character.id
+                    }
+                );
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_sm().child(*label))
-                    .child(Input::new(field))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().text_color(theme.ink_muted).child(*label))
+                            .when(is_vrm, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("pick-vrm")
+                                                .label("ファイルを選ぶ")
+                                                .on_click(cx.listener(
+                                                    move |owner, _, window, cx| {
+                                                        owner.pick_path_for_field(
+                                                            7,
+                                                            gpui::PathPromptOptions {
+                                                                files: true,
+                                                                directories: false,
+                                                                multiple: false,
+                                                                prompt: Some(
+                                                                    "VRM ファイルを選ぶ".into(),
+                                                                ),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("reset-vrm").label("標準に戻す").on_click(
+                                                cx.listener(|owner, _, window, cx| {
+                                                    owner.editor().set_field_value(
+                                                        7,
+                                                        "assets/ENE.vrm".into(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                            .when(is_folder, |row| {
+                                row.child(
+                                    Button::new("pick-plugin-dir")
+                                        .label("フォルダーを選ぶ")
+                                        .on_click(cx.listener(|owner, _, window, cx| {
+                                            owner.pick_path_for_field(
+                                                0,
+                                                gpui::PathPromptOptions {
+                                                    files: false,
+                                                    directories: true,
+                                                    multiple: false,
+                                                    prompt: Some(
+                                                        "プラグインのフォルダーを選ぶ".into(),
+                                                    ),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(is_pkg_path && !is_export, |row| {
+                                row.child(
+                                    Button::new("pick-import-file")
+                                        .label("ファイルを選ぶ")
+                                        .on_click(cx.listener(|owner, _, window, cx| {
+                                            owner.pick_path_for_field(
+                                                0,
+                                                gpui::PathPromptOptions {
+                                                    files: true,
+                                                    directories: false,
+                                                    multiple: false,
+                                                    prompt: Some("パッケージファイルを選ぶ".into()),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(is_export, |row| {
+                                row.child(
+                                    Button::new("pick-export-file")
+                                        .label("保存先を選ぶ")
+                                        .on_click(cx.listener(move |owner, _, window, cx| {
+                                            owner.pick_save_path_for_field(
+                                                0,
+                                                export_name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(field.render())
             });
+
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
-            .bg(rgb(BLUSH))
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(PETAL))
+            .p_4()
+            .bg(theme.bg_surface)
+            .rounded_xl()
+            .border_2()
+            .border_color(theme.accent)
             .when(matches!(form, Form::Provider), |view| {
                 view.child(
                     div()
                         .flex()
-                        .gap_2()
+                        .gap_1()
                         .flex_wrap()
                         .children(providers.into_iter().map(|(kind, label)| {
-                            Button::new(label)
+                            Button::new(format!("kind-{label}"))
                                 .label(label)
                                 .when(self.provider == kind, Button::primary)
                                 .on_click(cx.listener(move |window, _, _, cx| {
@@ -67,29 +185,28 @@ impl Settings {
                         })),
                 )
                 .child(
-                    Button::new("provider-enabled")
-                        .label(if self.connection.enabled {
-                            "有効"
-                        } else {
-                            "無効"
-                        })
-                        .on_click(cx.listener(|window, _, _, cx| {
-                            let state = window.editor();
-                            state.connection.enabled = !state.connection.enabled;
-                            cx.notify();
-                        })),
+                    div().flex().items_center().gap_2().child(
+                        Button::new("provider-enabled")
+                            .label(if self.connection.enabled {
+                                "状態: 有効"
+                            } else {
+                                "状態: 無効"
+                            })
+                            .when(self.connection.enabled, Button::primary)
+                            .on_click(cx.listener(|window, _, _, cx| {
+                                let state = window.editor();
+                                state.connection.enabled = !state.connection.enabled;
+                                cx.notify();
+                            })),
+                    ),
                 )
-            })
-            .when(matches!(form, Form::Provider), |view| {
-                view.child(
-                    div().flex().flex_wrap().gap_2().children(
+                .child(
+                    div().flex().flex_wrap().gap_1().children(
                         crate::provider_choices::CHAT
                             .iter()
                             .chain(crate::provider_choices::SEARCH)
                             .chain(std::iter::once(&crate::provider_choices::VOICEVOX))
-                            .filter(|preset| {
-                                preset.kind == self.provider && !preset.endpoint.is_empty()
-                            })
+                            .filter(|preset| preset.kind == self.provider)
                             .map(|preset| {
                                 Button::new(format!("preset-{}", preset.label))
                                     .label(preset.label)
@@ -102,12 +219,12 @@ impl Settings {
                                                 (1, preset.endpoint),
                                                 (8, preset.adapter),
                                             ] {
-                                                if let Some((_, field)) = settings.fields.get(index)
-                                                {
-                                                    field.update(cx, |input, cx| {
-                                                        input.set_value(value, window, cx)
-                                                    });
-                                                }
+                                                settings.set_field_value(
+                                                    index,
+                                                    value.to_owned(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                             cx.notify();
                                         }
@@ -122,9 +239,9 @@ impl Settings {
                     view.child(
                         Button::new("mcp-scope")
                             .label(if self.all_mcp_tools {
-                                "すべてのツールを公開"
+                                "ツール範囲: すべてのツールを公開"
                             } else {
-                                "指定したツールだけ公開"
+                                "ツール範囲: 指定したツールだけ公開"
                             })
                             .on_click(cx.listener(|window, _, _, cx| {
                                 let editor = window.editor();
@@ -138,10 +255,10 @@ impl Settings {
                 view.child(
                     div()
                         .flex()
-                        .gap_2()
+                        .gap_1()
                         .flex_wrap()
                         .children(ROLES.iter().copied().map(|(role, name)| {
-                            Button::new(name)
+                            Button::new(format!("role-{name}"))
                                 .label(name)
                                 .when(self.role == role, Button::primary)
                                 .on_click(cx.listener(move |window, _, _, cx| {
@@ -155,10 +272,11 @@ impl Settings {
                 view.child(
                     Button::new("full-access")
                         .label(if self.full_access {
-                            "FullAccess"
+                            "モード: FullAccess（高リスクも自動許可）"
                         } else {
-                            "標準の判定"
+                            "モード: 標準の安全判定"
                         })
+                        .when(self.full_access, Button::danger)
                         .on_click(cx.listener(|window, _, _, cx| {
                             let editor = window.editor();
                             editor.full_access = !editor.full_access;
@@ -166,17 +284,87 @@ impl Settings {
                         })),
                 )
             })
+            .when(matches!(form, Form::Rule), |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("rule-allow-btn")
+                                .label("許可（Allow）")
+                                .when(self.rule_allow, Button::primary)
+                                .on_click(cx.listener(|window, _, _, cx| {
+                                    window.editor().rule_allow = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("rule-deny-btn")
+                                .label("拒否（Deny）")
+                                .when(!self.rule_allow, Button::danger)
+                                .on_click(cx.listener(|window, _, _, cx| {
+                                    window.editor().rule_allow = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(
+                matches!(form, Form::Package) && !self.character.id.is_empty(),
+                |view| {
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.ink_muted)
+                                    .child("含める要素:"),
+                            )
+                            .child(
+                                Button::new("exp-profile")
+                                    .label("心（プロフィール）")
+                                    .when(self.export_profile, Button::primary)
+                                    .on_click(cx.listener(|w, _, _, cx| {
+                                        w.editor().export_profile = !w.editor().export_profile;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("exp-avatar")
+                                    .label("姿（アバター）")
+                                    .when(self.export_avatar, Button::primary)
+                                    .on_click(cx.listener(|w, _, _, cx| {
+                                        w.editor().export_avatar = !w.editor().export_avatar;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("exp-voice")
+                                    .label("声（音声設定）")
+                                    .when(self.export_voice, Button::primary)
+                                    .on_click(cx.listener(|w, _, _, cx| {
+                                        w.editor().export_voice = !w.editor().export_voice;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                },
+            )
             .children(fields)
             .child(
                 div()
                     .flex()
                     .gap_2()
+                    .mt_1()
                     .child(
                         Button::new("form-save")
                             .label("確定")
                             .primary()
                             .on_click(cx.listener(move |window, _, _, cx| {
-                                if let Some(action) = window.editor().save(form, cx) {
+                                if let Some(action) = save::save_form(window.editor(), form, cx) {
                                     window.apply_settings(action, cx);
                                 }
                             })),
@@ -191,177 +379,5 @@ impl Settings {
                             })),
                     ),
             )
-    }
-
-    fn save(&mut self, form: Form, cx: &Context<Window>) -> Option<Action> {
-        let field = |index: usize| {
-            self.fields
-                .get(index)
-                .map_or_else(String::new, |(_, field)| value(field, cx))
-        };
-        let list = |index| {
-            field(index)
-                .split('/')
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let action = match form {
-            Form::Provider => {
-                let mut connection = self.connection.clone();
-                connection.kind = self.provider.into();
-                connection.name = field(0);
-                connection.endpoint = field(1);
-                connection.command = field(2);
-                connection.args = field(3).lines().map(str::to_owned).collect();
-                connection.plugin_id = field(4);
-                connection.entrypoint = field(5);
-                connection.credential_env = Some(field(6)).filter(|name| !name.is_empty());
-                connection.adapter = field(8);
-                connection.options_json = field(9);
-                connection.mcp_tools = is_mcp(Some(self.provider))
-                    .then(|| w::McpToolScope {
-                        all: self.all_mcp_tools,
-                        names: if self.all_mcp_tools {
-                            Vec::new()
-                        } else {
-                            field(7)
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|name| !name.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        },
-                        ..Default::default()
-                    })
-                    .into();
-                connection.send_data = if matches!(
-                    self.provider,
-                    w::ProviderKind::McpHttp | w::ProviderKind::McpStdio
-                ) {
-                    vec!["承認済みの操作引数".into()]
-                } else {
-                    vec!["割り当てた用途の入力（会話・参照情報・音声など）".into()]
-                };
-                Action::PutConnection(w::ConnectionChange {
-                    mutation: mutation(connection.revision),
-                    connection: Some(connection).into(),
-                    ..Default::default()
-                })
-            }
-            Form::Credential => Action::Credential(w::CredentialChange {
-                mutation: mutation(self.connection.revision),
-                connection_id: self.connection.id.clone(),
-                secret: self
-                    .fields
-                    .first()
-                    .map(|(_, input)| input.read(cx).unmask_value().to_string())
-                    .filter(|value| !value.is_empty()),
-                ..Default::default()
-            }),
-            Form::Character => {
-                let mut character = self.character.clone();
-                character.profile = Some(w::Profile {
-                    name: field(0),
-                    persona: field(1),
-                    speech: field(2),
-                    facets: list(3),
-                    examples: list(4),
-                    background: list(5),
-                    expressions: list(6),
-                    ..Default::default()
-                })
-                .into();
-                character.avatar = field(7);
-                character.voice = field(8);
-                Action::PutCharacter(w::CharacterChange {
-                    mutation: mutation(character.revision),
-                    character: Some(character).into(),
-                    ..Default::default()
-                })
-            }
-            Form::Companion | Form::Role => {
-                let mut companion = self.companion.clone();
-                if matches!(form, Form::Companion) {
-                    companion.name = field(0);
-                } else {
-                    companion.models.retain(|model| model.role != self.role);
-                    let model = field(0);
-                    if !model.is_empty() {
-                        companion.models.push(w::ModelSelection {
-                            role: self.role.into(),
-                            connection_id: self.connection.id.clone(),
-                            model,
-                            ..Default::default()
-                        });
-                    }
-                }
-                Action::PutCompanion(w::CompanionChange {
-                    mutation: mutation(companion.revision),
-                    companion: Some(companion).into(),
-                    ..Default::default()
-                })
-            }
-            Form::Policy => {
-                let mut policy = (*self.data.policy).clone();
-                policy.text = field(0);
-                policy.always_confirm = field(1)
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                policy.full_access = self.full_access;
-                Action::Policy(w::PolicyChange {
-                    mutation: mutation(policy.revision),
-                    policy: Some(policy).into(),
-                    ..Default::default()
-                })
-            }
-            Form::ClientPlugin => {
-                let path = PathBuf::from(field(0));
-                if path.as_os_str().is_empty() {
-                    return None;
-                }
-                Action::ClientPlugin {
-                    path,
-                    enabled: true,
-                }
-            }
-            Form::Plugin => Action::PutPlugin(w::PluginChange {
-                mutation: mutation(0),
-                plugin: Some(w::Plugin {
-                    path: field(0),
-                    ..Default::default()
-                })
-                .into(),
-                ..Default::default()
-            }),
-            Form::Package => {
-                let path = field(0);
-                if path.is_empty() {
-                    return None;
-                }
-                if self.character.id.is_empty() {
-                    Action::Import(PathBuf::from(path))
-                } else {
-                    let elements = field(1);
-                    Action::Export(
-                        w::ExportRequest {
-                            id: self.character.id.clone(),
-                            profile: elements.contains('心'),
-                            avatar: elements.contains('姿'),
-                            voice: elements.contains('声'),
-                            ..Default::default()
-                        },
-                        PathBuf::from(path),
-                    )
-                }
-            }
-        };
-        self.form = None;
-        self.fields.clear();
-        Some(action)
     }
 }

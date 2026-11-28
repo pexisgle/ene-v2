@@ -47,12 +47,11 @@ jobs:
           # libasound2-dev is required by cpal, which ene-desktop uses for audio.
           sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev
           cargo fmt --all -- --check
-          cargo clippy --profile ci --locked -p ene-plugin --target wasm32-unknown-unknown -- -D warnings
+          buf lint
+          cargo clippy --profile ci --locked -p ene-plugin --examples --target wasm32-unknown-unknown -- -D warnings
 
       - name: Clippy
         run: |
-          # The workspace denies these lints in Cargo.toml, so CI must not
-          # re-enable them with a later `-A` flag.
           cargo clippy --profile ci --workspace --all-targets --all-features --locked -- \
             -D warnings
 

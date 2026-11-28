@@ -178,7 +178,7 @@ async fn queue_due(db: &sqlx::SqlitePool, now: i64) -> Result<()> {
     .await?;
     for row in rows {
         if let Some(cron) = row.cron.as_deref() {
-            let due = next(cron, &row.zone, row.due)?;
+            let due = next(cron, &row.zone, now)?;
             sqlx::query("UPDATE schedules SET due=? WHERE id=?")
                 .bind(due)
                 .bind(&row.id)

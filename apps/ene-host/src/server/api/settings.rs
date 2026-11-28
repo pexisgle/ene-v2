@@ -35,6 +35,9 @@ impl w::SettingsService for Api {
     unary!(put_policy, w::PolicyChange, w::Policy, |actor, req| actor
         .put_policy(req)
         .await);
+    unary!(put_rule, w::RuleChange, w::Rule, |actor, req| actor
+        .put_rule(req)
+        .await);
     unary!(delete_rule, w::DeleteRequest, w::Empty, |actor, req| actor
         .delete_record("rule", req)
         .await);
@@ -143,6 +146,12 @@ impl w::SettingsService for Api {
                 .list_all_tools()
                 .await
                 .map_err(|_| ConnectError::unavailable("configured MCP unavailable"))?;
+        } else if connection.kind == w::ProviderKind::Search {
+            let cancel = self.0.shutdown.child_token();
+            let _guard = cancel.clone().drop_guard();
+            crate::web_search::probe(&models, &connection, &cancel)
+                .await
+                .map_err(rpc)?;
         } else if let Some(selection) = request.model.into_option() {
             if selection.connection_id != connection.id {
                 return Err(ConnectError::invalid_argument(
@@ -175,6 +184,12 @@ impl w::SettingsService for Api {
                 }
             }
         } else {
+            if connection.adapter == "openrouter" {
+                models
+                    .verify_openrouter_key(&connection)
+                    .await
+                    .map_err(rpc)?;
+            }
             let model = models
                 .model(w::ModelSelection::default(), connection)
                 .await

@@ -11,19 +11,21 @@ pub(crate) enum Action {
     Select(String),
     Settings,
     Hide,
+    ToggleAutoMic,
     Mute,
     Center,
     Quit,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-const MENU: [(&str, Action); 6] = [
+const MENU: [(&str, Action); 7] = [
     ("会話を開く", Action::Chat),
     ("設定を開く", Action::Settings),
     ("ウィンドウを隠す", Action::Hide),
+    ("自動マイクのオン・オフ", Action::ToggleAutoMic),
     ("音声のオン・オフ", Action::Mute),
     ("アバターを中央に戻す", Action::Center),
-    ("Ene を終了", Action::Quit),
+    ("ene を終了", Action::Quit),
 ];
 
 pub(crate) type Resident = Arc<AtomicBool>;
@@ -97,7 +99,7 @@ impl ksni::Tray for Linux {
     }
 
     fn title(&self) -> String {
-        "Ene".into()
+        "ene".into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -143,10 +145,10 @@ impl ksni::Tray for Linux {
 
 #[cfg(windows)]
 fn launch(
-    _: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Runtime,
     resident: Resident,
     send: Sender,
-    _: tokio_util::sync::CancellationToken,
+    stop: tokio_util::sync::CancellationToken,
 ) {
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent, menu};
     use winit::{
@@ -163,7 +165,7 @@ fn launch(
         icon: Option<TrayIcon>,
     }
 
-    impl ApplicationHandler for Worker {
+    impl ApplicationHandler<()> for Worker {
         fn resumed(&mut self, _: &ActiveEventLoop) {
             if self.icon.is_some() {
                 return;
@@ -209,7 +211,7 @@ fn launch(
                     .or_else(|_| tray_icon::Icon::from_rgba(icon_rgba(), 32, 32))?;
                 Ok(TrayIcon::builder()
                     .with_icon(icon)
-                    .with_tooltip("Ene")
+                    .with_tooltip("ene")
                     .with_menu(Box::new(menu))
                     .with_menu_on_left_click(false)
                     .build()?)
@@ -218,17 +220,29 @@ fn launch(
             self.resident.store(self.icon.is_some(), Ordering::Release);
         }
 
+        fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
+            self.icon = None;
+            self.resident.store(false, Ordering::Release);
+            event_loop.exit();
+        }
+
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
     }
 
+    let handle = runtime.handle().clone();
     let _thread = std::thread::Builder::new()
         .name("ene-tray".into())
         .spawn(move || {
-            if let Ok(events) = EventLoop::builder()
+            if let Ok(events) = EventLoop::<()>::with_user_event()
                 .with_any_thread(true)
                 .with_dpi_aware(false)
                 .build()
             {
+                let proxy = events.create_proxy();
+                handle.spawn(async move {
+                    stop.cancelled().await;
+                    let _closed = proxy.send_event(());
+                });
                 let _closed = events.run_app(&mut Worker {
                     resident: resident.clone(),
                     send,

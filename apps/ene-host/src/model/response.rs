@@ -34,7 +34,7 @@ impl Model {
                 .map(Arc::new),
         );
         request.tools = tools.into_iter().map(Arc::new).collect();
-        request.max_tokens = Some(1024);
+        request.max_tokens = None;
         let mut tool_context = 0;
         let mut image_message: Option<usize> = None;
         for _ in 0..12 {
@@ -120,5 +120,40 @@ impl Model {
             }
         }
         anyhow::bail!("turn exceeded tool-call limit")
+    }
+}
+
+pub(crate) struct ToolOutput {
+    pub text: String,
+    pub frame: Option<ene_rpc::ScreenFrame>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self { text, frame: None }
+    }
+}
+
+pub(crate) fn truncate(text: &str, limit: usize) -> &str {
+    &text[..text.floor_char_boundary(text.len().min(limit))]
+}
+
+pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
+    let status = match error {
+        ProviderError::InvalidAuthentication(_) => Some(http::StatusCode::UNAUTHORIZED),
+        ProviderError::ProviderResponse(response) => response.status,
+        _ => None,
+    };
+    match status {
+        Some(http::StatusCode::UNAUTHORIZED) => {
+            ApiError(ErrorCode::Unauthenticated, "provider rejected credentials").into()
+        }
+        Some(http::StatusCode::FORBIDDEN) => {
+            ApiError(ErrorCode::PermissionDenied, "provider denied access").into()
+        }
+        Some(http::StatusCode::TOO_MANY_REQUESTS) => {
+            ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached").into()
+        }
+        _ => ApiError(ErrorCode::Unavailable, "configured provider unavailable").into(),
     }
 }

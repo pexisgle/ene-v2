@@ -13,6 +13,7 @@ mod renderer;
 mod settings;
 mod sound;
 mod tray;
+mod ui;
 mod window;
 mod workspace;
 
@@ -154,6 +155,7 @@ fn main() -> Result<()> {
             .then(|| {
                 Renderer::spawn(
                     &avatar,
+                    assets.clone(),
                     &config.with_file_name("avatar-layout.json"),
                     stop.clone(),
                     desktop_events.clone(),
@@ -177,14 +179,20 @@ fn main() -> Result<()> {
     };
     let mut capabilities = Vec::new();
     if renderer.is_some() {
-        let schema = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#;
-        for name in ["body.motion", "body.expression"] {
-            capabilities.push(w::Capability {
-                name: name.into(),
-                schema_json: schema.into(),
-                ..Default::default()
-            });
-        }
+        let motion_schema = r#"{"type":"object","properties":{"name":{"type":"string","enum":["idle","idle_sway","idle_hands_behind","look_around","adjust_posture","sleepy_nod","nod","tilt_head","stretch","wave","ask_question","task_complete","apologize","yawn","deep_breath","shrug","bow","goodbye","peek","beckon","head_pat","surprised","shy","happy_bounce","clap","cheer","music_groove","sit_idle","sit_swing_legs","sit_wave","drag_held","listen","explain","shake_head","aha"]}},"required":["name"],"additionalProperties":false}"#;
+        let expression_schema = r#"{"type":"object","properties":{"name":{"type":"string","enum":["neutral","happy","angry","sad","relaxed","surprised"]}},"required":["name"],"additionalProperties":false}"#;
+        capabilities.push(w::Capability {
+            name: "body.motion".into(),
+            description: "Play a full-body VRM animation preset on the companion avatar.".into(),
+            schema_json: motion_schema.into(),
+            ..Default::default()
+        });
+        capabilities.push(w::Capability {
+            name: "body.expression".into(),
+            description: "Set the facial expression preset on the companion avatar.".into(),
+            schema_json: expression_schema.into(),
+            ..Default::default()
+        });
         capabilities.extend(plugins.iter().filter_map(plugins::ClientPlugin::capability));
     }
     local.input |= args.allow_input;
@@ -223,67 +231,71 @@ fn main() -> Result<()> {
     };
     runtime.spawn(network.run(requests, updates));
     let tray = tray::start(&runtime, stop.clone(), desktop_events);
-    gpui::application().run(move |cx| {
-        gpui::init(cx);
-        let bounds = Bounds::centered(None, size(px(540.0), px(620.0)), cx);
-        let result = gpui::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                focus: true,
-                ..Default::default()
-            },
-            cx,
-            move |win, cx| {
-                win.set_window_title("Ene");
-                win.on_window_should_close(cx, move |win, _| {
-                    if tray.load(std::sync::atomic::Ordering::Acquire) {
-                        win.minimize_window();
-                        return false;
-                    }
-                    true
-                });
-                cx.new(|cx| {
-                    window::Window::new(
-                        win,
-                        cx,
-                        window::WindowInit {
-                            actions,
-                            updates: incoming,
-                            renderer,
-                            config,
-                            local,
-                            managed_host,
-                        },
-                    )
-                })
-            },
-        );
-        let Ok((handle, content)) = result else {
-            tracing::error!("desktop window could not be opened");
-            cx.quit();
-            return;
-        };
-        cx.spawn(async move |cx| {
-            while let Some(action) = tray_actions.recv().await {
-                let result = cx.update(|cx| {
-                    handle.update(cx, |_, window, cx| {
-                        content.update(cx, |content, cx| content.tray_action(action, window, cx));
+    gpui::application()
+        .with_assets(ui::icons::EmbeddedAssets)
+        .run(move |cx| {
+            ui::theme::init_components(cx);
+            window::bind_keys(cx);
+            let bounds = Bounds::centered(None, size(px(540.0), px(640.0)), cx);
+            let result = gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: true,
+                    ..Default::default()
+                },
+                cx,
+                move |win, cx| {
+                    win.set_window_title("ene");
+                    win.on_window_should_close(cx, move |win, _| {
+                        if tray.load(std::sync::atomic::Ordering::Acquire) {
+                            win.minimize_window();
+                            return false;
+                        }
+                        true
+                    });
+                    cx.new(|cx| {
+                        window::Window::new(
+                            win,
+                            cx,
+                            window::WindowInit {
+                                actions,
+                                updates: incoming,
+                                renderer,
+                                config,
+                                local,
+                                managed_host,
+                            },
+                        )
                     })
-                });
-                if result.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        cx.activate(true);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+                },
+            );
+            let Ok((handle, content)) = result else {
+                tracing::error!("desktop window could not be opened");
                 cx.quit();
-            }
-        })
-        .detach();
-    });
+                return;
+            };
+            cx.spawn(async move |cx| {
+                while let Some(action) = tray_actions.recv().await {
+                    let result = cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            content
+                                .update(cx, |content, cx| content.tray_action(action, window, cx));
+                        })
+                    });
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.activate(true);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
     stop.cancel();
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     Ok(())

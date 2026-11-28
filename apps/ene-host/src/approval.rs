@@ -356,11 +356,12 @@ impl Pending {
     }
 }
 
-fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -> Result<Gate> {
+pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -> Result<Gate> {
     let rules = rules
         .iter()
         .map(|rule| Rule {
             digest: rule.digest.clone(),
+            operation: (!rule.operation.is_empty()).then(|| rule.operation.clone()),
             allow: rule.allow,
         })
         .collect::<Vec<_>>();

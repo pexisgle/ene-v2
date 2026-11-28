@@ -75,6 +75,7 @@ pub(crate) struct Actor {
     pub reports: VecDeque<(String, String)>,
     pub cursor: w::Cursor,
     pub events: broadcast::Sender<w::Event>,
+    pub replay: VecDeque<w::Event>,
     pub activations: BTreeMap<CompanionId, w::Activation>,
     pub audio: broadcast::Sender<w::AudioOutput>,
     pub speech: HashMap<String, CancellationToken>,
@@ -99,9 +100,9 @@ impl Actor {
         let mut actor = Self {
             host: host.clone(),
             db: db.clone(),
-            state,
+            state: state.clone(),
             journals: HashMap::new(),
-            models: Models::new(db)?,
+            models: Models::new(db, state)?,
             jobs: JoinSet::new(),
             turns: HashMap::new(),
             groups: HashMap::new(),
@@ -114,6 +115,7 @@ impl Actor {
                 ..Default::default()
             },
             events: broadcast::channel(256).0,
+            replay: VecDeque::with_capacity(256),
             activations: BTreeMap::new(),
             audio: broadcast::channel(64).0,
             speech: HashMap::new(),
@@ -157,6 +159,7 @@ impl Actor {
             drop(receive);
             actor.approvals.clear();
             actor.device_ops.clear();
+            actor.models.mcp.clear().await;
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while actor.jobs.join_next().await.is_some() {}
             })
@@ -249,15 +252,26 @@ impl Actor {
         companion: &w::Companion,
         role: Role,
     ) -> Result<(w::ModelSelection, w::Connection)> {
-        let selection = companion
-            .models
+        let candidates: &[Role] = match role {
+            Role::Reflection | Role::Perception => &[role, Role::Dialogue],
+            Role::Policy => &[Role::Policy, Role::Work, Role::Dialogue],
+            Role::Work => &[Role::Work, Role::Dialogue],
+            _ => &[role],
+        };
+        let mut selection = candidates
             .iter()
-            .find(|model| model.role == role)
+            .find_map(|candidate| {
+                companion
+                    .models
+                    .iter()
+                    .find(|model| model.role == *candidate)
+            })
             .cloned()
             .ok_or(ApiError(
                 ErrorCode::FailedPrecondition,
                 "model role has no provider",
             ))?;
+        selection.role = role.into();
         let connection = self.connection(&selection.connection_id).await?;
         if !connection.enabled {
             return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
@@ -267,11 +281,50 @@ impl Actor {
 
     pub(crate) fn emit(&mut self, payload: Payload) {
         self.cursor.sequence += 1;
-        let _no_receivers = self.events.send(w::Event {
+        let event = w::Event {
             cursor: Some(self.cursor.clone()).into(),
             payload: Some(payload),
             ..Default::default()
-        });
+        };
+        if self.replay.len() >= 256 {
+            self.replay.pop_front();
+        }
+        self.replay.push_back(event.clone());
+        let _no_receivers = self.events.send(event);
+    }
+
+    pub(crate) async fn subscribe_since(
+        &self,
+        after: Option<w::Cursor>,
+    ) -> Result<(Vec<w::Event>, broadcast::Receiver<w::Event>)> {
+        let receiver = self.events.subscribe();
+        if let Some(after) = after
+            && !after.epoch.is_empty()
+            && after.epoch == self.cursor.epoch
+            && after.sequence <= self.cursor.sequence
+        {
+            if after.sequence == self.cursor.sequence {
+                return Ok((Vec::new(), receiver));
+            }
+            if let Some(oldest) = self.replay.front()
+                && oldest.cursor.sequence <= after.sequence.saturating_add(1)
+            {
+                let events = self
+                    .replay
+                    .iter()
+                    .filter(|event| event.cursor.sequence > after.sequence)
+                    .cloned()
+                    .collect();
+                return Ok((events, receiver));
+            }
+        }
+        let snapshot = self.snapshot().await?;
+        let event = w::Event {
+            cursor: snapshot.cursor.clone(),
+            payload: Some(Payload::Snapshot(Box::new(snapshot))),
+            ..Default::default()
+        };
+        Ok((vec![event], receiver))
     }
 
     pub(crate) async fn snapshot(&self) -> Result<w::Snapshot> {

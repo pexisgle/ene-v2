@@ -1,10 +1,12 @@
 use crate::process::Child;
 use crate::{
+    error::invalid,
     model::{Models, check_endpoint},
     store,
 };
 use anyhow::{Result, ensure};
 use ene_rpc::{Connection, ProviderKind};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::{
     RoleClient, ServiceExt as _,
     service::RunningService,
@@ -13,7 +15,8 @@ use rmcp::{
         streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use std::time::Duration;
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn permits(connection: &Connection, name: &str) -> bool {
@@ -41,6 +44,98 @@ pub(crate) fn validate_scope(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn valid_custom_header(name: &str) -> bool {
+    let Ok(parsed) = HeaderName::from_bytes(name.as_bytes()) else {
+        return false;
+    };
+    !matches!(
+        parsed.as_str(),
+        "host" | "content-length" | "transfer-encoding" | "proxy-authorization"
+    )
+}
+
+pub(crate) fn validate_fields(connection: &Connection) -> Result<()> {
+    if connection.cwd.len() > 1024
+        || connection.cwd.contains('\0')
+        || connection.cwd.contains('\n')
+        || connection.cwd.contains('\r')
+    {
+        return Err(invalid("invalid working directory"));
+    }
+    if connection.env.len() > 64 {
+        return Err(invalid("too many environment variables"));
+    }
+    for (key, value) in &connection.env {
+        if !valid_env_name(key) || value.len() > 4096 || value.contains('\0') {
+            return Err(invalid("invalid environment variable"));
+        }
+    }
+    let secret_var = connection.secret_env_var.trim();
+    if !secret_var.is_empty() && !valid_env_name(secret_var) {
+        return Err(invalid("invalid secret environment variable name"));
+    }
+    if connection.headers.len() > 32 {
+        return Err(invalid("too many custom HTTP headers"));
+    }
+    for (key, value) in &connection.headers {
+        if !valid_custom_header(key) || value.len() > 4096 || HeaderValue::from_str(value).is_err()
+        {
+            return Err(invalid("invalid custom HTTP header"));
+        }
+    }
+    let auth_header = connection.auth_header.trim();
+    if !auth_header.is_empty() && !valid_custom_header(auth_header) {
+        return Err(invalid("invalid authentication header name"));
+    }
+    Ok(())
+}
+
+type PoolEntries = HashMap<String, (i64, Arc<Mcp>)>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Pool {
+    entries: Arc<Mutex<PoolEntries>>,
+}
+
+impl Pool {
+    pub(crate) async fn get_or_open(
+        &self,
+        connection: Connection,
+        models: &Models,
+        lifetime: &CancellationToken,
+    ) -> Result<Arc<Mcp>> {
+        {
+            let guard = self.entries.lock().await;
+            if let Some((revision, peer)) = guard.get(&connection.id)
+                && *revision == connection.revision
+            {
+                return Ok(peer.clone());
+            }
+        }
+        let opened = Arc::new(Mcp::open(connection.clone(), models, lifetime).await?);
+        let mut guard = self.entries.lock().await;
+        guard.insert(connection.id, (connection.revision, opened.clone()));
+        Ok(opened)
+    }
+
+    pub(crate) async fn evict(&self, id: &str) {
+        self.entries.lock().await.remove(id);
+    }
+
+    pub(crate) async fn clear(&self) {
+        self.entries.lock().await.clear();
+    }
+}
+
 pub(crate) struct Mcp {
     pub connection: Connection,
     pub service: RunningService<RoleClient, ()>,
@@ -54,11 +149,30 @@ impl Mcp {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         ensure!(connection.enabled, "MCP connection disabled");
+        validate_fields(&connection)?;
         let (service, child) = tokio::time::timeout(Duration::from_secs(20), async {
             match connection.kind.as_known() {
                 Some(ProviderKind::McpStdio) => {
-                    let (child, input, output) =
-                        crate::process::spawn(&connection.command, &connection.args)?;
+                    let mut extra_env: Vec<(String, String)> = connection
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let secret_var = connection.secret_env_var.trim();
+                    if !secret_var.is_empty()
+                        && let Some(secret) = models.credential(&connection).await?
+                    {
+                        extra_env.retain(|(k, _)| k != secret_var);
+                        extra_env.push((secret_var.to_owned(), secret));
+                    }
+                    let cwd = (!connection.cwd.trim().is_empty())
+                        .then(|| Path::new(connection.cwd.trim()));
+                    let (child, input, output) = crate::process::spawn_with(
+                        &connection.command,
+                        &connection.args,
+                        cwd,
+                        &extra_env,
+                    )?;
                     let service =
                         ().serve_with_ct(
                             AsyncRwTransport::new(output, input),
@@ -70,16 +184,32 @@ impl Mcp {
                 Some(ProviderKind::McpHttp) => {
                     check_endpoint(&connection.endpoint)?;
                     let credential = models.credential(&connection).await?;
-                    let config =
+                    let mut default_headers = HeaderMap::new();
+                    for (name, value) in &connection.headers {
+                        default_headers.insert(
+                            HeaderName::from_bytes(name.as_bytes())?,
+                            HeaderValue::from_str(value)?,
+                        );
+                    }
+                    let mut config =
                         StreamableHttpClientTransportConfig::with_uri(connection.endpoint.as_str());
-                    let config = if let Some(secret) = credential {
-                        config.auth_header(secret)
-                    } else {
-                        config
-                    };
+                    if let Some(secret) = credential {
+                        let auth_header = connection.auth_header.trim();
+                        if !auth_header.is_empty()
+                            && !auth_header.eq_ignore_ascii_case("authorization")
+                        {
+                            let mut value = HeaderValue::from_str(&secret)?;
+                            value.set_sensitive(true);
+                            default_headers
+                                .insert(HeaderName::from_bytes(auth_header.as_bytes())?, value);
+                        } else {
+                            config = config.auth_header(secret);
+                        }
+                    }
                     let http = reqwest::Client::builder()
                         .redirect(reqwest::redirect::Policy::none())
                         .no_proxy()
+                        .default_headers(default_headers)
                         .timeout(Duration::from_secs(60))
                         .build()?;
                     let transport = StreamableHttpClientTransport::with_client(http, config);

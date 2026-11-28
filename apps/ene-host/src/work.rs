@@ -371,22 +371,24 @@ impl WorkCommands for Actor {
     }
 
     fn tick_work(&mut self) {
-        let mut notices = Vec::new();
+        let mut reports = Vec::new();
         for work in self.work.values_mut() {
             if work.active.is_some()
                 && !work.warned
                 && work.last_activity.elapsed() >= Duration::from_secs(120)
             {
                 work.warned = true;
-                notices.push(w::Notice {
-                    companion_id: work.session.companion_id.clone(),
-                    text: "作業からしばらく報告がありません。".into(),
-                    ..Default::default()
-                });
+                reports.push((
+                    work.session.companion_id.clone(),
+                    format!(
+                        "[Work status] Session {} has not reported progress for over 2 minutes.",
+                        work.session.id
+                    ),
+                ));
             }
         }
-        for notice in notices {
-            self.emit(Payload::Notice(Box::new(notice)));
+        for (companion, message) in reports {
+            self.report(companion, message);
         }
     }
 }

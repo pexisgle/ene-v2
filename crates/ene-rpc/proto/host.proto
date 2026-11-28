@@ -232,6 +232,11 @@ message Connection {
   string options_json = 14;
   McpToolScope mcp_tools = 15;
   string adapter = 16;
+  string cwd = 17;
+  map<string, string> env = 18;
+  string secret_env_var = 19;
+  map<string, string> headers = 20;
+  string auth_header = 21;
 }
 message McpToolScope {
   bool all = 1;
@@ -293,6 +298,10 @@ message Rule {
   string receiver = 3;
   string effect = 4;
   bool allow = 5;
+}
+message RuleChange {
+  Mutation mutation = 1;
+  Rule rule = 2;
 }
 message AuditQuery {
   uint64 before = 1;
@@ -495,6 +504,7 @@ service SettingsService {
   rpc McpTools(Id) returns (ModelList);
   rpc Probe(ProbeRequest) returns (Empty);
   rpc PutPolicy(PolicyChange) returns (Policy);
+  rpc PutRule(RuleChange) returns (Rule);
   rpc DeleteRule(DeleteRequest) returns (Empty);
   rpc AuditHistory(AuditQuery) returns (Audit);
   rpc Answer(ApprovalAnswer) returns (Empty);

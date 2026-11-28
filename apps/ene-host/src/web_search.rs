@@ -144,6 +144,40 @@ pub(crate) async fn invoke(
     Ok(parse_hits(adapter, &connection.name, &body, limit).to_string())
 }
 
+pub(crate) async fn probe(
+    models: &crate::model::Models,
+    connection: &Connection,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let adapter = Adapter::parse(&connection.adapter)?;
+    let endpoint = crate::model::check_endpoint(&connection.endpoint)?;
+    let key = if adapter.requires_key() {
+        let key = models.credential(connection).await?;
+        if key.as_deref().is_none_or(str::is_empty) {
+            return Err(crate::error::ApiError(
+                connectrpc::ErrorCode::Unauthenticated,
+                "search credential missing",
+            )
+            .into());
+        }
+        key
+    } else {
+        None
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(denied("probe cancelled")),
+        () = wait_for_slot(adapter, &endpoint) => {}
+    }
+    let bytes = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(denied("probe cancelled")),
+        result = fetch(&models.http, adapter, endpoint, "ene", 1, key.as_deref()) => result?,
+    };
+    let _: Value = serde_json::from_slice(&bytes)?;
+    Ok(())
+}
+
 async fn fetch(
     client: &reqwest::Client,
     adapter: Adapter,

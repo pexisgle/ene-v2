@@ -10,6 +10,10 @@ use ::windows::Win32::{
             DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             SetThreadDpiAwarenessContext,
         },
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+            VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+        },
         WindowsAndMessaging::{
             GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow,
             GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
@@ -75,25 +79,41 @@ pub(crate) fn unlocked() -> Result<()> {
     Ok(())
 }
 
+fn ensure_not_self_window(hwnd: HWND) -> Result<()> {
+    if hwnd.is_invalid() {
+        return Ok(());
+    }
+    let mut pid = 0;
+    // SAFETY: Windows validates HWND values and writes to the live pid output buffer.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    ensure!(pid != std::process::id(), "cannot automate Ene itself");
+    if let Some(process) = crate::sensor::process_name(pid) {
+        ensure!(
+            !process.eq_ignore_ascii_case("ene-avatar.exe"),
+            "cannot automate Ene itself"
+        );
+    }
+    Ok(())
+}
+
 pub fn foreground_monitor() -> Result<ForegroundMonitor> {
     unlocked()?;
-    // SAFETY: all pointers are HWND values issued by Windows or live output buffers.
-    let (window, info, pid) = unsafe {
-        let window = GetForegroundWindow();
-        ensure!(!window.is_invalid(), "no focused application");
-        let display = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        ensure!(
-            !display.is_invalid() && GetMonitorInfoW(display, &mut info).as_bool(),
-            "foreground monitor unavailable"
-        );
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        (window, info, pid)
+    // SAFETY: queries the current foreground HWND from Windows.
+    let window = unsafe { GetForegroundWindow() };
+    ensure!(!window.is_invalid(), "no focused application");
+    // SAFETY: `window` is a valid HWND returned by GetForegroundWindow.
+    let display = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
     };
+    // SAFETY: `display` is an HMONITOR and `info` is a live MONITORINFO with cbSize set.
+    let got_info =
+        !display.is_invalid() && unsafe { GetMonitorInfoW(display, &mut info) }.as_bool();
+    ensure!(got_info, "foreground monitor unavailable");
+    let mut pid = 0;
+    // SAFETY: `window` is a valid HWND and `pid` is a live output buffer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     let process = crate::sensor::process_name(pid).context("focused application is unavailable")?;
     ensure!(
         pid != std::process::id() && !process.eq_ignore_ascii_case("ene-avatar.exe"),
@@ -110,13 +130,55 @@ pub fn foreground_monitor() -> Result<ForegroundMonitor> {
 }
 
 pub fn check_target(point: Option<(i32, i32)>, focus: u64) -> Result<()> {
+    let held = [
+        VK_SHIFT,
+        VK_CONTROL,
+        VK_MENU,
+        VK_LWIN,
+        VK_RWIN,
+        VK_LBUTTON,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+    ]
+    .into_iter()
+    .any(|key| {
+        // SAFETY: reads the async state of a virtual-key code; takes and returns an integer.
+        let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
+        state < 0
+    });
+    ensure!(
+        !held,
+        "a modifier key or mouse button is currently held by the user"
+    );
+    let expected = HWND(focus as usize as *mut _);
+    // SAFETY: Windows validates HWND values.
+    let thread = unsafe { GetWindowThreadProcessId(expected, None) };
+    ensure!(thread != 0, "target window thread unavailable");
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `gui` is live and initialized with its cbSize.
+    let gui_ok = unsafe { GetGUIThreadInfo(thread, &mut gui) };
+    gui_ok.context("target GUI thread unavailable")?;
+    ensure!(
+        gui.hwndActive == expected && gui.hwndCapture.is_invalid(),
+        "desktop focus or pointer capture changed before input"
+    );
+    ensure_not_self_window(gui.hwndMenuOwner)?;
+    ensure_not_self_window(gui.hwndFocus)?;
     if let Some((x, y)) = point {
-        // SAFETY: WindowFromPoint issues the HWND read by GetAncestor.
-        let window = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        // SAFETY: maps screen coordinates to the window under them.
+        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+        // SAFETY: Windows validates HWND values.
+        let window = unsafe { GetAncestor(hit, GA_ROOT) };
         ensure!(
-            window == HWND(focus as usize as *mut _),
+            window == expected,
             "pointer target is outside the captured application"
         );
+        ensure_not_self_window(hit)?;
     }
     Ok(())
 }
@@ -136,13 +198,12 @@ pub fn set_non_activating(handle: NonZeroIsize) {
     if pid != std::process::id() {
         return;
     }
-    // SAFETY: HWND denotes a window in this process. Both functions use only its extended style.
-    unsafe {
-        let flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let needed = flags | WS_EX_NOACTIVATE.0;
-        if needed != flags {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, needed as isize);
-        }
+    // SAFETY: HWND denotes a window in this process.
+    let flags = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let needed = flags | WS_EX_NOACTIVATE.0;
+    if needed != flags {
+        // SAFETY: HWND denotes a window in this process and only WS_EX_NOACTIVATE is updated.
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, needed as isize) };
     }
 }
 
@@ -152,9 +213,11 @@ pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: Windows validates HWND values. GUITHREADINFO is live and initialized with its size.
-    unsafe {
-        let thread = GetWindowThreadProcessId(hwnd, None);
-        thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() && info.hwndCapture == hwnd
+    // SAFETY: Windows validates HWND values.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if thread == 0 {
+        return false;
     }
+    // SAFETY: GUITHREADINFO is live and initialized with its size.
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.hwndCapture == hwnd
 }

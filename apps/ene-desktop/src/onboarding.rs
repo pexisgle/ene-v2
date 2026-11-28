@@ -1,6 +1,10 @@
 use crate::{
     network::{Action, id},
-    window::{MILK, PETAL, Window, value},
+    ui::{
+        icons::{Icon, icon},
+        theme::Theme,
+    },
+    window::{Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
 use gpui::base::Disableable as _;
@@ -9,14 +13,16 @@ use gpui::component::{
     input::{Input, InputState},
 };
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _,
-    Window as GpuiWindow, div, prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div,
+    prelude::FluentBuilder as _, px,
 };
 
 pub(crate) struct Onboarding {
     endpoint: Entity<InputState>,
     secret: Entity<InputState>,
     model: Entity<InputState>,
+    filter: Entity<InputState>,
     connection_id: String,
     busy: bool,
     preset: crate::provider_choices::Preset,
@@ -24,20 +30,25 @@ pub(crate) struct Onboarding {
 
 impl Onboarding {
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
+        let preset = crate::provider_choices::CHAT[0];
+        let endpoint = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.example.org/v1")
+                .default_value(preset.endpoint)
+        });
         Self {
-            endpoint: cx
-                .new(|cx| InputState::new(window, cx).placeholder("https://api.example.org/v1")),
+            endpoint,
             secret: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("API キー（必要な場合）")
+                    .placeholder("API キー（ローカル接続時は空欄可）")
                     .masked(true)
             }),
-            model: cx.new(|cx| InputState::new(window, cx).placeholder("モデル ID")),
+            model: cx
+                .new(|cx| InputState::new(window, cx).placeholder("モデル ID を入力または選択")),
+            filter: cx.new(|cx| InputState::new(window, cx).placeholder("モデルを絞り込み…")),
             connection_id: id(),
             busy: false,
-            preset: *crate::provider_choices::CHAT
-                .last()
-                .expect("custom provider preset"),
+            preset,
         }
     }
 
@@ -63,6 +74,7 @@ impl Onboarding {
         companion: &w::Companion,
         cx: &Context<Window>,
     ) -> impl IntoElement {
+        let theme = Theme::strawberry_milk();
         let selected = settings
             .connections
             .iter()
@@ -97,6 +109,7 @@ impl Onboarding {
         let busy = self.busy;
         let connection_id = self.connection_id.clone();
         let preset = self.preset;
+        let signup_url = preset.signup_url;
         let form = div()
             .flex()
             .flex_col()
@@ -109,24 +122,46 @@ impl Onboarding {
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
                     .child("対話・作業・安全判定の文脈が、登録した接続先に送信されます。"),
             )
             .when(selected.is_none(), |form| {
-                form.child(div().flex().flex_wrap().gap_2().children(
-                    crate::provider_choices::CHAT.iter().copied().map(|preset| {
-                        Button::new(preset.label)
-                            .label(preset.label)
-                            .when(self.preset.label == preset.label, Button::primary)
+                form.child(div().flex().flex_wrap().gap_1().children(
+                    crate::provider_choices::CHAT.iter().copied().map(|item| {
+                        Button::new(format!("onboard-preset-{}", item.label))
+                            .label(item.label)
+                            .when(self.preset.label == item.label, Button::primary)
                             .on_click(cx.listener(move |owner, _, window, cx| {
-                                owner.setup_preset(preset, window, cx)
+                                owner.setup_preset(item, window, cx)
                             }))
                     }),
                 ))
                 .child(Input::new(&endpoint))
+                .when(!signup_url.is_empty(), |form| {
+                    form.child(
+                        div().flex().items_center().justify_between().child(
+                            Button::new("onboard-signup")
+                                .label(format!("{} の API キーを取得", preset.label))
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(signup_url);
+                                }),
+                        ),
+                    )
+                })
             })
             .when_some(selected.as_ref(), |form, connection| {
-                form.child(div().text_sm().child(connection.endpoint.clone()))
+                form.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.bg_blush)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .child(format!("{} · {}", connection.name, connection.endpoint)),
+                )
             })
             .child(Input::new(&secret))
             .child(
@@ -134,10 +169,11 @@ impl Onboarding {
                     .label(if busy {
                         "処理中…"
                     } else if selected.is_some() {
-                        "認証情報を保存してモデルを取得"
+                        "認証情報を更新してモデル一覧を再取得"
                     } else {
-                        "接続を保存"
+                        "接続を保存してモデルを取得"
                     })
+                    .primary()
                     .disabled(busy)
                     .on_click(cx.listener({
                         let selected = selected.clone();
@@ -167,38 +203,73 @@ impl Onboarding {
                         }
                     })),
             );
-        let items = models.iter().take(8).cloned().map(|model| {
+        let query = value(&self.filter, cx).to_ascii_lowercase();
+        let matched: Vec<String> = models
+            .iter()
+            .filter(|id| query.is_empty() || id.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        let total_matched = matched.len();
+        let selected_model = value(&self.model, cx);
+        let items = matched.into_iter().take(40).map(|model_id| {
             let input = self.model.clone();
-            Button::new(format!("setup-choice-{model}"))
-                .label(model.clone())
+            let active = selected_model == model_id;
+            Button::new(format!("setup-choice-{model_id}"))
+                .label(model_id.clone())
+                .when(active, Button::primary)
                 .on_click(cx.listener(move |_, _, window, cx| {
-                    input.update(cx, |input, cx| input.set_value(model.clone(), window, cx));
+                    input.update(cx, |input, cx| {
+                        input.set_value(model_id.clone(), window, cx)
+                    });
                 }))
         });
         let model = self.model.clone();
         let companion = companion.clone();
         div()
+            .id("onboarding-scroll")
             .p_4()
             .flex()
             .flex_col()
             .gap_3()
             .min_h_0()
             .flex_1()
+            .overflow_y_scroll()
             .child(
                 div()
                     .p_4()
                     .rounded_xl()
                     .border_1()
-                    .border_color(rgb(PETAL))
-                    .bg(rgb(MILK))
+                    .border_color(theme.border)
+                    .bg(theme.bg_surface)
                     .flex()
                     .flex_col()
                     .gap_4()
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("初回セットアップ"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(Icon::Sparkles, 18., theme.accent))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .child("初回セットアップ"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("onboard-open-settings")
+                                    .label("詳細設定")
+                                    .on_click(cx.listener(|owner, _, _, cx| {
+                                        owner.open_settings(cx);
+                                    })),
+                            ),
                     )
                     .child(form)
                     .when_some(selected, |view, selected| {
@@ -208,15 +279,58 @@ impl Onboarding {
                                 .flex_col()
                                 .gap_2()
                                 .border_t_1()
-                                .border_color(rgb(PETAL))
+                                .border_color(theme.border)
                                 .pt_3()
                                 .child(
                                     div()
-                                        .text_base()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child("2. 最初に使うモデルを選択"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .child("2. 最初に使うモデルを選択"),
+                                        )
+                                        .when(!models.is_empty(), |row| {
+                                            row.child(
+                                                div().text_xs().text_color(theme.ink_muted).child(
+                                                    format!(
+                                                        "{total_matched} / {} 件",
+                                                        models.len()
+                                                    ),
+                                                ),
+                                            )
+                                        }),
                                 )
-                                .child(div().flex().gap_2().flex_wrap().children(items))
+                                .when(!models.is_empty(), |section| {
+                                    section
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(icon(Icon::Search, 14., theme.ink_muted))
+                                                .child(
+                                                    div().flex_1().child(Input::new(&self.filter)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("onboard-models-list")
+                                                .max_h(px(148.0))
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .gap_1()
+                                                .flex_wrap()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(theme.bg_blush)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .children(items),
+                                        )
+                                })
                                 .child(Input::new(&model))
                                 .child(
                                     Button::new("setup-apply")
@@ -245,7 +359,6 @@ impl Onboarding {
                         )
                     }),
             )
-            .max_w(px(640.0))
     }
 
     pub(crate) fn started(&mut self) {

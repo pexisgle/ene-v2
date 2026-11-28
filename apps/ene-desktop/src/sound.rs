@@ -105,6 +105,10 @@ impl Playback {
     pub(crate) fn rms(&self) -> f32 {
         f32::from_bits(self.amplitude.load(Ordering::Relaxed))
     }
+
+    pub(crate) fn amplitude(&self) -> Arc<AtomicU32> {
+        self.amplitude.clone()
+    }
 }
 
 fn output<T: SizedSample + FromSample<f32>>(
@@ -157,6 +161,7 @@ pub(crate) struct Capture {
     pub held: Signal,
     pub automatic: Signal,
     pub diagnostic: Signal,
+    cancelled: Signal,
     meter: Arc<AtomicU32>,
     segments: Arc<Mutex<VecDeque<Segment>>>,
 }
@@ -174,12 +179,14 @@ pub(crate) enum Segment {
 
 struct Recorder {
     pcm: Vec<u8>,
+    pre_roll: VecDeque<u8>,
     quiet: usize,
+    onset: usize,
     diagnostic: bool,
 }
 
 impl Capture {
-    pub(crate) fn open() -> Result<Self> {
+    pub(crate) fn open(far_amplitude: Arc<AtomicU32>) -> Result<Self> {
         let device = cpal::default_host()
             .default_input_device()
             .context("no microphone")?;
@@ -189,13 +196,16 @@ impl Capture {
         let automatic = Arc::new(AtomicBool::new(false));
         let segments = Arc::new(Mutex::new(VecDeque::new()));
         let diagnostic = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let meter = Arc::new(AtomicU32::new(0));
         let make = CaptureSignals {
             held: held.clone(),
             automatic: automatic.clone(),
-            segments: segments.clone(),
             diagnostic: diagnostic.clone(),
+            cancelled: cancelled.clone(),
+            far_amplitude,
             meter: meter.clone(),
+            segments: segments.clone(),
         };
         let stream = match format.sample_format() {
             SampleFormat::F32 => input::<f32>(&device, &config, make),
@@ -209,9 +219,15 @@ impl Capture {
             held,
             automatic,
             diagnostic,
+            cancelled,
             meter,
             segments,
         })
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.held.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn level(&self) -> u32 {
@@ -230,6 +246,8 @@ struct CaptureSignals {
     held: Signal,
     automatic: Signal,
     diagnostic: Signal,
+    cancelled: Signal,
+    far_amplitude: Arc<AtomicU32>,
     meter: Arc<AtomicU32>,
     segments: Arc<Mutex<VecDeque<Segment>>>,
 }
@@ -246,65 +264,99 @@ where
         held,
         automatic,
         diagnostic,
+        cancelled,
+        far_amplitude,
         meter,
         segments,
     } = signals;
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
+    let pre_roll_cap = rate as usize; // 500 ms of mono 16-bit PCM (2 bytes/sample)
     let mut recorder = Recorder {
         pcm: Vec::new(),
+        pre_roll: VecDeque::with_capacity(pre_roll_cap),
         quiet: 0,
+        onset: 0,
         diagnostic: false,
     };
     device.build_input_stream(
         *config,
         move |buffer: &[T], _| {
+            if cancelled.swap(false, Ordering::Relaxed) {
+                recorder.pcm.clear();
+                recorder.pre_roll.clear();
+                recorder.quiet = 0;
+                recorder.onset = 0;
+                return;
+            }
             let frames = buffer.chunks_exact(channels);
-            let level = frames
-                .clone()
-                .take(1024)
-                .map(|frame| frame[0].to_sample::<f32>().abs())
-                .sum::<f32>()
-                / frames.len().clamp(1, 1024) as f32;
+            let frame_count = frames.len().max(1);
+            let mut sum_sq = 0.0_f32;
+            let mut chunk_pcm = Vec::with_capacity(frame_count * 2);
+            for frame in frames {
+                let sample = frame
+                    .iter()
+                    .map(|sample| (*sample).to_sample::<f32>())
+                    .sum::<f32>()
+                    / channels as f32;
+                sum_sq += sample * sample;
+                chunk_pcm
+                    .extend(((sample * 32767.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+            }
+            let near_rms = (sum_sq / frame_count as f32).sqrt();
             meter.store(
-                (level.clamp(0., 1.) * 100.).round() as u32,
+                (near_rms.clamp(0., 1.) * 100.).round() as u32,
                 Ordering::Relaxed,
             );
-            let voice = level > 0.015;
+            let far_rms = f32::from_bits(far_amplitude.load(Ordering::Relaxed)) / 5.0;
+            let voice = if far_rms > 0.008 {
+                // Far-end playback active: require strong near-end barge-in to avoid TTS self-interruption.
+                near_rms > far_rms * 1.8 && near_rms > 0.06
+            } else {
+                near_rms > 0.015
+            };
             let auto = automatic.load(Ordering::Relaxed);
             let manual = held.load(Ordering::Relaxed);
             if !manual && !auto && recorder.pcm.is_empty() {
+                recorder.onset = 0;
+                recorder.pre_roll.clear();
                 return;
             }
             if voice {
                 recorder.quiet = 0;
+                recorder.onset = recorder.onset.saturating_add(1);
             } else {
-                recorder.quiet += frames.len();
+                recorder.quiet += frame_count;
+                if recorder.pcm.is_empty() {
+                    recorder.onset = 0;
+                }
             }
-            let recording = manual
-                || (auto
-                    && (voice || (!recorder.pcm.is_empty() && recorder.quiet < rate as usize / 2)));
+            let auto_active = if recorder.pcm.is_empty() {
+                auto && voice && recorder.onset >= 3
+            } else {
+                auto && (voice || recorder.quiet < rate as usize / 2)
+            };
+            let recording = manual || auto_active;
             if recording && recorder.pcm.len() < 3 * 1024 * 1024 {
-                if recorder.pcm.is_empty()
-                    && let Ok(mut queue) = segments.lock()
-                {
-                    recorder.diagnostic = diagnostic.load(Ordering::Relaxed);
-                    queue.push_back(Segment::Start {
-                        diagnostic: recorder.diagnostic,
-                    });
+                if recorder.pcm.is_empty() {
+                    if let Ok(mut queue) = segments.lock() {
+                        recorder.diagnostic = diagnostic.load(Ordering::Relaxed);
+                        queue.push_back(Segment::Start {
+                            diagnostic: recorder.diagnostic,
+                        });
+                    }
+                    if !manual && !recorder.pre_roll.is_empty() {
+                        let (a, b) = recorder.pre_roll.as_slices();
+                        recorder.pcm.extend_from_slice(a);
+                        recorder.pcm.extend_from_slice(b);
+                        recorder.pre_roll.clear();
+                    }
                 }
-                for frame in frames {
-                    let sample = frame
-                        .iter()
-                        .map(|sample| (*sample).to_sample::<f32>())
-                        .sum::<f32>()
-                        / channels as f32;
-                    recorder
-                        .pcm
-                        .extend(((sample * 32767.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes());
-                }
+                recorder.pcm.extend_from_slice(&chunk_pcm);
             } else if !recorder.pcm.is_empty() {
                 let pcm = std::mem::take(&mut recorder.pcm);
+                recorder.onset = 0;
+                recorder.quiet = 0;
                 if pcm.len() >= rate as usize / 5
                     && let Ok(mut queue) = segments.lock()
                 {
@@ -316,6 +368,12 @@ where
                         rate,
                         diagnostic: recorder.diagnostic,
                     });
+                }
+            } else if auto {
+                recorder.pre_roll.extend(&chunk_pcm);
+                if recorder.pre_roll.len() > pre_roll_cap {
+                    let excess = recorder.pre_roll.len() - pre_roll_cap;
+                    recorder.pre_roll.drain(..excess);
                 }
             }
         },

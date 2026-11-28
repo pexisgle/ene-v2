@@ -10,6 +10,7 @@ pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
         ("schedule", "Create, list or delete once-only and cron schedules", json!({"action":{"enum":["create","list","delete"]},"id":{"type":"string"},"instruction":{"type":"string"},"at":{"type":"string"},"cron":{"type":"string"},"zone":{"type":"string"}})),
         ("memory", "Search, remember, correct, forget, share or erase memories", json!({"action":{"enum":["search","remember","correct","forget","share","erase"]},"id":{"type":"string"},"revision":{"type":"integer"},"text":{"type":"string"},"importance":{"type":"integer","minimum":0,"maximum":10},"shared":{"type":"boolean"}})),
         ("policy", "List pending cards or resolve a directly stated approval. Include exact words from the latest user input.", json!({"action":{"enum":["list","allow","deny","add_text"]},"id":{"type":"string"},"quote":{"type":"string"},"text":{"type":"string"}})),
+        ("skill", "List reusable skills, read one, or record a proven procedure", json!({"action":{"enum":["list","get","save"]},"name":{"type":"string"},"summary":{"type":"string"},"body":{"type":"string"}})),
         ("body", "Request a gesture or expression for this companion", json!({"capability":{"enum":["body.motion","body.expression"]},"name":{"type":"string"}})),
     ].into_iter().filter(|(name, _, _)| {
         match trigger {
@@ -153,6 +154,10 @@ pub(super) async fn execute_tool(
                     )?)
                 }
                 "policy" => crate::approval::policy_tool(actor, &dialogue, &input).await,
+                "skill" => {
+                    use crate::skills::SkillCommands as _;
+                    actor.skill(&dialogue.companion, &input).await
+                }
                 "body" => {
                     actor
                         .gesture(&dialogue.companion, text("capability"), text("name"))

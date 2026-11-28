@@ -16,21 +16,36 @@ impl Drop for Child {
     }
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub(crate) fn spawn(executable: &str, args: &[String]) -> Result<(Child, ChildStdin, ChildStdout)> {
+    spawn_with(executable, args, None, &[])
+}
+
+pub(crate) fn spawn_with(
+    executable: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    extra_env: &[(String, String)],
+) -> Result<(Child, ChildStdin, ChildStdout)> {
     let mut command = rmcp::transport::which_command(executable)?;
     command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = launch(command)?;
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = launch(command, extra_env)?;
     let inner = child.0.as_mut().context("child missing")?.inner_mut();
     let input = inner.stdin().take().context("child stdin missing")?;
     let output = inner.stdout().take().context("child stdout missing")?;
     Ok((child, input, output))
 }
 
-fn launch(mut command: tokio::process::Command) -> Result<Child> {
+fn launch(mut command: tokio::process::Command, extra_env: &[(String, String)]) -> Result<Child> {
     command.env_clear();
     for name in [
         "PATH",
@@ -46,11 +61,17 @@ fn launch(mut command: tokio::process::Command) -> Result<Child> {
             command.env(name, value);
         }
     }
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
     let mut command = CommandWrap::from(command);
     #[cfg(unix)]
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
     #[cfg(windows)]
-    command.wrap(process_wrap::tokio::JobObject);
+    {
+        command.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
+        command.wrap(process_wrap::tokio::JobObject);
+    }
     command.wrap(process_wrap::tokio::KillOnDrop);
     Ok(Child(Some(command.spawn()?)))
 }
@@ -68,7 +89,7 @@ pub(crate) async fn run_task(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = launch(command)?;
+    let mut child = launch(command, &[])?;
     let inner = child.0.as_mut().context("child missing")?;
     let stdout = inner
         .inner_mut()

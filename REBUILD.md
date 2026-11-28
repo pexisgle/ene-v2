@@ -7,21 +7,24 @@
 | パッケージ | 責務 | 主な依存 |
 | --- | --- | --- |
 | `ene-core` | 承認境界、人格と心、記憶の順位、文脈の組み立て、アバター IPC | serde、serde_json_canonicalizer、sha2、jiff |
+| `ene-domain` | 共有識別子、Google Agent Platform 定数、ドメイン検証 | serde、thiserror |
 | `ene-rpc` | 共通のワイヤー型と Connect クライアント | buffa、connectrpc、Buf |
-| `ene-plugin` | Wasm のマニフェスト、ゲスト SDK、ホストと端末が使う制限付きランタイム | serde、Extism、Extism PDK、ACP スキーマ |
-| `ene-host` | 単一状態所有者、HTTP、DB、プロバイダー、手・目・音声 | Tokio、Axum、SQLx、Rig、rmcp、process-wrap、private-fs、OS キーチェーン |
-| `ene-desktop` | 対話、設定、承認、音声、知覚、端末操作 | GPUI Kit、CPAL、Enigo、OS 知覚アダプター |
+| `ene-plugin` | Wasm のマニフェスト、ゲスト SDK | serde、Extism PDK、ACP スキーマ |
+| `ene-plugin-runtime` | ホストと端末で共有する制限付き Wasm ランタイム | Extism、serde、sha2 |
+| `ene-platform-os` | 画面取得・入力と OS ウィンドウガードの FFI 境界 | windows / x11rb / enigo |
+| `ene-host` | 単一状態所有者、HTTP、DB、プロバイダー、検索・音声・手・目 | Tokio、Axum、SQLx、Rig、rmcp、process-wrap、private-fs、OS キーチェーン |
+| `ene-desktop` | 対話、設定、承認、音声、知覚、端末操作 | GPUI Kit、CPAL、ene-platform-os、ene-plugin-runtime |
 | `ene-avatar` / `ene-vrm` | アバター IPC、透過描画、VRM/VRMA | Bevy、既存 `ene-vrm` |
 
-`ene-domain`、`ene-policy`、`ene-mind`、`ene-avatar-ipc` は必要な部分を `ene-core` へ統合する。LLM をベンダー別に分岐する層、五社の検索アダプター、組み込み VOICEVOX、npx ブートストラップ、デスクトップ作業シェル、旧クライアント reducer と多段 DTO、旧ストアの手書き行変換、ECS ブリッジとアーキテクチャのラチェットは削除する。資格情報はホスト側へ、OS 知覚と音声デバイスはデスクトップ側へ統合する。
+旧 `ene-policy`・`ene-mind`・`ene-avatar-ipc` は `ene-core` へ統合し、旧クライアント reducer と多段 DTO、旧ストアの手書き行変換、ECS 実行基盤は削除する。5 社の検索アダプター、ローカル VOICEVOX 自動起動、ヘッドレス資格情報保管、アーキテクチャのラチェット、端末 Wasm 拡張とワークスペースツールは新しい単一イベントループ構成の上で維持・簡素化する。
 
 ## 通信契約
 
-`host.proto` には六つのサービスを置く。Host はスナップショット、順序付き購読、キャラクターと記憶。Chat は受付、停止、履歴。Settings はプロバイダー、ポリシー、承認、プラグイン。Work はセッションと実行ターン。Voice は入出力ストリーム。Client は登録、アクティブ端末、知覚、端末能力の配送。アプリとデスクトップは生成型を直接使う。設定には比較更新用の版、変更要求には再送キーを持たせる。通知は起動世代と単調増加カーソルで順序づけ、再接続時はスナップショットで復元する。API エラーへの変換は RPC 境界に集約する。
+`host.proto` には六つのサービスを置く。Host はスナップショット、カーソル付き順序購読、キャラクターと記憶。Chat は受付、停止、履歴。Settings はプロバイダー、ポリシー、ルール登録/削除、承認、プラグイン。Work はセッションと実行ターン。Voice は入出力ストリーム。Client は登録、アクティブ端末、知覚、端末能力の配送。アプリとデスクトップは生成型を直接使う。設定には比較更新用の版、変更要求には再送キーを持たせる。通知は起動世代と単調増加カーソルで順序づけ、再接続時は範囲内なら差分再生、範囲外ならスナップショットで復元する。API エラーへの変換は RPC 境界に集約する。
 
 ## 保存と実行
 
-SQLite は WAL と外部キーを有効にし、初期スキーマを `sqlx::migrate!` で導入する。版付きの `records` にキャラクター、コンパニオン、接続、心、ポリシー、承認ルール、プラグインと作業セッションを格納する。記憶と FTS5 trigram 索引、スキル、スケジュール、判定履歴、受付、資格情報のスロット索引、要約チェックポイントは専用テーブルを使う。保留中の承認は送信先の識別子、操作区分、正規化引数とそのダイジェスト、実行ターンと端末世代へ束縛し、プロセス内で一度だけ消費する。受付キーを保存するときは資格情報を含めない。秘密は OS キーチェーンか明示選択した保護されたヘッドレス用保管先へ分ける。
+SQLite は WAL と外部キーを有効にし、初期スキーマを `sqlx::migrate!` で導入する。版付きの `records` にキャラクター、コンパニオン、接続、心、ポリシー、承認ルール、プラグインと作業セッションを格納する。記憶と FTS5 trigram 索引、永続化した埋め込みベクトル、スキル、スケジュール、判定履歴、受付、資格情報のスロット索引、要約チェックポイントは専用テーブルを使う。保留中の承認は送信先の識別子、操作区分、正規化引数とそのダイジェスト、実行ターンと端末世代へ束縛し、プロセス内で一度だけ消費する。受付キーを保存するときは資格情報を含めない。秘密は OS キーチェーンか明示選択した保護されたヘッドレス用保管先（`ENE_HOST_HEADLESS_CREDENTIALS=1` / `ENE_HOST_CREDENTIAL_FILE` / `ENE_HOST_SESSION_CREDENTIALS=1`）へ分ける。
 
 会話はコンパニオン別の追記ログに本文、受付記録、要約チェックポイントを保存する。固定プレフィックス、要約と完全ターン、ターン内で固定した動的末尾、最新入力の順で Rig へ渡す。同一区間の記憶抽出と心の振り返りを一回の呼び出しで行い、SQLite の比較更新が成功した後に要約を公開する。想起は FTS5 とモデル・接続・次元・前処理版で分離した埋め込みキャッシュを順位統合する。
 

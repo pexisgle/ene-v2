@@ -31,6 +31,7 @@ run-desktop:
     cargo build --locked -p ene-avatar
     cargo run --locked -p ene-desktop
 
+[unix]
 run-avatar:
     cargo run --release --locked -p ene-avatar
 

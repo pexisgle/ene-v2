@@ -39,7 +39,14 @@ pub(super) async fn run_work(
     if search.is_some() {
         definitions.push(crate::web_search::definition()?);
     }
-    let tools = mcp_tools(connections, models, operation, &mut definitions).await?;
+    let tools = mcp_tools(
+        connections,
+        models,
+        &host.shutdown,
+        operation,
+        &mut definitions,
+    )
+    .await?;
     add_device_tools(host, &operation.companion, &mut definitions).await?;
     definitions.push(ToolDefinition::new(
         ToolName::new("progress")?,
@@ -86,6 +93,7 @@ pub(super) async fn run_work(
 async fn mcp_tools(
     connections: Vec<w::Connection>,
     models: &Models,
+    lifetime: &tokio_util::sync::CancellationToken,
     operation: &Operation,
     definitions: &mut Vec<ToolDefinition>,
 ) -> Result<BTreeMap<String, Tool>> {
@@ -105,18 +113,33 @@ async fn mcp_tools(
         })
         .take(12)
     {
-        let peer = tokio::select! {
+        let mut peer = tokio::select! {
             () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
-            peer = Mcp::open(connection, models, &operation.cancel) => match peer {
-                Ok(peer) => Arc::new(peer),
+            peer = models.mcp.get_or_open(connection.clone(), models, lifetime) => match peer {
+                Ok(peer) => peer,
                 Err(_) => continue,
             },
         };
-        let listed = tokio::select! {
+        let mut listed = tokio::select! {
             () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
             listed = tokio::time::timeout(Duration::from_secs(10), peer.service.list_all_tools()) => listed,
         };
+        if !matches!(listed, Ok(Ok(_))) {
+            models.mcp.evict(&connection.id).await;
+            peer = tokio::select! {
+                () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
+                peer = models.mcp.get_or_open(connection.clone(), models, lifetime) => match peer {
+                    Ok(peer) => peer,
+                    Err(_) => continue,
+                },
+            };
+            listed = tokio::select! {
+                () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
+                listed = tokio::time::timeout(Duration::from_secs(10), peer.service.list_all_tools()) => listed,
+            };
+        }
         let Ok(Ok(listed)) = listed else {
+            models.mcp.evict(&connection.id).await;
             continue;
         };
         let options: Value = if peer.connection.options_json.is_empty() {

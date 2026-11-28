@@ -33,13 +33,27 @@ impl Network {
                     name: (name != "neutral").then(|| name.to_owned()),
                 },
                 "body.motion" => {
-                    let file = match name {
-                        "nod" => "acknowledge",
-                        "wave" => "welcome-wave",
-                        "listen" => "listen-active",
-                        "bow" => "polite-bow",
+                    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
+                    let file = match normalized.as_str() {
                         "idle" => "idle-breath",
-                        "sit" => "perch-idle",
+                        "look-around" => "idle-look-around",
+                        "adjust-posture" => "guarded-idle",
+                        "nod" => "acknowledge",
+                        "tilt-head" => "task-think",
+                        "stretch" => "break-stretch",
+                        "wave" => "welcome-back",
+                        "bow" => "polite-bow",
+                        "goodbye" => "goodbye-wave",
+                        "peek" => "peek-curious",
+                        "surprised" => "tap-surprise",
+                        "shy" => "shy-fidget",
+                        "cheer" => "cheer-encourage",
+                        "sit" | "sit-idle" => "perch-idle",
+                        "sit-swing-legs" => "perch-kick",
+                        "sit-wave" => "perch-greet",
+                        "listen" => "listen-active",
+                        "explain" => "speak-explain",
+                        "shake-head" => "disagree",
                         other => other,
                     };
                     ensure!(
@@ -49,15 +63,24 @@ impl Network {
                                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
                         "invalid motion name"
                     );
-                    let path = self
-                        .assets
-                        .join("vrma")
-                        .join(format!("{file}.vrma"))
-                        .canonicalize()?;
+                    let looping = matches!(
+                        file,
+                        "idle-breath"
+                            | "idle-sway"
+                            | "idle-hands-behind"
+                            | "music-groove"
+                            | "perch-idle"
+                            | "perch-kick"
+                            | "drag-held"
+                    );
+                    let path = crate::renderer::normalize_path(
+                        &self.assets.join("vrma").join(format!("{file}.vrma")),
+                    )
+                    .context("motion asset not found")?;
                     Body::Motion {
                         character: command.companion_id.clone(),
-                        motion: Some(path.to_string_lossy().into_owned()),
-                        looping: false,
+                        motion: Some(path),
+                        looping,
                     }
                 }
                 capability => {

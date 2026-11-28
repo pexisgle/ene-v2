@@ -17,12 +17,16 @@ use serde::Deserialize;
 use std::{future::Future, time::Duration};
 
 const CANDIDATES: &[&str] = &[
+    "gemini-4-pro",
+    "gemini-4-flash",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.1-pro-preview",
+    "gemini-3.1-pro-preview-customtools",
     "gemini-3-flash-preview",
     "gemini-2.5-flash",
     "gemini-2.5-pro",
@@ -105,8 +109,8 @@ impl AgentPlatform {
                 .iter()
                 .map(|&model| self.verify_model(model))
                 .collect();
-            for (model, available) in futures_util::future::join_all(requests).await {
-                if available {
+            for result in futures_util::future::join_all(requests).await {
+                if let Some(model) = result? {
                     names.push(model.to_owned());
                 }
             }
@@ -116,8 +120,9 @@ impl AgentPlatform {
         }
         Ok(names)
     }
-    async fn verify_model(&self, model: &'static str) -> (&'static str, bool) {
-        let available = self
+
+    async fn verify_model(&self, model: &'static str) -> Result<Option<&'static str>> {
+        let Ok(response) = self
             .http
             .post(format!("{}/{model}:countTokens", self.publisher))
             .header("x-goog-api-key", self.key.clone())
@@ -125,8 +130,30 @@ impl AgentPlatform {
             .timeout(Duration::from_secs(4))
             .send()
             .await
-            .is_ok_and(|response| response.status().is_success());
-        (model, available)
+        else {
+            return Ok(None);
+        };
+        match response.status() {
+            http::StatusCode::UNAUTHORIZED => Err(crate::error::ApiError(
+                connectrpc::ErrorCode::Unauthenticated,
+                "provider rejected credentials",
+            )
+            .into()),
+            http::StatusCode::FORBIDDEN => Err(crate::error::ApiError(
+                connectrpc::ErrorCode::PermissionDenied,
+                "provider denied access",
+            )
+            .into()),
+            status if status.is_success() => {
+                let body: serde_json::Value = response.json().await.unwrap_or_default();
+                let valid = body
+                    .get("totalTokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some();
+                Ok(valid.then_some(model))
+            }
+            _ => Ok(None),
+        }
     }
 }
 

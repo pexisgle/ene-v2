@@ -106,20 +106,26 @@ impl VoiceCommands for Actor {
                     result = synthesize(&model, truncate(&sentence, 4096), voice.clone(), speed, &cancel) => result,
                 };
                 let Ok((pcm, rate)) = response else { return; };
-                if pcm.len() > 12 * 1024 * 1024 || !pcm.len().is_multiple_of(2)
-                    || rate_hint.is_some_and(|expected| expected != rate)
-                {
+                if pcm.len() > 12 * 1024 * 1024 || !pcm.len().is_multiple_of(2) || rate == 0 {
                     return;
                 }
-                rate_hint = Some(rate);
+                let target_rate = *rate_hint.get_or_insert(rate);
+                let pcm = if rate == target_rate {
+                    pcm
+                } else {
+                    resample_pcm16_mono(&pcm, rate, target_rate)
+                };
+                if pcm.len() > 12 * 1024 * 1024 || !pcm.len().is_multiple_of(2) {
+                    return;
+                }
                 for chunk in pcm.chunks(8192) {
                     if cancel.is_cancelled() || audio.send(w::AudioOutput {
                         utterance_id: utterance_id.clone(), companion_id: companion_id.clone(),
-                        generation, pcm: chunk.to_vec(), sample_rate: rate, ..Default::default()
+                        generation, pcm: chunk.to_vec(), sample_rate: target_rate, ..Default::default()
                     }).is_err() {
                         return;
                     }
-                    let duration = std::time::Duration::from_secs_f64(chunk.len() as f64 / f64::from(rate) / 2.0);
+                    let duration = std::time::Duration::from_secs_f64(chunk.len() as f64 / f64::from(target_rate) / 2.0);
                     tokio::time::sleep(duration.mul_f64(0.8)).await;
                 }
             }
@@ -459,4 +465,32 @@ fn wav(rate: u32, pcm: &[u8]) -> Vec<u8> {
     data.extend(size.to_le_bytes());
     data.extend(pcm);
     data
+}
+
+fn resample_pcm16_mono(pcm: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| i16::from_le_bytes(*chunk))
+        .collect();
+    if samples.is_empty() || from_rate == 0 || to_rate == 0 || from_rate == to_rate {
+        return pcm.to_vec();
+    }
+    let out_len = ((samples.len() as u64).saturating_mul(u64::from(to_rate)) / u64::from(from_rate))
+        .max(1) as usize;
+    let ratio = f64::from(from_rate) / f64::from(to_rate);
+    let mut out = Vec::with_capacity(out_len.saturating_mul(2));
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = (pos.floor() as usize).min(samples.len() - 1);
+        let next = (idx + 1).min(samples.len() - 1);
+        let frac = pos - pos.floor();
+        let value = f64::from(samples[idx]) * (1.0 - frac) + f64::from(samples[next]) * frac;
+        let sample = value
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
 }

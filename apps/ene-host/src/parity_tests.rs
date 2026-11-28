@@ -141,3 +141,413 @@ fn activation(companion: &str, device: &str, key: &str) -> w::ActivationRequest 
         ..Default::default()
     }
 }
+
+#[tokio::test]
+async fn always_allow_matches_different_arguments_but_rejects_changed_revision() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let action_a = Action::new(
+        Target {
+            receiver: "mcp/server-1".into(),
+            revision: "rev-1".into(),
+            operation: "fetch".into(),
+            effect: Effect::Send,
+            device: None,
+        },
+        serde_json::Map::from_iter([("path".into(), serde_json::json!("a.txt"))]),
+    )?;
+    let action_b = Action::new(
+        Target {
+            receiver: "mcp/server-1".into(),
+            revision: "rev-1".into(),
+            operation: "fetch".into(),
+            effect: Effect::Send,
+            device: None,
+        },
+        serde_json::Map::from_iter([("path".into(), serde_json::json!("b.txt"))]),
+    )?;
+    let action_rev2 = Action::new(
+        Target {
+            receiver: "mcp/server-1".into(),
+            revision: "rev-2".into(),
+            operation: "fetch".into(),
+            effect: Effect::Send,
+            device: None,
+        },
+        serde_json::Map::from_iter([("path".into(), serde_json::json!("b.txt"))]),
+    )?;
+    let rule_digest = action_a.rule_digest()?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            actor
+                .put_rule(w::RuleChange {
+                    mutation: mutation("always-rule", 0),
+                    rule: Some(w::Rule {
+                        digest: rule_digest,
+                        operation: "fetch".into(),
+                        receiver: "mcp/server-1".into(),
+                        effect: "send".into(),
+                        allow: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let settings = actor.settings().await?;
+            let policy = settings.policy.into_option().unwrap_or_default();
+            let stage_b = crate::approval::evaluate(&action_b, &policy, &settings.rules)?;
+            assert_eq!(stage_b, ene_core::policy::Gate::Allow);
+            let stage_rev2 = crate::approval::evaluate(&action_rev2, &policy, &settings.rules)?;
+            assert_eq!(stage_rev2, ene_core::policy::Gate::Assess);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn put_rule_enforces_wildcard_allow_and_explicit_deny_precedence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let read_action = Action::new(
+        Target {
+            receiver: "workspace/local".into(),
+            revision: "rev-1".into(),
+            operation: "work.read".into(),
+            effect: Effect::Read,
+            device: None,
+        },
+        serde_json::Map::from_iter([("path".into(), serde_json::json!("README.md"))]),
+    )?;
+    let write_action = Action::new(
+        Target {
+            receiver: "workspace/local".into(),
+            revision: "rev-1".into(),
+            operation: "work.write".into(),
+            effect: Effect::Write,
+            device: None,
+        },
+        serde_json::Map::from_iter([("path".into(), serde_json::json!("notes.txt"))]),
+    )?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            actor
+                .put_rule(w::RuleChange {
+                    mutation: mutation("allow-work", 0),
+                    rule: Some(w::Rule {
+                        digest: "op:work.*".into(),
+                        operation: "work.*".into(),
+                        allow: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let settings = actor.settings().await?;
+            let policy = settings.policy.into_option().unwrap_or_default();
+            assert_eq!(
+                crate::approval::evaluate(&read_action, &policy, &settings.rules)?,
+                ene_core::policy::Gate::Allow
+            );
+            assert_eq!(
+                crate::approval::evaluate(&write_action, &policy, &settings.rules)?,
+                ene_core::policy::Gate::Allow
+            );
+            actor
+                .put_rule(w::RuleChange {
+                    mutation: mutation("deny-write", 0),
+                    rule: Some(w::Rule {
+                        digest: "op:work.write".into(),
+                        operation: "work.write".into(),
+                        allow: false,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let settings = actor.settings().await?;
+            let policy = settings.policy.into_option().unwrap_or_default();
+            assert_eq!(
+                crate::approval::evaluate(&write_action, &policy, &settings.rules)?,
+                ene_core::policy::Gate::Deny
+            );
+            assert_eq!(
+                crate::approval::evaluate(&read_action, &policy, &settings.rules)?,
+                ene_core::policy::Gate::Allow
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let conn = actor
+                .put_connection(w::ConnectionChange {
+                    mutation: mutation("conn-1", 0),
+                    connection: Some(w::Connection {
+                        id: "mock-llm".into(),
+                        name: "Mock LLM".into(),
+                        kind: w::ProviderKind::OpenaiCompatible.into(),
+                        endpoint: "http://127.0.0.1:9999/v1".into(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let mut companion = actor.companion("ene").await?;
+            companion.models = vec![w::ModelSelection {
+                role: w::model_selection::Role::Dialogue.into(),
+                connection_id: conn.id.clone(),
+                model: "dialogue-model".into(),
+                ..Default::default()
+            }];
+            let companion = actor
+                .put_companion(w::CompanionChange {
+                    mutation: mutation("comp-1", companion.revision),
+                    companion: Some(companion).into(),
+                    ..Default::default()
+                })
+                .await?;
+            for role in [
+                w::model_selection::Role::Work,
+                w::model_selection::Role::Reflection,
+                w::model_selection::Role::Perception,
+                w::model_selection::Role::Policy,
+            ] {
+                let (sel, _) = actor.selection(&companion, role).await?;
+                assert_eq!(sel.model, "dialogue-model");
+            }
+            let mut companion = companion;
+            companion.models.push(w::ModelSelection {
+                role: w::model_selection::Role::Work.into(),
+                connection_id: conn.id.clone(),
+                model: "work-model".into(),
+                ..Default::default()
+            });
+            let companion = actor
+                .put_companion(w::CompanionChange {
+                    mutation: mutation("comp-2", companion.revision),
+                    companion: Some(companion).into(),
+                    ..Default::default()
+                })
+                .await?;
+            let (policy_sel, _) = actor
+                .selection(&companion, w::model_selection::Role::Policy)
+                .await?;
+            assert_eq!(policy_sel.model, "work-model");
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let old = actor
+                .change_memory(w::MemoryChange {
+                    mutation: mutation("mem-old", 0),
+                    operation: w::memory_change::Operation::Remember.into(),
+                    memory: Some(w::Memory {
+                        companion_id: "ene".into(),
+                        text: "旧好物はメロンソーダ".into(),
+                        importance: 5,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let updated = actor
+                .change_memory(w::MemoryChange {
+                    mutation: mutation("mem-new", old.revision),
+                    operation: w::memory_change::Operation::Correct.into(),
+                    memory: Some(w::Memory {
+                        id: old.id.clone(),
+                        companion_id: "ene".into(),
+                        text: "新しい好物は苺ミルク".into(),
+                        importance: 5,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let old_hits = actor
+                .search_memories(w::MemoryQuery {
+                    companion_id: "ene".into(),
+                    query: "メロンソーダ".into(),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await?;
+            assert!(
+                old_hits.items.is_empty(),
+                "superseded memory must not appear in search results"
+            );
+            let new_hits = actor
+                .search_memories(w::MemoryQuery {
+                    companion_id: "ene".into(),
+                    query: "苺ミルク".into(),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await?;
+            assert_eq!(new_hits.items.len(), 1);
+            assert_eq!(new_hits.items[0].id, updated.id);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn overdue_cron_schedule_advances_from_now_without_catchup_storm() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let two_hours_ago = now() - 7200;
+            sqlx::query("INSERT INTO schedules VALUES('cron-1','ene','tick','* * * * *','UTC',?)")
+                .bind(two_hours_ago)
+                .execute(&actor.db)
+                .await?;
+            actor.tick_schedule().await?;
+            let next_due =
+                sqlx::query_scalar::<_, i64>("SELECT due FROM schedules WHERE id='cron-1'")
+                    .fetch_one(&actor.db)
+                    .await?;
+            assert!(
+                next_due > now() - 5,
+                "overdue cron must jump to next future tick instead of catching up past ticks"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscribe_with_recent_cursor_replays_delta_events() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let (initial, _) = actor.subscribe_since(None).await?;
+            assert_eq!(initial.len(), 1);
+            assert!(matches!(initial[0].payload, Some(Payload::Snapshot(_))));
+            let cursor = initial[0].cursor.as_option().cloned();
+            actor.emit(Payload::Notice(Box::new(w::Notice {
+                companion_id: "ene".into(),
+                text: "delta-1".into(),
+                ..Default::default()
+            })));
+            let (replayed, _) = actor.subscribe_since(cursor).await?;
+            assert_eq!(replayed.len(), 1);
+            assert!(matches!(replayed[0].payload, Some(Payload::Notice(_))));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Result<()> {
+    let router =
+        axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({"results": []})) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let cancel = host.shutdown.child_token();
+    let base_clone = base.clone();
+    host.call(move |actor| {
+        Box::pin(async move {
+            let search = actor
+                .put_connection(w::ConnectionChange {
+                    mutation: mutation("search-1", 0),
+                    connection: Some(w::Connection {
+                        id: "searx".into(),
+                        name: "SearXNG".into(),
+                        kind: w::ProviderKind::Search.into(),
+                        adapter: "searxng".into(),
+                        endpoint: base_clone,
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            crate::web_search::probe(&actor.models, &search, &cancel).await?;
+
+            let stdio_no_var = actor
+                .put_connection(w::ConnectionChange {
+                    mutation: mutation("stdio-1", 0),
+                    connection: Some(w::Connection {
+                        id: "stdio-no-var".into(),
+                        name: "Stdio No Var".into(),
+                        kind: w::ProviderKind::McpStdio.into(),
+                        command: "echo".into(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let err = actor
+                .set_credential(w::CredentialChange {
+                    mutation: mutation("cred-reject", stdio_no_var.revision),
+                    connection_id: stdio_no_var.id.clone(),
+                    secret: Some("secret".into()),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                err.is_err(),
+                "McpStdio without secret_env_var must reject credential"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    server.abort();
+    Ok(())
+}

@@ -21,6 +21,7 @@ just run
 | 環境変数 | 用途 |
 | --- | --- |
 | `ENE_HOST_STATE_DIR` / `ENE_HOST_RUNTIME_DIR` | ホストの状態と、所有者限定の接続情報の保存先 |
+| `ENE_HOST_HEADLESS_CREDENTIALS` / `ENE_HOST_CREDENTIAL_FILE` / `ENE_HOST_SESSION_CREDENTIALS` | OS キーチェーンがないヘッドレス環境向けの所有者限定ファイル保管・メモリ保管 |
 | `ENE_HOST_BIND` | ループバックの待ち受けアドレス |
 | `ENE_HOST_ALLOWED_HOSTS` | 外部認証を備えたリバースプロキシで許可するホスト名 |
 | `ENE_HOST_CONNECTION` | デスクトップが読む保護された接続ファイル |

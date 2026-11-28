@@ -1,3 +1,6 @@
+mod approvals;
+mod controls;
+mod events;
 mod preferences;
 mod render;
 
@@ -7,6 +10,10 @@ use crate::{
     renderer::Renderer,
     settings::Settings,
     sound::{Capture, Playback, Segment},
+    ui::{
+        icons::{Icon, icon},
+        theme::{Theme, companion_palette, resolve_ui_font_family},
+    },
 };
 use ene_rpc::{self as w, event::Payload};
 use gpui::component::{
@@ -15,22 +22,29 @@ use gpui::component::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window as GpuiWindow, div, px, rgb,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, InteractiveElement as _,
+    IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window as GpuiWindow, div, px,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::sync::mpsc;
 
-pub(crate) const INK: u32 = 0x3b232c;
-pub(crate) const MILK: u32 = 0xfffdfd;
-pub(crate) const PETAL: u32 = 0xf3c4d5;
-pub(crate) const BLUSH: u32 = 0xfff4f8;
+gpui::actions!(ene, [OpenSettings, ToggleAutoMic, StopOrCancel]);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-m", ToggleAutoMic, None),
+        KeyBinding::new("cmd-m", ToggleAutoMic, None),
+        KeyBinding::new("escape", StopOrCancel, None),
+    ]);
+}
 
 pub(crate) struct Window {
     actions: mpsc::Sender<Action>,
@@ -45,6 +59,7 @@ pub(crate) struct Window {
     input: Entity<InputState>,
     _input_subscription: Subscription,
     draft: Option<Draft>,
+    expanded_approvals: HashSet<String>,
     settings: Settings,
     onboarding: crate::onboarding::Onboarding,
     settings_window: Option<gpui::AnyWindowHandle>,
@@ -89,12 +104,26 @@ impl Window {
             managed_host,
         } = init;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("メッセージを入力"));
-        let input_subscription =
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.send_text(cx);
+        let input_subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    let composing = input.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_some()
+                    });
+                    if !composing {
+                        this.send_text(cx);
+                    }
                 }
-            });
+            },
+        );
         let settings = Settings::new(window, cx);
         let onboarding = crate::onboarding::Onboarding::new(window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -131,6 +160,7 @@ impl Window {
             input,
             _input_subscription: input_subscription,
             draft: None,
+            expanded_approvals: HashSet::new(),
             settings,
             onboarding,
             settings_window: None,
@@ -169,24 +199,78 @@ impl Window {
                 window.activate_window();
             }
             Action::Hide => window.minimize_window(),
+            Action::ToggleAutoMic => self.toggle_auto_mic(cx),
             Action::Mute => self.toggle_speaker(),
-            Action::Center => {
-                if let Some(renderer) = self.renderer.clone() {
-                    let character = self.companion.clone();
-                    cx.spawn(async move |_, _| {
-                        let _result = renderer
-                            .command(ene_core::avatar::Command::Center {
-                                character,
-                                monitor: None,
-                            })
-                            .await;
-                    })
-                    .detach();
-                }
-            }
+            Action::Center => self.center_avatar(cx),
             Action::Quit => cx.quit(),
         }
         cx.notify();
+    }
+
+    pub(crate) fn center_avatar(&self, cx: &mut Context<Self>) {
+        if let Some(renderer) = self.renderer.clone() {
+            let character = self.companion.clone();
+            cx.spawn(async move |_, _| {
+                let _result = renderer
+                    .command(ene_core::avatar::Command::Center {
+                        character,
+                        monitor: None,
+                    })
+                    .await;
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn toggle_auto_mic(&mut self, cx: &mut Context<Self>) {
+        let was_auto = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.automatic.load(Ordering::Relaxed));
+        if was_auto {
+            if let Some(capture) = &self.capture {
+                capture.automatic.store(false, Ordering::Relaxed);
+            }
+            self.capture.take();
+        } else if let Some(capture) = self.microphone() {
+            capture.automatic.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_ptt(&mut self, cx: &mut Context<Self>) {
+        if let Some(capture) = &self.capture {
+            capture.cancel();
+        }
+        self.capture_generation = None;
+        cx.notify();
+    }
+
+    fn stop_or_cancel(&mut self, cx: &mut Context<Self>) {
+        let holding = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.held.load(Ordering::Relaxed));
+        if holding {
+            self.cancel_ptt(cx);
+            return;
+        }
+        if !self.notice.is_empty() {
+            self.notice.clear();
+            cx.notify();
+            return;
+        }
+        if self.working.is_some() || !self.playback.utterance.is_empty() {
+            self.playback.clear();
+            if !self.companion.is_empty() {
+                self.submit(Action::Stop(w::StopRequest {
+                    mutation: mutation(0),
+                    id: self.companion.clone(),
+                    ..Default::default()
+                }));
+            }
+            cx.notify();
+        }
     }
 
     fn toggle_speaker(&mut self) {
@@ -199,170 +283,7 @@ impl Window {
     }
 
     fn apply(&mut self, update: Update, window: &mut GpuiWindow, cx: &mut Context<Self>) {
-        match update {
-            Update::Connection(value) => {
-                self.connected = value;
-                if value {
-                    self.submit(Action::Settings);
-                } else {
-                    self.onboarding.idle();
-                    if let Some(draft) = &mut self.draft {
-                        draft.sending = false;
-                    }
-                    self.playback.clear();
-                    self.capture_generation = None;
-                    self.working = None;
-                    self.partial.clear();
-                }
-            }
-            Update::Event(event) => self.apply_event(event),
-            Update::History(id, before, page) => {
-                let timeline = self.history.entry(id).or_default();
-                if timeline.next_before.is_none() || timeline.next_before == Some(before) {
-                    timeline.next_before = Some(page.next_before);
-                }
-                for message in page.messages {
-                    timeline.messages.entry(message.position).or_insert(message);
-                }
-            }
-            Update::Settings(settings) => self.settings.data = settings,
-            Update::ClientPlugins(paths) => {
-                self.local.plugins = paths;
-                self.persist();
-            }
-            Update::Workspace(path) => {
-                self.local.workspace = Some(path);
-                self.persist();
-                self.notice = "作業フォルダーを変更しました。".into();
-            }
-            Update::AvatarScale(scale) => {
-                self.local.avatar_scale = scale;
-                self.persist();
-            }
-            Update::Transcribed(text) => self.settings.voice.transcript = text,
-            Update::Models(models) => self.settings.models = models,
-            Update::McpTools(tools) => {
-                self.notice = format!("公開可能な MCP ツール · {}", tools.join(" / "))
-            }
-            Update::Audit(audit) => self.settings.audit = audit,
-            Update::Audio(audio) => {
-                if self.local.speaker && self.playback.push(audio).is_err() {
-                    self.notice = "音声出力を開けません。".into();
-                }
-                return;
-            }
-            Update::Notice(text) => self.notice = text,
-            Update::SendResult { key, error } => {
-                if let Some(draft) = &mut self.draft
-                    && draft.request.mutation.request_key == key
-                {
-                    if let Some(error) = error {
-                        draft.sending = false;
-                        self.notice = error;
-                    } else {
-                        if self.input.read(cx).value().trim() == draft.request.text {
-                            self.input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                        }
-                        self.draft = None;
-                    }
-                }
-            }
-            Update::SetupFinished => self.onboarding.idle(),
-            Update::SetupFailed(text) => {
-                self.onboarding.idle();
-                self.notice = text;
-            }
-        }
-        cx.notify();
-    }
-
-    fn apply_event(&mut self, event: w::Event) {
-        let cursor = event.cursor.into_option().unwrap_or_default();
-        if self
-            .cursor
-            .as_ref()
-            .is_some_and(|old| old.epoch == cursor.epoch && old.sequence >= cursor.sequence)
-            && !matches!(event.payload, Some(Payload::Snapshot(_)))
-        {
-            return;
-        }
-        if self
-            .cursor
-            .as_ref()
-            .is_some_and(|old| old.epoch != cursor.epoch)
-        {
-            self.history.clear();
-        }
-        self.cursor = Some(cursor);
-        match event.payload {
-            Some(Payload::Snapshot(snapshot)) => {
-                self.snapshot = *snapshot;
-                if !self
-                    .snapshot
-                    .companions
-                    .iter()
-                    .any(|item| item.id == self.companion)
-                {
-                    self.companion = self
-                        .snapshot
-                        .companions
-                        .first()
-                        .map_or_else(String::new, |item| item.id.clone());
-                }
-                if !self.companion.is_empty() {
-                    self.submit(Action::History(self.companion.clone(), 0));
-                }
-            }
-            Some(Payload::Message(message)) => {
-                self.history
-                    .entry(message.companion_id.clone())
-                    .or_default()
-                    .messages
-                    .insert(message.position, *message);
-            }
-            Some(Payload::Delta(delta))
-                if delta.companion_id == self.companion
-                    && self.working.as_deref() == Some(&delta.turn_id) =>
-            {
-                if delta.reset {
-                    self.partial.clear();
-                } else {
-                    self.partial.push_str(&delta.text);
-                }
-            }
-            Some(Payload::Turn(turn)) if turn.companion_id == self.companion => {
-                if turn.outcome == w::Outcome::Running {
-                    self.working = Some(turn.turn_id.clone());
-                    self.partial.clear();
-                } else if self.working.as_deref() == Some(&turn.turn_id) {
-                    self.working = None;
-                    self.partial.clear();
-                }
-            }
-            Some(Payload::Work(work)) => {
-                self.snapshot.work.retain(|previous| previous.id != work.id);
-                self.snapshot.work.push(*work);
-            }
-            Some(Payload::Approval(approval)) => self.snapshot.approvals.push(*approval),
-            Some(Payload::Notice(note))
-                if note.companion_id.is_empty() || note.companion_id == self.companion =>
-            {
-                self.notice = note.text;
-            }
-            Some(Payload::Activation(active)) => {
-                if active.companion_id == self.playback.companion
-                    && active.device_id != self.local.id
-                {
-                    self.playback.clear();
-                }
-                self.snapshot
-                    .activations
-                    .retain(|previous| previous.companion_id != active.companion_id);
-                self.snapshot.activations.push(*active);
-            }
-            _ => {}
-        }
+        events::apply_update(self, update, window, cx);
     }
 
     fn send_text(&mut self, cx: &mut Context<Self>) {
@@ -396,6 +317,32 @@ impl Window {
             });
             self.notice.clear();
         }
+        cx.notify();
+    }
+
+    fn retry_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self
+            .draft
+            .as_ref()
+            .filter(|draft| !draft.sending)
+            .map(|draft| draft.request.clone())
+        else {
+            return;
+        };
+        if !self.connected {
+            return;
+        }
+        if self.submit(Action::Send(request)) {
+            if let Some(draft) = &mut self.draft {
+                draft.sending = true;
+            }
+            self.notice.clear();
+        }
+        cx.notify();
+    }
+
+    fn dismiss_draft(&mut self, cx: &mut Context<Self>) {
+        self.draft = None;
         cx.notify();
     }
 
@@ -456,7 +403,7 @@ impl Window {
 
     fn microphone(&mut self) -> Option<&Capture> {
         if self.capture.is_none() {
-            match Capture::open() {
+            match Capture::open(self.playback.amplitude()) {
                 Ok(capture) => self.capture = Some(capture),
                 Err(_) => self.notice = "マイクを開けません。".into(),
             }

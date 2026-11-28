@@ -25,9 +25,17 @@ pub(crate) struct Renderer {
     next: Arc<AtomicU64>,
 }
 
+pub(crate) fn normalize_path(path: &Path) -> Option<String> {
+    let canonical = path.canonicalize().ok()?;
+    let raw = canonical.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Some(trimmed.to_owned())
+}
+
 impl Renderer {
     pub(crate) fn spawn(
         path: &Path,
+        assets: PathBuf,
         layout: &Path,
         stop: CancellationToken,
         desktop_events: mpsc::Sender<crate::tray::Action>,
@@ -59,6 +67,7 @@ impl Renderer {
             .context("renderer stdout unavailable")?;
         let (requests, mut work) = mpsc::channel::<(Request, oneshot::Sender<bool>)>(32);
         let (lips, mut amplitude) = watch::channel((String::new(), 0.0_f32));
+        let idle_motion = normalize_path(&assets.join("vrma/idle-breath.vrma"));
         tokio::spawn(async move {
             let mut lines = BufReader::new(output).lines();
             let mut replies = HashMap::<u64, oneshot::Sender<bool>>::new();
@@ -87,6 +96,23 @@ impl Renderer {
                             AvatarMessage::Fatal { .. } => break,
                             AvatarMessage::Event(AvatarEvent::Click { character }) => {
                                 let _busy = desktop_events.try_send(crate::tray::Action::Select(character));
+                            }
+                            AvatarMessage::Event(AvatarEvent::Finished { character, .. }) => {
+                                if let Some(motion) = idle_motion.clone() {
+                                    let restore = Request {
+                                        id: None,
+                                        command: Command::Motion {
+                                            character,
+                                            motion: Some(motion),
+                                            looping: true,
+                                        },
+                                    };
+                                    if let Ok(encoded) = restore.encode_line()
+                                        && input.write_all(encoded.as_bytes()).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                             AvatarMessage::Event(_) => {}
                         }
@@ -156,27 +182,25 @@ impl Renderer {
             if character.avatar.is_empty() {
                 continue;
             }
-            let candidate = PathBuf::from(&character.avatar);
-            let model = if candidate == Path::new("assets/ENE.vrm") {
+            let raw = character.avatar.trim();
+            let candidate = PathBuf::from(raw);
+            let model = if raw.eq_ignore_ascii_case("assets/ENE.vrm")
+                || raw.eq_ignore_ascii_case("ENE.vrm")
+            {
                 assets.join("ENE.vrm")
             } else if local {
                 candidate
             } else {
                 continue;
             };
-            let Ok(model) = model.canonicalize() else {
+            let Some(model) = normalize_path(&model) else {
                 continue;
             };
             live.insert(companion.id.clone());
-            let model = model.to_string_lossy().into_owned();
             if installed.get(&companion.id) == Some(&model) {
                 continue;
             }
-            let motion = assets
-                .join("vrma/idle-breath.vrma")
-                .canonicalize()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned());
+            let motion = normalize_path(&assets.join("vrma/idle-breath.vrma"));
             let config = CharacterConfig {
                 model: model.clone(),
                 motion,

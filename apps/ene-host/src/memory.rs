@@ -56,14 +56,14 @@ async fn search(
     if !words.is_empty() {
         return Ok(sqlx::query_as(
             "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid
-             WHERE memory_fts MATCH ? AND (m.companion_id=? OR m.shared=1) AND importance>=?
+             WHERE memory_fts MATCH ? AND (m.companion_id=? OR m.shared=1) AND m.importance>=? AND m.superseded_by IS NULL
              ORDER BY rank,m.id LIMIT ?",
         )
         .bind(words.join(" OR ")).bind(companion).bind(minimum).bind(limit)
         .fetch_all(db).await?);
     }
     Ok(sqlx::query_as(
-        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance>=?
+        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance>=? AND superseded_by IS NULL
          AND instr(lower(text), lower(?))>0 ORDER BY importance DESC,last_used DESC,id LIMIT ?",
     )
     .bind(companion).bind(minimum).bind(query).bind(limit)
@@ -134,7 +134,7 @@ impl MemoryCommands for Actor {
     async fn recall(&self, companion: &str, query: &str) -> Result<Vec<w::Memory>> {
         let mut db = self.db.acquire().await?;
         let pinned: Vec<MemoryRow> = sqlx::query_as(
-            "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10
+            "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10 AND superseded_by IS NULL
              ORDER BY max(last_used,updated_at) DESC,id LIMIT 64",
         ).bind(companion).fetch_all(&mut *db).await?;
         let mut remaining = 2000usize;
@@ -175,7 +175,7 @@ impl MemoryCommands for Actor {
         let mut current = Vec::new();
         for memory in candidates.drain(..) {
             if sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM memories WHERE id=? AND revision=? AND importance>=2 AND (companion_id=? OR shared=1))",
+                "SELECT EXISTS (SELECT 1 FROM memories WHERE id=? AND revision=? AND importance>=2 AND superseded_by IS NULL AND (companion_id=? OR shared=1))",
             ).bind(&memory.id).bind(memory.revision).bind(companion).fetch_one(&self.db).await? {
                 current.push(memory);
             }
@@ -383,6 +383,10 @@ async fn change(
             }
         }
         Operation::Erase => {
+            sqlx::query("DELETE FROM memory_embeddings WHERE memory_id=?")
+                .bind(&old.id)
+                .execute(&mut *db)
+                .await?;
             sqlx::query("DELETE FROM memories WHERE id=?")
                 .bind(&old.id)
                 .execute(&mut *db)

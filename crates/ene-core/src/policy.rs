@@ -77,12 +77,18 @@ impl Action {
         )))
     }
 
+    /// Returns the reusable rule digest bound to the exact receiver, revision,
+    /// operation, effect, and device identifier (without per-call arguments or
+    /// ephemeral device generation). One-shot approval verification still uses
+    /// [`Self::digest`], which binds the exact normalized arguments and generation.
     pub fn rule_digest(&self) -> Result<String> {
-        let mut scope = self.clone();
-        if let Some((_, generation)) = &mut scope.target.device {
+        let mut target = self.target.clone();
+        if let Some((_, generation)) = &mut target.device {
             *generation = 0;
         }
-        scope.digest()
+        Ok(hex::encode(Sha256::digest(
+            serde_json_canonicalizer::to_vec(&target)?,
+        )))
     }
 
     pub fn verify(&self, expected: &str) -> Result<()> {
@@ -97,7 +103,46 @@ impl Action {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Rule {
     pub digest: String,
+    #[serde(default)]
+    pub operation: Option<String>,
     pub allow: bool,
+}
+
+impl Rule {
+    fn matches(&self, action: &Action, scope_digest: &str, exact_digest: &str) -> bool {
+        if self.digest == exact_digest || self.digest == scope_digest {
+            return true;
+        }
+        if let Some(rest) = self.digest.strip_prefix("op:") {
+            return match rest.split_once('@') {
+                Some((pattern, receiver)) => {
+                    action.target.receiver == receiver
+                        && operation_matches(pattern, &action.target.operation)
+                }
+                None => operation_matches(rest, &action.target.operation),
+            };
+        }
+        if self.digest.is_empty()
+            && let Some(pattern) = self.operation.as_deref()
+        {
+            return operation_matches(pattern, &action.target.operation);
+        }
+        false
+    }
+}
+
+pub fn operation_matches(pattern: &str, operation: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return operation.starts_with(prefix);
+    }
+    pattern == operation
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,8 +159,13 @@ pub fn gate(
     mode: Mode,
     require_confirmation: bool,
 ) -> Result<Gate> {
-    let digest = action.rule_digest()?;
-    let matching = || rules.iter().filter(|rule| rule.digest == digest);
+    let scope_digest = action.rule_digest()?;
+    let exact_digest = action.digest()?;
+    let matching = || {
+        rules
+            .iter()
+            .filter(|rule| rule.matches(action, &scope_digest, &exact_digest))
+    };
     Ok(
         if hard_denied(action) || matching().any(|rule| !rule.allow) {
             Gate::Deny
@@ -189,8 +239,9 @@ fn prohibited_argument(key: &str, value: &Value, effect: Effect) -> bool {
                                     .is_some_and(|rest| rest.starts_with('/'))
                         });
             }
-            // Shell arguments cannot be reliably classified by a substring denylist.
-            matches!(key.as_str(), "command" | "cmd" | "script")
+            // Arbitrary shell arguments cannot be reliably classified by a substring denylist,
+            // but read-only tools (e.g. searching docs for a CLI command) must not be false-blocked.
+            effect != Effect::Read && matches!(key.as_str(), "command" | "cmd" | "script")
         }
         _ => false,
     }
@@ -272,18 +323,114 @@ mod tests {
         let action = action(Effect::Send)?;
         let mut rules = vec![Rule {
             digest: action.digest()?,
+            operation: None,
             allow: true,
         }];
         assert_eq!(gate(&action, &rules, Mode::Standard, true)?, Gate::Card);
         assert_eq!(gate(&action, &rules, Mode::Standard, false)?, Gate::Allow);
         rules.push(Rule {
             digest: action.digest()?,
+            operation: None,
             allow: false,
         });
         assert_eq!(gate(&action, &rules, Mode::FullAccess, false)?, Gate::Deny);
         let mut payment = action;
         payment.target.effect = Effect::Payment;
         assert_eq!(gate(&payment, &[], Mode::FullAccess, false)?, Gate::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn always_allow_rule_applies_across_arguments_but_stays_bound_to_receiver_revision()
+    -> Result<()> {
+        let first = Action::new(
+            Target {
+                receiver: "workspace/demo".into(),
+                revision: "rev-1".into(),
+                operation: "work.write".into(),
+                effect: Effect::Write,
+                device: Some(("dev-1".into(), 1)),
+            },
+            serde_json::from_value(json!({"path": "a.txt", "text": "hello"}))?,
+        )?;
+        let second = Action::new(
+            Target {
+                receiver: "workspace/demo".into(),
+                revision: "rev-1".into(),
+                operation: "work.write".into(),
+                effect: Effect::Write,
+                device: Some(("dev-1".into(), 5)),
+            },
+            serde_json::from_value(json!({"path": "b.txt", "text": "world"}))?,
+        )?;
+        let changed_rev = Action::new(
+            Target {
+                receiver: "workspace/demo".into(),
+                revision: "rev-2".into(),
+                operation: "work.write".into(),
+                effect: Effect::Write,
+                device: Some(("dev-1".into(), 5)),
+            },
+            serde_json::from_value(json!({"path": "b.txt", "text": "world"}))?,
+        )?;
+        let rules = vec![Rule {
+            digest: first.rule_digest()?,
+            operation: Some("work.write".into()),
+            allow: true,
+        }];
+        // One-shot verification still rejects different arguments
+        assert!(second.verify(&first.digest()?).is_err());
+        // Reusable AlwaysAllow rule matches different arguments on same receiver/revision
+        assert_eq!(gate(&second, &rules, Mode::Standard, false)?, Gate::Allow);
+        // Changing receiver revision invalidates the reusable rule
+        assert_eq!(
+            gate(&changed_rev, &rules, Mode::Standard, false)?,
+            Gate::Assess
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn structured_operation_rule_and_read_command_arg_safety() -> Result<()> {
+        let read_cmd = Action::new(
+            Target {
+                receiver: "mcp:docs".into(),
+                revision: "rev-1".into(),
+                operation: "work.read".into(),
+                effect: Effect::Read,
+                device: None,
+            },
+            serde_json::from_value(json!({"command": "git status"}))?,
+        )?;
+        assert!(!hard_denied(&read_cmd));
+
+        let exec_cmd = Action::new(
+            Target {
+                receiver: "mcp:shell".into(),
+                revision: "rev-1".into(),
+                operation: "exec".into(),
+                effect: Effect::Execute,
+                device: None,
+            },
+            serde_json::from_value(json!({"command": "rm -rf /"}))?,
+        )?;
+        assert!(hard_denied(&exec_cmd));
+
+        let rules = vec![Rule {
+            digest: "op:work.*".into(),
+            operation: Some("work.*".into()),
+            allow: true,
+        }];
+        assert_eq!(gate(&read_cmd, &rules, Mode::Standard, false)?, Gate::Allow);
+        let deny_rules = vec![Rule {
+            digest: "op:work.read".into(),
+            operation: Some("work.read".into()),
+            allow: false,
+        }];
+        assert_eq!(
+            gate(&read_cmd, &deny_rules, Mode::FullAccess, false)?,
+            Gate::Deny
+        );
         Ok(())
     }
 }
