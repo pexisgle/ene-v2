@@ -20,8 +20,8 @@ pub(super) fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyE
         .shadow(theme.float_shadow())
         .rounded_tl(px(24.))
         .rounded_tr(px(24.))
-        .rounded_bl(px(24.))
-        .rounded_br(px(8.))
+        .rounded_bl(px(if window.tail_left { 8. } else { 24. }))
+        .rounded_br(px(if window.tail_left { 24. } else { 8. }))
         .px(px(16.))
         .pt(px(12.))
         .pb(px(12.))
@@ -45,7 +45,7 @@ pub(super) fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyE
         .flex_col()
         .gap(px(4.))
         .child(bubble)
-        .child(tail_dot(&theme))
+        .child(tail_dot(window.tail_left, &theme))
         .child(badge(window, status, &theme))
         .into_any_element()
 }
@@ -182,13 +182,14 @@ fn badge(window: &Window, status: layout::PodStatus, theme: &Theme) -> gpui::Div
 }
 
 /// The `12px` tail dot below the bubble, with the rest of the row draggable.
-fn tail_dot(theme: &Theme) -> gpui::Div {
+fn tail_dot(left: bool, theme: &Theme) -> gpui::Div {
     div()
         .w_full()
         .flex()
         .flex_row()
+        .when(left, |row| row.flex_row_reverse().pl(px(12.)))
+        .when(!left, |row| row.pr(px(12.)))
         .items_center()
-        .pr(px(12.))
         .child(window_drag_area(div().flex_1().h(px(12.)), false))
         .child(
             div()

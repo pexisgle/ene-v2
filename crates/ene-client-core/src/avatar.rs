@@ -97,6 +97,7 @@ pub enum Command {
         character: String,
         monitor: Option<String>,
         position: [f32; 2],
+        follow_foreground: bool,
     },
     Quit {},
 }
@@ -134,6 +135,9 @@ pub enum AvatarEvent {
         character: String,
         active: bool,
     },
+    PerchLost {
+        character: String,
+    },
     Touch {
         character: String,
         head: bool,
@@ -158,7 +162,8 @@ impl AvatarEvent {
             | Self::Drag { character, .. }
             | Self::Head { character, .. }
             | Self::Files { character, .. }
-            | Self::Touch { character, .. } => character,
+            | Self::Touch { character, .. }
+            | Self::PerchLost { character } => character,
         }
     }
 }

@@ -16,7 +16,7 @@ impl Harness {
             .disable::<AssetPlugin>()
             .disable::<bevy::render::RenderPlugin>()
             .disable::<bevy::log::LogPlugin>();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(windows)]
         let plugins = plugins.disable::<bevy::winit::WinitPlugin>();
         let mut app = App::new();
         app.add_plugins(AssetPlugin {
@@ -154,6 +154,7 @@ fn updating_size_keeps_the_last_renderer_placement() {
             character: "a".into(),
             monitor: Some("screen".into()),
             position: [10., 20.],
+            follow_foreground: false,
         },
         Command::Update {
             character: "a".into(),

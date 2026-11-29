@@ -157,6 +157,14 @@ impl Behaviors {
         Some(request(character, behavior.select(), &self.assets))
     }
 
+    pub(crate) fn perch_lost(&mut self, character: &str) -> Option<Request> {
+        let behavior = self.companions.get_mut(character)?;
+        behavior.set_base(None);
+        let selected = behavior.select();
+        (!matches!(selected, Selection::Dragging | Selection::Host { .. }))
+            .then(|| request(character, selected, &self.assets))
+    }
+
     pub(crate) fn ready(&mut self, character: &str) -> Option<Request> {
         if character != self.selected {
             return None;

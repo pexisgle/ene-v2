@@ -10,6 +10,7 @@ pub struct AvatarFrameState {
     companion: RwLock<String>,
     amplitude: Arc<AtomicU32>,
     active: AtomicBool,
+    locked: AtomicBool,
 }
 
 impl AvatarFrameState {
@@ -44,6 +45,14 @@ impl AvatarFrameState {
 
     pub fn playing(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::Relaxed);
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
     }
 
     pub fn amplitude(&self) -> f32 {

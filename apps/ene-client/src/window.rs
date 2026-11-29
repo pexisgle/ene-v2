@@ -87,6 +87,7 @@ pub(crate) struct Window {
     voice: VoiceDiagnostics,
     events: mpsc::UnboundedSender<VoiceEvent>,
     last_size: gpui::Size<gpui::Pixels>,
+    tail_left: bool,
 }
 
 pub(crate) struct WindowInit {
@@ -192,6 +193,7 @@ impl Window {
             capture: None,
             voice: VoiceDiagnostics::default(),
             events,
+            tail_left: false,
             last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
         }
     }
@@ -219,7 +221,7 @@ impl Window {
                 layout::apply_size(self, desired, window, cx);
                 cx.activate(true);
                 window.activate_window();
-                self.anchor_avatar(*position);
+                self.anchor_avatar(*position, cx);
                 tracing::debug!(%monitor, "opened avatar menu");
             }
             Action::AvatarHead {
@@ -227,7 +229,7 @@ impl Window {
                 position,
             } => {
                 if self.companion == *character {
-                    self.anchor_avatar(*position);
+                    self.anchor_avatar(*position, cx);
                 }
                 return;
             }
@@ -264,13 +266,17 @@ impl Window {
         cx.notify();
     }
 
-    fn anchor_avatar(&self, position: [i32; 2]) {
+    fn anchor_avatar(&mut self, position: [i32; 2], cx: &mut Context<Self>) {
         #[cfg(windows)]
-        if let Some(pod) = ene_platform_os::window::PodWindow::current() {
-            pod.anchor_near(position);
+        if let Some(left) =
+            ene_platform_os::window::PodWindow::current().and_then(|pod| pod.anchor_near(position))
+            && self.tail_left != left
+        {
+            self.tail_left = left;
+            cx.notify();
         }
         #[cfg(not(windows))]
-        let _position = position;
+        let _unused = (position, cx);
     }
 
     pub(crate) fn center_avatar(&self, cx: &mut Context<Self>) {

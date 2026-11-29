@@ -147,6 +147,26 @@ pub(super) fn apply_look_at(
     Ok(())
 }
 
+pub(super) fn apply_place(
+    world: &mut World,
+    target: Option<Entity>,
+    monitor: Option<String>,
+    position: [f32; 2],
+    follow_foreground: bool,
+) -> Result<()> {
+    apply_position(world, target, monitor.clone(), Some(position))?;
+    if !follow_foreground {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if let Some(entity) = target
+        && super::perch::attach(world, entity).is_some()
+    {
+        return Ok(());
+    }
+    apply_position(world, target, monitor, None)
+}
+
 pub(super) fn apply_position(
     world: &mut World,
     target: Option<Entity>,
@@ -164,6 +184,8 @@ pub(super) fn apply_position(
         character.config.monitor = monitor;
     }
     character.config.position = position;
+    #[cfg(windows)]
+    world.entity_mut(entity).remove::<super::perch::Perched>();
     let _recorded = world.try_resource_scope(|world, mut layout: Mut<Layout>| {
         if let Some(avatar) = world.get::<Character>(entity) {
             layout.moved(&avatar.id, &avatar.config);

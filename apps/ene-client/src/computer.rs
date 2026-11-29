@@ -241,7 +241,7 @@ pub(crate) async fn execute(
         return Ok(Some(wire));
     }
     let frame = frame.take().context("capture a fresh screenshot first")?;
-    tokio::task::spawn_blocking(move || native::physical(|| apply(&frame, &run, input))).await??;
+    tokio::task::spawn_blocking(move || native::physical(|| apply(&frame, &run, &input))).await??;
     Ok(None)
 }
 
@@ -346,8 +346,8 @@ fn focused(expected: Option<Desktop>) -> Result<Desktop> {
     }
 }
 
-fn apply(frame: &Frame, run: &str, input: Input) -> Result<()> {
-    let expected = match &input {
+fn apply(frame: &Frame, run: &str, input: &Input) -> Result<()> {
+    let expected = match input {
         Input::Move { frame_id, .. }
         | Input::Click { frame_id, .. }
         | Input::Scroll { frame_id, .. }
@@ -359,7 +359,7 @@ fn apply(frame: &Frame, run: &str, input: Input) -> Result<()> {
         frame.id == *expected && frame.run == run && frame.at.elapsed() < Duration::from_secs(60),
         "capture a fresh screenshot for this run"
     );
-    let coordinates = match &input {
+    let coordinates = match input {
         Input::Move { x, y, .. } | Input::Click { x, y, .. } | Input::Scroll { x, y, .. } => Some(
             point(frame.desktop.region, (frame.width, frame.height), *x, *y)?,
         ),
@@ -382,7 +382,7 @@ fn apply(frame: &Frame, run: &str, input: Input) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn send_native(input: Input, coordinates: Option<(i32, i32)>, focus: u64) -> Result<()> {
+fn send_native(input: &Input, coordinates: Option<(i32, i32)>, focus: u64) -> Result<()> {
     native::check_target(coordinates, focus)?;
     let mut enigo = Enigo::new(&Settings::default())?;
     if let Some((x, y)) = coordinates {
@@ -405,7 +405,7 @@ fn send_native(input: Input, coordinates: Option<(i32, i32)>, focus: u64) -> Res
         }
         Input::Scroll { steps, .. } => {
             ensure!(
-                steps != 0 && (-12..=12).contains(&steps),
+                *steps != 0 && (-12..=12).contains(steps),
                 "invalid scroll distance"
             );
             enigo.scroll(-steps, Axis::Vertical)?;
@@ -417,7 +417,7 @@ fn send_native(input: Input, coordinates: Option<(i32, i32)>, focus: u64) -> Res
                     && !text.chars().any(char::is_control),
                 "enter at most 512 units of plain text"
             );
-            enigo.text(&text)?;
+            enigo.text(text)?;
         }
         Input::Key { key, .. } => enigo.key(
             match key.as_str() {

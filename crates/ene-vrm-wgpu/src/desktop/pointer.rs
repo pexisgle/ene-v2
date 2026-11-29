@@ -300,6 +300,10 @@ fn capture_press(
         let start = desktop_position(screen, event.pointer.position);
         let anchor = Vec2::new(transform.translation.x, -transform.translation.y);
         capture.capture(PointerId::Mouse, event.entity, event.hit.clone());
+        #[cfg(windows)]
+        commands
+            .entity(event.entity)
+            .remove::<crate::control::perch::Perched>();
         if let Some(pointer_entity) = mouse {
             commands.entity(pointer_entity).insert(Placement {
                 start,

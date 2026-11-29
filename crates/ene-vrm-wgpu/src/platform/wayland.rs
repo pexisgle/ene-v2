@@ -220,6 +220,7 @@ impl Renderer {
             .world_mut()
             .spawn((desktop::window(&output), handle, output))
             .id();
+        tracing::debug!(width, height, "Wayland overlay surface created");
         self.windows.insert(id, window);
         None
     }

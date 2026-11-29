@@ -1,9 +1,12 @@
 mod actor;
+#[cfg(windows)]
+pub(crate) mod perch;
 mod snapshot;
 
 use crate::character::{Character, MotionOutcome, Notification, cancel_motion, cancel_motions};
 use actor::{
-    apply_add_or_set, apply_expression, apply_look_at, apply_motion, apply_position, apply_update,
+    apply_add_or_set, apply_expression, apply_look_at, apply_motion, apply_place, apply_position,
+    apply_update,
 };
 use anyhow::Result;
 use bevy::{
@@ -65,10 +68,10 @@ fn pace(
     outputs: Query<&crate::desktop::Output>,
     capture: Res<bevy::picking::hover::PointerCaptureMap>,
     mut control: ResMut<Control>,
-    mut time: ResMut<Time<Virtual>>,
 ) {
     let mut has_work = false;
-    let mut active = frame.into_inner().0.playing()
+    let frame = &frame.into_inner().0;
+    let mut active = frame.playing()
         || capture
             .into_inner()
             .is_captured(&bevy::picking::pointer::PointerId::Mouse);
@@ -76,14 +79,14 @@ fn pace(
         has_work |= character.needs_frame(!outputs.is_empty());
         active |= character.gesturing();
     }
-    let rate = FrameRate::select(has_work, active, control.obscured);
+    let rate = FrameRate::select(has_work, active, control.obscured || frame.locked());
     if control.rate != rate {
+        tracing::debug!(
+            fps = rate.fps(),
+            obscured = control.obscured,
+            "overlay cadence changed"
+        );
         control.rate = rate;
-    }
-    if rate == FrameRate::Paused {
-        time.pause();
-    } else {
-        time.unpause();
     }
 }
 
@@ -218,8 +221,11 @@ fn apply_command(
             yaw_deg, pitch_deg, ..
         } => apply_look_at(world, target, yaw_deg, pitch_deg),
         Command::Place {
-            monitor, position, ..
-        } => apply_position(world, target, monitor, Some(position)),
+            monitor,
+            position,
+            follow_foreground,
+            ..
+        } => apply_place(world, target, monitor, position, follow_foreground),
         Command::Quit {} => {
             cancel_motions(world);
             world.write_message(AppExit::Success);
@@ -289,6 +295,9 @@ fn publish(
                 .and_then(|actor| actor.root)
         {
             supported.extend(expressions(root));
+        }
+        if let AvatarEvent::State { status, .. } = &event {
+            tracing::debug!(?status, "avatar model state changed");
         }
         FrameOutput::Event(event)
     });

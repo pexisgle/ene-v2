@@ -26,14 +26,18 @@ pub(super) fn capture(region: Bounds) -> Result<RgbImage> {
     Ok(image::DynamicImage::ImageRgba8(pixels).into_rgb8())
 }
 
-pub(super) fn send(action: Input, coordinates: Option<(i32, i32)>, desktop: Desktop) -> Result<()> {
+pub(super) fn send(
+    action: &Input,
+    coordinates: Option<(i32, i32)>,
+    desktop: Desktop,
+) -> Result<()> {
     use ene_platform_os::windows::input::{self, Button, Input as Native, InputError, Key, Point};
     let point = || {
         coordinates
             .map(|(x, y)| Point { x, y })
             .context("point is missing")
     };
-    let native = match &action {
+    let native = match action {
         Input::Move { .. } => Native::Move(point()?),
         Input::Click { button, .. } => Native::Click {
             point: point()?,

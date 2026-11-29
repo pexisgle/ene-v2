@@ -213,6 +213,10 @@ fn device_capabilities(
 fn main() -> Result<()> {
     let args = Args::parse();
     let _subscriber = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .with_writer(std::io::stderr)
         .try_init();
     let dirs = ProjectDirs::from("", "", "ene").context("cannot locate user directories")?;
@@ -228,6 +232,8 @@ fn main() -> Result<()> {
     let (desktop_events, tray_actions) = mpsc::channel(16);
     let (interactions, perception) = mpsc::unbounded_channel();
     let frame = std::sync::Arc::new(ene_client_core::frame::AvatarFrameState::default());
+    #[cfg(target_os = "linux")]
+    runtime.spawn(renderer::watch_lock(frame.clone(), stop.clone()));
     let overlay =
         ene_vrm_wgpu::Overlay::start(config.with_file_name("avatar-layout.json"), frame.clone());
     let (renderer, overlay_thread) = attach_overlay(

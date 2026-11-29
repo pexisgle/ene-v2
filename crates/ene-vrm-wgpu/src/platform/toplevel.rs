@@ -6,8 +6,8 @@ use bevy::{
     app::AppExit,
     prelude::*,
     window::{WindowClosed, WindowResolution},
-    winit::WinitSettings,
 };
+use bevy_winit::{UpdateMode, WinitSettings};
 
 pub(crate) fn setup(app: &mut App) {
     let output = Output {
@@ -34,7 +34,7 @@ pub(crate) fn setup(app: &mut App) {
 }
 
 fn pace(control: Res<Control>, mut settings: ResMut<WinitSettings>) {
-    let mode = bevy::winit::UpdateMode::reactive_low_power(control.into_inner().rate.interval());
+    let mode = UpdateMode::reactive_low_power(control.into_inner().rate.interval());
     settings.focused_mode = mode;
     settings.unfocused_mode = mode;
 }

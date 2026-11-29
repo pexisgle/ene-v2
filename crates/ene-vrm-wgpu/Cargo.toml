@@ -26,6 +26,6 @@ ene-platform-os.workspace = true
 bevy = { workspace = true, features = ["bevy_winit", "statically-linked-dxc"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bevy = { workspace = true, features = ["bevy_winit", "wayland"] }
+bevy_winit = { version = "0.20.1", default-features = false, features = ["wayland"] }
 ene-overlay-shell = { path = "../ene-overlay-shell" }
 exwlshellev = "0.20.1"

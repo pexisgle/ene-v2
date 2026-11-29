@@ -16,12 +16,15 @@ use bevy::{
 };
 
 pub fn setup(app: &mut App) {
+    #[cfg(windows)]
+    app.add_systems(Update, crate::control::perch::follow.before(place_avatars));
     // 1 FPS needs a full second plus scheduling jitter before the stall cap.
     app.insert_resource(Time::<Virtual>::from_max_delta(
         std::time::Duration::from_secs(2),
     ));
     app.add_plugins(pointer::setup)
         .add_systems(Update, (cameras, place_avatars, depth_range).chain())
+        .add_systems(Update, sync_virtual_time)
         .add_systems(
             PostUpdate,
             projection::publish.after(bevy::transform::TransformSystems::Propagate),
@@ -33,6 +36,18 @@ pub fn setup(app: &mut App) {
                 .after(VisibilitySystems::VisibilityPropagate)
                 .before(VisibilitySystems::CheckVisibility),
         );
+}
+
+fn sync_virtual_time(
+    outputs: Query<&Output>,
+    control: Option<Res<crate::control::Control>>,
+    mut time: ResMut<Time<Virtual>>,
+) {
+    if outputs.is_empty() || control.is_some_and(|control| control.rate.fps() == 0) {
+        time.pause();
+    } else {
+        time.unpause();
+    }
 }
 
 #[derive(Component, Clone, PartialEq)]
@@ -390,13 +405,19 @@ mod tests {
         let config = &app.world().get::<Character>(actor).unwrap().config;
         assert_eq!(config.monitor.as_deref(), Some("right"));
         assert_eq!(config.position, Some([45., 40.]));
-        assert!(
-            app.world_mut()
-                .resource_mut::<Messages<Notification>>()
-                .drain()
-                .next()
-                .is_none()
-        );
+        let events = app
+            .world_mut()
+            .resource_mut::<Messages<Notification>>()
+            .drain()
+            .map(|event| event.0)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ene_client_core::avatar::AvatarEvent::Drag { active: true, .. },
+                ene_client_core::avatar::AvatarEvent::Drag { active: false, .. }
+            ]
+        ));
         assert_released(&app);
     }
 

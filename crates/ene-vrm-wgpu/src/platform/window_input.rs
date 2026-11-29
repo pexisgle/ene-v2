@@ -165,12 +165,20 @@ mod tests {
                 .resource::<bevy::picking::hover::PointerCaptureMap>()
                 .is_captured(&bevy::picking::pointer::PointerId::Mouse)
         );
+        let events = app
+            .world_mut()
+            .resource_mut::<Messages<Notification>>()
+            .drain()
+            .map(|event| event.0)
+            .collect::<Vec<_>>();
         assert!(
-            app.world_mut()
-                .resource_mut::<Messages<Notification>>()
-                .drain()
-                .next()
-                .is_none(),
+            matches!(
+                events.as_slice(),
+                [
+                    ene_client_core::avatar::AvatarEvent::Drag { active: true, .. },
+                    ene_client_core::avatar::AvatarEvent::Drag { active: false, .. }
+                ]
+            ),
             "a drag must not become a click"
         );
     }

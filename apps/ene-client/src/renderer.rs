@@ -354,6 +354,9 @@ impl Bridge {
                         position,
                     });
             }
+            FrameOutput::Event(AvatarEvent::PerchLost { character }) => {
+                return self.behavior.perch_lost(&character);
+            }
             FrameOutput::Event(AvatarEvent::Touch { character, head }) => {
                 let interaction = if head { "head_pat" } else { "tap" };
                 let report = serde_json::json!({"interaction":interaction,"character":character})
@@ -363,9 +366,12 @@ impl Bridge {
                 return self.behavior.touch(&character, head, id);
             }
             FrameOutput::Event(AvatarEvent::Files { character, paths }) => {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                let reaction = self.behavior.touch(&character, false, id);
                 let _busy = self
                     .desktop_events
                     .try_send(crate::tray::Action::AvatarFiles { character, paths });
+                return reaction;
             }
             FrameOutput::Event(AvatarEvent::Head {
                 character,
@@ -424,4 +430,30 @@ fn update_models(
             health.expressions.remove(character).is_some()
         }
     });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn watch_lock(
+    frame: Arc<ene_client_core::frame::AvatarFrameState>,
+    stop: CancellationToken,
+) {
+    let lock = tokio::select! {
+        () = stop.cancelled() => return,
+        lock = tokio::time::timeout(Duration::from_secs(2), ene_platform_os::screen_lock::ScreenLock::open()) => match lock {
+            Ok(Some(lock)) => lock,
+            _ => return,
+        }
+    };
+    let mut polls = tokio::time::interval(Duration::from_millis(500));
+    polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = polls.tick() => {
+                if let Ok(Some(locked)) = tokio::time::timeout(Duration::from_millis(400), lock.active()).await {
+                    frame.set_locked(locked);
+                }
+            }
+        }
+    }
 }

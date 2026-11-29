@@ -47,6 +47,7 @@ fn perch_capability() -> w::Capability {
                 "x": {"type": "number", "description": "Logical X coordinate on the monitor."},
                 "y": {"type": "number", "description": "Logical Y coordinate on the monitor."},
                 "monitor": {"type": ["string", "null"], "description": "Optional target monitor name."},
+                "follow_window": {"type": "boolean", "description": "Follow the foreground window's top edge on Windows."},
                 "posture": {
                     "type": ["string", "null"],
                     "enum": ["sit_idle", "sit_swing_legs", "idle", null],

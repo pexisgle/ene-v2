@@ -107,6 +107,10 @@ fn perch(character: String, args: &Value) -> Result<Body> {
         character,
         monitor,
         position: [x, y],
+        follow_foreground: args
+            .get("follow_window")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 

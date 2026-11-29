@@ -150,17 +150,14 @@ fn build(_use_winit: bool) -> App {
     // Avoid spreading tiny per-frame jobs across compute workers.
     let mut task_pool_options = TaskPoolOptions::default();
     task_pool_options.compute.max_threads = 1;
-    let plugins = DefaultPlugins.build().disable::<bevy::log::LogPlugin>();
-    #[cfg(any(windows, target_os = "linux"))]
+    let plugins = DefaultPlugins
+        .build()
+        .disable::<bevy::log::LogPlugin>()
+        .disable::<bevy::app::TerminalCtrlCHandlerPlugin>();
+    #[cfg(windows)]
     let plugins = plugins.set(bevy::winit::WinitPlugin {
         run_on_any_thread: true,
     });
-    #[cfg(target_os = "linux")]
-    let plugins = if _use_winit {
-        plugins
-    } else {
-        plugins.disable::<bevy::winit::WinitPlugin>()
-    };
     app.add_plugins(
         plugins
             .set(TaskPoolPlugin { task_pool_options })
@@ -187,6 +184,12 @@ fn build(_use_winit: bool) -> App {
                 ..default()
             }),
     );
+    #[cfg(target_os = "linux")]
+    if _use_winit {
+        app.add_plugins(bevy_winit::WinitPlugin {
+            run_on_any_thread: true,
+        });
+    }
     app.add_plugins((
         VrmPlugin,
         character::setup,
