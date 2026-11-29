@@ -2,6 +2,7 @@ use super::{
     FILE_LIMIT, IMAGE_LIMIT, MAX_RESULTS, OUTPUT_LIMIT, WorkToolError,
     helpers::{Edit, edit, glob, relative, text},
     search::{Browse, Search, max_results},
+    shell,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cap_std::{ambient_authority, fs::Dir};
@@ -86,6 +87,8 @@ struct FindArgs {
     pattern: String,
 }
 
+/// A pending write or edit; every field is a borrow, so the value is cheap to pass on.
+#[derive(Clone, Copy)]
 enum FileChange<'a> {
     Write(&'a str, Option<&'a str>),
     Edit(&'a [Edit], &'a str),
@@ -168,10 +171,12 @@ impl Workspace {
     }
 
     pub(crate) fn specs(&self) -> Vec<w::Capability> {
-        FILE_TOOLS.iter().map(|tool| (tool.spec)(self)).collect()
+        let mut specs: Vec<_> = FILE_TOOLS.iter().map(|tool| (tool.spec)(self)).collect();
+        specs.extend(shell::shell_specs(self));
+        specs
     }
 
-    fn spec<T: JsonSchema>(&self, name: &str, description: &str) -> w::Capability {
+    pub(super) fn spec<T: JsonSchema>(&self, name: &str, description: &str) -> w::Capability {
         let mut schema = SchemaSettings::draft2020_12()
             .with(|settings| {
                 settings.inline_subschemas = true;
@@ -202,7 +207,7 @@ impl Workspace {
         tokio::task::spawn_blocking(move || (tool.run)(&self, input)).await?
     }
 
-    fn arguments<T: DeserializeOwned>(&self, input: Value) -> Result<T, WorkToolError> {
+    pub(super) fn arguments<T: DeserializeOwned>(&self, input: Value) -> Result<T, WorkToolError> {
         let request: Request<T> = serde_json::from_value(input)?;
         if request.workspace != self.binding {
             return Err(WorkToolError::WorkspaceChanged);

@@ -1,5 +1,128 @@
 use super::*;
 
+/// Reads a finite coordinate or angle from the capability arguments.
+fn number(args: &Value, key: &str) -> Result<f32> {
+    let value = args
+        .get(key)
+        .and_then(Value::as_f64)
+        .with_context(|| format!("{key} is required"))?;
+    let value = value as f32;
+    ensure!(value.is_finite(), "{key} must be finite");
+    Ok(value)
+}
+
+/// The motion asset for a preset name, and whether it holds a posture.
+fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
+    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
+    let file = match normalized.as_str() {
+        "idle" => "idle-breath",
+        "look-around" => "idle-look-around",
+        "adjust-posture" => "guarded-idle",
+        "nod" => "acknowledge",
+        "tilt-head" => "task-think",
+        "stretch" => "break-stretch",
+        "wave" => "welcome-back",
+        "bow" => "polite-bow",
+        "goodbye" => "goodbye-wave",
+        "peek" => "peek-curious",
+        "surprised" => "tap-surprise",
+        "shy" => "shy-fidget",
+        "cheer" => "cheer-encourage",
+        "sit" | "sit-idle" => "perch-idle",
+        "sit-swing-legs" => "perch-kick",
+        "sit-wave" => "perch-greet",
+        "listen" => "listen-active",
+        "explain" => "speak-explain",
+        "shake-head" => "disagree",
+        other => other,
+    };
+    ensure!(
+        !file.is_empty()
+            && file
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "invalid motion name"
+    );
+    let looping = matches!(
+        file,
+        "idle-breath"
+            | "idle-sway"
+            | "idle-hands-behind"
+            | "music-groove"
+            | "perch-idle"
+            | "perch-kick"
+            | "drag-held"
+    );
+    let path = crate::renderer::normalize_path(&assets.join("vrma").join(format!("{file}.vrma")))
+        .context("motion asset not found")?;
+    Ok((path, looping))
+}
+
+fn motion(character: String, args: &Value, assets: &Path) -> Result<Body> {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .context("gesture name missing")?;
+    let (motion, looping) = motion_asset(assets, name)?;
+    Ok(Body::Motion {
+        character,
+        motion: Some(motion),
+        looping,
+    })
+}
+
+/// Direct gaze: explicit angles, or `reset` to hand control back to animation.
+fn look_at(character: String, args: &Value) -> Result<Body> {
+    let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+    let (yaw_deg, pitch_deg) = if reset {
+        (None, None)
+    } else {
+        let yaw = number(args, "yaw_deg")?;
+        let pitch = number(args, "pitch_deg")?;
+        ensure!(
+            (-90.0..=90.0).contains(&yaw),
+            "yaw_deg must be in [-90, 90]"
+        );
+        ensure!(
+            (-60.0..=60.0).contains(&pitch),
+            "pitch_deg must be in [-60, 60]"
+        );
+        (Some(yaw), Some(pitch))
+    };
+    Ok(Body::LookAt {
+        character,
+        yaw_deg,
+        pitch_deg,
+    })
+}
+
+fn perch(character: String, args: &Value) -> Result<Body> {
+    let x = number(args, "x")?;
+    let y = number(args, "y")?;
+    let monitor = args
+        .get("monitor")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(Body::Place {
+        character,
+        monitor,
+        position: [x, y],
+    })
+}
+
+/// The resting posture a perch asks for, if any.
+fn perch_posture(character: &str, args: &Value, assets: &Path) -> Result<Option<Body>> {
+    let Some(posture) = args.get("posture").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let (motion, looping) = motion_asset(assets, posture)?;
+    Ok(Some(Body::Motion {
+        character: character.to_owned(),
+        motion: Some(motion),
+        looping,
+    }))
+}
+
 impl Network {
     pub(super) async fn execute(
         &self,
@@ -22,67 +145,43 @@ impl Network {
                 );
                 return crate::computer::execute(frame, command.run_id.clone(), args).await;
             }
+            if command.capability == "eye.watch" {
+                ensure!(self.device.eyes_enabled, "the eyes are off");
+                ensure!(
+                    super::observation::supported(),
+                    "this platform cannot watch windows"
+                );
+                *self.watch.lock() = super::observation::Watch::parse(&args)?;
+                return Ok(None);
+            }
             let renderer = self.renderer.as_ref().context("renderer unavailable")?;
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .context("gesture name missing")?;
+            let character = command.companion_id.clone();
             let body = match command.capability.as_str() {
-                "body.expression" => Body::Expression {
-                    character: command.companion_id.clone(),
-                    name: (name != "neutral").then(|| name.to_owned()),
-                },
-                "body.motion" => {
-                    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
-                    let file = match normalized.as_str() {
-                        "idle" => "idle-breath",
-                        "look-around" => "idle-look-around",
-                        "adjust-posture" => "guarded-idle",
-                        "nod" => "acknowledge",
-                        "tilt-head" => "task-think",
-                        "stretch" => "break-stretch",
-                        "wave" => "welcome-back",
-                        "bow" => "polite-bow",
-                        "goodbye" => "goodbye-wave",
-                        "peek" => "peek-curious",
-                        "surprised" => "tap-surprise",
-                        "shy" => "shy-fidget",
-                        "cheer" => "cheer-encourage",
-                        "sit" | "sit-idle" => "perch-idle",
-                        "sit-swing-legs" => "perch-kick",
-                        "sit-wave" => "perch-greet",
-                        "listen" => "listen-active",
-                        "explain" => "speak-explain",
-                        "shake-head" => "disagree",
-                        other => other,
-                    };
-                    ensure!(
-                        !file.is_empty()
-                            && file
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-                        "invalid motion name"
-                    );
-                    let looping = matches!(
-                        file,
-                        "idle-breath"
-                            | "idle-sway"
-                            | "idle-hands-behind"
-                            | "music-groove"
-                            | "perch-idle"
-                            | "perch-kick"
-                            | "drag-held"
-                    );
-                    let path = crate::renderer::normalize_path(
-                        &self.assets.join("vrma").join(format!("{file}.vrma")),
-                    )
-                    .context("motion asset not found")?;
-                    Body::Motion {
-                        character: command.companion_id.clone(),
-                        motion: Some(path),
-                        looping,
+                "body.expression" => {
+                    let name = args
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .context("gesture name missing")?;
+                    Body::Expression {
+                        character,
+                        name: (name != "neutral").then(|| name.to_owned()),
                     }
                 }
+                "body.look_at" => look_at(character, &args)?,
+                "body.perch" => {
+                    ensure!(
+                        renderer.command(perch(character.clone(), &args)?).await?,
+                        "renderer rejected the request"
+                    );
+                    if let Some(posture) = perch_posture(&character, &args, &self.assets)? {
+                        ensure!(
+                            renderer.command(posture).await?,
+                            "renderer rejected the request"
+                        );
+                    }
+                    return Ok(None);
+                }
+                "body.motion" => motion(character, &args, &self.assets)?,
                 capability => {
                     let plugin = self
                         .plugins
@@ -103,12 +202,13 @@ impl Network {
         .await;
         device_result(command, device, result)
     }
+
     async fn execute_file(&self, command: w::DeviceOperation, device: &str) -> w::DeviceResult {
         use base64::Engine as _;
         let result = async {
             let workspace = self.workspace.clone().context("workspace not configured")?;
             let args = serde_json::from_str(&command.arguments_json)?;
-            let mut output = workspace.execute(&command.capability, args).await?;
+            let mut output = workspace.run(&command.capability, args).await?;
             let frame = if let Some(encoded) = output
                 .as_object_mut()
                 .and_then(|object| object.remove("image_base64"))

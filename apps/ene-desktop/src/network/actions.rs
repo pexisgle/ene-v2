@@ -1,13 +1,84 @@
+use super::settings::{probe, reload, save_connection, setup_provider};
 use super::*;
 
 pub(super) async fn call(
     clients: Clients,
     updates: mpsc::Sender<Update>,
-    device: &str,
-    active: w::Activation,
     action: Action,
+    path: &Path,
 ) -> Result<()> {
-    let mut settings = false;
+    let settings = match action {
+        action @ (Action::History(..)
+        | Action::Send(..)
+        | Action::Stop(..)
+        | Action::StopWork(..)
+        | Action::Answer(..)) => {
+            chat(&clients, &updates, action).await?;
+            false
+        }
+        action @ (Action::Settings
+        | Action::SetupProvider(..)
+        | Action::SetupModel(..)
+        | Action::SetupSearch { .. }
+        | Action::Models(..)
+        | Action::McpTools(..)
+        | Action::Probe(..)) => setup(&clients, &updates, action).await?,
+        action @ (Action::PutConnection(..)
+        | Action::DeleteConnection(..)
+        | Action::Credential(..)
+        | Action::CredentialBulk(..)
+        | Action::Policy(..)
+        | Action::PutRule(..)
+        | Action::DeleteRule(..)
+        | Action::PutPlugin(..)
+        | Action::DeletePlugin(..)) => {
+            write(&clients, action).await?;
+            true
+        }
+        action @ (Action::PutCharacter(..)
+        | Action::DeleteCharacter(..)
+        | Action::DeleteCompanion(..)
+        | Action::PutCompanion(..)
+        | Action::Preview(..)
+        | Action::Import(..)
+        | Action::Export(..)) => {
+            state(&clients, &updates, action).await?;
+            false
+        }
+        Action::TestSpeech(companion_id, text) => {
+            clients
+                .voice
+                .speak(w::SpeakRequest {
+                    mutation: mutation(0),
+                    companion_id,
+                    text,
+                    ..Default::default()
+                })
+                .await?;
+            false
+        }
+        Action::RemoteHost(target) => {
+            let saved = save_remote_host(path, target).await?;
+            updates.send(Update::RemoteHost(saved)).await?;
+            false
+        }
+        Action::Activate(_)
+        | Action::AvatarScale(_)
+        | Action::ResetHistory
+        | Action::Workspace(_)
+        | Action::Eyes(_)
+        | Action::Input(_)
+        | Action::Speaker(_)
+        | Action::ClientPlugin { .. } => false,
+    };
+    if settings {
+        reload(&clients, &updates).await?;
+    }
+    Ok(())
+}
+
+/// Chat traffic. The dispatcher routes only the variants matched here.
+async fn chat(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action) -> Result<()> {
     match action {
         Action::History(companion, before) => {
             let history = clients
@@ -42,8 +113,15 @@ pub(super) async fn call(
         Action::Answer(query) => {
             clients.settings.answer(query).await?;
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Provider and model setup. Returns whether the settings pane must reload.
+async fn setup(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action) -> Result<bool> {
+    match action {
         Action::Settings => {
-            settings = true;
             let audit = clients
                 .settings
                 .audit_history(w::AuditQuery {
@@ -53,130 +131,47 @@ pub(super) async fn call(
                 .await?
                 .into_owned();
             updates.send(Update::Audit(audit.items)).await?;
+            Ok(true)
         }
         Action::SetupProvider(connection, secret) => {
-            let saved = if connection.revision == 0 {
+            setup_provider(clients, updates, connection, secret).await?;
+            Ok(false)
+        }
+        Action::SetupModel(companion, model) => {
+            setup_model(clients, companion, model).await?;
+            Ok(false)
+        }
+        Action::SetupSearch { connection, secret } => {
+            let saved = save_connection(clients, connection).await?;
+            if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
                 clients
-                    .settings
-                    .put_connection(w::ConnectionChange {
-                        mutation: mutation(0),
-                        connection: Some(connection).into(),
-                        ..Default::default()
-                    })
-                    .await?
-                    .into_owned()
-            } else {
-                connection
-            };
-            if let Some(secret) = secret {
-                let credential = clients
                     .settings
                     .set_credential(w::CredentialChange {
                         mutation: mutation(saved.revision),
-                        connection_id: saved.id.clone(),
+                        connection_id: saved.id,
                         secret: Some(secret),
                         ..Default::default()
                     })
-                    .await;
-                if let Err(error) = credential {
-                    updates
-                        .send(Update::Settings(
-                            clients
-                                .settings
-                                .get(w::Empty::default())
-                                .await?
-                                .into_owned(),
-                        ))
-                        .await?;
-                    return Err(error.into());
-                }
+                    .await?;
             }
-            updates
-                .send(Update::Settings(
-                    clients
-                        .settings
-                        .get(w::Empty::default())
-                        .await?
-                        .into_owned(),
-                ))
-                .await?;
-            let models = clients
-                .settings
-                .models(w::Id {
-                    id: saved.id,
-                    ..Default::default()
-                })
-                .await;
-            match models {
-                Ok(models) => {
-                    updates
-                        .send(Update::Models(models.into_owned().ids))
-                        .await?
-                }
-                Err(err)
-                    if err.code == connectrpc::ErrorCode::Unauthenticated
-                        || err.code == connectrpc::ErrorCode::ResourceExhausted =>
-                {
-                    return Err(err.into());
-                }
-                Err(_) => updates.send(Update::Models(Vec::new())).await?,
-            }
-        }
-        Action::SetupModel(mut companion, model) => {
-            clients
-                .settings
-                .probe(w::ProbeRequest {
-                    connection_id: model.connection_id.clone(),
-                    model: Some(model.clone()).into(),
-                    ..Default::default()
-                })
-                .await?;
-            companion
-                .models
-                .retain(|selection| selection.role != model.role);
-            for role in [
-                w::model_selection::Role::Work,
-                w::model_selection::Role::Policy,
-            ] {
-                if companion.models.iter().all(|item| item.role != role) {
-                    companion.models.push(w::ModelSelection {
-                        role: role.into(),
-                        ..model.clone()
-                    });
-                }
-            }
-            companion.models.push(model);
-            clients
-                .state
-                .put_companion(w::CompanionChange {
-                    mutation: mutation(companion.revision),
-                    companion: Some(companion).into(),
-                    ..Default::default()
-                })
-                .await?;
-        }
-        Action::PutConnection(query) => {
-            clients.settings.put_connection(query).await?;
-            settings = true;
-        }
-        Action::DeleteConnection(query) => {
-            clients.settings.delete_connection(query).await?;
-            settings = true;
-        }
-        Action::Credential(query) => {
-            clients.settings.set_credential(query).await?;
-            settings = true;
+            Ok(true)
         }
         Action::Models(id) => {
             let models = clients
                 .settings
                 .models(w::Id {
-                    id,
+                    id: id.clone(),
                     ..Default::default()
                 })
                 .await?
                 .into_owned();
-            updates.send(Update::Models(models.ids)).await?;
+            updates
+                .send(Update::Models {
+                    connection: Some(id),
+                    ids: models.ids,
+                })
+                .await?;
+            Ok(false)
         }
         Action::McpTools(id) => {
             let response = clients
@@ -189,33 +184,105 @@ pub(super) async fn call(
             updates
                 .send(Update::McpTools(response.into_owned().ids))
                 .await?;
+            Ok(false)
         }
         Action::Probe(query) => {
-            clients.settings.probe(query).await?;
-            updates
-                .send(Update::Notice("接続を確認しました。".into()))
-                .await?;
+            probe(clients, updates, query).await?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Probes the model, then stores it on the companion with work and policy
+/// selections filled in when they are still missing.
+async fn setup_model(
+    clients: &Clients,
+    mut companion: w::Companion,
+    model: w::ModelSelection,
+) -> Result<()> {
+    clients
+        .settings
+        .probe(w::ProbeRequest {
+            connection_id: model.connection_id.clone(),
+            model: Some(model.clone()).into(),
+            ..Default::default()
+        })
+        .await?;
+    companion
+        .models
+        .retain(|selection| selection.role != model.role);
+    for role in [
+        w::model_selection::Role::Work,
+        w::model_selection::Role::Policy,
+    ] {
+        if companion.models.iter().all(|item| item.role != role) {
+            companion.models.push(w::ModelSelection {
+                role: role.into(),
+                ..model.clone()
+            });
+        }
+    }
+    companion.models.push(model);
+    clients
+        .state
+        .put_companion(w::CompanionChange {
+            mutation: mutation(companion.revision),
+            companion: Some(companion).into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// Settings writes. Every one of these leaves the settings pane stale.
+async fn write(clients: &Clients, action: Action) -> Result<()> {
+    match action {
+        Action::PutConnection(query) => {
+            clients.settings.put_connection(query).await?;
+        }
+        Action::DeleteConnection(query) => {
+            clients.settings.delete_connection(query).await?;
+        }
+        Action::Credential(query) => {
+            clients.settings.set_credential(query).await?;
+        }
+        Action::CredentialBulk(connections, secret) => {
+            for connection in connections {
+                clients
+                    .settings
+                    .set_credential(w::CredentialChange {
+                        mutation: mutation(connection.revision),
+                        connection_id: connection.id,
+                        secret: Some(secret.clone()),
+                        ..Default::default()
+                    })
+                    .await?;
+            }
         }
         Action::Policy(query) => {
             clients.settings.put_policy(query).await?;
-            settings = true;
         }
         Action::PutRule(query) => {
             clients.settings.put_rule(query).await?;
-            settings = true;
         }
         Action::DeleteRule(query) => {
             clients.settings.delete_rule(query).await?;
-            settings = true;
         }
         Action::PutPlugin(query) => {
             clients.settings.put_plugin(query).await?;
-            settings = true;
         }
         Action::DeletePlugin(query) => {
             clients.settings.delete_plugin(query).await?;
-            settings = true;
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Companion and character edits, including package import and export.
+async fn state(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action) -> Result<()> {
+    match action {
         Action::PutCharacter(query) => {
             clients.state.put_character(query).await?;
         }
@@ -233,111 +300,50 @@ pub(super) async fn call(
             updates.send(Update::PreviewReply(preview.text)).await?;
         }
         Action::Import(path) => {
-            ensure!(
-                tokio::fs::metadata(&path).await?.len() <= 48 * 1024 * 1024,
-                "character file too large"
-            );
-            let package = serde_json::from_slice(&tokio::fs::read(path).await?)?;
-            clients
-                .state
-                .import_character(w::ImportRequest {
-                    mutation: mutation(0),
-                    package: Some(package).into(),
-                    ..Default::default()
-                })
-                .await?;
+            import(clients, path).await?;
         }
         Action::Export(request, path) => {
-            let package = clients.state.export_character(request).await?.into_owned();
-            save_new(path, &package).await?;
-            updates
-                .send(Update::Notice(if package.warnings.is_empty() {
-                    "書き出しました。".into()
-                } else {
-                    package.warnings.join("\n")
-                }))
-                .await?;
+            export(clients, updates, request, path).await?;
         }
-        Action::Capture(_, pcm, rate, diagnostic) => {
-            ensure!(active.device_id == device, "another device is active");
-            let pieces = pcm
-                .chunks(16384)
-                .map(|chunk| w::AudioInput {
-                    device_id: device.into(),
-                    generation: active.generation,
-                    sample_rate: rate,
-                    pcm: chunk.to_vec(),
-                    diagnostic,
-                    ..Default::default()
-                })
-                .chain(std::iter::once(w::AudioInput {
-                    device_id: device.into(),
-                    generation: active.generation,
-                    sample_rate: rate,
-                    commit: true,
-                    diagnostic,
-                    request_key: id(),
-                    ..Default::default()
-                }))
-                .collect::<Vec<_>>();
-            let mut stream = clients.voice.input().await?;
-            for piece in pieces {
-                stream.send(piece).await?;
-            }
-            stream.close_send();
-            while let Some(response) = stream.message::<w::Transcription>().await? {
-                if diagnostic {
-                    let text = response.to_owned_message().text;
-                    updates.send(Update::Transcribed(text)).await?;
-                }
-            }
-        }
-        Action::TestSpeech(companion_id, text) => {
-            clients
-                .voice
-                .speak(w::SpeakRequest {
-                    mutation: mutation(0),
-                    companion_id,
-                    text,
-                    ..Default::default()
-                })
-                .await?;
-        }
-        Action::Interrupt(_) => {
-            if active.device_id == device {
-                let mut stream = clients.voice.input().await?;
-                stream
-                    .send(w::AudioInput {
-                        device_id: device.into(),
-                        generation: active.generation,
-                        interrupt: true,
-                        ..Default::default()
-                    })
-                    .await?;
-                stream.close_send();
-                while stream.message::<w::Transcription>().await?.is_some() {}
-            }
-        }
-        Action::Activate(_)
-        | Action::AvatarScale(_)
-        | Action::ResetHistory
-        | Action::Workspace(_)
-        | Action::Eyes(_)
-        | Action::Input(_)
-        | Action::Speaker(_)
-        | Action::ClientPlugin { .. } => {}
+        _ => {}
     }
-    if settings {
-        updates
-            .send(Update::Settings(
-                clients
-                    .settings
-                    .get(w::Empty::default())
-                    .await?
-                    .into_owned(),
-            ))
-            .await?;
-    }
+    Ok(())
+}
+
+/// Reads one character package from disk and imports it.
+async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
+    ensure!(
+        tokio::fs::metadata(&path).await?.len() <= 48 * 1024 * 1024,
+        "character file too large"
+    );
+    let package = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+    clients
+        .state
+        .import_character(w::ImportRequest {
+            mutation: mutation(0),
+            package: Some(package).into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// Writes one character package and reports what the host warned about.
+async fn export(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    request: w::ExportRequest,
+    path: PathBuf,
+) -> Result<()> {
+    let package = clients.state.export_character(request).await?.into_owned();
+    save_new(path, &package).await?;
+    updates
+        .send(Update::Notice(if package.warnings.is_empty() {
+            "書き出しました。".into()
+        } else {
+            package.warnings.join("\n")
+        }))
+        .await?;
     Ok(())
 }
 
@@ -352,4 +358,31 @@ async fn save_new(path: PathBuf, package: &impl Serialize) -> Result<()> {
     file.write_all(&bytes).await?;
     file.sync_all().await?;
     Ok(())
+}
+
+/// Writes or removes the protected remote host target beside the discovery file.
+///
+/// The token never leaves the private config file, and the endpoint is validated
+/// with the same https-only rules the client enforces at connect time.
+async fn save_remote_host(path: &Path, target: Option<RemoteHost>) -> Result<Option<String>> {
+    let private = path.with_file_name("remote.json");
+    let Some(target) = target else {
+        match tokio::fs::remove_file(&private).await {
+            Ok(()) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    ene_rpc::validate_remote_endpoint(&target.endpoint)
+        .map_err(|error| anyhow::anyhow!("remote endpoint rejected: {error}"))?;
+    let endpoint = target.endpoint.trim().to_owned();
+    let payload = serde_json::json!({ "endpoint": endpoint, "token": target.token.trim() });
+    let runtime = path
+        .parent()
+        .context("discovery path has no runtime directory")?;
+    tokio::fs::create_dir_all(runtime).await?;
+    let staged = runtime.join("remote.json.staged");
+    tokio::fs::write(&staged, serde_json::to_vec(&payload)?).await?;
+    tokio::fs::rename(&staged, &private).await?;
+    Ok(Some(endpoint))
 }

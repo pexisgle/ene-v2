@@ -18,7 +18,11 @@ pub(super) struct Clients {
 
 impl Clients {
     pub(super) fn connect(file: &Path) -> Result<(Self, bool)> {
-        let handle = std::fs::File::open(file)?;
+        // An explicitly configured remote host wins over the local discovery
+        // file the managed host publishes.
+        let remote = file.with_file_name("remote.json");
+        let chosen = if remote.is_file() { &remote } else { file };
+        let handle = std::fs::File::open(chosen)?;
         private_fs::verify(&handle)?;
         let Discovery { endpoint, token } = serde_json::from_reader(handle)?;
         let local = endpoint.starts_with("http://");

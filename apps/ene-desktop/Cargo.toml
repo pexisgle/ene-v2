@@ -16,12 +16,14 @@ globset = "0.4"
 hex.workspace = true
 parking_lot.workspace = true
 regex = "1"
+rubato.workspace = true
 schemars = "1"
 thiserror = "2"
 clap.workspace = true
 connectrpc.workspace = true
 cpal = "0.18"
 directories = "6"
+earshot = "1.2.2"
 private-fs = "0.2.1"
 ene-core.workspace = true
 ene-domain.workspace = true
@@ -64,5 +66,6 @@ x11rb = { version = "0.14", features = ["screensaver"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.27", default-features = false }
+windows = { version = "0.62", features = ["Win32_System_Threading"] }
 winit = { version = "0.30.13", default-features = false }
 xcap = { version = "0.9.10", default-features = false }

@@ -1,8 +1,10 @@
-use std::io;
+use serde_json::Value;
+use std::{io, sync::Arc};
 
 mod files;
 mod helpers;
 mod search;
+mod shell;
 
 pub(crate) use files::{PREFIX, Workspace};
 
@@ -42,6 +44,14 @@ pub(crate) enum WorkToolError {
     FileTooLarge,
     #[error("file contents changed since the last read")]
     StaleFile,
+    #[error("a command is required")]
+    EmptyCommand,
+    #[error("the shell for this platform is unavailable")]
+    ShellUnavailable,
+    #[error("the shell pipes are unavailable")]
+    ShellPipesUnavailable,
+    #[error("the command exceeded the 60 second limit")]
+    CommandTimedOut,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -50,4 +60,21 @@ pub(crate) enum WorkToolError {
     Glob(#[from] globset::Error),
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
+}
+
+impl Workspace {
+    /// Runs one workspace capability.
+    ///
+    /// Shell commands stay on the async path so their containment and deadline
+    /// work, and the file tools keep their blocking pool.
+    pub(crate) async fn run(
+        self: Arc<Self>,
+        capability: &str,
+        input: Value,
+    ) -> Result<Value, WorkToolError> {
+        if shell::owns(capability) {
+            return shell::run_shell(&self, input).await;
+        }
+        self.execute(capability, input).await
+    }
 }

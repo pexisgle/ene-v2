@@ -234,7 +234,7 @@ pub(crate) async fn execute(
         return Ok(Some(wire));
     }
     let frame = frame.take().context("capture a fresh screenshot first")?;
-    tokio::task::spawn_blocking(move || native::physical(|| apply(frame, &run, input))).await??;
+    tokio::task::spawn_blocking(move || native::physical(|| apply(&frame, &run, input))).await??;
     Ok(None)
 }
 
@@ -327,7 +327,7 @@ fn focused(expected: Option<Desktop>) -> Result<Desktop> {
     }
 }
 
-fn apply(frame: Frame, run: &str, input: Input) -> Result<()> {
+fn apply(frame: &Frame, run: &str, input: Input) -> Result<()> {
     let expected = match &input {
         Input::Move { frame_id, .. }
         | Input::Click { frame_id, .. }
