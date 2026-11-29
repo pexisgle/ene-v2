@@ -1,56 +1,60 @@
-mod administration;
-mod companions;
-mod connections;
-mod forms;
-mod plugins_section;
-mod save;
-mod voice;
+//! `設定 — ene`: the four-chapter settings studio.
+//!
+//! The window owns one [`Settings`] value: the host configuration it mirrors,
+//! the open editor form (anchored to the row it belongs to), the single shared
+//! dropdown state and the chapter it is showing.
 
+mod administration;
+mod chapters;
+mod character_form;
+mod character_template;
+mod characters;
+mod companions;
+mod connection_row;
+mod connections;
+mod credentials;
+mod dropdown;
+mod fields;
+mod forms;
+mod mcp_wizard;
+mod plugins_section;
+mod policy;
+mod provider_form;
+mod remote;
+mod role_editor;
+mod roles;
+mod save;
+mod schema_options;
+mod voice;
+mod web_search_card;
+mod widgets;
+
+pub(crate) use chapters::Chapter;
 use connections::is_mcp;
+use dropdown::{Choice, PickerSpec, PickerState};
+pub(in crate::settings) use fields::{FieldInput, FieldSpec};
+pub(in crate::settings) use roles::{ROLES, role_icon};
 
 use crate::{
     network::{Action, mutation},
-    ui::{
-        icons::{Icon, icon},
-        theme::Theme,
-    },
+    ui::{icons::Icon, theme::Theme, widgets::Tone},
     window::{Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
-use gpui::base::Disableable as _;
-use gpui::component::{
-    button::{Button, ButtonVariants as _},
-    input::{Input, InputState, Textarea, TextareaState},
-};
+use gpui::component::input::{Input, InputState, TextareaState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div,
     px,
 };
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-const ROLES: &[(Role, &str)] = &[
-    (Role::Dialogue, "対話"),
-    (Role::Work, "作業"),
-    (Role::Perception, "知覚"),
-    (Role::Reflection, "記憶の整理"),
-    (Role::Policy, "安全判定"),
-    (Role::Embedding, "埋め込み"),
-    (Role::Synthesis, "音声合成"),
-    (Role::Transcription, "音声認識"),
-];
-
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(crate) enum Chapter {
-    #[default]
-    Companions,
-    Connections,
-    Voice,
-    Device,
-}
-
-#[derive(Clone, Copy)]
+/// Which editor form is open; the target row decides where it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Form {
     Provider,
     Character,
@@ -64,102 +68,76 @@ pub(super) enum Form {
     Package,
 }
 
-pub(super) enum FieldInput {
-    Line(Entity<InputState>),
-    Multi(Entity<TextareaState>),
+/// Collapsible panels that are not full editor forms.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Panels {
+    pub(super) create_companion: bool,
+    pub(super) import_template: bool,
+    pub(super) remote_host: bool,
+    pub(super) add_mcp: bool,
 }
 
-impl FieldInput {
-    pub(super) fn text(&self, cx: &App) -> String {
-        match self {
-            Self::Line(input) => input.read(cx).value().trim().to_owned(),
-            Self::Multi(area) => area.read(cx).value().trim().to_owned(),
-        }
-    }
-
-    pub(super) fn unmask(&self, cx: &App) -> String {
-        match self {
-            Self::Line(input) => input.read(cx).unmask_value().to_string(),
-            Self::Multi(area) => area.read(cx).value().to_string(),
-        }
-    }
-
-    pub(super) fn set(&self, text: String, window: &mut GpuiWindow, cx: &mut Context<Window>) {
-        match self {
-            Self::Line(input) => input.update(cx, |input, cx| input.set_value(text, window, cx)),
-            Self::Multi(area) => area.update(cx, |area, cx| area.set_value(text, window, cx)),
-        }
-    }
-
-    pub(super) fn render(&self) -> gpui::AnyElement {
-        match self {
-            Self::Line(input) => Input::new(input).into_any_element(),
-            Self::Multi(area) => Textarea::new(area).into_any_element(),
-        }
-    }
+/// What one studio render borrows from the window, bundled to keep the entry
+/// point inside the argument limit.
+#[derive(Clone, Copy)]
+pub(crate) struct Studio<'a> {
+    pub(crate) companion_id: &'a str,
+    pub(crate) local: &'a crate::Local,
+    pub(crate) managed: bool,
+    pub(crate) pod_visible: bool,
 }
 
-pub(super) struct FieldSpec {
-    pub label: &'static str,
-    pub value: String,
-    pub multiline: bool,
-    pub rows: usize,
-    pub masked: bool,
-}
-
-impl FieldSpec {
-    pub(super) fn line(label: &'static str, value: String) -> Self {
-        Self {
-            label,
-            value,
-            multiline: false,
-            rows: 1,
-            masked: false,
-        }
-    }
-
-    pub(super) fn masked(label: &'static str, value: String) -> Self {
-        Self {
-            label,
-            value,
-            multiline: false,
-            rows: 1,
-            masked: true,
-        }
-    }
-
-    pub(super) fn multi(label: &'static str, value: String, rows: usize) -> Self {
-        Self {
-            label,
-            value,
-            multiline: true,
-            rows,
-            masked: false,
-        }
+impl Studio<'_> {
+    /// Whether this device is the one currently holding the conversation.
+    pub(crate) fn active(self, snapshot: &w::Snapshot) -> bool {
+        snapshot.activations.iter().any(|entry| {
+            entry.companion_id == self.companion_id && entry.device_id == self.local.id
+        })
     }
 }
 
 pub(crate) struct Settings {
-    pub data: w::Settings,
-    pub models: Vec<String>,
-    pub mcp_tools: Vec<String>,
-    pub preview_reply: String,
-    pub audit: Vec<w::AuditEntry>,
+    pub(crate) data: w::Settings,
+    pub(crate) models: Vec<String>,
+    pub(crate) speakers: Vec<String>,
+    pub(crate) mcp_tools: Vec<String>,
+    pub(crate) preview_reply: String,
+    pub(crate) audit: Vec<w::AuditEntry>,
+    /// The saved remote HTTPS endpoint, when one is configured.
+    pub(crate) remote_current: Option<String>,
+    /// Per-connection probe outcome for the badge in `接続`.
+    pub(crate) probe: BTreeMap<String, Result<(), String>>,
     pub(crate) voice: voice::VoiceTest,
-    chapter: Chapter,
-    form: Option<Form>,
-    fields: Vec<(&'static str, FieldInput)>,
-    connection: w::Connection,
-    character: w::Character,
-    companion: w::Companion,
-    provider: w::ProviderKind,
-    all_mcp_tools: bool,
-    role: Role,
-    full_access: bool,
-    rule_allow: bool,
-    export_profile: bool,
-    export_avatar: bool,
-    export_voice: bool,
+    pub(super) panels: Panels,
+    pub(super) chapter: Chapter,
+    pub(super) form: Option<Form>,
+    pub(super) target: String,
+    pub(in crate::settings) fields: Vec<(&'static str, FieldInput)>,
+    pub(super) delete_armed: Option<String>,
+    /// The connection whose stored key is armed for deletion.
+    pub(super) credential_armed: Option<String>,
+    /// Whether saving the key also applies it to every other Sakura connection.
+    pub(super) credential_bulk: bool,
+    /// Whether the Google Agent Platform block shows the raw JSON editor.
+    pub(super) schema_raw: bool,
+    pub(super) preview_pending: bool,
+    pub(super) connection: w::Connection,
+    pub(super) character: w::Character,
+    pub(super) companion: w::Companion,
+    pub(super) provider: w::ProviderKind,
+    pub(super) all_mcp_tools: bool,
+    pub(super) role: Role,
+    pub(super) full_access: bool,
+    pub(super) rule_allow: bool,
+    pub(super) export_profile: bool,
+    pub(super) export_avatar: bool,
+    pub(super) export_voice: bool,
+    pub(super) remote_endpoint: Entity<InputState>,
+    pub(super) remote_token: Entity<InputState>,
+    pub(in crate::settings) mcp: mcp_wizard::McpWizard,
+    pub(in crate::settings) search: web_search_card::SearchCard,
+    picker: PickerState,
+    picker_key: Option<String>,
 }
 
 impl Settings {
@@ -167,13 +145,23 @@ impl Settings {
         Self {
             data: w::Settings::default(),
             models: Vec::new(),
+            speakers: Vec::new(),
             mcp_tools: Vec::new(),
             preview_reply: String::new(),
             audit: Vec::new(),
+            remote_current: None,
+            probe: BTreeMap::new(),
             voice: voice::VoiceTest::new(window, cx),
-            chapter: Chapter::Connections,
+            panels: Panels::default(),
+            chapter: Chapter::default(),
             form: None,
+            target: String::new(),
             fields: Vec::new(),
+            delete_armed: None,
+            credential_armed: None,
+            credential_bulk: false,
+            schema_raw: false,
+            preview_pending: false,
             connection: w::Connection::default(),
             character: w::Character::default(),
             companion: w::Companion::default(),
@@ -185,15 +173,43 @@ impl Settings {
             export_profile: true,
             export_avatar: true,
             export_voice: true,
+            remote_endpoint: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://ene.example.com/rpc")),
+            remote_token: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Owner Bearer トークン")
+                    .masked(true)
+            }),
+            mcp: mcp_wizard::McpWizard::new(window, cx),
+            search: web_search_card::SearchCard::new(window, cx),
+            picker: PickerState::new(window, cx, "絞り込み…"),
+            picker_key: None,
         }
     }
 
-    /// Rebinds persistent settings inputs (like VoiceTest phrase) to the SettingsWindow itself
-    /// so keyboard focus and typing always work inside the settings window.
-    pub(crate) fn bind_window(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+    /// Rebinds every input to the settings window so typing and focus land in
+    /// the studio rather than the pod.
+    pub(crate) fn bind_window(
+        &mut self,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Window>,
+        config: &Path,
+    ) {
         self.voice.rebind(window, cx);
+        self.picker.rebind(window, cx);
+        self.mcp.rebind(window, cx);
+        self.search.rebind(window, cx);
         self.form = None;
+        self.target.clear();
         self.fields.clear();
+        self.picker_key = None;
+        self.remote_current = remote::read_host(config);
+        if let Some(endpoint) = self.remote_current.clone() {
+            self.remote_endpoint
+                .update(cx, |input, cx| input.set_value(endpoint, window, cx));
+        }
+        let active = web_search_card::active(&self.data.connections).cloned();
+        self.search.sync(active.as_ref(), window, cx);
     }
 
     pub(crate) fn set_field_value(
@@ -208,140 +224,60 @@ impl Settings {
         }
     }
 
-    pub(crate) fn render(
+    /// Shows or hides the API key the open credential form carries.
+    pub(super) fn set_credential_masked(
         &self,
+        masked: bool,
+        window: &mut GpuiWindow,
         cx: &mut Context<Window>,
-        snapshot: &w::Snapshot,
-        companion_id: &str,
-        local: &crate::Local,
-        managed: bool,
-    ) -> impl IntoElement {
-        let theme = Theme::strawberry_milk();
-        let chapters = [
-            (Chapter::Companions, "コンパニオン", Icon::Heart),
-            (Chapter::Connections, "接続", Icon::Plug),
-            (Chapter::Voice, "音声テスト", Icon::Volume),
-            (Chapter::Device, "この端末", Icon::Sliders),
-        ];
-        let sidebar = div()
-            .w(px(176.0))
-            .flex_none()
-            .h_full()
-            .bg(theme.bg_milk)
-            .border_r_1()
-            .border_color(theme.border_title)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .mb_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(Icon::Sparkles, 16., theme.accent))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.accent_soft_fg)
-                            .child("ene 設定"),
-                    ),
-            )
-            .children(chapters.into_iter().map(|(chapter, label, kind)| {
-                let active = self.chapter == chapter;
-                div()
-                    .id(gpui::SharedString::from(format!("chapter-{label}")))
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .bg(if active {
-                        theme.bg_surface
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme.border
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if active {
-                        theme.accent_soft_fg
-                    } else {
-                        theme.ink_muted
-                    })
-                    .font_weight(if active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .child(icon(
-                        kind,
-                        15.,
-                        if active {
-                            theme.accent
-                        } else {
-                            theme.ink_muted
-                        },
-                    ))
-                    .child(div().text_sm().child(label))
-                    .on_click(cx.listener(move |window, _, _, cx| {
-                        let editor = window.editor();
-                        editor.chapter = chapter;
-                        editor.form = None;
-                        editor.fields.clear();
-                        cx.notify();
-                    }))
-            }));
-        let content = match self.chapter {
-            Chapter::Companions => {
-                companions::render(self, snapshot, companion_id, cx).into_any_element()
-            }
-            Chapter::Connections => {
-                connections::render(self, snapshot, companion_id, cx).into_any_element()
-            }
-            Chapter::Voice => self.voice.render(cx).into_any_element(),
-            Chapter::Device => {
-                administration::device_chapter(self, snapshot, companion_id, local, managed, cx)
-                    .into_any_element()
-            }
-        };
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(sidebar)
-            .child(
-                div()
-                    .id("settings-body")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .children(self.form.map(|form| self.form(form, cx)))
-                    .child(content),
-            )
+    ) {
+        if let Some((_, input)) = self.fields.first() {
+            input.set_masked(masked, window, cx);
+        }
     }
 
-    pub(super) fn open(
+    pub(crate) fn record_probe(&mut self, connection: String, result: Result<(), String>) {
+        self.probe.insert(connection, result);
+    }
+
+    /// The last probe outcome for a connection, `None` while unchecked.
+    pub(super) fn probe_result(&self, connection: &str) -> Option<&Result<(), String>> {
+        self.probe.get(connection)
+    }
+
+    /// Whether a connection serves speech, so its model list is a speaker list.
+    pub(crate) fn is_voice_connection(&self, id: &str) -> bool {
+        self.data
+            .connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .is_some_and(|connection| connection.kind == w::ProviderKind::Voicevox)
+    }
+
+    pub(crate) fn set_chapter(&mut self, chapter: Chapter) {
+        self.chapter = chapter;
+        self.form = None;
+        self.target.clear();
+        self.fields.clear();
+        self.picker_key = None;
+        self.delete_armed = None;
+        self.credential_armed = None;
+        self.credential_bulk = false;
+        self.schema_raw = false;
+        self.preview_pending = false;
+        self.panels = Panels::default();
+    }
+
+    pub(in crate::settings) fn open(
         &mut self,
         form: Form,
+        target: String,
         specs: impl IntoIterator<Item = FieldSpec>,
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
         self.form = Some(form);
+        self.target = target;
         self.fields = specs
             .into_iter()
             .map(|spec| {
@@ -365,118 +301,149 @@ impl Settings {
             .collect();
     }
 
-    pub(super) fn edit_provider(
+    pub(super) fn close_form(&mut self) {
+        self.form = None;
+        self.target.clear();
+        self.fields.clear();
+        self.picker_key = None;
+        self.credential_bulk = false;
+        self.schema_raw = false;
+    }
+
+    /// True when the open form edits the row `target` of the given kind.
+    pub(super) fn editing(&self, form: Form, target: &str) -> bool {
+        self.form == Some(form) && self.target == target
+    }
+
+    /// True when the open form creates a new item of this kind.
+    pub(super) fn creating(&self, form: Form) -> bool {
+        self.form == Some(form) && self.target.is_empty()
+    }
+
+    pub(super) fn picker_open(&self, key: &str) -> bool {
+        self.picker_key.as_deref() == Some(key)
+    }
+
+    pub(super) fn toggle_picker(
         &mut self,
-        provider: w::Connection,
+        key: &str,
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
-        self.provider = provider
-            .kind
-            .as_known()
-            .filter(|kind| *kind != w::ProviderKind::Unspecified)
-            .unwrap_or(w::ProviderKind::OpenaiCompatible);
-        self.all_mcp_tools = provider.mcp_tools.all;
-        let mut env_lines: Vec<String> = provider
-            .env
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        env_lines.sort();
-        let mut header_lines: Vec<String> = provider
-            .headers
-            .iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect();
-        header_lines.sort();
-        let fields = [
-            FieldSpec::line("名前", provider.name.clone()),
-            FieldSpec::line("URL", provider.endpoint.clone()),
-            FieldSpec::line("コマンド", provider.command.clone()),
-            FieldSpec::multi("引数（1行に1つ）", provider.args.join("\n"), 3),
-            FieldSpec::line("プラグイン ID", provider.plugin_id.clone()),
-            FieldSpec::line("エントリーポイント", provider.entrypoint.clone()),
-            FieldSpec::line(
-                "認証用環境変数",
-                provider.credential_env.clone().unwrap_or_default(),
-            ),
-            FieldSpec::line(
-                "許可するツール名（カンマ区切り）",
-                provider.mcp_tools.names.join(", "),
-            ),
-            FieldSpec::line("アダプター ID", provider.adapter.clone()),
-            FieldSpec::multi("詳細設定（JSON）", provider.options_json.clone(), 2),
-            FieldSpec::line("作業ディレクトリ（cwd）", provider.cwd.clone()),
-            FieldSpec::multi(
-                "環境変数（KEY=VALUE を改行区切り）",
-                env_lines.join("\n"),
-                3,
-            ),
-            FieldSpec::line(
-                "秘密情報を渡す環境変数名（secret_env_var）",
-                provider.secret_env_var.clone(),
-            ),
-            FieldSpec::line(
-                "認証ヘッダー名（空欄時は Bearer）",
-                provider.auth_header.clone(),
-            ),
-            FieldSpec::multi(
-                "カスタムヘッダー（Name: Value を改行区切り）",
-                header_lines.join("\n"),
-                3,
-            ),
-        ];
-        self.connection = provider;
-        self.open(Form::Provider, fields, window, cx);
+        if self.picker_open(key) {
+            self.picker_key = None;
+        } else {
+            self.picker.clear(window, cx);
+            self.picker_key = Some(key.to_owned());
+        }
     }
 
-    pub(super) fn edit_character(
-        &mut self,
-        character: w::Character,
-        window: &mut GpuiWindow,
+    pub(super) fn picker_query(&self, cx: &App) -> String {
+        if self.picker_key.is_some() {
+            self.picker.query(cx)
+        } else {
+            String::new()
+        }
+    }
+
+    pub(in crate::settings) fn picker_state(&self) -> &PickerState {
+        &self.picker
+    }
+
+    pub(super) fn close_picker(&mut self) {
+        self.picker_key = None;
+    }
+
+    /// Speaker identifiers offered by the voice picker.
+    pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
+        self.speakers
+            .iter()
+            .cloned()
+            .map(|speaker| {
+                let detail = speaker
+                    .split_once(':')
+                    .map_or_else(|| speaker.clone(), |(id, _)| format!("ID: {id}"));
+                Choice {
+                    value: speaker.clone(),
+                    label: speaker,
+                    detail: Some(detail),
+                }
+            })
+            .collect()
+    }
+
+    /// Models offered by a connection, or its speakers when it is a voice one.
+    pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
+        if self.is_voice_connection(connection) {
+            return self.speaker_choices();
+        }
+        self.models.iter().cloned().map(Choice::plain).collect()
+    }
+
+    pub(crate) fn render(
+        &self,
         cx: &mut Context<Window>,
-    ) {
-        let profile = &character.profile;
-        let fields = [
-            FieldSpec::line("名前", profile.name.clone()),
-            FieldSpec::multi("人格の核", profile.persona.clone(), 3),
-            FieldSpec::multi("話し方", profile.speech.clone(), 2),
-            FieldSpec::multi("性格の側面（改行区切り）", profile.facets.join("\n"), 3),
-            FieldSpec::multi("会話例（改行区切り）", profile.examples.join("\n"), 3),
-            FieldSpec::multi("背景（改行区切り）", profile.background.join("\n"), 3),
-            FieldSpec::multi("表現語彙（改行区切り）", profile.expressions.join("\n"), 2),
-            FieldSpec::line("VRM パス", character.avatar.clone()),
-            FieldSpec::line("声のプリセット", character.voice.clone()),
-        ];
-        self.character = character;
-        self.open(Form::Character, fields, window, cx);
+        voice: &crate::sound::VoiceDiagnostics,
+        snapshot: &w::Snapshot,
+        studio: Studio<'_>,
+    ) -> impl IntoElement {
+        let theme = Theme::strawberry_milk();
+        let items: Vec<widgets::ChapterItem> = Chapter::ALL
+            .into_iter()
+            .map(|chapter| widgets::ChapterItem {
+                id: chapter.key(),
+                label: chapter.label(),
+                icon: chapter.icon(),
+            })
+            .collect();
+        let switcher = cx.entity();
+        let sidebar = widgets::sidebar(&items, self.chapter.key(), &theme, move |key| {
+            let switcher = switcher.clone();
+            Box::new(move |_, cx| {
+                let chapter = Chapter::from_key(key);
+                switcher.update(cx, |window, cx| {
+                    window.switch_chapter(chapter);
+                    cx.notify();
+                });
+            })
+        });
+        let body = match self.chapter {
+            Chapter::Companions => {
+                companions::render(self, snapshot, studio.companion_id, cx).into_any_element()
+            }
+            Chapter::Connections => {
+                connections::render(self, snapshot, studio.companion_id, cx).into_any_element()
+            }
+            Chapter::Voice => self.voice.render(self, voice, cx).into_any_element(),
+            Chapter::Device => {
+                administration::device_chapter(self, snapshot, studio, cx).into_any_element()
+            }
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.bg_surface)
+            .text_color(theme.ink)
+            .child(widgets::titlebar(&theme))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(28.))
+                            .py(px(22.))
+                            .child(body),
+                    ),
+            )
     }
-}
-
-pub(super) fn section(label: &'static str, action: impl IntoElement) -> impl IntoElement {
-    let theme = Theme::strawberry_milk();
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_color(theme.ink)
-        .mb(px(4.0))
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui::FontWeight::BOLD)
-                .child(label),
-        )
-        .child(action)
-}
-
-pub(super) fn action(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<gpui::SharedString>,
-    action: Action,
-    cx: &Context<Window>,
-) -> Button {
-    Button::new(id)
-        .label(label)
-        .on_click(cx.listener(move |window, _, _, cx| window.apply_settings(action.clone(), cx)))
 }

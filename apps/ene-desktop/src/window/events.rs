@@ -9,6 +9,7 @@ pub(super) fn apply_update(
     match update {
         Update::Connection(value) => {
             this.connected = value;
+            this.ever_connected |= value;
             if value {
                 this.submit(Action::Settings);
             } else {
@@ -17,7 +18,8 @@ pub(super) fn apply_update(
                     draft.sending = false;
                 }
                 this.playback.clear();
-                this.capture_generation = None;
+                this.voice.reset();
+                this.voice.stt_status = "未接続".into();
                 this.working = None;
                 this.partial.clear();
             }
@@ -46,8 +48,32 @@ pub(super) fn apply_update(
             this.local.avatar_scale = scale;
             this.persist();
         }
-        Update::Transcribed(text) => this.settings.voice.transcript = text,
-        Update::Models(models) => this.settings.models = models,
+        Update::Voice(diagnostics) => this.voice = diagnostics,
+        Update::Transcription {
+            text,
+            is_final,
+            diagnostic,
+        } => {
+            if is_final {
+                this.voice.interim_text.clear();
+                if diagnostic {
+                    this.settings.voice.transcript.clone_from(&text);
+                }
+                this.voice.remember(text);
+            } else {
+                this.voice.interim_text = text;
+            }
+        }
+        Update::Models { connection, ids } => {
+            let speakers = connection
+                .as_deref()
+                .is_some_and(|id| this.settings.is_voice_connection(id));
+            if speakers {
+                this.settings.speakers = ids;
+            } else {
+                this.settings.models = ids;
+            }
+        }
         Update::McpTools(tools) => {
             let count = tools.len();
             this.settings.mcp_tools = tools;
@@ -57,8 +83,17 @@ pub(super) fn apply_update(
             this.settings.preview_reply = text;
         }
         Update::Audit(audit) => this.settings.audit = audit,
+        Update::Probe { connection, result } => this.settings.record_probe(connection, result),
+        Update::RemoteHost(endpoint) => {
+            this.settings.remote_current = endpoint;
+            this.notice = if this.settings.remote_current.is_some() {
+                "遠隔ホスト設定を保存しました。次回の起動で遠隔 HTTPS ホストへ接続します。".into()
+            } else {
+                "ローカルホスト（自動検出）に戻しました。".into()
+            };
+        }
         Update::Audio(audio) => {
-            if this.local.speaker && this.playback.push(audio).is_err() {
+            if this.local.speaker && this.playback.push(&audio).is_err() {
                 this.notice = "音声出力を開けません。".into();
             }
             return;

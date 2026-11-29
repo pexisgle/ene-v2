@@ -1,399 +1,402 @@
+//! `この端末`: hardware and perception switches, policy rules, audit trail,
+//! plugins and the host target.
+//!
+//! Every boolean the chapter owns is an animated switch, and the privacy notes
+//! spell out exactly what leaves the machine.
+
 use super::*;
+use crate::ui::widgets::ButtonStyle;
 
-fn localize_decision(decision: &str) -> &str {
-    match decision {
-        "allow" | "allowed" | "Allow" => "承認",
-        "deny" | "denied" | "Deny" => "拒否",
-        "ask" | "confirm" | "Ask" => "カード確認",
-        other => other,
-    }
-}
-
-fn localize_source(source: &str) -> &str {
-    match source {
-        "user" | "card" => "ユーザー確認",
-        "rule" => "保存ルール",
-        "policy" => "安全判定",
-        "hard" => "安全ガード",
-        "full_access" => "FullAccess",
-        other => other,
-    }
+/// The device this desktop is registered as, when the snapshot knows it.
+fn this_device<'a>(snapshot: &'a w::Snapshot, id: &str) -> Option<&'a w::Device> {
+    snapshot.devices.iter().find(|device| device.id == id)
 }
 
 pub(super) fn device_chapter(
     settings: &Settings,
     snapshot: &w::Snapshot,
-    companion_id: &str,
-    local: &crate::Local,
-    managed: bool,
+    studio: Studio<'_>,
     cx: &Context<Window>,
 ) -> impl IntoElement {
     let theme = Theme::strawberry_milk();
-    let policy = (*settings.data.policy).clone();
-    let saved = policy.clone();
-    let is_active = snapshot
-        .activations
-        .iter()
-        .any(|active| active.companion_id == companion_id && active.device_id == local.id);
-    let work_auto_rule = settings
-        .data
-        .rules
-        .iter()
-        .find(|rule| rule.digest == "op:work.*" && rule.allow)
-        .cloned();
-
-    let rules = settings.data.rules.iter().map(|rule| {
-        let digest = rule.digest.clone();
-        let op = rule.operation.clone();
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .text_xs()
-                            .bg(if rule.allow {
-                                theme.mint_soft
-                            } else {
-                                theme.danger_soft
-                            })
-                            .text_color(if rule.allow {
-                                theme.mint_fg
-                            } else {
-                                theme.danger_fg
-                            })
-                            .child(if rule.allow { "許可" } else { "拒否" }),
-                    )
-                    .child(div().text_sm().child(if rule.receiver.is_empty() {
-                        rule.operation.clone()
-                    } else {
-                        format!("{} ({})", rule.operation, rule.receiver)
-                    })),
-            )
-            .child(
-                Button::new(format!("rule-{digest}"))
-                    .label("解除")
-                    .on_click(cx.listener(move |owner, _, window, cx| {
-                        owner.confirm_action(
-                            (&format!("ルール「{op}」を解除しますか？"), None, "解除"),
-                            Action::DeleteRule(w::DeleteRequest {
-                                mutation: mutation(1),
-                                id: digest.clone(),
-                                ..Default::default()
-                            }),
-                            window,
-                            cx,
-                        );
-                    })),
-            )
-    });
-
-    let audit = settings.audit.iter().map(|row| {
-        div()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .text_xs()
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(row.operation.clone()),
-            )
-            .child(div().text_color(theme.ink_muted).child(format!(
-                "{} · {}",
-                localize_decision(&row.decision),
-                localize_source(&row.source)
-            )))
-    });
-
+    let header = widgets::chapter_header(
+        "この端末",
+        "見守り・画面操作・読み上げと、ツール実行の許可ルールをここで決めます。",
+        &theme,
+    );
+    let active = studio.active(snapshot);
     div()
+        .w_full()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(px(16.))
+        .child(header)
+        .child(hardware_card(snapshot, studio, active, &theme, cx))
+        .child(policy::card(settings, &theme, cx))
+        .child(policy::audit(settings, &theme, cx))
+        .child(plugins_section::plugins_and_danger(
+            settings,
+            studio.local,
+            studio.managed,
+            &theme,
+            cx,
+        ))
+        .child(remote::card(settings, cx))
+        .into_element()
+}
+
+/// Switches, avatar controls, workspace folder and declared capabilities.
+fn hardware_card(
+    snapshot: &w::Snapshot,
+    studio: Studio<'_>,
+    active: bool,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let local = studio.local;
+    let version = snapshot.host_version.clone();
+    let link = if version.is_empty() {
+        crate::ui::widgets::status_pill("接続中", Some(theme.mint), theme.mint_soft, theme.mint_fg)
+    } else {
+        crate::ui::widgets::status_pill(
+            format!("接続中 (v{version})"),
+            Some(theme.mint),
+            theme.mint_soft,
+            theme.mint_fg,
+        )
+    };
+    let activation = if active {
+        crate::ui::widgets::status_pill(
+            "この端末で対話中",
+            Some(theme.mint),
+            theme.mint_soft,
+            theme.mint_fg,
+        )
+    } else {
+        let target = studio.companion_id.to_owned();
+        widgets::action_button(
+            "dev-activate-this",
+            "この端末に切り替える",
+            ButtonStyle::new(Tone::Primary)
+                .icon(Icon::Check)
+                .enabled(!target.is_empty()),
+            cx,
+            move |window, _, cx| {
+                if target.is_empty() {
+                    return;
+                }
+                window.apply_settings(Action::Activate(target.clone()), cx);
+            },
+        )
+    };
+    let mut card = widgets::card(theme)
+        .child(widgets::row_frame(
+            false,
+            "対話の担当端末",
+            Some(link),
+            activation,
+            theme,
+        ))
+        .child(eyes_row(local, theme, cx))
         .child(
             div()
-                .p_4()
-                .rounded_xl()
-                .bg(theme.bg_surface)
-                .border_1()
-                .border_color(theme.border)
+                .px(px(16.))
+                .pb(px(12.))
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(if cfg!(windows) {
+                    "オンの間、活動情報をモデルの提供元に送ります。画像対応モデルには操作中のモニターの画像も送ります。"
+                } else {
+                    "オンの間、ウィンドウと活動情報を、設定されたモデルの提供元に送ります。"
+                }),
+        );
+    if crate::computer::available() {
+        card = card
+            .child(input_row(local, theme, cx))
+            .child(
+                div()
+                    .px(px(16.))
+                    .pb(px(12.))
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child(
+                        "オンの間、手はこの端末のアプリを操作できます。作業で取得した画面は作業モデルの提供元へ送ります。",
+                    ),
+            );
+    }
+    card.child(speaker_row(local, theme, cx))
+        .child(pod_row(studio.pod_visible, theme, cx))
+        .child(avatar_block(local, theme, cx))
+        .child(workspace_row(local, theme, cx))
+        .child(capabilities_block(snapshot, studio.local, theme))
+        .into_any_element()
+}
+
+fn eyes_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let eyes = local.eyes;
+    let supported = crate::network::watch_supported();
+    widgets::row_frame(
+        true,
+        "目の見守り",
+        Some(if eyes {
+            crate::ui::widgets::status_pill(
+                "活動を評価",
+                Some(theme.mint),
+                theme.mint_soft,
+                theme.mint_fg,
+            )
+        } else {
+            crate::ui::widgets::status_pill("オフ", None, theme.bg_blush, theme.ink_muted)
+        }),
+        crate::ui::widgets::toggle_switch(
+            "dev-eyes-toggle",
+            eyes,
+            supported || eyes,
+            theme,
+            widgets::deferred(cx, move |window, _, cx| {
+                window.apply_settings(Action::Eyes(!eyes), cx);
+            }),
+        ),
+        theme,
+    )
+}
+
+fn input_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let input = local.input;
+    let title = if crate::computer::portal_session() {
+        "共有ポータルでの画面取得"
+    } else {
+        "画面取得と操作"
+    };
+    widgets::row_frame(
+        true,
+        title,
+        Some(if input {
+            crate::ui::widgets::status_pill(
+                "許可中",
+                Some(theme.mint),
+                theme.mint_soft,
+                theme.mint_fg,
+            )
+        } else {
+            crate::ui::widgets::status_pill("停止中", None, theme.bg_blush, theme.ink_muted)
+        }),
+        crate::ui::widgets::toggle_switch(
+            "dev-computer-use",
+            input,
+            true,
+            theme,
+            widgets::deferred(cx, move |window, _, cx| {
+                window.apply_settings(Action::Input(!input), cx);
+            }),
+        ),
+        theme,
+    )
+}
+
+fn speaker_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let speaker = local.speaker;
+    widgets::row_frame(
+        true,
+        "読み上げ",
+        Some(if speaker {
+            crate::ui::widgets::status_pill(
+                "有効",
+                Some(theme.mint),
+                theme.mint_soft,
+                theme.mint_fg,
+            )
+        } else {
+            crate::ui::widgets::status_pill("消音", None, theme.bg_blush, theme.ink_muted)
+        }),
+        crate::ui::widgets::toggle_switch(
+            "dev-speaker-toggle",
+            speaker,
+            true,
+            theme,
+            widgets::deferred(cx, move |window, _, cx| window.toggle_speaker_with(cx)),
+        ),
+        theme,
+    )
+}
+
+fn pod_row(pod_visible: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    widgets::row_frame(
+        true,
+        "対話ポッド表示",
+        Some(if pod_visible {
+            crate::ui::widgets::status_pill(
+                "表示中",
+                Some(theme.mint),
+                theme.mint_soft,
+                theme.mint_fg,
+            )
+        } else {
+            crate::ui::widgets::status_pill(
+                "非表示",
+                Some(theme.ink_placeholder),
+                theme.bg_blush,
+                theme.ink_muted,
+            )
+        }),
+        crate::ui::widgets::toggle_switch(
+            "dev-pod-toggle",
+            pod_visible,
+            true,
+            theme,
+            widgets::deferred(cx, move |window, _, cx| window.toggle_pod(cx)),
+        ),
+        theme,
+    )
+}
+
+fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let scale = local.avatar_scale;
+    let chips = [75_f32, 100., 125., 150.].into_iter().map(|percent| {
+        let selected = (scale - percent).abs() < 1.0;
+        widgets::action_button(
+            format!("avatar-scale-{percent}"),
+            format!("{percent}%"),
+            ButtonStyle::new(if selected { Tone::Primary } else { Tone::Ghost }),
+            cx,
+            move |window, _, cx| window.apply_settings(Action::AvatarScale(percent), cx),
+        )
+    });
+    div()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.border)
+        .px(px(16.))
+        .py(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(
+            div()
+                .w_full()
                 .flex()
-                .flex_col()
-                .gap_3()
-                .child(section("この端末とアバター", div()))
-                .when(!companion_id.is_empty(), |card| {
-                    let comp = companion_id.to_owned();
-                    card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child("この端末をアクティブにする")
-                            .child(if is_active {
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(theme.mint_soft)
-                                    .text_color(theme.mint_fg)
-                                    .text_xs()
-                                    .child("アクティブ")
-                                    .into_any_element()
-                            } else {
-                                action(
-                                    "device-activate",
-                                    "アクティブにする",
-                                    Action::Activate(comp),
-                                    cx,
-                                )
-                                .primary()
-                                .into_any_element()
-                            }),
-                    )
-                })
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child("この端末の見守り（画面観察）")
-                        .child(action(
-                            "eyes",
-                            if local.eyes { "有効" } else { "無効" },
-                            Action::Eyes(!local.eyes),
-                            cx,
-                        )),
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme.ink)
+                        .child("アバター表示"),
                 )
-                .when(crate::computer::available(), |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(if crate::computer::portal_session() {
-                                "共有ポータルでの画面取得"
-                            } else {
-                                "この端末の画面取得と操作"
-                            })
-                            .child(action(
-                                "desktop-input",
-                                if local.input { "有効" } else { "無効" },
-                                Action::Input(!local.input),
-                                cx,
-                            )),
-                    )
-                })
+                .child(widgets::action_button(
+                    "avatar-center",
+                    "中央に戻す",
+                    ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
+                    cx,
+                    |window, _, cx| window.center_avatar(cx),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child("アバターの大きさ")
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .children([75., 100., 125., 150.].into_iter().map(|scale| {
-                                    Button::new(format!("avatar-scale-{scale}"))
-                                        .label(format!("{scale}%"))
-                                        .when(local.avatar_scale == scale, Button::primary)
-                                        .on_click(cx.listener(move |owner, _, _, cx| {
-                                            owner.apply_settings(Action::AvatarScale(scale), cx)
-                                        }))
-                                }))
-                                .child(Button::new("avatar-center").label("中央に戻す").on_click(
-                                    cx.listener(|owner, _, _, cx| {
-                                        owner.center_avatar(cx);
-                                    }),
-                                )),
-                        ),
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme.ink_muted)
+                        .child("表示倍率"),
                 )
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_sm().child(local.workspace.as_ref().map_or_else(
-                            || "作業フォルダー: 未設定".to_owned(),
-                            |path| format!("作業フォルダー: {}", path.display()),
-                        )))
-                        .child(
-                            Button::new("workspace")
-                                .label("フォルダーを選ぶ")
-                                .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx))),
-                        ),
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(chips),
                 ),
         )
+        .into_any_element()
+}
+
+fn workspace_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let label = local.workspace.as_ref().map_or_else(
+        || "作業フォルダー: 未設定".to_owned(),
+        |path| format!("作業フォルダー: {}", path.display()),
+    );
+    div()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.border)
+        .px(px(16.))
+        .py(px(14.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
         .child(
             div()
-                .p_4()
-                .rounded_xl()
-                .bg(theme.bg_surface)
-                .border_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(section(
-                    "承認ルールとポリシー",
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new("add-rule")
-                                .label("ルールを追加")
-                                .on_click(cx.listener(|window, _, w, cx| {
-                                    let editor = window.editor();
-                                    editor.rule_allow = true;
-                                    editor.open(
-                                        Form::Rule,
-                                        [
-                                            FieldSpec::line(
-                                                "操作パターン（例: work.* / web_search）",
-                                                String::new(),
-                                            ),
-                                            FieldSpec::line(
-                                                "接続先フィルター（任意）",
-                                                String::new(),
-                                            ),
-                                        ],
-                                        w,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("edit-policy")
-                                .label("自由文ポリシーを編集")
-                                .on_click(cx.listener(move |window, _, w, cx| {
-                                    let editor = window.editor();
-                                    editor.full_access = saved.full_access;
-                                    editor.open(
-                                        Form::Policy,
-                                        [
-                                            FieldSpec::multi(
-                                                "自由文ポリシー",
-                                                saved.text.clone(),
-                                                4,
-                                            ),
-                                            FieldSpec::line(
-                                                "毎回確認する操作名（カンマ区切り）",
-                                                saved.always_confirm.join(", "),
-                                            ),
-                                        ],
-                                        w,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                })),
-                        ),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .p_2p5()
-                        .rounded_lg()
-                        .bg(theme.bg_blush)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .child("作業フォルダーの確認を省略"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.ink_muted)
-                                        .child("work.*（読み取り・検索・編集）を自動許可します"),
-                                ),
-                        )
-                        .child(
-                            Button::new("toggle-work-auto")
-                                .label(if work_auto_rule.is_some() {
-                                    "有効"
-                                } else {
-                                    "無効"
-                                })
-                                .when(work_auto_rule.is_some(), Button::primary)
-                                .on_click(cx.listener(move |owner, _, _, cx| {
-                                    if let Some(existing) = &work_auto_rule {
-                                        owner.apply_settings(
-                                            Action::DeleteRule(w::DeleteRequest {
-                                                mutation: mutation(1),
-                                                id: existing.digest.clone(),
-                                                ..Default::default()
-                                            }),
-                                            cx,
-                                        );
-                                    } else {
-                                        owner.apply_settings(
-                                            Action::PutRule(w::RuleChange {
-                                                mutation: mutation(0),
-                                                rule: Some(w::Rule {
-                                                    digest: "op:work.*".into(),
-                                                    operation: "work.*".into(),
-                                                    allow: true,
-                                                    ..Default::default()
-                                                })
-                                                .into(),
-                                                ..Default::default()
-                                            }),
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        ),
-                )
-                .child(div().p_3().rounded_lg().bg(theme.bg_blush).text_sm().child(
-                    if policy.text.is_empty() {
-                        "自由文ポリシー: 未設定".to_owned()
-                    } else {
-                        policy.text
-                    },
-                ))
-                .when(!settings.data.rules.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("登録済みルール"),
-                    )
-                    .children(rules)
-                })
-                .child(section(
-                    "判定履歴",
-                    action("refresh-audit", "更新", Action::Settings, cx),
-                ))
-                .children(audit),
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(label),
         )
-        .child(plugins_section::plugins_and_danger(
-            settings, local, managed, cx,
+        .child(widgets::action_button(
+            "workspace",
+            "フォルダーを選ぶ",
+            ButtonStyle::new(Tone::Ghost).icon(Icon::Folder),
+            cx,
+            |window, _, cx| window.choose_workspace(cx),
         ))
+        .into_any_element()
+}
+
+fn capabilities_block(snapshot: &w::Snapshot, local: &crate::Local, theme: &Theme) -> AnyElement {
+    let mut pills: Vec<AnyElement> =
+        this_device(snapshot, &local.id).map_or_else(Vec::new, |device| {
+            device
+                .capabilities
+                .iter()
+                .map(|capability| crate::ui::widgets::kind_pill(capability.name.clone(), theme))
+                .collect()
+        });
+    if pills.is_empty() {
+        pills.push(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child("登録なし")
+                .into_any_element(),
+        );
+    }
+    div()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.border)
+        .px(px(16.))
+        .py(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme.ink)
+                .child("この端末の公開機能"),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(pills),
+        )
+        .into_any_element()
 }

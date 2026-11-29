@@ -1,221 +1,324 @@
+//! Translating the open editor back into host mutations.
+//!
+//! Every form closes itself once it produces at least one action; the caller
+//! only forwards them.
+
+use super::provider_form::{
+    ADAPTER, ARGS, AUTH_HEADER, COMMAND, CREDENTIAL_ENV, CWD, ENDPOINT, ENTRYPOINT, ENV, HEADERS,
+    NAME, OPTIONS_JSON, PLUGIN_ID, SCHEMA_LOCATION, SCHEMA_PROJECT, SECRET_ENV, TOOLS,
+};
 use super::*;
 
-fn parse_kv_lines(raw: &str, sep: char) -> Vec<(String, String)> {
+/// Reads the open form's inputs by index.
+struct Drafts<'a> {
+    settings: &'a Settings,
+    cx: &'a App,
+}
+
+impl Drafts<'_> {
+    fn text(&self, index: usize) -> String {
+        self.settings
+            .fields
+            .get(index)
+            .map_or_else(String::new, |(_, field)| field.text(self.cx))
+    }
+
+    fn unmask(&self, index: usize) -> String {
+        self.settings
+            .fields
+            .get(index)
+            .map_or_else(String::new, |(_, field)| field.unmask(self.cx))
+    }
+
+    fn lines(&self, index: usize) -> Vec<String> {
+        split_list(&self.text(index), '\n')
+    }
+}
+
+fn split_list(raw: &str, separator: char) -> Vec<String> {
+    raw.split(separator)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Turns `KEY=VALUE` or `Name: Value` lines into the pairs a map field holds.
+pub(super) fn parse_kv_lines(raw: &str, separator: char) -> Vec<(String, String)> {
     raw.lines()
         .filter_map(|line| {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 return None;
             }
-            let (k, v) = trimmed.split_once(sep)?;
-            let k = k.trim();
-            if k.is_empty() {
+            let (key, value) = trimmed.split_once(separator)?;
+            let key = key.trim();
+            if key.is_empty() {
                 None
             } else {
-                Some((k.to_owned(), v.trim().to_owned()))
+                Some((key.to_owned(), value.trim().to_owned()))
             }
         })
         .collect()
 }
 
-pub(super) fn save_form(
-    settings: &mut Settings,
-    form: Form,
-    cx: &Context<Window>,
-) -> Option<Action> {
-    let field = |index: usize| {
-        settings
-            .fields
-            .get(index)
-            .map_or_else(String::new, |(_, field)| field.text(cx))
-    };
-    let lines = |index: usize| -> Vec<String> {
-        field(index)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let action = match form {
-        Form::Provider => {
-            let mut connection = settings.connection.clone();
-            connection.kind = settings.provider.into();
-            connection.name = field(0);
-            connection.endpoint = field(1);
-            connection.command = field(2);
-            connection.args = lines(3);
-            connection.plugin_id = field(4);
-            connection.entrypoint = field(5);
-            connection.credential_env = Some(field(6)).filter(|name| !name.is_empty());
-            connection.adapter = field(8);
-            connection.options_json = field(9);
-            connection.cwd = field(10);
-            connection.env = parse_kv_lines(&field(11), '=').into_iter().collect();
-            connection.secret_env_var = field(12);
-            connection.auth_header = field(13);
-            connection.headers = parse_kv_lines(&field(14), ':').into_iter().collect();
-            connection.mcp_tools = is_mcp(Some(settings.provider))
-                .then(|| w::McpToolScope {
-                    all: settings.all_mcp_tools,
-                    names: if settings.all_mcp_tools {
-                        Vec::new()
-                    } else {
-                        field(7)
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    },
-                    ..Default::default()
-                })
-                .into();
-            connection.send_data = if is_mcp(Some(settings.provider)) {
-                vec!["承認済みの操作引数".into()]
-            } else {
-                vec!["割り当てた用途の入力（会話・参照情報・音声など）".into()]
-            };
-            Action::PutConnection(w::ConnectionChange {
-                mutation: mutation(connection.revision),
-                connection: Some(connection).into(),
-                ..Default::default()
-            })
-        }
-        Form::Credential => Action::Credential(w::CredentialChange {
-            mutation: mutation(settings.connection.revision),
-            connection_id: settings.connection.id.clone(),
-            secret: settings
-                .fields
-                .first()
-                .map(|(_, input)| input.unmask(cx))
-                .filter(|value| !value.is_empty()),
-            ..Default::default()
-        }),
-        Form::Character => {
-            let mut character = settings.character.clone();
-            character.profile = Some(w::Profile {
-                name: field(0),
-                persona: field(1),
-                speech: field(2),
-                facets: lines(3),
-                examples: lines(4),
-                background: lines(5),
-                expressions: lines(6),
-                ..Default::default()
-            })
-            .into();
-            character.avatar = field(7);
-            character.voice = field(8);
-            Action::PutCharacter(w::CharacterChange {
-                mutation: mutation(character.revision),
-                character: Some(character).into(),
-                ..Default::default()
-            })
-        }
-        Form::Companion | Form::Role => {
-            let mut companion = settings.companion.clone();
-            if matches!(form, Form::Companion) {
-                companion.name = field(0);
-            } else {
-                companion.models.retain(|model| model.role != settings.role);
-                let model = field(0);
-                if !model.is_empty() {
-                    companion.models.push(w::ModelSelection {
-                        role: settings.role.into(),
-                        connection_id: settings.connection.id.clone(),
-                        model,
-                        ..Default::default()
-                    });
-                }
-            }
-            Action::PutCompanion(w::CompanionChange {
-                mutation: mutation(companion.revision),
-                companion: Some(companion).into(),
-                ..Default::default()
-            })
-        }
-        Form::Policy => {
-            let mut policy = (*settings.data.policy).clone();
-            policy.text = field(0);
-            policy.always_confirm = field(1)
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect();
-            policy.full_access = settings.full_access;
-            Action::Policy(w::PolicyChange {
-                mutation: mutation(policy.revision),
-                policy: Some(policy).into(),
-                ..Default::default()
-            })
-        }
-        Form::Rule => {
-            let operation = field(0);
-            if operation.is_empty() {
-                return None;
-            }
-            let receiver = field(1);
-            let digest = if receiver.is_empty() {
-                format!("op:{operation}")
-            } else {
-                format!("op:{operation}@{receiver}")
-            };
-            Action::PutRule(w::RuleChange {
+/// Clamps a tuning value into the range the engines accept.
+fn tuning(raw: &str, fallback: f32, low: f32, high: f32) -> f32 {
+    raw.parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+        .clamp(low, high)
+}
+
+/// Builds the mutations the open form represents, closing it on success.
+pub(super) fn save_form(settings: &mut Settings, form: Form, cx: &Context<Window>) -> Vec<Action> {
+    let actions = {
+        let drafts = Drafts { settings, cx };
+        match form {
+            Form::Provider => vec![provider_action(&drafts)],
+            Form::Credential => credential_actions(&drafts),
+            Form::Character => vec![character_action(&drafts)],
+            Form::Companion | Form::Role => vec![companion_action(&drafts, form)],
+            Form::Policy => vec![policy_action(&drafts)],
+            Form::Rule => rule_action(&drafts).into_iter().collect(),
+            Form::Plugin => vec![Action::PutPlugin(w::PluginChange {
                 mutation: mutation(0),
-                rule: Some(w::Rule {
-                    digest,
-                    operation,
-                    receiver,
-                    allow: settings.rule_allow,
+                plugin: Some(w::Plugin {
+                    path: drafts.text(0),
                     ..Default::default()
                 })
                 .into(),
                 ..Default::default()
-            })
-        }
-        Form::ClientPlugin => {
-            let path = PathBuf::from(field(0));
-            if path.as_os_str().is_empty() {
-                return None;
-            }
-            Action::ClientPlugin {
-                path,
-                enabled: true,
-            }
-        }
-        Form::Plugin => Action::PutPlugin(w::PluginChange {
-            mutation: mutation(0),
-            plugin: Some(w::Plugin {
-                path: field(0),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        }),
-        Form::Package => {
-            let path = field(0);
-            if path.is_empty() {
-                return None;
-            }
-            if settings.character.id.is_empty() {
-                Action::Import(PathBuf::from(path))
-            } else {
-                Action::Export(
-                    w::ExportRequest {
-                        id: settings.character.id.clone(),
-                        profile: settings.export_profile,
-                        avatar: settings.export_avatar,
-                        voice: settings.export_voice,
-                        ..Default::default()
-                    },
-                    PathBuf::from(path),
-                )
-            }
+            })],
+            Form::ClientPlugin => client_plugin_action(&drafts).into_iter().collect(),
+            Form::Package => package_action(&drafts).into_iter().collect(),
         }
     };
-    settings.form = None;
-    settings.fields.clear();
-    Some(action)
+    if !actions.is_empty() {
+        settings.close_form();
+    }
+    actions
+}
+
+fn client_plugin_action(drafts: &Drafts<'_>) -> Option<Action> {
+    let path = PathBuf::from(drafts.text(0));
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    Some(Action::ClientPlugin {
+        path,
+        enabled: true,
+    })
+}
+
+fn provider_action(drafts: &Drafts<'_>) -> Action {
+    let settings = drafts.settings;
+    let mut connection = settings.connection.clone();
+    connection.kind = settings.provider.into();
+    connection.name = drafts.text(NAME);
+    connection.endpoint = drafts.text(ENDPOINT);
+    connection.command = drafts.text(COMMAND);
+    connection.args = drafts.lines(ARGS);
+    connection.plugin_id = drafts.text(PLUGIN_ID);
+    connection.entrypoint = drafts.text(ENTRYPOINT);
+    connection.credential_env = Some(drafts.text(CREDENTIAL_ENV)).filter(|name| !name.is_empty());
+    connection.adapter = drafts.text(ADAPTER);
+    connection.options_json = options_json(drafts);
+    connection.cwd = drafts.text(CWD);
+    connection.env = parse_kv_lines(&drafts.text(ENV), '=').into_iter().collect();
+    connection.secret_env_var = drafts.text(SECRET_ENV);
+    connection.auth_header = drafts.text(AUTH_HEADER);
+    connection.headers = parse_kv_lines(&drafts.text(HEADERS), ':')
+        .into_iter()
+        .collect();
+    connection.mcp_tools = is_mcp(Some(settings.provider))
+        .then(|| w::McpToolScope {
+            all: settings.all_mcp_tools,
+            names: if settings.all_mcp_tools {
+                Vec::new()
+            } else {
+                split_list(&drafts.text(TOOLS), ',')
+            },
+            ..Default::default()
+        })
+        .into();
+    connection.send_data = if is_mcp(Some(settings.provider)) {
+        vec!["承認済みの操作引数".into()]
+    } else {
+        vec!["割り当てた用途の入力（会話・参照情報・音声など）".into()]
+    };
+    Action::PutConnection(w::ConnectionChange {
+        mutation: mutation(connection.revision),
+        connection: Some(connection).into(),
+        ..Default::default()
+    })
+}
+
+/// The options block, either composed from the explicit inputs or raw.
+fn options_json(drafts: &Drafts<'_>) -> String {
+    let settings = drafts.settings;
+    let adapter = drafts.text(ADAPTER);
+    if schema_options::is_agent_platform(&adapter) && !settings.schema_raw {
+        return schema_options::compose(
+            &drafts.text(SCHEMA_PROJECT),
+            &drafts.text(SCHEMA_LOCATION),
+        );
+    }
+    drafts.text(OPTIONS_JSON)
+}
+
+fn credential_actions(drafts: &Drafts<'_>) -> Vec<Action> {
+    let settings = drafts.settings;
+    let secret = drafts.unmask(0);
+    if secret.is_empty() {
+        return Vec::new();
+    }
+    if settings.credential_bulk {
+        let sakura = credentials::sakura_connections(&settings.data.connections);
+        if sakura.len() > 1 {
+            return vec![Action::CredentialBulk(sakura, secret)];
+        }
+    }
+    vec![Action::Credential(w::CredentialChange {
+        mutation: mutation(settings.connection.revision),
+        connection_id: settings.connection.id.clone(),
+        secret: Some(secret),
+        ..Default::default()
+    })]
+}
+
+fn character_action(drafts: &Drafts<'_>) -> Action {
+    let mut character = drafts.settings.character.clone();
+    character.profile = Some(w::Profile {
+        name: drafts.text(0),
+        persona: drafts.text(1),
+        speech: drafts.text(2),
+        facets: drafts.lines(3),
+        examples: drafts.lines(4),
+        background: drafts.lines(5),
+        expressions: drafts.lines(6),
+        ..Default::default()
+    })
+    .into();
+    character.avatar = drafts.text(7);
+    character.voice = drafts.text(8);
+    character.voice_tuning = Some(w::VoiceTuning {
+        speed: tuning(&drafts.text(9), 1.0, 0.5, 2.0),
+        pitch: tuning(&drafts.text(10), 0.0, -0.15, 0.15),
+        style: drafts.text(11),
+        ..Default::default()
+    })
+    .into();
+    Action::PutCharacter(w::CharacterChange {
+        mutation: mutation(character.revision),
+        character: Some(character).into(),
+        ..Default::default()
+    })
+}
+
+fn companion_action(drafts: &Drafts<'_>, form: Form) -> Action {
+    let settings = drafts.settings;
+    let mut companion = settings.companion.clone();
+    if form == Form::Companion {
+        let name = drafts.text(0);
+        if !name.is_empty() {
+            companion.name = name;
+        }
+    } else {
+        companion.models.retain(|model| model.role != settings.role);
+        let model = drafts.text(0);
+        if !model.is_empty() && !settings.connection.id.is_empty() {
+            companion.models.push(w::ModelSelection {
+                role: settings.role.into(),
+                connection_id: settings.connection.id.clone(),
+                model,
+                dimensions: dimensions(drafts, settings.role),
+                ..Default::default()
+            });
+        }
+    }
+    Action::PutCompanion(w::CompanionChange {
+        mutation: mutation(companion.revision),
+        companion: Some(companion).into(),
+        ..Default::default()
+    })
+}
+
+/// The vector width an embedding assignment pins, `0` for every other role.
+fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
+    if role != Role::Embedding {
+        return 0;
+    }
+    drafts.text(1).parse::<u32>().unwrap_or_default()
+}
+
+fn policy_action(drafts: &Drafts<'_>) -> Action {
+    let settings = drafts.settings;
+    let mut policy = (*settings.data.policy).clone();
+    policy.text = drafts.text(0);
+    policy.always_confirm = split_list(&drafts.text(1), ',');
+    policy.full_access = settings.full_access;
+    Action::Policy(w::PolicyChange {
+        mutation: mutation(policy.revision),
+        policy: Some(policy).into(),
+        ..Default::default()
+    })
+}
+
+fn rule_action(drafts: &Drafts<'_>) -> Option<Action> {
+    let operation = drafts.text(0);
+    if operation.is_empty() {
+        return None;
+    }
+    let receiver = drafts.text(1);
+    let digest = if receiver.is_empty() {
+        format!("op:{operation}")
+    } else {
+        format!("op:{operation}@{receiver}")
+    };
+    Some(Action::PutRule(w::RuleChange {
+        mutation: mutation(0),
+        rule: Some(w::Rule {
+            digest,
+            operation,
+            receiver,
+            allow: drafts.settings.rule_allow,
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }))
+}
+
+fn package_action(drafts: &Drafts<'_>) -> Option<Action> {
+    let settings = drafts.settings;
+    let path = drafts.text(0);
+    if path.is_empty() {
+        return None;
+    }
+    if settings.character.id.is_empty() {
+        return Some(Action::Import(PathBuf::from(path)));
+    }
+    Some(Action::Export(
+        w::ExportRequest {
+            id: settings.character.id.clone(),
+            profile: settings.export_profile,
+            avatar: settings.export_avatar,
+            voice: settings.export_voice,
+            ..Default::default()
+        },
+        PathBuf::from(path),
+    ))
+}
+
+/// The mutation that flips one companion between resident and released.
+pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Action {
+    let mut next = companion.clone();
+    next.resident = resident;
+    Action::PutCompanion(w::CompanionChange {
+        mutation: mutation(companion.revision),
+        companion: Some(next).into(),
+        ..Default::default()
+    })
 }

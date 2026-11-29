@@ -1,0 +1,265 @@
+//! Pod geometry and the single Japanese status word shown on the berry badge.
+
+use super::*;
+
+/// Width of the floating pod in every mode.
+pub(super) const POD_WIDTH: f32 = 444.;
+/// Shortest mini bubble: one speech line above the capsule composer.
+pub(super) const MINI_MIN_HEIGHT: f32 = 232.;
+/// Tallest the mini bubble grows before the transcript takes over.
+pub(super) const MINI_MAX_HEIGHT: f32 = 400.;
+/// Height reserved while approvals are pending; their buttons must never clip.
+pub(super) const APPROVAL_HEIGHT: f32 = 440.;
+/// Height the companion switcher popover needs to stay fully visible.
+pub(super) const POPOVER_HEIGHT: f32 = 420.;
+/// Expanded chat.
+pub(super) const EXPANDED_HEIGHT: f32 = 540.;
+/// First-run setup, which is the tallest the bubble gets.
+pub(super) const ONBOARDING_HEIGHT: f32 = 560.;
+
+/// Everything the badge's status word depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PodStatus {
+    pub connected: bool,
+    pub ever_connected: bool,
+    pub approvals: bool,
+    pub onboarding: bool,
+    pub working: bool,
+    pub speaking: bool,
+    pub sending: bool,
+    pub streaming: bool,
+    pub listening: bool,
+}
+
+impl PodStatus {
+    /// The granular state word, most urgent state first.
+    pub(super) fn label(self) -> &'static str {
+        if !self.connected {
+            return if self.ever_connected {
+                "未接続"
+            } else {
+                "接続中"
+            };
+        }
+        if self.approvals {
+            return "確認待ち";
+        }
+        if self.onboarding {
+            return "初期設定";
+        }
+        if self.working {
+            return "作業中";
+        }
+        if self.speaking {
+            return "発話中";
+        }
+        if self.sending {
+            return "送信中";
+        }
+        if self.streaming {
+            return "返答を考え中";
+        }
+        if self.listening {
+            return "音声入力中";
+        }
+        "待機中"
+    }
+
+    /// The status dot tint paired with the word.
+    pub(super) fn tint(self, theme: &Theme) -> gpui::Hsla {
+        match self.label() {
+            "確認待ち" | "未接続" => theme.danger,
+            "接続中" | "返答を考え中" | "送信中" => theme.amber,
+            _ => theme.mint,
+        }
+    }
+}
+
+pub(super) fn approvals_pending(window: &Window) -> bool {
+    window
+        .snapshot
+        .approvals
+        .iter()
+        .any(|card| card.companion_id == window.companion)
+}
+
+pub(super) fn pod_status(window: &Window) -> PodStatus {
+    PodStatus {
+        connected: window.connected,
+        ever_connected: window.ever_connected,
+        approvals: approvals_pending(window),
+        onboarding: onboarding_companion(window).is_some(),
+        working: running_work(window).is_some(),
+        speaking: !window.playback.utterance.is_empty(),
+        sending: window.draft.as_ref().is_some_and(|draft| draft.sending),
+        streaming: window.working.is_some() || !window.partial.is_empty(),
+        listening: !window.voice.interim_text.is_empty() || window.voice.gate_open,
+    }
+}
+
+/// The companion id this device is actively driving, if any.
+pub(super) fn running_work(window: &Window) -> Option<String> {
+    window
+        .snapshot
+        .work
+        .iter()
+        .filter(|work| work.companion_id == window.companion)
+        .find(|work| {
+            work.runs
+                .iter()
+                .any(|run| run.outcome == w::Outcome::Running)
+        })
+        .map(|work| work.id.clone())
+}
+
+/// The companion whose dialogue model is still unset, if setup is owed.
+pub(super) fn onboarding_companion(window: &Window) -> Option<&w::Companion> {
+    if !window.connected {
+        return None;
+    }
+    window.snapshot.companions.iter().find(|item| {
+        item.id == window.companion
+            && !item
+                .models
+                .iter()
+                .any(|model| model.role == w::model_selection::Role::Dialogue)
+    })
+}
+
+pub(super) fn companion_name(window: &Window) -> String {
+    window
+        .snapshot
+        .companions
+        .iter()
+        .find(|item| item.id == window.companion)
+        .map_or_else(|| "ene".to_owned(), |item| item.name.clone())
+}
+
+/// The size the pod asks the window for, before clamping.
+///
+/// Mini mode grows with its speech text, but approvals, the switcher
+/// popover and onboarding each need room the speech estimate cannot see.
+pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
+    if onboarding_companion(window).is_some() {
+        return gpui::size(px(POD_WIDTH), px(ONBOARDING_HEIGHT));
+    }
+    if window.expanded {
+        return gpui::size(px(POD_WIDTH), px(EXPANDED_HEIGHT));
+    }
+    let mut height = mini_height(window);
+    if approvals_pending(window) {
+        height = height.max(APPROVAL_HEIGHT);
+    }
+    if window.menu_open {
+        height = height.max(POPOVER_HEIGHT);
+    }
+    gpui::size(px(POD_WIDTH), px(height))
+}
+
+/// The mini bubble height estimated from the visible speech text.
+fn mini_height(window: &Window) -> f32 {
+    let text = chat::latest_speech(window);
+    let lines = text
+        .lines()
+        .map(|line| line.chars().count().max(1).div_ceil(24))
+        .sum::<usize>()
+        .clamp(2, 7);
+    let mut height = MINI_MIN_HEIGHT + (lines.saturating_sub(2) as f32) * 20.;
+    if !window.voice.interim_text.is_empty() {
+        height += 30.;
+    }
+    if !window.notice.is_empty() {
+        height += 34.;
+    }
+    height.clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT)
+}
+
+/// Resizes the window for `desired`, keeping the bottom edge anchored.
+///
+/// The pod grows upward from its bottom-right corner, so a resize that only
+/// set a new height would push the composer off the screen edge.
+pub(super) fn apply_size(
+    window: &mut Window,
+    desired: gpui::Size<gpui::Pixels>,
+    gpui_window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
+    if window.last_size == desired {
+        return;
+    }
+    window.last_size = desired;
+    #[cfg(windows)]
+    let anchor = ene_platform_os::window::PodWindow::current()
+        .and_then(|pod| pod.bottom().map(|bottom| (pod, bottom)));
+    gpui_window.resize(desired);
+    #[cfg(windows)]
+    if let Some((pod, bottom)) = anchor {
+        cx.spawn(async move |_, _| pod.anchor_bottom(bottom))
+            .detach();
+    }
+    #[cfg(not(windows))]
+    let _discarded = cx;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(label: &str) -> PodStatus {
+        let connected = !matches!(label, "接続中" | "未接続");
+        PodStatus {
+            connected,
+            ever_connected: connected || label == "未接続",
+            approvals: label == "確認待ち",
+            onboarding: label == "初期設定",
+            working: label == "作業中",
+            speaking: label == "発話中",
+            sending: label == "送信中",
+            streaming: label == "返答を考え中",
+            listening: label == "音声入力中",
+        }
+    }
+
+    /// The badge must be able to say all ten states, in priority order.
+    #[test]
+    fn every_pod_state_has_its_own_status_word() {
+        let words = [
+            "接続中",
+            "未接続",
+            "確認待ち",
+            "初期設定",
+            "作業中",
+            "発話中",
+            "送信中",
+            "返答を考え中",
+            "音声入力中",
+            "待機中",
+        ];
+        for word in words {
+            assert_eq!(status(word).label(), word);
+        }
+        let idle = PodStatus {
+            connected: true,
+            ..PodStatus::default()
+        };
+        assert_eq!(idle.label(), "待機中");
+        assert_eq!(PodStatus::default().label(), "接続中");
+    }
+
+    /// Pending approvals outrank every other live state.
+    #[test]
+    fn approvals_outrank_the_running_states() {
+        let busy = PodStatus {
+            connected: true,
+            ever_connected: true,
+            approvals: true,
+            working: true,
+            speaking: true,
+            sending: true,
+            streaming: true,
+            listening: true,
+            onboarding: true,
+        };
+        assert_eq!(busy.label(), "確認待ち");
+    }
+}

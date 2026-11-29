@@ -6,7 +6,6 @@ use std::borrow::Cow;
 pub(crate) struct EmbeddedAssets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum Icon {
     Mic,
     MicOff,
@@ -39,10 +38,15 @@ pub(crate) enum Icon {
     Refresh,
     Crosshair,
     Trash,
+    Folder,
+    Download,
+    Upload,
+    Gauge,
+    Lock,
 }
 
 impl Icon {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 36] = [
         Self::Mic,
         Self::MicOff,
         Self::Volume,
@@ -74,6 +78,11 @@ impl Icon {
         Self::Refresh,
         Self::Crosshair,
         Self::Trash,
+        Self::Folder,
+        Self::Download,
+        Self::Upload,
+        Self::Gauge,
+        Self::Lock,
     ];
 
     pub(crate) const fn path(self) -> &'static str {
@@ -109,6 +118,11 @@ impl Icon {
             Self::Refresh => "icons/refresh.svg",
             Self::Crosshair => "icons/crosshair.svg",
             Self::Trash => "icons/trash.svg",
+            Self::Folder => "icons/folder.svg",
+            Self::Download => "icons/download.svg",
+            Self::Upload => "icons/upload.svg",
+            Self::Gauge => "icons/gauge.svg",
+            Self::Lock => "icons/lock.svg",
         }
     }
 
@@ -145,6 +159,11 @@ impl Icon {
             Self::Refresh => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>"##,
             Self::Crosshair => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>"##,
             Self::Trash => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>"##,
+            Self::Folder => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"##,
+            Self::Download => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M4 19h16"/></svg>"##,
+            Self::Upload => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><polyline points="7 8 12 3 17 8"/><path d="M4 19h16"/></svg>"##,
+            Self::Gauge => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16a9 9 0 1 1 18 0"/><line x1="12" y1="16" x2="16" y2="10"/><circle cx="12" cy="16" r="1.4"/></svg>"##,
+            Self::Lock => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>"##,
         }
     }
 }

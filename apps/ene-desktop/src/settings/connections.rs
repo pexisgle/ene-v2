@@ -1,16 +1,14 @@
+//! `接続`: the role table, the web search quick card, the MCP wizard and the
+//! provider rows with their inline editors.
+//!
+//! The eight-role assignment table stays visible so it is obvious which
+//! connection serves dialogue, work, perception, embedding, synthesis and
+//! transcription.
+
 use super::*;
+use crate::ui::widgets::ButtonStyle;
 
-fn role_fallback_label(role: Role, companion: &w::Companion) -> &'static str {
-    let has = |r: Role| companion.models.iter().any(|m| m.role == r);
-    match role {
-        Role::Work if has(Role::Dialogue) => "フォールバック: 対話モデル",
-        Role::Perception | Role::Reflection if has(Role::Dialogue) => "フォールバック: 対話モデル",
-        Role::Policy if has(Role::Work) => "フォールバック: 作業モデル",
-        Role::Policy if has(Role::Dialogue) => "フォールバック: 対話モデル",
-        _ => "未割り当て",
-    }
-}
-
+/// The chapter body.
 pub(super) fn render(
     settings: &Settings,
     snapshot: &w::Snapshot,
@@ -23,411 +21,302 @@ pub(super) fn render(
         .iter()
         .find(|row| row.id == companion_id)
         .cloned();
+    let roles = companion
+        .as_ref()
+        .map(|companion| role_table(settings, companion, &theme, cx));
+    let rows: Vec<AnyElement> = settings
+        .data
+        .connections
+        .iter()
+        .map(|connection| connection_row::row(settings, connection, &theme, cx))
+        .collect();
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .child(header(settings, &theme, cx))
+        .child(settings.search.render(settings, cx))
+        .children(roles)
+        .child(widgets::section_heading(
+            "プロバイダー・検索・MCP 接続",
+            None,
+            &theme,
+        ))
+        .when(settings.panels.add_mcp, |list| {
+            list.child(settings.mcp.render(&theme, cx))
+        })
+        .when(settings.creating(Form::Provider), |list| {
+            list.child(new_provider_card(settings, &theme, cx))
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .when(settings.data.connections.is_empty(), |list| {
+                    list.child(
+                        widgets::card(&theme).child(
+                            div()
+                                .px(px(16.))
+                                .py(px(18.))
+                                .text_xs()
+                                .text_color(theme.ink_muted)
+                                .child(
+                                    "登録されている接続はありません。右上の「接続を追加」から設定できます。",
+                                ),
+                        ),
+                    )
+                })
+                .children(rows),
+        )
+}
 
-    let role_overview = companion.as_ref().map(|comp| {
-        let rows = ROLES.iter().copied().map(|(role, label)| {
-            let assigned = comp.models.iter().find(|m| m.role == role);
-            let summary = if let Some(sel) = assigned {
-                let provider_name = settings
-                    .data
-                    .connections
-                    .iter()
-                    .find(|c| c.id == sel.connection_id)
-                    .map(|c| c.name.as_str())
-                    .unwrap_or(&sel.connection_id);
-                format!("{provider_name} / {}", sel.model)
-            } else {
-                role_fallback_label(role, comp).to_owned()
-            };
+fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let adding = settings.creating(Form::Provider);
+    let wizard = settings.panels.add_mcp;
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(widgets::chapter_header(
+            "接続",
+            "モデル・音声・検索・MCP の接続先と、用途ごとの割り当てを管理します。",
+            theme,
+        ))
+        .child(
             div()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_between()
-                .gap_2()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.border)
+                .gap(px(8.))
+                .child(widgets::action_button(
+                    "new-mcp",
+                    if wizard {
+                        "MCP を閉じる"
+                    } else {
+                        "MCP を追加"
+                    },
+                    ButtonStyle::new(if wizard { Tone::Soft } else { Tone::Ghost })
+                        .icon(Icon::Plug),
+                    cx,
+                    move |window, _, cx| {
+                        let settings = window.editor();
+                        settings.panels.add_mcp = !wizard;
+                        settings.mcp.open(mcp_wizard::Mode::Npx);
+                        cx.notify();
+                    },
+                ))
+                .child(widgets::action_button(
+                    "new-provider",
+                    if adding {
+                        "追加を閉じる"
+                    } else {
+                        "接続を追加"
+                    },
+                    ButtonStyle::new(if adding { Tone::Soft } else { Tone::Primary })
+                        .icon(Icon::Plus),
+                    cx,
+                    move |window, gpui, cx| {
+                        if window.editor().creating(Form::Provider) {
+                            window.editor().close_form();
+                            cx.notify();
+                            return;
+                        }
+                        let connection = w::Connection {
+                            enabled: true,
+                            ..Default::default()
+                        };
+                        let specs = provider_form::specs(&connection);
+                        let settings = window.editor();
+                        settings.connection = connection;
+                        settings.provider = w::ProviderKind::OpenaiCompatible;
+                        settings.all_mcp_tools = false;
+                        settings.open(Form::Provider, String::new(), specs, gpui, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .into_any_element()
+}
+
+/// The new-connection editor, drawn above the list it will join.
+fn new_provider_card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    widgets::card(theme)
+        .child(
+            div()
+                .px(px(16.))
+                .py(px(12.))
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme.ink)
+                .child("新しい接続"),
+        )
+        .child(widgets::expansion_fence(
+            theme,
+            forms::form_body(settings, cx),
+        ))
+        .into_any_element()
+}
+
+/// The eight-role assignment table for the active companion.
+fn role_table(
+    settings: &Settings,
+    companion: &w::Companion,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let rows = ROLES
+        .iter()
+        .copied()
+        .map(|(role, label)| role_row(settings, companion, role, label, theme, cx));
+    let editing = settings.editing(Form::Role, &companion.id);
+    let editor = editing.then(|| role_editor::render(settings, companion, cx));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(widgets::section_heading(
+            "用途ごとのモデル割り当て",
+            Some(
+                div()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child(companion.name.clone())
+                    .into_any_element(),
+            ),
+            theme,
+        ))
+        .child(
+            widgets::card(theme)
+                .children(rows)
+                .children(editor.map(|editor| widgets::expansion_fence(theme, editor))),
+        )
+        .into_any_element()
+}
+
+/// One assignment row: role icon, who serves it and the edit pill.
+fn role_row(
+    settings: &Settings,
+    companion: &w::Companion,
+    role: Role,
+    label: &'static str,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let assigned = companion
+        .models
+        .iter()
+        .any(|selection| selection.role == role);
+    let summary = role_summary(settings, companion, role);
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .py(px(9.))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(crate::ui::icons::icon(
+                    role_icon(role),
+                    14.,
+                    if assigned {
+                        theme.accent
+                    } else {
+                        theme.ink_placeholder
+                    },
+                ))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .w(px(96.0))
+                        .text_color(theme.ink)
+                        .w(px(96.))
                         .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(if assigned.is_some() {
-                            theme.ink
-                        } else {
-                            theme.ink_muted
-                        })
-                        .child(summary),
-                )
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .truncate()
+                .text_color(if assigned { theme.ink } else { theme.ink_muted })
+                .child(summary),
+        )
+        .child(role_pill(settings, companion, role, assigned, cx))
+        .into_any_element()
+}
+
+fn role_summary(settings: &Settings, companion: &w::Companion, role: Role) -> String {
+    let Some(selection) = companion.models.iter().find(|model| model.role == role) else {
+        return role_fallback_label(role, companion).to_owned();
+    };
+    let provider = settings
+        .data
+        .connections
+        .iter()
+        .find(|connection| connection.id == selection.connection_id)
+        .map_or(selection.connection_id.as_str(), |connection| {
+            connection.name.as_str()
         });
-        div()
-            .p_3()
-            .rounded_xl()
-            .bg(theme.bg_surface)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .mb_1()
-                    .child(format!("用途ごとのモデル割り当て（{}）", comp.name)),
-            )
-            .children(rows)
-    });
+    format!("{provider} / {}", selection.model)
+}
 
-    let providers = settings.data.connections.iter().map(|connection| {
-        let id = connection.id.clone();
-        let name = connection.name.clone();
-        let revision = connection.revision;
-        let is_mcp = is_mcp(connection.kind.as_known());
-        let is_voicevox = connection.kind == w::ProviderKind::Voicevox;
-        let is_search = connection.kind == w::ProviderKind::Search;
-        let accepts_secret = connection.credential_env.is_none()
-            && (connection.kind != w::ProviderKind::McpStdio
-                || !connection.secret_env_var.trim().is_empty());
-        let for_edit = connection.clone();
-        let for_secret = connection.clone();
-        let for_model = connection.clone();
-        let companion = companion.clone();
-        let description = match connection.kind.as_known() {
-            Some(w::ProviderKind::McpStdio) => {
-                if connection.args.is_empty() {
-                    connection.command.clone()
-                } else {
-                    format!("{} {}", connection.command, connection.args.join(" "))
-                }
+fn role_fallback_label(role: Role, companion: &w::Companion) -> &'static str {
+    let has = |candidate: Role| companion.models.iter().any(|model| model.role == candidate);
+    match role {
+        Role::Work if has(Role::Dialogue) => "フォールバック: 対話モデル",
+        Role::Perception | Role::Reflection if has(Role::Dialogue) => "フォールバック: 対話モデル",
+        Role::Policy if has(Role::Work) => "フォールバック: 作業モデル",
+        Role::Policy if has(Role::Dialogue) => "フォールバック: 対話モデル",
+        _ => "未割り当て",
+    }
+}
+
+fn role_pill(
+    settings: &Settings,
+    companion: &w::Companion,
+    role: Role,
+    assigned: bool,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let open = settings.editing(Form::Role, &companion.id) && settings.role == role;
+    let target = companion.clone();
+    widgets::action_button(
+        format!("role-edit-{role:?}"),
+        if open {
+            "閉じる"
+        } else if assigned {
+            "変更"
+        } else {
+            "割り当て"
+        },
+        ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost }).icon(role_icon(role)),
+        cx,
+        move |window, gpui, cx| {
+            if window.editor().editing(Form::Role, &target.id) && window.editor().role == role {
+                window.editor().close_form();
+            } else {
+                role_editor::open(window, &target, role, gpui, cx);
             }
-            _ => connection.endpoint.clone(),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_2()
-            .rounded_xl()
-            .bg(theme.bg_surface)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(connection.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .text_xs()
-                            .bg(if connection.enabled {
-                                theme.mint_soft
-                            } else {
-                                theme.bg_blush
-                            })
-                            .text_color(if connection.enabled {
-                                theme.mint_fg
-                            } else {
-                                theme.ink_muted
-                            })
-                            .child(if connection.enabled {
-                                "有効"
-                            } else {
-                                "無効"
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.ink_muted)
-                    .child(description),
-            )
-            .when(!connection.send_data.is_empty(), |row| {
-                row.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child(format!("送信データ · {}", connection.send_data.join(" / "))),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new(format!("{id}-edit"))
-                            .label("編集")
-                            .on_click(cx.listener(move |window, _, w, cx| {
-                                window.editor().edit_provider(for_edit.clone(), w, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .when(accepts_secret, |row| {
-                        row.child(
-                            Button::new(format!("{id}-secret"))
-                                .label(if connection.credential_configured {
-                                    "認証情報を変更"
-                                } else {
-                                    "認証情報を登録"
-                                })
-                                .on_click(cx.listener(move |window, _, w, cx| {
-                                    let editor = window.editor();
-                                    editor.connection = for_secret.clone();
-                                    editor.open(
-                                        Form::Credential,
-                                        [FieldSpec::masked(
-                                            "API キー / シークレット",
-                                            String::new(),
-                                        )],
-                                        w,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(is_search, |row| {
-                        row.child(action(
-                            format!("{id}-probe-search"),
-                            "接続を確認",
-                            Action::Probe(w::ProbeRequest {
-                                connection_id: id.clone(),
-                                ..Default::default()
-                            }),
-                            cx,
-                        ))
-                    })
-                    .when(!is_search, |row| {
-                        row.child(action(
-                            format!("{id}-probe"),
-                            if is_mcp {
-                                "MCP ツールを取得"
-                            } else if is_voicevox {
-                                "話者一覧を取得"
-                            } else {
-                                "モデル一覧を取得"
-                            },
-                            if is_mcp {
-                                Action::McpTools(id.clone())
-                            } else {
-                                Action::Models(id.clone())
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(!is_mcp && !is_search, |row| {
-                        row.children(
-                            companion
-                                .as_ref()
-                                .into_iter()
-                                .flat_map(|companion| &companion.models)
-                                .filter(|selection| selection.connection_id == id)
-                                .cloned()
-                                .map(|model| {
-                                    let role = ROLES
-                                        .iter()
-                                        .find(|(role, _)| model.role == *role)
-                                        .map_or("用途", |(_, name)| *name);
-                                    action(
-                                        format!(
-                                            "{id}-probe-{}",
-                                            model
-                                                .role
-                                                .as_known()
-                                                .map_or("unknown".to_owned(), |role| format!(
-                                                    "{role:?}"
-                                                ))
-                                        ),
-                                        format!("{role}を確認"),
-                                        Action::Probe(w::ProbeRequest {
-                                            connection_id: id.clone(),
-                                            voice: companion
-                                                .as_ref()
-                                                .and_then(|companion| {
-                                                    snapshot.characters.iter().find(|character| {
-                                                        character.id == companion.character_id
-                                                    })
-                                                })
-                                                .map_or_else(String::new, |character| {
-                                                    character.voice.clone()
-                                                }),
-                                            model: Some(model).into(),
-                                            ..Default::default()
-                                        }),
-                                        cx,
-                                    )
-                                }),
-                        )
-                    })
-                    .when(companion.is_some() && !is_search && !is_mcp, |row| {
-                        row.child(
-                            Button::new(format!("{id}-assign"))
-                                .label("用途を割り当て")
-                                .on_click(cx.listener(move |window, _, w, cx| {
-                                    if let Some(companion) = &companion {
-                                        let editor = window.editor();
-                                        editor.companion = companion.clone();
-                                        editor.connection = for_model.clone();
-                                        editor.open(
-                                            Form::Role,
-                                            [FieldSpec::line("モデル ID", String::new())],
-                                            w,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(format!("{id}-delete"))
-                            .label("削除")
-                            .danger()
-                            .on_click(cx.listener(move |owner, _, window, cx| {
-                                let title = format!("接続先「{name}」を削除しますか？");
-                                owner.confirm_action(
-                                    (
-                                        &title,
-                                        Some("保存済みの認証情報も同時に削除されます。"),
-                                        "削除",
-                                    ),
-                                    Action::DeleteConnection(w::DeleteRequest {
-                                        id: id.clone(),
-                                        mutation: mutation(revision),
-                                        ..Default::default()
-                                    }),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-    });
-
-    div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .children(role_overview)
-            .child(section(
-                "プロバイダー・検索・MCP 接続",
-                Button::new("new-provider")
-                    .label("追加")
-                    .primary()
-                    .on_click(cx.listener(|window, _, w, cx| {
-                        window.editor().edit_provider(
-                            w::Connection {
-                                enabled: true,
-                                ..Default::default()
-                            },
-                            w,
-                            cx,
-                        );
-                        cx.notify();
-                    })),
-            ))
-            .children(providers)
-            .when(!settings.mcp_tools.is_empty(), |view| {
-                let chips = settings.mcp_tools.iter().cloned().map(|tool| {
-                    Button::new(format!("mcp-chip-{tool}"))
-                        .label(tool.clone())
-                        .on_click(cx.listener(move |owner, _, window, cx| {
-                            let editor = owner.editor();
-                            if matches!(editor.form, Some(Form::Provider))
-                                && let Some((_, field)) = editor.fields.get(7)
-                            {
-                                let current = field.text(cx);
-                                let mut list: Vec<String> = current
-                                    .split(',')
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                                    .collect();
-                                if let Some(pos) = list.iter().position(|item| item == &tool) {
-                                    list.remove(pos);
-                                } else {
-                                    list.push(tool.clone());
-                                }
-                                field.set(list.join(", "), window, cx);
-                                cx.notify();
-                            }
-                        }))
-                });
-                view.child(
-                    div()
-                        .p_3()
-                        .rounded_xl()
-                        .bg(theme.bg_surface)
-                        .border_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(format!(
-                                    "取得した MCP ツール（{} 件・編集中にクリックで許可リストに追加/解除）",
-                                    settings.mcp_tools.len()
-                                )),
-                        )
-                        .child(div().flex().flex_wrap().gap_1().children(chips)),
-                )
-            })
-            .when(!settings.models.is_empty(), |view| {
-                let chips = settings.models.iter().take(48).cloned().map(|model_id| {
-                    Button::new(format!("model-chip-{model_id}"))
-                        .label(model_id.clone())
-                        .on_click(cx.listener(move |owner, _, window, cx| {
-                            let editor = owner.editor();
-                            if matches!(editor.form, Some(Form::Role))
-                                && let Some((_, field)) = editor.fields.first()
-                            {
-                                field.set(model_id.clone(), window, cx);
-                                cx.notify();
-                            }
-                        }))
-                });
-                view.child(
-                    div()
-                        .p_3()
-                        .rounded_xl()
-                        .bg(theme.bg_surface)
-                        .border_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(format!(
-                                    "取得したモデル / 話者一覧（{} 件・用途割当フォーム編集中にクリックで選択）",
-                                    settings.models.len()
-                                )),
-                        )
-                        .child(div().flex().flex_wrap().gap_1().children(chips)),
-                )
-            })
+            cx.notify();
+        },
+    )
 }
 
 pub(super) fn is_mcp(kind: Option<w::ProviderKind>) -> bool {

@@ -19,6 +19,12 @@ pub(crate) mod radius {
     pub(crate) fn surface() -> Pixels {
         px(14.)
     }
+    pub(crate) fn bubble() -> Pixels {
+        px(24.)
+    }
+    pub(crate) fn orb() -> Pixels {
+        px(18.)
+    }
 }
 
 /// Visual token table for `ene-desktop` ("Strawberry Milk Capsule").
@@ -87,7 +93,7 @@ impl Theme {
             border: rgb(0xf3c4d5).into(),
             border_title: rgb(0xf2bdd0).into(),
             border_float: rgb(0xf09bb8).into(),
-            shadow_tint: hsla(340. / 360., 0.45, 0.14, 0.14),
+            shadow_tint: hsla(340. / 360., 0.45, 0.14, 0.16),
         }
     }
 
@@ -101,6 +107,20 @@ impl Theme {
             inset: false,
         }]
     }
+
+    /// The single cutout lift reserved for floating pod islands.
+    ///
+    /// Only the frameless transparent `CompanionPod` uses it: the speech
+    /// bubble, its tail dot, the composer capsule and the orb buttons.
+    pub(crate) fn float_shadow(self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.shadow_tint,
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(10.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
 }
 
 pub(crate) fn init_components(cx: &mut gpui::App) {
@@ -108,7 +128,7 @@ pub(crate) fn init_components(cx: &mut gpui::App) {
     let palette = Theme::strawberry_milk();
     gpui::component::Theme::update(cx, |theme| {
         let colors = &mut theme.colors;
-        colors.background = palette.bg_surface;
+        colors.background = gpui::transparent_black();
         colors.foreground = palette.ink;
         colors.border = palette.border;
         colors.window_border = gpui::transparent_black();

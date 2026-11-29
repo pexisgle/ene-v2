@@ -1,25 +1,29 @@
 mod approvals;
+mod chat;
+mod composer;
 mod controls;
 mod events;
+mod layout;
+mod menu;
+mod pod;
 mod preferences;
 mod render;
+mod voice;
 
 use crate::{
     Local,
     network::{Action, Update, mutation},
     renderer::Renderer,
     settings::Settings,
-    sound::{Capture, Playback, Segment},
+    sound::{Capture, Playback, VoiceDiagnostics, VoiceEvent},
     ui::{
         icons::{Icon, icon},
         theme::{Theme, companion_palette, resolve_ui_font_family},
+        widgets::Tone,
     },
 };
 use ene_rpc::{self as w, event::Payload};
-use gpui::component::{
-    button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
-};
+use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, InteractiveElement as _,
@@ -30,19 +34,21 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::atomic::Ordering,
-    time::Duration,
 };
 use tokio::sync::mpsc;
 
 gpui::actions!(ene, [OpenSettings, ToggleAutoMic, StopOrCancel]);
 
+/// The key context the pod root declares with `.key_context(..)`.
+pub(super) const POD_KEY_CONTEXT: &str = "CompanionPod";
+
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("ctrl-m", ToggleAutoMic, None),
-        KeyBinding::new("cmd-m", ToggleAutoMic, None),
-        KeyBinding::new("escape", StopOrCancel, None),
+        KeyBinding::new("ctrl-,", OpenSettings, Some(POD_KEY_CONTEXT)),
+        KeyBinding::new("cmd-,", OpenSettings, Some(POD_KEY_CONTEXT)),
+        KeyBinding::new("ctrl-m", ToggleAutoMic, Some(POD_KEY_CONTEXT)),
+        KeyBinding::new("cmd-m", ToggleAutoMic, Some(POD_KEY_CONTEXT)),
+        KeyBinding::new("escape", StopOrCancel, Some(POD_KEY_CONTEXT)),
     ]);
 }
 
@@ -55,22 +61,29 @@ pub(crate) struct Window {
     working: Option<String>,
     partial: String,
     connected: bool,
+    ever_connected: bool,
     notice: String,
     input: Entity<InputState>,
     _input_subscription: Subscription,
     draft: Option<Draft>,
     expanded_approvals: HashSet<String>,
     settings: Settings,
-    onboarding: crate::onboarding::Onboarding,
+    pub(crate) onboarding: crate::onboarding::Onboarding,
     settings_window: Option<gpui::AnyWindowHandle>,
-    compact: bool,
+    /// The pod window itself, so the studio can hide and re-show it.
+    pod_window: Option<gpui::AnyWindowHandle>,
+    pod_visible: bool,
+    expanded: bool,
+    menu_open: bool,
     managed_host: bool,
     config: PathBuf,
     local: Local,
     renderer: Option<Renderer>,
     playback: Playback,
     capture: Option<Capture>,
-    capture_generation: Option<u64>,
+    voice: VoiceDiagnostics,
+    events: mpsc::UnboundedSender<VoiceEvent>,
+    last_size: gpui::Size<gpui::Pixels>,
 }
 
 pub(crate) struct WindowInit {
@@ -80,6 +93,8 @@ pub(crate) struct WindowInit {
     pub config: PathBuf,
     pub local: Local,
     pub managed_host: bool,
+    pub events: mpsc::UnboundedSender<VoiceEvent>,
+    pub runtime: tokio::runtime::Handle,
 }
 
 #[derive(Default)]
@@ -102,8 +117,10 @@ impl Window {
             config,
             local,
             managed_host,
+            events,
+            runtime,
         } = init;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("メッセージを入力"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("メッセージを入力…"));
         let input_subscription = cx.subscribe_in(
             &input,
             window,
@@ -119,7 +136,7 @@ impl Window {
                         state.marked_text_range(window, cx).is_some()
                     });
                     if !composing {
-                        this.send_text(cx);
+                        chat::send_text(this, cx);
                     }
                 }
             },
@@ -137,16 +154,10 @@ impl Window {
             }
         })
         .detach();
-        let timer = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                timer.timer(Duration::from_millis(16)).await;
-                if this.update(cx, |window, cx| window.poll_sound(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let mut playback = Playback::new();
+        if let Some(renderer) = renderer.clone() {
+            playback.attach_lip(renderer, &runtime);
+        }
         Self {
             actions,
             snapshot: w::Snapshot::default(),
@@ -156,6 +167,7 @@ impl Window {
             working: None,
             partial: String::new(),
             connected: false,
+            ever_connected: false,
             notice: String::new(),
             input,
             _input_subscription: input_subscription,
@@ -164,20 +176,25 @@ impl Window {
             settings,
             onboarding,
             settings_window: None,
-            compact: false,
+            pod_window: Some(window.window_handle()),
+            pod_visible: true,
+            expanded: false,
+            menu_open: false,
             managed_host,
             config,
             local,
             renderer,
-            playback: Playback::new(),
+            playback,
             capture: None,
-            capture_generation: None,
+            voice: VoiceDiagnostics::default(),
+            events,
+            last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
         }
     }
 
     pub(crate) fn tray_action(
         &mut self,
-        action: crate::tray::Action,
+        action: &crate::tray::Action,
         window: &mut GpuiWindow,
         cx: &mut Context<Self>,
     ) {
@@ -185,22 +202,21 @@ impl Window {
         match action {
             Action::Settings => self.open_settings(cx),
             Action::Chat | Action::Select(_) => {
-                if let Action::Select(ref companion) = action
+                if let Action::Select(companion) = action
                     && self
                         .snapshot
                         .companions
                         .iter()
                         .any(|item| item.id == *companion)
                 {
-                    self.companion.clone_from(companion);
-                    self.submit(crate::network::Action::History(companion.clone(), 0));
+                    self.select_companion(companion.clone(), cx);
                 }
                 cx.activate(true);
                 window.activate_window();
             }
             Action::Hide => window.minimize_window(),
-            Action::ToggleAutoMic => self.toggle_auto_mic(cx),
-            Action::Mute => self.toggle_speaker(),
+            Action::ToggleAutoMic => voice::toggle_auto_mic(self, cx),
+            Action::Mute => voice::toggle_speaker(self),
             Action::Center => self.center_avatar(cx),
             Action::Quit => cx.quit(),
         }
@@ -222,128 +238,8 @@ impl Window {
         }
     }
 
-    pub(crate) fn toggle_auto_mic(&mut self, cx: &mut Context<Self>) {
-        let was_auto = self
-            .capture
-            .as_ref()
-            .is_some_and(|capture| capture.automatic.load(Ordering::Relaxed));
-        if was_auto {
-            if let Some(capture) = &self.capture {
-                capture.automatic.store(false, Ordering::Relaxed);
-            }
-            self.capture.take();
-        } else if let Some(capture) = self.microphone() {
-            capture.automatic.store(true, Ordering::Relaxed);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_ptt(&mut self, cx: &mut Context<Self>) {
-        if let Some(capture) = &self.capture {
-            capture.cancel();
-        }
-        self.capture_generation = None;
-        cx.notify();
-    }
-
-    fn stop_or_cancel(&mut self, cx: &mut Context<Self>) {
-        let holding = self
-            .capture
-            .as_ref()
-            .is_some_and(|capture| capture.held.load(Ordering::Relaxed));
-        if holding {
-            self.cancel_ptt(cx);
-            return;
-        }
-        if !self.notice.is_empty() {
-            self.notice.clear();
-            cx.notify();
-            return;
-        }
-        if self.working.is_some() || !self.playback.utterance.is_empty() {
-            self.playback.clear();
-            if !self.companion.is_empty() {
-                self.submit(Action::Stop(w::StopRequest {
-                    mutation: mutation(0),
-                    id: self.companion.clone(),
-                    ..Default::default()
-                }));
-            }
-            cx.notify();
-        }
-    }
-
-    fn toggle_speaker(&mut self) {
-        self.local.speaker = !self.local.speaker;
-        if !self.local.speaker {
-            self.playback.clear();
-        }
-        self.submit(Action::Speaker(self.local.speaker));
-        self.persist();
-    }
-
     fn apply(&mut self, update: Update, window: &mut GpuiWindow, cx: &mut Context<Self>) {
         events::apply_update(self, update, window, cx);
-    }
-
-    fn send_text(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_owned();
-        if text.is_empty()
-            || self.companion.is_empty()
-            || !self.connected
-            || self.draft.as_ref().is_some_and(|draft| draft.sending)
-        {
-            return;
-        }
-        let request = self
-            .draft
-            .as_ref()
-            .filter(|draft| {
-                draft.request.text == text && draft.request.companion_id == self.companion
-            })
-            .map_or_else(
-                || w::SendRequest {
-                    mutation: mutation(0),
-                    companion_id: self.companion.clone(),
-                    text: text.clone(),
-                    ..Default::default()
-                },
-                |draft| draft.request.clone(),
-            );
-        if self.submit(Action::Send(request.clone())) {
-            self.draft = Some(Draft {
-                request,
-                sending: true,
-            });
-            self.notice.clear();
-        }
-        cx.notify();
-    }
-
-    fn retry_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self
-            .draft
-            .as_ref()
-            .filter(|draft| !draft.sending)
-            .map(|draft| draft.request.clone())
-        else {
-            return;
-        };
-        if !self.connected {
-            return;
-        }
-        if self.submit(Action::Send(request)) {
-            if let Some(draft) = &mut self.draft {
-                draft.sending = true;
-            }
-            self.notice.clear();
-        }
-        cx.notify();
-    }
-
-    fn dismiss_draft(&mut self, cx: &mut Context<Self>) {
-        self.draft = None;
-        cx.notify();
     }
 
     fn submit(&mut self, action: Action) -> bool {
@@ -354,73 +250,19 @@ impl Window {
         true
     }
 
-    fn poll_sound(&mut self, cx: &mut Context<Self>) {
-        if let Some(renderer) = &self.renderer {
-            renderer.lip(self.playback.companion.clone(), self.playback.rms());
-        }
-        if let Some(capture) = &self.capture {
-            let level = capture.level();
-            if self.settings.voice.recording && self.settings.voice.level != level {
-                self.settings.voice.level = level;
-                cx.notify();
-            }
-            for segment in capture.take() {
-                match segment {
-                    Segment::Start { diagnostic } => {
-                        self.capture_generation = self
-                            .snapshot
-                            .activations
-                            .iter()
-                            .find(|active| {
-                                active.companion_id == self.companion
-                                    && active.device_id == self.local.id
-                            })
-                            .map(|active| active.generation);
-                        if !diagnostic && let Some(generation) = self.capture_generation {
-                            self.playback.clear();
-                            self.submit(Action::Interrupt(generation));
-                        }
-                    }
-                    Segment::Audio {
-                        pcm,
-                        rate,
-                        diagnostic,
-                    } => {
-                        if let Some(generation) = self.capture_generation.take() {
-                            self.submit(Action::Capture(generation, pcm, rate, diagnostic));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     fn persist(&self) {
         if self.local.save(&self.config).is_err() {
             tracing::warn!("desktop settings could not be saved");
         }
     }
 
-    fn microphone(&mut self) -> Option<&Capture> {
-        if self.capture.is_none() {
-            match Capture::open(self.playback.amplitude()) {
-                Ok(capture) => self.capture = Some(capture),
-                Err(_) => self.notice = "マイクを開けません。".into(),
-            }
-        }
-        self.capture.as_ref()
-    }
-
-    fn holding(&mut self, value: bool, cx: &mut Context<Self>) {
-        if value && !self.connected {
-            return;
-        }
-        if value {
-            self.microphone();
-        }
-        if let Some(capture) = &self.capture {
-            capture.held.store(value, Ordering::Relaxed);
-        }
+    /// Switches the visible companion and reloads its page of history.
+    pub(super) fn select_companion(&mut self, companion: String, cx: &mut Context<Self>) {
+        self.companion.clone_from(&companion);
+        self.partial.clear();
+        self.working = None;
+        self.menu_open = false;
+        self.submit(Action::History(companion, 0));
         cx.notify();
     }
 }

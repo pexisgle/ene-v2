@@ -1,5 +1,20 @@
-use super::*;
+//! Approval cards inside the bubble: risk, arguments and the three answers.
+//!
+//! Approve is the only solid berry action. Deny is a soft pastel refusal, and
+//! `次回から常に承認` is a ghost pill below both so a mis-click cannot grant a
+//! standing permission.
 
+use super::*;
+use crate::ui::widgets::{ButtonStyle, pill_button, status_pill};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Risk {
+    Low,
+    Medium,
+    High,
+}
+
+/// The human name of an operation and the risk it usually carries.
 fn operation_label(operation: &str) -> (&'static str, Risk) {
     match operation {
         "work.read" | "work.grep" | "work.find" | "work.ls" | "work.glob" => {
@@ -15,13 +30,7 @@ fn operation_label(operation: &str) -> (&'static str, Risk) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Risk {
-    Low,
-    Medium,
-    High,
-}
-
+/// The effect the policy engine reported, falling back to the tool's own risk.
 fn risk_from_effect(effect: &str, fallback: Risk) -> (&'static str, Risk) {
     match effect.to_ascii_lowercase().as_str() {
         "read" => ("読み取り", Risk::Low),
@@ -41,181 +50,268 @@ fn pretty_json(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
+fn risk_colors(risk: Risk, theme: &Theme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    match risk {
+        Risk::Low => (theme.mint_soft, theme.mint_fg, theme.mint),
+        Risk::Medium => (theme.amber_soft, theme.amber_fg, theme.amber),
+        Risk::High => (theme.danger_soft, theme.danger_fg, theme.danger),
+    }
+}
+
+/// Every pending card for the active companion, newest state first.
 pub(super) fn render_approval_cards(
     window: &Window,
     cx: &Context<Window>,
 ) -> Vec<gpui::AnyElement> {
-    let theme = Theme::strawberry_milk();
     window
         .snapshot
         .approvals
         .iter()
         .filter(|card| card.companion_id == window.companion)
-        .map(|card| {
-            let (op_title, fallback_risk) = operation_label(&card.operation);
-            let (risk_label, risk) = risk_from_effect(&card.effect, fallback_risk);
-            let (badge_bg, badge_fg, border_color) = match risk {
-                Risk::Low => (theme.mint_soft, theme.mint_fg, theme.mint),
-                Risk::Medium => (theme.amber_soft, theme.amber_fg, theme.amber),
-                Risk::High => (theme.danger_soft, theme.danger_fg, theme.danger),
-            };
-            let expanded = window.expanded_approvals.contains(&card.id);
-            let toggle_id = card.id.clone();
-            let local_screen =
-                card.operation == "desktop.input" && card.device_id == window.local.id;
-            let make_answer = |choice: w::approval_answer::Choice,
-                               label: &'static str,
-                               primary: bool,
-                               danger: bool| {
-                let id = card.id.clone();
-                let digest = card.digest.clone();
-                Button::new(format!("approval-{}-{label}", card.id))
-                    .label(label)
-                    .when(primary, Button::primary)
-                    .when(danger, Button::danger)
-                    .on_click(cx.listener(move |this, _, win, _| {
-                        if local_screen
-                            && !crate::computer::portal_session()
-                            && choice != w::approval_answer::Choice::Deny
-                        {
-                            win.minimize_window();
-                        }
-                        this.submit(Action::Answer(w::ApprovalAnswer {
-                            mutation: mutation(0),
-                            id: id.clone(),
-                            digest: digest.clone(),
-                            choice: choice.into(),
-                            ..Default::default()
-                        }));
-                    }))
-            };
-            div()
-                .rounded_xl()
-                .bg(theme.bg_surface)
-                .border_1()
-                .border_color(border_color)
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(icon(Icon::Shield, 16., border_color))
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child(format!("{op_title} · {}", card.operation)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(badge_bg)
-                                .text_color(badge_fg)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(risk_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child(format!("接続先: {}", card.receiver)),
-                )
-                .when(local_screen, |view| {
-                    view.child(div().text_xs().text_color(theme.amber_fg).child(
-                        if crate::computer::portal_session() {
-                            "承認後、共有ポータルで送信する画面を選びます。"
-                        } else {
-                            "承認すると ene を最小化し、操作対象に戻ります。"
-                        },
-                    ))
-                })
-                .child(
-                    div().flex().items_center().child(
-                        Button::new(format!("approval-toggle-{}", card.id))
-                            .label(if expanded {
-                                "引数の詳細を閉じる"
-                            } else {
-                                "引数の詳細を見る"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_approvals.remove(&toggle_id) {
-                                    this.expanded_approvals.insert(toggle_id.clone());
-                                }
-                                cx.notify();
-                            })),
-                    ),
-                )
-                .when(expanded, |view| {
-                    view.child(
-                        div()
-                            .text_xs()
-                            .id(format!("approval-args-{}", card.id))
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.bg_blush)
-                            .border_1()
-                            .border_color(theme.border)
-                            .max_h(px(120.0))
-                            .overflow_y_scroll()
-                            .child(pretty_json(&card.arguments_json)),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(make_answer(
-                            w::approval_answer::Choice::Allow,
-                            "今回だけ承認",
-                            true,
-                            false,
-                        ))
-                        .child(make_answer(
-                            w::approval_answer::Choice::Deny,
-                            "拒否",
-                            false,
-                            true,
-                        )),
-                )
-                .when(!card.card_only, |view| {
-                    view.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(make_answer(
-                                w::approval_answer::Choice::AlwaysAllow,
-                                "次回から常に承認",
-                                false,
-                                false,
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.ink_muted)
-                                    .child("同じ接続先・同じ操作に適用"),
-                            ),
-                    )
-                })
-                .into_any_element()
-        })
+        .map(|card| render_card(window, card, cx))
         .collect()
+}
+
+fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpui::AnyElement {
+    let theme = Theme::strawberry_milk();
+    let (op_title, fallback_risk) = operation_label(&card.operation);
+    let (risk_label, risk) = risk_from_effect(&card.effect, fallback_risk);
+    let (badge_bg, badge_fg, border) = risk_colors(risk, &theme);
+    let expanded = window.expanded_approvals.contains(&card.id);
+    div()
+        .flex_shrink_0()
+        .rounded(crate::ui::theme::radius::surface())
+        .bg(theme.bg_blush)
+        .border_1()
+        .border_color(border)
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(header(
+            op_title,
+            &card.operation,
+            risk_label,
+            badge_bg,
+            badge_fg,
+            &theme,
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(format!("接続先: {}", card.receiver)),
+        )
+        .when(local_screen(card, window), |this| {
+            this.child(div().text_xs().text_color(theme.amber_fg).child(
+                if crate::computer::portal_session() {
+                    "承認後、共有ポータルで送信する画面を選びます。"
+                } else {
+                    "承認すると ene を最小化し、操作対象に戻ります。"
+                },
+            ))
+        })
+        .child(arguments_toggle(card, expanded, &theme, cx))
+        .when(expanded, |this| this.child(arguments_block(card, &theme)))
+        .child(answers(card, window, &theme, cx))
+        .when(!card.card_only, |this| {
+            this.child(standing_answer(card, &theme, cx))
+        })
+        .into_any_element()
+}
+
+fn header(
+    op_title: &'static str,
+    operation: &str,
+    risk_label: &'static str,
+    badge_bg: gpui::Hsla,
+    badge_fg: gpui::Hsla,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(Icon::Shield, 14., badge_fg))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme.ink)
+                        .truncate()
+                        .child(format!("{op_title} · {operation}")),
+                ),
+        )
+        .child(status_pill(risk_label, None, badge_bg, badge_fg))
+}
+
+fn local_screen(card: &w::Approval, window: &Window) -> bool {
+    card.operation == "desktop.input" && card.device_id == window.local.id
+}
+
+fn arguments_toggle(
+    card: &w::Approval,
+    expanded: bool,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> gpui::AnyElement {
+    let pod = cx.entity();
+    let id = card.id.clone();
+    pill_button(
+        format!("approval-toggle-{}", card.id),
+        if expanded {
+            "引数の詳細を閉じる"
+        } else {
+            "引数の詳細を見る"
+        },
+        ButtonStyle::new(Tone::Ghost),
+        theme,
+        move |_, cx| {
+            let id = id.clone();
+            pod.update(cx, |this, cx| {
+                if !this.expanded_approvals.remove(&id) {
+                    this.expanded_approvals.insert(id);
+                }
+                cx.notify();
+            });
+        },
+    )
+}
+
+fn arguments_block(card: &w::Approval, theme: &Theme) -> gpui::AnyElement {
+    div()
+        .id(format!("approval-args-{}", card.id))
+        .p(px(8.))
+        .rounded(crate::ui::theme::radius::medium())
+        .bg(theme.bg_surface)
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.ink_muted)
+        .max_h(px(108.))
+        .overflow_y_scroll()
+        .child(pretty_json(&card.arguments_json))
+        .into_any_element()
+}
+
+fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(answer_button(
+            card,
+            window,
+            w::approval_answer::Choice::Allow,
+            "今回だけ承認",
+            ButtonStyle::new(Tone::Primary).icon(Icon::Check),
+            cx,
+        ))
+        .child(answer_button(
+            card,
+            window,
+            w::approval_answer::Choice::Deny,
+            "拒否",
+            ButtonStyle::new(Tone::Danger).icon(Icon::Close),
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.ink_placeholder)
+                .child("承認すると、この1回だけ実行します。"),
+        )
+}
+
+fn standing_answer(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
+    let pod = cx.entity();
+    let id = card.id.clone();
+    let digest = card.digest.clone();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .pt(px(6.))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(pill_button(
+            format!("approval-always-{}", card.id),
+            "次回から常に承認",
+            ButtonStyle::new(Tone::Ghost),
+            theme,
+            move |_, cx| {
+                pod.update(cx, |this, _| {
+                    answer(
+                        this,
+                        &id,
+                        digest.clone(),
+                        w::approval_answer::Choice::AlwaysAllow,
+                    );
+                });
+            },
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child("同じ接続先・同じ操作に適用"),
+        )
+        .into_any_element()
+}
+
+fn answer_button(
+    card: &w::Approval,
+    window: &Window,
+    choice: w::approval_answer::Choice,
+    label: &'static str,
+    style: ButtonStyle,
+    cx: &Context<Window>,
+) -> gpui::AnyElement {
+    let pod = cx.entity();
+    let id = card.id.clone();
+    let digest = card.digest.clone();
+    let minimize = local_screen(card, window)
+        && !crate::computer::portal_session()
+        && choice != w::approval_answer::Choice::Deny;
+    pill_button(
+        format!("approval-{}-{label}", card.id),
+        label,
+        style,
+        &Theme::strawberry_milk(),
+        move |window, cx| {
+            if minimize {
+                window.minimize_window();
+            }
+            pod.update(cx, |this, _| answer(this, &id, digest.clone(), choice));
+        },
+    )
+}
+
+/// Binds one approval answer to the exact receiver and argument digest.
+fn answer(window: &mut Window, id: &str, digest: String, choice: w::approval_answer::Choice) {
+    if !window.submit(Action::Answer(w::ApprovalAnswer {
+        mutation: mutation(0),
+        id: id.to_owned(),
+        digest,
+        choice: choice.into(),
+        ..Default::default()
+    })) {
+        return;
+    }
+    window.expanded_approvals.remove(id);
 }
