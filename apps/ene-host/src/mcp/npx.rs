@@ -25,13 +25,15 @@ const NPX_DIRECT_BOOTSTRAP_JS: &str = include_str!("npx_bootstrap.js");
 
 /// Returns true when `command` refers to `npx` (bare name or path, with or
 /// without a Windows wrapper extension).
-pub(crate) fn is_npx_command(command: &str) -> bool {
+#[cfg(any(windows, test))]
+fn is_npx_command(command: &str) -> bool {
     let base = command_basename(command.trim());
     ["npx", "npx.cmd", "npx.ps1", "npx.exe"]
         .iter()
         .any(|candidate| base.eq_ignore_ascii_case(candidate))
 }
 
+#[cfg(any(windows, test))]
 fn command_basename(command: &str) -> &str {
     command.rsplit(['/', '\\']).next().unwrap_or(command)
 }

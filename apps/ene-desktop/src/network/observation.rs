@@ -295,8 +295,7 @@ impl Progress {
             }
             self.observer
                 .as_mut()
-                .map(crate::observe_linux::Observer::observe)
-                .unwrap_or_default()
+                .map_or_default(crate::observe_linux::Observer::observe)
         }
         #[cfg(windows)]
         {
