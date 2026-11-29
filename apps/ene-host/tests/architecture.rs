@@ -5,6 +5,13 @@
 //! Lower a baseline in the same commit that removes the last violation; never
 //! raise one to get a change through.
 //!
+//! # A missing root is a failure, not a pass
+//!
+//! Every rule names the directory or file it measures. When that path does not
+//! exist the rule reports an error instead of counting zero, because a rename
+//! that quietly disarmed a ratchet would keep the build green while the
+//! property it guarded decayed. [`collect_rust_files`] is where that lives.
+//!
 //! # Why this is a test and not a script
 //!
 //! The rules used to live in `scripts/check-architecture.py`, which stripped
@@ -15,13 +22,16 @@
 //!
 //! # Rules that are not here
 //!
-//! Two former rules are enforced by the compiler and were deleted rather than
-//! ported, so there is no second copy to drift:
+//! Some former rules are enforced by another tool and were deleted rather than
+//! duplicated, so there is no second copy to drift:
 //!
 //! - no `println!`/`eprintln!` in production: `clippy::print_stdout` and
 //!   `clippy::print_stderr`.
 //! - no `unsafe` in `apps/ene-desktop`: `#![forbid(unsafe_code)]` in its
 //!   `lib.rs` and `main.rs`.
+//! - crate-dependency bans (`ene-rpc` must not be reached from a domain crate)
+//!   are `[[bans.deny]]` entries in `deny.toml`, which reads the resolved
+//!   dependency graph instead of scraping manifests.
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,28 +46,34 @@ const PROD_FILE_LINE_LIMIT: usize = 500;
 /// How many files one type's inherent `impl` blocks may be spread across.
 const DEFAULT_MAX_IMPL_FILES: usize = 3;
 
+/// Host modules `apps/ene-host/src/store.rs` may name. The store is the lowest
+/// layer of the host crate, so it reaches nothing above itself.
+const STORE_ALLOWED_MODULES: [&str; 1] = ["error"];
+
 /// Measured counts this tree is allowed to have today. Each entry is a debt
 /// ceiling, not a target: the goal for every value is zero.
 #[derive(Debug)]
 struct Baselines {
-    ui_rpc_refs: usize,
+    core_rpc_refs: usize,
     db_upward_refs: usize,
     providers_model_refs: usize,
     host_world_refs: usize,
     impl_over_default: usize,
     long_prod_files: usize,
     rpc_ecs_resources: usize,
+    server_owned_state: usize,
     prod_block_on: usize,
 }
 
 const BASELINES: Baselines = Baselines {
-    ui_rpc_refs: 0,
+    core_rpc_refs: 0,
     db_upward_refs: 0,
     providers_model_refs: 0,
     host_world_refs: 0,
     impl_over_default: 0,
     long_prod_files: 0,
     rpc_ecs_resources: 0,
+    server_owned_state: 0,
     prod_block_on: 0,
 };
 
@@ -86,17 +102,31 @@ fn workspace_root() -> Res<PathBuf> {
     Ok(manifest.join("../..").canonicalize()?)
 }
 
+/// Every `.rs` file under a path relative to the workspace root.
+///
+/// A relative path that names a single file returns just that file. A path that
+/// does not exist is an error: silently returning nothing would let a rename
+/// disable a rule without any test noticing.
 fn rust_files_under(root: &Path, base: &str) -> Res<Vec<PathBuf>> {
+    let target = root.join(base);
     let mut found = Vec::new();
-    collect_rust_files(&root.join(base), &mut found)?;
+    if target.is_file() {
+        found.push(target);
+    } else {
+        collect_rust_files(&target, &mut found)?;
+    }
     found.sort();
     Ok(found)
 }
 
 fn collect_rust_files(dir: &Path, found: &mut Vec<PathBuf>) -> Res<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        format!(
+            "cannot scan {}: {error}. A ratchet whose root is missing measures nothing, \
+             so the path has to exist.",
+            dir.display()
+        )
+    })?;
     for entry in entries {
         let path = entry?.path();
         if path.is_dir() {
@@ -137,8 +167,8 @@ struct Production {
     /// The full text with `#[cfg(test)]` items blanked. Line numbers still
     /// point at the real file, which is what a violation report needs.
     text: String,
-    /// How many lines survive the blanking. This is the count rule 9 ratchets;
-    /// counting `text` instead would count the blanks too.
+    /// How many lines survive the blanking. This is the count `max_prod_file_lines`
+    /// ratchets; counting `text` instead would count the blanks too.
     lines: usize,
 }
 
@@ -175,35 +205,8 @@ fn production_source(path: &Path) -> Res<Production> {
 /// into inline modules, where test modules usually live.
 fn mask_per_test_items(items: &[syn::Item], keep: &mut [bool]) {
     for item in items {
-        let attrs = match item {
-            syn::Item::Const(item) => &item.attrs,
-            syn::Item::Enum(item) => &item.attrs,
-            syn::Item::Fn(item) => &item.attrs,
-            syn::Item::Impl(item) => &item.attrs,
-            syn::Item::Mod(item) => &item.attrs,
-            syn::Item::Static(item) => &item.attrs,
-            syn::Item::Struct(item) => &item.attrs,
-            syn::Item::Trait(item) => &item.attrs,
-            syn::Item::Type(item) => &item.attrs,
-            syn::Item::Use(item) => &item.attrs,
-            _ => {
-                if let syn::Item::Mod(module) = item
-                    && let Some((_, statements)) = &module.content
-                {
-                    mask_per_test_items(statements, keep);
-                }
-                continue;
-            }
-        };
-        if is_per_test(attrs) {
-            let span = item.span();
-            let first = attrs
-                .first()
-                .map_or_else(|| span.start().line, |attr| attr.span().start().line);
-            let last = span.end().line;
-            for slot in keep.iter_mut().take(last).skip(first.saturating_sub(1)) {
-                *slot = false;
-            }
+        if is_per_test(item_attrs(item)) {
+            blank_item(item, keep);
             continue;
         }
         if let syn::Item::Mod(module) = item
@@ -211,6 +214,36 @@ fn mask_per_test_items(items: &[syn::Item], keep: &mut [bool]) {
         {
             mask_per_test_items(statements, keep);
         }
+    }
+}
+
+/// The attributes `syn` records for each item kind these rules can see.
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// Blank the item's whole line span, attributes included.
+fn blank_item(item: &syn::Item, keep: &mut [bool]) {
+    let attrs = item_attrs(item);
+    let span = item.span();
+    let first = attrs
+        .first()
+        .map_or_else(|| span.start().line, |attr| attr.span().start().line);
+    let last = span.end().line;
+    for slot in keep.iter_mut().take(last).skip(first.saturating_sub(1)) {
+        *slot = false;
     }
 }
 
@@ -267,38 +300,92 @@ fn count_matches(text: &str, pattern: &Regex) -> usize {
         .sum()
 }
 
-fn rule_ui_rpc_leak(root: &Path, base: &Baselines) -> Res<Measurement> {
+/// `crates/ene-core` is the pure rule layer and sits below both the wire
+/// protocol and the apps. `AGENTS.md` keeps the dependency graph acyclic and
+/// shares the generated RPC types at the host/desktop boundary instead of
+/// pushing them down, so the core crate must name neither.
+fn rule_core_no_rpc_leak(root: &Path, base: &Baselines) -> Res<Measurement> {
     let patterns = [
-        Regex::new(r"\bw::")?,
-        Regex::new(r"\b(?:ene_rpc|buffa|connectrpc)::")?,
-        Regex::new(r"\buse\s+(?:ene_rpc|buffa|connectrpc)\b")?,
+        Regex::new(r"\bene_rpc\b")?,
+        Regex::new(r"\bene_(?:host|desktop|avatar)\b")?,
     ];
     let mut count = 0;
-    for path in rust_files_under(root, "apps/ene-desktop/src/ui")? {
-        let text = std::fs::read_to_string(&path)?;
-        for pattern in &patterns {
-            count += count_matches(&text, pattern);
+    let mut per_file = BTreeMap::new();
+    for path in rust_files_under(root, "crates/ene-core")? {
+        let rel = path.strip_prefix(root)?.to_path_buf();
+        if !is_production(&rel) {
+            continue;
+        }
+        let prod = production_source(&path)?;
+        let found: usize = patterns
+            .iter()
+            .map(|pattern| count_matches(&prod.text, pattern))
+            .sum();
+        if found > 0 {
+            per_file.insert(rel.display().to_string(), found);
+            count += found;
         }
     }
     Ok(Measurement {
-        rule: "ui_rpc_leak",
+        rule: "core_no_rpc_leak",
         count,
-        max: base.ui_rpc_refs,
-        detail: "wire/RPC types must not appear under apps/ene-desktop/src/ui/.".into(),
+        max: base.core_rpc_refs,
+        detail: format!(
+            "crates/ene-core must not reach ene_rpc or an app crate; the wire types stay at the \
+             host/desktop boundary. sites: {per_file:?}"
+        ),
     })
 }
 
-/// Rules of the form "this directory must not name that module".
+/// `apps/ene-host/src/store.rs` is the host's lowest layer. Everything above it
+/// may call down; it may not call up, or the actor's ordering guarantees stop
+/// being enforceable from one place.
+fn rule_store_module_allowlist(root: &Path, base: &Baselines) -> Res<Measurement> {
+    let pattern = Regex::new(r"\bcrate::([a-z_][a-z0-9_]*)")?;
+    let mut hits = Vec::new();
+    for path in rust_files_under(root, "apps/ene-host/src/store.rs")? {
+        let rel = path.strip_prefix(root)?.to_path_buf();
+        let prod = production_source(&path)?;
+        for (index, line) in prod.text.lines().enumerate() {
+            let cleaned = strip_line_comment(line);
+            for capture in pattern.captures_iter(cleaned) {
+                let Some(module) = capture.get(1) else {
+                    continue;
+                };
+                if STORE_ALLOWED_MODULES.contains(&module.as_str()) {
+                    continue;
+                }
+                hits.push(format!(
+                    "{}:{}: {}",
+                    rel.display(),
+                    index + 1,
+                    cleaned.trim()
+                ));
+            }
+        }
+    }
+    Ok(Measurement {
+        rule: "db_upward_imports",
+        count: hits.len(),
+        max: base.db_upward_refs,
+        detail: format!(
+            "the store layer must not reach up into the host modules; it may name only \
+             {STORE_ALLOWED_MODULES:?}. offenders: {hits:?}"
+        ),
+    })
+}
+
+/// Rules of the form "this path must not name that module".
 fn rule_no_upward_refs(
     root: &Path,
-    rel_dir: &str,
+    rel_path: &str,
     pattern: &Regex,
     rule: &'static str,
     max: usize,
     detail: &str,
 ) -> Res<Measurement> {
     let mut hits = Vec::new();
-    for path in rust_files_under(root, rel_dir)? {
+    for path in rust_files_under(root, rel_path)? {
         let rel = path.strip_prefix(root)?.to_path_buf();
         if !is_production(&rel) {
             continue;
@@ -324,11 +411,14 @@ fn rule_no_upward_refs(
     })
 }
 
+/// Host state lives behind the single actor, so no host file may borrow a Bevy
+/// `World` of its own. A `&mut World` anywhere in `apps/ene-host/src` would let
+/// a second writer bypass the actor's ordering.
 fn rule_host_world_refs(root: &Path, base: &Baselines) -> Res<Measurement> {
     let pattern = Regex::new(r"&\s*(?:mut\s+)?World\b")?;
     let mut count = 0;
     let mut per_file = BTreeMap::new();
-    for path in rust_files_under(root, "apps/ene-host/src/host")? {
+    for path in rust_files_under(root, "apps/ene-host/src")? {
         let rel = path.strip_prefix(root)?.to_path_buf();
         if !is_production(&rel) {
             continue;
@@ -424,29 +514,65 @@ fn rule_max_prod_file_lines(root: &Path, base: &Baselines) -> Res<Measurement> {
     })
 }
 
+/// The RPC layer is a translation surface: it decodes a request, hands it to
+/// the actor and encodes the reply. Bevy's ECS belongs to the actor, so no type
+/// under `apps/ene-host/src/server/` may hold a `Resource`, a `Query` or a
+/// `World`.
 fn rule_rpc_no_ecs_resource(root: &Path, base: &Baselines) -> Res<Measurement> {
-    let derive = Regex::new(r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]")?;
-    let resource = Regex::new(r"\bResource\b")?;
-    let mut found = Vec::new();
-    for path in rust_files_under(root, "apps/ene-host/src/server/rpc")? {
+    let pattern = Regex::new(
+        r"\b(?:World|Resource|NonSend|NonSendMut|SystemState|SystemParam|SystemSet|Bundle)\b|\b(?:Res|ResMut|Commands|Query|Entity)\s*<",
+    )?;
+    let mut found = BTreeMap::new();
+    let mut count = 0;
+    for path in rust_files_under(root, "apps/ene-host/src/server")? {
         let rel = path.strip_prefix(root)?.to_path_buf();
         if !is_production(&rel) {
             continue;
         }
         let prod = production_source(&path)?;
-        for captures in derive.captures_iter(&prod.text) {
-            if let Some(names) = captures.get(1)
-                && resource.is_match(names.as_str())
-            {
-                found.push(format!("{}: {}", rel.display(), captures[0].trim()));
-            }
+        let hits = count_matches(&prod.text, &pattern);
+        if hits > 0 {
+            found.insert(rel.display().to_string(), hits);
+            count += hits;
         }
     }
     Ok(Measurement {
         rule: "rpc_no_ecs_resource",
-        count: found.len(),
+        count,
         max: base.rpc_ecs_resources,
-        detail: format!("the RPC layer must not define ECS resources. found: {found:?}"),
+        detail: format!("the RPC layer must not own ECS state. sites: {found:?}"),
+    })
+}
+
+/// The server crosses into host state only through the `Host` actor handle, so
+/// it must not build a second lock, a second runtime or a mutable static of its
+/// own. One writer is what makes the actor's ordering hold.
+fn rule_server_owned_state(root: &Path, base: &Baselines) -> Res<Measurement> {
+    let pattern = Regex::new(
+        r"\bArc\s*<\s*(?:tokio::sync::|std::sync::)?(?:Mutex|RwLock)\b|\b(?:static\s+mut|OnceLock|lazy_static|LazyLock)\b",
+    )?;
+    let mut found = BTreeMap::new();
+    let mut count = 0;
+    for path in rust_files_under(root, "apps/ene-host/src/server")? {
+        let rel = path.strip_prefix(root)?.to_path_buf();
+        if !is_production(&rel) {
+            continue;
+        }
+        let prod = production_source(&path)?;
+        let hits = count_matches(&prod.text, &pattern);
+        if hits > 0 {
+            found.insert(rel.display().to_string(), hits);
+            count += hits;
+        }
+    }
+    Ok(Measurement {
+        rule: "server_owned_state",
+        count,
+        max: base.server_owned_state,
+        detail: format!(
+            "the server must reach host state through the `Host` actor handle, not a lock of \
+             its own. sites: {found:?}"
+        ),
     })
 }
 
@@ -481,19 +607,12 @@ fn rule_prod_block_on(root: &Path, base: &Baselines) -> Res<Measurement> {
 
 fn measure_all(root: &Path) -> Res<Vec<Measurement>> {
     Ok(vec![
-        rule_ui_rpc_leak(root, &BASELINES)?,
+        rule_core_no_rpc_leak(root, &BASELINES)?,
+        rule_store_module_allowlist(root, &BASELINES)?,
         rule_no_upward_refs(
             root,
-            "apps/ene-host/src/host/db",
-            &Regex::new(r"crate::host::(client|model|permission|providers|work)\b")?,
-            "db_upward_imports",
-            BASELINES.db_upward_refs,
-            "the store layer must not reach up into the host modules.",
-        )?,
-        rule_no_upward_refs(
-            root,
-            "apps/ene-host/src/host/providers",
-            &Regex::new(r"\b(?:crate::host|super)::model\b")?,
+            "apps/ene-host/src/plugin_runtime",
+            &Regex::new(r"\b(?:crate|super)::model\b")?,
             "providers_no_model_import",
             BASELINES.providers_model_refs,
             "provider adapters must not depend on the model layer.",
@@ -502,6 +621,7 @@ fn measure_all(root: &Path) -> Res<Vec<Measurement>> {
         rule_impl_file_spread(root, &BASELINES)?,
         rule_max_prod_file_lines(root, &BASELINES)?,
         rule_rpc_no_ecs_resource(root, &BASELINES)?,
+        rule_server_owned_state(root, &BASELINES)?,
         rule_prod_block_on(root, &BASELINES)?,
     ])
 }
@@ -527,6 +647,26 @@ fn the_workspace_holds_its_architecture_ratchets() -> Res<()> {
         "{} architecture rule(s) regressed:\n{}\n\nFull measurements:\n{summary}",
         failures.len(),
         failures.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_root_is_an_error_rather_than_an_empty_scan() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let absent = rust_files_under(dir.path(), "no-such-directory");
+    let error = absent
+        .err()
+        .map_or_else(String::new, |error| error.to_string());
+    assert!(
+        error.contains("cannot scan"),
+        "a nonexistent root must fail the ratchet, not report zero files; got: {error:?}"
+    );
+
+    let absent_file = rust_files_under(dir.path(), "no-such-file.rs");
+    assert!(
+        absent_file.is_err(),
+        "a nonexistent single-file root must fail the ratchet too"
     );
     Ok(())
 }

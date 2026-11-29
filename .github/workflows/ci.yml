@@ -48,11 +48,37 @@ jobs:
           sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev
           cargo fmt --all -- --check
           buf lint
+          # ene-plugin's `reference` example and the openrouter guest are the two
+          # Wasm plugin build checks CI keeps. Both must compile for the guest
+          # target, because a plugin only ever runs inside the Extism host.
           cargo clippy --profile ci --locked -p ene-plugin --examples --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --profile ci --locked -p ene-openrouter-wasm --target wasm32-unknown-unknown -- -D warnings
+          # The wire crate is shared with Wasm guests, so its no-std surface is a
+          # hard requirement rather than an accident of the host build.
+          cargo check --profile ci --locked -p ene-rpc --target wasm32-unknown-unknown --all-features
+
+      - uses: taiki-e/install-action@v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-deny,cargo-machete
+
+      - name: Dependency and license checks
+        if: runner.os == 'Linux'
+        run: |
+          cargo deny check
+          cargo machete
 
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
+
+      - name: Build test Wasm plugins
+        run: |
+          # `reference` is ene-plugin's own example guest; the openrouter guest is
+          # a workspace crate under examples/plugins. Both ship as cdylibs, so a
+          # release build proves the guest profiles link, not just type-check.
+          cargo build --release --locked -p ene-plugin --example reference --target wasm32-unknown-unknown
+          cargo build --release --locked -p ene-openrouter-wasm --target wasm32-unknown-unknown
 
       - name: Clippy
         run: |

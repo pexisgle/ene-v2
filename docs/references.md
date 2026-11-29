@@ -46,7 +46,7 @@
 
 [ACPセッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式Rust SDK](https://agentclientprotocol.com/libraries/rust)を基準に、eneのsession・入力・更新・停止をアダプターへ写像する。ACP全機能をプラグインへ強制しないが、対応して公開する部分では要求ID・エラー・取消・完了の意味を守る。
 
-ACP v1 の型は `agent-client-protocol-schema` を通じてホストと Wasm プラグインで共有する。ホストは ACP 接続の設定をハーネスプラグインへ渡す。`ene-work` のネイティブ ACP ブリッジは標準入出力の JSON-RPC を扱い、プロセスグループと kill-on-drop を `process-wrap` に委譲する。MCP は `rig-rmcp` と `rmcp` で接続する。採用版は `Cargo.lock` に記録する。
+ACP v1 の型は `agent-client-protocol-schema` を通じてホストと Wasm プラグインで共有する。ホストは ACP 接続の設定をハーネスプラグインへ渡す。`ene-host` のネイティブ ACP ブリッジは標準入出力の JSON-RPC を扱い、プロセスグループと kill-on-drop を `process-wrap` に委譲する。MCP は `rmcp` で接続する。採用版は `Cargo.lock` に記録する。
 
 共通ツールの外部公開は[MCP公式Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)を優先する。ACPのモデルや認証は接続先の能力に従う。独自機能は能力と名前空間で表し、未対応を成功や自動的な別動作へ変換しない。実際のアダプター版で双方向の最小互換性を検証する。
 

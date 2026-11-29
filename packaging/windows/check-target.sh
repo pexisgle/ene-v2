@@ -15,7 +15,7 @@
 #
 # Usage:
 #   packaging/windows/check-target.sh                  # check ene-platform-os
-#   packaging/windows/check-target.sh -p ene-work      # check another package
+#   packaging/windows/check-target.sh -p ene-host      # check another package
 #   packaging/windows/check-target.sh --workspace --all-targets
 #
 # Exit 0 means the Windows code type-checks. It does not link a binary, and it
@@ -24,6 +24,14 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# The pinned channel comes from rust-toolchain.toml so this check cannot drift
+# away from the toolchain the rest of the repo builds with.
+channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$root/rust-toolchain.toml")"
+if [ -z "$channel" ]; then
+	printf 'FAIL cannot read `channel` from rust-toolchain.toml\n' >&2
+	exit 1
+fi
 
 if [ "$#" -eq 0 ]; then
 	set -- -p ene-platform-os
@@ -47,7 +55,7 @@ let
     system = "x86_64-linux";
     overlays = [ flake.inputs.rust-overlay.overlays.default ];
   };
-  rust = p.rust-bin.stable."1.100.0".default.override {
+  rust = p.rust-bin.stable."@CHANNEL@".default.override {
     targets = [ "x86_64-pc-windows-gnu" ];
   };
   # `pthreads` supplies the pthread.h and sched.h that aws-lc-sys needs when a
@@ -64,7 +72,7 @@ in {
 }
 NIX
 
-sed -i "s|@ROOT@|$root|" "$expr_file"
+sed -i "s|@ROOT@|$root|; s|@CHANNEL@|$channel|" "$expr_file"
 
 include_dir="$(nix eval --impure --raw --expr "((import $expr_file).include)" 2>/dev/null)"
 if [ -z "$include_dir" ]; then
