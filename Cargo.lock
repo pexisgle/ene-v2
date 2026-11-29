@@ -4018,6 +4018,7 @@ dependencies = [
  "url",
  "uuid",
  "wav-codec",
+ "windows 0.62.2",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
 ]

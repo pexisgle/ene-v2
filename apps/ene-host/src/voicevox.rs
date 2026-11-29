@@ -106,13 +106,7 @@ impl Engine {
                     command.current_dir(parent);
                 }
             });
-            #[cfg(unix)]
-            command.wrap(process_wrap::tokio::ProcessGroup::leader());
-            #[cfg(windows)]
-            {
-                command.wrap(process_wrap::tokio::CreationFlags(0x0800_0000));
-                command.wrap(process_wrap::tokio::JobObject);
-            }
+            crate::process::contain(&mut command);
             *process = Some(Process {
                 endpoint: base.to_owned(),
                 child: command.wrap(KillOnDrop).spawn()?,
