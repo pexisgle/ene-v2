@@ -174,9 +174,7 @@ impl SearchCard {
 
     fn editor(&self, settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
         let revealed = !self.secret.read(cx).presentation().is_masked();
-        let endpoint = self.endpoint.read(cx).value().trim().to_owned();
-        let can_save =
-            self.adapter(active(&settings.data.connections)).is_some() && !endpoint.is_empty();
+        let can_save = self.adapter(active(&settings.data.connections)).is_some();
         let toggle = widgets::deferred(cx, move |window, gpui, cx| {
             let masked = window
                 .editor()
@@ -242,7 +240,7 @@ impl SearchCard {
 
     /// The connection the card saves: the saved engine updated, or a new one.
     fn action(&self, connections: &[w::Connection], cx: &App) -> Option<Action> {
-        let adapter = self.adapter.clone()?;
+        let adapter = self.adapter(active(connections))?;
         let endpoint = self.endpoint.read(cx).value().trim().to_owned();
         if endpoint.is_empty() {
             return None;

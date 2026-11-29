@@ -1,6 +1,6 @@
 use crate::character::CharacterPackages as _;
 use crate::configuration::ConfigurationCommands as _;
-use crate::device::DeviceCommands as _;
+use crate::device::{DeviceCommands as _, perception::PerceptionCommands as _};
 use crate::memory::MemoryCommands as _;
 use crate::voice::VoiceCapture as _;
 use crate::voice::VoiceCommands as _;
@@ -152,7 +152,7 @@ impl w::HostService for Api {
             .map_err(rpc)?;
         let system = format!(
             "Reply once using the following fictional character profile.\n{}",
-            serde_json::to_string(&profile).map_err(|error| rpc(error.into()))?
+            crate::character::profile_prompt(&profile)
         );
         let text = model.text(&system, &request.input).await.map_err(rpc)?;
         Response::ok(w::Text {
@@ -241,6 +241,12 @@ impl w::WorkService for Api {
 
 #[allow(refining_impl_trait)]
 impl w::ClientService for Api {
+    unary!(
+        set_capabilities,
+        w::DeviceCapabilityChange,
+        w::Device,
+        |actor, req| crate::device::grants::set(actor, req).await
+    );
     unary!(register_device, w::DeviceChange, w::Device, |actor, req| {
         actor.register_device(req).await
     });
@@ -249,6 +255,12 @@ impl w::ClientService for Api {
         w::ActivationRequest,
         w::Activation,
         |actor, req| actor.activate(req).await
+    );
+    unary!(
+        get_perception_frame,
+        w::PerceptionFrameRequest,
+        w::ScreenFrame,
+        |actor, req| actor.perception_frame(&req)
     );
     unary!(report_perception, w::Perception, w::Empty, |actor, req| {
         actor.perception(req).await

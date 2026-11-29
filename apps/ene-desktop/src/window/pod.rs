@@ -55,6 +55,9 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
     if !window.connected {
         return offline_body(window, theme, cx);
     }
+    if layout::approvals_pending(window) {
+        return approval_list(window, theme, cx);
+    }
     if let Some(companion) = layout::onboarding_companion(window) {
         return window
             .onboarding
@@ -66,9 +69,7 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
             )
             .into_any_element();
     }
-    if layout::approvals_pending(window) {
-        return approval_list(window, theme, cx);
-    }
+
     chat::bubble_body(window, theme, cx)
 }
 

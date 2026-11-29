@@ -144,10 +144,12 @@ impl VoiceCommands for Actor {
         if self
             .speech_floor
             .as_ref()
-            .is_some_and(|(floor, utterance)| floor == companion && utterance == utterance_id)
+            .is_none_or(|(floor, utterance)| floor != companion || utterance != utterance_id)
         {
-            self.speech_floor = None;
+            return;
         }
+        self.speech_floor = None;
+        self.speech.remove(companion);
         self.emit(Payload::SpeechCompleted(Box::new(w::SpeechCompleted {
             companion_id: companion.into(),
             utterance_id: utterance_id.into(),

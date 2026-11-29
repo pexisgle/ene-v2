@@ -154,14 +154,26 @@ pub struct Prompt<'a> {
 }
 
 impl<'a> Prompt<'a> {
-    pub fn fit(mut self, budget: usize) -> Result<Self> {
-        // Characters, not UTF-8 bytes: a Japanese message then costs one unit
-        // per character instead of the three bytes it occupies.
-        let fixed = self.system.chars().count()
+    fn fixed_tokens(&self) -> usize {
+        self.system.chars().count()
             + self.summary.chars().count()
             + self.dynamic.chars().count()
             + self.input.chars().count()
-            + 64;
+            + 64
+    }
+
+    /// Estimates input tokens conservatively before provider usage is available.
+    pub fn estimated_tokens(&self) -> usize {
+        self.fixed_tokens()
+            + self
+                .history
+                .iter()
+                .map(|message| message.text.chars().count() + 16)
+                .sum::<usize>()
+    }
+
+    pub fn fit(mut self, budget: usize) -> Result<Self> {
+        let fixed = self.fixed_tokens();
         ensure!(fixed <= budget, "input exceeds model context");
         let mut total = fixed;
         let mut offset = self.history.len();
@@ -219,12 +231,26 @@ where
 pub fn recall_score(relevance: f64, importance: u8, last_used: i64, now: i64) -> f64 {
     let hours = now.saturating_sub(last_used).max(0) as f64 / 3600.0;
     let weight = f64::from(importance.min(10));
-    relevance * weight * (-hours / (24.0 * (1.0 + weight))).exp()
+    let half_life_hours = 24.0 * (1.0 + weight).powi(2);
+    let recency = 0.2 + 0.8 * (-hours / half_life_hours).exp2();
+    relevance * (1.0 + weight) * recency
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_recall_can_rank_forgotten_and_old_relevant_memories() {
+        let half_a_year = 180 * 24 * 3600;
+        assert!(recall_score(1.0, 0, 0, half_a_year) > 0.0);
+        assert!(
+            recall_score(1.0, 5, 0, half_a_year) > recall_score(0.01, 5, half_a_year, half_a_year)
+        );
+        assert!(
+            recall_score(1.0, 5, 0, half_a_year) < recall_score(1.0, 5, half_a_year, half_a_year)
+        );
+    }
 
     #[test]
     fn truncation_keeps_turn_boundaries() -> Result<()> {

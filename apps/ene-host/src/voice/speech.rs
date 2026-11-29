@@ -34,6 +34,29 @@ pub(super) async fn speak_sentences(
     utterance: Utterance,
     mut queue: tokio::sync::mpsc::Receiver<String>,
 ) {
+    let completed = stream_sentences(models, selection, connection, &utterance, &mut queue).await;
+    if !completed && !utterance.cancel.is_cancelled() {
+        let _closed = utterance.audio.send(AudioPacket {
+            device_id: utterance.device_id.clone(),
+            output: w::AudioOutput {
+                utterance_id: utterance.utterance_id.clone(),
+                companion_id: utterance.companion_id.clone(),
+                generation: utterance.generation,
+                stop: true,
+                ..Default::default()
+            },
+        });
+    }
+    close(&utterance, &utterance.cancel).await;
+}
+
+async fn stream_sentences(
+    models: Models,
+    selection: w::ModelSelection,
+    connection: w::Connection,
+    utterance: &Utterance,
+    queue: &mut tokio::sync::mpsc::Receiver<String>,
+) -> bool {
     let cancel = utterance.cancel.clone();
     let mut tuning = utterance.tuning.clone();
     for decision in crate::plugins::hooks(
@@ -50,21 +73,21 @@ pub(super) async fn speak_sentences(
         }
     }
     let initialized = tokio::select! {
-        () = cancel.cancelled() => return,
+        () = cancel.cancelled() => return false,
         model = models.model(selection, connection) => model,
     };
     let Ok(model) = initialized else {
-        return;
+        return false;
     };
     let mut spoken = false;
-    while let Some(sentence) = next_sentence(&mut queue, &cancel).await {
+    while let Some(sentence) = next_sentence(queue, &cancel).await {
         let Some((pcm, rate)) = render(&model, &sentence, &utterance.voice, &tuning, &cancel).await
         else {
-            return;
+            return false;
         };
         spoken = true;
-        if !play(&utterance, &pcm, rate, &cancel).await {
-            return;
+        if !play(utterance, &pcm, rate, &cancel).await {
+            return false;
         }
     }
     if !cancel.is_cancelled() && spoken {
@@ -80,7 +103,7 @@ pub(super) async fn speak_sentences(
             },
         });
     }
-    close(&utterance, &cancel).await;
+    true
 }
 
 /// Waits for the next sentence; `None` means the queue closed or the utterance
@@ -151,11 +174,6 @@ async fn play(utterance: &Utterance, pcm: &[u8], rate: u32, cancel: &Cancellatio
 
 /// Releases the floor and lets the plugins observe the finished utterance.
 async fn close(utterance: &Utterance, cancel: &CancellationToken) {
-    if cancel.is_cancelled() {
-        return;
-    }
-    // Reaching the end of the queue is the normal ending, so the floor is
-    // released only when nothing cancelled the speech.
     let (spoken, finished) = (
         utterance.companion_id.clone(),
         utterance.utterance_id.clone(),

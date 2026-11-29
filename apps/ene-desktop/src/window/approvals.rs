@@ -58,7 +58,7 @@ fn risk_colors(risk: Risk, theme: &Theme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla
     }
 }
 
-/// Every pending card for the active companion, newest state first.
+/// Pending cards for all companions.
 pub(super) fn render_approval_cards(
     window: &Window,
     cx: &Context<Window>,
@@ -67,7 +67,6 @@ pub(super) fn render_approval_cards(
         .snapshot
         .approvals
         .iter()
-        .filter(|card| card.companion_id == window.companion)
         .map(|card| render_card(window, card, cx))
         .collect()
 }
@@ -78,6 +77,12 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
     let (risk_label, risk) = risk_from_effect(&card.effect, fallback_risk);
     let (badge_bg, badge_fg, border) = risk_colors(risk, &theme);
     let expanded = window.expanded_approvals.contains(&card.id);
+    let companion = window
+        .snapshot
+        .companions
+        .iter()
+        .find(|item| item.id == card.companion_id)
+        .map_or(card.companion_id.as_str(), |item| item.name.as_str());
     div()
         .flex_shrink_0()
         .rounded(crate::ui::theme::radius::surface())
@@ -100,7 +105,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
             div()
                 .text_xs()
                 .text_color(theme.ink_muted)
-                .child(format!("接続先: {}", card.receiver)),
+                .child(format!("{companion} · 接続先: {}", card.receiver)),
         )
         .when(local_screen(card, window), |this| {
             this.child(div().text_xs().text_color(theme.amber_fg).child(
@@ -114,7 +119,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .child(arguments_toggle(card, expanded, &theme, cx))
         .when(expanded, |this| this.child(arguments_block(card, &theme)))
         .child(answers(card, window, &theme, cx))
-        .when(!card.card_only, |this| {
+        .when(card.standing_allowed, |this| {
             this.child(standing_answer(card, &theme, cx))
         })
         .into_any_element()

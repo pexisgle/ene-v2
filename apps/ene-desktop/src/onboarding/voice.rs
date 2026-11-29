@@ -4,22 +4,22 @@ use super::*;
 
 /// Common VOICEVOX styles, offered before a speaker list is fetched.
 const SPEAKERS: &[&str] = &[
-    "四国めたん（ノーマル）",
-    "ずんだもん（ノーマル）",
-    "春日部つむぎ（ノーマル）",
-    "雨晴はう（ノーマル）",
-    "波音リツ（ノーマル）",
-    "冥鳴ひまり（ノーマル）",
-    "九州そら（ノーマル）",
-    "WhiteCUL（ノーマル）",
-    "後鬼（ノーマル）",
-    "No.7（ノーマル）",
-    "櫻歌ミコ（ノーマル）",
-    "小夜/SAYO（ノーマル）",
-    "ナースロボ＿タイプＴ（ノーマル）",
-    "春歌ナナ（ノーマル）",
-    "猫使アル（ノーマル）",
-    "中国うさぎ（ノーマル）",
+    "2:四国めたん（ノーマル）",
+    "3:ずんだもん（ノーマル）",
+    "8:春日部つむぎ（ノーマル）",
+    "10:雨晴はう（ノーマル）",
+    "9:波音リツ（ノーマル）",
+    "14:冥鳴ひまり（ノーマル）",
+    "16:九州そら（ノーマル）",
+    "67:WhiteCUL（ノーマル）",
+    "27:後鬼（人間ver.）",
+    "29:No.7（ノーマル）",
+    "43:櫻歌ミコ（ノーマル）",
+    "46:小夜/SAYO（ノーマル）",
+    "47:ナースロボ＿タイプＴ（ノーマル）",
+    "54:春歌ナナ（ノーマル）",
+    "55:猫使アル（ノーマル）",
+    "61:中国うさぎ（ノーマル）",
 ];
 
 impl Onboarding {
@@ -52,9 +52,13 @@ impl Onboarding {
                             .enabled(!busy),
                         theme,
                         move |_, cx| {
-                            let connection = voicevox_connection(id());
                             launch.update(cx, |this, cx| {
-                                this.start_setup(Action::SetupProvider(connection, None), cx);
+                                let style = this
+                                    .onboarding
+                                    .selected_speaker()
+                                    .unwrap_or(SPEAKERS[1])
+                                    .to_owned();
+                                this.start_voice_setup(style, cx);
                             });
                         },
                     ))
@@ -122,13 +126,14 @@ impl Onboarding {
                                 let active = chosen.as_deref() == Some(*speaker);
                                 pill_button(
                                     format!("onboard-speaker-{speaker}"),
-                                    *speaker,
+                                    speaker.split_once(':').map_or(*speaker, |(_, label)| label),
                                     ButtonStyle::new(if active { Tone::Soft } else { Tone::Ghost }),
                                     theme,
                                     move |_, cx| {
                                         let label = label.clone();
                                         pod.update(cx, |this, cx| {
                                             this.onboarding.select_speaker(&label);
+                                            this.update_onboarding_style();
                                             cx.notify();
                                         });
                                     },
@@ -136,20 +141,5 @@ impl Onboarding {
                             }),
                     ),
             )
-    }
-}
-
-/// The local VOICEVOX connection the quick launch registers.
-fn voicevox_connection(id: String) -> w::Connection {
-    let preset = crate::provider_choices::VOICEVOX;
-    w::Connection {
-        id,
-        enabled: true,
-        kind: preset.kind.into(),
-        adapter: preset.adapter.into(),
-        name: preset.label.into(),
-        endpoint: preset.endpoint.into(),
-        send_data: vec!["読み上げる文章".into()],
-        ..Default::default()
     }
 }

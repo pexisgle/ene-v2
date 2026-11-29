@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 anyhow = "1"
 agent-client-protocol = "5.6.1"
 async-stream.workspace = true

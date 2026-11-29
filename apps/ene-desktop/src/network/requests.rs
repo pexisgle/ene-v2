@@ -33,10 +33,13 @@ pub(super) async fn request(
         action => {
             let clients = live.clients.clone();
             let updates = live.updates.clone();
-            let discovery = network.discovery.clone();
-            let setup = matches!(action, Action::SetupProvider(..) | Action::SetupModel(..));
+            let remote = network.remote_config.clone();
+            let setup = matches!(
+                action,
+                Action::SetupProvider(..) | Action::SetupModel(..) | Action::SetupVoice { .. }
+            );
             live.workers.spawn(async move {
-                forward(clients, updates, action, &discovery, setup).await;
+                forward(clients, updates, action, &remote, setup).await;
             });
             Ok(())
         }
@@ -48,15 +51,18 @@ async fn forward(
     clients: Clients,
     updates: mpsc::Sender<Update>,
     action: Action,
-    discovery: &Path,
+    config: &Path,
     setup: bool,
 ) {
-    let Err(error) = Box::pin(call(clients, updates.clone(), action, discovery)).await else {
+    let Err(error) = Box::pin(call(clients, updates.clone(), action, config)).await else {
         if setup {
             let _closed = updates.send(Update::SetupFinished).await;
         }
         return;
     };
+    let conflict = error
+        .downcast_ref::<connectrpc::ConnectError>()
+        .is_some_and(|error| error.code == connectrpc::ErrorCode::Aborted);
     let message = error
         .downcast_ref::<connectrpc::ConnectError>()
         .and_then(|error| error.message.as_deref())
@@ -64,6 +70,8 @@ async fn forward(
         .to_owned();
     let update = if setup {
         Update::SetupFailed(message)
+    } else if conflict {
+        Update::SettingsConflict(message)
     } else {
         Update::Notice(message)
     };
@@ -132,12 +140,24 @@ async fn set_eyes(network: &mut Network, eyes: bool, live: &Live<'_>) -> Result<
             ..Default::default()
         })
         .await;
-    live.eye_enabled.send_replace(eyes && changed.is_ok());
-    if let Err(error) = changed {
-        let message = error
-            .message
-            .unwrap_or_else(|| "操作に失敗しました。".into());
-        live.updates.send(Update::Notice(message)).await?;
+    match changed {
+        Ok(reply) => {
+            let device = reply.into_owned();
+            live.eye_enabled.send_replace(
+                device.eyes_enabled
+                    && device
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability.name == "eye.watch"),
+            );
+        }
+        Err(error) => {
+            live.eye_enabled.send_replace(false);
+            let message = error
+                .message
+                .unwrap_or_else(|| "操作に失敗しました。".into());
+            live.updates.send(Update::Notice(message)).await?;
+        }
     }
     Ok(())
 }
@@ -169,7 +189,7 @@ async fn set_plugin(
     device
         .capabilities
         .retain(|cap| !cap.name.starts_with("body.plugin."));
-    if network.renderer.is_some() {
+    if network.renderer.as_ref().is_some_and(Renderer::available) {
         device.capabilities.extend(
             loaded
                 .iter()

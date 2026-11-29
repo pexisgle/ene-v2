@@ -166,9 +166,16 @@ fn visible_fields(settings: &Settings, cx: &App) -> Vec<usize> {
             AUTH_HEADER,
             HEADERS,
         ],
-        w::ProviderKind::Plugin => vec![NAME, ENDPOINT, PLUGIN_ID, ENTRYPOINT, CREDENTIAL_ENV],
+        w::ProviderKind::Plugin => vec![
+            NAME,
+            ENDPOINT,
+            PLUGIN_ID,
+            ENTRYPOINT,
+            CREDENTIAL_ENV,
+            OPTIONS_JSON,
+        ],
         w::ProviderKind::Native => vec![NAME, ENDPOINT, CREDENTIAL_ENV, ADAPTER, OPTIONS_JSON],
-        _ => vec![NAME, ENDPOINT, CREDENTIAL_ENV, ADAPTER],
+        _ => vec![NAME, ENDPOINT, CREDENTIAL_ENV, ADAPTER, OPTIONS_JSON],
     };
     // The Google Agent Platform block owns its own JSON editor.
     if schema_options::is_agent_platform(&adapter(settings, cx)) {
@@ -339,6 +346,9 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                         }),
                 ),
         )
+        .when(!settings.all_mcp_tools, |this| {
+            this.child(forms::plain_field(settings, TOOLS))
+        })
         .when(
             !settings.all_mcp_tools && !settings.mcp_tools.is_empty(),
             |this| this.child(tool_chips(settings, theme, cx)),
@@ -352,7 +362,7 @@ fn tool_chips(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEl
         let listed = settings
             .fields
             .get(TOOLS)
-            .is_some_and(|(_, field)| field.text(cx).contains(tool));
+            .is_some_and(|(_, field)| field.text(cx).split(',').any(|name| name.trim() == tool));
         let id = tool.clone();
         widgets::action_button(
             format!("mcp-tool-{tool}"),

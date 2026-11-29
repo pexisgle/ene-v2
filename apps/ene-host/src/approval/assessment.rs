@@ -44,10 +44,14 @@ pub(super) fn assessment_payload(
     rules: &[w::Rule],
 ) -> Result<String> {
     let bounded = serde_json::to_string(action)?;
+    let text = std::iter::once(policy.text.as_str())
+        .chain(policy.entries.iter().map(|entry| entry.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
     Ok(json!({
         "action": truncate(&bounded, 6000),
         "request": truncate(&operation.brief, 4000),
-        "policy": truncate(&policy.text, 12_000),
+        "policy": truncate(&text, 12_000),
         "rules": rule_summary(rules),
     })
     .to_string())

@@ -45,8 +45,11 @@ pub(crate) async fn policy_tool(
             return Err(invalid("missing policy text"));
         }
         let revision = policy.revision;
-        policy.text.push('\n');
-        policy.text.push_str(addition.trim());
+        policy.entries.push(w::PolicyEntry {
+            id: id(),
+            text: addition.trim().to_owned(),
+            ..Default::default()
+        });
         actor
             .put_policy(w::PolicyChange {
                 mutation: Some(w::Mutation {

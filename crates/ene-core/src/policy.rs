@@ -1,8 +1,10 @@
+mod targets;
+
 use anyhow::{Result, ensure};
-use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use targets::pattern_matches;
 use url::Url;
 
 const PATH_KEYS: &[&str] = &["path", "file", "file_path", "directory", "dir"];
@@ -75,6 +77,8 @@ pub struct Target {
 pub struct Action {
     target: Target,
     arguments: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    confirmation: bool,
 }
 
 impl Action {
@@ -85,12 +89,25 @@ impl Action {
                 && !target.operation.is_empty(),
             "incomplete operation identity"
         );
-        let action = Self { target, arguments };
+        let action = Self {
+            target,
+            arguments,
+            confirmation: false,
+        };
         ensure!(
             serde_json_canonicalizer::to_vec(&action)?.len() <= 64 * 1024,
             "operation arguments exceed limit"
         );
         Ok(action)
+    }
+
+    pub fn with_confirmation(mut self, required: bool) -> Self {
+        self.confirmation = required;
+        self
+    }
+
+    pub const fn requires_confirmation(&self) -> bool {
+        self.confirmation
     }
 
     pub const fn target(&self) -> &Target {
@@ -176,7 +193,7 @@ impl Rule {
         }
         let pattern = self.pattern.as_deref().map(str::trim);
         if let Some(pattern) = pattern.filter(|pattern| !pattern.is_empty())
-            && !pattern_matches(pattern, &action.arguments)
+            && !pattern_matches(pattern, &action.arguments, self.effective_mode())
         {
             return false;
         }
@@ -224,107 +241,20 @@ pub fn operation_matches(pattern: &str, operation: &str) -> bool {
     pattern == operation
 }
 
-/// The kind of typed target a pattern is compared against.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TargetKind {
-    Path,
-    Command,
-    Url,
-}
-
-fn target_kind(key: &str) -> Option<TargetKind> {
-    let key = key.trim().to_ascii_lowercase();
-    if PATH_KEYS.contains(&key.as_str()) {
-        Some(TargetKind::Path)
-    } else if COMMAND_KEYS.contains(&key.as_str()) {
-        Some(TargetKind::Command)
-    } else if URL_KEYS.contains(&key.as_str()) {
-        Some(TargetKind::Url)
-    } else {
-        None
-    }
-}
-
-/// Collects the typed targets a saved rule pattern is matched against.
-fn collect_targets(key: Option<&str>, value: &Value, out: &mut Vec<(TargetKind, String)>) {
-    match value {
-        Value::Object(entries) => {
-            for (name, value) in entries {
-                collect_targets(Some(name), value, out);
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                collect_targets(key, value, out);
-            }
-        }
-        Value::String(text) => {
-            let Some(kind) = key.and_then(target_kind) else {
-                return;
-            };
-            let text = text.trim();
-            if text.is_empty() {
-                return;
-            }
-            match kind {
-                TargetKind::Path => out.push((kind, text.replace('\\', "/"))),
-                TargetKind::Url => {
-                    out.push((kind, text.to_owned()));
-                    if let Ok(url) = Url::parse(text)
-                        && let Some(host) = url.host_str()
-                    {
-                        out.push((kind, host.to_ascii_lowercase()));
-                    }
-                }
-                TargetKind::Command => out.push((kind, text.to_owned())),
-            }
-        }
-        _ => {}
-    }
-}
-
-fn glob_for(kind: TargetKind, pattern: &str) -> Option<GlobMatcher> {
-    let (pattern, case_insensitive) = match kind {
-        TargetKind::Path => (pattern.replace('\\', "/"), cfg!(windows)),
-        TargetKind::Command => (pattern.to_owned(), cfg!(windows)),
-        TargetKind::Url => (pattern.to_owned(), true),
-    };
-    GlobBuilder::new(&pattern)
-        .case_insensitive(case_insensitive)
-        .backslash_escape(false)
-        .build()
-        .ok()
-        .map(|glob| glob.compile_matcher())
-}
-
-/// Matches a typed rule pattern against every target the arguments admit.
-fn pattern_matches(pattern: &str, arguments: &Map<String, Value>) -> bool {
-    let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return false;
-    }
-    let mut candidates = Vec::new();
-    for (key, value) in arguments {
-        collect_targets(Some(key), value, &mut candidates);
-    }
-    [TargetKind::Path, TargetKind::Command, TargetKind::Url]
-        .into_iter()
-        .any(|kind| {
-            let Some(glob) = glob_for(kind, pattern) else {
-                return false;
-            };
-            candidates
-                .iter()
-                .any(|(candidate, value)| *candidate == kind && glob.is_match(value))
-        })
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gate {
     Deny,
     Card,
     Assess,
     Allow,
+}
+
+pub fn has_confirmation_rule(action: &Action, rules: &[Rule]) -> Result<bool> {
+    let scope = action.rule_digest()?;
+    let exact = action.digest()?;
+    Ok(rules.iter().any(|rule| {
+        rule.effective_mode() == RuleEffect::Confirm && rule.matches(action, &scope, &exact)
+    }))
 }
 
 pub fn gate(
@@ -346,10 +276,7 @@ pub fn gate(
     if mode == Mode::FullAccess {
         return Ok(Gate::Allow);
     }
-    if require_confirmation
-        || matches!(action.target.effect, Effect::Delete | Effect::Execute)
-        || matching().any(|rule| rule.effective_mode() == RuleEffect::Confirm)
-    {
+    if require_confirmation || matching().any(|rule| rule.effective_mode() == RuleEffect::Confirm) {
         return Ok(Gate::Card);
     }
     let mut ask_llm = false;
@@ -361,14 +288,19 @@ pub fn gate(
             RuleEffect::Deny | RuleEffect::Confirm => {}
         }
     }
-    Ok(if ask_llm {
-        // A rule that defers to the model keeps the decision engine in the loop.
-        Gate::Assess
-    } else if allowed {
-        Gate::Allow
-    } else {
-        Gate::Assess
-    })
+    Ok(
+        if matches!(action.target.effect, Effect::Delete | Effect::Execute) && (!allowed || ask_llm)
+        {
+            Gate::Card
+        } else if ask_llm {
+            // A rule that defers to the model keeps the decision engine in the loop.
+            Gate::Assess
+        } else if allowed {
+            Gate::Allow
+        } else {
+            Gate::Assess
+        },
+    )
 }
 
 pub fn hard_denied(action: &Action) -> bool {
@@ -376,7 +308,11 @@ pub fn hard_denied(action: &Action) -> bool {
     if matches!(effect, Effect::Payment | Effect::System) {
         return true;
     }
-    let name = action.target.operation.to_ascii_lowercase();
+    let name = action
+        .target
+        .operation
+        .to_ascii_lowercase()
+        .replace(['.', '-', '/'], "_");
     if [
         "payment",
         "banking",
@@ -711,7 +647,7 @@ mod tests {
             gate(&write, &read_only, Mode::Standard, false)?,
             Gate::Assess
         );
-        // Execute always keeps its card, so assert the rule does not even match.
+        // A read-only rule cannot authorize an execution.
         let rule = &read_only[0];
         assert!(!rule.matches(&exec, &exec.rule_digest()?, &exec.digest()?));
         assert_eq!(gate(&exec, &read_only, Mode::Standard, false)?, Gate::Card);
@@ -816,6 +752,45 @@ mod tests {
             gate(&windows, &[windows_rule], Mode::Standard, false)?,
             Gate::Allow
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wildcard_and_literal_scope_do_not_bypass_confirmation_or_denial() -> Result<()> {
+        let no_target = for_operation("body.motion", Effect::Read, json!({"name": "wave"}))?;
+        let wildcard = Rule {
+            pattern: Some("*".into()),
+            ..operation_rule("body.motion", Some(Effect::Read))
+        };
+        assert_eq!(
+            gate(&no_target, &[wildcard], Mode::Standard, false)?,
+            Gate::Allow
+        );
+        let rule = Rule {
+            pattern: Some("./notes/[draft]{1}?.txt".into()),
+            ..operation_rule("work.delete", Some(Effect::Delete))
+        };
+        let exact = for_operation(
+            "work.delete",
+            Effect::Delete,
+            json!({"path": "notes/[draft]{1}?.txt"}),
+        )?;
+        assert_eq!(
+            gate(&exact, std::slice::from_ref(&rule), Mode::Standard, false)?,
+            Gate::Allow
+        );
+        assert_eq!(
+            gate(&exact, std::slice::from_ref(&rule), Mode::Standard, true)?,
+            Gate::Card
+        );
+        let multiple = for_operation(
+            "work.delete",
+            Effect::Delete,
+            json!({"path": ["notes/[draft]{1}?.txt", "other.txt"]}),
+        )?;
+        assert_eq!(gate(&multiple, &[rule], Mode::Standard, false)?, Gate::Card);
+        let transfer = for_operation("crypto.transfer.send", Effect::Send, json!({}))?;
+        assert_eq!(gate(&transfer, &[], Mode::FullAccess, false)?, Gate::Deny);
         Ok(())
     }
 

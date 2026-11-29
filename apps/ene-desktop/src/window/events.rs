@@ -7,23 +7,7 @@ pub(super) fn apply_update(
     cx: &mut Context<Window>,
 ) {
     match update {
-        Update::Connection(value) => {
-            this.connected = value;
-            this.ever_connected |= value;
-            if value {
-                this.submit(Action::Settings);
-            } else {
-                this.onboarding.idle();
-                if let Some(draft) = &mut this.draft {
-                    draft.sending = false;
-                }
-                this.playback.clear();
-                this.voice.reset();
-                this.voice.stt_status = "未接続".into();
-                this.working = None;
-                this.partial.clear();
-            }
-        }
+        Update::Connection(value) => connection(this, value),
         Update::Event(event) => apply_event(this, event),
         Update::History(id, before, page) => {
             let timeline = this.history.entry(id).or_default();
@@ -65,13 +49,8 @@ pub(super) fn apply_update(
             }
         }
         Update::Models { connection, ids } => {
-            let speakers = connection
-                .as_deref()
-                .is_some_and(|id| this.settings.is_voice_connection(id));
-            if speakers {
-                this.settings.speakers = ids;
-            } else {
-                this.settings.models = ids;
+            if let Some(connection) = connection {
+                this.settings.models.insert(connection, ids);
             }
         }
         Update::McpTools(tools) => {
@@ -79,8 +58,16 @@ pub(super) fn apply_update(
             this.settings.mcp_tools = tools;
             this.notice = format!("公開可能な MCP ツールを {count} 件取得しました。");
         }
-        Update::PreviewReply(text) => {
-            this.settings.preview_reply = text;
+        Update::PreviewReply(result) => {
+            this.settings.preview_pending = false;
+            match result {
+                Ok(text) => this.settings.preview_reply = text,
+                Err(error) => {
+                    this.notice = error
+                        .message
+                        .unwrap_or_else(|| "応答プレビューに失敗しました。".into())
+                }
+            }
         }
         Update::Audit(audit) => this.settings.audit = audit,
         Update::Probe { connection, result } => this.settings.record_probe(connection, result),
@@ -92,6 +79,7 @@ pub(super) fn apply_update(
                 "ローカルホスト（自動検出）に戻しました。".into()
             };
         }
+        Update::BargeIn => this.playback.interrupt(),
         Update::Audio(audio) => {
             if this.local.speaker && this.playback.push(&audio).is_err() {
                 this.notice = "音声出力を開けません。".into();
@@ -99,6 +87,10 @@ pub(super) fn apply_update(
             return;
         }
         Update::Notice(text) => this.notice = text,
+        Update::SettingsConflict(text) => {
+            this.settings_conflict = true;
+            this.notice = text;
+        }
         Update::SendResult { key, error } => {
             if let Some(draft) = &mut this.draft
                 && draft.request.mutation.request_key == key
@@ -122,6 +114,26 @@ pub(super) fn apply_update(
         }
     }
     cx.notify();
+}
+
+fn connection(window: &mut Window, connected: bool) {
+    window.connected = connected;
+    window.ever_connected |= connected;
+    if connected {
+        window.submit(Action::Settings);
+        return;
+    }
+    window.onboarding.idle();
+    window.settings.preview_pending = false;
+    window.settings.models.clear();
+    if let Some(draft) = &mut window.draft {
+        draft.sending = false;
+    }
+    window.playback.clear();
+    window.voice.reset();
+    window.voice.stt_status = "未接続".into();
+    window.working = None;
+    window.partial.clear();
 }
 
 fn apply_event(this: &mut Window, event: w::Event) {

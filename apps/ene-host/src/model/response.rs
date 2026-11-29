@@ -8,14 +8,25 @@ impl Model {
         cancel: &CancellationToken,
         progress: Option<tokio::sync::mpsc::Sender<Option<String>>>,
         mut invoke: F,
-    ) -> Result<String>
+    ) -> Result<ModelReply>
     where
         F: FnMut(ToolCall) -> O,
         O: Future<Output = Result<T>>,
         T: Into<ToolOutput>,
     {
-        let tool_bytes = serde_json::to_vec(&tools)?.len();
-        let prompt = prompt.fit(self.budget().saturating_sub(tool_bytes + 2048))?;
+        let tool_tokens = serde_json::to_string(&tools)?.chars().count();
+        let budget = self.budget();
+        let history_len = prompt.history.len();
+        let prompt = prompt.fit(budget.saturating_sub(tool_tokens + 512))?;
+        let estimated = prompt.estimated_tokens().saturating_add(tool_tokens);
+        let mut usage = TurnUsage {
+            budget,
+            tokens: if prompt.history.len() < history_len {
+                budget
+            } else {
+                0
+            },
+        };
         let mut request = CompletionRequest::new(format!(
             "[Current context]\n{}\n[Latest input]\n{}",
             prompt.dynamic, prompt.input
@@ -34,16 +45,28 @@ impl Model {
                 .map(Arc::new),
         );
         request.tools = tools.into_iter().map(Arc::new).collect();
-        request.max_tokens = None;
+        request.max_tokens = self.output_limit();
         let mut tool_context = 0;
         let mut image_message: Option<usize> = None;
-        for _ in 0..12 {
+        loop {
             let response = tokio::select! {
                 () = cancel.cancelled() => anyhow::bail!("turn cancelled"),
                 response = self.reply(&request, progress.as_ref()) => response?,
             };
+            let reported = response
+                .usage
+                .total_tokens
+                .or(response.usage.input_tokens)
+                .and_then(|tokens| usize::try_from(tokens).ok())
+                .filter(|tokens| *tokens > 0);
+            usage.tokens = usage.tokens.max(reported.unwrap_or(estimated));
             match response.stop() {
-                StopReason::Stop | StopReason::Length => return Ok(response.text()),
+                StopReason::Stop | StopReason::Length => {
+                    return Ok(ModelReply {
+                        text: response.text(),
+                        usage,
+                    });
+                }
                 StopReason::ToolUse => {
                     if let Some(progress) = &progress {
                         let _closed = progress.send(None).await;
@@ -94,7 +117,7 @@ impl Model {
                             .chat_history
                             .push(Arc::new(Message::tool_results(vec![call.result(content)])));
                     }
-                    let image_cost = usize::from(image_message.is_some()) * 8192;
+                    let image_cost = usize::from(image_message.is_some()) * SCREEN_TOKEN_RESERVE;
                     if tool_context + image_cost > self.budget() / 2 {
                         tool_context = shed_older_tool_outputs(&mut request.chat_history, round)?;
                     }
@@ -106,7 +129,6 @@ impl Model {
                 _ => anyhow::bail!("unhandled completion status"),
             }
         }
-        anyhow::bail!("turn exceeded tool-call limit")
     }
 
     /// Streams one reply, forwarding text deltas when a client is listening.
@@ -140,6 +162,17 @@ impl Model {
     }
 }
 
+pub(crate) struct ModelReply {
+    pub(crate) text: String,
+    pub(crate) usage: TurnUsage,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TurnUsage {
+    pub(crate) budget: usize,
+    pub(crate) tokens: usize,
+}
+
 pub(crate) struct ToolOutput {
     pub text: String,
     pub frame: Option<ene_rpc::ScreenFrame>,
@@ -157,6 +190,9 @@ pub(crate) fn truncate(text: &str, limit: usize) -> &str {
         None => text,
     }
 }
+
+/// Budget for one resized screen frame. Only the latest frame is retained.
+const SCREEN_TOKEN_RESERVE: usize = 2048;
 
 /// A tool output longer than this yields its place in the context before the
 /// turn fails, so a long session keeps working instead of stalling.

@@ -123,7 +123,31 @@ fn perch_posture(character: &str, args: &Value, assets: &Path) -> Result<Option<
     }))
 }
 
-impl Network {
+pub(super) struct Executor {
+    device: w::Device,
+    renderer: Option<Renderer>,
+    plugins: std::sync::Arc<[crate::plugins::ClientPlugin]>,
+    assets: PathBuf,
+    workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
+    watch: WatchState,
+    stop: CancellationToken,
+}
+
+impl From<&Network> for Executor {
+    fn from(network: &Network) -> Self {
+        Self {
+            device: network.device.clone(),
+            renderer: network.renderer.clone(),
+            plugins: network.plugins.clone(),
+            assets: network.assets.clone(),
+            workspace: network.workspace.clone(),
+            watch: network.watch.clone(),
+            stop: network.stop.clone(),
+        }
+    }
+}
+
+impl Executor {
     pub(super) async fn execute(
         &self,
         command: w::DeviceOperation,
@@ -234,11 +258,7 @@ impl Network {
                 result.result_json = output;
                 result
             }
-            Err(_) => device_result(
-                command,
-                device,
-                Err(anyhow::anyhow!("file operation failed")),
-            ),
+            Err(error) => device_result(command, device, Err(error)),
         }
     }
 }
@@ -260,7 +280,24 @@ pub(super) fn device_result(
                 .to_string(),
             frame,
         ),
-        Err(_) => (w::Outcome::Failed, String::new(), None),
+        Err(error) => {
+            let uncertain = error.is::<crate::computer::UncertainInput>();
+            let outcome = if uncertain {
+                w::Outcome::Unknown
+            } else {
+                w::Outcome::Failed
+            };
+            let reason = error.to_string();
+            (
+                outcome,
+                json!({
+                    "status": if uncertain { "OUTCOME_UNCERTAIN" } else { "FAILED" },
+                    "reason": reason.chars().take(400).collect::<String>(),
+                })
+                .to_string(),
+                None,
+            )
+        }
     };
     w::DeviceResult {
         device_id: device.into(),

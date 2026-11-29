@@ -30,6 +30,7 @@ pub(crate) fn contain(command: &mut CommandWrap) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn spawn(executable: &str, args: &[String]) -> Result<(Child, ChildStdin, ChildStdout)> {
     spawn_with(executable, args, None, &[])
 }

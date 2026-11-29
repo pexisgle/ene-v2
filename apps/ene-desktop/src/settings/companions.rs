@@ -19,7 +19,7 @@ pub(super) fn render(
     let create_panel = settings
         .creating(Form::Character)
         .then(|| character_form::render(settings, snapshot, cx));
-    let import_open = settings.creating(Form::Package) && !settings.character.id.is_empty();
+    let import_open = settings.creating(Form::Package);
     let companions = snapshot
         .companions
         .iter()
@@ -99,7 +99,7 @@ fn empty_line(text: &'static str, theme: &Theme) -> AnyElement {
 
 fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let creating = settings.creating(Form::Character);
-    let importing = settings.panels.import_template;
+    let importing = settings.creating(Form::Package);
     div()
         .w_full()
         .flex()
@@ -132,11 +132,10 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
                         if window.editor().creating(Form::Package) {
                             window.editor().close_form();
                         } else {
-                            window.editor().panels.import_template = true;
                             window.editor().character = w::Character::default();
                             let specs = [FieldSpec::line("パッケージファイルパス", String::new())];
                             let settings = window.editor();
-                            settings.open(Form::Package, "import".into(), specs, gpui, cx);
+                            settings.open(Form::Package, String::new(), specs, gpui, cx);
                         }
                         cx.notify();
                     },
@@ -159,7 +158,6 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
                     },
                     cx,
                     move |window, gpui, cx| {
-                        window.editor().panels.import_template = false;
                         if window.editor().creating(Form::Character) {
                             window.editor().close_form();
                             window.editor().panels.create_companion = false;

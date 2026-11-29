@@ -72,7 +72,6 @@ pub(super) enum Form {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Panels {
     pub(super) create_companion: bool,
-    pub(super) import_template: bool,
     pub(super) remote_host: bool,
     pub(super) add_mcp: bool,
 }
@@ -98,8 +97,7 @@ impl Studio<'_> {
 
 pub(crate) struct Settings {
     pub(crate) data: w::Settings,
-    pub(crate) models: Vec<String>,
-    pub(crate) speakers: Vec<String>,
+    pub(crate) models: BTreeMap<String, Vec<String>>,
     pub(crate) mcp_tools: Vec<String>,
     pub(crate) preview_reply: String,
     pub(crate) audit: Vec<w::AuditEntry>,
@@ -127,7 +125,7 @@ pub(crate) struct Settings {
     pub(super) provider: w::ProviderKind,
     pub(super) all_mcp_tools: bool,
     pub(super) role: Role,
-    pub(super) full_access: bool,
+    pub(crate) full_access_confirmation: Option<i64>,
     pub(super) rule_allow: bool,
     pub(super) export_profile: bool,
     pub(super) export_avatar: bool,
@@ -144,8 +142,7 @@ impl Settings {
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
             data: w::Settings::default(),
-            models: Vec::new(),
-            speakers: Vec::new(),
+            models: BTreeMap::new(),
             mcp_tools: Vec::new(),
             preview_reply: String::new(),
             audit: Vec::new(),
@@ -168,7 +165,7 @@ impl Settings {
             provider: w::ProviderKind::OpenaiCompatible,
             all_mcp_tools: false,
             role: Role::Dialogue,
-            full_access: false,
+            full_access_confirmation: None,
             rule_allow: true,
             export_profile: true,
             export_avatar: true,
@@ -203,6 +200,13 @@ impl Settings {
         self.target.clear();
         self.fields.clear();
         self.picker_key = None;
+        self.remote_endpoint =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://ene.example.com/rpc"));
+        self.remote_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Owner Bearer トークン")
+                .masked(true)
+        });
         self.remote_current = remote::read_host(config);
         if let Some(endpoint) = self.remote_current.clone() {
             self.remote_endpoint
@@ -210,6 +214,10 @@ impl Settings {
         }
         let active = web_search_card::active(&self.data.connections).cloned();
         self.search.sync(active.as_ref(), window, cx);
+    }
+
+    pub(crate) fn remote_inputs(&self) -> [Entity<InputState>; 2] {
+        [self.remote_endpoint.clone(), self.remote_token.clone()]
     }
 
     pub(crate) fn set_field_value(
@@ -265,6 +273,7 @@ impl Settings {
         self.credential_bulk = false;
         self.schema_raw = false;
         self.preview_pending = false;
+        self.full_access_confirmation = None;
         self.panels = Panels::default();
     }
 
@@ -356,8 +365,10 @@ impl Settings {
 
     /// Speaker identifiers offered by the voice picker.
     pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
-        self.speakers
+        self.models
             .iter()
+            .filter(|(id, _)| self.is_voice_connection(id))
+            .flat_map(|(_, ids)| ids)
             .cloned()
             .map(|speaker| {
                 let detail = speaker
@@ -374,10 +385,15 @@ impl Settings {
 
     /// Models offered by a connection, or its speakers when it is a voice one.
     pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
-        if self.is_voice_connection(connection) {
-            return self.speaker_choices();
-        }
-        self.models.iter().cloned().map(Choice::plain).collect()
+        self.model_ids(connection)
+            .iter()
+            .cloned()
+            .map(Choice::plain)
+            .collect()
+    }
+
+    pub(crate) fn model_ids(&self, connection: &str) -> &[String] {
+        self.models.get(connection).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn render(

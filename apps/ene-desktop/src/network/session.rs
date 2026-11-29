@@ -19,6 +19,8 @@ pub(super) struct Session<'a> {
 ///
 /// The borrowed half arrives from [`Network::run`]; the channels, frames and
 /// workers are created for this connection and drop with it.
+type ScreenState = std::sync::Arc<tokio::sync::Mutex<Option<crate::computer::Frame>>>;
+
 pub(super) struct Live<'a> {
     pub(super) clients: Clients,
     pub(super) updates: &'a mpsc::Sender<Update>,
@@ -32,11 +34,13 @@ pub(super) struct Live<'a> {
     pub(super) speaking: watch::Sender<bool>,
     pub(super) eye_enabled: watch::Sender<bool>,
     pub(super) plugins_changed: watch::Sender<std::sync::Arc<[crate::plugins::ClientPlugin]>>,
-    pub(super) frames: HashMap<SubscriptionId, Option<crate::computer::Frame>>,
+    pub(super) frames: HashMap<SubscriptionId, ScreenState>,
     pub(super) scope: CancellationToken,
     pub(super) capture_scope: CancellationToken,
     pub(super) capture_job: Option<tokio::task::AbortHandle>,
     pub(super) workers: tokio::task::JoinSet<()>,
+    avatar_status: Option<watch::Receiver<Option<u64>>>,
+    operation_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Network {
@@ -46,6 +50,7 @@ impl Network {
     /// Returns `Ok` when the connection ended because this desktop closed it,
     /// which is what stops [`Network::run`] from retrying.
     pub(super) async fn connected(&mut self, args: Session<'_>) -> Result<()> {
+        self.refresh_body_capabilities();
         let registered = args
             .clients
             .device
@@ -101,6 +106,15 @@ impl Network {
                     let operation = operation?.context("device stream closed")?.to_owned_message();
                     self.operate(operation, &mut live).await?;
                 }
+                status = renderer_changed(&mut live.avatar_status) => {
+                    if status.is_some() {
+                        self.refresh_body_capabilities();
+                        live.installed.clear();
+                        live.clients.device.register_device(w::DeviceChange {
+                            mutation: mutation(0), device: Some(self.device.clone()).into(), ..Default::default()
+                        }).await?;
+                    }
+                }
                 _ = live.workers.join_next(), if !live.workers.is_empty() => {}
             }
         }
@@ -130,7 +144,7 @@ impl Network {
         session.activation.send_replace(activations);
         let activated = session.activation.subscribe();
         let (speaking, _) = watch::channel(*session.speaker);
-        let (eye_enabled, eye_state) = watch::channel(self.device.eyes_enabled);
+        let (eye_enabled, eye_state) = watch::channel(eyes_granted(snapshot, &device));
         let (plugins_changed, plugins) = watch::channel(self.plugins.clone());
         let mut workers = tokio::task::JoinSet::new();
         workers.spawn(audio_worker(
@@ -169,6 +183,8 @@ impl Network {
             capture_scope: scope.child_token(),
             capture_job: None,
             workers,
+            avatar_status: self.renderer.as_ref().map(Renderer::status),
+            operation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
         })
     }
 
@@ -180,6 +196,12 @@ impl Network {
                     .send_if_modified(|active| upsert_activation(active, (**entry).clone()));
             }
             Some(Payload::Snapshot(snapshot)) => {
+                live.eye_enabled.send_if_modified(|current| {
+                    let enabled = eyes_granted(snapshot, &live.device);
+                    let changed = enabled != *current;
+                    *current = enabled;
+                    changed
+                });
                 live.activation.send_if_modified(|active| {
                     if *active == snapshot.activations {
                         return false;
@@ -220,9 +242,34 @@ impl Network {
         let Some(subscription) = SubscriptionId::from_generation(generation) else {
             return Ok(());
         };
-        let frame = live.frames.entry(subscription).or_default();
-        let result = self.execute(command, &live.device, frame).await;
-        let _stale = live.clients.device.complete(result).await;
+        let executor = operations::Executor::from(&*self);
+        let frame = live.frames.entry(subscription).or_default().clone();
+        let mut active = live.activated.clone();
+        let device = live.device.clone();
+        let clients = live.clients.clone();
+        let slot = live.operation_slots.clone().try_acquire_owned();
+        live.workers.spawn(async move {
+            let result = if let Ok(_slot) = slot {
+                let run = async {
+                    if command.capability == "desktop.input" {
+                        let mut frame = frame.lock().await;
+                        executor.execute(command.clone(), &device, &mut frame).await
+                    } else {
+                        executor.execute(command.clone(), &device, &mut None).await
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = active.wait_for(|entries| !entries.iter().any(|entry| entry.generation == generation && entry.device_id == device)) => {
+                        device_result(command.clone(), &device, Err(anyhow::anyhow!("activation changed")))
+                    },
+                    result = run => result,
+                }
+            } else {
+                device_result(command, &device, Err(anyhow::anyhow!("device is busy")))
+            };
+            let _stale = clients.device.complete(result).await;
+        });
         Ok(())
     }
 
@@ -265,23 +312,72 @@ impl Network {
         }));
     }
 
+    fn refresh_body_capabilities(&mut self) {
+        self.device
+            .capabilities
+            .retain(|capability| !capability.name.starts_with("body."));
+        if self.renderer.as_ref().is_some_and(Renderer::available) {
+            self.device.capabilities.extend(crate::body_capabilities());
+            self.device.capabilities.extend(
+                self.plugins
+                    .iter()
+                    .filter_map(crate::plugins::ClientPlugin::capability),
+            );
+        }
+    }
+
     /// Pushes the current companions into the avatar renderer.
     async fn sync_avatar(&self, snapshot: &w::Snapshot, live: &mut Live<'_>) {
-        if let Some(renderer) = &self.renderer {
+        if let Some(renderer) = self
+            .renderer
+            .as_ref()
+            .filter(|renderer| renderer.available())
+        {
+            let downloaded = if live.local || self.avatar_model.is_some() {
+                HashMap::new()
+            } else {
+                avatar_models::resolve(&live.clients, snapshot).await
+            };
             let sources = ModelSources {
                 assets: &self.assets,
                 local: live.local,
                 scale: self.avatar_scale,
                 override_model: self.avatar_model.as_deref(),
+                downloaded: &downloaded,
             };
             let _result = renderer.sync(snapshot, live.installed, sources).await;
         }
     }
 }
 
+fn eyes_granted(snapshot: &w::Snapshot, device: &str) -> bool {
+    snapshot
+        .devices
+        .iter()
+        .find(|entry| entry.id == device)
+        .is_some_and(|entry| {
+            entry.eyes_enabled
+                && entry
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability.name == "eye.watch")
+        })
+}
+
+async fn renderer_changed(status: &mut Option<watch::Receiver<Option<u64>>>) -> Option<()> {
+    if let Some(watcher) = status {
+        if watcher.changed().await.is_ok() {
+            return Some(());
+        }
+        *status = None;
+        return Some(());
+    }
+    std::future::pending().await
+}
+
 /// Drops the frames of subscriptions that are no longer active on this device.
 fn prune_frames(
-    frames: &mut HashMap<SubscriptionId, Option<crate::computer::Frame>>,
+    frames: &mut HashMap<SubscriptionId, ScreenState>,
     activated: &watch::Receiver<Vec<w::Activation>>,
     device: &str,
 ) {

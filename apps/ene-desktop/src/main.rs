@@ -152,11 +152,16 @@ impl Paths {
         });
         let assets = args.assets.clone().unwrap_or_else(|| {
             let packaged = sibling.join("assets");
-            if packaged.is_dir() {
-                packaged
-            } else {
-                PathBuf::from("assets")
-            }
+            [
+                packaged,
+                sibling.join("../share/ene/assets"),
+                PathBuf::from("/usr/local/share/ene/assets"),
+                PathBuf::from("/usr/share/ene/assets"),
+                PathBuf::from("assets"),
+            ]
+            .into_iter()
+            .find(|path| path.join("vrma").is_dir())
+            .unwrap_or_else(|| PathBuf::from("assets"))
         });
         let avatar = args
             .avatar
@@ -250,7 +255,7 @@ fn perch_capability() -> w::Capability {
 }
 
 /// The motion and face capabilities of a device that has a renderer.
-fn body_capabilities() -> Vec<w::Capability> {
+pub(crate) fn body_capabilities() -> Vec<w::Capability> {
     let motion_schema = r#"{"type":"object","properties":{"name":{"type":"string","enum":["idle","idle_sway","idle_hands_behind","look_around","adjust_posture","sleepy_nod","nod","tilt_head","stretch","wave","ask_question","task_complete","apologize","yawn","deep_breath","shrug","bow","goodbye","peek","beckon","head_pat","surprised","shy","happy_bounce","clap","cheer","music_groove","sit_idle","sit_swing_legs","sit_wave","drag_held","listen","explain","shake_head","aha"]}},"required":["name"],"additionalProperties":false}"#;
     let expression_schema = r#"{"type":"object","properties":{"name":{"type":"string","enum":["neutral","happy","angry","sad","relaxed","surprised"]}},"required":["name"],"additionalProperties":false}"#;
     vec![
@@ -258,17 +263,26 @@ fn body_capabilities() -> Vec<w::Capability> {
             name: "body.motion".into(),
             description: "Play a full-body VRM animation preset on the companion avatar.".into(),
             schema_json: motion_schema.into(),
+            presets: declared_presets(motion_schema),
             ..Default::default()
         },
         w::Capability {
             name: "body.expression".into(),
             description: "Set the facial expression preset on the companion avatar.".into(),
             schema_json: expression_schema.into(),
+            presets: declared_presets(expression_schema),
             ..Default::default()
         },
         look_at_capability(),
         perch_capability(),
     ]
+}
+
+fn declared_presets(schema: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(schema)
+        .ok()
+        .and_then(|value| serde_json::from_value(value["properties"]["name"]["enum"].clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Everything the host is asked to grant this device.
@@ -363,6 +377,7 @@ fn main() -> Result<()> {
     let managed_host = paths.local_host.is_some();
     let network = Network {
         discovery: paths.discovery,
+        remote_config: network::remote_path(&config),
         local_host: paths.local_host,
         assets: paths.assets,
         device,

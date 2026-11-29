@@ -166,7 +166,7 @@ impl Onboarding {
     pub(crate) fn render(
         &self,
         settings: &w::Settings,
-        models: &[String],
+        models: &std::collections::BTreeMap<String, Vec<String>>,
         companion: &w::Companion,
         cx: &Context<Window>,
     ) -> impl IntoElement {
@@ -183,7 +183,13 @@ impl Onboarding {
             .child(self.header(&theme, cx))
             .child(self.provider_step(selected.as_ref(), &theme, cx))
             .when_some(selected, |this, connection| {
-                this.child(self.model_step(models, &connection, companion, &theme, cx))
+                this.child(self.model_step(
+                    models.get(&connection.id).map_or(&[], Vec::as_slice),
+                    &connection,
+                    companion,
+                    &theme,
+                    cx,
+                ))
             })
             .child(self.voice_step(&theme, cx))
     }

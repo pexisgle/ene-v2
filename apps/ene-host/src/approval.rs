@@ -234,6 +234,7 @@ impl ApprovalCommands for Actor {
                     arguments_json: serde_json::to_string(action.arguments())?,
                     digest,
                     card_only: stage == Gate::Card,
+                    standing_allowed: !requires_card(&policy, name, &settings.rules, &action)?,
                     device_id: action
                         .target()
                         .device
@@ -307,7 +308,9 @@ impl ApprovalCommands for Actor {
             .as_known()
             .filter(|choice| *choice != Choice::Unspecified)
             .ok_or_else(|| invalid("approval choice required"))?;
-        if choice == Choice::AlwaysAllow && pending.card.card_only {
+        if choice == Choice::AlwaysAllow
+            && requires_card(&policy, &pending.card.operation, &rules, &pending.action)?
+        {
             return Err(denied("this operation requires confirmation every time"));
         }
         let allow = choice != Choice::Deny;
@@ -345,7 +348,15 @@ impl ApprovalCommands for Actor {
     }
 
     fn check_operation(&self, companion: &str, run: &str, action: &Action) -> Result<()> {
+        let dialogue = action.target().device.is_some()
+            && (action.target().operation.starts_with("body.")
+                || action.target().operation.starts_with("eye."))
+            && self
+                .turns
+                .get(companion)
+                .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());
         if !run.is_empty()
+            && !dialogue
             && !self.work.values().any(|work| {
                 work.session.companion_id == companion
                     && work
@@ -380,20 +391,40 @@ pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -
     } else {
         Mode::Standard
     };
-    let always = policy
-        .always_confirm
-        .iter()
-        .any(|name| name == &action.target().operation);
+    let always = action.requires_confirmation()
+        || policy
+            .always_confirm
+            .iter()
+            .any(|name| name == &action.target().operation);
+    let decision = gate(action, &rules, mode, always)?;
+    if decision == Gate::Assess && action.target().operation == "desktop.input" {
+        // Screen contents are private. A request to capture needs an explicit
+        // decision unless a standing rule already covers it.
+        return Ok(Gate::Card);
+    }
     if matches!(
         action.target().operation.as_str(),
         "body.motion" | "body.expression" | "body.look_at" | "body.perch"
     ) && action.target().device.is_some()
-        && !always
-        && gate(action, &rules, mode, false)? != Gate::Deny
+        && decision == Gate::Assess
     {
         return Ok(Gate::Allow);
     }
-    gate(action, &rules, mode, always)
+    Ok(decision)
+}
+
+fn requires_card(
+    policy: &w::Policy,
+    name: &str,
+    rules: &[w::Rule],
+    action: &Action,
+) -> Result<bool> {
+    Ok(action.requires_confirmation()
+        || policy.always_confirm.iter().any(|rule| rule == name)
+        || ene_core::policy::has_confirmation_rule(
+            action,
+            &rules.iter().map(map_rule).collect::<Vec<_>>(),
+        )?)
 }
 
 fn effect_name(effect: Effect) -> &'static str {
@@ -528,7 +559,7 @@ mod tests {
                     receiver: "body/ene".into(),
                     revision: "rev-1".into(),
                     operation: operation.into(),
-                    effect: Effect::Execute,
+                    effect: Effect::Read,
                     device: Some(("device-1".into(), 1)),
                 },
                 serde_json::from_value(json!({"motion": "wave"}))?,

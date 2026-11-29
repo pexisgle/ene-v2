@@ -118,7 +118,7 @@ async fn conversation(
         system: format!(
             "{SYSTEM}\nコンパニオン名: {}\n人格設定: {}",
             companion.name,
-            serde_json::to_string(&character.profile)?
+            crate::character::profile_prompt(&character.profile)
         ),
         summary: summary.into(),
         history: history.to_vec(),
@@ -135,7 +135,7 @@ async fn finish_dialogue(
     actor: &mut Actor,
     dialogue: &Dialogue,
     memories: Vec<w::Memory>,
-    result: Result<(String, bool)>,
+    result: Result<(String, bool, crate::model::TurnUsage)>,
 ) -> Result<()> {
     if dialogue.cancel.is_cancelled()
         || !actor
@@ -145,9 +145,12 @@ async fn finish_dialogue(
     {
         return Ok(());
     }
-    let result = match result {
-        Ok((text, streamed)) => persist_dialogue(actor, dialogue, memories, text, streamed).await,
-        Err(error) => Err(error),
+    let (result, usage) = match result {
+        Ok((text, streamed, usage)) => (
+            persist_dialogue(actor, dialogue, memories, text, streamed).await,
+            Some(usage),
+        ),
+        Err(error) => (Err(error), None),
     };
     let outcome = match result {
         Ok(()) => w::Outcome::Completed,
@@ -168,7 +171,11 @@ async fn finish_dialogue(
     actor.turns.remove(&dialogue.companion);
     actor.clean_group(&dialogue.turn);
     actor.turn_state(dialogue.companion.clone(), dialogue.turn.clone(), outcome);
-    actor.maybe_reflect(&dialogue.companion).await?;
+    if outcome == w::Outcome::Completed
+        && let Some(usage) = usage
+    {
+        actor.maybe_reflect(&dialogue.companion, usage).await?;
+    }
     Ok(())
 }
 async fn persist_dialogue(

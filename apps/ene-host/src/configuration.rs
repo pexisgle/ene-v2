@@ -8,54 +8,11 @@ use crate::{
 };
 use anyhow::Result;
 use ene_rpc as w;
-use serde::{Serialize, de::DeserializeOwned};
-use sqlx::SqlitePool;
 
-pub(crate) fn identifier(value: &str) -> Result<&str> {
-    ene_domain::validate_id(value).map_err(|_| invalid("invalid identifier"))?;
-    Ok(value)
-}
+mod storage;
 
-/// The store identity of a rule saved without a digest. Receiver, effect and
-/// pattern qualify it so rules differing only there do not overwrite each other,
-/// and the leading `op:<operation>[@<receiver>]` stays readable to `Rule::matches`.
-fn rule_identity(rule: &w::Rule) -> String {
-    let mut digest = format!("op:{}", rule.operation);
-    if !rule.receiver.is_empty() {
-        digest.push('@');
-        digest.push_str(&rule.receiver);
-    }
-    let mut qualifiers = Vec::new();
-    if !rule.effect.is_empty() {
-        qualifiers.push(format!("effect={}", rule.effect));
-    }
-    if !rule.pattern.is_empty() {
-        qualifiers.push(format!("pattern={}", rule.pattern));
-    }
-    if !qualifiers.is_empty() {
-        digest.push('#');
-        digest.push_str(&qualifiers.join(","));
-    }
-    digest
-}
-
-pub(crate) async fn save<T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static>(
-    db: &SqlitePool,
-    kind: &str,
-    key: &w::Mutation,
-    id: &str,
-    hash: &str,
-    value: T,
-) -> Result<T> {
-    let mut tx = db.begin().await?;
-    if let Some(replayed) = store::replay(&mut tx, &key.request_key, hash).await? {
-        return Ok(replayed);
-    }
-    store::put(&mut tx, kind, id, key.revision, &value).await?;
-    store::acknowledge(&mut tx, &key.request_key, hash, &value).await?;
-    tx.commit().await?;
-    Ok(value)
-}
+use storage::rule_identity;
+pub(crate) use storage::{identifier, save};
 
 pub(crate) trait ConfigurationCommands {
     async fn settings(&self) -> Result<w::Settings>;
@@ -75,8 +32,17 @@ pub(crate) trait ConfigurationCommands {
 impl ConfigurationCommands for Actor {
     async fn settings(&self) -> Result<w::Settings> {
         let mut db = self.db.acquire().await?;
+        let connections: Vec<w::Connection> = store::list(&mut db, "connection").await?;
+        let mut last_checks: Vec<w::ProbeResult> = store::list(&mut db, "probe").await?;
+        last_checks.retain(|probe| {
+            connections.iter().any(|connection| {
+                connection.id == probe.connection_id
+                    && connection.revision == probe.connection_revision
+            })
+        });
         Ok(w::Settings {
-            connections: store::list(&mut db, "connection").await?,
+            connections,
+            last_checks,
             policy: Some(
                 store::get(&mut db, "policy", "owner")
                     .await?
@@ -189,20 +155,6 @@ impl ConfigurationCommands for Actor {
             Some(w::ProviderKind::Search) => {
                 crate::web_search::Adapter::parse(&value.adapter)?;
                 check_endpoint(&value.endpoint)?;
-                if value.enabled
-                    && store::list::<w::Connection>(&mut db, "connection")
-                        .await?
-                        .iter()
-                        .any(|other| {
-                            other.id != value.id
-                                && other.enabled
-                                && other.kind == w::ProviderKind::Search
-                        })
-                {
-                    return Err(crate::error::conflict(
-                        "disable the current search connection first",
-                    ));
-                }
             }
             Some(w::ProviderKind::Native) => {
                 if value.adapter == ene_domain::agent_platform::ADAPTER {
@@ -250,17 +202,29 @@ impl ConfigurationCommands for Actor {
         }
         drop(db);
         value.revision = key.revision + 1;
-        let saved = save(
-            &self.db,
+        let mut tx = self.db.begin().await?;
+        if value.kind == w::ProviderKind::Search && value.enabled {
+            for mut other in store::list::<w::Connection>(&mut tx, "connection").await? {
+                if other.id != value.id && other.enabled && other.kind == w::ProviderKind::Search {
+                    let previous = other.revision;
+                    other.enabled = false;
+                    other.revision += 1;
+                    store::put(&mut tx, "connection", &other.id, previous, &other).await?;
+                }
+            }
+        }
+        store::put(
+            &mut tx,
             "connection",
-            key,
             connection_id.as_str(),
-            &hash,
-            value,
+            key.revision,
+            &value,
         )
         .await?;
+        store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
+        tx.commit().await?;
         self.models.mcp.evict(connection_id.as_str()).await;
-        Ok(saved)
+        Ok(value)
     }
 
     async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy> {
@@ -270,7 +234,20 @@ impl ConfigurationCommands for Actor {
             .policy
             .into_option()
             .ok_or_else(|| invalid("policy required"))?;
-        if value.text.len() > 12_000 || value.always_confirm.len() > 100 {
+        let mut ids = std::collections::HashSet::new();
+        if value.entries.len() > 100
+            || value.entries.iter().any(|entry| {
+                uuid::Uuid::parse_str(&entry.id).is_err()
+                    || entry.text.trim().is_empty()
+                    || !ids.insert(&entry.id)
+            })
+            || value
+                .text
+                .len()
+                .saturating_add(value.entries.iter().map(|entry| entry.text.len()).sum())
+                > 12_000
+            || value.always_confirm.len() > 100
+        {
             return Err(invalid("policy exceeds size limit"));
         }
         value.revision = key.revision + 1;
@@ -418,23 +395,7 @@ impl ConfigurationCommands for Actor {
         if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
             return Ok(saved);
         }
-        if kind == "character"
-            && store::list::<w::Companion>(&mut tx, "companion")
-                .await?
-                .iter()
-                .any(|value| value.character_id == request.id)
-        {
-            return Err(conflict("character is used by a companion"));
-        }
-        if kind == "companion"
-            && (self.turns.contains_key(&request.id)
-                || self
-                    .work
-                    .values()
-                    .any(|work| work.session.companion_id == request.id))
-        {
-            return Err(conflict("companion has an active turn"));
-        }
+        let plugin_path = storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id, key.revision).await?;
         if kind == "companion" {
             sqlx::query("DELETE FROM schedules WHERE companion_id=?")
@@ -446,19 +407,13 @@ impl ConfigurationCommands for Actor {
                 .execute(&mut *tx)
                 .await?;
         }
-        let retired = if kind == "connection" {
-            sqlx::query_scalar::<_, String>(
-                "DELETE FROM credentials WHERE connection_id=? RETURNING slot",
-            )
-            .bind(&request.id)
-            .fetch_optional(&mut *tx)
-            .await?
-        } else {
-            None
-        };
+        let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
         let response = w::Empty::default();
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
+        if let Some(path) = plugin_path {
+            crate::plugins::retire(&self.state, &path).await;
+        }
         if kind == "connection" {
             self.models.mcp.evict(&request.id).await;
         }

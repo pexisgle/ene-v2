@@ -8,6 +8,7 @@
 use super::save::parse_kv_lines;
 use super::*;
 use crate::ui::widgets::ButtonStyle;
+use gpui::component::input::Textarea;
 
 const NAME_PLACEHOLDER: &str = "名前（例: ファイルサーバー）";
 const ARGS_PLACEHOLDER: &str = "追加の引数（1行に1つ）";
@@ -52,9 +53,9 @@ pub(in crate::settings) struct McpWizard {
     mode: Mode,
     name: Entity<InputState>,
     target: Entity<InputState>,
-    args: Entity<InputState>,
-    env: Entity<InputState>,
-    headers: Entity<InputState>,
+    args: Entity<TextareaState>,
+    env: Entity<TextareaState>,
+    headers: Entity<TextareaState>,
     cwd: Entity<InputState>,
     advanced: bool,
 }
@@ -65,9 +66,9 @@ impl McpWizard {
             mode: Mode::Npx,
             name: field_input(window, cx, NAME_PLACEHOLDER),
             target: field_input(window, cx, Mode::Npx.target_label()),
-            args: field_input(window, cx, ARGS_PLACEHOLDER),
-            env: field_input(window, cx, ENV_PLACEHOLDER),
-            headers: field_input(window, cx, HEADERS_PLACEHOLDER),
+            args: multiline(window, cx, ARGS_PLACEHOLDER),
+            env: multiline(window, cx, ENV_PLACEHOLDER),
+            headers: multiline(window, cx, HEADERS_PLACEHOLDER),
             cwd: field_input(window, cx, CWD_PLACEHOLDER),
             advanced: false,
         }
@@ -82,9 +83,9 @@ impl McpWizard {
         let target_label = self.mode.target_label();
         rebind_input(&mut self.name, NAME_PLACEHOLDER, window, cx);
         rebind_input(&mut self.target, target_label, window, cx);
-        rebind_input(&mut self.args, ARGS_PLACEHOLDER, window, cx);
-        rebind_input(&mut self.env, ENV_PLACEHOLDER, window, cx);
-        rebind_input(&mut self.headers, HEADERS_PLACEHOLDER, window, cx);
+        rebind_multiline(&mut self.args, ARGS_PLACEHOLDER, window, cx);
+        rebind_multiline(&mut self.env, ENV_PLACEHOLDER, window, cx);
+        rebind_multiline(&mut self.headers, HEADERS_PLACEHOLDER, window, cx);
         rebind_input(&mut self.cwd, CWD_PLACEHOLDER, window, cx);
     }
 
@@ -139,7 +140,7 @@ impl McpWizard {
             .when(mode.stdio(), |section| {
                 section.child(widgets::labeled_field(
                     ARGS_PLACEHOLDER,
-                    Input::new(&self.args),
+                    Textarea::new(&self.args),
                     theme,
                 ))
             })
@@ -182,12 +183,12 @@ impl McpWizard {
         widgets::inset_section(theme)
             .child(widgets::labeled_field(
                 "環境変数",
-                Input::new(&self.env),
+                Textarea::new(&self.env),
                 theme,
             ))
             .child(widgets::labeled_field(
                 "カスタムヘッダー",
-                Input::new(&self.headers),
+                Textarea::new(&self.headers),
                 theme,
             ))
             .child(widgets::labeled_field(
@@ -313,4 +314,31 @@ fn rebind_input(
     let value = target.read(cx).value().to_string();
     *target = field_input(window, cx, placeholder);
     target.update(cx, |state, cx| state.set_value(value, window, cx));
+}
+
+fn multiline(
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+    placeholder: &'static str,
+) -> Entity<TextareaState> {
+    cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(3)
+            .placeholder(placeholder)
+    })
+}
+
+fn rebind_multiline(
+    input: &mut Entity<TextareaState>,
+    placeholder: &'static str,
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
+    let value = input.read(cx).value().to_string();
+    *input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(3)
+            .placeholder(placeholder)
+            .default_value(value)
+    });
 }

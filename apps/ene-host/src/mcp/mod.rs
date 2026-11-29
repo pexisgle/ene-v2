@@ -211,7 +211,17 @@ impl Mcp {
     ) -> Result<Self> {
         ensure!(connection.enabled, "MCP connection disabled");
         validate_fields(&connection)?;
-        let (service, child) = tokio::time::timeout(Duration::from_secs(20), async {
+        let seconds = if Path::new(&connection.command)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("npx") || name.eq_ignore_ascii_case("npx.cmd")
+            }) {
+            60
+        } else {
+            20
+        };
+        let (service, child) = tokio::time::timeout(Duration::from_secs(seconds), async {
             match connection.kind.as_known() {
                 Some(ProviderKind::McpStdio) => {
                     let mut extra_env: Vec<(String, String)> = connection

@@ -18,12 +18,27 @@ impl Window {
     }
 
     pub(crate) fn start_setup(&mut self, action: Action, cx: &mut Context<Self>) {
-        voice::apply_voice_speaker(self);
         if self.submit(action) {
             self.onboarding.started();
             self.notice.clear();
         }
         cx.notify();
+    }
+
+    pub(crate) fn start_voice_setup(&mut self, style: String, cx: &mut Context<Self>) {
+        if let Some(companion) = super::layout::onboarding_companion(self) {
+            self.start_setup(
+                Action::SetupVoice {
+                    companion: companion.id.clone(),
+                    style,
+                },
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn update_onboarding_style(&mut self) {
+        voice::apply_voice_speaker(self);
     }
 
     pub(crate) fn apply_settings(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -120,7 +135,6 @@ impl Window {
     pub(crate) fn toggle_full_access(&mut self, value: bool, cx: &mut Context<Self>) {
         let mut policy = (*self.settings.data.policy).clone();
         policy.full_access = value;
-        self.settings.full_access = value;
         self.apply_settings(
             Action::Policy(w::PolicyChange {
                 mutation: mutation(policy.revision),
@@ -356,18 +370,21 @@ fn confirm(
 struct SettingsWindow {
     owner: Entity<Window>,
     _observe: Subscription,
+    _inputs: [Subscription; 2],
 }
 
 impl SettingsWindow {
     fn new(owner: Entity<Window>, window: &mut GpuiWindow, cx: &mut Context<Self>) -> Self {
-        owner.update(cx, |owner, cx| {
+        let inputs = owner.update(cx, |owner, cx| {
             let config = owner.config.clone();
             owner.settings.bind_window(window, cx, &config);
+            owner.settings.remote_inputs()
         });
         let observe = cx.observe(&owner, |_, _, cx| cx.notify());
         Self {
             owner,
             _observe: observe,
+            _inputs: inputs.map(|input| cx.observe(&input, |_, _, cx| cx.notify())),
         }
     }
 }
@@ -409,6 +426,21 @@ impl Render for SettingsWindow {
                             .justify_between()
                             .gap_2()
                             .child(div().flex_1().text_sm().child(owner.notice.clone()))
+                            .when(owner.settings_conflict, |bar| {
+                                bar.child(
+                                    div()
+                                        .id("settings-reload")
+                                        .cursor_pointer()
+                                        .p_1()
+                                        .child("再読み込み")
+                                        .on_click(cx.listener(|owner, _, _, cx| {
+                                            owner.settings_conflict = false;
+                                            owner.notice.clear();
+                                            owner.submit(Action::Settings);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("settings-dismiss-notice")

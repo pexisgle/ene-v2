@@ -1,5 +1,6 @@
 use crate::device::DeviceCommands as _;
 
+mod device_tool;
 mod runner;
 mod tools;
 
@@ -43,6 +44,7 @@ struct Tool {
 }
 
 struct WorkContext {
+    image_input: bool,
     search: Option<w::Connection>,
     operation: Operation,
     tools: BTreeMap<String, Tool>,

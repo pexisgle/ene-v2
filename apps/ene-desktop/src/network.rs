@@ -7,6 +7,7 @@
 //! and `actions` plus `settings` hold the host round-trips behind both.
 
 mod actions;
+mod avatar_models;
 mod connection;
 mod observation;
 mod operations;
@@ -27,7 +28,7 @@ use ene_core::avatar::Command as Body;
 use ene_domain::SubscriptionId;
 use ene_rpc::{self as w, event::Payload};
 pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
-use observation::{audio_worker, avatar_perception, observe_enabled};
+use observation::{avatar_perception, observe_enabled};
 use operations::device_result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,9 +41,11 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+use voice::audio_worker;
 
 pub(crate) struct Network {
     pub discovery: PathBuf,
+    pub remote_config: PathBuf,
     pub local_host: Option<PathBuf>,
     pub assets: PathBuf,
     pub device: w::Device,
@@ -77,6 +80,10 @@ pub(crate) enum Action {
     Workspace(PathBuf),
     SetupProvider(w::Connection, Option<String>),
     SetupModel(w::Companion, w::ModelSelection),
+    SetupVoice {
+        companion: String,
+        style: String,
+    },
     PutConnection(w::ConnectionChange),
     DeleteConnection(w::DeleteRequest),
     Credential(w::CredentialChange),
@@ -107,14 +114,19 @@ pub(crate) enum Action {
     Export(w::ExportRequest, PathBuf),
     Activate(String),
     Eyes(bool),
+    DeviceCapabilities(w::DeviceCapabilityChange),
     Input(bool),
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<RemoteHost>),
 }
 
+pub(crate) fn remote_path(config: &Path) -> PathBuf {
+    config.with_file_name("private").join("remote.json")
+}
+
 /// An HTTPS ingress the desktop should connect to instead of the local host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct RemoteHost {
     pub(crate) endpoint: String,
     pub(crate) token: String,
@@ -140,7 +152,7 @@ pub(crate) enum Update {
         ids: Vec<String>,
     },
     McpTools(Vec<String>),
-    PreviewReply(String),
+    PreviewReply(std::result::Result<String, connectrpc::ConnectError>),
     Audit(Vec<w::AuditEntry>),
     /// A probe of one connection finished, for the badge in `接続`.
     Probe {
@@ -150,7 +162,9 @@ pub(crate) enum Update {
     /// The remote host target changed; `Some` is the saved endpoint.
     RemoteHost(Option<String>),
     Audio(w::AudioOutput),
+    BargeIn,
     Notice(String),
+    SettingsConflict(String),
     SendResult {
         key: String,
         error: Option<String>,
@@ -199,7 +213,9 @@ impl Network {
             if self.stop.is_cancelled() {
                 break;
             }
-            if let Ok((clients, local_host)) = Clients::connect(&self.discovery) {
+            if let Ok((clients, local_host)) =
+                Clients::connect(&self.discovery, &self.remote_config)
+            {
                 connection.send_replace(Some(clients.clone()));
                 let args = Session {
                     clients,
@@ -217,8 +233,10 @@ impl Network {
                 }
                 retry = Duration::from_millis(500);
             }
-            if let Some(executable) = self.local_host.as_deref() {
-                local.ensure_running(executable, &self.discovery);
+            if let Some(executable) = self.local_host.as_deref()
+                && !self.remote_config.is_file()
+            {
+                local.ensure_running(executable, &self.discovery, &self.device.id);
             }
             if updates.send(Update::Connection(false)).await.is_err() {
                 break;
@@ -226,6 +244,17 @@ impl Network {
             tokio::select! {
                 () = self.stop.cancelled() => break,
                 () = tokio::time::sleep(retry) => {}
+                action = requests.recv() => match action {
+                    Some(Action::RemoteHost(target)) => {
+                        let update = match actions::save_remote_host(&self.remote_config, target).await {
+                            Ok(saved) => Update::RemoteHost(saved),
+                            Err(_) => Update::Notice("遠隔ホスト設定を保存できませんでした。".into()),
+                        };
+                        if updates.send(update).await.is_err() { break; }
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
             }
             retry = (retry * 2).min(Duration::from_secs(8));
         }

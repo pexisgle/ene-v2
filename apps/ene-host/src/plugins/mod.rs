@@ -1,4 +1,7 @@
+mod installation;
 mod services;
+
+pub(crate) use installation::retire;
 
 pub(crate) use services::PluginServices;
 
@@ -25,6 +28,12 @@ impl PluginCommands for Actor {
             .plugin
             .into_option()
             .ok_or_else(|| invalid("plugin required"))?;
+        let mut db = self.db.acquire().await?;
+        if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
+            return Ok(saved);
+        }
+        let previous: Option<w::Plugin> = store::get(&mut db, "plugin", &plugin.id).await?;
+        drop(db);
         let path = std::path::PathBuf::from(&plugin.path);
         let package = tokio::task::spawn_blocking(move || Package::load(&path)).await??;
         if !plugin.id.is_empty() && plugin.id != package.manifest.id {
@@ -53,7 +62,39 @@ impl PluginCommands for Actor {
         plugin.capabilities.sort();
         plugin.capabilities.dedup();
         let id = plugin.id.clone();
-        save(&self.db, "plugin", mutation, &id, &hash, plugin).await
+        let installed = if previous.as_ref().is_some_and(|old| {
+            old.path == plugin.path
+                && old.package_digest == plugin.package_digest
+                && installation::is_installed(&self.state, std::path::Path::new(&old.path))
+        }) {
+            None
+        } else {
+            let state = self.state.clone();
+            let installed =
+                tokio::task::spawn_blocking(move || installation::install(&state, &package))
+                    .await??;
+            plugin.path = installed
+                .to_str()
+                .ok_or_else(|| invalid("invalid installation path"))?
+                .to_owned();
+            Some(installed)
+        };
+        match save(&self.db, "plugin", mutation, &id, &hash, plugin).await {
+            Ok(saved) => {
+                if installed.is_some()
+                    && let Some(previous) = previous
+                {
+                    retire(&self.state, &previous.path).await;
+                }
+                Ok(saved)
+            }
+            Err(error) => {
+                if let Some(installed) = installed {
+                    retire(&self.state, &installed.to_string_lossy()).await;
+                }
+                Err(error)
+            }
+        }
     }
 }
 

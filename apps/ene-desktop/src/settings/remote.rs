@@ -1,6 +1,6 @@
 //! The remote HTTPS host section of `この端末`.
 //!
-//! Saving writes the protected `remote.json` next to the discovery file; the
+//! Saving writes the protected `remote.json` next to the desktop configuration file; the
 //! client prefers it over local discovery on the next launch.
 
 use super::*;
@@ -72,15 +72,18 @@ pub(super) fn card(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let endpoint = settings.remote_endpoint.read(cx).value().trim().to_owned();
-    let token = settings.remote_token.read(cx).value().trim().to_owned();
+    let has_token = !settings
+        .remote_token
+        .read(cx)
+        .unmask_value()
+        .trim()
+        .is_empty();
     let invalid = (!endpoint.is_empty())
         .then(|| ene_rpc::validate_remote_endpoint(&endpoint).err())
         .flatten()
         .map(|error| error.to_string());
-    let can_save = !endpoint.is_empty() && !token.is_empty() && invalid.is_none();
+    let can_save = !endpoint.is_empty() && has_token && invalid.is_none();
     let has_current = settings.remote_current.is_some();
-    let saved = endpoint.clone();
-    let secret = token.clone();
     div()
         .w_full()
         .border_t_1()
@@ -137,11 +140,22 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                         .icon(Icon::Lock)
                         .enabled(can_save),
                     cx,
-                    move |window, _, cx| {
+                    |window, gpui, cx| {
+                        let settings = window.editor();
+                        let endpoint = settings.remote_endpoint.read(cx).value().trim().to_owned();
+                        let token = settings
+                            .remote_token
+                            .read(cx)
+                            .unmask_value()
+                            .trim()
+                            .to_owned();
+                        settings
+                            .remote_token
+                            .update(cx, |input, cx| input.set_value("", gpui, cx));
                         window.apply_settings(
                             Action::RemoteHost(Some(crate::network::RemoteHost {
-                                endpoint: saved.clone(),
-                                token: secret.clone(),
+                                endpoint,
+                                token,
                             })),
                             cx,
                         );
@@ -154,7 +168,7 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 /// Reads the saved remote endpoint from the protected config beside the desktop
 /// settings file, so the GUI can show what it will connect to next launch.
 pub(in crate::settings) fn read_host(config: &Path) -> Option<String> {
-    let path = config.with_file_name("remote.json");
+    let path = crate::network::remote_path(config);
     let handle = std::fs::File::open(path).ok()?;
     if private_fs::verify(&handle).is_err() {
         return None;

@@ -28,6 +28,8 @@ pub(crate) async fn transcribe(
     } else {
         resample_pcm16_mono(&pcm, rate, TRANSCRIPTION_RATE)?
     };
+    let options = Options::parse(&model.connection)?;
+    let language = options.language();
     if let Some(plugin) = model.plugin() {
         let (reply, events) = plugin
             .invoke(
@@ -38,7 +40,7 @@ pub(crate) async fn transcribe(
                         model: model.selection.model.clone(),
                         pcm_base64: STANDARD.encode(&pcm),
                         sample_rate: TRANSCRIPTION_RATE,
-                        language: None,
+                        language,
                     },
                 },
                 cancel,
@@ -56,13 +58,15 @@ pub(crate) async fn transcribe(
         let reply: ene_plugin::TranscriptionResult = serde_json::from_value(reply)?;
         return Ok(reply.text);
     }
-    let options = Options::parse(&model.connection)?;
     if is_raw(model, &options) {
         return raw_stt(models, model, &pcm, &options, cancel).await;
     }
-    let request = TranscriptionRequestBuilder::new(wav(TRANSCRIPTION_RATE, &pcm)?)
-        .filename(Some("input.wav".into()))
-        .build();
+    let mut request = TranscriptionRequestBuilder::new(wav(TRANSCRIPTION_RATE, &pcm)?)
+        .filename(Some("input.wav".into()));
+    if let Some(language) = language {
+        request = request.language(language);
+    }
+    let request = request.build();
     let transcript = if let Some(provider) = model.gemini() {
         provider.transcription(&model.selection.model).erase()
     } else {

@@ -1,6 +1,6 @@
 //! Streaming speech-to-text: one `VoiceService/Input` stream per utterance.
 
-use super::{Clients, Update};
+use super::{Clients, Duration, Update, subscription, w};
 use crate::sound::{Segment, VoiceDiagnostics, VoiceEvent};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -15,6 +15,7 @@ enum Feed {
 struct Outcome {
     text: String,
     is_final: bool,
+    diagnostic: bool,
 }
 
 /// Everything the worker needs but does not own.
@@ -91,7 +92,14 @@ impl State {
                 self.diagnostics.auto_vad = meter.automatic;
                 self.diagnostics.gate_open = meter.gate;
             }
-            VoiceEvent::Segment(segment) => self.segment(segment, sources),
+            VoiceEvent::Segment(segment) => {
+                if matches!(segment, Segment::Start { diagnostic: false })
+                    && sources.clients.borrow().is_some()
+                {
+                    let _closed = updates.send(Update::BargeIn).await;
+                }
+                self.segment(segment, sources);
+            }
         }
         self.publish(updates).await;
     }
@@ -179,7 +187,7 @@ impl State {
             self.diagnostics.stt_status = "認識中（途中）".into();
             self.diagnostics.interim_text.clone_from(&outcome.text);
         }
-        let diagnostic = self.diagnostic;
+        let diagnostic = outcome.diagnostic;
         let update = Update::Transcription {
             text: outcome.text,
             is_final: outcome.is_final,
@@ -270,12 +278,56 @@ async fn stream(
                     let outcome = Outcome {
                         text: message.text,
                         is_final: message.is_final,
+                        diagnostic,
                     };
                     if outcomes.send(outcome).is_err() {
                         return;
                     }
                 }
                 return;
+            }
+        }
+    }
+}
+
+pub(super) async fn audio_worker(
+    clients: Clients,
+    device: String,
+    mut enabled: watch::Receiver<bool>,
+    updates: mpsc::Sender<Update>,
+    stop: CancellationToken,
+) {
+    loop {
+        let yes = *enabled.borrow_and_update();
+        if yes {
+            let stream = async {
+                let mut stream = clients.voice.output(subscription(&device, 0)).await?;
+                while let Some(message) = stream.message::<w::AudioOutput>().await? {
+                    if updates
+                        .send(Update::Audio(message.to_owned_message()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok::<_, connectrpc::ConnectError>(())
+            };
+            tokio::select! {
+                () = stop.cancelled() => break,
+                changed = enabled.changed() => { if changed.is_err() { break; } }
+                _ = stream => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+            let _closed = updates
+                .send(Update::Audio(w::AudioOutput {
+                    stop: true,
+                    ..Default::default()
+                }))
+                .await;
+        } else {
+            tokio::select! {
+                () = stop.cancelled() => break,
+                changed = enabled.changed() => { if changed.is_err() { break; } }
             }
         }
     }

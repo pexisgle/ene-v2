@@ -122,7 +122,13 @@ pub(super) fn apply_voice_speaker(window: &mut Window) {
         .snapshot
         .companions
         .iter()
-        .find(|companion| companion.id == window.companion)
+        .find(|companion| {
+            companion.id == window.companion
+                && companion
+                    .models
+                    .iter()
+                    .any(|model| model.role == w::model_selection::Role::Synthesis)
+        })
         .and_then(|companion| {
             window
                 .snapshot

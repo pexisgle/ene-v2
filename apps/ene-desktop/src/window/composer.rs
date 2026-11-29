@@ -62,6 +62,24 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
                 },
             ))
         })
+        .when(
+            window.working.is_some() || !window.playback.utterance.is_empty(),
+            |this| {
+                let pod = cx.entity();
+                this.child(circle_icon_button(
+                    "pod-stop-response",
+                    CircleButtonStyle::new(Icon::Close, INNER_ORB, 14.).tone(Tone::Danger),
+                    theme,
+                    move |_, cx| {
+                        pod.update(cx, |window, cx| {
+                            window.playback.interrupt();
+                            voice::stop_response(window);
+                            cx.notify();
+                        })
+                    },
+                ))
+            },
+        )
         .child(send_orb(window, theme, cx))
 }
 

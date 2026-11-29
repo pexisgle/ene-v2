@@ -17,11 +17,10 @@ pub(super) struct Clients {
 }
 
 impl Clients {
-    pub(super) fn connect(file: &Path) -> Result<(Self, bool)> {
+    pub(super) fn connect(file: &Path, remote: &Path) -> Result<(Self, bool)> {
         // An explicitly configured remote host wins over the local discovery
         // file the managed host publishes.
-        let remote = file.with_file_name("remote.json");
-        let chosen = if remote.is_file() { &remote } else { file };
+        let chosen = if remote.is_file() { remote } else { file };
         let handle = std::fs::File::open(chosen)?;
         private_fs::verify(&handle)?;
         let Discovery { endpoint, token } = serde_json::from_reader(handle)?;
@@ -53,12 +52,12 @@ impl Clients {
 
 #[derive(Default)]
 pub(super) struct LocalHost {
-    pub(super) child: Option<std::process::Child>,
+    child: Option<std::process::Child>,
     attempted: Option<std::time::Instant>,
 }
 
 impl LocalHost {
-    pub(super) fn ensure_running(&mut self, executable: &Path, discovery: &Path) {
+    pub(super) fn ensure_running(&mut self, executable: &Path, discovery: &Path, device: &str) {
         if self
             .child
             .as_mut()
@@ -72,7 +71,9 @@ impl LocalHost {
         self.attempted = Some(std::time::Instant::now());
         let mut command = std::process::Command::new(executable);
         command
-            .stdin(std::process::Stdio::null())
+            .env("ENE_HOST_EXIT_ON_STDIN_EOF", "1")
+            .env("ENE_HOST_LOCAL_DEVICE_ID", device)
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null());
         if let Some(runtime) = discovery.parent() {
             command.env("ENE_HOST_RUNTIME_DIR", runtime);
@@ -86,6 +87,20 @@ impl LocalHost {
         match command.spawn() {
             Ok(process) => self.child = Some(process),
             Err(_) => tracing::warn!("local host could not be started"),
+        }
+    }
+}
+
+impl Drop for LocalHost {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.stdin.take());
+            // The host drains active RPCs before exiting. Reap it off the UI thread.
+            let _reaper = std::thread::Builder::new()
+                .name("ene-host-reaper".into())
+                .spawn(move || {
+                    let _status = child.wait();
+                });
         }
     }
 }

@@ -222,3 +222,5 @@ pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
     // SAFETY: GUITHREADINFO is live and initialized with its size.
     unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.hwndCapture == hwnd
 }
+
+pub mod input;

@@ -8,49 +8,6 @@ const SCREEN_SAMPLE: Duration = Duration::from_secs(20);
 /// Idle past this many seconds counts as away from the machine.
 const IDLE_THRESHOLD: u64 = 120;
 
-pub(super) async fn audio_worker(
-    clients: Clients,
-    device: String,
-    mut enabled: watch::Receiver<bool>,
-    updates: mpsc::Sender<Update>,
-    stop: CancellationToken,
-) {
-    loop {
-        let yes = *enabled.borrow_and_update();
-        if yes {
-            let stream = async {
-                let mut stream = clients.voice.output(subscription(&device, 0)).await?;
-                while let Some(message) = stream.message::<w::AudioOutput>().await? {
-                    if updates
-                        .send(Update::Audio(message.to_owned_message()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok::<_, connectrpc::ConnectError>(())
-            };
-            tokio::select! {
-                () = stop.cancelled() => break,
-                changed = enabled.changed() => { if changed.is_err() { break; } }
-                _ = stream => tokio::time::sleep(Duration::from_millis(500)).await,
-            }
-            let _closed = updates
-                .send(Update::Audio(w::AudioOutput {
-                    stop: true,
-                    ..Default::default()
-                }))
-                .await;
-        } else {
-            tokio::select! {
-                () = stop.cancelled() => break,
-                changed = enabled.changed() => { if changed.is_err() { break; } }
-            }
-        }
-    }
-}
-
 /// The `eye.watch` rule the host last registered, if any.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -374,7 +331,7 @@ async fn sample_once(
         let was_reported = progress.sample.take().is_some();
         progress.forget();
         if was_reported {
-            report_observation(clients, device, &targets, "", "").await;
+            report_observation(clients, device, &targets, "", "", None).await;
         }
         return true;
     };
@@ -402,10 +359,28 @@ async fn sample_once(
     if sources.stale() {
         return true;
     }
-    report_observation(clients, device, &targets, &text, &interpretation).await;
+    let frame = if periodic {
+        crate::computer::observe_frame().await
+    } else {
+        None
+    };
+    if sources.stale() {
+        return true;
+    }
+    report_observation(
+        clients,
+        device,
+        &targets,
+        &text,
+        &interpretation,
+        frame.as_ref(),
+    )
+    .await;
     progress.sample = Some(sample);
     progress.window = Some(window);
-    progress.reported = Some(tokio::time::Instant::now());
+    if periodic {
+        progress.reported = Some(tokio::time::Instant::now());
+    }
     true
 }
 
@@ -438,16 +413,25 @@ pub(super) async fn avatar_perception(
     active: watch::Receiver<Vec<w::Activation>>,
     stop: CancellationToken,
 ) {
+    let mut last = HashMap::<String, tokio::time::Instant>::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
             report = reports.recv() => {
                 let Some(report) = report else { break; };
                 let Some(clients) = clients.borrow_and_update().clone() else { continue; };
-                let targets = active.borrow().iter().filter(|active| active.device_id == device)
-                    .map(|active| active.generation).collect::<Vec<_>>();
-                if targets.is_empty() { continue; }
-                report_observation(&clients, &device, &targets, &report, "").await;
+                let Some(character) = serde_json::from_str::<Value>(&report).ok()
+                    .and_then(|data| data["character"].as_str().map(str::to_owned))
+                else { continue; };
+                let generation = active.borrow().iter()
+                    .find(|entry| entry.device_id == device && entry.companion_id == character)
+                    .map(|entry| entry.generation);
+                let Some(generation) = generation else { continue; };
+                let now = tokio::time::Instant::now();
+                last.retain(|_, previous| now.duration_since(*previous) < Duration::from_millis(500));
+                if last.contains_key(&character) { continue; }
+                last.insert(character, now);
+                report_observation(&clients, &device, &[generation], &report, "", None).await;
             }
         }
     }
@@ -459,6 +443,7 @@ async fn report_observation(
     targets: &[u64],
     text: &str,
     interpretation: &str,
+    frame: Option<&w::ScreenFrame>,
 ) {
     for &generation in targets {
         let _stale = clients
@@ -468,6 +453,7 @@ async fn report_observation(
                 generation,
                 observation: text.into(),
                 interpretation: interpretation.into(),
+                frame: frame.cloned().into(),
                 ..Default::default()
             })
             .await;

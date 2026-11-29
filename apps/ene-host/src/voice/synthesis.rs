@@ -20,7 +20,7 @@ pub(crate) async fn synthesize(
     tuning: &Tuning,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u32)> {
-    if let Some(engine) = model.voicevox() {
+    if let Some((engine, secret)) = model.voicevox() {
         let style = if voice.trim().is_empty() {
             &model.selection.model
         } else {
@@ -28,7 +28,7 @@ pub(crate) async fn synthesize(
         };
         return tokio::select! {
             () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-            result = engine.synthesize(&model.connection, text, style, tuning) => result,
+            result = engine.synthesize(&model.connection, text, style, tuning, secret) => result,
         };
     }
     if let Some(plugin) = model.plugin() {

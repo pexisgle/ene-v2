@@ -98,6 +98,7 @@ pub(crate) struct Playback {
     rate: u32,
     pub companion: String,
     pub utterance: String,
+    interrupted: String,
     _lip: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -112,6 +113,7 @@ impl Playback {
             rate: WIRE_RATE,
             companion: String::new(),
             utterance: String::new(),
+            interrupted: String::new(),
             _lip: None,
         }
     }
@@ -121,6 +123,9 @@ impl Playback {
             if packet.companion_id.is_empty() || packet.companion_id == self.companion {
                 self.clear();
             }
+            return Ok(());
+        }
+        if !self.interrupted.is_empty() && self.interrupted == packet.utterance_id {
             return Ok(());
         }
         if self.utterance != packet.utterance_id {
@@ -183,6 +188,13 @@ impl Playback {
         stream.play()?;
         self.stream = Some(stream);
         Ok(())
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        if !self.utterance.is_empty() {
+            self.interrupted.clone_from(&self.utterance);
+            self.clear();
+        }
     }
 
     pub(crate) fn clear(&mut self) {

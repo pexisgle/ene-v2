@@ -160,7 +160,13 @@ impl Wire {
         if cancelled {
             self.gate.discard();
             segments.push(Segment::Cancel);
-        } else if muted || !(hold || automatic) {
+        } else if muted {
+            if self.gate.active() {
+                segments.push(Segment::Cancel);
+            }
+            self.gate.discard();
+            self.reset();
+        } else if !(hold || automatic || self.gate.active()) {
             self.gate.discard();
             self.reset();
         } else {
@@ -196,7 +202,7 @@ impl Wire {
         let rms = energy(&mono).sqrt();
         let far = self.far_rms();
         let barge = rms > BARGE_RMS.max(far * BARGE_FACTOR);
-        let auto = automatic && (hold || far <= FAR_FLOOR || barge);
+        let auto = automatic && (hold || self.gate.active() || far <= FAR_FLOOR || barge);
         let wire = match self.filter.as_mut() {
             Some(filter) => filter.push(&mono),
             None => Ok(mono),

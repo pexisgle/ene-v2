@@ -148,3 +148,30 @@ fn can_redistribute(data: &[u8]) -> bool {
         })
     })
 }
+
+pub(crate) fn default_profile() -> w::Profile {
+    let persona = ene_core::persona::Persona::default_ene();
+    w::Profile {
+        name: persona.name,
+        persona: persona.persona,
+        speech: persona.speech,
+        facets: persona.facets,
+        examples: persona.examples,
+        background: persona.background,
+        expressions: persona.expressions,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn profile_prompt(profile: &w::Profile) -> String {
+    ene_core::persona::Persona {
+        name: profile.name.clone(),
+        persona: profile.persona.clone(),
+        speech: profile.speech.clone(),
+        facets: profile.facets.clone(),
+        examples: profile.examples.clone(),
+        background: profile.background.clone(),
+        expressions: profile.expressions.clone(),
+    }
+    .prompt()
+}

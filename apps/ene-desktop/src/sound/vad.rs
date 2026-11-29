@@ -10,7 +10,7 @@ const FRAME_SAMPLES: usize = WIRE_RATE as usize * 16 / 1_000;
 /// The sample count `earshot` requires.
 const VAD_FRAME_SAMPLES: usize = VAD_RATE as usize * 16 / 1_000;
 /// Frames above the start threshold before a segment opens.
-const START_FRAMES: u16 = 2;
+const START_FRAMES: u16 = 3;
 /// 608 ms of grace after speech stops before the segment closes.
 const HANGOVER_FRAMES: u16 = 38;
 /// About 15 s: a long monologue is committed in pieces.
@@ -80,7 +80,9 @@ impl VoiceGate {
     }
 
     pub(crate) fn set_diagnostic(&mut self, diagnostic: bool) {
-        self.diagnostic = diagnostic;
+        if !self.active {
+            self.diagnostic = diagnostic;
+        }
     }
 
     /// Feeds one audio buffer. `hold` bypasses the detector (push to talk) and

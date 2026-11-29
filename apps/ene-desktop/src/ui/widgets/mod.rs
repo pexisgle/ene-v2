@@ -11,4 +11,4 @@ pub(crate) use buttons::{
     ButtonStyle, CircleButtonStyle, Tone, circle_icon_button, floating_orb_button, pill_button,
     toggle_switch,
 };
-pub(crate) use pills::{kind_pill, status_pill, window_drag_area};
+pub(crate) use pills::{status_pill, window_drag_area};

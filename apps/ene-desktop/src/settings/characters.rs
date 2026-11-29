@@ -31,6 +31,16 @@ pub(super) fn row(
     widgets::card(theme)
         .child(row)
         .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
+        .when(
+            settings.editing(Form::Companion, &format!("new-companion/{id}"))
+                || settings.editing(Form::Package, &id),
+            |card| {
+                card.child(widgets::expansion_fence(
+                    theme,
+                    forms::form_body(settings, cx),
+                ))
+            },
+        )
         .into_any_element()
 }
 
@@ -143,7 +153,7 @@ fn companion_button(character: &w::Character, cx: &Context<Window>) -> AnyElemen
                     name: format!("{}のコンパニオン", character.profile.name),
                     ..Default::default()
                 };
-                let target = character.id.clone();
+                let target = format!("new-companion/{}", character.id);
                 let specs = [FieldSpec::line("名前", companion.name.clone())];
                 let settings = window.editor();
                 settings.companion = companion;

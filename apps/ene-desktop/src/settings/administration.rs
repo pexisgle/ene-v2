@@ -128,7 +128,7 @@ fn hardware_card(
         .child(pod_row(studio.pod_visible, theme, cx))
         .child(avatar_block(local, theme, cx))
         .child(workspace_row(local, theme, cx))
-        .child(capabilities_block(snapshot, studio.local, theme))
+        .child(capabilities_block(snapshot, studio.local, theme, cx))
         .into_any_element()
 }
 
@@ -355,13 +355,46 @@ fn workspace_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> A
         .into_any_element()
 }
 
-fn capabilities_block(snapshot: &w::Snapshot, local: &crate::Local, theme: &Theme) -> AnyElement {
+fn capabilities_block(
+    snapshot: &w::Snapshot,
+    local: &crate::Local,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
     let mut pills: Vec<AnyElement> =
         this_device(snapshot, &local.id).map_or_else(Vec::new, |device| {
             device
-                .capabilities
+                .declared_capabilities
                 .iter()
-                .map(|capability| crate::ui::widgets::kind_pill(capability.name.clone(), theme))
+                .map(|capability| {
+                    let name = capability.name.clone();
+                    let mut names = device.granted_names.clone();
+                    let granted = names.contains(&name);
+                    if granted {
+                        names.retain(|current| current != &name);
+                    } else {
+                        names.push(name.clone());
+                    }
+                    let id = device.id.clone();
+                    let revision = device.grants_revision;
+                    widgets::action_button(
+                        format!("capability-{name}"),
+                        format!("{} {name}", if granted { "許可済み" } else { "未許可" }),
+                        ButtonStyle::new(if granted { Tone::Soft } else { Tone::Ghost }),
+                        cx,
+                        move |window, _, cx| {
+                            window.apply_settings(
+                                Action::DeviceCapabilities(w::DeviceCapabilityChange {
+                                    mutation: crate::network::mutation(revision),
+                                    device_id: id.clone(),
+                                    names: names.clone(),
+                                    ..Default::default()
+                                }),
+                                cx,
+                            )
+                        },
+                    )
+                })
                 .collect()
         });
     if pills.is_empty() {

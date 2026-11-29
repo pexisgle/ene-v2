@@ -31,3 +31,5 @@ mod client;
 pub use client::connect;
 #[cfg(all(not(target_family = "wasm"), feature = "client-tls"))]
 pub use client::{connect_remote, validate_remote_endpoint};
+
+pub mod provider_choices;

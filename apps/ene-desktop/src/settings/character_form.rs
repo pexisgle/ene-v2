@@ -348,11 +348,6 @@ fn form_actions(
     creating: bool,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let name = settings
-        .fields
-        .first()
-        .map_or_else(String::new, |(_, field)| field.text(cx));
-    let profile = profile_from(settings, cx);
     let model = snapshot
         .companions
         .first()
@@ -363,7 +358,7 @@ fn form_actions(
                 .find(|model| model.role == Role::Dialogue)
         })
         .cloned();
-    let can_preview = model.is_some() && !settings.preview_pending && !name.is_empty();
+    let can_preview = model.is_some() && !settings.preview_pending;
     let pending = settings.preview_pending;
     let label = if pending {
         "試用中…"
@@ -386,10 +381,14 @@ fn form_actions(
             cx,
             move |window, _, cx| {
                 let Some(model) = model.clone() else { return };
+                let profile = profile_from(window.editor(), cx);
+                if profile.name.trim().is_empty() {
+                    return;
+                }
                 window.editor().preview_pending = true;
                 window.apply_settings(
                     Action::Preview(w::PreviewRequest {
-                        profile: Some(profile.clone()).into(),
+                        profile: Some(profile).into(),
                         model: Some(model).into(),
                         input: "初対面です。簡単に自己紹介をお願いします。".into(),
                         ..Default::default()
@@ -414,11 +413,12 @@ fn form_actions(
         .child(widgets::action_button(
             "character-save",
             "保存",
-            ButtonStyle::new(Tone::Primary)
-                .icon(Icon::Check)
-                .enabled(!name.is_empty()),
+            ButtonStyle::new(Tone::Primary).icon(Icon::Check),
             cx,
             move |window, _, cx| {
+                if profile_from(window.editor(), cx).name.trim().is_empty() {
+                    return;
+                }
                 let actions = save::save_form(window.editor(), Form::Character, cx);
                 if actions.is_empty() {
                     return;

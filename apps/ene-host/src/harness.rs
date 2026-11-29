@@ -96,8 +96,20 @@ pub(crate) async fn try_run(
     )?;
     let digest = host.authorize(operation, action.clone()).await?;
     action.verify(&digest)?;
-    tokio::fs::create_dir_all(&cwd).await?;
+    let cwd = if connection.cwd.trim().is_empty() {
+        tokio::fs::create_dir_all(&cwd).await?;
+        cwd
+    } else if entry.target == ene_plugin::Target::Acp {
+        PathBuf::from(connection.cwd.trim())
+    } else {
+        cwd
+    };
     let cwd = tokio::fs::canonicalize(cwd).await?;
+    let env: Vec<_> = connection
+        .env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     let prompt = if history.is_empty() {
         operation.brief.clone()
     } else {
@@ -119,7 +131,7 @@ pub(crate) async fn try_run(
                             store::get::<String>(&mut db, "acp_session", &key).await
                         })
                     }).await?;
-                    let (report, resumable) = acp(permission, cwd, &entry.command, prompt, saved.clone()).await?;
+                    let (report, resumable) = acp(permission, cwd, &entry.command, &env, prompt, saved.clone()).await?;
                     if saved.is_none() && let Some(resumable) = resumable {
                         host.call(move |actor| Box::pin(async move {
                             let mut db = actor.db.acquire().await?;
@@ -213,11 +225,12 @@ async fn acp(
     permission: HarnessPermission,
     cwd: PathBuf,
     command: &[String],
+    env: &[(String, String)],
     prompt: String,
     saved: Option<String>,
 ) -> Result<(String, Option<String>)> {
     let (executable, args) = command.split_first().context("harness command required")?;
-    let (_child, input, output) = crate::process::spawn(executable, args)?;
+    let (_child, input, output) = crate::process::spawn_with(executable, args, Some(&cwd), env)?;
     let transport = ByteStreams::new(input.compat_write(), output.compat());
     let collected = Arc::new(Mutex::new(Progress::default()));
     let target = collected.clone();
@@ -594,6 +607,7 @@ for line in sys.stdin:
             permission.clone(),
             cwd.clone(),
             &command,
+            &[],
             "first prompt".into(),
             None,
         )
@@ -604,6 +618,7 @@ for line in sys.stdin:
             permission,
             cwd,
             &command,
+            &[],
             "previous context plus new instructions".into(),
             saved,
         )

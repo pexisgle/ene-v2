@@ -9,12 +9,16 @@ use anyhow::Result;
 use ene_rpc::Connection;
 
 #[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct Options {
     pub(crate) protocol: Option<String>,
     pub(crate) path: Option<String>,
     pub(crate) audio_query_path: Option<String>,
     pub(crate) synthesis_path: Option<String>,
     pub(crate) speaker: Option<u64>,
+    pub(crate) engine_path: Option<std::path::PathBuf>,
+    pub(crate) language: Option<String>,
+    pub(crate) language_hints: Vec<String>,
 }
 
 impl Options {
@@ -24,6 +28,15 @@ impl Options {
             return Ok(Self::default());
         }
         serde_json::from_str(options).map_err(|_| invalid("invalid speech connection options"))
+    }
+
+    pub(crate) fn language(&self) -> Option<String> {
+        self.language
+            .iter()
+            .chain(&self.language_hints)
+            .map(|hint| hint.trim())
+            .find(|hint| !hint.is_empty())
+            .map(str::to_owned)
     }
 
     fn protocol(&self) -> Option<&str> {

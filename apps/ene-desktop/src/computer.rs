@@ -11,6 +11,7 @@ use windows as native;
 
 use anyhow::{Context, Result, ensure};
 use ene_rpc as w;
+#[cfg(not(windows))]
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder};
 use serde::Deserialize;
@@ -36,6 +37,12 @@ const KEYS: &[&str] = &[
     "ArrowRight",
     "Space",
 ];
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Only part of the input was submitted. Capture a screenshot and verify the actual result before taking further action."
+)]
+pub(crate) struct UncertainInput;
 
 pub(crate) fn available() -> bool {
     #[cfg(windows)]
@@ -238,6 +245,18 @@ pub(crate) async fn execute(
     Ok(None)
 }
 
+/// Captures only on platforms that can observe without opening a share dialog.
+pub(crate) async fn observe_frame() -> Option<w::ScreenFrame> {
+    if !available() || portal_session() {
+        return None;
+    }
+    tokio::task::spawn_blocking(|| native::physical(|| capture(String::new())))
+        .await
+        .ok()?
+        .ok()
+        .map(|(_, frame)| frame)
+}
+
 fn capture(run: String) -> Result<(Frame, w::ScreenFrame)> {
     let desktop = focused(None)?;
     let at = Instant::now();
@@ -352,12 +371,20 @@ fn apply(frame: &Frame, run: &str, input: Input) -> Result<()> {
         <[u8; 32]>::from(Sha256::digest(pixels.as_raw())) == frame.pixels,
         "the screen changed since capture"
     );
-    let mut enigo = Enigo::new(&Settings::default())?;
     ensure!(
         current.matches(native::desktop()?),
         "desktop changed during verification"
     );
-    native::check_target(coordinates, frame.desktop.focus)?;
+    #[cfg(windows)]
+    return native::send(input, coordinates, current);
+    #[cfg(not(windows))]
+    send_native(input, coordinates, frame.desktop.focus)
+}
+
+#[cfg(not(windows))]
+fn send_native(input: Input, coordinates: Option<(i32, i32)>, focus: u64) -> Result<()> {
+    native::check_target(coordinates, focus)?;
+    let mut enigo = Enigo::new(&Settings::default())?;
     if let Some((x, y)) = coordinates {
         enigo.move_mouse(x, y, Coordinate::Abs)?;
     }

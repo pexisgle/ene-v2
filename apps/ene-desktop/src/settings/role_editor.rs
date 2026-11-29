@@ -223,7 +223,13 @@ fn model_picker(
         cx.notify();
     });
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
-        window.editor().set_field_value(0, value.clone(), gpui, cx);
+        let editor = window.editor();
+        editor.set_field_value(0, value.clone(), gpui, cx);
+        let width =
+            crate::provider_choices::embedding_model_dimensions(&editor.connection.adapter, value);
+        if editor.role == Role::Embedding && width > 0 {
+            editor.set_field_value(1, dimensions_text(width), gpui, cx);
+        }
         window.editor().close_picker();
         cx.notify();
     });

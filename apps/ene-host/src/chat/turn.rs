@@ -34,7 +34,7 @@ impl TurnRunner {
     ) -> (
         std::sync::Arc<Dialogue>,
         Vec<w::Memory>,
-        Result<(String, bool)>,
+        Result<(String, bool, crate::model::TurnUsage)>,
     ) {
         let result = self.reply(&dialogue, trigger, &mut context).await;
         (dialogue, context.memories, result)
@@ -46,11 +46,15 @@ impl TurnRunner {
         dialogue: &std::sync::Arc<Dialogue>,
         trigger: Trigger,
         context: &mut Conversation,
-    ) -> Result<(String, bool)> {
+    ) -> Result<(String, bool, crate::model::TurnUsage)> {
         self.retrieve(dialogue, context).await?;
         let (selection, connection) = self.roles.dialogue.clone();
         let model = self.models.model(selection, connection).await?;
-        let tools = dialogue_tools(trigger)?;
+        let mut tools = dialogue_tools(trigger)?;
+        tools.retain(|tool| tool.name.as_str() != "body");
+        tools.extend(
+            super::capabilities::definitions(&self.host, &dialogue.companion, trigger).await?,
+        );
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
         let observed = observe_reply(&self.host, dialogue, receive);
         let generation = model.respond(
@@ -61,7 +65,7 @@ impl TurnRunner {
             |call| execute_tool(self.host.clone(), dialogue.clone(), call),
         );
         let (text, (speech, sentence)) = tokio::join!(generation, observed);
-        let text = text?;
+        let reply = text?;
         if dialogue.deferred.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(invalid("scheduled work needs a configured work model"));
         }
@@ -71,7 +75,7 @@ impl TurnRunner {
         {
             let _closed = queue.send(sentence).await;
         }
-        Ok((text, streamed))
+        Ok((reply.text, streamed, reply.usage))
     }
 
     /// Replaces the turn's memories with the ones the embedding role recalled.

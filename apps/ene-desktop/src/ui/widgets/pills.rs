@@ -1,6 +1,5 @@
 //! Status pills and the window drag handle shared by the pod chrome.
 
-use crate::ui::theme::Theme;
 use gpui::component::tag::Tag;
 use gpui::prelude::*;
 use gpui::{AnyElement, Hsla, IntoElement, SharedString, div, px};
@@ -24,11 +23,6 @@ pub(crate) fn status_pill(
         })
         .child(label.into())
         .into_any_element()
-}
-
-/// Strawberry-milk tag pill for connection and capability kinds.
-pub(crate) fn kind_pill(label: impl Into<SharedString>, theme: &Theme) -> AnyElement {
-    status_pill(label, None, theme.bg_milk, theme.ink_muted)
 }
 
 /// Marks a container as a draggable window handle across platforms.

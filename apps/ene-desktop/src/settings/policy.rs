@@ -39,9 +39,15 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         ))
         .child(
             widgets::card(theme)
-                .child(full_access_row(&policy, theme, cx))
+                .child(full_access_row(settings, &policy, theme, cx))
                 .child(work_shortcut_row(settings, theme, cx))
                 .child(policy_text_row(&policy, theme, cx))
+                .children(
+                    policy
+                        .entries
+                        .iter()
+                        .map(|entry| policy_entry(&policy, entry, theme, cx)),
+                )
                 .children(rules(settings, theme, cx))
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
@@ -62,21 +68,63 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         .into_any_element()
 }
 
-fn full_access_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn full_access_row(
+    settings: &Settings,
+    policy: &w::Policy,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
     let full_access = policy.full_access;
+    let confirm = settings.full_access_confirmation == Some(policy.revision);
+    let revision = policy.revision;
     widgets::row_frame(
         false,
         "FullAccess（高リスクも自動許可）",
         None,
-        crate::ui::widgets::toggle_switch(
-            "policy-full-access",
-            full_access,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| {
-                window.toggle_full_access(!full_access, cx);
-            }),
-        ),
+        if confirm && !full_access {
+            div()
+                .flex()
+                .gap_2()
+                .child(widgets::action_button(
+                    "policy-full-access-cancel",
+                    "取消",
+                    ButtonStyle::new(Tone::Ghost),
+                    cx,
+                    |window, _, cx| {
+                        window.editor().full_access_confirmation = None;
+                        cx.notify();
+                    },
+                ))
+                .child(widgets::action_button(
+                    "policy-full-access-confirm",
+                    "FullAccess を有効にする",
+                    ButtonStyle::new(Tone::Danger),
+                    cx,
+                    move |window, _, cx| {
+                        if window.editor().data.policy.revision == revision {
+                            window.editor().full_access_confirmation = None;
+                            window.toggle_full_access(true, cx);
+                        }
+                    },
+                ))
+                .into_any_element()
+        } else {
+            crate::ui::widgets::toggle_switch(
+                "policy-full-access",
+                full_access,
+                true,
+                theme,
+                widgets::deferred(cx, move |window, _, cx| {
+                    if full_access {
+                        window.toggle_full_access(false, cx);
+                    } else {
+                        window.editor().full_access_confirmation = Some(revision);
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
+        },
         theme,
     )
 }
@@ -94,7 +142,7 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
             div()
                 .text_xs()
                 .text_color(theme.ink_muted)
-                .child("work.*（読み取り・検索・編集）を自動許可")
+                .child("work.*（読み取り・検索・編集・コマンド実行）を自動許可")
                 .into_any_element(),
         ),
         crate::ui::widgets::toggle_switch(
@@ -149,9 +197,7 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
                             policy.always_confirm.join(", "),
                         ),
                     ];
-                    let full_access = policy.full_access;
                     let settings = window.editor();
-                    settings.full_access = full_access;
                     settings.open(Form::Policy, String::new(), specs, gpui, cx);
                     cx.notify();
                 }
@@ -185,21 +231,7 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(if rule.allow {
-                            crate::ui::widgets::status_pill(
-                                "許可",
-                                None,
-                                theme.mint_soft,
-                                theme.mint_fg,
-                            )
-                        } else {
-                            crate::ui::widgets::status_pill(
-                                "拒否",
-                                None,
-                                theme.danger_soft,
-                                theme.danger_fg,
-                            )
-                        })
+                        .child(rule_badge(rule, theme))
                         .child(div().text_xs().text_color(theme.ink).child(
                             if rule.receiver.is_empty() {
                                 rule.operation.clone()
@@ -319,4 +351,52 @@ pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
                 .children(rows),
         )
         .into_any_element()
+}
+
+fn rule_badge(rule: &w::Rule, theme: &Theme) -> gpui::AnyElement {
+    let (label, bg, fg) = match (rule.allow, rule.effect_mode.as_known()) {
+        (false, _) | (_, Some(w::RuleEffect::RULE_EFFECT_DENY)) => {
+            ("拒否", theme.danger_soft, theme.danger_fg)
+        }
+        (_, Some(w::RuleEffect::RULE_EFFECT_CONFIRM)) => {
+            ("毎回確認", theme.amber_soft, theme.amber_fg)
+        }
+        (_, Some(w::RuleEffect::RULE_EFFECT_ASK_LLM)) => {
+            ("モデル判定", theme.amber_soft, theme.amber_fg)
+        }
+        _ => ("許可", theme.mint_soft, theme.mint_fg),
+    };
+    crate::ui::widgets::status_pill(label, None, bg, fg).into_any_element()
+}
+
+fn policy_entry(
+    policy: &w::Policy,
+    entry: &w::PolicyEntry,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let mut next = policy.clone();
+    next.entries.retain(|item| item.id != entry.id);
+    widgets::row_frame(
+        true,
+        "対話からの追加",
+        Some(div().text_xs().child(entry.text.clone()).into_any_element()),
+        widgets::action_button(
+            format!("policy-remove-{}", entry.id),
+            "取り消す",
+            ButtonStyle::new(Tone::Ghost),
+            cx,
+            move |window, _, cx| {
+                window.apply_settings(
+                    Action::Policy(w::PolicyChange {
+                        mutation: mutation(next.revision),
+                        policy: Some(next.clone()).into(),
+                        ..Default::default()
+                    }),
+                    cx,
+                )
+            },
+        ),
+        theme,
+    )
 }

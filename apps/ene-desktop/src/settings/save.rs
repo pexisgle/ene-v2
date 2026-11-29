@@ -250,7 +250,15 @@ fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
     if role != Role::Embedding {
         return 0;
     }
-    drafts.text(1).parse::<u32>().unwrap_or_default()
+    let fixed = crate::provider_choices::embedding_model_dimensions(
+        &drafts.settings.connection.adapter,
+        &drafts.text(0),
+    );
+    if fixed != 0 {
+        fixed
+    } else {
+        drafts.text(1).parse::<u32>().unwrap_or_default()
+    }
 }
 
 fn policy_action(drafts: &Drafts<'_>) -> Action {
@@ -258,7 +266,6 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
     let mut policy = (*settings.data.policy).clone();
     policy.text = drafts.text(0);
     policy.always_confirm = split_list(&drafts.text(1), ',');
-    policy.full_access = settings.full_access;
     Action::Policy(w::PolicyChange {
         mutation: mutation(policy.revision),
         policy: Some(policy).into(),

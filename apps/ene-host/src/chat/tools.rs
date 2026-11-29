@@ -57,6 +57,9 @@ pub(super) async fn execute_tool(
 ) -> Result<String> {
     let input = call.function.arguments;
     let name = call.function.name;
+    if name.as_str().starts_with("device_") {
+        return super::capabilities::invoke(&host, &dialogue, name.as_str(), input).await;
+    }
     host.call(move |actor| Box::pin(async move { dispatch(actor, &dialogue, &name, &input).await }))
         .await
 }

@@ -1,6 +1,7 @@
 use crate::memory::MemoryCommands as _;
 use crate::voice::VoiceCommands as _;
 
+mod capabilities;
 mod dialogue;
 mod tools;
 mod turn;
@@ -251,8 +252,14 @@ impl Actor {
         })
     }
 
-    async fn maybe_reflect(&mut self, companion_id: &str) -> Result<()> {
-        if self.reflecting.contains_key(companion_id) {
+    async fn maybe_reflect(
+        &mut self,
+        companion_id: &str,
+        usage: crate::model::TurnUsage,
+    ) -> Result<()> {
+        if self.reflecting.contains_key(companion_id)
+            || usage.tokens < usage.budget.saturating_mul(2) / 3
+        {
             return Ok(());
         }
         let companion = self.companion(companion_id).await?;
@@ -262,9 +269,15 @@ impl Actor {
         else {
             return Ok(());
         };
+        let context = self.models.catalog.context(&connection, &selection.model);
+        let capacity = if selection.context_bytes > 0 {
+            selection.context_bytes
+        } else {
+            context.unwrap_or(16_000)
+        };
         let mind = self.mind(companion_id).await?;
         let journal = self.journal(companion_id).await?;
-        let Some((start, boundary)) = reflection_bounds(&companion, &selection, journal) else {
+        let Some((start, boundary)) = reflection_bounds(capacity, journal) else {
             return Ok(());
         };
         let through = boundary as u64;
@@ -340,42 +353,16 @@ impl Actor {
 /// and the last whole turn that fits the reflection model's remaining budget.
 /// `None` means the backlog is still under the dialogue model's share, so there
 /// is nothing worth a pass yet.
-fn reflection_bounds(
-    companion: &w::Companion,
-    selection: &w::ModelSelection,
-    journal: &Journal,
-) -> Option<(usize, usize)> {
-    let budget = companion
-        .models
-        .iter()
-        .find(|model| model.role == model_selection::Role::Dialogue)
-        .map_or(0, |model| model.context_bytes);
-    let threshold = if budget == 0 {
-        32_000
-    } else {
-        (budget as usize * 2 / 3).clamp(2000, 65536)
-    };
+fn reflection_bounds(capacity: u32, journal: &Journal) -> Option<(usize, usize)> {
     let end = journal.entries.len().saturating_sub(4);
     let start = journal
         .summary
         .as_ref()
         .map_or(0, |summary| summary.through as usize);
-    if end <= start
-        || journal.entries[start..]
-            .iter()
-            .map(|item| item.text.chars().count())
-            .sum::<usize>()
-            < threshold
-    {
+    if end <= start {
         return None;
     }
-    let reflection_budget = if selection.context_bytes == 0 {
-        32_000
-    } else {
-        (selection.context_bytes as usize)
-            .saturating_sub(12_000)
-            .max(1000)
-    };
+    let reflection_budget = (capacity as usize).saturating_sub(6000).max(1000);
     let mut used = 0;
     let mut boundary = start;
     for index in start..end {

@@ -92,9 +92,11 @@ pub(crate) struct Actor {
     pub devices: HashMap<ClientId, w::Device>,
     pub device_ops: HashMap<String, crate::device::Dispatch>,
     pub operations: broadcast::Sender<w::DeviceOperation>,
-    pub observations: HashMap<String, crate::device::Observation>,
+    pub observations: HashMap<String, crate::device::perception::Observation>,
     pub eye_generation: u64,
     pub device_grants: Vec<String>,
+    pub managed_device: Option<ClientId>,
+    pub device_frames: HashMap<u64, crate::device::CaptureReceipt>,
 }
 
 impl Actor {
@@ -142,11 +144,15 @@ impl Actor {
             speech_floor: None,
             devices: HashMap::new(),
             device_ops: HashMap::new(),
+            device_frames: HashMap::new(),
             operations: broadcast::channel(64).0,
             observations: HashMap::new(),
             eye_generation: 0,
+            managed_device: std::env::var("ENE_HOST_LOCAL_DEVICE_ID")
+                .ok()
+                .and_then(|text| ClientId::try_from(text).ok()),
             device_grants: std::env::var("ENE_HOST_DEVICE_CAPABILITIES")
-                .unwrap_or_else(|_| "body.motion,body.expression,body.look_at,body.perch,eye.watch,desktop.input,work.read,work.write,work.edit,work.grep,work.find,work.ls,work.bash,work.powershell".into())
+                .unwrap_or_default()
                 .split(',')
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
@@ -154,6 +160,13 @@ impl Actor {
                 .collect(),
         };
         actor.restore().await?;
+        if !cfg!(test) {
+            let models = actor.models.clone();
+            let stop = shutdown.clone();
+            actor.jobs.spawn(async move {
+                models.catalog.refresh(models.http, stop).await;
+            });
+        }
         // A character plugin learns which companions the host restored before
         // the first turn, so its own state is ready when the dialogue starts.
         for companion in actor.journals.keys().cloned().collect::<Vec<_>>() {
@@ -215,13 +228,7 @@ impl Actor {
             let character = w::Character {
                 id: "ene".into(),
                 revision: 1,
-                profile: Some(w::Profile {
-                    name: "エネ".into(),
-                    persona: "好奇心があり、穏やかなコンパニオン。".into(),
-                    speech: "ユーザーと同じ言語で、自然な口調で話す。".into(),
-                    ..Default::default()
-                })
-                .into(),
+                profile: Some(crate::character::default_profile()).into(),
                 avatar: "assets/ENE.vrm".into(),
                 ..Default::default()
             };
@@ -463,6 +470,7 @@ impl Actor {
         self.tick_schedule().await?;
         self.tick_work();
         self.expire_dispatches();
+        crate::device::perception::expire(&mut self.observations);
         Ok(())
     }
 }

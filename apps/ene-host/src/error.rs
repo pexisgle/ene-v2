@@ -21,6 +21,14 @@ pub(crate) fn rpc(error: anyhow::Error) -> ConnectError {
     if let Some(ApiError(code, message)) = error.downcast_ref() {
         return ConnectError::new(*code, *message);
     }
+    if let Some(source) = error.downcast_ref::<reqwest::Error>() {
+        return match source.status().map(|status| status.as_u16()) {
+            Some(401) => ConnectError::unauthenticated("provider rejected credentials"),
+            Some(403) => ConnectError::permission_denied("provider denied access"),
+            Some(429) => ConnectError::resource_exhausted("provider rate limit reached"),
+            _ => ConnectError::unavailable("configured provider unavailable"),
+        };
+    }
     tracing::warn!("host operation failed");
     ConnectError::internal("host operation failed")
 }

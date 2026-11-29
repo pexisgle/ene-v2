@@ -1,8 +1,12 @@
 mod agent_platform;
+pub(crate) mod catalog;
+mod endpoints;
 mod response;
+use endpoints::is_sakura;
+pub(crate) use endpoints::{check_endpoint, native_provider, receiver};
 
 pub(crate) use agent_platform::publisher as google_publisher;
-pub(crate) use response::{ToolOutput, provider_error, truncate};
+pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
 
 use crate::{
     error::{ApiError, invalid},
@@ -33,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
+    pub(crate) catalog: catalog::ModelCatalog,
     voicevox: crate::voicevox::Engine,
     db: sqlx::SqlitePool,
     state: std::path::PathBuf,
@@ -45,6 +50,8 @@ pub(crate) struct Model {
     pub selection: ModelSelection,
     pub connection: Connection,
     adapter: Adapter,
+    pub(crate) metadata: ene_rpc::ModelMetadata,
+    input_limit: Option<u32>,
     http: reqwest::Client,
 }
 
@@ -56,7 +63,10 @@ enum Adapter {
         client: Box<OpenAI>,
         provider: Box<PluginProvider>,
     },
-    Voicevox(crate::voicevox::Engine),
+    Voicevox {
+        engine: crate::voicevox::Engine,
+        secret: Option<String>,
+    },
     Google(agent_platform::AgentPlatform),
 }
 
@@ -70,6 +80,7 @@ impl Models {
         Ok(Self {
             db,
             state,
+            catalog: catalog::ModelCatalog::default(),
             vectors: crate::vectors::Vectors::default(),
             mcp: crate::mcp::Pool::default(),
             voicevox: crate::voicevox::Engine::new(http.clone()),
@@ -136,6 +147,15 @@ impl Models {
         check_endpoint(&connection.endpoint)?;
         let endpoint = connection.endpoint.trim_end_matches('/');
         let adapter = match connection.kind.as_known() {
+            Some(ProviderKind::OpenaiCompatible)
+                if crate::voice::options::Options::parse(&connection)
+                    .is_ok_and(|options| options.is_sakura_voicevox()) =>
+            {
+                Adapter::Voicevox {
+                    engine: self.voicevox.clone(),
+                    secret: self.credential(&connection).await?,
+                }
+            }
             Some(ProviderKind::OpenaiCompatible) => {
                 let secret = self.credential(&connection).await?.unwrap_or_default();
                 let config = if is_sakura(&connection) {
@@ -192,12 +212,25 @@ impl Models {
                     .with_base_url(endpoint);
                 Adapter::Native(Box::new(config))
             }
-            Some(ProviderKind::Voicevox) => Adapter::Voicevox(self.voicevox.clone()),
+            Some(ProviderKind::Voicevox) => Adapter::Voicevox {
+                engine: self.voicevox.clone(),
+                secret: self.credential(&connection).await?,
+            },
             _ => return Err(invalid("connection cannot serve this model role")),
         };
+        let mut metadata = self.catalog.metadata(&connection, &selection.model);
+        if let Some(accepts_images) = selection
+            .image_input
+            .filter(|value| !*value || self.catalog.spec(&connection, &selection.model).is_none())
+        {
+            metadata.image_input = accepts_images;
+        }
+        let input_limit = self.catalog.context(&connection, &selection.model);
         Ok(Model {
             selection,
             connection,
+            metadata,
+            input_limit,
             adapter,
             http: self.http.clone(),
         })
@@ -234,79 +267,6 @@ impl Models {
             _ => Err(ApiError(ErrorCode::Unavailable, "configured provider unavailable").into()),
         }
     }
-}
-
-fn is_sakura(connection: &Connection) -> bool {
-    connection.adapter == "sakura"
-        || connection
-            .endpoint
-            .to_ascii_lowercase()
-            .contains("api.ai.sakura.ad.jp")
-}
-
-pub(crate) fn receiver(connection: &Connection) -> Result<String> {
-    let effective_receiver = if connection.kind == ProviderKind::Native
-        && connection.adapter == ene_domain::agent_platform::ADAPTER
-    {
-        Some(google_publisher(connection)?)
-    } else {
-        None
-    };
-    let mut env: Vec<(&str, &str)> = connection
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    env.sort_unstable();
-    let mut headers: Vec<(&str, &str)> = connection
-        .headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    headers.sort_unstable();
-    store::fingerprint(&(
-        &connection.id,
-        connection.kind,
-        &connection.adapter,
-        &connection.endpoint,
-        &connection.plugin_id,
-        &connection.entrypoint,
-        &connection.command,
-        &connection.args,
-        &connection.cwd,
-        &connection.secret_env_var,
-        &connection.auth_header,
-        env,
-        headers,
-        effective_receiver,
-    ))
-}
-
-pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
-    let url = url::Url::parse(endpoint)
-        .ok()
-        .filter(ene_core::policy::safe_url)
-        .ok_or_else(|| invalid("invalid provider endpoint"))?;
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        None => false,
-    };
-    if !(url.scheme() == "https" || loopback) || url.query().is_some() || url.fragment().is_some() {
-        return Err(invalid("provider endpoint requires HTTPS or local HTTP"));
-    }
-    Ok(url)
-}
-
-pub(crate) fn native_provider(adapter: &str) -> Result<ProviderId> {
-    let canonical = match adapter {
-        "gemini" => "gcp.gemini",
-        other => other,
-    };
-    ProviderId::catalog(canonical)
-        .filter(|provider| provider.config("").is_some())
-        .ok_or_else(|| invalid("unknown native provider"))
 }
 
 impl Model {
@@ -346,9 +306,9 @@ impl Model {
         }
     }
 
-    pub(crate) fn voicevox(&self) -> Option<&crate::voicevox::Engine> {
+    pub(crate) fn voicevox(&self) -> Option<(&crate::voicevox::Engine, Option<&str>)> {
         match &self.adapter {
-            Adapter::Voicevox(engine) => Some(engine),
+            Adapter::Voicevox { engine, secret } => Some((engine, secret.as_deref())),
             _ => None,
         }
     }
@@ -385,11 +345,35 @@ impl Model {
     }
 
     pub(crate) async fn text(&self, system: &str, input: &str) -> Result<String> {
+        self.vision_text(system, input, None).await
+    }
+
+    pub(crate) async fn vision_text(
+        &self,
+        system: &str,
+        input: &str,
+        frame: Option<&ene_rpc::ScreenFrame>,
+    ) -> Result<String> {
         let mut request = CompletionRequest::new(input);
+        if let Some(frame) = frame.filter(|_| self.metadata.image_input) {
+            use base64::Engine as _;
+            let image = Image {
+                data: DocumentSourceKind::Base64(
+                    base64::engine::general_purpose::STANDARD.encode(&frame.jpeg),
+                ),
+                media_type: Some(ImageMediaType::JPEG),
+                ..Default::default()
+            };
+            if let Some(Message::User { content }) =
+                request.chat_history.last_mut().map(Arc::make_mut)
+            {
+                content.push(UserContent::Image(image));
+            }
+        }
         request
             .chat_history
             .insert(0, Arc::new(Message::system(system)));
-        request.max_tokens = Some(4096);
+        request.max_tokens = Some(self.output_limit().unwrap_or(4096).min(4096));
         let output = self.complete(request).await?.text();
         ensure!(!output.trim().is_empty(), "provider returned no text");
         Ok(output)
@@ -399,8 +383,8 @@ impl Model {
         if let Some(plugin) = self.plugin() {
             return plugin.models().await;
         }
-        if let Some(engine) = self.voicevox() {
-            return engine.speakers(&self.connection).await;
+        if let Some((engine, secret)) = self.voicevox() {
+            return engine.speakers(&self.connection, secret).await;
         }
         if let Adapter::Google(google) = &self.adapter {
             return google.models().await;
@@ -468,10 +452,26 @@ impl Model {
             .collect())
     }
 
+    fn output_limit(&self) -> Option<u64> {
+        (self.metadata.max_output_tokens > 0)
+            .then_some(u64::from(self.metadata.max_output_tokens.min(4096)))
+    }
+
     pub(crate) fn budget(&self) -> usize {
-        match self.selection.context_bytes {
-            0 => 48_000,
-            bytes => (bytes as usize).clamp(4096, 1_048_576),
-        }
+        let requested = match self.selection.context_bytes {
+            0 => u32::MAX,
+            bytes => bytes.clamp(1024, 1_048_576),
+        };
+        let input = self.input_limit.unwrap_or_else(|| requested.min(16_000));
+        let available = if self.metadata.context_window > 0 {
+            let reserve = self
+                .output_limit()
+                .unwrap_or(1024)
+                .min(u64::from(self.metadata.context_window / 4)) as u32;
+            input.min(self.metadata.context_window.saturating_sub(reserve))
+        } else {
+            input
+        };
+        available.min(requested) as usize
     }
 }

@@ -76,11 +76,7 @@ impl PodStatus {
 }
 
 pub(super) fn approvals_pending(window: &Window) -> bool {
-    window
-        .snapshot
-        .approvals
-        .iter()
-        .any(|card| card.companion_id == window.companion)
+    !window.snapshot.approvals.is_empty()
 }
 
 pub(super) fn pod_status(window: &Window) -> PodStatus {

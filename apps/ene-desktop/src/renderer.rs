@@ -40,13 +40,16 @@ pub(crate) struct Renderer {
     requests: mpsc::Sender<(Request, oneshot::Sender<bool>)>,
     lips: watch::Sender<(String, f32)>,
     next: Arc<AtomicU64>,
+    status: watch::Receiver<Option<u64>>,
 }
 
 pub(crate) fn normalize_path(path: &Path) -> Option<String> {
     let canonical = path.canonicalize().ok()?;
     let raw = canonical.to_string_lossy();
-    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    Some(trimmed.to_owned())
+    if let Some(network) = raw.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{network}"));
+    }
+    Some(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned())
 }
 
 /// Whether a motion file holds a posture rather than playing once.
@@ -92,6 +95,7 @@ pub(crate) struct ModelSources<'a> {
     pub(crate) scale: f32,
     /// Renders this VRM instead of the character's own avatar.
     pub(crate) override_model: Option<&'a Path>,
+    pub(crate) downloaded: &'a HashMap<String, PathBuf>,
 }
 
 impl Renderer {
@@ -103,129 +107,39 @@ impl Renderer {
         desktop_events: mpsc::Sender<crate::tray::Action>,
         perception: mpsc::UnboundedSender<String>,
     ) -> Result<Self> {
-        let mut command = tokio::process::Command::new(path);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .env(ene_core::avatar::LAYOUT_FILE_ENV, layout);
-        // The DX12 visual swapchain preserves transparency on the desktop.
-        #[cfg(windows)]
-        command.env("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
-        let mut command = CommandWrap::from(command);
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        #[cfg(windows)]
-        {
-            // A job object recomputes creation flags from `CreationFlags`, so the
-            // console-window suppression has to be registered beside it.
-            command.wrap(process_wrap::tokio::CreationFlags(
-                windows::Win32::System::Threading::CREATE_NO_WINDOW,
-            ));
-            command.wrap(process_wrap::tokio::JobObject);
-        }
-        command.wrap(process_wrap::tokio::KillOnDrop);
-        let mut child = command.spawn()?;
-        let mut input = child
-            .inner_mut()
-            .stdin()
-            .take()
-            .context("renderer stdin unavailable")?;
-        let output = child
-            .inner_mut()
-            .stdout()
-            .take()
-            .context("renderer stdout unavailable")?;
-        let (requests, mut work) = mpsc::channel::<(Request, oneshot::Sender<bool>)>(32);
-        let (lips, mut amplitude) = watch::channel((String::new(), 0.0_f32));
-        let idle_motion = normalize_path(&assets.join(IDLE_MOTION));
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(output).lines();
-            let mut replies = HashMap::<u64, oneshot::Sender<bool>>::new();
-            let mut base_motion = HashMap::<String, String>::new();
-            loop {
-                let request = tokio::select! {
-                    () = stop.cancelled() => break,
-                    command = work.recv() => match command {
-                        Some((request, reply)) => {
-                            if let Some(id) = request.id { replies.insert(id, reply); }
-                            request
-                        }
-                        None => break,
-                    },
-                    value = amplitude.changed() => {
-                        if value.is_err() { break; }
-                        let (character, rms) = amplitude.borrow_and_update().clone();
-                        if character.is_empty() { continue; }
-                        Request { id: None, command: Command::LipSync { character, rms } }
-                    },
-                    line = lines.next_line() => {
-                        let Ok(Some(line)) = line else { break; };
-                        let Ok(message) = serde_json::from_str::<AvatarMessage>(&line) else { continue; };
-                        match message {
-                            AvatarMessage::Reply { id, .. } => { if let Some(reply) = replies.remove(&id) { let _closed = reply.send(true); } }
-                            AvatarMessage::ErrorReply { id, .. } => { if let Some(reply) = replies.remove(&id) { let _closed = reply.send(false); } }
-                            AvatarMessage::Fatal { .. } => break,
-                            AvatarMessage::Event(AvatarEvent::Click { character }) => {
-                                let _busy = desktop_events.try_send(crate::tray::Action::Select(character.clone()));
-                                let report = serde_json::json!({"interaction":"click","character":character}).to_string();
-                                let _busy = perception.send(report);
-                            }
-                            AvatarMessage::Event(AvatarEvent::Finished { character, .. }) => {
-                                let restore = restore_motion(&base_motion, &character, idle_motion.as_deref())
-                                    .map(|command| Request { id: None, command });
-                                if let Some(restore) = restore
-                                    && let Ok(encoded) = restore.encode_line()
-                                    && input.write_all(encoded.as_bytes()).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            AvatarMessage::Event(_) => {}
-                        }
-                        continue;
-                    },
-                };
-                replies.retain(|_, reply| !reply.is_closed());
-                match &request.command {
-                    Command::Motion {
-                        character,
-                        motion: Some(motion),
-                        ..
-                    } => {
-                        remember_motion(&mut base_motion, character, motion);
-                    }
-                    Command::Add { character, config }
-                    | Command::Set { character, config }
-                    | Command::Update { character, config } => {
-                        if let Some(motion) = config.motion.as_deref() {
-                            remember_motion(&mut base_motion, character, motion);
-                        }
-                    }
-                    _ => {}
-                }
-                let Ok(line) = request.encode_line() else {
-                    continue;
-                };
-                if input.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-            drop(input);
-            if tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .is_err()
-            {
-                let _reaped = Box::into_pin(child.kill()).await;
-            }
-        });
+        let child = start_child(path, layout)?;
+        let path = path.to_owned();
+        let layout = layout.to_owned();
+        let (requests, work) = mpsc::channel(32);
+        let (lips, amplitude) = watch::channel((String::new(), 0.0_f32));
+        let (health, status) = watch::channel(Some(1));
+        let bridge = Bridge {
+            work,
+            amplitude,
+            desktop_events,
+            perception,
+            stop,
+            idle_motion: normalize_path(&assets.join(IDLE_MOTION)),
+        };
+        tokio::spawn(supervise(child, path, layout, bridge, health));
         Ok(Self {
             requests,
             lips,
             next: Arc::new(AtomicU64::new(1)),
+            status,
         })
     }
 
+    pub(crate) fn status(&self) -> watch::Receiver<Option<u64>> {
+        self.status.clone()
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.status.borrow().is_some()
+    }
+
     pub(crate) async fn command(&self, command: Command) -> Result<bool> {
+        anyhow::ensure!(self.available(), "avatar renderer unavailable");
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, wait) = oneshot::channel();
         self.requests
@@ -271,8 +185,19 @@ impl Renderer {
                 || raw.eq_ignore_ascii_case("ENE.vrm")
             {
                 sources.assets.join("ENE.vrm")
-            } else if sources.local {
+            } else if let Some(path) = sources.downloaded.get(&character.id) {
+                path.clone()
+            } else if sources.local && candidate.is_absolute() {
                 candidate
+            } else if sources.local
+                && let Some(file) = candidate.file_name()
+            {
+                let user = directories::ProjectDirs::from("", "", "ene")
+                    .map(|dirs| dirs.data_local_dir().join("models").join(file));
+                let installed = sources.assets.join(file);
+                user.filter(|path| path.is_file())
+                    .or_else(|| installed.is_file().then_some(installed))
+                    .unwrap_or(candidate)
             } else {
                 continue;
             };
@@ -322,6 +247,197 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+}
+
+type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
+
+fn start_child(path: &Path, layout: &Path) -> Result<Child> {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .env(ene_core::avatar::LAYOUT_FILE_ENV, layout);
+    // The DX12 visual swapchain preserves transparency on the desktop.
+    #[cfg(windows)]
+    command.env("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
+    let mut command = CommandWrap::from(command);
+    #[cfg(unix)]
+    command.wrap(process_wrap::tokio::ProcessGroup::leader());
+    #[cfg(windows)]
+    {
+        // A job object recomputes creation flags from `CreationFlags`, so the
+        // console-window suppression has to be registered beside it.
+        command.wrap(process_wrap::tokio::CreationFlags(
+            windows::Win32::System::Threading::CREATE_NO_WINDOW,
+        ));
+        command.wrap(process_wrap::tokio::JobObject);
+    }
+    command.wrap(process_wrap::tokio::KillOnDrop);
+    Ok(command.spawn()?)
+}
+
+struct Bridge {
+    work: mpsc::Receiver<(Request, oneshot::Sender<bool>)>,
+    amplitude: watch::Receiver<(String, f32)>,
+    desktop_events: mpsc::Sender<crate::tray::Action>,
+    perception: mpsc::UnboundedSender<String>,
+    stop: CancellationToken,
+    idle_motion: Option<String>,
+}
+
+async fn supervise(
+    mut child: Child,
+    path: PathBuf,
+    layout: PathBuf,
+    mut bridge: Bridge,
+    health: watch::Sender<Option<u64>>,
+) {
+    let mut generation = 1;
+    loop {
+        let _ended = bridge.run(child).await;
+        health.send_replace(None);
+        if bridge.stop.is_cancelled() || bridge.work.is_closed() {
+            break;
+        }
+        loop {
+            tokio::select! {
+                () = bridge.stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(2)) => {},
+            }
+            match start_child(&path, &layout) {
+                Ok(next) => {
+                    child = next;
+                    generation += 1;
+                    health.send_replace(Some(generation));
+                    break;
+                }
+                Err(_) => tracing::debug!("the avatar renderer could not restart"),
+            }
+        }
+    }
+}
+
+impl Bridge {
+    async fn run(&mut self, mut child: Child) -> Result<()> {
+        let mut input = child
+            .inner_mut()
+            .stdin()
+            .take()
+            .context("renderer stdin unavailable")?;
+        let output = child
+            .inner_mut()
+            .stdout()
+            .take()
+            .context("renderer stdout unavailable")?;
+        let mut lines = BufReader::new(output).lines();
+        let mut replies = HashMap::<u64, oneshot::Sender<bool>>::new();
+        let mut base_motion = HashMap::<String, String>::new();
+        loop {
+            let request = tokio::select! {
+                () = self.stop.cancelled() => break,
+                command = self.work.recv() => match command {
+                    Some((request, reply)) => {
+                        if let Some(id) = request.id { replies.insert(id, reply); }
+                        request
+                    }
+                    None => break,
+                },
+                value = self.amplitude.changed() => {
+                    if value.is_err() { break; }
+                    let (character, rms) = self.amplitude.borrow_and_update().clone();
+                    if character.is_empty() { continue; }
+                    Request { id: None, command: Command::LipSync { character, rms } }
+                },
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break; };
+                    let Ok(message) = serde_json::from_str::<AvatarMessage>(&line) else { continue; };
+                    if !self.handle_message(message, &mut replies, &base_motion, &mut input).await {
+                        break;
+                    }
+                    continue;
+                },
+            };
+            replies.retain(|_, reply| !reply.is_closed());
+            track_motion(&mut base_motion, &request.command);
+            let Ok(line) = request.encode_line() else {
+                continue;
+            };
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(4), input.write_all(line.as_bytes()))
+                    .await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+        drop(input);
+        if tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .is_err()
+        {
+            let _reaped = Box::into_pin(child.kill()).await;
+        }
+        Ok(())
+    }
+    async fn handle_message(
+        &self,
+        message: AvatarMessage,
+        replies: &mut HashMap<u64, oneshot::Sender<bool>>,
+        motion: &HashMap<String, String>,
+        input: &mut tokio::process::ChildStdin,
+    ) -> bool {
+        match message {
+            AvatarMessage::Reply { id, .. } | AvatarMessage::ErrorReply { id, .. } => {
+                if let Some(reply) = replies.remove(&id) {
+                    let _closed = reply.send(matches!(message, AvatarMessage::Reply { .. }));
+                }
+            }
+            AvatarMessage::Fatal { .. } => return false,
+            AvatarMessage::Event(AvatarEvent::Click { character }) => {
+                let _busy = self
+                    .desktop_events
+                    .try_send(crate::tray::Action::Select(character.clone()));
+                let report =
+                    serde_json::json!({"interaction":"click","character":character}).to_string();
+                let _busy = self.perception.send(report);
+            }
+            AvatarMessage::Event(AvatarEvent::Finished { character, .. }) => {
+                if let Some(command) =
+                    restore_motion(motion, &character, self.idle_motion.as_deref())
+                    && let Ok(encoded) = (Request { id: None, command }).encode_line()
+                {
+                    return matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(4),
+                            input.write_all(encoded.as_bytes())
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    );
+                }
+            }
+            AvatarMessage::Event(_) => {}
+        }
+        true
+    }
+}
+
+fn track_motion(motion: &mut HashMap<String, String>, command: &Command) {
+    match command {
+        Command::Motion {
+            character,
+            motion: Some(path),
+            ..
+        } => remember_motion(motion, character, path),
+        Command::Add { character, config }
+        | Command::Set { character, config }
+        | Command::Update { character, config } => {
+            if let Some(path) = config.motion.as_deref() {
+                remember_motion(motion, character, path);
+            }
+        }
+        _ => {}
     }
 }
 

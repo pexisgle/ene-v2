@@ -89,8 +89,10 @@ async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
         shutdown_signal().await;
         return;
     }
-    // This wait ends by design when the pipe closes.
-    let _closed = wait.await;
+    tokio::select! {
+        _ = wait => {}
+        () = shutdown_signal() => {}
+    }
 }
 
 async fn shutdown_signal() {

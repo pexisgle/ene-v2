@@ -53,36 +53,6 @@ fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let block = div().w_full().flex().flex_col().gap(px(8.));
     match form {
-        Form::Policy => {
-            let on = settings.full_access;
-            block
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.ink_muted)
-                                .child("FullAccess（高リスクも自動許可）"),
-                        )
-                        .child(crate::ui::widgets::toggle_switch(
-                            "full-access",
-                            on,
-                            true,
-                            &theme,
-                            widgets::deferred(cx, move |window, _, cx| {
-                                window.editor().full_access = !on;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .into_any_element()
-        }
         Form::Rule => {
             let on = settings.rule_allow;
             block

@@ -8,6 +8,10 @@ pub(super) async fn call(
     path: &Path,
 ) -> Result<()> {
     let settings = match action {
+        Action::DeviceCapabilities(change) => {
+            clients.device.set_capabilities(change).await?;
+            false
+        }
         action @ (Action::History(..)
         | Action::Send(..)
         | Action::Stop(..)
@@ -19,6 +23,7 @@ pub(super) async fn call(
         action @ (Action::Settings
         | Action::SetupProvider(..)
         | Action::SetupModel(..)
+        | Action::SetupVoice { .. }
         | Action::SetupSearch { .. }
         | Action::Models(..)
         | Action::McpTools(..)
@@ -141,6 +146,10 @@ async fn setup(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action
             setup_model(clients, companion, model).await?;
             Ok(false)
         }
+        Action::SetupVoice { companion, style } => {
+            super::settings::setup_voice(clients, &companion, style).await?;
+            Ok(true)
+        }
         Action::SetupSearch { connection, secret } => {
             let saved = save_connection(clients, connection).await?;
             if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
@@ -148,7 +157,7 @@ async fn setup(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action
                     .settings
                     .set_credential(w::CredentialChange {
                         mutation: mutation(saved.revision),
-                        connection_id: saved.id,
+                        connection_id: saved.id.clone(),
                         secret: Some(secret),
                         ..Default::default()
                     })
@@ -201,7 +210,7 @@ async fn setup_model(
     mut companion: w::Companion,
     model: w::ModelSelection,
 ) -> Result<()> {
-    clients
+    let result = clients
         .settings
         .probe(w::ProbeRequest {
             connection_id: model.connection_id.clone(),
@@ -209,6 +218,7 @@ async fn setup_model(
             ..Default::default()
         })
         .await?;
+    super::settings::require_probe(&result.into_owned())?;
     companion
         .models
         .retain(|selection| selection.role != model.role);
@@ -296,8 +306,12 @@ async fn state(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action
             clients.state.put_companion(query).await?;
         }
         Action::Preview(query) => {
-            let preview = clients.state.preview(query).await?.into_owned();
-            updates.send(Update::PreviewReply(preview.text)).await?;
+            let preview = clients
+                .state
+                .preview(query)
+                .await
+                .map(|reply| reply.into_owned().text);
+            updates.send(Update::PreviewReply(preview)).await?;
         }
         Action::Import(path) => {
             import(clients, path).await?;
@@ -360,29 +374,68 @@ async fn save_new(path: PathBuf, package: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Writes or removes the protected remote host target beside the discovery file.
+/// Writes or removes the protected remote host target in the desktop configuration directory.
 ///
 /// The token never leaves the private config file, and the endpoint is validated
 /// with the same https-only rules the client enforces at connect time.
-async fn save_remote_host(path: &Path, target: Option<RemoteHost>) -> Result<Option<String>> {
-    let private = path.with_file_name("remote.json");
-    let Some(target) = target else {
-        match tokio::fs::remove_file(&private).await {
-            Ok(()) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-    };
-    ene_rpc::validate_remote_endpoint(&target.endpoint)
-        .map_err(|error| anyhow::anyhow!("remote endpoint rejected: {error}"))?;
-    let endpoint = target.endpoint.trim().to_owned();
-    let payload = serde_json::json!({ "endpoint": endpoint, "token": target.token.trim() });
+pub(super) async fn save_remote_host(
+    path: &Path,
+    target: Option<RemoteHost>,
+) -> Result<Option<String>> {
     let runtime = path
         .parent()
-        .context("discovery path has no runtime directory")?;
-    tokio::fs::create_dir_all(runtime).await?;
-    let staged = runtime.join("remote.json.staged");
-    tokio::fs::write(&staged, serde_json::to_vec(&payload)?).await?;
-    tokio::fs::rename(&staged, &private).await?;
-    Ok(Some(endpoint))
+        .context("remote configuration has no parent directory")?
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        use private_fs::{Durability, PrivateDir};
+        let file = runtime.join("remote.json");
+        let Some(target) = target else {
+            if file.exists() {
+                PrivateDir::ensure(&runtime)?.remove_file("remote.json", Durability::None)?;
+            }
+            return Ok(None);
+        };
+        let endpoint = target.endpoint.trim().to_owned();
+        ene_rpc::validate_remote_endpoint(&endpoint)
+            .map_err(|error| anyhow::anyhow!("remote endpoint rejected: {error}"))?;
+        anyhow::ensure!(
+            !target.token.trim().is_empty(),
+            "remote host token required"
+        );
+        if let Some(parent) = runtime.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::json!({ "endpoint": endpoint, "token": target.token.trim() });
+        PrivateDir::ensure(&runtime)?
+            .write_atomic_durable("remote.json", &serde_json::to_vec(&payload)?)?;
+        Ok(Some(endpoint))
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_credentials_are_written_to_the_same_private_path_used_on_launch() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = super::super::remote_path(&root.path().join("desktop-v2.json"));
+        let target = RemoteHost {
+            endpoint: "https://ene.example.com/rpc".into(),
+            token: "fixture-token".into(),
+        };
+        assert_eq!(
+            save_remote_host(&path, Some(target)).await?.as_deref(),
+            Some("https://ene.example.com/rpc")
+        );
+        let file = std::fs::File::open(&path)?;
+        private_fs::verify(&file)?;
+        let value: Value = serde_json::from_reader(file)?;
+        assert_eq!(value["token"], "fixture-token");
+        save_remote_host(&path, None).await?;
+        assert!(!path.exists());
+        Ok(())
+    }
 }

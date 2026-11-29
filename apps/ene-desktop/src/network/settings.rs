@@ -85,7 +85,11 @@ pub(super) async fn probe(
     query: w::ProbeRequest,
 ) -> Result<()> {
     let connection = query.connection_id.clone();
-    let probed = clients.settings.probe(query).await;
+    let probed = clients
+        .settings
+        .probe(query)
+        .await
+        .and_then(|response| require_probe(&response.into_owned()));
     let result = match &probed {
         Ok(_) => Ok(()),
         Err(error) => Err(error
@@ -106,24 +110,130 @@ pub(super) async fn save_connection(
     clients: &Clients,
     connection: w::Connection,
 ) -> Result<w::Connection> {
-    if connection.revision != 0 {
-        clients
-            .settings
-            .put_connection(w::ConnectionChange {
-                mutation: mutation(connection.revision),
-                connection: Some(connection.clone()).into(),
-                ..Default::default()
-            })
-            .await?;
-        return Ok(connection);
-    }
     Ok(clients
         .settings
         .put_connection(w::ConnectionChange {
-            mutation: mutation(0),
+            mutation: mutation(connection.revision),
             connection: Some(connection).into(),
             ..Default::default()
         })
         .await?
         .into_owned())
+}
+
+pub(super) fn require_probe(
+    reply: &w::ProbeResult,
+) -> std::result::Result<(), connectrpc::ConnectError> {
+    use w::probe_result::Status;
+    let code = match reply.status.as_known() {
+        Some(Status::Ok) => return Ok(()),
+        Some(Status::Authentication) => connectrpc::ErrorCode::Unauthenticated,
+        Some(Status::Access) => connectrpc::ErrorCode::PermissionDenied,
+        Some(Status::Limit) => connectrpc::ErrorCode::ResourceExhausted,
+        Some(Status::Configuration) => connectrpc::ErrorCode::FailedPrecondition,
+        _ => connectrpc::ErrorCode::Unavailable,
+    };
+    Err(connectrpc::ConnectError::new(code, reply.message.clone()))
+}
+
+pub(super) async fn setup_voice(
+    clients: &Clients,
+    companion_id: &str,
+    style: String,
+) -> Result<()> {
+    let preset = crate::provider_choices::VOICEVOX;
+    let settings = clients
+        .settings
+        .get(w::Empty::default())
+        .await?
+        .into_owned();
+    let connection = settings.connections.into_iter().find(|entry| {
+        entry.kind == w::ProviderKind::Voicevox
+            && entry.endpoint.trim_end_matches('/') == preset.endpoint
+    });
+    let saved = match connection {
+        Some(saved) if saved.enabled => saved,
+        Some(saved) => {
+            save_connection(
+                clients,
+                w::Connection {
+                    enabled: true,
+                    ..saved
+                },
+            )
+            .await?
+        }
+        None => {
+            save_connection(
+                clients,
+                w::Connection {
+                    name: preset.label.into(),
+                    kind: preset.kind.into(),
+                    endpoint: preset.endpoint.into(),
+                    enabled: true,
+                    send_data: vec!["読み上げる文章".into()],
+                    ..Default::default()
+                },
+            )
+            .await?
+        }
+    };
+    let selection = w::ModelSelection {
+        role: w::model_selection::Role::Synthesis.into(),
+        connection_id: saved.id.clone(),
+        model: "voicevox".into(),
+        ..Default::default()
+    };
+    let checked = clients
+        .settings
+        .probe(w::ProbeRequest {
+            connection_id: saved.id,
+            voice: style.clone(),
+            model: Some(selection.clone()).into(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    require_probe(&checked)?;
+    let snapshot = clients
+        .state
+        .get_snapshot(w::Empty::default())
+        .await?
+        .into_owned();
+    let mut companion = snapshot
+        .companions
+        .into_iter()
+        .find(|item| item.id == companion_id)
+        .context("companion unavailable")?;
+    let mut character = snapshot
+        .characters
+        .into_iter()
+        .find(|item| item.id == companion.character_id)
+        .context("character unavailable")?;
+    if character.voice != style {
+        character.voice = style;
+        clients
+            .state
+            .put_character(w::CharacterChange {
+                mutation: mutation(character.revision),
+                character: Some(character).into(),
+                ..Default::default()
+            })
+            .await?;
+    }
+    if !companion.models.contains(&selection) {
+        companion
+            .models
+            .retain(|entry| entry.role != selection.role);
+        companion.models.push(selection);
+        clients
+            .state
+            .put_companion(w::CompanionChange {
+                mutation: mutation(companion.revision),
+                companion: Some(companion).into(),
+                ..Default::default()
+            })
+            .await?;
+    }
+    Ok(())
 }
