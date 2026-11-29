@@ -8,4 +8,6 @@ mod sensor;
 pub use sensor::observe;
 
 #[cfg(windows)]
+pub mod window;
+#[cfg(windows)]
 pub mod windows;

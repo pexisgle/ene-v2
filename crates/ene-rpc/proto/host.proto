@@ -26,6 +26,7 @@ message Snapshot {
   repeated Device devices = 5;
   repeated Activation activations = 6;
   repeated WorkSession work = 7;
+  string host_version = 8;
 }
 message SubscribeRequest {
   Cursor after = 1;
@@ -41,11 +42,16 @@ message Event {
     Approval approval = 7;
     Activation activation = 8;
     Notice notice = 9;
+    SpeechCompleted speech_completed = 10;
   }
 }
 message Notice {
   string companion_id = 1;
   string text = 2;
+}
+message SpeechCompleted {
+  string companion_id = 1;
+  string utterance_id = 2;
 }
 message Profile {
   string name = 1;
@@ -62,6 +68,12 @@ message Character {
   Profile profile = 3;
   string avatar = 4;
   string voice = 5;
+  VoiceTuning voice_tuning = 6;
+}
+message VoiceTuning {
+  float speed = 1;
+  float pitch = 2;
+  string style = 3;
 }
 message Companion {
   string id = 1;
@@ -69,6 +81,7 @@ message Companion {
   string character_id = 3;
   string name = 4;
   repeated ModelSelection models = 5;
+  bool resident = 6;
 }
 message CharacterChange {
   Mutation mutation = 1;
@@ -258,6 +271,7 @@ message ModelSelection {
   string connection_id = 2;
   string model = 3;
   uint32 context_bytes = 4;
+  uint32 dimensions = 5;
 }
 message Settings {
   repeated Connection connections = 1;
@@ -298,6 +312,15 @@ message Rule {
   string receiver = 3;
   string effect = 4;
   bool allow = 5;
+  string pattern = 6;
+  RuleEffect effect_mode = 7;
+}
+enum RuleEffect {
+  RULE_EFFECT_UNSPECIFIED = 0;
+  RULE_EFFECT_ALLOW = 1;
+  RULE_EFFECT_DENY = 2;
+  RULE_EFFECT_CONFIRM = 3;
+  RULE_EFFECT_ASK_LLM = 4;
 }
 message RuleChange {
   Mutation mutation = 1;
@@ -360,6 +383,8 @@ message WorkSession {
   string id = 1;
   string companion_id = 2;
   repeated Run runs = 3;
+  string device_id = 4;
+  bool closed = 5;
 }
 message Run {
   string id = 1;
@@ -373,6 +398,7 @@ message WorkInput {
   string companion_id = 2;
   string session_id = 3;
   string instruction = 4;
+  string device_id = 5;
 }
 message WorkList {
   repeated WorkSession items = 1;
@@ -391,6 +417,7 @@ message AudioInput {
 message Transcription {
   string text = 1;
   string id = 2;
+  bool is_final = 3;
 }
 message AudioSubscription {
   string device_id = 1;
@@ -516,6 +543,7 @@ service WorkService {
   rpc List(Empty) returns (WorkList);
   rpc Send(WorkInput) returns (Receipt);
   rpc Stop(StopRequest) returns (Empty);
+  rpc Close(StopRequest) returns (Empty);
 }
 
 service VoiceService {

@@ -10,6 +10,7 @@ members = [
     "crates/ene-platform-os",
     "crates/ene-rpc",
     "crates/ene-vrm",
+    "examples/plugins/openrouter-wasm",
 ]
 resolver = "3"
 
@@ -21,16 +22,39 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 dbg_macro = "deny"
+todo = "warn"
 unimplemented = "deny"
+large_futures = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+# Every `unsafe` block must state its invariant in a `// SAFETY:` comment.
+# All FFI now lives in `ene-platform-os`, and every block there documents its
+# invariant, so this is a hard error rather than a staged warning.
 undocumented_unsafe_blocks = "deny"
+# One operation per `unsafe` block keeps each `SAFETY:` claim about a single
+# call, which is why the multi-call blocks in `tray.rs` were split.
 multiple_unsafe_ops_per_block = "deny"
+# Surfaces discarded `#[must_use]` values that `let _ = ...` hides.
+# Every site now names its discard, so this is a hard error.
 let_underscore_must_use = "deny"
+# `pedantic` lints the workspace now satisfies everywhere, promoted out of the
+# group so a new site fails the build instead of waiting for another sweep.
+map_unwrap_or = "warn"
+assert_is_empty = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+redundant_closure_for_method_calls = "warn"
+manual_let_else = "warn"
+inefficient_to_string = "warn"
+needless_pass_by_value = "warn"
 
 [workspace.dependencies]
 agent-client-protocol-schema = { version = "1.22.0", default-features = false }
@@ -52,6 +76,7 @@ ene-plugin = { path = "crates/ene-plugin" }
 ene-plugin-runtime = { path = "crates/ene-plugin-runtime" }
 ene-rpc = { path = "crates/ene-rpc" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+globset = "0.4"
 gpui = { package = "gpui-kit", version = "0.11.0" }
 hex = "0.4"
 http = "1"
@@ -63,6 +88,7 @@ process-wrap = { version = "10.0.2", default-features = false, features = ["toki
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "multipart", "query"] }
 rig-core = { version = "0.47.1", default-features = false }
 rig-reqwest = { version = "0.47.1", features = ["rustls"] }
+rubato = "5.1"
 rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "which-command"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

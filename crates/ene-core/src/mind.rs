@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -20,6 +20,85 @@ impl Mind {
         }
         state
     }
+}
+
+/// A partial `心の状態` update from `記憶の整理`. An omitted field stays as the
+/// dialogue already left it, so reflection can never erase what it did not see.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MindPatch {
+    pub emotion: Option<String>,
+    pub relationship: Option<String>,
+    pub tendencies: Option<Vec<String>>,
+    pub interests: Option<Vec<String>>,
+}
+
+impl MindPatch {
+    pub fn is_empty(&self) -> bool {
+        self.emotion.is_none()
+            && self.relationship.is_none()
+            && self.tendencies.is_none()
+            && self.interests.is_none()
+    }
+
+    pub fn apply(&self, current: &mut Mind) {
+        if let Some(emotion) = &self.emotion {
+            current.emotion.clone_from(emotion);
+        }
+        if let Some(relationship) = &self.relationship {
+            current.relationship.clone_from(relationship);
+        }
+        if let Some(tendencies) = &self.tendencies {
+            current.tendencies.clone_from(tendencies);
+        }
+        if let Some(interests) = &self.interests {
+            current.interests.clone_from(interests);
+        }
+    }
+}
+
+/// Whether two memory texts describe the same recollection. `記憶の整理` may
+/// paraphrase a forgotten fact, so an exact match would let it back in.
+pub fn resembles_memory(left: &str, right: &str) -> bool {
+    let left = normalized_memory(left);
+    let right = normalized_memory(right);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let shortest = left.chars().count().min(right.chars().count());
+    if shortest >= 4 && (left.contains(&right) || right.contains(&left)) {
+        return true;
+    }
+    memory_overlap(&left, &right) >= 0.8
+}
+
+/// Drops spacing and punctuation so `苺ミルク が 好き` and `苺ミルクが好き` are
+/// compared on their content rather than their formatting.
+fn normalized_memory(text: &str) -> String {
+    text.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn memory_overlap(left: &str, right: &str) -> f64 {
+    fn bigrams(text: &str) -> HashSet<(char, char)> {
+        let characters: Vec<char> = text.chars().collect();
+        characters
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect()
+    }
+    let left = bigrams(left);
+    let right = bigrams(right);
+    let shortest = left.len().min(right.len());
+    if shortest == 0 {
+        return 0.0;
+    }
+    left.intersection(&right).count() as f64 / shortest as f64
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -65,6 +144,7 @@ pub struct Receipt {
     pub fingerprint: String,
 }
 
+#[derive(Debug)]
 pub struct Prompt<'a> {
     pub system: &'a str,
     pub summary: &'a str,
@@ -75,15 +155,19 @@ pub struct Prompt<'a> {
 
 impl<'a> Prompt<'a> {
     pub fn fit(mut self, budget: usize) -> Result<Self> {
-        // UTF-8 bytes give a conservative bound for byte-based tokenizers.
-        let fixed =
-            self.system.len() + self.summary.len() + self.dynamic.len() + self.input.len() + 64;
+        // Characters, not UTF-8 bytes: a Japanese message then costs one unit
+        // per character instead of the three bytes it occupies.
+        let fixed = self.system.chars().count()
+            + self.summary.chars().count()
+            + self.dynamic.chars().count()
+            + self.input.chars().count()
+            + 64;
         ensure!(fixed <= budget, "input exceeds model context");
         let mut total = fixed;
         let mut offset = self.history.len();
         for index in (0..self.history.len()).rev() {
             let message = &self.history[index];
-            total += message.text.len() + 16;
+            total += message.text.chars().count() + 16;
             if total > budget {
                 break;
             }
@@ -102,6 +186,10 @@ pub struct Fact {
     pub text: String,
     pub importance: u8,
     pub shared: bool,
+    /// The memory this fact corrects or replaces, so reflection can consolidate
+    /// an existing recollection instead of adding a duplicate.
+    #[serde(default)]
+    pub supersedes: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -109,7 +197,8 @@ pub struct Fact {
 pub struct Reflection {
     pub summary: String,
     pub facts: Vec<Fact>,
-    pub mind: Mind,
+    #[serde(default)]
+    pub mind: Option<MindPatch>,
     #[serde(default)]
     pub cited_memories: Vec<String>,
 }
@@ -178,5 +267,107 @@ mod tests {
         };
         assert_eq!(prompt.fit(160)?.history[0].id, "3");
         Ok(())
+    }
+
+    #[test]
+    fn japanese_history_fits_by_characters() -> Result<()> {
+        let history = [
+            Message {
+                id: "1".into(),
+                turn_id: String::new(),
+                role: Role::User,
+                text: "あ".repeat(100),
+                time: 0,
+            },
+            Message {
+                id: "2".into(),
+                turn_id: String::new(),
+                role: Role::Assistant,
+                text: "い".repeat(50),
+                time: 0,
+            },
+            Message {
+                id: "3".into(),
+                turn_id: String::new(),
+                role: Role::User,
+                text: "う".repeat(50),
+                time: 0,
+            },
+        ];
+        let prompt = Prompt {
+            system: "profile",
+            summary: "",
+            history: &history,
+            dynamic: "now",
+            input: "hello",
+        };
+        let fitted = prompt.fit(400)?;
+        // 100 + 50 + 50 characters fit; counted as bytes the oldest turn would be dropped.
+        assert_eq!(fitted.history.len(), 3);
+        assert_eq!(fitted.history[0].id, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_mind_patch_keeps_the_fields_it_omits() {
+        let mut state = Mind {
+            emotion: "calm".into(),
+            relationship: "trusted colleague".into(),
+            tendencies: vec!["careful".into()],
+            interests: vec!["tea".into()],
+            observed_at: 1,
+        };
+        MindPatch {
+            emotion: Some("cheerful".into()),
+            ..Default::default()
+        }
+        .apply(&mut state);
+        assert_eq!(state.emotion, "cheerful");
+        assert_eq!(state.relationship, "trusted colleague");
+        assert_eq!(state.tendencies, vec!["careful".to_owned()]);
+        assert_eq!(state.interests, vec!["tea".to_owned()]);
+        assert_eq!(state.observed_at, 1);
+        let patch = MindPatch::default();
+        assert!(patch.is_empty());
+        patch.apply(&mut state);
+        assert_eq!(state.emotion, "cheerful");
+    }
+
+    #[test]
+    fn reflection_accepts_a_missing_mind_and_a_missing_supersedes() -> Result<()> {
+        let reflection: Reflection = serde_json::from_str(
+            r#"{"summary":"we talked","facts":[{"text":"likes tea","importance":4,"shared":false}]}"#,
+        )?;
+        assert!(reflection.mind.is_none());
+        assert!(reflection.facts[0].supersedes.is_none());
+        let reflection: Reflection = serde_json::from_str(
+            r#"{"summary":"we talked","facts":[],"mind":{"interests":["tea"]}}"#,
+        )?;
+        let mind = reflection.mind.ok_or_else(|| anyhow::anyhow!("mind"))?;
+        assert!(mind.emotion.is_none());
+        assert_eq!(mind.interests, Some(vec!["tea".to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn paraphrased_memories_are_recognized_but_unrelated_ones_are_not() {
+        assert!(resembles_memory("苺ミルクが好き", "苺ミルク が 好き"));
+        assert!(resembles_memory(
+            "The user keeps a tame hedgehog",
+            "the user keeps a tame hedgehog."
+        ));
+        assert!(resembles_memory(
+            "利用者は毎朝に紅茶を飲みます",
+            "利用者は毎朝、紅茶を飲む"
+        ));
+        assert!(!resembles_memory(
+            "利用者は紅茶が好き",
+            "仕事は毎週火曜に始まる"
+        ));
+        assert!(!resembles_memory(
+            "利用者は紅茶が好き",
+            "利用者はコーヒーが好き"
+        ));
+        assert!(!resembles_memory("", "利用者は紅茶が好き"));
     }
 }

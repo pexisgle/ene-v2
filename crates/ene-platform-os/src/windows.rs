@@ -24,6 +24,7 @@ use ::windows::Win32::{
 use anyhow::{Context, Result, ensure};
 use std::num::NonZeroIsize;
 
+#[derive(Debug)]
 pub struct ForegroundMonitor {
     pub focus: u64,
     pub x: i32,
