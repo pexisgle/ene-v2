@@ -424,6 +424,10 @@ impl Model {
         inputs: Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<f64>>> {
+        // The operator may pin the width a model should answer with; zero means
+        // the provider decides, and recall reads the width from the answer.
+        let dimensions = usize::try_from(self.selection.dimensions).unwrap_or(0);
+        let pinned = (dimensions > 0).then_some(dimensions);
         if let Some(plugin) = self.plugin() {
             let (value, _) = plugin
                 .invoke(
@@ -433,7 +437,7 @@ impl Model {
                             options: plugin.options.clone(),
                             model: self.selection.model.clone(),
                             inputs,
-                            dimensions: 0,
+                            dimensions,
                         },
                     },
                     cancel,
@@ -447,10 +451,10 @@ impl Model {
                 .collect());
         }
         let adapter = if let Some(gemini) = self.gemini() {
-            gemini.embedding(&self.selection.model, None).erase()
+            gemini.embedding(&self.selection.model, pinned).erase()
         } else {
             self.openai()?
-                .embedding(&self.selection.model, None)
+                .embedding(&self.selection.model, pinned)
                 .erase()
         };
         let vectors = tokio::select! {

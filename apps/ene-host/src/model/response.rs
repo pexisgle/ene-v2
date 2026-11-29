@@ -40,22 +40,7 @@ impl Model {
         for _ in 0..12 {
             let response = tokio::select! {
                 () = cancel.cancelled() => anyhow::bail!("turn cancelled"),
-                response = async {
-                    let Some(progress) = &progress else { return self.complete(request.clone()).await; };
-                    let adapter = self.completion()?;
-                    let mut stream = adapter.stream(request.clone()).map_err(provider_error)?;
-                    let mut text = String::new();
-                    while let Some(item) = stream.next().await {
-                        if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text { text: delta, .. }) = item.map_err(provider_error)? {
-                            text.push_str(&delta);
-                            if text.len() >= 12 {
-                                let _closed = progress.send(Some(std::mem::take(&mut text))).await;
-                            }
-                        }
-                    }
-                    if !text.is_empty() { let _closed = progress.send(Some(text)).await; }
-                    stream.finish().await.map_err(provider_error)
-                } => response?,
+                response = self.reply(&request, progress.as_ref()) => response?,
             };
             match response.stop() {
                 StopReason::Stop | StopReason::Length => return Ok(response.text()),
@@ -66,18 +51,17 @@ impl Model {
                     let message = response.message().context("missing tool call message")?;
                     tool_context += serde_json::to_vec(&message)?.len();
                     request.chat_history.push(Arc::new(message));
+                    let round = request.chat_history.len();
                     for call in response.tool_calls() {
                         let output = if request
                             .tools
                             .iter()
                             .any(|tool| tool.name == call.function.name)
                         {
-                            invoke(call.clone())
-                                .await
-                                .map(Into::into)
-                                .unwrap_or_else(|_| {
-                                    String::from("Operation failed or was refused.").into()
-                                })
+                            invoke(call.clone()).await.map_or_else(
+                                |_| String::from("Operation failed or was refused.").into(),
+                                Into::into,
+                            )
                         } else {
                             String::from("Tool unavailable for this turn.").into()
                         };
@@ -110,9 +94,12 @@ impl Model {
                             .chat_history
                             .push(Arc::new(Message::tool_results(vec![call.result(content)])));
                     }
+                    let image_cost = usize::from(image_message.is_some()) * 8192;
+                    if tool_context + image_cost > self.budget() / 2 {
+                        tool_context = shed_older_tool_outputs(&mut request.chat_history, round)?;
+                    }
                     ensure!(
-                        tool_context + usize::from(image_message.is_some()) * 8192
-                            <= self.budget() / 2,
+                        tool_context + image_cost <= self.budget() / 2,
                         "tool outputs exceed context"
                     );
                 }
@@ -120,6 +107,36 @@ impl Model {
             }
         }
         anyhow::bail!("turn exceeded tool-call limit")
+    }
+
+    /// Streams one reply, forwarding text deltas when a client is listening.
+    async fn reply(
+        &self,
+        request: &CompletionRequest,
+        progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
+    ) -> Result<CompletionResponse> {
+        let Some(progress) = progress else {
+            return self.complete(request.clone()).await;
+        };
+        let adapter = self.completion()?;
+        let mut stream = adapter.stream(request.clone()).map_err(provider_error)?;
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
+                text: delta,
+                ..
+            }) = item.map_err(provider_error)?
+            {
+                text.push_str(&delta);
+                if text.chars().count() >= 12 {
+                    let _closed = progress.send(Some(std::mem::take(&mut text))).await;
+                }
+            }
+        }
+        if !text.is_empty() {
+            let _closed = progress.send(Some(text)).await;
+        }
+        stream.finish().await.map_err(provider_error)
     }
 }
 
@@ -135,7 +152,68 @@ impl From<String> for ToolOutput {
 }
 
 pub(crate) fn truncate(text: &str, limit: usize) -> &str {
-    &text[..text.floor_char_boundary(text.len().min(limit))]
+    match text.char_indices().nth(limit) {
+        Some((offset, _)) => &text[..offset],
+        None => text,
+    }
+}
+
+/// A tool output longer than this yields its place in the context before the
+/// turn fails, so a long session keeps working instead of stalling.
+const OMIT_TOOL_OUTPUT_ABOVE: usize = 2000;
+
+const OMITTED_TOOL_OUTPUT: &str = "[Previous tool output omitted to preserve context]";
+
+/// Replaces older large tool outputs with a placeholder, keeping the round at
+/// `keep_from` and everything after it intact. Returns the recomputed size of
+/// the remaining tool context.
+fn shed_older_tool_outputs(history: &mut [Arc<Message>], keep_from: usize) -> Result<usize> {
+    for message in history.iter_mut().take(keep_from) {
+        let Message::User { content } = Arc::make_mut(message) else {
+            continue;
+        };
+        for result in content.iter_mut().filter_map(|part| match part {
+            UserContent::ToolResult(result) => Some(result),
+            _ => None,
+        }) {
+            if result.is_error {
+                continue;
+            }
+            for item in &mut result.content {
+                if let ToolResultContent::Text(text) = item
+                    && text.text.chars().count() > OMIT_TOOL_OUTPUT_ABOVE
+                {
+                    text.text = OMITTED_TOOL_OUTPUT.to_owned();
+                }
+            }
+        }
+    }
+    tool_context_of(history)
+}
+
+fn tool_context_of(history: &[Arc<Message>]) -> Result<usize> {
+    let mut total = 0;
+    for message in history {
+        match message.as_ref() {
+            Message::Assistant(assistant) if assistant.tool_calls().next().is_some() => {
+                total += serde_json::to_vec(message.as_ref())?.len();
+            }
+            Message::User { content } => {
+                for result in content.iter().filter_map(|part| match part {
+                    UserContent::ToolResult(result) => Some(result),
+                    _ => None,
+                }) {
+                    for item in &result.content {
+                        if let ToolResultContent::Text(text) = item {
+                            total += text.text.len() + 128;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(total)
 }
 
 pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
@@ -155,5 +233,77 @@ pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
             ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached").into()
         }
         _ => ApiError(ErrorCode::Unavailable, "configured provider unavailable").into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_core::message::{CallId, ToolName, ToolResult};
+
+    fn tool_result(id: &str, text: String, is_error: bool) -> Result<Arc<Message>> {
+        Ok(Arc::new(Message::tool_results(vec![ToolResult {
+            call: CallId::from_wire(id),
+            name: ToolName::new("shell")?,
+            content: vec![ToolResultContent::text(text)],
+            is_error,
+        }])))
+    }
+
+    fn only_text(message: &Message) -> String {
+        message
+            .results()
+            .flat_map(|result| result.content.iter())
+            .filter_map(|item| match item {
+                ToolResultContent::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .next()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn truncation_counts_characters_not_utf8_bytes() {
+        assert_eq!(truncate("あいうえお", 2), "あい");
+        assert_eq!(truncate("あいうえお", 0), "");
+        assert_eq!(truncate("あいうえお", 99), "あいうえお");
+        assert_eq!(truncate("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn older_large_tool_outputs_are_cleared_and_the_latest_round_kept() -> Result<()> {
+        let mut history = vec![
+            Arc::new(Message::system("system")),
+            tool_result("call-1", "あ".repeat(5000), false)?,
+            Arc::new(Message::assistant("working")),
+            tool_result("call-2", "い".repeat(5000), false)?,
+            tool_result("call-3", "え".repeat(5000), true)?,
+        ];
+        let before = tool_context_of(&history)?;
+        let after = shed_older_tool_outputs(&mut history, 3)?;
+        assert!(after < before);
+        assert_eq!(only_text(&history[1]), OMITTED_TOOL_OUTPUT);
+        assert_eq!(only_text(&history[3]).chars().count(), 5000);
+        assert_eq!(only_text(&history[4]).chars().count(), 5000);
+        assert_eq!(
+            after,
+            tool_context_of(&history)?,
+            "the returned size must match the pruned history"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn short_and_error_outputs_are_left_alone() -> Result<()> {
+        let mut history = vec![
+            tool_result("call-1", "short".into(), false)?,
+            tool_result("call-2", "x".repeat(4000), true)?,
+        ];
+        let before = tool_context_of(&history)?;
+        let after = shed_older_tool_outputs(&mut history, 2)?;
+        assert_eq!(only_text(&history[0]), "short");
+        assert_eq!(only_text(&history[1]).chars().count(), 4000);
+        assert_eq!(after, before);
+        Ok(())
     }
 }

@@ -1,6 +1,7 @@
 use crate::device::DeviceCommands as _;
 use crate::memory::MemoryCommands as _;
 use crate::schedule::ScheduleCommands as _;
+use crate::voice::VoiceCommands as _;
 use crate::work::WorkCommands as _;
 
 use crate::{
@@ -27,6 +28,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, ()> + Send>;
+
+/// Upper bound on queued non-forced notices per companion.
+const PENDING_NOTICES: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct Host {
@@ -73,12 +77,18 @@ pub(crate) struct Actor {
     pub approvals: BTreeMap<String, crate::approval::Pending>,
     pub reflecting: HashMap<String, u64>,
     pub reports: VecDeque<(String, String)>,
+    /// Notices a client must see but that must not force a dialogue turn. They
+    /// wait here until the next turn drains them into its dynamic context.
+    pub notices: HashMap<String, Vec<String>>,
     pub cursor: w::Cursor,
     pub events: broadcast::Sender<w::Event>,
     pub replay: VecDeque<w::Event>,
     pub activations: BTreeMap<CompanionId, w::Activation>,
-    pub audio: broadcast::Sender<w::AudioOutput>,
+    pub audio: broadcast::Sender<crate::voice::AudioPacket>,
     pub speech: HashMap<String, CancellationToken>,
+    /// The `(companion_id, utterance_id)` currently allowed to play, so two
+    /// companions never speak over each other.
+    pub speech_floor: Option<(String, String)>,
     pub devices: HashMap<ClientId, w::Device>,
     pub device_ops: HashMap<String, crate::device::Dispatch>,
     pub operations: broadcast::Sender<w::DeviceOperation>,
@@ -97,12 +107,21 @@ impl Actor {
             workspace: crate::workspace::Workspace::from_env()?.map(std::sync::Arc::new),
         };
         let shutdown = host.shutdown.clone();
+        let models = Models::new(db.clone(), state.clone())?;
+        // Embeddings the current model has not seen are filled in beside the
+        // actor, so recall never waits for a backfill and state transitions
+        // stay on the single actor.
+        let backfill = tokio::spawn(crate::memory::backfill(
+            models.clone(),
+            db.clone(),
+            shutdown.clone(),
+        ));
         let mut actor = Self {
             host: host.clone(),
             db: db.clone(),
             state: state.clone(),
             journals: HashMap::new(),
-            models: Models::new(db, state)?,
+            models,
             jobs: JoinSet::new(),
             turns: HashMap::new(),
             groups: HashMap::new(),
@@ -110,6 +129,7 @@ impl Actor {
             approvals: BTreeMap::new(),
             reflecting: HashMap::new(),
             reports: VecDeque::new(),
+            notices: HashMap::new(),
             cursor: w::Cursor {
                 epoch: id(),
                 ..Default::default()
@@ -119,13 +139,14 @@ impl Actor {
             activations: BTreeMap::new(),
             audio: broadcast::channel(64).0,
             speech: HashMap::new(),
+            speech_floor: None,
             devices: HashMap::new(),
             device_ops: HashMap::new(),
             operations: broadcast::channel(64).0,
             observations: HashMap::new(),
             eye_generation: 0,
             device_grants: std::env::var("ENE_HOST_DEVICE_CAPABILITIES")
-                .unwrap_or_else(|_| "body.motion,body.expression,desktop.input,work.read,work.write,work.edit,work.grep,work.find,work.ls".into())
+                .unwrap_or_else(|_| "body.motion,body.expression,body.look_at,body.perch,eye.watch,desktop.input,work.read,work.write,work.edit,work.grep,work.find,work.ls,work.bash,work.powershell".into())
                 .split(',')
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
@@ -133,6 +154,16 @@ impl Actor {
                 .collect(),
         };
         actor.restore().await?;
+        // A character plugin learns which companions the host restored before
+        // the first turn, so its own state is ready when the dialogue starts.
+        for companion in actor.journals.keys().cloned().collect::<Vec<_>>() {
+            if let Err(error) = actor
+                .character(&companion, ene_plugin::CharacterEvent::Activated)
+                .await
+            {
+                tracing::debug!(%error, %companion, "character activation was not delivered");
+            }
+        }
         let running = tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -168,6 +199,7 @@ impl Actor {
             {
                 actor.jobs.shutdown().await;
             }
+            backfill.abort();
         });
         Ok((host, running))
     }
@@ -348,6 +380,7 @@ impl Actor {
             devices: self.devices.values().cloned().collect(),
             activations: self.activations.values().cloned().collect(),
             work: store::list(&mut db, "work").await?,
+            host_version: env!("CARGO_PKG_VERSION").into(),
             ..Default::default()
         })
     }
@@ -361,11 +394,61 @@ impl Actor {
         Ok(())
     }
 
+    /// Tells the enabled host character plugins what happened to
+    /// `companion_id` and applies the actions they ask for.
+    ///
+    /// Each plugin keeps its own state through [`crate::plugins::PluginServices`],
+    /// so a `behavior` entrypoint sees the same values on the next event even
+    /// though every call loads a fresh instance. Nothing here is on the reply
+    /// path: a plugin that fails, changed on disk or runs past the dispatch
+    /// deadline is skipped and the dialogue continues.
+    pub(crate) async fn character(
+        &mut self,
+        companion_id: &str,
+        event: ene_plugin::CharacterEvent,
+    ) -> Result<()> {
+        let companion = self.companion(companion_id).await?;
+        let target = ene_plugin::CharacterTarget {
+            device_id: self
+                .activations
+                .get(companion_id)
+                .map_or_else(|| "host".to_owned(), |active| active.device_id.clone()),
+            character_id: companion.character_id,
+        };
+        let cancel = self.host.shutdown.child_token();
+        let actions = crate::plugins::character(&self.db, target, event, &cancel).await;
+        for action in actions {
+            match action {
+                ene_plugin::CharacterAction::Speak { text } => {
+                    self.speak_if_configured(companion_id, text).await?;
+                }
+                // An expression or a motion is rendered by the device that
+                // owns the avatar, which a host plugin holds no binding to.
+                other => tracing::debug!(?other, "character action has no host renderer"),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn report(&mut self, companion: String, message: String) {
         if self.reports.len() == 128 {
             self.reports.pop_front();
         }
         self.reports.push_back((companion, message));
+    }
+
+    /// Tells the client something without asking the companion to answer it.
+    pub(crate) fn notice(&mut self, companion_id: String, text: String) {
+        let pending = self.notices.entry(companion_id.clone()).or_default();
+        if pending.len() == PENDING_NOTICES {
+            pending.remove(0);
+        }
+        pending.push(text.clone());
+        self.emit(Payload::Notice(Box::new(w::Notice {
+            companion_id,
+            text,
+            ..Default::default()
+        })));
     }
 
     async fn tick(&mut self) -> Result<()> {

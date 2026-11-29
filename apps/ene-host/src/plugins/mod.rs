@@ -1,6 +1,17 @@
+mod services;
+
+pub(crate) use services::PluginServices;
+
 use crate::{actor::Actor, configuration::save, error::invalid, plugin_runtime::Package, store};
 use anyhow::Result;
+use ene_plugin::{CharacterAction, CharacterEvent, CharacterTarget, Event, Extension, Target};
 use ene_rpc as w;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Plugins one character event reaches, and how long it may take in total.
+const CHARACTER_PLUGINS: usize = 8;
+const CHARACTER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) trait PluginCommands {
     async fn put_plugin(&mut self, request: w::PluginChange) -> Result<w::Plugin>;
@@ -87,6 +98,7 @@ pub(crate) async fn hooks(
                     ene_plugin::Operation::Hook {
                         event: event.clone(),
                     },
+                    PluginServices::new(plugin.id.clone(), db.clone()),
                     cancel,
                 )
                 .await;
@@ -101,6 +113,80 @@ pub(crate) async fn hooks(
     };
     match tokio::time::timeout(std::time::Duration::from_millis(500), work).await {
         Ok(Ok(decisions)) => decisions,
+        _ => Vec::new(),
+    }
+}
+
+/// Tells every enabled host character plugin what happened to `target` and
+/// returns the actions they asked the host to perform.
+///
+/// A character plugin keeps its own state through [`PluginServices`], so the
+/// same plugin sees the same values on the next event even though each call
+/// loads a fresh instance. A plugin that fails, changed on disk, or runs past
+/// [`CHARACTER_TIMEOUT`] is skipped: the character simply keeps its own
+/// behaviour.
+pub(crate) async fn character(
+    db: &sqlx::SqlitePool,
+    target: CharacterTarget,
+    event: CharacterEvent,
+    cancel: &CancellationToken,
+) -> Vec<CharacterAction> {
+    let work = async {
+        let plugins: Vec<w::Plugin> = {
+            let mut read = db.acquire().await?;
+            store::list(&mut read, "plugin").await?
+        };
+        let mut actions = Vec::new();
+        for plugin in plugins
+            .into_iter()
+            .filter(|plugin| {
+                plugin.enabled
+                    && plugin
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == "Character")
+            })
+            .take(CHARACTER_PLUGINS)
+        {
+            let path = std::path::PathBuf::from(&plugin.path);
+            let Ok(Ok(package)) = tokio::task::spawn_blocking(move || Package::load(&path)).await
+            else {
+                continue;
+            };
+            if package.revision != plugin.package_digest {
+                continue;
+            }
+            let services = PluginServices::new(plugin.id.clone(), db.clone());
+            for entry in package.manifest.entrypoints.iter().filter(|entry| {
+                entry.target == Target::Host && entry.provides.contains(&Extension::Character)
+            }) {
+                let reply = crate::plugin_tools::invoke(
+                    &package,
+                    &entry.id,
+                    ene_plugin::Operation::Character {
+                        target: target.clone(),
+                        event: event.clone(),
+                    },
+                    services.clone(),
+                    cancel,
+                )
+                .await;
+                let Ok((_, events)) = reply else {
+                    continue;
+                };
+                actions.extend(events.into_iter().filter_map(|event| match event {
+                    Event::Character {
+                        target: addressee,
+                        action,
+                    } if addressee == target => Some(action),
+                    _ => None,
+                }));
+            }
+        }
+        Ok::<_, anyhow::Error>(actions)
+    };
+    match tokio::time::timeout(CHARACTER_TIMEOUT, work).await {
+        Ok(Ok(actions)) => actions,
         _ => Vec::new(),
     }
 }

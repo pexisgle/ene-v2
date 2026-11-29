@@ -1,4 +1,5 @@
 use crate::approval::ApprovalCommands as _;
+use crate::plugins::ToolObservation as _;
 
 use crate::{
     actor::Host,
@@ -105,43 +106,52 @@ pub(crate) async fn invoke(
         ]),
     )?;
     let digest = host.authorize(operation, action.clone()).await?;
-    let models = host
-        .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
-        .await?;
-    let key = if adapter.requires_key() {
-        let key = models.credential(connection).await?;
-        if key.as_deref().is_none_or(str::is_empty) {
-            return Err(denied("search credential missing"));
-        }
-        key
-    } else {
-        None
-    };
-    tokio::select! {
-        biased;
-        () = operation.cancel.cancelled() => return Err(denied("work stopped")),
-        () = wait_for_slot(adapter, &endpoint) => {}
-    }
-    let admitted = connection.clone();
-    let scope = operation.clone();
-    host.call(move |actor| {
-        Box::pin(async move {
-            actor.check_operation(&scope.companion, &scope.run, &action)?;
-            action.verify(&digest)?;
-            if actor.connection(&admitted.id).await? != admitted || scope.cancel.is_cancelled() {
-                return Err(conflict("search connection changed"));
+    host.observe_tool(operation, "web_search", None).await;
+    let result = async {
+        let models = host
+            .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
+            .await?;
+        let key = if adapter.requires_key() {
+            let key = models.credential(connection).await?;
+            if key.as_deref().is_none_or(str::is_empty) {
+                return Err(denied("search credential missing"));
             }
-            Ok(())
+            key
+        } else {
+            None
+        };
+        tokio::select! {
+            biased;
+            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
+            () = wait_for_slot(adapter, &endpoint) => {}
+        }
+        let admitted = connection.clone();
+        let scope = operation.clone();
+        host.call(move |actor| {
+            Box::pin(async move {
+                actor.check_operation(&scope.companion, &scope.run, &action)?;
+                action.verify(&digest)?;
+                if actor.connection(&admitted.id).await? != admitted || scope.cancel.is_cancelled() {
+                    return Err(conflict("search connection changed"));
+                }
+                Ok(())
+            })
         })
-    })
-    .await?;
-    let bytes = tokio::select! {
-        biased;
-        () = operation.cancel.cancelled() => return Err(denied("work stopped")),
-        result = fetch(&models.http, adapter, endpoint, &search.query, limit, key.as_deref()) => result?,
-    };
-    let body: Value = serde_json::from_slice(&bytes)?;
-    Ok(parse_hits(adapter, &connection.name, &body, limit).to_string())
+        .await?;
+        let bytes = tokio::select! {
+            biased;
+            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
+            result = fetch(&models.http, adapter, endpoint, &search.query, limit, key.as_deref()) => result?,
+        };
+        let body: Value = serde_json::from_slice(&bytes)?;
+        Ok::<String, anyhow::Error>(
+            parse_hits(adapter, &connection.name, &body, limit).to_string(),
+        )
+    }
+    .await;
+    host.observe_tool(operation, "web_search", Some(result.is_err()))
+        .await;
+    result
 }
 
 pub(crate) async fn probe(

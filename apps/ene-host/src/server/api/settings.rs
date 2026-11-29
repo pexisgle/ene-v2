@@ -164,12 +164,18 @@ impl w::SettingsService for Api {
             use w::model_selection::Role;
             match model.selection.role.as_known() {
                 Some(Role::Synthesis) => {
-                    crate::voice::synthesize(&model, "こんにちは", request.voice, 1., &cancel)
-                        .await
-                        .map_err(rpc)?;
+                    crate::voice::synthesize(
+                        &model,
+                        "こんにちは",
+                        request.voice,
+                        &crate::voice::Tuning::default(),
+                        &cancel,
+                    )
+                    .await
+                    .map_err(rpc)?;
                 }
                 Some(Role::Transcription) => {
-                    crate::voice::transcribe(&model, 24_000, vec![0; 24_000], &cancel)
+                    crate::voice::transcribe(&models, &model, 24_000, vec![0; 24_000], &cancel)
                         .await
                         .map_err(rpc)?;
                 }

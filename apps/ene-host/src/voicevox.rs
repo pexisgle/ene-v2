@@ -1,3 +1,4 @@
+use crate::voice::{Tuning, options::Options};
 use anyhow::{Result, ensure};
 use ene_rpc::Connection;
 use serde::Deserialize;
@@ -5,6 +6,57 @@ use serde_json::Value;
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use wav_codec::{SampleFormat, WavReader};
+
+/// Where a VOICEVOX-style engine answers its two synthesis calls.
+pub(crate) struct Routes {
+    pub(crate) query: String,
+    pub(crate) synthesis: String,
+}
+
+/// Derives the audio-query and synthesis URLs.
+///
+/// A Sakura AI Engine endpoint speaks VOICEVOX under `/tts/v1`, a local engine
+/// answers under the root, and the connection options may override either path.
+pub(crate) fn routes(base: &str, sakura: bool, options: &Options) -> Routes {
+    let base = base.trim_end_matches('/');
+    let base = if sakura {
+        base.trim_end_matches("/v1")
+    } else {
+        base
+    };
+    let (default_query, default_synthesis) = if sakura {
+        ("/tts/v1/audio_query", "/tts/v1/synthesis")
+    } else {
+        ("/audio_query", "/synthesis")
+    };
+    Routes {
+        query: format!(
+            "{base}{}",
+            options.path_or(options.audio_query_path.as_ref(), default_query)
+        ),
+        synthesis: format!(
+            "{base}{}",
+            options.path_or(options.synthesis_path.as_ref(), default_synthesis)
+        ),
+    }
+}
+
+/// A Sakura AI Engine endpoint speaks VOICEVOX under a versioned prefix.
+pub(crate) fn is_sakura_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .to_ascii_lowercase()
+        .contains("api.ai.sakura.ad.jp")
+}
+
+/// Applies the character's tuning to a VOICEVOX audio query.
+pub(crate) fn apply_tuning(query: &mut Value, tuning: &Tuning) {
+    query["speedScale"] = tuning.speed().into();
+    query["pitchScale"] = tuning.pitch().into();
+    if let Some(intonation) = tuning.intonation() {
+        query["intonationScale"] = intonation.into();
+    }
+    query["outputStereo"] = false.into();
+}
 
 #[derive(Clone)]
 pub(crate) struct Engine {
@@ -141,19 +193,23 @@ impl Engine {
         connection: &Connection,
         text: &str,
         voice: &str,
-        speed: f32,
+        tuning: &Tuning,
     ) -> Result<(Vec<u8>, u32)> {
         let base = connection.endpoint.trim_end_matches('/');
-        let speaker = voice
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .parse::<u64>()
-            .map_err(|_| crate::error::invalid("VOICEVOX speaker must be a style ID"))?;
-        let query_url = format!("{base}/audio_query");
+        let options = Options::parse(connection)?;
+        let sakura = connection.adapter == "sakura"
+            || is_sakura_endpoint(base)
+            || options.is_sakura_voicevox();
+        let routes = routes(base, sakura, &options);
+        let speaker = match voice.split(':').next().unwrap_or("").trim() {
+            "" => options.speaker.unwrap_or(3),
+            raw => raw
+                .parse::<u64>()
+                .map_err(|_| crate::error::invalid("VOICEVOX speaker must be a style ID"))?,
+        };
         let query = || {
             self.http
-                .post(&query_url)
+                .post(&routes.query)
                 .query(&[("text", text), ("speaker", &speaker.to_string())])
                 .timeout(Duration::from_secs(5))
                 .send()
@@ -166,11 +222,10 @@ impl Engine {
             other => other?,
         };
         let mut data: Value = serde_json::from_slice(&bounded(response, 2 * 1024 * 1024).await?)?;
-        data["speedScale"] = speed.into();
-        data["outputStereo"] = false.into();
+        apply_tuning(&mut data, tuning);
         let response = self
             .http
-            .post(format!("{base}/synthesis"))
+            .post(&routes.synthesis)
             .query(&[("speaker", speaker)])
             .json(&data)
             .send()
@@ -243,4 +298,81 @@ fn engine_path() -> Option<PathBuf> {
         }));
     }
     paths.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ene_rpc as w;
+    use serde_json::json;
+
+    fn options(raw: &str) -> Options {
+        Options::parse(&Connection {
+            options_json: raw.into(),
+            ..Default::default()
+        })
+        .expect("the options parse")
+    }
+
+    /// A query keeps its scales as 32-bit numbers; compare them as such.
+    fn scale(query: &Value, key: &str) -> f32 {
+        query[key].as_f64().unwrap_or_default() as f32
+    }
+
+    #[test]
+    fn sakura_voicevox_routes_below_the_versioned_prefix() {
+        let routes = routes("https://api.ai.sakura.ad.jp/v1", true, &options(""));
+        assert_eq!(
+            routes.query,
+            "https://api.ai.sakura.ad.jp/tts/v1/audio_query"
+        );
+        assert_eq!(
+            routes.synthesis,
+            "https://api.ai.sakura.ad.jp/tts/v1/synthesis"
+        );
+        assert!(is_sakura_endpoint("https://api.ai.sakura.ad.jp/v1"));
+        assert!(!is_sakura_endpoint("http://127.0.0.1:50021"));
+    }
+
+    #[test]
+    fn a_local_engine_keeps_the_root_paths() {
+        let routes = routes("http://127.0.0.1:50021/", false, &options(""));
+        assert_eq!(routes.query, "http://127.0.0.1:50021/audio_query");
+        assert_eq!(routes.synthesis, "http://127.0.0.1:50021/synthesis");
+    }
+
+    #[test]
+    fn the_options_may_override_either_path() {
+        let custom = options(r#"{"audio_query_path":"q","synthesis_path":"/s"}"#);
+        let routes = routes("http://engine.test", false, &custom);
+        assert_eq!(routes.query, "http://engine.test/q");
+        assert_eq!(routes.synthesis, "http://engine.test/s");
+    }
+
+    #[test]
+    fn tuning_mutates_the_audio_query() {
+        let mut query = json!({"speedScale": 1.0, "pitchScale": -0.05});
+        apply_tuning(&mut query, &Tuning::default().with_speed(1.4));
+        assert_eq!(scale(&query, "speedScale"), 1.4);
+        assert_eq!(scale(&query, "pitchScale"), 0.0);
+        assert_eq!(query["outputStereo"], false);
+        assert!(query.get("intonationScale").is_none());
+    }
+
+    #[test]
+    fn the_character_tuning_reaches_speed_pitch_and_style() {
+        let character = w::VoiceTuning {
+            speed: 0.8,
+            pitch: 0.4,
+            style: "1.2".into(),
+            ..Default::default()
+        };
+        let tuning = Tuning::from_character(Some(&character));
+        let mut query = json!({});
+        apply_tuning(&mut query, &tuning);
+        assert_eq!(scale(&query, "speedScale"), 0.8);
+        // The pitch is clamped to what an engine can render.
+        assert_eq!(scale(&query, "pitchScale"), 0.15);
+        assert_eq!(scale(&query, "intonationScale"), 1.2);
+    }
 }

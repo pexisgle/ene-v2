@@ -4,7 +4,7 @@ mod auth;
 mod history;
 
 use crate::{actor::Actor, config::HostArgs};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 pub async fn run(args: HostArgs) -> Result<()> {
     use tracing_subscriber::{EnvFilter, filter::filter_fn, prelude::*};
@@ -17,10 +17,6 @@ pub async fn run(args: HostArgs) -> Result<()> {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "ene_host=info".into()))
         .with(events)
         .try_init();
-    ensure!(
-        args.bind.ip().is_loopback(),
-        "the listener must be local; use an authenticated reverse proxy for remote access"
-    );
     let (state, runtime) = args.paths()?;
     let access = access::Access::acquire(&state, &runtime)?;
     if args.reset_history {
@@ -37,14 +33,25 @@ pub async fn run(args: HostArgs) -> Result<()> {
     let result = async {
         let listener = tokio::net::TcpListener::bind(args.bind).await?;
         let address = listener.local_addr()?;
+        // Access control is delegated to the OS or a fronting service: the bind
+        // address is explicit, and the Owner Bearer stays mandatory even on a
+        // non-loopback listener.
+        if !address.ip().is_loopback() {
+            tracing::warn!(
+                %address,
+                "listening on a non-loopback address; the Owner Bearer and the Host/Origin \
+                 checks stay mandatory, so put your own access control in front of this port"
+            );
+        }
         let token = access.publish(&format!("http://{address}/rpc"))?;
         let guard = auth::Guard::with_allowed_hosts(token, &args.allowed_hosts);
         tracing::info!(%address, "host ready");
         let shutdown = host.shutdown.clone();
+        let exit_on_stdin_eof = args.exit_on_stdin_eof;
         axum::serve(listener, api::router(host.clone(), guard))
             .with_graceful_shutdown(async move {
                 tokio::select! {
-                    () = shutdown_signal() => shutdown.cancel(),
+                    () = wait_for_shutdown(exit_on_stdin_eof) => shutdown.cancel(),
                     () = shutdown.cancelled() => {},
                 }
             })
@@ -56,6 +63,34 @@ pub async fn run(args: HostArgs) -> Result<()> {
     actor.await?;
     history::reset_pending(&state).await?;
     result
+}
+
+async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
+    if !exit_on_stdin_eof {
+        shutdown_signal().await;
+        return;
+    }
+    // The desktop holds the write end until it exits, including on a crash.
+    let (closed, wait) = tokio::sync::oneshot::channel();
+    // Named so a thread dump during a hung shutdown points at this wait. If the
+    // OS refuses the thread, the host falls back to signal shutdown rather than
+    // waiting forever on something nothing will satisfy.
+    let spawned = std::thread::Builder::new()
+        .name("ene-host-stdin-eof".into())
+        .spawn(move || {
+            // Draining stdin blocks until the desktop closes the pipe; the byte
+            // count and any I/O error are both uninteresting.
+            let _drained = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            // The receiver stops listening once the host is already closing.
+            let _signalled = closed.send(());
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "cannot watch stdin; falling back to signal shutdown");
+        shutdown_signal().await;
+        return;
+    }
+    // This wait ends by design when the pipe closes.
+    let _closed = wait.await;
 }
 
 async fn shutdown_signal() {

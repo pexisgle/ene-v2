@@ -16,7 +16,10 @@ use connectrpc::{
 };
 use ene_rpc::{self as w, event::Payload};
 use futures_util::StreamExt as _;
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::broadcast::error::RecvError;
 
 pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
@@ -231,6 +234,9 @@ impl w::WorkService for Api {
     unary!(stop, w::StopRequest, w::Empty, |actor, req| actor
         .stop_work(req)
         .await);
+    unary!(close, w::StopRequest, w::Empty, |actor, req| actor
+        .close_work(req)
+        .await);
 }
 
 #[allow(refining_impl_trait)]
@@ -307,6 +313,7 @@ impl w::VoiceService for Api {
         let stream: ServiceStream<w::Transcription> = Box::pin(async_stream::try_stream! {
             let mut buffer = Vec::new();
             let mut binding = None::<(String, u64, u32, bool)>;
+            let mut interim = Interim::default();
             loop {
                 let item = tokio::select! {
                     () = host.shutdown.cancelled() => break,
@@ -334,12 +341,29 @@ impl w::VoiceService for Api {
                     }
                     buffer.extend(&chunk.pcm);
                 }
+                // While the speaker keeps talking, an interim pass keeps the
+                // live transcript moving; it never takes the turn.
+                if !chunk.commit
+                    && let Some((device, generation, rate, diagnostic)) = binding.clone()
+                    && interim.due(buffer.len(), rate, Instant::now())
+                {
+                    let capture = crate::voice::AudioCapture {
+                        device, generation, rate, pcm: buffer.clone(),
+                        request_key: chunk.request_key.clone(), diagnostic, finalize: false,
+                    };
+                    match host.transcribe(capture).await {
+                        Ok(transcription) => yield transcription,
+                        Err(error) => tracing::debug!(%error, "the interim transcript was skipped"),
+                    }
+                }
                 if chunk.commit && let Some((device, generation, rate, diagnostic)) = binding.take() {
                     if device != chunk.device_id || generation != chunk.generation || chunk.request_key.is_empty() || diagnostic != chunk.diagnostic {
                         Err(ConnectError::aborted("audio commit does not match its source"))?;
                     }
+                    interim = Interim::default();
                     yield host.transcribe(crate::voice::AudioCapture {
-                        device, generation, rate, pcm: std::mem::take(&mut buffer), request_key: chunk.request_key, diagnostic,
+                        device, generation, rate, pcm: std::mem::take(&mut buffer),
+                        request_key: chunk.request_key, diagnostic, finalize: true,
                     }).await.map_err(rpc)?;
                 }
             }
@@ -366,8 +390,14 @@ impl w::VoiceService for Api {
             .await
             .map_err(rpc)?;
         let stream: ServiceStream<w::AudioOutput> = Box::pin(async_stream::try_stream! {
-            while let Some(value) = receive(&host, &mut rx).await? {
+            while let Some(packet) = receive(&host, &mut rx).await? {
+                if packet.device_id != device_id { continue; }
+                let value = packet.output;
                 if generation != 0 && value.generation != generation { continue; }
+                if value.stop {
+                    yield value;
+                    continue;
+                }
                 let device = device_id.clone();
                 let binding = value.generation;
                 let active = host.call(move |actor| Box::pin(async move {
@@ -377,6 +407,40 @@ impl w::VoiceService for Api {
             }
         });
         Response::ok(stream)
+    }
+}
+
+/// Decides when an interim transcript is worth asking for.
+///
+/// A pass needs at least this much freshly captured audio, and passes are
+/// spaced so a long utterance does not flood the transcription engine.
+const INTERIM_AUDIO_MILLIS: u32 = 800;
+const INTERIM_INTERVAL: Duration = Duration::from_millis(1_200);
+
+#[derive(Default)]
+struct Interim {
+    covered: usize,
+    last: Option<Instant>,
+}
+
+impl Interim {
+    /// Reports whether the audio accumulated since the last pass justifies one.
+    fn due(&mut self, buffered: usize, rate: u32, now: Instant) -> bool {
+        let needed = usize::try_from(u64::from(rate) * u64::from(INTERIM_AUDIO_MILLIS) / 1_000)
+            .unwrap_or(usize::MAX);
+        let fresh_frames = buffered.saturating_sub(self.covered) / 2;
+        if rate == 0 || fresh_frames < needed.max(1) {
+            return false;
+        }
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < INTERIM_INTERVAL)
+        {
+            return false;
+        }
+        self.covered = buffered;
+        self.last = Some(now);
+        true
     }
 }
 
@@ -399,6 +463,22 @@ mod tests {
     use super::*;
     use crate::actor::Actor;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn an_interim_pass_waits_for_fresh_audio_and_a_spacing_gap() {
+        let mut interim = Interim::default();
+        let start = Instant::now();
+        // 0.4 s of 24 kHz audio is not enough for a pass.
+        assert!(!interim.due(19_200, 24_000, start));
+        // 0.8 s is, and the first pass is emitted straight away.
+        assert!(interim.due(38_400, 24_000, start));
+        // The same buffer twice is not new audio.
+        assert!(!interim.due(38_400, 24_000, start + Duration::from_secs(2)));
+        // Fresh audio inside the spacing window is still held back.
+        assert!(!interim.due(76_800, 24_000, start + Duration::from_millis(500)));
+        assert!(interim.due(76_800, 24_000, start + Duration::from_millis(1_300)));
+        assert!(!interim.due(76_800, 0, start + Duration::from_secs(30)));
+    }
 
     #[tokio::test]
     async fn authenticated_h2c_clients_receive_an_initial_snapshot() -> Result<()> {
@@ -440,6 +520,100 @@ mod tests {
             .expect_err("a wrong token must be rejected");
         assert_eq!(error.code, connectrpc::ErrorCode::Unauthenticated);
         drop(stream);
+        host.shutdown.cancel();
+        shutdown.cancel();
+        server.await??;
+        actor.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_active_device_delivers_audio_stop_to_previous_subscriber() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        std::fs::create_dir(state.path().join("conversations"))?;
+        let (host, actor) = Actor::start(state.path().to_owned()).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/rpc", listener.local_addr()?);
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let host = host.clone();
+            async move {
+                axum::serve(
+                    listener,
+                    router(
+                        host,
+                        auth::Guard::with_allowed_hosts("test-token".into(), ""),
+                    ),
+                )
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await
+            }
+        });
+        let (http, config) = w::connect(&endpoint, "test-token")?;
+        let clients = w::ClientServiceClient::new(http.clone(), config.clone());
+        let voice = w::VoiceServiceClient::new(http, config);
+        for dev in ["dev-a", "dev-b"] {
+            clients
+                .register_device(w::DeviceChange {
+                    mutation: Some(w::Mutation {
+                        request_key: format!("reg-{dev}"),
+                        ..Default::default()
+                    })
+                    .into(),
+                    device: Some(w::Device {
+                        id: dev.into(),
+                        label: dev.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let active_a = clients
+            .activate(w::ActivationRequest {
+                mutation: Some(w::Mutation {
+                    request_key: "act-a".into(),
+                    ..Default::default()
+                })
+                .into(),
+                device_id: "dev-a".into(),
+                companion_id: "ene".into(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        let mut output_a = voice
+            .output(w::AudioSubscription {
+                device_id: "dev-a".into(),
+                generation: active_a.generation,
+                ..Default::default()
+            })
+            .await?;
+        clients
+            .activate(w::ActivationRequest {
+                mutation: Some(w::Mutation {
+                    request_key: "act-b".into(),
+                    ..Default::default()
+                })
+                .into(),
+                device_id: "dev-b".into(),
+                companion_id: "ene".into(),
+                ..Default::default()
+            })
+            .await?;
+        let received = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output_a.message::<w::AudioOutput>(),
+        )
+        .await??
+        .expect("dev-a must receive stop frame on active device switch")
+        .to_owned_message();
+        assert!(received.stop);
+        assert_eq!(received.companion_id, "ene");
+        assert_eq!(received.generation, active_a.generation);
+        drop(output_a);
         host.shutdown.cancel();
         shutdown.cancel();
         server.await??;

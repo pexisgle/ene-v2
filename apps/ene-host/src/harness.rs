@@ -7,6 +7,7 @@ use crate::{
         Package,
         instance::{DenyServices, Instance},
     },
+    plugins::ToolObservation as _,
     store,
 };
 use agent_client_protocol::{
@@ -21,7 +22,7 @@ use ene_rpc::{Connection, Plugin};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, LazyLock},
 };
@@ -157,6 +158,15 @@ impl HarnessPermission {
         )
     }
 
+    /// Keeps the stall timer of the running work fresh while the harness streams updates.
+    async fn touch(&self) {
+        let run = self.operation.run.clone();
+        let _touched = self
+            .host
+            .call(move |actor| Box::pin(async move { Ok(actor.touch_work(&run)) }))
+            .await;
+    }
+
     async fn answer(
         &self,
         call: ToolCallUpdate,
@@ -168,35 +178,34 @@ impl HarnessPermission {
                 .name
                 .as_deref()
                 .or(call.fields.title.as_deref())
-                .context("tool name missing")?;
-            let mut args = call
-                .fields
-                .raw_input
-                .and_then(|value| value.as_object().cloned())
-                .context("tool lacks a bound input")?;
-            args.insert("tool_call_id".into(), json!(call.tool_call_id.to_string()));
-            if let Some(locations) = call.fields.locations {
-                args.insert("locations".into(), serde_json::to_value(locations)?);
-            }
-            let action = self.action(name, args)?;
+                .context("tool name missing")?
+                .to_owned();
+            let action = self.action(&name, arguments_of(&call))?;
             let digest = self.host.authorize(&self.operation, action.clone()).await?;
-            action.verify(&digest)
+            action.verify(&digest)?;
+            Ok::<String, anyhow::Error>(name)
         }
         .await;
+        let tool = decision.as_deref().unwrap_or("harness.tool");
+        if decision.is_ok() {
+            self.host.observe_tool(&self.operation, tool, None).await;
+        }
+        self.host
+            .observe_tool(&self.operation, tool, Some(decision.is_err()))
+            .await;
         let kind = if decision.is_ok() {
             PermissionOptionKind::AllowOnce
         } else {
             PermissionOptionKind::RejectOnce
         };
-        options
-            .iter()
-            .find(|option| option.kind == kind)
-            .map(|option| {
+        options.iter().find(|option| option.kind == kind).map_or(
+            RequestPermissionOutcome::Cancelled,
+            |option| {
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
                     option.option_id.clone(),
                 ))
-            })
-            .unwrap_or(RequestPermissionOutcome::Cancelled)
+            },
+        )
     }
 }
 
@@ -210,15 +219,17 @@ async fn acp(
     let (executable, args) = command.split_first().context("harness command required")?;
     let (_child, input, output) = crate::process::spawn(executable, args)?;
     let transport = ByteStreams::new(input.compat_write(), output.compat());
-    let collected = Arc::new(Mutex::new(String::new()));
+    let collected = Arc::new(Mutex::new(Progress::default()));
     let target = collected.clone();
     let current_report = collected.clone();
+    let activity = permission.clone();
     let next_instruction = permission.operation.brief.clone();
     Client
         .v1()
         .on_receive_notification(
             async move |event: SessionNotification, _| {
-                append(&mut target.lock(), event.update);
+                target.lock().apply(&event.update);
+                activity.touch().await;
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -266,7 +277,7 @@ async fn acp(
         .map_err(|_| anyhow::anyhow!("ACP connection failed"))
         .and_then(|(reason, resume)| {
             ensure!(reason == StopReason::EndTurn, "ACP work did not complete");
-            Ok((std::mem::take(&mut *collected.lock()), resume))
+            Ok((std::mem::take(&mut *collected.lock()).report, resume))
         })
 }
 
@@ -283,7 +294,7 @@ async fn wasm(
         prompt: vec![ContentBlock::Text(TextContent::new(prompt))],
         cwd: cwd.to_string_lossy().into_owned(),
     };
-    let mut report = String::new();
+    let mut progress = Progress::default();
     for _ in 0..16 {
         let (sender, mut events) = mpsc::channel(32);
         let work = instance.invoke(
@@ -297,7 +308,7 @@ async fn wasm(
             while let Some(event) = events.recv().await {
                 if let Event::Harness { event } = event {
                     match event {
-                        HarnessEvent::Update { update } => append(&mut report, update),
+                        HarnessEvent::Update { update } => progress.apply(&update),
                         other => terminal = Some(other),
                     }
                 }
@@ -309,7 +320,7 @@ async fn wasm(
         match terminal {
             Some(HarnessEvent::Stop {
                 stop_reason: StopReason::EndTurn,
-            }) => return Ok(report),
+            }) => return Ok(progress.report),
             Some(HarnessEvent::RequestPermission {
                 request_id,
                 tool_call,
@@ -327,14 +338,194 @@ async fn wasm(
     anyhow::bail!("harness exceeded permission limit")
 }
 
-fn append(text: &mut String, update: SessionUpdate) {
-    if let SessionUpdate::AgentMessageChunk(chunk) = update
-        && let ContentBlock::Text(delta) = chunk.content
-    {
-        text.push_str(truncate(
-            &delta.text,
-            24_000usize.saturating_sub(text.len()),
+/// Streams ACP session updates into the work report and remembers the tool name
+/// each later update belongs to.
+#[derive(Default)]
+struct Progress {
+    report: String,
+    names: HashMap<String, String>,
+}
+
+impl Progress {
+    fn apply(&mut self, update: &SessionUpdate) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                let ContentBlock::Text(delta) = &chunk.content else {
+                    return;
+                };
+                self.push(&delta.text);
+            }
+            SessionUpdate::ToolCall(call) => {
+                self.remember(&call.tool_call_id, call.name.as_deref());
+                let name = self.name_of(&call.tool_call_id);
+                self.push(&format!("\n[作業報告] ツール {name}: {}\n", call.title));
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                self.remember(&update.tool_call_id, update.fields.name.as_deref());
+                let name = self.name_of(&update.tool_call_id);
+                let status = update.fields.status.map_or("更新", |status| match status {
+                    ToolCallStatus::Pending => "準備中",
+                    ToolCallStatus::InProgress => "実行中",
+                    ToolCallStatus::Completed => "完了",
+                    ToolCallStatus::Failed => "失敗",
+                    _ => "更新",
+                });
+                self.push(&format!("\n[作業報告] ツール {name}: {status}\n"));
+            }
+            SessionUpdate::Plan(plan) => {
+                let entries = plan
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let status = match entry.status {
+                            PlanEntryStatus::Pending => "未着手",
+                            PlanEntryStatus::InProgress => "進行中",
+                            PlanEntryStatus::Completed => "完了",
+                            _ => "保留",
+                        };
+                        format!("- {}（{status}）", entry.content)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.push(&format!("\n[作業報告] 計画:\n{entries}\n"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Forgets replayed output while keeping the tool names the session already reported.
+    fn clear(&mut self) {
+        self.report.clear();
+    }
+
+    fn remember(&mut self, id: &ToolCallId, name: Option<&str>) {
+        if let Some(name) = name {
+            self.names.insert(id.to_string(), name.to_owned());
+        }
+    }
+
+    fn name_of(&self, id: &ToolCallId) -> String {
+        self.names
+            .get(&id.to_string())
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn push(&mut self, text: &str) {
+        let room = 24_000usize.saturating_sub(self.report.chars().count());
+        if room > 0 {
+            self.report.push_str(truncate(text, room));
+        }
+    }
+}
+
+/// Canonical approval arguments for one ACP tool call.
+///
+/// ACP agents only sometimes send `raw_input`, so the approval boundary hashes
+/// every field the client can see instead of refusing a call that carries no
+/// structured input of its own.
+fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
+    let mut object = Map::new();
+    if let Some(title) = &call.fields.title {
+        object.insert("title".into(), json!(title));
+    }
+    if let Some(name) = &call.fields.name {
+        object.insert("name".into(), json!(name));
+    }
+    if let Some(content) = &call.fields.content {
+        let text = content
+            .iter()
+            .filter_map(|item| match item {
+                ToolCallContent::Content(content) => match &content.content {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        object.insert("content".into(), json!(text));
+    }
+    if let Some(locations) = &call.fields.locations {
+        let paths = locations
+            .iter()
+            .map(|location| location.path.display().to_string())
+            .collect::<Vec<_>>();
+        object.insert("locations".into(), json!(paths));
+    }
+    if let Some(raw) = &call.fields.raw_input {
+        object.insert("raw_input".into(), raw.clone());
+    }
+    if let Some(raw) = &call.fields.raw_output {
+        object.insert("raw_output".into(), raw.clone());
+    }
+    object.insert("tool_call_id".into(), json!(call.tool_call_id.to_string()));
+    object
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn tool_calls_keep_their_name_across_updates_and_plans_are_reported() {
+        let mut progress = Progress::default();
+        progress.apply(&SessionUpdate::ToolCall(
+            ToolCall::new("tc-1", "Inspect the source").name("fs.read"),
         ));
+        assert_eq!(
+            progress.report,
+            "\n[作業報告] ツール fs.read: Inspect the source\n"
+        );
+        progress.apply(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "tc-1",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        )));
+        assert_eq!(
+            progress.report,
+            "\n[作業報告] ツール fs.read: Inspect the source\n\n[作業報告] ツール fs.read: 完了\n"
+        );
+        progress.apply(&SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
+            "調査",
+            PlanEntryPriority::Medium,
+            PlanEntryStatus::InProgress,
+        )])));
+        assert!(
+            progress
+                .report
+                .ends_with("[作業報告] 計画:\n- 調査（進行中）\n")
+        );
+        progress.clear();
+        assert_eq!(progress.report, "");
+    }
+
+    #[test]
+    fn a_long_message_stays_inside_the_character_budget() {
+        let mut progress = Progress::default();
+        progress.apply(&SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("あ".repeat(30_000))),
+        )));
+        assert_eq!(progress.report.chars().count(), 24_000);
+    }
+
+    #[test]
+    fn arguments_are_synthesized_when_the_agent_sends_no_raw_input() {
+        let fields = ToolCallUpdateFields::new()
+            .title("Write the report")
+            .name("fs.write")
+            .content(vec![ToolCallContent::from("hello")])
+            .locations(vec![ToolCallLocation::new("/tmp/out.txt")]);
+        let args = arguments_of(&ToolCallUpdate::new("tc-2", fields));
+        assert_eq!(args["title"], "Write the report");
+        assert_eq!(args["name"], "fs.write");
+        assert_eq!(args["content"], "hello");
+        assert_eq!(args["locations"], json!(["/tmp/out.txt"]));
+        assert_eq!(args["tool_call_id"], "tc-2");
+        assert!(!args.contains_key("raw_input"));
+
+        let fields = ToolCallUpdateFields::new().raw_input(json!("plain text"));
+        let args = arguments_of(&ToolCallUpdate::new("tc-3", fields));
+        assert_eq!(args["raw_input"], "plain text");
     }
 }
 

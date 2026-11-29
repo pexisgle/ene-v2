@@ -1,4 +1,5 @@
 use crate::approval::ApprovalCommands as _;
+use crate::plugins::ToolObservation as _;
 
 use crate::{
     actor::{Host, id},
@@ -222,24 +223,32 @@ impl Workspace {
             })
         })
         .await?;
-        let cancel = &operation.cancel;
-        if let Some(argv) = argv {
-            let (program, args) = argv.split_first().context("workspace task is empty")?;
-            return tokio::select! {
-                () = cancel.cancelled() => Err(denied("work stopped")),
-                result = tokio::time::timeout(Duration::from_secs(60), crate::process::run_task(program, args, &self.root)) => result?,
-            };
+        let tool = format!("work.{name}");
+        host.observe_tool(operation, &tool, None).await;
+        let result = async {
+            let cancel = &operation.cancel;
+            if let Some(argv) = argv {
+                let (program, args) = argv.split_first().context("workspace task is empty")?;
+                return tokio::select! {
+                    () = cancel.cancelled() => Err(denied("work stopped")),
+                    result = tokio::time::timeout(Duration::from_secs(60), crate::process::run_task(program, args, &self.root)) => result?,
+                };
+            }
+            let dir = self.dir.try_clone()?;
+            let root = self.root.clone();
+            let cancel = cancel.clone();
+            let writes = self.writes.clone();
+            tokio::task::spawn_blocking(move || {
+                let _write = matches!(effect, Effect::Write).then(|| writes.lock());
+                ensure!(!cancel.is_cancelled(), "work stopped");
+                files(&dir, &root, request, previous.as_deref(), &cancel)
+            })
+            .await?
         }
-        let dir = self.dir.try_clone()?;
-        let root = self.root.clone();
-        let cancel = cancel.clone();
-        let writes = self.writes.clone();
-        tokio::task::spawn_blocking(move || {
-            let _write = matches!(effect, Effect::Write).then(|| writes.lock());
-            ensure!(!cancel.is_cancelled(), "work stopped");
-            files(&dir, &root, request, previous.as_deref(), &cancel)
-        })
-        .await?
+        .await;
+        host.observe_tool(operation, &tool, Some(result.is_err()))
+            .await;
+        result
     }
 }
 

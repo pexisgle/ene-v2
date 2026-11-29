@@ -7,8 +7,9 @@ use crate::{
     model::truncate,
     plugin_runtime::{
         Package,
-        instance::{DenyServices, Instance},
+        instance::{Instance, Services},
     },
+    plugins::PluginServices,
     store,
 };
 use anyhow::{Result, ensure};
@@ -17,6 +18,7 @@ use ene_plugin::{Event, Extension, PluginToolDefinition, ToolInvokeRequest, Tool
 use ene_rpc::Plugin;
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde_json::{Map, Value};
+use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +28,7 @@ pub(crate) struct PluginTool {
     package: Package,
     entrypoint: String,
     definition: PluginToolDefinition,
+    db: SqlitePool,
 }
 
 pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Result<Vec<PluginTool>> {
@@ -36,6 +39,9 @@ pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Resul
                 store::list(&mut db, "plugin").await
             })
         })
+        .await?;
+    let db = host
+        .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
         .await?;
     let mut tools = Vec::new();
     for plugin in plugins.into_iter().filter(|plugin| plugin.enabled).take(12) {
@@ -57,6 +63,7 @@ pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Resul
                 &package,
                 &entry.id,
                 ene_plugin::Operation::ListTools,
+                PluginServices::new(plugin.id.clone(), db.clone()),
                 cancel,
             )
             .await;
@@ -77,6 +84,7 @@ pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Resul
                     entrypoint: entry.id.clone(),
                     plugin: plugin.clone(),
                     definition,
+                    db: db.clone(),
                 });
             }
         }
@@ -160,6 +168,7 @@ impl PluginTool {
                     arguments: action.arguments().clone().into(),
                 },
             },
+            PluginServices::new(self.plugin.id.clone(), self.db.clone()),
             &operation.cancel,
         )
         .await?;
@@ -178,11 +187,12 @@ pub(crate) async fn invoke(
     package: &Package,
     entrypoint: &str,
     operation: ene_plugin::Operation,
+    services: Arc<dyn Services>,
     cancel: &CancellationToken,
 ) -> Result<(Value, Vec<Event>)> {
     let mut instance = Instance::load(package.clone(), entrypoint.to_owned(), cancel).await?;
     let (send, mut events) = mpsc::channel(16);
-    let call = instance.invoke(operation, Arc::new(DenyServices), send, cancel);
+    let call = instance.invoke(operation, services, send, cancel);
     let receive = async {
         let mut values = Vec::new();
         while let Some(event) = events.recv().await {

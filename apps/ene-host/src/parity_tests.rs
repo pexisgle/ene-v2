@@ -404,14 +404,22 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
                     ..Default::default()
                 })
                 .await?;
+            assert_eq!(
+                old_hits.items.len(),
+                1,
+                "explicit search must still surface superseded memories"
+            );
+            assert_eq!(old_hits.items[0].id, old.id);
+            assert_eq!(old_hits.items[0].superseded_by, updated.id);
+            let recalled = actor.recall("ene", "メロンソーダ").await?;
             assert!(
-                old_hits.items.is_empty(),
-                "superseded memory must not appear in search results"
+                recalled.iter().all(|item| item.id != old.id),
+                "auto recall must exclude superseded memories"
             );
             let new_hits = actor
                 .search_memories(w::MemoryQuery {
                     companion_id: "ene".into(),
-                    query: "苺ミルク".into(),
+                    query: "苺ミルクは好き？".into(),
                     limit: 10,
                     ..Default::default()
                 })

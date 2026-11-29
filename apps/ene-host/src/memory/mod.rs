@@ -2,13 +2,19 @@ use crate::{
     actor::{Actor, id, now},
     configuration::save,
     error::{conflict, invalid, missing},
+    model::{Model, Models},
     store,
 };
 use anyhow::Result;
-use ene_core::mind::{Fact, Reflection, Summary, recall_rank, recall_score};
-use ene_rpc::{self as w, memory_change::Operation};
-use sqlx::{FromRow, SqliteConnection};
-use std::collections::HashMap;
+use ene_core::mind::{Summary, recall_rank, recall_score};
+use ene_rpc::{self as w, memory_change::Operation, model_selection::Role};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use std::{collections::HashMap, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+mod reflection;
+
+pub(crate) use reflection::{ReflectionProgress, memories as reflection_memories};
 
 #[derive(Clone, FromRow)]
 pub(crate) struct MemoryRow {
@@ -39,35 +45,108 @@ impl From<MemoryRow> for w::Memory {
     }
 }
 
+/// Characters that end a token. They are all ASCII or full-width punctuation,
+/// so no word boundary is lost when a query mixes Japanese and Latin text.
+const SEPARATORS: [char; 28] = [
+    ',', '.', '、', '。', '!', '?', '！', '？', ':', ';', '「', '」', '(', ')', '（', '）', '[',
+    ']', '【', '】', '・', '…', '/', '\\', '"', '\'', '“', '”',
+];
+
+const TERM_LIMIT: usize = 16;
+
+/// Characters of pinned memory a single recall may carry. Counting characters
+/// rather than UTF-8 bytes keeps a Japanese fact from costing three times the
+/// budget of the same fact in Latin script.
+const PINNED_CHARS: usize = 3000;
+
+/// How often the host embeds memories the current model has not seen yet.
+const BACKFILL_INTERVAL: Duration = Duration::from_secs(30);
+
+fn wide(character: char) -> bool {
+    let code = u32::from(character);
+    (0x3000..=0x30FF).contains(&code)
+        || (0x3400..=0x4DBF).contains(&code)
+        || (0x4E00..=0x9FFF).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFF00..=0xFFEF).contains(&code)
+}
+
+fn quoted(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+/// Terms for the `trigram` FTS5 index. ASCII words stay whole, while CJK runs
+/// become overlapping three-character windows: a spaced query such as
+/// `苺ミルクは好き` then still matches a stored `苺ミルクが好き` through `ミルク`,
+/// where a single phrase would fail on the differing particle.
+fn fts_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for token in
+        query.split(|character: char| character.is_whitespace() || SEPARATORS.contains(&character))
+    {
+        if terms.len() >= TERM_LIMIT {
+            break;
+        }
+        if token.chars().count() < 3 {
+            continue;
+        }
+        if token.chars().any(wide) {
+            let characters: Vec<char> = token.chars().collect();
+            for window in characters.windows(3) {
+                if terms.len() < TERM_LIMIT {
+                    terms.push(quoted(&window.iter().collect::<String>()));
+                }
+            }
+        } else {
+            terms.push(quoted(token));
+        }
+    }
+    terms
+}
+
 async fn search(
     db: &mut SqliteConnection,
     companion: &str,
     query: &str,
     minimum: u8,
     limit: u32,
+    include_superseded: bool,
 ) -> Result<Vec<MemoryRow>> {
     let query = query.trim();
-    let words: Vec<_> = query
-        .split_whitespace()
-        .filter(|word| word.chars().count() >= 3)
-        .take(12)
-        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
-        .collect();
-    if !words.is_empty() {
-        return Ok(sqlx::query_as(
+    let terms = fts_terms(query);
+    if !terms.is_empty() {
+        // `?` binds `include_superseded`: corrected memories stay reachable for
+        // explicit search while automatic recall only sees current ones.
+        let rows: Vec<MemoryRow> = sqlx::query_as(
             "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid
-             WHERE memory_fts MATCH ? AND (m.companion_id=? OR m.shared=1) AND m.importance>=? AND m.superseded_by IS NULL
+             WHERE memory_fts MATCH ? AND (m.companion_id=? OR m.shared=1) AND m.importance>=? AND (m.superseded_by IS NULL OR ?)
              ORDER BY rank,m.id LIMIT ?",
         )
-        .bind(words.join(" OR ")).bind(companion).bind(minimum).bind(limit)
-        .fetch_all(db).await?);
+        .bind(terms.join(" OR ")).bind(companion).bind(minimum).bind(include_superseded).bind(limit)
+        .fetch_all(&mut *db).await?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
     }
     Ok(sqlx::query_as(
-        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance>=? AND superseded_by IS NULL
-         AND instr(lower(text), lower(?))>0 ORDER BY importance DESC,last_used DESC,id LIMIT ?",
+        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (m.companion_id=? OR m.shared=1) AND m.importance>=? AND (m.superseded_by IS NULL OR ?)
+         AND instr(lower(m.text), lower(?))>0 ORDER BY m.importance DESC,m.last_used DESC,m.id LIMIT ?",
     )
-    .bind(companion).bind(minimum).bind(query).bind(limit)
+    .bind(companion).bind(minimum).bind(include_superseded).bind(query).bind(limit)
     .fetch_all(db).await?)
+}
+
+/// Keeps pinned memories in recency order while their characters fit the budget.
+fn pinned_within(rows: impl IntoIterator<Item = MemoryRow>) -> HashMap<String, MemoryRow> {
+    let mut remaining = PINNED_CHARS;
+    let mut selected = HashMap::new();
+    for row in rows {
+        if let Some(left) = remaining.checked_sub(row.text.chars().count()) {
+            remaining = left;
+            selected.insert(row.id.clone(), row);
+        }
+    }
+    selected
 }
 
 pub(crate) trait MemoryCommands {
@@ -116,17 +195,37 @@ impl MemoryCommands for Actor {
 
     async fn search_memories(&self, request: w::MemoryQuery) -> Result<w::Memories> {
         self.companion(&request.companion_id).await?;
-        let mut db = self.db.acquire().await?;
-        let rows = search(
-            &mut db,
-            &request.companion_id,
-            &request.query,
-            0,
-            request.limit.clamp(1, 100),
-        )
-        .await?;
+        let query = request.query.trim().to_owned();
+        let limit = request.limit.clamp(1, 100);
+        let lexical = {
+            let mut db = self.db.acquire().await?;
+            search(&mut db, &request.companion_id, &query, 0, limit, true).await?
+        };
+        // Each hit carries the `last_used` its fused relevance decays from.
+        let lexical: Vec<(w::Memory, i64)> = lexical
+            .into_iter()
+            .map(|row| {
+                let last_used = row.last_used;
+                (row.into(), last_used)
+            })
+            .collect();
+        let items = match embedding_model(&self.models, &self.db, &request.companion_id).await {
+            Some(model) => {
+                let hybrid = crate::vectors::Hybrid {
+                    companion: &request.companion_id,
+                    question: &query,
+                    lexical,
+                    limit: usize::try_from(limit).unwrap_or(usize::MAX),
+                };
+                self.models
+                    .vectors
+                    .search_hybrid(&self.db, &model, hybrid, &self.host.shutdown.child_token())
+                    .await
+            }
+            None => lexical.into_iter().map(|(memory, _)| memory).collect(),
+        };
         Ok(w::Memories {
-            items: rows.into_iter().map(Into::into).collect(),
+            items,
             ..Default::default()
         })
     }
@@ -137,15 +236,8 @@ impl MemoryCommands for Actor {
             "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10 AND superseded_by IS NULL
              ORDER BY max(last_used,updated_at) DESC,id LIMIT 64",
         ).bind(companion).fetch_all(&mut *db).await?;
-        let mut remaining = 2000usize;
-        let mut selected = HashMap::new();
-        for row in pinned {
-            if let Some(left) = remaining.checked_sub(row.text.len()) {
-                remaining = left;
-                selected.insert(row.id.clone(), row);
-            }
-        }
-        let lexical = search(&mut db, companion, query, 2, 50).await?;
+        let selected = pinned_within(pinned);
+        let lexical = search(&mut db, companion, query, 2, 50, false).await?;
         let keys: Vec<_> = lexical.iter().map(|row| &row.id).collect();
         let ranks = recall_rank([keys, Vec::new()]);
         let time = now();
@@ -230,45 +322,7 @@ impl MemoryCommands for Actor {
         companion: &str,
         progress: ReflectionProgress,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
-        let current: w::Mind = store::get(&mut tx, "mind", companion)
-            .await?
-            .unwrap_or_default();
-        if current.revision != progress.mind_revision {
-            return Err(conflict("mind changed during reflection"));
-        }
-        let reflection = progress.reflection;
-        if reflection.summary.trim().is_empty() || reflection.summary.len() > 8000 {
-            return Err(invalid("invalid summary"));
-        }
-        let state = reflection.mind;
-        let mind = w::Mind {
-            revision: current.revision + 1,
-            emotion: state.emotion,
-            relationship: state.relationship,
-            tendencies: state.tendencies,
-            interests: state.interests,
-            observed_at: now(),
-            ..Default::default()
-        };
-        store::put(&mut tx, "mind", companion, current.revision, &mind).await?;
-        for fact in reflection.facts.into_iter().take(30) {
-            add_reflected_fact(&mut tx, companion, fact, &progress.provenance).await?;
-        }
-        for key in reflection.cited_memories {
-            if let Some(&revision) = progress.visible.get(&key) {
-                sqlx::query("UPDATE memories SET last_used=unixepoch() WHERE id=? AND revision=? AND importance>=2 AND (companion_id=? OR shared=1)")
-                    .bind(&key).bind(revision).bind(companion).execute(&mut *tx).await?;
-            }
-        }
-        let through = i64::try_from(progress.through)?;
-        sqlx::query(
-            "INSERT INTO reflection_checkpoints VALUES(?,?,?)
-             ON CONFLICT(companion_id) DO UPDATE SET through=excluded.through,summary=excluded.summary
-             WHERE excluded.through > reflection_checkpoints.through",
-        ).bind(companion).bind(through).bind(&reflection.summary).execute(&mut *tx).await?;
-        tx.commit().await?;
-        self.restore_summary(companion).await
+        reflection::commit(self, companion, progress).await
     }
 
     async fn restore_summary(&mut self, companion: &str) -> Result<()> {
@@ -295,12 +349,67 @@ impl MemoryCommands for Actor {
     }
 }
 
-pub(crate) struct ReflectionProgress {
-    pub through: u64,
-    pub mind_revision: i64,
-    pub reflection: Reflection,
-    pub visible: HashMap<String, i64>,
-    pub provenance: String,
+/// The embedding model a companion's recall and search use, when the operator
+/// assigned one. `None` keeps every path lexical.
+async fn embedding_model(models: &Models, db: &SqlitePool, companion: &str) -> Option<Model> {
+    let mut read = db.acquire().await.ok()?;
+    let companion: w::Companion = store::get(&mut read, "companion", companion).await.ok()??;
+    let selection = companion
+        .models
+        .into_iter()
+        .find(|selection| selection.role == Role::Embedding)?;
+    let connection: w::Connection = store::get(&mut read, "connection", &selection.connection_id)
+        .await
+        .ok()??;
+    drop(read);
+    if !connection.enabled {
+        return None;
+    }
+    models.model(selection, connection).await.ok()
+}
+
+/// Embeds what the companions' embedding models have not seen yet. The loop is
+/// bounded per cycle so it never competes with the dialogue path, and it stops
+/// with the host.
+pub(crate) async fn backfill(models: Models, db: SqlitePool, shutdown: CancellationToken) {
+    let mut timer = tokio::time::interval(BACKFILL_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            _ = timer.tick() => {}
+        }
+        if let Err(error) = backfill_cycle(&models, &db, &shutdown).await {
+            tracing::debug!(%error, "embedding backfill stopped early");
+        }
+    }
+}
+
+async fn backfill_cycle(
+    models: &Models,
+    db: &SqlitePool,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let companions: Vec<w::Companion> = {
+        let mut read = db.acquire().await?;
+        store::list(&mut read, "companion").await?
+    };
+    for companion in companions {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let Some(model) = embedding_model(models, db, &companion.id).await else {
+            continue;
+        };
+        let stored = models
+            .vectors
+            .backfill_once(db, &model, &companion.id, shutdown)
+            .await?;
+        if stored > 0 {
+            tracing::debug!(companion = %companion.id, stored, "embeddings stored");
+        }
+    }
+    Ok(())
 }
 
 fn validate_fact(text: &str, importance: u32) -> Result<()> {
@@ -316,38 +425,6 @@ async fn insert(db: &mut SqliteConnection, memory: &w::Memory) -> Result<()> {
     sqlx::query("INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used) VALUES(?,?,?,?,?,?,?,unixepoch(),unixepoch())")
         .bind(&memory.id).bind(&memory.companion_id).bind(memory.shared).bind(memory.revision)
         .bind(&memory.text).bind(memory.importance).bind(&memory.provenance).execute(db).await?;
-    Ok(())
-}
-
-async fn add_reflected_fact(
-    db: &mut SqliteConnection,
-    companion: &str,
-    fact: Fact,
-    provenance: &str,
-) -> Result<()> {
-    let text = fact.text.trim();
-    if validate_fact(text, fact.importance.into()).is_err() || fact.importance < 2 {
-        return Ok(());
-    }
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM memories WHERE (companion_id=? OR shared=1) AND lower(trim(text))=lower(?))",
-    ).bind(companion).bind(text).fetch_one(&mut *db).await?;
-    if !exists {
-        insert(
-            db,
-            &w::Memory {
-                id: id(),
-                companion_id: companion.into(),
-                shared: fact.shared,
-                revision: 1,
-                text: text.into(),
-                importance: fact.importance.into(),
-                provenance: provenance.into(),
-                ..Default::default()
-            },
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -406,4 +483,43 @@ async fn change(
     sqlx::query("UPDATE memories SET importance=?,shared=?,companion_id=?,revision=?,updated_at=unixepoch(),last_used=unixepoch() WHERE id=?")
         .bind(old.importance).bind(old.shared).bind(&old.companion_id).bind(old.revision).bind(&old.id).execute(db).await?;
     Ok(old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pinned(id: &str, text: String) -> MemoryRow {
+        MemoryRow {
+            id: id.into(),
+            companion_id: "ene".into(),
+            revision: 1,
+            shared: false,
+            text,
+            importance: 10,
+            provenance: String::new(),
+            superseded_by: None,
+            last_used: 0,
+        }
+    }
+
+    #[test]
+    fn pinned_memories_are_budgeted_by_characters() {
+        let rows: Vec<MemoryRow> = (0..4)
+            .map(|index| pinned(&format!("m{index}"), "あ".repeat(1000)))
+            .collect();
+        let selected = pinned_within(rows);
+        assert_eq!(selected.len(), 3);
+        assert!(selected.contains_key("m2"));
+        assert!(!selected.contains_key("m3"));
+    }
+
+    #[test]
+    fn a_latin_fact_costs_the_same_budget_per_character() {
+        let rows = [
+            pinned("ascii", "a".repeat(2000)),
+            pinned("japanese", "あ".repeat(1000)),
+        ];
+        assert_eq!(pinned_within(rows).len(), 2);
+    }
 }

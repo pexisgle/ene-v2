@@ -70,7 +70,7 @@ impl ScheduleCommands for Actor {
                 };
                 let due = match cron {
                     Some(cron) => next(cron, zone, now())?,
-                    None => text("at").parse::<jiff::Timestamp>()?.as_second(),
+                    None => parse_run_at(text("at"), zone)?,
                 };
                 if due <= now() || instruction.trim().is_empty() || instruction.len() > 8_000 {
                     return Err(invalid(
@@ -214,6 +214,32 @@ async fn acknowledge(db: &sqlx::SqlitePool, delivery: Delivery) -> Result<()> {
     Ok(())
 }
 
+/// Resolves a one-shot time given either as an offset instant or as a local date
+/// and time read in `zone`, so a companion can say "tomorrow at nine" without
+/// naming a UTC offset.
+fn parse_run_at(text: &str, zone: &str) -> Result<i64> {
+    let text = text.trim();
+    if let Ok(at) = text.parse::<jiff::Timestamp>() {
+        return Ok(at.as_second());
+    }
+    if !text.contains(['T', 't', ' ']) {
+        return Err(invalid(
+            "run_at must be an RFC 3339 time or a local date and time",
+        ));
+    }
+    let local: jiff::civil::DateTime = text
+        .parse()
+        .map_err(|_| invalid("run_at must be an RFC 3339 time or a local date and time"))?;
+    let zone = if zone.trim().is_empty() {
+        jiff::tz::TimeZone::system()
+    } else {
+        jiff::tz::TimeZone::get(zone)?
+    };
+    zone.to_zoned_datetime(local)
+        .map(|at| at.timestamp().as_second())
+        .map_err(|_| invalid("run_at is outside the supported range"))
+}
+
 fn next(cron: &str, zone: &str, now: i64) -> Result<i64> {
     let date = jiff::ZonedDateTime::new(
         jiff::Timestamp::from_second(now)?,
@@ -224,4 +250,29 @@ fn next(cron: &str, zone: &str, now: i64) -> Result<i64> {
         .find_next_occurrence(&date, false)?
         .timestamp()
         .as_second())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_time_without_an_offset_is_read_in_the_named_zone() -> Result<()> {
+        let local = parse_run_at("2099-06-01T09:00:00", "Asia/Tokyo")?;
+        let offset = parse_run_at("2099-06-01T09:00:00+09:00", "Asia/Tokyo")?;
+        assert_eq!(local, offset);
+        assert_eq!(
+            local,
+            "2099-06-01T00:00:00Z"
+                .parse::<jiff::Timestamp>()?
+                .as_second()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_date_without_a_time_is_rejected() {
+        assert!(parse_run_at("2099-06-01", "Asia/Tokyo").is_err());
+        assert!(parse_run_at("tomorrow at nine", "Asia/Tokyo").is_err());
+    }
 }

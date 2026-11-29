@@ -16,6 +16,29 @@ pub(crate) fn identifier(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// The store identity of a rule saved without a digest. Receiver, effect and
+/// pattern qualify it so rules differing only there do not overwrite each other,
+/// and the leading `op:<operation>[@<receiver>]` stays readable to `Rule::matches`.
+fn rule_identity(rule: &w::Rule) -> String {
+    let mut digest = format!("op:{}", rule.operation);
+    if !rule.receiver.is_empty() {
+        digest.push('@');
+        digest.push_str(&rule.receiver);
+    }
+    let mut qualifiers = Vec::new();
+    if !rule.effect.is_empty() {
+        qualifiers.push(format!("effect={}", rule.effect));
+    }
+    if !rule.pattern.is_empty() {
+        qualifiers.push(format!("pattern={}", rule.pattern));
+    }
+    if !qualifiers.is_empty() {
+        digest.push('#');
+        digest.push_str(&qualifiers.join(","));
+    }
+    digest
+}
+
 pub(crate) async fn save<T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static>(
     db: &SqlitePool,
     kind: &str,
@@ -277,13 +300,23 @@ impl ConfigurationCommands for Actor {
             return Err(invalid("valid rule operation pattern required"));
         }
         value.operation = operation;
-        if value.digest.trim().is_empty() {
-            value.digest = format!("op:{}", value.operation);
-        } else if value.digest.len() > 256 {
-            return Err(invalid("rule digest exceeds limit"));
+        value.pattern = value.pattern.trim().to_owned();
+        if value.pattern.len() > 256 {
+            return Err(invalid("rule pattern exceeds limit"));
         }
+        value.effect = value.effect.trim().to_ascii_lowercase();
+        if !value.effect.is_empty() && crate::approval::parse_effect(&value.effect).is_none() {
+            return Err(invalid("valid rule effect required"));
+        }
+        value.receiver = value.receiver.trim().to_owned();
         if value.receiver.len() > 256 {
             return Err(invalid("rule receiver exceeds limit"));
+        }
+        if value.digest.trim().is_empty() {
+            value.digest = rule_identity(&value);
+        }
+        if value.digest.len() > 256 {
+            return Err(invalid("rule digest exceeds limit"));
         }
         let mut db = self.db.acquire().await?;
         if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {

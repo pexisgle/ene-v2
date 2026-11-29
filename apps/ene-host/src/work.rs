@@ -1,6 +1,7 @@
 use crate::device::DeviceCommands as _;
 
 mod runner;
+mod tools;
 
 use runner::run_work;
 
@@ -64,7 +65,47 @@ pub(crate) trait WorkCommands {
     ) -> Result<()>;
     async fn stop_work(&mut self, request: w::StopRequest) -> Result<w::Empty>;
     async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()>;
+    async fn close_work(&mut self, request: w::StopRequest) -> Result<w::Empty>;
+    async fn close_session(&mut self, session: &str) -> Result<()>;
     fn tick_work(&mut self);
+}
+
+/// Records the device that owns a work session the first time it starts.
+fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&str>) {
+    if !session.device_id.is_empty() {
+        return;
+    }
+    session.device_id = match requested.trim() {
+        "" => active.unwrap_or_default().to_owned(),
+        requested => requested.to_owned(),
+    };
+}
+
+async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<()> {
+    let Some(mut work) = actor.work.remove(session) else {
+        return Ok(());
+    };
+    let mut db = actor.db.acquire().await?;
+    if let Some(active) = work.active.take() {
+        active.cancel.cancel();
+        actor
+            .approvals
+            .retain(|_, pending| pending.card.run_id != active.id);
+    }
+    for run in &mut work.session.runs {
+        if matches!(
+            run.outcome.as_known(),
+            Some(w::Outcome::Running | w::Outcome::Unspecified)
+        ) {
+            run.outcome = w::Outcome::Stopped.into();
+            run.report = "作業を中断しました。実行済みの変更は元に戻りません。".into();
+        }
+    }
+    work.session.closed |= closed;
+    store::put(&mut db, "work", session, work.revision, &work.session).await?;
+    actor.emit(Payload::Work(Box::new(work.session)));
+    actor.announce_snapshot().await?;
+    Ok(())
 }
 
 impl WorkCommands for Actor {
@@ -90,10 +131,11 @@ impl WorkCommands for Actor {
                 store::put(&mut db, "work", &id, revision, &session).await?;
                 revision += 1;
             }
-            if session
-                .runs
-                .iter()
-                .any(|run| run.outcome == w::Outcome::Unspecified)
+            if !session.closed
+                && session
+                    .runs
+                    .iter()
+                    .any(|run| run.outcome == w::Outcome::Unspecified)
             {
                 queued.push(id.clone());
                 self.work.insert(
@@ -153,6 +195,14 @@ impl WorkCommands for Actor {
         );
         if session.companion_id != companion.id {
             return Err(denied("work belongs to another companion"));
+        }
+        let active = self
+            .activations
+            .get(companion.id.as_str())
+            .map(|active| active.device_id.as_str());
+        bind_device(&mut session, &request.device_id, active);
+        if session.closed {
+            return Err(conflict("work session is closed"));
         }
         if session
             .runs
@@ -346,39 +396,57 @@ impl WorkCommands for Actor {
         if scope.is_some_and(|scope| scope != work.session.companion_id) {
             return Err(denied("work belongs to another companion"));
         }
-        let Some(mut work) = self.work.remove(session) else {
+        halt_session(self, session, false).await
+    }
+
+    async fn close_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
+        let mutation = store::key(request.mutation.as_option())?;
+        let hash = store::fingerprint(&("close_work", &request))?;
+        let mut db = self.db.acquire().await?;
+        if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
+            return Ok(saved);
+        }
+        self.close_session(&request.id).await?;
+        let reply = w::Empty::default();
+        store::acknowledge(&mut db, &mutation.request_key, &hash, &reply).await?;
+        Ok(reply)
+    }
+
+    async fn close_session(&mut self, session: &str) -> Result<()> {
+        if self.work.contains_key(session) {
+            return halt_session(self, session, true).await;
+        }
+        let mut db = self.db.acquire().await?;
+        let previous = sqlx::query_as::<_, (i64, sqlx::types::Json<w::WorkSession>)>(
+            "SELECT revision,body FROM records WHERE kind='work' AND id=?",
+        )
+        .bind(session)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((revision, body)) = previous else {
             return Ok(());
         };
-        let mut db = self.db.acquire().await?;
-        if let Some(active) = work.active.take() {
-            active.cancel.cancel();
-            self.approvals
-                .retain(|_, pending| pending.card.run_id != active.id);
+        let mut session_value = body.0;
+        if session_value.closed {
+            return Ok(());
         }
-        for run in &mut work.session.runs {
-            if matches!(
-                run.outcome.as_known(),
-                Some(w::Outcome::Running | w::Outcome::Unspecified)
-            ) {
-                run.outcome = w::Outcome::Stopped.into();
-                run.report = "作業を中断しました。実行済みの変更は元に戻りません。".into();
-            }
-        }
-        store::put(&mut db, "work", session, work.revision, &work.session).await?;
-        self.emit(Payload::Work(Box::new(work.session)));
+        session_value.closed = true;
+        store::put(&mut db, "work", session, revision, &session_value).await?;
+        drop(db);
+        self.emit(Payload::Work(Box::new(session_value)));
         self.announce_snapshot().await?;
         Ok(())
     }
 
     fn tick_work(&mut self) {
-        let mut reports = Vec::new();
+        let mut notices = Vec::new();
         for work in self.work.values_mut() {
             if work.active.is_some()
                 && !work.warned
                 && work.last_activity.elapsed() >= Duration::from_secs(120)
             {
                 work.warned = true;
-                reports.push((
+                notices.push((
                     work.session.companion_id.clone(),
                     format!(
                         "[Work status] Session {} has not reported progress for over 2 minutes.",
@@ -387,8 +455,106 @@ impl WorkCommands for Actor {
                 ));
             }
         }
-        for (companion, message) in reports {
-            self.report(companion, message);
+        for (companion, message) in notices {
+            self.notice(companion, message);
         }
+    }
+}
+
+impl Actor {
+    /// Marks a work run as active, which clears a pending stall warning.
+    pub(crate) fn touch_work(&mut self, run: &str) -> bool {
+        let Some(work) = self
+            .work
+            .values_mut()
+            .find(|work| work.active.as_ref().is_some_and(|active| active.id == run))
+        else {
+            return false;
+        };
+        work.last_activity = Instant::now();
+        work.warned = false;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ene_domain::CompanionId;
+
+    #[test]
+    fn the_work_agent_reaches_memories_and_mind_read_only() -> Result<()> {
+        let names: Vec<String> = tools::mind_tools()?
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(names.contains(&"mind_recall".to_owned()));
+        assert!(names.contains(&"mind_read".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_binds_the_requested_or_active_device_only_once() {
+        let mut session = w::WorkSession::default();
+        bind_device(&mut session, "  ", Some("device-active"));
+        assert_eq!(session.device_id, "device-active");
+
+        let mut requested = w::WorkSession::default();
+        bind_device(&mut requested, "device-asked", Some("device-active"));
+        assert_eq!(requested.device_id, "device-asked");
+        bind_device(&mut requested, "device-other", Some("device-active"));
+        assert_eq!(requested.device_id, "device-asked");
+    }
+
+    #[tokio::test]
+    async fn a_started_work_session_records_the_active_device() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("conversations"))?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                actor.activations.insert(
+                    CompanionId::try_from("ene".to_owned())?,
+                    w::Activation {
+                        device_id: "device-7".into(),
+                        companion_id: "ene".into(),
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        let receipt = host
+            .call(|actor| {
+                Box::pin(async move {
+                    actor
+                        .send_work(w::WorkInput {
+                            mutation: Some(w::Mutation {
+                                request_key: "work-1".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            companion_id: "ene".into(),
+                            instruction: "summarize the notes".into(),
+                            ..Default::default()
+                        })
+                        .await
+                })
+            })
+            .await?;
+        let session = host
+            .call(move |actor| {
+                Box::pin(async move {
+                    let mut db = actor.db.acquire().await?;
+                    store::get::<w::WorkSession>(&mut db, "work", &receipt.session_id).await
+                })
+            })
+            .await?
+            .context("work session missing")?;
+        assert_eq!(session.device_id, "device-7");
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
     }
 }
