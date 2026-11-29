@@ -53,8 +53,7 @@ jobs:
           # target, because a plugin only ever runs inside the Extism host.
           cargo clippy --profile ci --locked -p ene-plugin --examples --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --profile ci --locked -p ene-openrouter-wasm --target wasm32-unknown-unknown -- -D warnings
-          # The wire crate is shared with Wasm guests, so its no-std surface is a
-          # hard requirement rather than an accident of the host build.
+          # Wasm builds must expose the protobuf messages without native RPC transport.
           cargo check --profile ci --locked -p ene-rpc --target wasm32-unknown-unknown --all-features
 
       - uses: taiki-e/install-action@v2

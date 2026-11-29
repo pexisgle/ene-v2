@@ -11,18 +11,21 @@ client-tls = ["client", "connectrpc/client-tls", "dep:rustls-native-certs"]
 
 [dependencies]
 buffa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 connectrpc.workspace = true
 http = { workspace = true, optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
-serde.workspace = true
-serde_json.workspace = true
 url = { workspace = true, optional = true }
 
 [build-dependencies]
+buffa-build = "0.9"
 connectrpc-build = "0.9"
 
 [package.metadata.cargo-machete]
-ignored = ["buffa", "serde", "serde_json", "connectrpc-build"]
+ignored = ["buffa", "serde", "serde_json", "buffa-build", "connectrpc-build"]
 
 [lints]
 workspace = true
