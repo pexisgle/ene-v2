@@ -1,5 +1,5 @@
 ---
-name: ene-desktop
+name: ene-client
 description: Strawberry Milk Capsule desktop companion UI for GPUI
 world: grounded-milk
 colors:
@@ -116,15 +116,15 @@ components:
     padding: "16px"
 ---
 
-# Design System: ene-desktop
+# Design System: ene-client
 
 ## Overview
 
 **Creative North Star: "Strawberry Milk Capsule"**
 
-`ene-desktop` treats the desktop companion interface as a warm strawberry-milk cutout floating gently above arbitrary desktop wallpapers, paired with a calm, uncluttered three-chapter settings studio. Everyday voice and text turns, first-run onboarding, and safety approvals resolve inside an asymmetric transparent-window speech pod (`CompanionPod`) anchored at bottom-right with a single-line capsule composer and a detached controls menu button.
+`ene-client` treats the desktop companion interface as a warm strawberry-milk cutout floating gently above arbitrary desktop wallpapers, paired with a calm, uncluttered three-chapter settings studio. Everyday voice and text turns, first-run onboarding, and safety approvals resolve inside an asymmetric transparent-window speech pod (`CompanionPod`) anchored at bottom-right with a single-line capsule composer and a detached controls menu button.
 
-Complexity is strictly hidden behind progressive disclosure and clear standard Japanese labels: nested bordered cards, uppercase eyebrow kickers, Unicode glyph icons, raw diagnostic dumps, memory tables, and childish copy are explicitly rejected in favor of crisp vector SVG icons (`apps/ene-desktop/src/ui/icons.rs`), `>= 4.5:1` cocoa-and-plum contrast on pure milk surfaces, and single-line hairline rows in `SettingsStudio`.
+Complexity is strictly hidden behind progressive disclosure and clear standard Japanese labels: nested bordered cards, uppercase eyebrow kickers, Unicode glyph icons, raw diagnostic dumps, memory tables, and childish copy are explicitly rejected in favor of crisp vector SVG icons (`apps/ene-client/src/ui/icons.rs`), `>= 4.5:1` cocoa-and-plum contrast on pure milk surfaces, and single-line hairline rows in `SettingsStudio`.
 
 **Key Characteristics:**
 - Dual-window separation: frameless transparent `CompanionPod` (`444x218` mini / `444x540` expanded) for live dialogue and `SettingsStudio` (`780x580`) for infrequent configuration.
@@ -188,7 +188,7 @@ Two purpose-built GPUI windows separate high-frequency companionship from low-fr
 
 ## Elevation & Depth
 
-`ene-desktop` stays completely flat inside bounded settings chrome while reserving a single crisp cutout drop shadow strictly for the frameless transparent `CompanionPod` floating over desktop wallpapers.
+`ene-client` stays completely flat inside bounded settings chrome while reserving a single crisp cutout drop shadow strictly for the frameless transparent `CompanionPod` floating over desktop wallpapers.
 
 ### Shadow Vocabulary
 - **`float-cutout`** (`box-shadow: 0 4px 10px hsla(340, 45%, 14%, 0.16)`): Single ambient lift applied alongside a `2px` `#f09bb8` cutout stroke only to floating transparent-window islands (`CompanionPod` speech bubble, `12px` tail dot, composer capsule, `40px` orb buttons, and companion switcher popover).
@@ -237,7 +237,7 @@ Every surface balances soft circularity against anchored structure:
 ## Do's and Don'ts
 
 ### Do:
-- **Do** use only embedded vector SVG icons from `apps/ene-desktop/src/ui/icons.rs` (`Icon`) for every icon slot.
+- **Do** use only embedded vector SVG icons from `apps/ene-client/src/ui/icons.rs` (`Icon`) for every icon slot.
 - **Do** pair every color-coded badge or state indicator with an explicit standard Japanese state word (`接続中`, `未確認`, `接続エラー`, `許可`, `常に許可`, `拒否`).
 - **Do** isolate at most one expanded list row (`expanded_companion_id` / `expanded_connection_id`) at a time and separate details via a single `1px` `#f3c4d5` top hairline.
 - **Do** keep `float-cutout` shadow strictly on `CompanionPod` floating islands over the transparent `PopUp` window.

@@ -1,15 +1,17 @@
 [workspace]
 members = [
-    "apps/ene-avatar",
-    "apps/ene-desktop",
+    "apps/ene-client",
     "apps/ene-host",
+    "crates/ene-client-core",
     "crates/ene-core",
     "crates/ene-domain",
     "crates/ene-plugin",
     "crates/ene-plugin-runtime",
+    "crates/ene-overlay-shell",
     "crates/ene-platform-os",
     "crates/ene-rpc",
     "crates/ene-vrm",
+    "crates/ene-vrm-wgpu",
     "examples/plugins/openrouter-wasm",
 ]
 resolver = "3"
@@ -69,12 +71,14 @@ cap-std = "4.0.3"
 clap = { version = "4.6", features = ["derive", "env"] }
 connectrpc = { version = "0.9", default-features = false, features = ["json"] }
 croner = { version = "5", default-features = false, features = ["jiff"] }
+ene-client-core = { path = "crates/ene-client-core" }
 ene-core = { path = "crates/ene-core" }
 ene-domain = { path = "crates/ene-domain" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-plugin = { path = "crates/ene-plugin" }
 ene-plugin-runtime = { path = "crates/ene-plugin-runtime" }
 ene-rpc = { path = "crates/ene-rpc" }
+flume = { version = "0.12", default-features = false, features = ["async"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 globset = "0.4"
 gpui = { package = "gpui-kit", version = "0.11.0" }

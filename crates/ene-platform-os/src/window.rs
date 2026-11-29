@@ -172,3 +172,53 @@ unsafe extern "system" {
         cb_attribute: u32,
     ) -> i32;
 }
+
+impl PodWindow {
+    /// Positions the bubble beside the avatar head within the monitor work area.
+    pub fn anchor_near(self, [x, y]: [i32; 2]) {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            },
+        };
+
+        let mut rect = RECT::default();
+        // SAFETY: Windows validates the HWND and writes only the live RECT.
+        if unsafe { GetWindowRect(self.0, &mut rect) }.is_err() {
+            return;
+        }
+        // SAFETY: the desktop point is passed by value.
+        let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the monitor comes from Windows and the MONITORINFO buffer is initialized.
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return;
+        }
+        let area = info.rcWork;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let left = if x + 16 + width <= area.right {
+            x + 16
+        } else {
+            x - width - 16
+        };
+        let left = left.clamp(area.left, (area.right - width).max(area.left));
+        let top = (y - height + 48).clamp(area.top, (area.bottom - height).max(area.top));
+        // SAFETY: this only changes the position of the live pod window.
+        unsafe {
+            let _moved = SetWindowPos(
+                self.0,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}

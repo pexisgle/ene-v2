@@ -224,3 +224,46 @@ pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
 }
 
 pub mod input;
+
+/// Select the DirectComposition swapchain, which supports alpha blending.
+pub fn configure_avatar_swapchain() {
+    if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_some() {
+        return;
+    }
+    // SAFETY: std guarantees process environment mutation is thread-safe on Windows.
+    unsafe { std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual") };
+}
+
+/// Stops the overlay while the secure desktop is active or a fullscreen application covers it.
+pub fn avatar_obscured() -> bool {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+
+    if unlocked().is_err() {
+        return true;
+    }
+    // SAFETY: queries the foreground HWND from Windows.
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() || ensure_not_self_window(window).is_err() {
+        return false;
+    }
+    // SAFETY: requests the monitor for the foreground HWND returned by Windows.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the returned monitor and initialized info buffer are valid for this call.
+    if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: Windows validates the HWND and writes only the live RECT.
+    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+        return false;
+    }
+    let area = info.rcMonitor;
+    rect.left <= area.left
+        && rect.top <= area.top
+        && rect.right >= area.right
+        && rect.bottom >= area.bottom
+}

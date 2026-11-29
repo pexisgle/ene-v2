@@ -32,7 +32,7 @@
 //! ## 検証
 //!
 //! ```sh
-//! cargo test --locked -p ene-vrm -p ene-avatar
+//! cargo test --locked -p ene-vrm -p ene-vrm-wgpu
 //! cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 //! ```
 //!
@@ -54,7 +54,7 @@ mod runtime;
 mod schema;
 
 use bevy::{app::AnimationSystems, prelude::*, transform::TransformSystems};
-pub use expressions::ExpressionWeights;
+pub use expressions::{ExpressionWeights, FacialExpressions};
 pub use runtime::{GazeOverride, SpringJointProps, SpringRig, Vrm};
 pub use vrm_spec::vrmc_vrm_1_0::{HumanBoneName, Meta};
 

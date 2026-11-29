@@ -24,11 +24,11 @@ try {
     $metadataJson = cargo.exe metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE) { throw "cargo metadata failed ($LASTEXITCODE)." }
     $metadata = $metadataJson | ConvertFrom-Json
-    $version = ($metadata.packages | Where-Object name -eq 'ene-desktop').version
+    $version = ($metadata.packages | Where-Object name -eq 'ene-client').version
     $winTarget = 'x86_64-pc-windows-msvc'
     $buildDir = Join-Path $metadata.target_directory "$winTarget\release"
 
-    cargo.exe build --release --locked --target $winTarget -p ene-host -p ene-desktop -p ene-avatar
+    cargo.exe build --release --locked --target $winTarget -p ene-host -p ene-client
     if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)." }
 
     & $iscc "/DAppVersion=$version" "/DBuildDir=$buildDir" "/DCrtDir=$(Split-Path -Parent $crt)" "$PSScriptRoot\ene-windows.iss"

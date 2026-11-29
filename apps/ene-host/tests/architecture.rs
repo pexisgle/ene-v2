@@ -27,8 +27,8 @@
 //!
 //! - no `println!`/`eprintln!` in production: `clippy::print_stdout` and
 //!   `clippy::print_stderr`.
-//! - no `unsafe` in `apps/ene-desktop`: `#![forbid(unsafe_code)]` in its
-//!   `lib.rs` and `main.rs`.
+//! - no `unsafe` in `apps/ene-client`: `#![forbid(unsafe_code)]` in its
+//!   `main.rs`.
 //! - crate-dependency bans (`ene-rpc` must not be reached from a domain crate)
 //!   are `[[bans.deny]]` entries in `deny.toml`, which reads the resolved
 //!   dependency graph instead of scraping manifests.

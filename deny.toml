@@ -57,7 +57,7 @@ wildcards = "allow"
 # files would miss.
 [[bans.deny]]
 name = "ene-rpc"
-wrappers = ["ene-desktop", "ene-host"]
+wrappers = ["ene-client", "ene-host"]
 reason = "the wire protocol crate belongs to the transport and app layers only"
 
 [sources]

@@ -8,7 +8,7 @@ MinVersion=10.0
 PrivilegesRequired=lowest
 DefaultDirName={userpf}\ene
 DisableProgramGroupPage=yes
-UninstallDisplayIcon={app}\ene-desktop.exe
+UninstallDisplayIcon={app}\ene-client.exe
 OutputDir=..\..\target\installer
 OutputBaseFilename=ene-{#AppVersion}-windows-x64-setup
 WizardStyle=modern
@@ -20,15 +20,18 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Files]
-Source: "{#BuildDir}\ene-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\ene-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\ene-host.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\ene-avatar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\ENE.vrm"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\..\assets\vrma\*.vrma"; DestDir: "{app}\assets\vrma"; Flags: ignoreversion
 
+[InstallDelete]
+Type: files; Name: "{app}\ene-desktop.exe"
+Type: files; Name: "{app}\ene-avatar.exe"
+
 [Icons]
-Name: "{autoprograms}\ene"; Filename: "{app}\ene-desktop.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\ene"; Filename: "{app}\ene-client.exe"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\ene-desktop.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,ene}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ene-client.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,ene}"; Flags: nowait postinstall skipifsilent
