@@ -48,6 +48,7 @@ message Event {
 message Notice {
   string companion_id = 1;
   string text = 2;
+  MemoryChangeResult.Status memory_status = 3;
 }
 message SpeechCompleted {
   string companion_id = 1;
@@ -186,6 +187,15 @@ message MemoryChange {
     OPERATION_ERASE = 5;
   }
   Operation operation = 3;
+}
+message MemoryChangeResult {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_APPLIED = 1;
+    STATUS_ERASED = 2;
+  }
+  Status status = 1;
+  Memory memory = 2;
 }
 message SendRequest {
   Mutation mutation = 1;
@@ -602,7 +612,7 @@ service HostService {
   rpc GetMind(Id) returns (Mind);
   rpc PutMind(MindChange) returns (Mind);
   rpc SearchMemories(MemoryQuery) returns (Memories);
-  rpc ChangeMemory(MemoryChange) returns (Memory);
+  rpc ChangeMemory(MemoryChange) returns (MemoryChangeResult);
 }
 
 service ChatService {

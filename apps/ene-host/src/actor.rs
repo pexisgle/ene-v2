@@ -4,7 +4,7 @@ use crate::schedule::ScheduleCommands as _;
 use crate::work::WorkCommands as _;
 
 use crate::{
-    error::{ApiError, missing},
+    error::{ApiError, denied, missing},
     journal::Journal,
     model::Models,
     store,
@@ -55,6 +55,41 @@ impl Host {
         receive
             .await
             .context("actor stopped while handling the request")?
+    }
+
+    pub(crate) async fn search_memories(
+        &self,
+        request: w::MemoryQuery,
+        cancel: &CancellationToken,
+    ) -> Result<w::Memories> {
+        let search = async {
+            let companion = request.companion_id.clone();
+            let (db, models) = self
+                .call(move |actor| {
+                    Box::pin(async move {
+                        actor.companion(&companion).await?;
+                        Ok((actor.db.clone(), actor.models.clone()))
+                    })
+                })
+                .await?;
+            let items = crate::memory::search_memories(&db, &models, &request, cancel).await?;
+            self.call(move |actor| {
+                Box::pin(async move {
+                    let companion = &request.companion_id;
+                    actor.companion(companion).await?;
+                    Ok(w::Memories {
+                        items: actor.visible_memories(companion, items, true).await?,
+                        ..Default::default()
+                    })
+                })
+            })
+            .await
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(denied("memory search cancelled")),
+            result = search => result,
+        }
     }
 }
 
@@ -254,7 +289,6 @@ impl Actor {
         }
         for companion in companions {
             self.journal(&companion.id).await?;
-            self.restore_summary(&companion.id).await?;
         }
         self.restore_work().await
     }
@@ -265,6 +299,9 @@ impl Actor {
                 self.state
                     .join("conversations")
                     .join(format!("{companion}.jsonl")),
+                companion.to_owned(),
+                self.db.clone(),
+                self.host.shutdown.clone(),
             )
             .await?;
             self.journals.insert(companion.to_owned(), journal);

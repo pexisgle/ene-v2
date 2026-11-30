@@ -47,6 +47,7 @@ use voice::audio_worker;
 
 pub(crate) struct Network {
     pub discovery: PathBuf,
+    pub connection_override: bool,
     pub remote_config: PathBuf,
     pub local_host: Option<PathBuf>,
     pub assets: PathBuf,
@@ -223,9 +224,11 @@ impl Network {
             if self.stop.is_cancelled() {
                 break;
             }
-            if let Ok((clients, local_host)) =
-                Clients::connect(&self.discovery, &self.remote_config)
-            {
+            if let Ok((clients, local_host)) = Clients::connect(
+                &self.discovery,
+                &self.remote_config,
+                self.connection_override,
+            ) {
                 connection.send_replace(Some(clients.clone()));
                 let result = Box::pin(self.connected(clients, local_host, &mut state)).await;
                 connection.send_replace(None);
@@ -237,7 +240,7 @@ impl Network {
                 retry = Duration::from_millis(500);
             }
             if let Some(executable) = self.local_host.as_deref()
-                && !self.remote_config.is_file()
+                && (self.connection_override || !self.remote_config.is_file())
             {
                 local.ensure_running(executable, &self.discovery, &self.device.id);
             }

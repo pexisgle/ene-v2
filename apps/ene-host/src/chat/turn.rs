@@ -113,7 +113,7 @@ impl TurnRunner {
         let memories = self
             .host
             .call(move |actor| {
-                Box::pin(async move { actor.visible_memories(&companion, memories).await })
+                Box::pin(async move { actor.visible_memories(&companion, memories, false).await })
             })
             .await?;
         context.memories = memories;
@@ -165,7 +165,7 @@ async fn observe_reply(
                         .turns
                         .get(&dialogue.companion)
                         .is_some_and(|turn| turn.id == dialogue.turn)
-                        || (!cleared && !actor.claim(&dialogue))
+                        || (!cleared && !actor.claim(&dialogue).await)
                     {
                         return Ok((false, None));
                     }

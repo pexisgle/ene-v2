@@ -151,12 +151,9 @@ async fn list_tools(
 ) -> Result<Option<Vec<rmcp::model::Tool>>> {
     let listed = tokio::select! {
         () = cancel.cancelled() => anyhow::bail!("work cancelled"),
-        listed = tokio::time::timeout(Duration::from_secs(10), peer.service.list_all_tools()) => listed,
+        listed = peer.list_tools() => listed,
     };
-    Ok(match listed {
-        Ok(Ok(tools)) => Some(tools),
-        _ => None,
-    })
+    Ok(listed.ok())
 }
 
 /// The connection's tools, reconnecting once when the cached session turns out
@@ -330,20 +327,18 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
                 .and_then(Value::as_u64)
                 .and_then(|limit| u32::try_from(limit).ok())
                 .unwrap_or(10);
-            host.call(move |actor| {
-                Box::pin(async move {
-                    let memories = actor
-                        .search_memories(w::MemoryQuery {
-                            companion_id: companion,
-                            query,
-                            limit,
-                            ..Default::default()
-                        })
-                        .await?;
-                    Ok(serde_json::to_string(&memories)?)
-                })
-            })
-            .await
+            let memories = host
+                .search_memories(
+                    w::MemoryQuery {
+                        companion_id: companion,
+                        query,
+                        limit,
+                        ..Default::default()
+                    },
+                    &context.operation.cancel,
+                )
+                .await?;
+            Ok(serde_json::to_string(&memories)?)
         }
         "mind_read" => {
             let companion = context.operation.companion.clone();

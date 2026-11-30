@@ -184,7 +184,11 @@ fn apply_event(this: &mut Window, event: w::Event) {
         Some(Payload::Notice(note))
             if note.companion_id.is_empty() || note.companion_id == this.companion =>
         {
-            this.notice = note.text;
+            this.notice = if note.memory_status == w::memory_change_result::Status::Erased {
+                "この記憶は消去済みです。".into()
+            } else {
+                note.text
+            };
         }
         Some(Payload::Activation(active)) => {
             if active.companion_id == this.playback.companion && active.device_id != this.local.id {

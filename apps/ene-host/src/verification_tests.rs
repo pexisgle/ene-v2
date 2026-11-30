@@ -31,6 +31,11 @@ fn mutation(
     .into()
 }
 
+fn applied_memory(result: w::MemoryChangeResult) -> w::Memory {
+    assert_eq!(result.status, w::memory_change_result::Status::Applied);
+    result.memory.into_option().expect("applied memory")
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires an unlocked, isolated Linux Secret Service"]
@@ -138,6 +143,7 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
             )
         })
         .await?;
+    let memory = applied_memory(memory);
     let forgotten = host
         .call(move |actor| {
             Box::pin(actor.change_memory(w::MemoryChange {
@@ -148,23 +154,11 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
             }))
         })
         .await?;
-    let (implicit, explicit) = host
-        .call(|actor| {
-            Box::pin(async {
-                Ok((
-                    actor.recall("ene", "alpine").await?,
-                    actor
-                        .search_memories(w::MemoryQuery {
-                            companion_id: "ene".into(),
-                            query: "alpine".into(),
-                            limit: 10,
-                            ..Default::default()
-                        })
-                        .await?,
-                ))
-            })
-        })
+    let forgotten = applied_memory(forgotten);
+    let implicit = host
+        .call(|actor| Box::pin(actor.recall("ene", "alpine")))
         .await?;
+    let explicit = search(&host, "alpine").await?;
     assert_eq!(implicit, [] as [ene_rpc::Memory; 0]);
     assert_eq!(explicit.items.len(), 1);
     host.call(move |actor| {
@@ -176,17 +170,72 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
         }))
     })
     .await?;
-    let explicit = host
-        .call(|actor| {
-            Box::pin(actor.search_memories(w::MemoryQuery {
-                companion_id: "ene".into(),
-                query: "alpine".into(),
-                limit: 10,
-                ..Default::default()
-            }))
-        })
-        .await?;
+    let explicit = search(&host, "alpine").await?;
     assert_eq!(explicit.items, [] as [ene_rpc::Memory; 0]);
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result<()> {
+    use w::memory_change::Operation;
+    use w::memory_change_result::Status;
+
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let remember = w::MemoryChange {
+        mutation: mutation("remember-erased", 0),
+        operation: Operation::Remember.into(),
+        memory: Some(w::Memory {
+            companion_id: "ene".into(),
+            text: "A private detail about wildflowers".into(),
+            importance: 6,
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    host.call({
+        let request = remember.clone();
+        move |actor| {
+            Box::pin(async move {
+                let memory = applied_memory(actor.change_memory(request).await?);
+                let erased = actor
+                    .change_memory(w::MemoryChange {
+                        mutation: mutation("erase-remembered", memory.revision),
+                        operation: Operation::Erase.into(),
+                        memory: Some(memory).into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                assert_eq!(erased.status, Status::Erased);
+                assert!(erased.memory.as_option().is_none());
+                Ok(())
+            })
+        }
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    let (host, running) = start(root.path()).await?;
+    host.call(move |actor| Box::pin(async move {
+        let stored = sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
+            "SELECT erased,fingerprint,response FROM receipts WHERE key='remember-erased'",
+        ).fetch_one(&actor.db).await?;
+        assert_eq!(stored, (true, None, None));
+        let mut events = actor.events.subscribe();
+        let replay = actor.change_memory(remember).await?;
+        assert_eq!(replay.status, Status::Erased);
+        assert!(replay.memory.as_option().is_none());
+        assert!(matches!(
+            events.try_recv()?.payload,
+            Some(Payload::Notice(note)) if note.memory_status == Status::Erased && note.text.is_empty()
+        ));
+        Ok(())
+    })).await?;
+    assert!(search(&host, "wildflowers").await?.items.is_empty());
     host.shutdown.cancel();
     running.await?;
     Ok(())
@@ -260,6 +309,53 @@ async fn approval_cannot_be_consumed_with_a_different_digest() -> Result<()> {
     host.call(move |actor| Box::pin(actor.answer(request)))
         .await?;
     assert_eq!(confirmation.await??, digest);
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapshot() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| Box::pin(async {
+        let generation = seed_dialogue_activation(actor).await?;
+        let cancel = actor.host.shutdown.child_token();
+        actor.turns.insert("ene".into(), crate::actor::Turn {
+            id: "dialogue".into(),
+            cancel: cancel.clone(),
+        });
+        let action = Action::new(Target {
+            receiver: "fixture-desktop".into(),
+            revision: "fixture".into(),
+            operation: "body.plugin.fixture".into(),
+            effect: Effect::Execute,
+            device: Some(("fixture-desktop".into(), generation)),
+        }, Default::default())?;
+        let (pending, _) = actor.approval_stage(Operation {
+            companion: "ene".into(),
+            run: "dialogue".into(),
+            brief: "play a gesture".into(),
+            cancel: cancel.clone(),
+        }, action, 0, false).await?;
+        assert_eq!(actor.snapshot().await?.approvals.len(), 1);
+        let mut events = actor.events.subscribe();
+        actor.stop_chat(w::StopRequest {
+            id: "ene".into(),
+            mutation: mutation("stop-dialogue", 0),
+            ..Default::default()
+        }).await?;
+        assert!(cancel.is_cancelled());
+        assert!(actor.approvals.is_empty());
+        assert!(matches!(
+            pending.expect("approval receiver").try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event.payload, Some(Payload::Snapshot(snapshot)) if snapshot.approvals.is_empty())
+        }));
+        Ok(())
+    })).await?;
     host.shutdown.cancel();
     running.await?;
     Ok(())
@@ -535,6 +631,108 @@ fn query(companion_id: &str, text: &str) -> w::MemoryQuery {
     }
 }
 
+async fn search(host: &Host, text: &str) -> Result<w::Memories> {
+    host.search_memories(query("ene", text), &host.shutdown)
+        .await
+}
+
+#[tokio::test]
+async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -> Result<()> {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider = Router::new()
+        .route(
+            "/v1/embeddings",
+            post({
+                let (started, release) = (started.clone(), release.clone());
+                move |Json(request): Json<serde_json::Value>| {
+                    let (started, release) = (started.clone(), release.clone());
+                    async move {
+                        if request["input"] == "pinned memory"
+                            || request["input"][0] == "pinned memory"
+                        {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(std::future::pending::<StatusCode>),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    let provider = tokio::spawn(async move { axum::serve(listener, provider).await });
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let receipt = host
+        .call(move |actor| {
+            Box::pin(async move {
+                seed_streamed_dialogue(actor, endpoint).await?;
+                let mut companion = actor.companion("ene").await?;
+                companion.models.push(w::ModelSelection {
+                    role: w::model_selection::Role::Embedding.into(),
+                    ..companion.models[0].clone()
+                });
+                actor
+                    .put_companion(w::CompanionChange {
+                        mutation: mutation("embedding-companion", companion.revision),
+                        companion: Some(companion).into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                actor
+                    .send_work(w::WorkInput {
+                        companion_id: "ene".into(),
+                        instruction: "summarize the notes".into(),
+                        mutation: mutation("start-work", 0),
+                        ..Default::default()
+                    })
+                    .await
+            })
+        })
+        .await?;
+    let search = tokio::spawn({
+        let host = host.clone();
+        async move { search(&host, "pinned memory").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), started.notified()).await?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        host.call(move |actor| {
+            Box::pin(async move {
+                actor
+                    .stop_work(w::StopRequest {
+                        id: receipt.session_id,
+                        mutation: mutation("emergency-stop", 0),
+                        ..Default::default()
+                    })
+                    .await?;
+                assert_eq!(
+                    actor.snapshot().await?.work[0].runs[0].outcome,
+                    w::Outcome::Stopped
+                );
+                Ok(())
+            })
+        }),
+    )
+    .await??;
+    assert!(!search.is_finished());
+    release.notify_one();
+    assert_eq!(search.await??.items.len(), 1);
+    host.shutdown.cancel();
+    running.await?;
+    provider.abort();
+    Ok(())
+}
+
 async fn seed_journal(actor: &mut Actor, companion_id: &str, count: usize) -> Result<()> {
     let journal = actor.journal(companion_id).await?;
     for index in 0..count {
@@ -555,10 +753,124 @@ async fn seed_journal(actor: &mut Actor, companion_id: &str, count: usize) -> Re
 }
 
 #[tokio::test]
+async fn history_pages_cross_the_resident_boundary_without_skipping_positions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| {
+        Box::pin(async {
+            seed_journal(actor, "ene", 150).await?;
+            actor
+                .journal("ene")
+                .await?
+                .append(ene_core::mind::Record::Summary(ene_core::mind::Summary {
+                    through: 130,
+                    text: "summary".into(),
+                }))
+                .await?;
+            let mut before = 0;
+            for (limit, first, last, next) in [
+                (70, 81, 150, 81),
+                (30, 51, 80, 51),
+                (40, 11, 50, 11),
+                (40, 1, 10, 0),
+            ] {
+                let page = actor
+                    .history(w::HistoryRequest {
+                        companion_id: "ene".into(),
+                        before,
+                        limit,
+                        ..Default::default()
+                    })
+                    .await?;
+                assert_eq!(page.next_before, next);
+                let positions = page
+                    .messages
+                    .iter()
+                    .map(|message| message.position)
+                    .collect::<Vec<_>>();
+                assert_eq!(positions, (first..=last).collect::<Vec<_>>());
+                for message in page.messages {
+                    assert_eq!(message.text, format!("entry {}", message.position - 1));
+                }
+                before = next;
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_replays_a_request_key_older_than_the_resident_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let request = w::SendRequest {
+        companion_id: "ene".into(),
+        text: "old request".into(),
+        mutation: mutation("old-request-key", 0),
+        ..Default::default()
+    };
+    let receipt = host
+        .call({
+            let request = request.clone();
+            move |actor| {
+                Box::pin(async move {
+                    let receipt = actor.send(request).await?;
+                    seed_journal(actor, "ene", 130).await?;
+                    actor
+                        .journal("ene")
+                        .await?
+                        .append(ene_core::mind::Record::Summary(ene_core::mind::Summary {
+                            through: 130,
+                            text: "summary".into(),
+                        }))
+                        .await?;
+                    Ok(receipt)
+                })
+            }
+        })
+        .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    let (host, running) = start(root.path()).await?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            let journal = actor.journal("ene").await?;
+            assert!(matches!(
+                journal.messages(0..1).await?,
+                std::borrow::Cow::Owned(_)
+            ));
+            assert_eq!(actor.send(request.clone()).await?.id, receipt.id);
+            let error = actor
+                .send(w::SendRequest {
+                    text: "different request".into(),
+                    ..request
+                })
+                .await
+                .expect_err("the indexed key is already bound to the original request");
+            assert_eq!(
+                error.downcast_ref::<ApiError>().map(|error| error.0),
+                Some(ErrorCode::Aborted)
+            );
+            assert_eq!(actor.journal("ene").await?.len(), 131);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, actor) = start(root.path()).await?;
-    let (facts, summary, emotion, revision) = host
+    let (summary, emotion, revision) = host
         .call(|actor| {
             Box::pin(async move {
                 seed_journal(actor, "ene", 2).await?;
@@ -595,7 +907,6 @@ async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
                         },
                     )
                     .await?;
-                let facts = actor.search_memories(query("ene", "紅茶")).await?;
                 let summary = actor
                     .journal("ene")
                     .await?
@@ -603,11 +914,15 @@ async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
                     .as_ref()
                     .map(|summary| (summary.through, summary.text.clone()));
                 let mind = actor.mind("ene").await?;
-                Ok((facts.items.len(), summary, mind.emotion, mind.revision))
+                Ok((summary, mind.emotion, mind.revision))
             })
         })
         .await?;
-    assert_eq!(facts, 1, "the reflected fact still commits");
+    assert_eq!(
+        search(&host, "紅茶").await?.items.len(),
+        1,
+        "the reflected fact still commits"
+    );
     assert_eq!(summary, Some((2, "Talked about tea.".to_owned())));
     assert_eq!(emotion, "calm", "only the mind update is discarded");
     assert_eq!(revision, 1);
@@ -693,80 +1008,71 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
 async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, actor) = start(root.path()).await?;
-    let (forgotten, control, superseded) = host
-        .call(|actor| {
-            Box::pin(async move {
-                seed_journal(actor, "ene", 2).await?;
-                let remembered = actor
-                    .change_memory(w::MemoryChange {
-                        mutation: mutation("forgotten-remember", 0),
-                        operation: w::memory_change::Operation::Remember.into(),
-                        memory: Some(w::Memory {
-                            companion_id: "ene".into(),
-                            text: "利用者は紅茶が好き".into(),
-                            importance: 5,
-                            provenance: "user".into(),
-                            ..Default::default()
-                        })
-                        .into(),
+    host.call(|actor| {
+        Box::pin(async move {
+            seed_journal(actor, "ene", 2).await?;
+            let remembered = actor
+                .change_memory(w::MemoryChange {
+                    mutation: mutation("forgotten-remember", 0),
+                    operation: w::memory_change::Operation::Remember.into(),
+                    memory: Some(w::Memory {
+                        companion_id: "ene".into(),
+                        text: "利用者は紅茶が好き".into(),
+                        importance: 5,
+                        provenance: "user".into(),
                         ..Default::default()
                     })
-                    .await?;
-                let _forgotten = actor
-                    .change_memory(w::MemoryChange {
-                        mutation: mutation("forgotten-forget", remembered.revision),
-                        operation: w::memory_change::Operation::Forget.into(),
-                        memory: Some(remembered.clone()).into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                actor
-                    .commit_reflection(
-                        "ene",
-                        crate::memory::ReflectionProgress {
-                            through: 1,
-                            mind_revision: 0,
-                            reflection: reflection(
-                                "Tea talk.",
-                                vec![
-                                    // A paraphrase of the forgotten memory.
-                                    fact("利用者は紅茶が好きです", 6, None),
-                                    // Naming it as superseded must not revive it.
-                                    fact("全く違う事実", 4, Some(&remembered.id)),
-                                    // An unrelated fact still commits.
-                                    fact("新しい事実", 3, None),
-                                ],
-                                None,
-                            ),
-                            visible: std::collections::HashMap::new(),
-                            provenance: "conversation:1:1".into(),
-                        },
-                    )
-                    .await?;
-                let forgotten = actor
-                    .search_memories(query("ene", "利用者は紅茶が好き"))
-                    .await?;
-                let control = actor.search_memories(query("ene", "新しい事実")).await?;
-                let superseded = actor.search_memories(query("ene", "全く違う事実")).await?;
-                Ok((
-                    forgotten
-                        .items
-                        .into_iter()
-                        .map(|memory| (memory.text, memory.importance))
-                        .collect::<Vec<_>>(),
-                    control.items.len(),
-                    superseded.items.len(),
-                ))
-            })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let remembered = applied_memory(remembered);
+            let _forgotten = actor
+                .change_memory(w::MemoryChange {
+                    mutation: mutation("forgotten-forget", remembered.revision),
+                    operation: w::memory_change::Operation::Forget.into(),
+                    memory: Some(remembered.clone()).into(),
+                    ..Default::default()
+                })
+                .await?;
+            actor
+                .commit_reflection(
+                    "ene",
+                    crate::memory::ReflectionProgress {
+                        through: 1,
+                        mind_revision: 0,
+                        reflection: reflection(
+                            "Tea talk.",
+                            vec![
+                                // A paraphrase of the forgotten memory.
+                                fact("利用者は紅茶が好きです", 6, None),
+                                // Naming it as superseded must not revive it.
+                                fact("全く違う事実", 4, Some(&remembered.id)),
+                                // An unrelated fact still commits.
+                                fact("新しい事実", 3, None),
+                            ],
+                            None,
+                        ),
+                        visible: std::collections::HashMap::new(),
+                        provenance: "conversation:1:1".into(),
+                    },
+                )
+                .await
         })
-        .await?;
+    })
+    .await?;
     assert_eq!(
-        forgotten,
+        search(&host, "利用者は紅茶が好き")
+            .await?
+            .items
+            .into_iter()
+            .map(|memory| (memory.text, memory.importance))
+            .collect::<Vec<_>>(),
         vec![("利用者は紅茶が好き".to_owned(), 0)],
         "a forgotten memory keeps its importance and gains no paraphrase"
     );
-    assert_eq!(control, 1);
-    assert_eq!(superseded, 0);
+    assert_eq!(search(&host, "新しい事実").await?.items.len(), 1);
+    assert_eq!(search(&host, "全く違う事実").await?.items.len(), 0);
     host.shutdown.cancel();
     actor.await?;
     Ok(())
@@ -776,52 +1082,53 @@ async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
 async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, actor) = start(root.path()).await?;
-    let (old, new) = host
-        .call(|actor| {
-            Box::pin(async move {
-                seed_journal(actor, "ene", 2).await?;
-                let remembered = actor
-                    .change_memory(w::MemoryChange {
-                        mutation: mutation("correct-remember", 0),
-                        operation: w::memory_change::Operation::Remember.into(),
-                        memory: Some(w::Memory {
-                            companion_id: "ene".into(),
-                            text: "利用者は紅茶が好き".into(),
-                            importance: 7,
-                            provenance: "user".into(),
-                            ..Default::default()
-                        })
-                        .into(),
+    host.call(|actor| {
+        Box::pin(async move {
+            seed_journal(actor, "ene", 2).await?;
+            let remembered = actor
+                .change_memory(w::MemoryChange {
+                    mutation: mutation("correct-remember", 0),
+                    operation: w::memory_change::Operation::Remember.into(),
+                    memory: Some(w::Memory {
+                        companion_id: "ene".into(),
+                        text: "利用者は紅茶が好き".into(),
+                        importance: 7,
+                        provenance: "user".into(),
                         ..Default::default()
                     })
-                    .await?;
-                actor
-                    .commit_reflection(
-                        "ene",
-                        crate::memory::ReflectionProgress {
-                            through: 1,
-                            mind_revision: 0,
-                            reflection: reflection(
-                                "The user prefers green tea now.",
-                                vec![fact("利用者は緑茶が好き", 6, Some(&remembered.id))],
-                                None,
-                            ),
-                            visible: std::collections::HashMap::new(),
-                            provenance: "conversation:1:1".into(),
-                        },
-                    )
-                    .await?;
-                let current = actor.search_memories(query("ene", "緑茶")).await?;
-                let old = actor.search_memories(query("ene", "紅茶")).await?;
-                Ok((old.items, current.items))
-            })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let remembered = applied_memory(remembered);
+            actor
+                .commit_reflection(
+                    "ene",
+                    crate::memory::ReflectionProgress {
+                        through: 1,
+                        mind_revision: 0,
+                        reflection: reflection(
+                            "The user prefers green tea now.",
+                            vec![fact("利用者は緑茶が好き", 6, Some(&remembered.id))],
+                            None,
+                        ),
+                        visible: std::collections::HashMap::new(),
+                        provenance: "conversation:1:1".into(),
+                    },
+                )
+                .await
         })
-        .await?;
-    let new = new
+    })
+    .await?;
+    let new = search(&host, "緑茶")
+        .await?
+        .items
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no new memory"))?;
-    let old = old
+    let old = search(&host, "紅茶")
+        .await?
+        .items
         .into_iter()
         .find(|memory| memory.text == "利用者は紅茶が好き")
         .ok_or_else(|| anyhow::anyhow!("superseded memory missing"))?;

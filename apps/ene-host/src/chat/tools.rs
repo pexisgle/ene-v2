@@ -90,16 +90,30 @@ pub(super) async fn execute_tool(
     if name.as_str().starts_with("device_") {
         return super::capabilities::invoke(&host, &dialogue, name.as_str(), input).await;
     }
+    if name.as_str() == "memory" && arg(&input, "action") == "search" {
+        host.call({
+            let dialogue = dialogue.clone();
+            move |actor| Box::pin(async move { check_tool(actor, &dialogue, "memory").await })
+        })
+        .await?;
+        let memories = host
+            .search_memories(
+                w::MemoryQuery {
+                    companion_id: dialogue.companion.clone(),
+                    query: arg(&input, "text").into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                &dialogue.cancel,
+            )
+            .await?;
+        return Ok(serde_json::to_string(&memories)?);
+    }
     host.call(move |actor| Box::pin(async move { dispatch(actor, &dialogue, &name, &input).await }))
         .await
 }
 
-async fn dispatch(
-    actor: &mut Actor,
-    dialogue: &Dialogue,
-    name: &str,
-    input: &serde_json::Map<String, Value>,
-) -> Result<String> {
+async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, name: &str) -> Result<()> {
     if dialogue.cancel.is_cancelled()
         || !actor
             .turns
@@ -108,9 +122,19 @@ async fn dispatch(
     {
         return Err(invalid("dialogue turn is no longer active"));
     }
-    if matches!(name, "work" | "policy" | "schedule" | "memory") && !actor.claim(dialogue) {
+    if matches!(name, "work" | "policy" | "schedule" | "memory") && !actor.claim(dialogue).await {
         return Err(invalid("another companion owns this utterance"));
     }
+    Ok(())
+}
+
+async fn dispatch(
+    actor: &mut Actor,
+    dialogue: &Dialogue,
+    name: &str,
+    input: &serde_json::Map<String, Value>,
+) -> Result<String> {
+    check_tool(actor, dialogue, name).await?;
     match name {
         "work" if arg(input, "action") == "list" => list_work(actor, dialogue).await,
         "work" if arg(input, "action") == "stop" => stop_work(actor, dialogue, input).await,
@@ -212,18 +236,6 @@ async fn memory_tool(
     input: &serde_json::Map<String, Value>,
 ) -> Result<String> {
     let query = arg(input, "text");
-    if arg(input, "action") == "search" {
-        return Ok(serde_json::to_string(
-            &actor
-                .search_memories(w::MemoryQuery {
-                    companion_id: dialogue.companion.clone(),
-                    query: query.into(),
-                    limit: 10,
-                    ..Default::default()
-                })
-                .await?,
-        )?);
-    }
     let operation = memory_operation(arg(input, "action"))?;
     if dialogue.direct.is_none() {
         return Err(invalid("memory changes require user dialogue"));
@@ -244,21 +256,26 @@ async fn memory_tool(
             .unwrap_or(false),
         ..Default::default()
     };
-    Ok(serde_json::to_string(
-        &actor
-            .change_memory(w::MemoryChange {
-                operation: operation.into(),
-                memory: Some(memory).into(),
-                mutation: Some(w::Mutation {
-                    request_key: id(),
-                    revision: input.get("revision").and_then(Value::as_i64).unwrap_or(0),
-                    ..Default::default()
-                })
-                .into(),
+    let result = actor
+        .change_memory(w::MemoryChange {
+            operation: operation.into(),
+            memory: Some(memory).into(),
+            mutation: Some(w::Mutation {
+                request_key: id(),
+                revision: input.get("revision").and_then(Value::as_i64).unwrap_or(0),
                 ..Default::default()
             })
-            .await?,
-    )?)
+            .into(),
+            ..Default::default()
+        })
+        .await?;
+    match result.status.as_known() {
+        Some(w::memory_change_result::Status::Erased) => Ok(r#"{"status":"erased"}"#.into()),
+        Some(w::memory_change_result::Status::Applied) => {
+            Ok(serde_json::to_string(&result.memory)?)
+        }
+        _ => Err(invalid("unknown memory change status")),
+    }
 }
 
 #[cfg(test)]

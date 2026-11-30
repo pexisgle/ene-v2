@@ -94,14 +94,10 @@ impl w::SettingsService for Api {
         let cancel = self.0.shutdown.child_token();
         let _guard = cancel.clone().drop_guard();
         let mcp = Mcp::open(connection, &models, &cancel).await.map_err(rpc)?;
-        let tools = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            mcp.service.list_all_tools(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| ConnectError::unavailable("configured MCP unavailable"))?;
+        let tools = mcp
+            .list_tools()
+            .await
+            .map_err(|_| ConnectError::unavailable("configured MCP unavailable"))?;
         let mut ids: Vec<_> = tools
             .into_iter()
             .map(|tool| tool.name.into_owned())
@@ -182,8 +178,7 @@ async fn check(
         Some(w::ProviderKind::McpHttp | w::ProviderKind::McpStdio)
     ) {
         let mcp = Mcp::open(connection, models, cancel).await.map_err(rpc)?;
-        mcp.service
-            .list_all_tools()
+        mcp.list_tools()
             .await
             .map_err(|_| ConnectError::unavailable("configured MCP unavailable"))?;
     } else if connection.kind == w::ProviderKind::Search {

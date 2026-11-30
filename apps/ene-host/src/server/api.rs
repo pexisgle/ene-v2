@@ -134,15 +134,26 @@ impl w::HostService for Api {
     unary!(put_mind, w::MindChange, w::Mind, |actor, req| actor
         .put_mind(req)
         .await);
+    async fn search_memories(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::MemoryQuery>,
+    ) -> ServiceResult<w::Memories> {
+        let cancel = self.0.shutdown.child_token();
+        let _cancel = cancel.clone().drop_guard();
+        let memories = self
+            .0
+            .search_memories(request.to_owned_message(), &cancel)
+            .await
+            .map_err(rpc)?;
+        Response::ok(memories)
+    }
     unary!(
-        search_memories,
-        w::MemoryQuery,
-        w::Memories,
-        |actor, req| actor.search_memories(req).await
+        change_memory,
+        w::MemoryChange,
+        w::MemoryChangeResult,
+        |actor, req| actor.change_memory(req).await
     );
-    unary!(change_memory, w::MemoryChange, w::Memory, |actor, req| {
-        actor.change_memory(req).await
-    });
 
     async fn preview(
         &self,

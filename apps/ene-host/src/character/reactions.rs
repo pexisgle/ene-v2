@@ -155,7 +155,7 @@ mod tests {
             Box::pin(async move {
                 let companion = actor.companion("ene").await?;
                 let (stopped, cancel) = admit_character_event(actor, &companion);
-                actor.cancel_turn("ene");
+                actor.cancel_turn("ene").await;
                 assert!(cancel.is_cancelled());
                 let (before_switch, _) = admit_character_event(actor, &companion);
                 assert!(!accept_character_completion(actor, &stopped).await?);

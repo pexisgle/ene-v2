@@ -69,7 +69,7 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
                     .await?,
                 0
             );
-            assert_eq!(actor.journal("ene").await?.entries.len(), 1);
+            assert_eq!(actor.journal("ene").await?.len(), 1);
             Ok(())
         })
     })
@@ -365,71 +365,89 @@ async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -
 async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, running) = start(root.path()).await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let old = actor
-                .change_memory(w::MemoryChange {
-                    mutation: mutation("mem-old", 0),
-                    operation: w::memory_change::Operation::Remember.into(),
-                    memory: Some(w::Memory {
-                        companion_id: "ene".into(),
-                        text: "旧好物はメロンソーダ".into(),
-                        importance: 5,
+    let (old, updated) = host
+        .call(|actor| {
+            Box::pin(async move {
+                let old = actor
+                    .change_memory(w::MemoryChange {
+                        mutation: mutation("mem-old", 0),
+                        operation: w::memory_change::Operation::Remember.into(),
+                        memory: Some(w::Memory {
+                            companion_id: "ene".into(),
+                            text: "旧好物はメロンソーダ".into(),
+                            importance: 5,
+                            ..Default::default()
+                        })
+                        .into(),
                         ..Default::default()
                     })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            let updated = actor
-                .change_memory(w::MemoryChange {
-                    mutation: mutation("mem-new", old.revision),
-                    operation: w::memory_change::Operation::Correct.into(),
-                    memory: Some(w::Memory {
-                        id: old.id.clone(),
-                        companion_id: "ene".into(),
-                        text: "新しい好物は苺ミルク".into(),
-                        importance: 5,
+                    .await?;
+                let old = applied_memory(old);
+                let updated = actor
+                    .change_memory(w::MemoryChange {
+                        mutation: mutation("mem-new", old.revision),
+                        operation: w::memory_change::Operation::Correct.into(),
+                        memory: Some(w::Memory {
+                            id: old.id.clone(),
+                            companion_id: "ene".into(),
+                            text: "新しい好物は苺ミルク".into(),
+                            importance: 5,
+                            ..Default::default()
+                        })
+                        .into(),
                         ..Default::default()
                     })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            let old_hits = actor
-                .search_memories(w::MemoryQuery {
-                    companion_id: "ene".into(),
-                    query: "メロンソーダ".into(),
-                    limit: 10,
-                    ..Default::default()
-                })
-                .await?;
-            assert_eq!(
-                old_hits.items.len(),
-                1,
-                "explicit search must still surface superseded memories"
-            );
-            assert_eq!(old_hits.items[0].id, old.id);
-            assert_eq!(old_hits.items[0].superseded_by, updated.id);
-            let recalled = actor.recall("ene", "メロンソーダ").await?;
-            assert!(
-                recalled.iter().all(|item| item.id != old.id),
-                "auto recall must exclude superseded memories"
-            );
-            let new_hits = actor
-                .search_memories(w::MemoryQuery {
-                    companion_id: "ene".into(),
-                    query: "苺ミルクは好き？".into(),
-                    limit: 10,
-                    ..Default::default()
-                })
-                .await?;
-            assert_eq!(new_hits.items.len(), 1);
-            assert_eq!(new_hits.items[0].id, updated.id);
-            Ok(())
+                    .await?;
+                let updated = applied_memory(updated);
+                let recalled = actor.recall("ene", "メロンソーダ").await?;
+                assert!(
+                    recalled.iter().all(|item| item.id != old.id),
+                    "auto recall must exclude superseded memories"
+                );
+                Ok((old, updated))
+            })
         })
-    })
-    .await?;
+        .await?;
+    let old_hits = search(&host, "メロンソーダ").await?;
+    assert_eq!(
+        old_hits.items.len(),
+        1,
+        "explicit search must still surface superseded memories"
+    );
+    assert_eq!(old_hits.items[0].id, old.id);
+    assert_eq!(old_hits.items[0].superseded_by, updated.id);
+    let new_hits = search(&host, "苺ミルクは好き？").await?;
+    assert_eq!(new_hits.items.len(), 1);
+    assert_eq!(new_hits.items[0].id, updated.id);
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| Box::pin(async {
+        actor.turns.insert("busy".into(), crate::actor::Turn {
+            id: "dialogue".into(),
+            cancel: actor.host.shutdown.child_token(),
+        });
+        for index in 0..33 {
+            let id = format!("schedule-{index}");
+            let companion = if index < 32 { "busy" } else { "ene" };
+            sqlx::query("INSERT INTO schedules VALUES(?,?,'remind me',NULL,'UTC',?)")
+                .bind(&id).bind(companion).bind(index).execute(&actor.db).await?;
+            sqlx::query("INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at) VALUES(?,?,?,?)")
+                .bind(&id).bind(index).bind(&id).bind(index).execute(&actor.db).await?;
+        }
+        actor.tick_schedule().await?;
+        let attempted: Vec<String> = sqlx::query_scalar(
+            "SELECT schedule_id FROM schedule_deliveries WHERE attempts > 0",
+        ).fetch_all(&actor.db).await?;
+        assert_eq!(attempted, ["schedule-32"]);
+        Ok(())
+    })).await?;
     host.shutdown.cancel();
     running.await?;
     Ok(())

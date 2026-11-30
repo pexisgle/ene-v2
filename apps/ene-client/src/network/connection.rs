@@ -44,10 +44,16 @@ impl Clients {
             .into_owned())
     }
 
-    pub(super) fn connect(file: &Path, remote: &Path) -> Result<(Self, bool)> {
-        // An explicitly configured remote host wins over the local discovery
-        // file the managed host publishes.
-        let chosen = if remote.is_file() { remote } else { file };
+    pub(super) fn connect(
+        file: &Path,
+        remote: &Path,
+        connection_override: bool,
+    ) -> Result<(Self, bool)> {
+        let chosen = if !connection_override && remote.is_file() {
+            remote
+        } else {
+            file
+        };
         let HostTarget { endpoint, token } = serde_json::from_reader(open_verified(chosen)?)?;
         let local = endpoint.starts_with("http://");
         let (transport, config) = if local {
@@ -175,6 +181,48 @@ pub(super) async fn save_remote_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_connection_wins_for_one_launch_without_rewriting_saved_remote() -> Result<()>
+    {
+        use clap::Parser as _;
+        use private_fs::PrivateDir;
+
+        let root = tempfile::tempdir()?;
+        let explicit_dir = root.path().join("explicit");
+        PrivateDir::ensure(&explicit_dir)?.write_atomic_durable(
+            "connection.json",
+            &serde_json::to_vec(&HostTarget {
+                endpoint: "http://127.0.0.1:1234/rpc".into(),
+                token: "explicit-fixture".into(),
+            })?,
+        )?;
+        let explicit = explicit_dir.join("connection.json");
+        let args = crate::Args::try_parse_from([
+            std::ffi::OsStr::new("ene-client"),
+            std::ffi::OsStr::new("--connection"),
+            explicit.as_os_str(),
+        ])?;
+        let dirs = directories::ProjectDirs::from("", "", "ene").context("project directories")?;
+        let paths = crate::Paths::resolve(&args, &dirs)?;
+        let remote = remote_path(&root.path().join("desktop-v2.json"));
+        save_remote_host(
+            &remote,
+            Some(HostTarget {
+                endpoint: "https://ene.example.com/rpc".into(),
+                token: "saved-fixture".into(),
+            }),
+        )
+        .await?;
+        let before = std::fs::read(&remote)?;
+
+        let (_, local) = Clients::connect(&paths.discovery, &remote, args.connection.is_some())?;
+        assert!(local);
+        let (_, local) = Clients::connect(&paths.discovery, &remote, false)?;
+        assert!(!local);
+        assert_eq!(std::fs::read(&remote)?, before);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn remote_credentials_are_written_to_the_same_private_path_used_on_launch() -> Result<()>

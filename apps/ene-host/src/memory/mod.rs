@@ -1,17 +1,18 @@
 use crate::{
-    actor::{Actor, id, now},
+    actor::{Actor, now},
     configuration::save,
-    error::{conflict, invalid, missing},
+    error::invalid,
     model::{Model, Models},
     store,
 };
 use anyhow::Result;
-use ene_core::mind::{Summary, recall_rank, recall_score};
-use ene_rpc::{self as w, memory_change::Operation, model_selection::Role};
+use ene_core::mind::{recall_rank, recall_score};
+use ene_rpc::{self as w, model_selection::Role};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::{collections::HashMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+mod change;
 mod reflection;
 
 pub(crate) use reflection::{ReflectionProgress, memories as reflection_memories};
@@ -152,20 +153,19 @@ fn pinned_within(rows: impl IntoIterator<Item = MemoryRow>) -> HashMap<String, M
 pub(crate) trait MemoryCommands {
     async fn mind(&self, companion: &str) -> Result<w::Mind>;
     async fn put_mind(&mut self, request: w::MindChange) -> Result<w::Mind>;
-    async fn search_memories(&self, request: w::MemoryQuery) -> Result<w::Memories>;
     async fn recall(&self, companion: &str, query: &str) -> Result<Vec<w::Memory>>;
     async fn visible_memories(
         &self,
         companion: &str,
         candidates: Vec<w::Memory>,
+        include_inactive: bool,
     ) -> Result<Vec<w::Memory>>;
-    async fn change_memory(&mut self, request: w::MemoryChange) -> Result<w::Memory>;
+    async fn change_memory(&mut self, request: w::MemoryChange) -> Result<w::MemoryChangeResult>;
     async fn commit_reflection(
         &mut self,
         companion: &str,
         progress: ReflectionProgress,
     ) -> Result<()>;
-    async fn restore_summary(&mut self, companion: &str) -> Result<()>;
 }
 
 impl MemoryCommands for Actor {
@@ -191,43 +191,6 @@ impl MemoryCommands for Actor {
         mind.revision = key.revision + 1;
         mind.observed_at = now();
         save(&self.db, "mind", key, &request.companion_id, &hash, mind).await
-    }
-
-    async fn search_memories(&self, request: w::MemoryQuery) -> Result<w::Memories> {
-        self.companion(&request.companion_id).await?;
-        let query = request.query.trim().to_owned();
-        let limit = request.limit.clamp(1, 100);
-        let lexical = {
-            let mut db = self.db.acquire().await?;
-            search(&mut db, &request.companion_id, &query, 0, limit, true).await?
-        };
-        // Each hit carries the `last_used` its fused relevance decays from.
-        let lexical: Vec<(w::Memory, i64)> = lexical
-            .into_iter()
-            .map(|row| {
-                let last_used = row.last_used;
-                (row.into(), last_used)
-            })
-            .collect();
-        let items = match embedding_model(&self.models, &self.db, &request.companion_id).await {
-            Some(model) => {
-                let hybrid = crate::vectors::Hybrid {
-                    companion: &request.companion_id,
-                    question: &query,
-                    lexical,
-                    limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                };
-                self.models
-                    .vectors
-                    .search_hybrid(&self.db, &model, hybrid, &self.host.shutdown.child_token())
-                    .await
-            }
-            None => lexical.into_iter().map(|(memory, _)| memory).collect(),
-        };
-        Ok(w::Memories {
-            items,
-            ..Default::default()
-        })
     }
 
     async fn recall(&self, companion: &str, query: &str) -> Result<Vec<w::Memory>> {
@@ -262,59 +225,24 @@ impl MemoryCommands for Actor {
     async fn visible_memories(
         &self,
         companion: &str,
-        mut candidates: Vec<w::Memory>,
+        candidates: Vec<w::Memory>,
+        include_inactive: bool,
     ) -> Result<Vec<w::Memory>> {
+        let mut db = self.db.acquire().await?;
         let mut current = Vec::new();
-        for memory in candidates.drain(..) {
+        for memory in candidates {
             if sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM memories WHERE id=? AND revision=? AND importance>=2 AND superseded_by IS NULL AND (companion_id=? OR shared=1))",
-            ).bind(&memory.id).bind(memory.revision).bind(companion).fetch_one(&self.db).await? {
+                "SELECT EXISTS (SELECT 1 FROM memories WHERE id=? AND revision=?
+                 AND (companion_id=? OR shared=1) AND (? OR (importance>=2 AND superseded_by IS NULL)))",
+            ).bind(&memory.id).bind(memory.revision).bind(companion).bind(include_inactive).fetch_one(&mut *db).await? {
                 current.push(memory);
             }
         }
         Ok(current)
     }
 
-    async fn change_memory(&mut self, request: w::MemoryChange) -> Result<w::Memory> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("change_memory", &request))?;
-        let mut value = request
-            .memory
-            .into_option()
-            .ok_or_else(|| invalid("memory required"))?;
-        let operation = request
-            .operation
-            .as_known()
-            .ok_or_else(|| invalid("invalid memory operation"))?;
-        self.companion(&value.companion_id).await?;
-        let mut tx = self.db.begin().await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        if operation == Operation::Remember {
-            validate_fact(&value.text, value.importance)?;
-            value.id = id();
-            value.revision = 1;
-            insert(&mut tx, &value).await?;
-        } else {
-            let previous = sqlx::query_as::<_, MemoryRow>(
-                "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE id=? AND (companion_id=? OR shared=1)"
-            ).bind(&value.id).bind(&value.companion_id).fetch_optional(&mut *tx).await?
-                .ok_or_else(|| missing("memory not found"))?;
-            if previous.revision != key.revision {
-                return Err(conflict("memory changed"));
-            }
-            value = change(&mut tx, operation, previous.into(), &value).await?;
-        }
-        store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
-        tx.commit().await?;
-        self.models.vectors.evict(&value.id);
-        if operation == Operation::Erase {
-            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                .execute(&self.db)
-                .await?;
-        }
-        Ok(value)
+    async fn change_memory(&mut self, request: w::MemoryChange) -> Result<w::MemoryChangeResult> {
+        change::apply(self, request).await
     }
 
     async fn commit_reflection(
@@ -324,29 +252,42 @@ impl MemoryCommands for Actor {
     ) -> Result<()> {
         reflection::commit(self, companion, progress).await
     }
+}
 
-    async fn restore_summary(&mut self, companion: &str) -> Result<()> {
-        let checkpoint = sqlx::query_as::<_, (i64, String)>(
-            "SELECT through,summary FROM reflection_checkpoints WHERE companion_id=?",
-        )
-        .bind(companion)
-        .fetch_optional(&self.db)
-        .await?;
-        if let Some((through, text)) = checkpoint {
-            let journal = self.journal(companion).await?;
-            let through = u64::try_from(through)?;
-            if journal
-                .summary
-                .as_ref()
-                .is_none_or(|summary| through > summary.through)
-            {
-                journal
-                    .append(ene_core::mind::Record::Summary(Summary { through, text }))
-                    .await?;
-            }
-        }
-        Ok(())
+pub(crate) async fn search_memories(
+    db: &SqlitePool,
+    models: &Models,
+    request: &w::MemoryQuery,
+    cancel: &CancellationToken,
+) -> Result<Vec<w::Memory>> {
+    let companion = &request.companion_id;
+    let query = request.query.trim();
+    let limit = request.limit.clamp(1, 100);
+    let lexical = {
+        let mut read = db.acquire().await?;
+        search(&mut read, companion, query, 0, limit, true).await?
     }
+    .into_iter()
+    .map(|row| {
+        let last_used = row.last_used;
+        (row.into(), last_used)
+    })
+    .collect::<Vec<_>>();
+    Ok(match embedding_model(models, db, companion).await {
+        Some(model) => {
+            let hybrid = crate::vectors::Hybrid {
+                companion,
+                question: query,
+                lexical,
+                limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            };
+            models
+                .vectors
+                .search_hybrid(db, &model, hybrid, cancel)
+                .await
+        }
+        None => lexical.into_iter().map(|(memory, _)| memory).collect(),
+    })
 }
 
 /// The embedding model a companion's recall and search use, when the operator
@@ -426,63 +367,6 @@ async fn insert(db: &mut SqliteConnection, memory: &w::Memory) -> Result<()> {
         .bind(&memory.id).bind(&memory.companion_id).bind(memory.shared).bind(memory.revision)
         .bind(&memory.text).bind(memory.importance).bind(&memory.provenance).execute(db).await?;
     Ok(())
-}
-
-async fn change(
-    db: &mut SqliteConnection,
-    operation: Operation,
-    mut old: w::Memory,
-    new: &w::Memory,
-) -> Result<w::Memory> {
-    match operation {
-        Operation::Correct => {
-            validate_fact(&new.text, new.importance)?;
-            let replacement = w::Memory {
-                id: id(),
-                revision: 1,
-                companion_id: old.companion_id.clone(),
-                shared: old.shared,
-                text: new.text.clone(),
-                importance: new.importance,
-                provenance: new.provenance.clone(),
-                ..Default::default()
-            };
-            insert(&mut *db, &replacement).await?;
-            sqlx::query("UPDATE memories SET importance=min(importance,2),superseded_by=?,revision=revision+1,updated_at=unixepoch() WHERE id=?")
-                .bind(&replacement.id).bind(&old.id).execute(db).await?;
-            return Ok(replacement);
-        }
-        Operation::Forget => old.importance = 0,
-        Operation::Share => {
-            old.shared = new.shared;
-            if !old.shared {
-                old.companion_id.clone_from(&new.companion_id);
-            }
-        }
-        Operation::Erase => {
-            sqlx::query("DELETE FROM memory_embeddings WHERE memory_id=?")
-                .bind(&old.id)
-                .execute(&mut *db)
-                .await?;
-            sqlx::query("DELETE FROM memories WHERE id=?")
-                .bind(&old.id)
-                .execute(&mut *db)
-                .await?;
-            sqlx::query("DELETE FROM receipts WHERE json_extract(response,'$.id')=?")
-                .bind(&old.id)
-                .execute(db)
-                .await?;
-            return Ok(w::Memory {
-                id: old.id,
-                ..Default::default()
-            });
-        }
-        _ => return Err(invalid("invalid memory operation")),
-    }
-    old.revision += 1;
-    sqlx::query("UPDATE memories SET importance=?,shared=?,companion_id=?,revision=?,updated_at=unixepoch(),last_used=unixepoch() WHERE id=?")
-        .bind(old.importance).bind(old.shared).bind(&old.companion_id).bind(old.revision).bind(&old.id).execute(db).await?;
-    Ok(old)
 }
 
 #[cfg(test)]

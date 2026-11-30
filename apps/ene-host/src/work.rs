@@ -84,10 +84,9 @@ fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&st
 }
 
 async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<()> {
-    let Some(mut work) = actor.work.remove(session) else {
+    let Some(work) = actor.work.get_mut(session) else {
         return Ok(());
     };
-    let mut db = actor.db.acquire().await?;
     if let Some(active) = work.active.take() {
         active.cancel.cancel();
         actor
@@ -104,8 +103,12 @@ async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<
         }
     }
     work.session.closed |= closed;
+    let mut db = actor.db.acquire().await?;
     store::put(&mut db, "work", session, work.revision, &work.session).await?;
-    actor.emit(Payload::Work(Box::new(work.session)));
+    let stopped = work.session.clone();
+    actor.work.remove(session);
+    drop(db);
+    actor.emit(Payload::Work(Box::new(stopped)));
     actor.announce_snapshot().await?;
     Ok(())
 }
@@ -176,25 +179,30 @@ impl WorkCommands for Actor {
             request.session_id
         };
         crate::configuration::identifier(&session_id)?;
-        let previous = sqlx::query_as::<_, (i64, sqlx::types::Json<w::WorkSession>)>(
-            "SELECT revision,body FROM records WHERE kind='work' AND id=?",
-        )
-        .bind(&session_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let (revision, mut session) = previous.map_or_else(
-            || {
-                (
-                    0,
-                    w::WorkSession {
-                        id: session_id.clone(),
-                        companion_id: companion.id.clone(),
-                        ..Default::default()
-                    },
-                )
-            },
-            |(revision, body)| (revision, body.0),
-        );
+        let (revision, mut session) = if let Some(work) = self.work.get(&session_id) {
+            // An unsaved stop has already canceled the runs in memory.
+            (work.revision, work.session.clone())
+        } else {
+            sqlx::query_as::<_, (i64, sqlx::types::Json<w::WorkSession>)>(
+                "SELECT revision,body FROM records WHERE kind='work' AND id=?",
+            )
+            .bind(&session_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map_or_else(
+                || {
+                    (
+                        0,
+                        w::WorkSession {
+                            id: session_id.clone(),
+                            companion_id: companion.id.clone(),
+                            ..Default::default()
+                        },
+                    )
+                },
+                |(revision, body)| (revision, body.0),
+            )
+        };
         if session.companion_id != companion.id {
             return Err(denied("work belongs to another companion"));
         }
@@ -555,6 +563,96 @@ mod tests {
             .await?
             .context("work session missing")?;
         assert_eq!(session.device_id, "device-7");
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_cancels_immediately_and_can_be_retried() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("conversations"))?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![
+                        w::Run {
+                            id: "active".into(),
+                            outcome: w::Outcome::Running.into(),
+                            ..Default::default()
+                        },
+                        w::Run {
+                            id: "queued".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut db = actor.db.acquire().await?;
+                store::put(&mut db, "work", &session.id, 0, &session).await?;
+                drop(db);
+                let cancel = actor.host.shutdown.child_token();
+                actor.work.insert(
+                    session.id.clone(),
+                    Work {
+                        session,
+                        active: Some(Turn {
+                            id: "active".into(),
+                            cancel: cancel.clone(),
+                        }),
+                        revision: 1,
+                        last_activity: Instant::now(),
+                        warned: false,
+                    },
+                );
+                sqlx::query(
+                    "CREATE TRIGGER fail_stop BEFORE UPDATE ON records WHEN OLD.kind='work'
+                 BEGIN SELECT RAISE(FAIL, 'stop write failed'); END",
+                )
+                .execute(&actor.db)
+                .await?;
+                let request = w::StopRequest {
+                    id: "session".into(),
+                    mutation: Some(w::Mutation {
+                        request_key: "stop".into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                };
+                assert!(actor.stop_work(request.clone()).await.is_err());
+                assert!(cancel.is_cancelled());
+                assert!(actor.work["session"].active.is_none());
+                assert!(
+                    actor.work["session"]
+                        .session
+                        .runs
+                        .iter()
+                        .all(|run| run.outcome == w::Outcome::Stopped)
+                );
+
+                sqlx::query("DROP TRIGGER fail_stop")
+                    .execute(&actor.db)
+                    .await?;
+                actor.stop_work(request).await?;
+                assert!(!actor.work.contains_key("session"));
+                let mut db = actor.db.acquire().await?;
+                let saved: w::WorkSession = store::get(&mut db, "work", "session")
+                    .await?
+                    .context("work session missing")?;
+                assert!(
+                    saved
+                        .runs
+                        .iter()
+                        .all(|run| run.outcome == w::Outcome::Stopped)
+                );
+                Ok(())
+            })
+        })
+        .await?;
         host.shutdown.cancel();
         running.await?;
         Ok(())

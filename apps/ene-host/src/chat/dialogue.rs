@@ -10,7 +10,7 @@ pub(super) async fn start_dialogue(
     input: String,
     trigger: Trigger,
 ) -> Result<()> {
-    actor.cancel_turn(&companion.id);
+    actor.cancel_turn(&companion.id).await;
     let connection = actor
         .selection(&companion, model_selection::Role::Dialogue)
         .await;
@@ -98,17 +98,13 @@ async fn conversation(
         .and_then(|current| current.value.clone());
     let notices = actor.notices.remove(&companion.id).unwrap_or_default();
     let dynamic = dynamic(&mind, &memories, observation.as_ref(), &notices)?;
-    actor.restore_summary(&companion.id).await?;
     let journal = actor.journal(&companion.id).await?;
+    journal.restore_summary().await?;
     let summary = journal
         .summary
         .as_ref()
         .map_or("", |summary| summary.text.as_str());
-    let start = journal
-        .summary
-        .as_ref()
-        .map_or(0, |summary| summary.through as usize);
-    let history = &journal.entries[start..];
+    let history = journal.unsummarized();
     let history = if history.last().is_some_and(|last| last.turn_id == turn) {
         &history[..history.len() - 1]
     } else {
@@ -186,7 +182,8 @@ async fn persist_dialogue(
     streamed: bool,
 ) -> Result<()> {
     record_injection(actor, dialogue, memories).await?;
-    let reply = !text.trim().is_empty() && text.trim() != "<silent/>" && actor.claim(dialogue);
+    let reply =
+        !text.trim().is_empty() && text.trim() != "<silent/>" && actor.claim(dialogue).await;
     if reply {
         append_reply(actor, dialogue, &text).await?;
         notify_character(actor, &dialogue.companion, &text).await;
@@ -227,7 +224,11 @@ async fn record_injection(
 /// message when the turn came from a notice rather than the user.
 async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Result<()> {
     if dialogue.direct.is_none()
-        && !trigger_recorded(actor, &dialogue.companion, &dialogue.turn).await?
+        && !actor
+            .journal(&dialogue.companion)
+            .await?
+            .has_message(&dialogue.turn, Role::Trigger)
+            .await?
     {
         actor
             .append_message(
@@ -256,16 +257,6 @@ async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Res
             None,
         )
         .await
-}
-
-/// Whether this turn already carries the host's trigger message.
-async fn trigger_recorded(actor: &mut Actor, companion: &str, turn: &str) -> Result<bool> {
-    Ok(actor
-        .journal(companion)
-        .await?
-        .entries
-        .iter()
-        .any(|message| message.turn_id == turn && message.role == Role::Trigger))
 }
 
 /// A host character plugin sees the exchange that just ended, with the text

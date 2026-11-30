@@ -1,4 +1,4 @@
-use super::{MemoryCommands as _, insert, search, validate_fact};
+use super::{insert, search, validate_fact};
 use crate::{
     actor::{Actor, id, now},
     error::invalid,
@@ -69,7 +69,7 @@ pub(super) async fn commit(
         .await?;
     }
     tx.commit().await?;
-    actor.restore_summary(companion).await
+    actor.journal(companion).await?.restore_summary().await
 }
 
 /// Existing and forgotten memories the reflection window should see: an

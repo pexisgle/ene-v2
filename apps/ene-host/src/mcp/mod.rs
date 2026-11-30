@@ -293,6 +293,10 @@ impl Mcp {
         })
     }
 
+    pub(crate) async fn list_tools(&self) -> Result<Vec<rmcp::model::Tool>> {
+        Ok(tokio::time::timeout(Duration::from_secs(10), self.service.list_all_tools()).await??)
+    }
+
     pub(crate) fn receiver_revision(&self, tool: &rmcp::model::Tool) -> Result<String> {
         store::fingerprint(&(
             &self.connection.id,
@@ -306,6 +310,23 @@ impl Mcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_listing_times_out_after_ten_seconds() -> Result<()> {
+        let (client, _silent_peer) = tokio::io::duplex(4096);
+        let peer = Mcp {
+            connection: Connection::default(),
+            service: rmcp::service::serve_directly((), client, None),
+            _child: None,
+        };
+        let start = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(11), peer.list_tools())
+            .await?
+            .expect_err("the peer did not answer");
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        Ok(())
+    }
 
     #[test]
     fn only_explicitly_selected_mcp_tools_are_exposed() {

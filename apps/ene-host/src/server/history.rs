@@ -40,7 +40,9 @@ pub(super) async fn reset_pending(state: &Path) -> Result<()> {
          DELETE FROM memories;
          DELETE FROM skills;
          DELETE FROM reflection_checkpoints;
-         DELETE FROM receipts WHERE key NOT LIKE 'schedule-work:%';",
+         DELETE FROM journal_records;
+         DELETE FROM journal_state;
+         DELETE FROM receipts WHERE erased=0 AND key NOT LIKE 'schedule-work:%';",
     )
     .execute(&mut *tx)
     .await?;
@@ -85,6 +87,10 @@ mod tests {
         sqlx::raw_sql(
             "INSERT INTO records VALUES('mind','ene',1,'{}');
              INSERT INTO records VALUES('companion','ene',1,'{}');
+             INSERT INTO journal_state VALUES('ene',10,1,0,NULL);
+             INSERT INTO journal_records VALUES('ene',0,0,'turn','user','chat-key','hash','message');
+             INSERT INTO receipts(key,fingerprint,response) VALUES('old','hash','{}');
+             INSERT INTO receipts(key,erased) VALUES('erased-memory',1);
              INSERT INTO schedules VALUES('keep','ene','future schedule',NULL,'UTC',1);",
         )
         .execute(&db)
@@ -101,6 +107,16 @@ mod tests {
             .fetch_all(&db)
             .await?;
         assert_eq!(records, ["companion"]);
+        let indexed = sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM journal_state) + (SELECT count(*) FROM journal_records)",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(indexed, 0);
+        let receipts = sqlx::query_scalar::<_, String>("SELECT key FROM receipts")
+            .fetch_all(&db)
+            .await?;
+        assert_eq!(receipts, ["erased-memory"]);
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT id FROM schedules")
                 .fetch_one(&db)

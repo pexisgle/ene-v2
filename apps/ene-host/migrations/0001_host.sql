@@ -8,9 +8,37 @@ CREATE TABLE records (
 
 CREATE TABLE receipts (
     key TEXT PRIMARY KEY,
-    fingerprint TEXT NOT NULL,
-    response TEXT NOT NULL CHECK (json_valid(response))
+    fingerprint TEXT,
+    response TEXT,
+    erased INTEGER NOT NULL DEFAULT 0,
+    CHECK (
+        (erased = 0 AND fingerprint IS NOT NULL AND response IS NOT NULL AND json_valid(response))
+        OR (erased = 1 AND fingerprint IS NULL AND response IS NULL)
+    )
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE journal_state (
+    companion_id TEXT PRIMARY KEY,
+    indexed_bytes INTEGER NOT NULL,
+    message_count INTEGER NOT NULL,
+    summary_through INTEGER NOT NULL,
+    summary_offset INTEGER
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE journal_records (
+    companion_id TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    position INTEGER,
+    turn_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    request_key TEXT,
+    fingerprint TEXT,
+    message_id TEXT,
+    PRIMARY KEY (companion_id, byte_offset)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX journal_position ON journal_records(companion_id, position) WHERE position IS NOT NULL;
+CREATE INDEX journal_turn ON journal_records(companion_id, turn_id, role);
+CREATE UNIQUE INDEX journal_request_key ON journal_records(request_key) WHERE request_key IS NOT NULL;
 
 CREATE TABLE audit (
     position INTEGER PRIMARY KEY AUTOINCREMENT,

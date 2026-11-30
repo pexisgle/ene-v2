@@ -126,15 +126,17 @@ pub(crate) async fn replay<T: DeserializeOwned + Send + Unpin + 'static>(
     key: &str,
     fingerprint: &str,
 ) -> Result<Option<T>> {
-    let row = sqlx::query_as::<Sqlite, (String, String)>(
+    let row = sqlx::query_as::<Sqlite, (Option<String>, Option<String>)>(
         "SELECT fingerprint, response FROM receipts WHERE key=?",
     )
     .bind(key)
     .fetch_optional(db)
     .await?;
     match row {
-        Some((hash, _)) if hash != fingerprint => Err(conflict("request key already used")),
-        Some((_, value)) => Ok(Some(serde_json::from_str(&value)?)),
+        Some((Some(hash), Some(value))) if hash == fingerprint => {
+            Ok(Some(serde_json::from_str(&value)?))
+        }
+        Some(_) => Err(conflict("request key already used")),
         None => Ok(None),
     }
 }

@@ -280,6 +280,7 @@ fn main() -> Result<()> {
     let managed_host = paths.local_host.is_some();
     let network = Network {
         discovery: paths.discovery,
+        connection_override: args.connection.is_some(),
         remote_config: network::remote_path(&config),
         local_host: paths.local_host,
         assets: paths.assets,

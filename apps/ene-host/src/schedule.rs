@@ -98,9 +98,11 @@ impl ScheduleCommands for Actor {
         let rows: Vec<Delivery> = sqlx::query_as(
             "SELECT s.id AS schedule_id, s.companion_id, s.instruction, d.turn_id, s.cron IS NULL AS once
              FROM schedule_deliveries d JOIN schedules s ON s.id=d.schedule_id
-             WHERE d.ready_at<=? ORDER BY d.ready_at, d.due LIMIT 32",
+             WHERE d.ready_at<=? AND s.companion_id NOT IN (SELECT value FROM json_each(?))
+             ORDER BY d.ready_at, d.due LIMIT 32",
         )
         .bind(now())
+        .bind(serde_json::to_string(&self.turns.keys().collect::<Vec<_>>())?)
         .fetch_all(&self.db)
         .await?;
         for delivery in rows {
@@ -133,15 +135,14 @@ async fn deliver_schedule(actor: &mut Actor, delivery: Delivery) -> Result<()> {
     let delivered = actor
         .journal(&delivery.companion_id)
         .await?
-        .entries
-        .iter()
-        .any(|message| {
-            message.turn_id == delivery.turn_id && message.role == ene_core::mind::Role::Assistant
-        })
-        || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM receipts WHERE key=?)")
-            .bind(work_key(&delivery.turn_id))
-            .fetch_one(&actor.db)
-            .await?;
+        .has_message(&delivery.turn_id, ene_core::mind::Role::Assistant)
+        .await?
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE key=? AND erased=0)",
+        )
+        .bind(work_key(&delivery.turn_id))
+        .fetch_one(&actor.db)
+        .await?;
     if delivered {
         return acknowledge(&actor.db, delivery).await;
     }
