@@ -1,7 +1,6 @@
 //! Translating the open editor back into host mutations.
 //!
-//! Every form closes itself once it produces at least one action; the caller
-//! only forwards them.
+//! Saving closes the form once it produces an action.
 
 use super::provider_form::{
     ADAPTER, ARGS, AUTH_HEADER, COMMAND, CREDENTIAL_ENV, CWD, ENDPOINT, ENTRYPOINT, ENV, HEADERS,
@@ -72,39 +71,41 @@ fn tuning(raw: &str, fallback: f32, low: f32, high: f32) -> f32 {
 }
 
 /// Builds the mutations the open form represents, closing it on success.
-pub(super) fn save_form(settings: &mut Settings, form: Form, cx: &Context<Window>) -> Vec<Action> {
-    let actions = {
-        let drafts = Drafts { settings, cx };
-        match form {
-            Form::Provider => vec![provider_action(&drafts)],
-            Form::Credential => credential_actions(&drafts),
-            Form::Character => vec![character_action(&drafts)],
-            Form::Companion | Form::Role => match companion_action(&drafts, form) {
-                Ok(action) => vec![action],
-                Err(error) => {
-                    settings.form_error = Some(error);
-                    return Vec::new();
-                }
-            },
-            Form::Policy => vec![policy_action(&drafts)],
-            Form::Rule => rule_action(&drafts).into_iter().collect(),
-            Form::Plugin => vec![Action::PutPlugin(w::PluginChange {
-                mutation: mutation(0),
-                plugin: Some(w::Plugin {
-                    path: drafts.text(0),
-                    ..Default::default()
-                })
-                .into(),
+pub(super) fn save_form(
+    settings: &mut Settings,
+    form: Form,
+    cx: &Context<Window>,
+) -> Option<Action> {
+    let drafts = Drafts { settings, cx };
+    let action = match form {
+        Form::Provider => Some(provider_action(&drafts)),
+        Form::Credential => credential_action(&drafts),
+        Form::Character => character_action(&drafts),
+        Form::Companion | Form::Role => match companion_action(&drafts, form) {
+            Ok(action) => Some(action),
+            Err(error) => {
+                settings.form_error = Some(error);
+                None
+            }
+        },
+        Form::Policy => Some(policy_action(&drafts)),
+        Form::Rule => rule_action(&drafts),
+        Form::Plugin => Some(Action::PutPlugin(w::PluginChange {
+            mutation: mutation(0),
+            plugin: Some(w::Plugin {
+                path: drafts.text(0),
                 ..Default::default()
-            })],
-            Form::ClientPlugin => client_plugin_action(&drafts).into_iter().collect(),
-            Form::Package => package_action(&drafts).into_iter().collect(),
-        }
+            })
+            .into(),
+            ..Default::default()
+        })),
+        Form::ClientPlugin => client_plugin_action(&drafts),
+        Form::Package => package_action(&drafts),
     };
-    if !actions.is_empty() {
+    if action.is_some() {
         settings.close_form();
     }
-    actions
+    action
 }
 
 fn client_plugin_action(drafts: &Drafts<'_>) -> Option<Action> {
@@ -174,29 +175,29 @@ fn options_json(drafts: &Drafts<'_>) -> String {
     drafts.text(OPTIONS_JSON)
 }
 
-fn credential_actions(drafts: &Drafts<'_>) -> Vec<Action> {
+fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
     let settings = drafts.settings;
     let secret = drafts.unmask(0);
     if secret.is_empty() {
-        return Vec::new();
+        return None;
     }
     if settings.credential_bulk {
         let sakura = credentials::sakura_connections(&settings.data.connections);
         if sakura.len() > 1 {
-            return vec![Action::CredentialBulk(sakura, secret)];
+            return Some(Action::CredentialBulk(sakura, secret));
         }
     }
-    vec![Action::Credential(w::CredentialChange {
+    Some(Action::Credential(w::CredentialChange {
         mutation: mutation(settings.connection.revision),
         connection_id: settings.connection.id.clone(),
         secret: Some(secret),
         ..Default::default()
-    })]
+    }))
 }
 
-fn character_action(drafts: &Drafts<'_>) -> Action {
-    let mut character = drafts.settings.character.clone();
-    character.profile = Some(w::Profile {
+pub(super) fn profile(settings: &Settings, cx: &App) -> w::Profile {
+    let drafts = Drafts { settings, cx };
+    w::Profile {
         name: drafts.text(0),
         persona: drafts.text(1),
         speech: drafts.text(2),
@@ -205,8 +206,16 @@ fn character_action(drafts: &Drafts<'_>) -> Action {
         background: drafts.lines(5),
         expressions: drafts.lines(6),
         ..Default::default()
-    })
-    .into();
+    }
+}
+
+fn character_action(drafts: &Drafts<'_>) -> Option<Action> {
+    let profile = profile(drafts.settings, drafts.cx);
+    if profile.name.trim().is_empty() {
+        return None;
+    }
+    let mut character = drafts.settings.character.clone();
+    character.profile = Some(profile).into();
     character.avatar = drafts.text(7);
     character.voice = drafts.text(8);
     character.voice_tuning = Some(w::VoiceTuning {
@@ -216,11 +225,11 @@ fn character_action(drafts: &Drafts<'_>) -> Action {
         ..Default::default()
     })
     .into();
-    Action::PutCharacter(w::CharacterChange {
+    Some(Action::PutCharacter(w::CharacterChange {
         mutation: mutation(character.revision),
         character: Some(character).into(),
         ..Default::default()
-    })
+    }))
 }
 
 fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {

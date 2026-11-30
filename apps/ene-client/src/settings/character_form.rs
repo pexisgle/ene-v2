@@ -58,28 +58,28 @@ fn specs(character: &w::Character) -> Vec<FieldSpec> {
     ]
 }
 
-/// Opens the editor for a brand new character.
-pub(super) fn open_new(
-    window: &mut Window,
-    character: w::Character,
-    gpui: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-) {
-    let specs = specs(&character);
-    let settings = window.editor();
-    settings.character = character;
-    settings.open(Form::Character, String::new(), specs, gpui, cx);
+const BUNDLED_AVATAR: &str = "assets/ENE.vrm";
+
+pub(super) fn open_new(window: &mut Window, gpui: &mut GpuiWindow, cx: &mut Context<Window>) {
+    open(
+        window,
+        w::Character {
+            avatar: BUNDLED_AVATAR.into(),
+            ..Default::default()
+        },
+        gpui,
+        cx,
+    );
 }
 
-/// Opens the editor for an existing character, anchored under its row.
-pub(super) fn open_existing(
+pub(super) fn open(
     window: &mut Window,
     character: w::Character,
-    target: String,
     gpui: &mut GpuiWindow,
     cx: &mut Context<Window>,
 ) {
     let specs = specs(&character);
+    let target = character.id.clone();
     let settings = window.editor();
     settings.character = character;
     settings.open(Form::Character, target, specs, gpui, cx);
@@ -96,10 +96,10 @@ pub(super) fn render(
     let templates = creating.then(|| character_template::row(cx));
     let fields: Vec<AnyElement> = (0..settings.fields.len())
         .map(|index| match index {
-            AVATAR => avatar_field(settings, index, "assets/ENE.vrm", cx),
+            AVATAR => avatar_field(settings, index, BUNDLED_AVATAR, cx),
             VOICE => voice_field(settings, index, false, cx),
             SPEED | PITCH => tuning_field(settings, index, cx),
-            _ => plain_field(settings, index),
+            _ => forms::plain_field(settings, index),
         })
         .collect();
     div()
@@ -112,15 +112,6 @@ pub(super) fn render(
         .when_some(preview_reply(settings, &theme), gpui::ParentElement::child)
         .child(form_actions(settings, snapshot, creating, cx))
         .into_any_element()
-}
-
-fn plain_field(settings: &Settings, index: usize) -> AnyElement {
-    let theme = Theme::strawberry_milk();
-    let Some((label, input)) = settings.fields.get(index) else {
-        return div().into_any_element();
-    };
-    let caption = LABELS.get(index).copied().unwrap_or(label);
-    widgets::labeled_field(caption, input.render(), &theme)
 }
 
 /// Avatar path with the OS file picker and a reset to the bundled model.
@@ -343,7 +334,7 @@ fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
         .into_any_element()
 }
 
-fn preview_reply(settings: &Settings, theme: &Theme) -> Option<AnyElement> {
+pub(super) fn preview_reply(settings: &Settings, theme: &Theme) -> Option<AnyElement> {
     let reply = &settings.preview_reply;
     if reply.is_empty() {
         return None;
@@ -401,7 +392,7 @@ fn form_actions(
             cx,
             move |window, _, cx| {
                 let Some(model) = model.clone() else { return };
-                let profile = profile_from(window.editor(), cx);
+                let profile = save::profile(window.editor(), cx);
                 if profile.name.trim().is_empty() {
                     return;
                 }
@@ -436,46 +427,11 @@ fn form_actions(
             ButtonStyle::new(Tone::Primary).icon(Icon::Check),
             cx,
             move |window, _, cx| {
-                if profile_from(window.editor(), cx).name.trim().is_empty() {
-                    return;
-                }
-                let actions = save::save_form(window.editor(), Form::Character, cx);
-                if actions.is_empty() {
-                    return;
-                }
-                window.editor().panels.create_companion = false;
-                for action in actions {
+                if let Some(action) = save::save_form(window.editor(), Form::Character, cx) {
+                    window.editor().panels.create_companion = false;
                     window.apply_settings(action, cx);
                 }
             },
         ))
         .into_any_element()
-}
-
-/// The profile the preview request sends, read from the open drafts.
-fn profile_from(settings: &Settings, cx: &App) -> w::Profile {
-    let field = |index: usize| {
-        settings
-            .fields
-            .get(index)
-            .map_or_else(String::new, |(_, field)| field.text(cx))
-    };
-    let lines = |index: usize| -> Vec<String> {
-        field(index)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    w::Profile {
-        name: field(0),
-        persona: field(1),
-        speech: field(2),
-        facets: lines(3),
-        examples: lines(4),
-        background: lines(5),
-        expressions: lines(6),
-        ..Default::default()
-    }
 }

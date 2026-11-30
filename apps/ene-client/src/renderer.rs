@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 mod models;
 mod supervisor;
-pub(crate) use models::{AvatarSource, InstalledModels, ModelSources, avatar_source, bundled};
+pub(crate) use models::{AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled};
 
 #[derive(Clone)]
 pub(crate) struct Renderer {

@@ -134,118 +134,105 @@ fn hardware_card(
 
 fn eyes_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let eyes = local.eyes;
-    let supported = crate::network::watch_supported();
-    widgets::row_frame(
-        true,
+    switch_row(
+        "dev-eyes-toggle",
         "目の見守り",
-        Some(if eyes {
-            crate::ui::widgets::status_pill(
-                "活動を評価",
-                Some(theme.mint),
-                theme.mint_soft,
-                theme.mint_fg,
-            )
-        } else {
-            crate::ui::widgets::status_pill("オフ", None, theme.bg_blush, theme.ink_muted)
+        Switch {
+            on: eyes,
+            enabled: crate::network::watch_supported() || eyes,
+            status: if eyes { "活動を評価" } else { "オフ" },
+            off_dot: false,
+        },
+        widgets::deferred(cx, move |window, _, cx| {
+            window.apply_settings(Action::Eyes(!eyes), cx);
         }),
-        crate::ui::widgets::toggle_switch(
-            "dev-eyes-toggle",
-            eyes,
-            supported || eyes,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| {
-                window.apply_settings(Action::Eyes(!eyes), cx);
-            }),
-        ),
         theme,
     )
 }
 
 fn input_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let input = local.input;
-    let title = if crate::computer::portal_session() {
-        "共有ポータルでの画面取得"
-    } else {
-        "画面取得と操作"
-    };
-    widgets::row_frame(
-        true,
-        title,
-        Some(if input {
-            crate::ui::widgets::status_pill(
-                "許可中",
-                Some(theme.mint),
-                theme.mint_soft,
-                theme.mint_fg,
-            )
+    switch_row(
+        "dev-computer-use",
+        if crate::computer::portal_session() {
+            "共有ポータルでの画面取得"
         } else {
-            crate::ui::widgets::status_pill("停止中", None, theme.bg_blush, theme.ink_muted)
+            "画面取得と操作"
+        },
+        Switch {
+            on: input,
+            enabled: true,
+            status: if input { "許可中" } else { "停止中" },
+            off_dot: false,
+        },
+        widgets::deferred(cx, move |window, _, cx| {
+            window.apply_settings(Action::Input(!input), cx);
         }),
-        crate::ui::widgets::toggle_switch(
-            "dev-computer-use",
-            input,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| {
-                window.apply_settings(Action::Input(!input), cx);
-            }),
-        ),
         theme,
     )
 }
 
 fn speaker_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let speaker = local.speaker;
-    widgets::row_frame(
-        true,
+    switch_row(
+        "dev-speaker-toggle",
         "読み上げ",
-        Some(if speaker {
-            crate::ui::widgets::status_pill(
-                "有効",
-                Some(theme.mint),
-                theme.mint_soft,
-                theme.mint_fg,
-            )
-        } else {
-            crate::ui::widgets::status_pill("消音", None, theme.bg_blush, theme.ink_muted)
-        }),
-        crate::ui::widgets::toggle_switch(
-            "dev-speaker-toggle",
-            speaker,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| window.toggle_speaker_with(cx)),
-        ),
+        Switch {
+            on: local.speaker,
+            enabled: true,
+            status: if local.speaker { "有効" } else { "消音" },
+            off_dot: false,
+        },
+        widgets::deferred(cx, |window, _, cx| window.toggle_speaker_with(cx)),
         theme,
     )
 }
 
-fn pod_row(pod_visible: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn pod_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    switch_row(
+        "dev-pod-toggle",
+        "対話ポッド表示",
+        Switch {
+            on,
+            enabled: true,
+            status: if on { "表示中" } else { "非表示" },
+            off_dot: true,
+        },
+        widgets::deferred(cx, |window, _, cx| window.toggle_pod(cx)),
+        theme,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Switch {
+    on: bool,
+    enabled: bool,
+    status: &'static str,
+    off_dot: bool,
+}
+
+fn switch_row(
+    id: &'static str,
+    title: &'static str,
+    switch: Switch,
+    on_click: impl Fn(&mut GpuiWindow, &mut App) + 'static,
+    theme: &Theme,
+) -> AnyElement {
+    use crate::ui::widgets::{status_pill, toggle_switch};
+
+    let (dot, bg, fg) = if switch.on {
+        (Some(theme.mint), theme.mint_soft, theme.mint_fg)
+    } else {
+        (
+            switch.off_dot.then_some(theme.ink_placeholder),
+            theme.bg_blush,
+            theme.ink_muted,
+        )
+    };
     widgets::row_frame(
         true,
-        "対話ポッド表示",
-        Some(if pod_visible {
-            crate::ui::widgets::status_pill(
-                "表示中",
-                Some(theme.mint),
-                theme.mint_soft,
-                theme.mint_fg,
-            )
-        } else {
-            crate::ui::widgets::status_pill(
-                "非表示",
-                Some(theme.ink_placeholder),
-                theme.bg_blush,
-                theme.ink_muted,
-            )
-        }),
-        crate::ui::widgets::toggle_switch(
-            "dev-pod-toggle",
-            pod_visible,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| window.toggle_pod(cx)),
-        ),
+        title,
+        Some(status_pill(switch.status, dot, bg, fg)),
+        toggle_switch(id, switch.on, switch.enabled, theme, on_click),
         theme,
     )
 }

@@ -185,37 +185,24 @@ pub(super) async fn setup_voice(
         .get(w::Empty::default())
         .await?
         .into_owned();
-    let connection = settings.connections.into_iter().find(|entry| {
-        entry.kind == w::ProviderKind::Voicevox
-            && entry.endpoint.trim_end_matches('/') == preset.endpoint
-    });
-    let saved = match connection {
-        Some(saved) if saved.enabled => saved,
-        Some(saved) => {
-            save_connection(
-                clients,
-                w::Connection {
-                    enabled: true,
-                    ..saved
-                },
-            )
-            .await?
-        }
-        None => {
-            save_connection(
-                clients,
-                w::Connection {
-                    name: preset.label.into(),
-                    kind: preset.kind.into(),
-                    endpoint: preset.endpoint.into(),
-                    enabled: true,
-                    send_data: vec!["読み上げる文章".into()],
-                    ..Default::default()
-                },
-            )
-            .await?
-        }
-    };
+    let mut saved = settings
+        .connections
+        .into_iter()
+        .find(|entry| {
+            entry.kind == w::ProviderKind::Voicevox
+                && entry.endpoint.trim_end_matches('/') == preset.endpoint
+        })
+        .unwrap_or_else(|| w::Connection {
+            name: preset.label.into(),
+            kind: preset.kind.into(),
+            endpoint: preset.endpoint.into(),
+            send_data: vec!["読み上げる文章".into()],
+            ..Default::default()
+        });
+    if !saved.enabled {
+        saved.enabled = true;
+        saved = save_connection(clients, saved).await?;
+    }
     let selection = w::ModelSelection {
         role: w::model_selection::Role::Synthesis.into(),
         connection_id: saved.id.clone(),

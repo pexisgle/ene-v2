@@ -15,17 +15,25 @@ pub(crate) enum AvatarSource {
     Companion(String),
 }
 
-pub(crate) fn avatar_source<'a>(
-    companion: &'a w::Companion,
-    character: &'a w::Character,
-) -> (AvatarSource, &'a str) {
-    match companion.avatar_override.model.as_deref().map(str::trim) {
-        Some(model) if !model.is_empty() => (AvatarSource::Companion(companion.id.clone()), model),
-        _ => (
-            AvatarSource::Character(character.id.clone()),
-            character.avatar.trim(),
-        ),
-    }
+pub(crate) fn avatar_sources(
+    snapshot: &w::Snapshot,
+) -> impl Iterator<Item = (&w::Companion, AvatarSource, &str)> {
+    snapshot.companions.iter().filter_map(|companion| {
+        let character = snapshot
+            .characters
+            .iter()
+            .find(|item| item.id == companion.character_id)?;
+        let (source, name) = match companion.avatar_override.model.as_deref().map(str::trim) {
+            Some(model) if !model.is_empty() => {
+                (AvatarSource::Companion(companion.id.clone()), model)
+            }
+            _ => (
+                AvatarSource::Character(character.id.clone()),
+                character.avatar.trim(),
+            ),
+        };
+        Some((companion, source, name))
+    })
 }
 
 pub(crate) fn bundled(name: &str) -> bool {
@@ -104,17 +112,17 @@ pub(crate) struct ModelSources<'a> {
 }
 
 impl ModelSources<'_> {
-    fn binding(&self, snapshot: &w::Snapshot, companion: &w::Companion) -> Option<AvatarBinding> {
-        let character = snapshot
-            .characters
-            .iter()
-            .find(|item| item.id == companion.character_id)?;
-        let (key, name) = avatar_source(companion, character);
+    fn binding(
+        &self,
+        companion: &w::Companion,
+        key: &AvatarSource,
+        name: &str,
+    ) -> Option<AvatarBinding> {
         let model = if let Some(path) = self.override_model {
             path.to_owned()
         } else if bundled(name) {
             self.assets.join("ENE.vrm")
-        } else if let Some(Some(path)) = self.downloaded.get(&key) {
+        } else if let Some(Some(path)) = self.downloaded.get(key) {
             path.clone()
         } else if self.local && !name.is_empty() {
             self.local_path(Path::new(name))?
@@ -173,8 +181,8 @@ impl Renderer {
         let installed = installed.for_generation(generation);
         let mut live = HashSet::new();
         let motion = normalize_path(&sources.assets.join(IDLE_MOTION));
-        for companion in &snapshot.companions {
-            let Some(binding) = sources.binding(snapshot, companion) else {
+        for (companion, key, name) in avatar_sources(snapshot) {
+            let Some(binding) = sources.binding(companion, &key, name) else {
                 continue;
             };
             live.insert(companion.id.as_str());
@@ -212,6 +220,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
     fn companions_sharing_a_character_resolve_independent_model_and_scale() -> Result<()> {
@@ -220,14 +229,6 @@ mod tests {
         let custom = dir.path().join("custom.vrm");
         std::fs::write(&default, [])?;
         std::fs::write(&custom, [])?;
-        let snapshot = w::Snapshot {
-            characters: vec![w::Character {
-                id: "shared".into(),
-                avatar: "assets/ENE.vrm".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
         let base = w::Companion {
             character_id: "shared".into(),
             ..Default::default()
@@ -243,6 +244,15 @@ mod tests {
             .into(),
             ..base.clone()
         };
+        let snapshot = w::Snapshot {
+            characters: vec![w::Character {
+                id: "shared".into(),
+                avatar: "assets/ENE.vrm".into(),
+                ..Default::default()
+            }],
+            companions: vec![base, special],
+            ..Default::default()
+        };
         let downloaded = HashMap::from([(
             AvatarSource::Companion("special".into()),
             Some(custom.clone()),
@@ -254,10 +264,15 @@ mod tests {
             override_model: None,
             downloaded: &downloaded,
         };
-        let inherited = sources.binding(&snapshot, &base).expect("inherited model");
-        let special = sources
-            .binding(&snapshot, &special)
-            .expect("downloaded override");
+        let mut avatars = avatar_sources(&snapshot);
+        let (companion, source, name) = avatars.next().context("inherited source")?;
+        let inherited = sources
+            .binding(companion, &source, name)
+            .context("inherited model")?;
+        let special = avatars
+            .next()
+            .and_then(|(companion, source, name)| sources.binding(companion, &source, name))
+            .context("downloaded override")?;
         assert_eq!(
             Some(inherited.model.as_str()),
             normalize_path(&default).as_deref()
@@ -273,7 +288,7 @@ mod tests {
             scale: 150.0,
             ..sources
         }
-        .binding(&snapshot, &base)
+        .binding(companion, &source, name)
         .expect("inherited model");
         assert!(matches!(
             resized.command("inherited".into(), None, Some(&inherited)),

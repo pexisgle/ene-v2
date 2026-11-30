@@ -11,7 +11,7 @@ use crate::ui::widgets::ButtonStyle;
 pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     match settings.form {
         Some(Form::Provider) => provider_form::render(settings, cx),
-        Some(Form::Role) => role_editor::render(settings, &settings.companion, cx),
+        Some(Form::Role) => role_editor::render(settings, cx),
         Some(Form::Credential) => credentials::render(settings, cx),
         Some(Form::Character) => div()
             .text_xs()
@@ -89,48 +89,39 @@ fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
                 .into_any_element()
         }
         Form::Package if !settings.character.id.is_empty() => export_scope(settings, cx),
-        Form::Plugin | Form::ClientPlugin => block.child(pick_folder(cx)).into_any_element(),
-        Form::Package => block.child(pick_file(cx)).into_any_element(),
+        Form::Plugin | Form::ClientPlugin => block.child(pick_path(true, cx)).into_any_element(),
+        Form::Package => block.child(pick_path(false, cx)).into_any_element(),
         _ => block.into_any_element(),
     }
 }
 
-fn pick_folder(cx: &Context<Window>) -> AnyElement {
+fn pick_path(directory: bool, cx: &Context<Window>) -> AnyElement {
+    let (id, label, prompt) = if directory {
+        (
+            "pick-plugin-dir",
+            "フォルダーを選ぶ",
+            "プラグインのフォルダーを選ぶ",
+        )
+    } else {
+        (
+            "pick-import-file",
+            "ファイルを選ぶ",
+            "パッケージファイルを選ぶ",
+        )
+    };
     widgets::action_button(
-        "pick-plugin-dir",
-        "フォルダーを選ぶ",
+        id,
+        label,
         ButtonStyle::new(Tone::Ghost).icon(Icon::Folder),
         cx,
-        |window, gpui, cx| {
+        move |window, gpui, cx| {
             window.pick_path_for_field(
                 0,
                 gpui::PathPromptOptions {
-                    files: false,
-                    directories: true,
+                    files: !directory,
+                    directories: directory,
                     multiple: false,
-                    prompt: Some("プラグインのフォルダーを選ぶ".into()),
-                },
-                gpui,
-                cx,
-            );
-        },
-    )
-}
-
-fn pick_file(cx: &Context<Window>) -> AnyElement {
-    widgets::action_button(
-        "pick-import-file",
-        "ファイルを選ぶ",
-        ButtonStyle::new(Tone::Ghost).icon(Icon::Folder),
-        cx,
-        |window, gpui, cx| {
-            window.pick_path_for_field(
-                0,
-                gpui::PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: Some("パッケージファイルを選ぶ".into()),
+                    prompt: Some(prompt.into()),
                 },
                 gpui,
                 cx,
@@ -217,7 +208,7 @@ pub(super) fn footer(form: Form, cx: &Context<Window>) -> AnyElement {
             ButtonStyle::new(Tone::Primary).icon(Icon::Check),
             cx,
             move |window, _, cx| {
-                for action in save::save_form(window.editor(), form, cx) {
+                if let Some(action) = save::save_form(window.editor(), form, cx) {
                     window.apply_settings(action, cx);
                 }
                 cx.notify();

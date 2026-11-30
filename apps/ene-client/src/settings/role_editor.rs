@@ -64,11 +64,7 @@ fn dimensions_text(dimensions: u32) -> String {
     }
 }
 
-pub(super) fn render(
-    settings: &Settings,
-    companion: &w::Companion,
-    cx: &Context<Window>,
-) -> AnyElement {
+pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let roles = ROLES.iter().copied().map(|(role, label)| {
         widgets::action_button(
@@ -167,7 +163,7 @@ pub(super) fn render(
                         .children(pills),
                 ),
         )
-        .child(model_picker(settings, companion, &theme, cx))
+        .child(model_picker(settings, &theme, cx))
         .children(dimensions)
         .child(connection_tools(settings, &theme, cx))
         .child(forms::footer(Form::Role, cx))
@@ -175,12 +171,7 @@ pub(super) fn render(
 }
 
 /// The model ID field plus the shared searchable picker over the fetched list.
-fn model_picker(
-    settings: &Settings,
-    _companion: &w::Companion,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
+fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let field = settings
         .fields
         .first()

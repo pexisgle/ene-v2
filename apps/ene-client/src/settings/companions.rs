@@ -37,7 +37,10 @@ pub(super) fn render(
         .child(header)
         .children(import_open.then(|| forms::form_body(settings, cx)))
         .children(create_panel)
-        .when_some(preview_box(settings, &theme), gpui::ParentElement::child)
+        .when_some(
+            character_form::preview_reply(settings, &theme),
+            gpui::ParentElement::child,
+        )
         .child(widgets::section_heading("コンパニオン", None, &theme))
         .child(
             div()
@@ -62,11 +65,7 @@ pub(super) fn render(
                 cx,
                 |window, gpui, cx| {
                     window.editor().panels.create_companion = true;
-                    let character = w::Character {
-                        avatar: "assets/ENE.vrm".into(),
-                        ..Default::default()
-                    };
-                    character_form::open_new(window, character, gpui, cx);
+                    character_form::open_new(window, gpui, cx);
                     cx.notify();
                 },
             )),
@@ -164,11 +163,7 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
                             window.editor().panels.create_companion = false;
                         } else {
                             window.editor().panels.create_companion = true;
-                            let character = w::Character {
-                                avatar: "assets/ENE.vrm".into(),
-                                ..Default::default()
-                            };
-                            character_form::open_new(window, character, gpui, cx);
+                            character_form::open_new(window, gpui, cx);
                         }
                         cx.notify();
                     },
@@ -422,23 +417,4 @@ fn is_resident(snapshot: &w::Snapshot, companion: &w::Companion) -> bool {
             .activations
             .iter()
             .any(|activation| activation.companion_id == companion.id)
-}
-
-fn preview_box(settings: &Settings, theme: &Theme) -> Option<AnyElement> {
-    let reply = &settings.preview_reply;
-    if reply.is_empty() {
-        return None;
-    }
-    Some(
-        div()
-            .w_full()
-            .rounded(px(10.))
-            .bg(theme.accent_soft)
-            .px(px(12.))
-            .py(px(8.))
-            .text_xs()
-            .text_color(theme.accent_soft_fg)
-            .child(format!("プレビュー応答: {reply}"))
-            .into_any_element(),
-    )
 }

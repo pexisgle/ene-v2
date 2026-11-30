@@ -10,27 +10,7 @@ pub(super) fn notice_strip(
     cx: &Context<Window>,
 ) -> gpui::AnyElement {
     let dismiss = cx.entity();
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .rounded(crate::ui::theme::radius::large())
-        .bg(theme.amber_soft)
-        .px(px(10.))
-        .py(px(6.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.amber_fg)
-                .truncate()
-                .child(window.notice.clone()),
-        )
+    banner(window.notice.clone(), false, theme)
         .child(circle_icon_button(
             "pod-notice-dismiss",
             CircleButtonStyle::new(Icon::Close, 20., 10.),
@@ -53,28 +33,7 @@ pub(super) fn failed_draft_banner(
 ) -> gpui::AnyElement {
     let retry = cx.entity();
     let discard = cx.entity();
-    div()
-        .flex_shrink_0()
-        .rounded(crate::ui::theme::radius::large())
-        .bg(theme.danger_soft)
-        .border_1()
-        .border_color(theme.danger.alpha(0.35))
-        .px(px(10.))
-        .py(px(6.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.danger_fg)
-                .truncate()
-                .child(format!("未送信: {text}")),
-        )
+    banner(format!("未送信: {text}"), true, theme)
         .child(pill_button(
             "retry-draft",
             "再送信",
@@ -103,12 +62,34 @@ pub(super) fn stop_banner(
     cx: &Context<Window>,
 ) -> gpui::AnyElement {
     let pod = cx.entity();
+    banner("バックグラウンド作業を実行中です", true, theme)
+        .child(pill_button(
+            "work-emergency-stop",
+            "作業を停止",
+            ButtonStyle::new(Tone::Danger).icon(Icon::Stop),
+            theme,
+            move |_, cx| {
+                let work_id = work_id.clone();
+                pod.update(cx, |this, _| stop_work(this, &work_id));
+            },
+        ))
+        .into_any_element()
+}
+
+fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> gpui::Div {
+    let (bg, fg) = if danger {
+        (theme.danger_soft, theme.danger_fg)
+    } else {
+        (theme.amber_soft, theme.amber_fg)
+    };
     div()
         .flex_shrink_0()
         .rounded(crate::ui::theme::radius::large())
-        .bg(theme.danger_soft)
-        .border_1()
-        .border_color(theme.danger.alpha(0.35))
+        .bg(bg)
+        .when(danger, |row| {
+            row.border_1().border_color(theme.danger.alpha(0.35))
+        })
+        .when(!danger, gpui::Styled::w_full)
         .px(px(10.))
         .py(px(6.))
         .flex()
@@ -121,21 +102,10 @@ pub(super) fn stop_banner(
                 .flex_1()
                 .min_w_0()
                 .text_xs()
-                .text_color(theme.danger_fg)
+                .text_color(fg)
                 .truncate()
-                .child("バックグラウンド作業を実行中です"),
+                .child(text.into()),
         )
-        .child(pill_button(
-            "work-emergency-stop",
-            "作業を停止",
-            ButtonStyle::new(Tone::Danger).icon(Icon::Stop),
-            theme,
-            move |_, cx| {
-                let work_id = work_id.clone();
-                pod.update(cx, |this, _| stop_work(this, &work_id));
-            },
-        ))
-        .into_any_element()
 }
 
 /// Asks the host to stop one background work session.

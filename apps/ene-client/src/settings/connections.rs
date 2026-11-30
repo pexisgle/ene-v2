@@ -175,7 +175,7 @@ fn role_table(
         .copied()
         .map(|(role, label)| role_row(settings, companion, role, label, theme, cx));
     let editing = settings.editing(Form::Role, &companion.id);
-    let editor = editing.then(|| role_editor::render(settings, companion, cx));
+    let editor = editing.then(|| role_editor::render(settings, cx));
     div()
         .w_full()
         .flex()

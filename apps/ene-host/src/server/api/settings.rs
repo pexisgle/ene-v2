@@ -3,6 +3,20 @@ use crate::plugins::PluginCommands as _;
 
 use super::*;
 
+impl Api {
+    async fn connection(
+        &self,
+        id: String,
+    ) -> Result<(crate::model::Models, w::Connection), ConnectError> {
+        self.0
+            .call(move |actor| {
+                Box::pin(async move { Ok((actor.models.clone(), actor.connection(&id).await?)) })
+            })
+            .await
+            .map_err(rpc)
+    }
+}
+
 #[allow(refining_impl_trait)]
 impl w::SettingsService for Api {
     unary!(reset_history, w::Empty, w::Empty, |actor, _req| {
@@ -67,13 +81,7 @@ impl w::SettingsService for Api {
         request: ServiceRequest<'_, w::Id>,
     ) -> ServiceResult<w::ModelList> {
         let id = request.to_owned_message().id;
-        let (models, connection) = self
-            .0
-            .call(move |actor| {
-                Box::pin(async move { Ok((actor.models.clone(), actor.connection(&id).await?)) })
-            })
-            .await
-            .map_err(rpc)?;
+        let (models, connection) = self.connection(id).await?;
         let model = models
             .model(w::ModelSelection::default(), connection)
             .await
@@ -96,13 +104,7 @@ impl w::SettingsService for Api {
         request: ServiceRequest<'_, w::Id>,
     ) -> ServiceResult<w::ModelList> {
         let id = request.to_owned_message().id;
-        let (models, connection) = self
-            .0
-            .call(move |actor| {
-                Box::pin(async move { Ok((actor.models.clone(), actor.connection(&id).await?)) })
-            })
-            .await
-            .map_err(rpc)?;
+        let (models, connection) = self.connection(id).await?;
         let cancel = self.0.shutdown.child_token();
         let _guard = cancel.clone().drop_guard();
         let mcp = Mcp::open(connection, &models, &cancel).await.map_err(rpc)?;
@@ -133,13 +135,7 @@ impl w::SettingsService for Api {
     ) -> ServiceResult<w::ProbeResult> {
         let request = request.to_owned_message();
         let id = request.connection_id.clone();
-        let (models, connection) = self
-            .0
-            .call(move |actor| {
-                Box::pin(async move { Ok((actor.models.clone(), actor.connection(&id).await?)) })
-            })
-            .await
-            .map_err(rpc)?;
+        let (models, connection) = self.connection(id).await?;
         let connection_id = connection.id.clone();
         let connection_revision = connection.revision;
         let cancel = self.0.shutdown.child_token();

@@ -266,14 +266,9 @@ impl Settings {
 
     pub(crate) fn set_chapter(&mut self, chapter: Chapter) {
         self.chapter = chapter;
-        self.form = None;
-        self.target.clear();
-        self.fields.clear();
-        self.picker_key = None;
+        self.close_form();
         self.delete_armed = None;
         self.credential_armed = None;
-        self.credential_bulk = false;
-        self.schema_raw = false;
         self.preview_pending = false;
         self.full_access_confirmation = None;
         self.panels = Panels::default();

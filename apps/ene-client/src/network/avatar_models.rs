@@ -1,5 +1,6 @@
 use super::*;
-use crate::renderer::{AvatarSource, InstalledModels, ModelSources, avatar_source, bundled};
+use crate::renderer::{AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled};
+use connectrpc::ErrorCode;
 use sha2::{Digest as _, Sha256};
 use std::{collections::HashSet, sync::Arc};
 
@@ -88,18 +89,17 @@ async fn reconcile(
     loop {
         let Desired { appearance, scale } = changes.borrow_and_update().clone();
         let generation = status.borrow_and_update().generation;
-        if let Some(appearance) = &appearance
-            && !source
-                .as_ref()
-                .is_some_and(|prior| Arc::ptr_eq(prior, appearance))
+        if !source
+            .as_ref()
+            .zip(appearance.as_ref())
+            .is_some_and(|(old, new)| Arc::ptr_eq(old, new))
         {
-            source = Some(appearance.clone());
+            source.clone_from(&appearance);
             downloaded.clear();
-            retry = appearance.remote.is_some() && model.is_none();
-        } else if appearance.is_none() {
-            source = None;
-            downloaded.clear();
-            retry = false;
+            retry = model.is_none()
+                && appearance
+                    .as_ref()
+                    .is_some_and(|target| target.remote.is_some());
         }
         if let (Some(appearance), Some(generation)) = (appearance, generation) {
             if retry && let Some(remote) = &appearance.remote {
@@ -153,15 +153,7 @@ async fn resolve(
     let cache = dirs.cache_dir().join("avatars");
     let mut retry = false;
     let mut visited = HashSet::new();
-    for companion in &snapshot.companions {
-        let Some(character) = snapshot
-            .characters
-            .iter()
-            .find(|item| item.id == companion.character_id)
-        else {
-            continue;
-        };
-        let (key, name) = avatar_source(companion, character);
+    for (_, key, name) in avatar_sources(snapshot) {
         if name.is_empty()
             || bundled(name)
             || downloaded.contains_key(&key)
@@ -172,23 +164,6 @@ async fn resolve(
         match fetch(clients, &cache, &key).await {
             Ok(path) => {
                 downloaded.insert(key, path);
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<connectrpc::ConnectError>()
-                    .is_some_and(|error| {
-                        use connectrpc::ErrorCode::*;
-                        matches!(
-                            error.code,
-                            InvalidArgument
-                                | NotFound
-                                | PermissionDenied
-                                | Unauthenticated
-                                | Unimplemented
-                        )
-                    }) =>
-            {
-                downloaded.insert(key, None);
             }
             Err(_) => retry = true,
         }
@@ -201,15 +176,25 @@ async fn fetch(clients: &Host, cache: &Path, source: &AvatarSource) -> Result<Op
         AvatarSource::Character(id) => (id.as_str(), ""),
         AvatarSource::Companion(id) => ("", id.as_str()),
     };
-    let package = clients
+    let result = clients
         .export_character(w::ExportRequest {
             id: id.into(),
             companion_id: companion_id.into(),
             avatar: true,
             ..Default::default()
         })
-        .await?
-        .into_owned();
+        .await;
+    let package = match result {
+        Ok(package) => package.into_owned(),
+        Err(error) => match error.code {
+            ErrorCode::InvalidArgument
+            | ErrorCode::NotFound
+            | ErrorCode::PermissionDenied
+            | ErrorCode::Unauthenticated
+            | ErrorCode::Unimplemented => return Ok(None),
+            _ => return Err(error.into()),
+        },
+    };
     if package.avatar.is_empty() || package.avatar.len() > 32 * 1024 * 1024 {
         return Ok(None);
     }

@@ -124,13 +124,7 @@ fn edit_button(character: &w::Character, editing: bool, cx: &Context<Window>) ->
                 if window.editor().editing(Form::Character, &target) {
                     window.editor().close_form();
                 } else {
-                    character_form::open_existing(
-                        window,
-                        character.clone(),
-                        target.clone(),
-                        gpui,
-                        cx,
-                    );
+                    character_form::open(window, character.clone(), gpui, cx);
                 }
                 cx.notify();
             }
