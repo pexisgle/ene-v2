@@ -90,4 +90,4 @@ jobs:
       - name: GPU tests
         if: runner.os == 'Linux'
         run: |
-          WGPU_BACKEND=vulkan cargo nextest run --profile ci --cargo-profile ci -p ene-vrm --locked --lib --run-ignored only -E 'test(material::tests)' -j 1 --no-capture
+          WGPU_BACKEND=vulkan cargo nextest run --profile ci --cargo-profile ci -p ene-vrm -p ene-vrm-wgpu --locked --lib --run-ignored only -E 'test(material::tests) | test(draws_the_bundled_avatar)' -j 1 --no-capture

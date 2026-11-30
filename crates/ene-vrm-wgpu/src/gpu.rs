@@ -1,0 +1,211 @@
+//! A wgpu device shared by the overlay surfaces on one renderer thread.
+
+mod model;
+mod pipeline;
+mod surface;
+
+pub(crate) use model::GpuModel;
+pub(crate) use surface::Target;
+
+use anyhow::{Context, Result};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use wgpu::*;
+
+pub(crate) struct Graphics {
+    pub device: Device,
+    pub queue: Queue,
+    pub adapter: Adapter,
+    view: BindGroupLayout,
+    avatar: BindGroupLayout,
+    shape: BindGroupLayout,
+    material: BindGroupLayout,
+    shader: ShaderModule,
+    pipeline_layout: PipelineLayout,
+    white: Texture,
+    lost: Arc<AtomicBool>,
+}
+
+pub(crate) fn instance() -> Instance {
+    let mut desc = InstanceDescriptor::new_without_display_handle();
+    #[cfg(windows)]
+    {
+        desc.backends = Backends::DX12;
+        desc.backend_options.dx12.presentation_system = Dx12SwapchainKind::DxgiFromVisual;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Both native window routes can present on Vulkan. EGL needs the
+        // display at instance creation, which the layer shell owns separately.
+        desc.backends = Backends::VULKAN;
+    }
+    Instance::new(desc.with_env())
+}
+
+impl Graphics {
+    pub fn open(instance: &Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
+        let adapter = native_result(instance.request_adapter(&RequestAdapterOptions {
+            compatible_surface: surface,
+            power_preference: PowerPreference::LowPower,
+            ..Default::default()
+        }))?
+        .context("no wgpu adapter for the avatar overlay")?;
+        let available = adapter.limits();
+        let limits = Limits {
+            max_texture_dimension_2d: available.max_texture_dimension_2d.min(8192),
+            max_buffer_size: available.max_buffer_size.min(512 * 1024 * 1024),
+            max_storage_buffer_binding_size: available
+                .max_storage_buffer_binding_size
+                .min(256 * 1024 * 1024),
+            ..Limits::default().using_resolution(available)
+        };
+        // Some adapters expose a smaller 3D/array texture budget than the
+        // defaults. This renderer only creates 2D textures.
+        let (device, queue) = native_result(adapter.request_device(&DeviceDescriptor {
+            label: Some("avatar"),
+            required_limits: limits,
+            memory_hints: MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))??;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            if reason != DeviceLostReason::Destroyed {
+                tracing::warn!(?reason, %message, "avatar graphics device lost");
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let vertex = ShaderStages::VERTEX;
+        let both = vertex | ShaderStages::FRAGMENT;
+        let view = layout(&device, "overlay camera", &[buffer(0, both, false)]);
+        let avatar = layout(
+            &device,
+            "avatar pose",
+            &[
+                buffer(0, vertex, true),
+                buffer(1, vertex, true),
+                buffer(2, vertex, false),
+            ],
+        );
+        let shape = layout(
+            &device,
+            "avatar morph targets",
+            &[buffer(0, vertex, true), buffer(1, vertex, false)],
+        );
+        let mut entries = vec![buffer(0, both, false)];
+        for i in 0..crate::asset::SLOTS as u32 {
+            let visibility = if i == 6 {
+                vertex
+            } else {
+                ShaderStages::FRAGMENT
+            };
+            entries.extend([
+                BindGroupLayoutEntry {
+                    binding: i * 2 + 1,
+                    visibility,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: i * 2 + 2,
+                    visibility,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ]);
+        }
+        let material = layout(&device, "avatar material", &entries);
+        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("avatar"),
+            bind_group_layouts: &[Some(&view), Some(&avatar), Some(&shape), Some(&material)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("VRM skinning and materials"),
+            source: ShaderSource::Wgsl(include_str!("gpu/shader.wgsl").into()),
+        });
+        let white = model::texture(&device, &queue, 1, 1, &[255; 4]);
+        if let Some(error) = native_result(scope.pop())? {
+            anyhow::bail!("{error}");
+        }
+        Ok(Self {
+            device,
+            queue,
+            adapter,
+            view,
+            avatar,
+            shape,
+            material,
+            shader,
+            pipeline_layout,
+            white,
+            lost,
+        })
+    }
+
+    pub fn available(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.lost.load(Ordering::Relaxed),
+            "avatar graphics device was lost"
+        );
+        Ok(())
+    }
+}
+
+fn buffer(binding: u32, visibility: ShaderStages, storage: bool) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        count: None,
+        ty: BindingType::Buffer {
+            ty: if storage {
+                BufferBindingType::Storage { read_only: true }
+            } else {
+                BufferBindingType::Uniform
+            },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    }
+}
+
+fn layout(device: &Device, label: &str, entries: &[BindGroupLayoutEntry]) -> BindGroupLayout {
+    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    })
+}
+
+fn group(device: &Device, layout: &BindGroupLayout, entries: &[BindGroupEntry<'_>]) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: None,
+        layout,
+        entries,
+    })
+}
+
+fn binding(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
+    BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+/// Vulkan and DX12 resolve wgpu's initialization and error scopes during the
+/// native call. Keep that assumption explicit without waiting in the event loop.
+fn native_result<T>(future: impl Future<Output = T>) -> Result<T> {
+    match std::pin::pin!(future).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(value) => Ok(value),
+        std::task::Poll::Pending => {
+            anyhow::bail!("wgpu native operation did not complete synchronously")
+        }
+    }
+}

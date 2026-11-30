@@ -3,310 +3,245 @@ mod actor;
 pub(crate) mod perch;
 mod snapshot;
 
-use crate::character::{Character, MotionOutcome, Notification, cancel_motion, cancel_motions};
-use actor::{
-    apply_add_or_set, apply_expression, apply_look_at, apply_motion, apply_place, apply_position,
-    apply_update,
+use crate::{
+    character::{Character, Loader},
+    desktop::{HitRegions, Input, Layout, Output, Placement, Pointer},
+    gpu::Graphics,
 };
 use anyhow::Result;
-use bevy::{app::AppExit, prelude::*};
 use ene_client_core::{
-    avatar::{
-        AvatarEvent, AvatarStatus, Command, FrameOutput, Rejected, RendererSnapshot, Request,
-    },
+    avatar::{AvatarEvent, Command, FrameOutput, Rejected, RendererSnapshot, Request},
     frame::AvatarFrameState,
     pacing::FrameRate,
 };
-use snapshot::snapshot;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
-#[derive(Resource)]
-pub struct Control {
-    pub output: flume::Sender<FrameOutput>,
+pub(crate) struct Control {
+    requests: flume::Receiver<Request>,
+    output: flume::Sender<FrameOutput>,
+    frame: Arc<AvatarFrameState>,
+    loader: Loader,
+    layout: Option<Layout>,
+    events: Vec<FrameOutput>,
+    pub outputs: Vec<Output>,
+    pub characters: Vec<Character>,
+    pub regions: HashMap<u64, HitRegions>,
+    pub pointer: Pointer,
+    next_key: u64,
     pub rate: FrameRate,
     pub obscured: bool,
+    last_frame: Option<Instant>,
+    pub time: f32,
+    #[cfg(windows)]
+    last_perch: Option<Instant>,
 }
 
-#[derive(Resource)]
-struct Frame(Arc<AvatarFrameState>);
+impl Control {
+    pub fn new(
+        requests: flume::Receiver<Request>,
+        output: flume::Sender<FrameOutput>,
+        frame: Arc<AvatarFrameState>,
+        layout: Option<Layout>,
+    ) -> Result<Self> {
+        Ok(Self {
+            requests,
+            output,
+            frame,
+            loader: Loader::new()?,
+            layout,
+            events: Vec::new(),
+            outputs: Vec::new(),
+            characters: Vec::new(),
+            regions: HashMap::new(),
+            pointer: Pointer::default(),
+            next_key: 0,
+            rate: FrameRate::Paused,
+            obscured: false,
+            last_frame: None,
+            time: 0.,
+            #[cfg(windows)]
+            last_perch: None,
+        })
+    }
 
-enum Disposition {
-    Reply(Option<RendererSnapshot>),
+    pub fn ready(&self) -> Result<()> {
+        self.output.try_send(FrameOutput::Ready)?;
+        Ok(())
+    }
+
+    pub fn remove_output(&mut self, key: u64) {
+        self.outputs.retain(|output| output.key != key);
+        self.regions.remove(&key);
+        self.cancel_pointer();
+    }
+
+    pub fn set_output(&mut self, output: Output) {
+        if let Some(previous) = self
+            .outputs
+            .iter_mut()
+            .find(|previous| previous.key == output.key)
+        {
+            *previous = output;
+        } else {
+            self.outputs.push(output);
+        }
+    }
+
+    pub fn input(&mut self, input: Input) {
+        if let Some(key) = self.pointer.input(
+            input,
+            &self.outputs,
+            &self.regions,
+            &mut self.characters,
+            &mut self.events,
+        ) && let Some(store) = &mut self.layout
+            && let Some(actor) = self.characters.iter().find(|actor| actor.key == key)
+        {
+            store.moved(&actor.id, &actor.config);
+        }
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        self.pointer.cancel(&self.characters, &mut self.events);
+    }
+
+    /// Processes commands even when there is no monitor or frames are paused.
+    /// None ends the scene; Some(false) presents a cleared surface if needed.
+    pub fn tick(&mut self, now: Instant, gpu: Option<&Graphics>) -> Result<Option<bool>> {
+        if !self.requests()? {
+            return Ok(None);
+        }
+        let has_output = self
+            .outputs
+            .iter()
+            .any(|output| output.buffer_size().is_some());
+        for character in &mut self.characters {
+            character.poll(has_output, &mut self.events);
+        }
+        let covered = self.obscured || self.frame.locked();
+        if covered {
+            self.cancel_pointer();
+        }
+        let rate = FrameRate::select(
+            self.characters
+                .iter()
+                .any(|character| character.needs_frame(has_output)),
+            self.frame.playing()
+                || self.pointer.captured()
+                || self.characters.iter().any(Character::gesturing),
+            covered,
+        );
+        if self.rate != rate {
+            tracing::debug!(
+                fps = rate.fps(),
+                obscured = self.obscured,
+                "overlay cadence changed"
+            );
+            self.rate = rate;
+        }
+        self.frame.speaking(|speaker, rms| {
+            for actor in &mut self.characters {
+                actor.lip = if actor.id == speaker { rms } else { 0. };
+            }
+        });
+        self.update_avatars(now, gpu);
+        self.publish()?;
+        Ok(Some(self.rate != FrameRate::Paused))
+    }
+
+    fn update_avatars(&mut self, now: Instant, gpu: Option<&Graphics>) {
+        let active = self.rate != FrameRate::Paused;
+        let previous = std::mem::replace(&mut self.last_frame, active.then_some(now));
+        let dt = previous.map_or(0., |previous| {
+            now.saturating_duration_since(previous)
+                .as_secs_f32()
+                .min(2.)
+        });
+        self.time += dt;
+        #[cfg(windows)]
+        self.follow_perches(now);
+        if active {
+            for (index, character) in self.characters.iter_mut().enumerate() {
+                character.placement =
+                    Placement::new(&character.config, &self.outputs, index as f32 * 1000.);
+                character.frame(dt, gpu, &mut self.events);
+            }
+        }
+        for screen in &self.outputs {
+            let regions = self.regions.entry(screen.key).or_default();
+            if active {
+                regions.update(screen, &self.characters);
+            } else {
+                regions.0.clear();
+            }
+        }
+    }
+
+    fn requests(&mut self) -> Result<bool> {
+        for _ in 0..64 {
+            let Request { id, command } = match self.requests.try_recv() {
+                Ok(request) => request,
+                Err(flume::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Disconnected) => return self.stop(),
+            };
+            let quitting = matches!(command, Command::Quit {});
+            let result = self.command(command, id);
+            match (id, result) {
+                (Some(id), Ok(Reply::Immediate(snapshot))) => self.send(reply(id, Ok(snapshot)))?,
+                (Some(id), Err(error)) => self.send(reply(id, Err(error)))?,
+                (None, Err(error)) => tracing::warn!(%error, "dropped a one-way command"),
+                _ => {}
+            }
+            if quitting {
+                return self.stop();
+            }
+        }
+        Ok(true)
+    }
+
+    fn stop(&mut self) -> Result<bool> {
+        for actor in &mut self.characters {
+            actor.cancel("the renderer is shutting down", &mut self.events);
+        }
+        if !self.output.is_disconnected() {
+            self.publish()?;
+        }
+        Ok(false)
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        for message in self.events.drain(..) {
+            if let FrameOutput::Event(AvatarEvent::State { status, .. }) = &message {
+                tracing::debug!(?status, "avatar model state changed");
+            }
+            send(&self.output, message)?;
+        }
+        Ok(())
+    }
+
+    fn send(&self, message: FrameOutput) -> Result<()> {
+        send(&self.output, message)
+    }
+}
+
+enum Reply {
+    Immediate(Option<RendererSnapshot>),
     Deferred,
 }
 
-pub fn setup(
-    app: &mut App,
-    input: flume::Receiver<Request>,
-    control: Control,
-    frame: Arc<AvatarFrameState>,
-) {
-    app.add_systems(Startup, ready)
-        .add_systems(PreUpdate, pace.after(sample_audio))
-        .insert_resource(control)
-        .insert_resource(Frame(frame))
-        .insert_resource(Inbox(input))
-        .add_systems(PreUpdate, (requests, sample_audio).chain())
-        .add_systems(PostUpdate, publish.after(crate::character::notify_finished));
-    #[cfg(windows)]
-    app.add_systems(PreUpdate, poll_visibility.before(pace));
-}
-
-fn pace(
-    frame: Res<Frame>,
-    characters: Query<&Character>,
-    outputs: Query<&crate::desktop::Output>,
-    capture: Res<bevy::picking::hover::PointerCaptureMap>,
-    mut control: ResMut<Control>,
-) {
-    let mut has_work = false;
-    let frame = &frame.into_inner().0;
-    let mut active = frame.playing()
-        || capture
-            .into_inner()
-            .is_captured(&bevy::picking::pointer::PointerId::Mouse);
-    for character in &characters {
-        has_work |= character.needs_frame(!outputs.is_empty());
-        active |= character.gesturing();
-    }
-    let rate = FrameRate::select(has_work, active, control.obscured || frame.locked());
-    if control.rate != rate {
-        tracing::debug!(
-            fps = rate.fps(),
-            obscured = control.obscured,
-            "overlay cadence changed"
-        );
-        control.rate = rate;
-    }
-}
-
-#[cfg(windows)]
-fn poll_visibility(mut last: Local<Option<std::time::Instant>>, mut control: ResMut<Control>) {
-    let now = std::time::Instant::now();
-    if last.is_some_and(|stamp| now.duration_since(stamp) < std::time::Duration::from_millis(250)) {
-        return;
-    }
-    *last = Some(now);
-    let obscured = ene_platform_os::windows::avatar_obscured();
-    if control.obscured != obscured {
-        control.obscured = obscured;
-    }
-}
-
-fn ready(control: Res<Control>) {
-    let _disconnected = control.into_inner().output.try_send(FrameOutput::Ready);
-}
-
-#[derive(Resource)]
-struct Inbox(flume::Receiver<Request>);
-
-fn sample_audio(frame: Res<Frame>, mut characters: Query<&mut Character>) {
-    frame.into_inner().0.speaking(|speaker, rms| {
-        for mut character in &mut characters {
-            character.lip = if character.id == speaker { rms } else { 0. };
-        }
-    });
-}
-
-/// Exclusive on purpose: a batch that arrives in one frame is applied to the
-/// World immediately, so `add` followed by `get` in the same batch is coherent
-/// and no artificial one-request-per-frame throttle is needed.
-fn requests(world: &mut World, avatars: &mut QueryState<(Entity, &mut Character)>) {
-    for _ in 0..64 {
-        let request = match world.resource::<Inbox>().0.try_recv() {
-            Ok(request) => request,
-            Err(flume::TryRecvError::Empty) => break,
-            Err(flume::TryRecvError::Disconnected) => {
-                cancel_motions(world);
-                world.write_message(AppExit::Success);
-                break;
-            }
-        };
-        let id = request.id;
-        let quitting = matches!(request.command, Command::Quit {});
-        let result = match apply_command(world, avatars, request) {
-            Ok(Disposition::Deferred) => continue,
-            Ok(Disposition::Reply(value)) => Ok(value),
-            Err(error) => Err(error),
-        };
-        // A one-way notification has no id and must not answer, or the client
-        // would have to drain replies it never asked for.
-        if !send_command_reply(world, id, result) || quitting {
-            return;
-        }
-    }
-}
-
-fn find_target_entity(
-    world: &mut World,
-    avatars: &mut QueryState<(Entity, &mut Character)>,
-    command: &Command,
-) -> Option<Entity> {
-    let target_name = match command {
-        Command::Add { character, .. }
-        | Command::Set { character, .. }
-        | Command::Update { character, .. }
-        | Command::Motion { character, .. }
-        | Command::Remove { character }
-        | Command::Center { character, .. }
-        | Command::Expression { character, .. }
-        | Command::LookAt { character, .. }
-        | Command::Resize { character, .. }
-        | Command::Place { character, .. } => character.as_str(),
-        _ => return None,
-    };
-    avatars
-        .iter(world)
-        .find(|(_, c)| c.id == target_name)
-        .map(|(entity, _)| entity)
-}
-
-fn apply_command(
-    world: &mut World,
-    avatars: &mut QueryState<(Entity, &mut Character)>,
-    request: Request,
-) -> Result<Disposition> {
-    let Request { id, command } = request;
-    let target = find_target_entity(world, avatars, &command);
-    let applied = match command {
-        Command::Add { character, config } => {
-            apply_add_or_set(world, true, target, character, config)
-        }
-        Command::Set { character, config } => {
-            apply_add_or_set(world, false, target, character, config)
-        }
-        Command::Update {
-            character,
-            config,
-            placement,
-        } => apply_update(world, target, character, config, placement),
-        Command::Motion {
-            motion, looping, ..
-        } => {
-            apply_motion(world, target, motion, looping, id)?;
-            return Ok(Disposition::Deferred);
-        }
-        Command::Get {} => {
-            return world
-                .run_system_cached(snapshot)
-                .map(|value| Disposition::Reply(Some(value)))
-                .map_err(|error| anyhow::anyhow!("{error}"));
-        }
-        Command::Remove { .. } => {
-            let entity = target.ok_or(anyhow::anyhow!("unknown character"))?;
-            cancel_motion(world, entity);
-            world.despawn(entity);
+fn send(out: &flume::Sender<FrameOutput>, message: FrameOutput) -> Result<()> {
+    match out.try_send(message) {
+        Ok(()) | Err(flume::TrySendError::Full(FrameOutput::Event(AvatarEvent::Head { .. }))) => {
             Ok(())
         }
-        Command::Center { monitor, .. } => apply_position(world, target, monitor, None),
-        Command::Resize { size_percent, .. } => {
-            anyhow::ensure!(
-                (50.0..=200.0).contains(&size_percent),
-                "invalid avatar scale"
-            );
-            let mut character = world
-                .get_mut::<Character>(target.ok_or_else(|| anyhow::anyhow!("unknown character"))?)
-                .ok_or_else(|| anyhow::anyhow!("unknown character"))?;
-            character.config.size_percent = size_percent;
-            Ok(())
-        }
-        Command::Expression { name, .. } => apply_expression(world, target, name),
-        Command::LookAt {
-            yaw_deg, pitch_deg, ..
-        } => apply_look_at(world, target, yaw_deg, pitch_deg),
-        Command::Place {
-            monitor,
-            position,
-            follow_foreground,
-            ..
-        } => apply_place(world, target, monitor, position, follow_foreground),
-        Command::Quit {} => {
-            cancel_motions(world);
-            world.write_message(AppExit::Success);
-            Ok(())
-        }
-    };
-    applied.map(|()| Disposition::Reply(None))
-}
-
-fn send_command_reply(
-    world: &mut World,
-    id: Option<u64>,
-    result: Result<Option<RendererSnapshot>>,
-) -> bool {
-    match id {
-        Some(id) => {
-            if let Err(error) = world
-                .resource::<Control>()
-                .output
-                .try_send(reply(id, result))
-            {
-                error!("renderer output unavailable: {error}");
-                world.write_message(AppExit::error());
-                return false;
-            }
-        }
-        None => {
-            if let Err(error) = result {
-                warn!("dropped a one-way command: {error}");
-            }
-        }
+        Err(error) => Err(error.into()),
     }
-    true
 }
 
 fn reply(id: u64, result: Result<Option<RendererSnapshot>>) -> FrameOutput {
     FrameOutput::Reply {
         id,
         result: result.map_err(|error| Rejected(error.to_string())),
-    }
-}
-
-/// Flush model and interaction events after command replies.
-fn publish(
-    control: Res<Control>,
-    mut events: ResMut<Messages<Notification>>,
-    mut motions: ResMut<Messages<MotionOutcome>>,
-    mut exit: MessageWriter<AppExit>,
-    characters: Query<&Character>,
-    expressions: ene_vrm::FacialExpressions,
-) {
-    let output = &control.into_inner().output;
-    let expressions = expressions.into_reader();
-    let replies = motions
-        .drain()
-        .map(|motion| reply(motion.request, motion.result.map(|()| None)));
-    let events = events.drain().map(|Notification(mut event)| {
-        if let AvatarEvent::State {
-            character,
-            status: AvatarStatus::Ready | AvatarStatus::Suspended,
-            expressions: supported,
-            ..
-        } = &mut event
-            && let Some(root) = characters
-                .iter()
-                .find(|actor| actor.id == *character)
-                .and_then(|actor| actor.root)
-        {
-            supported.extend(expressions(root));
-        }
-        if let AvatarEvent::State { status, .. } = &event {
-            tracing::debug!(?status, "avatar model state changed");
-        }
-        FrameOutput::Event(event)
-    });
-    for message in replies.chain(events) {
-        if let Err(error) = output.try_send(message) {
-            if matches!(
-                &error,
-                flume::TrySendError::Full(FrameOutput::Event(AvatarEvent::Head { .. }))
-            ) {
-                continue;
-            }
-            error!("renderer output unavailable: {error}");
-            exit.write(AppExit::error());
-            break;
-        }
     }
 }
 

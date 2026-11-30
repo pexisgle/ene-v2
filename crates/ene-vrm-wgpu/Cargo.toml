@@ -10,11 +10,17 @@ workspace = true
 
 [dependencies]
 async-channel = "2.5"
-bevy = { workspace = true, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_animation", "bevy_color", "bevy_core_pipeline", "bevy_gltf", "bevy_image", "bevy_light", "bevy_log", "bevy_mesh", "bevy_pbr", "bevy_picking", "bevy_render", "bevy_shader", "bevy_window", "bevy_world_serialization", "gltf_animation", "png", "morph_animation", "reflect_auto_register"] }
+base64.workspace = true
+cap-std.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.33"
+gltf = { version = "1.4", default-features = false, features = ["utils", "extensions", "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+percent-encoding = "2"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 ene-client-core.workspace = true
 flume.workspace = true
 tracing.workspace = true
-ene-vrm = { path = "../../crates/ene-vrm" }
 serde.workspace = true
 serde_json = "1"
 tempfile.workspace = true
@@ -23,11 +29,11 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 ene-platform-os.workspace = true
-bevy = { workspace = true, features = ["statically-linked-dxc"] }
-bevy_winit = { version = "0.20.1", default-features = false }
+wgpu = { version = "30", default-features = false, features = ["dx12", "static-dxc"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-csd-adwaita"] }
 ene-overlay-shell = { path = "../ene-overlay-shell" }
 exwlshellev = "0.20.1"
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }

@@ -1,44 +1,51 @@
-//! Winit owns the platform event loop for the lifetime of the overlay thread.
-//! Each run owns its Bevy world, native windows, and GPU surfaces.
+//! Winit keeps the event loop alive across overlay scene restarts.
 
-use crate::{control::Control, desktop::Output};
-use anyhow::Result;
-use bevy::{
-    app::AppExit,
-    input::{ButtonState, mouse::MouseButtonInput},
-    prelude::*,
-    window::{
-        CursorMoved, CursorOptions, FileDragAndDrop, RawHandleWrapper, WindowEvent, WindowPosition,
-        WindowWrapper,
-    },
+#[cfg(windows)]
+mod windows;
+
+use crate::{
+    control::Control,
+    desktop::{Action, Input, Output},
+    gpu::{self, Graphics, Target},
 };
+use anyhow::Result;
+use glam::Vec2;
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
     time::Instant,
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, MouseButton as NativeButton, WindowEvent as NativeEvent},
+    dpi::PhysicalSize,
+    event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     platform::run_on_demand::EventLoopExtRunOnDemand,
-    window::{Window as NativeWindow, WindowAttributes, WindowId},
+    window::{Window, WindowId},
 };
 
-pub(crate) fn run(mut app: App, slot: &mut Option<EventLoop<()>>) -> Result<AppExit> {
+pub(crate) fn run(
+    scene: Control,
+    slot: &mut Option<EventLoop<()>>,
+    wake: &crate::NativeWake,
+) -> Result<()> {
     let event_loop = event_loop(slot)?;
-    crate::finish_plugins(&mut app);
+    wake.set(event_loop.create_proxy());
     let mut run = Run {
-        #[cfg(windows)]
-        monitors: bevy::ecs::system::SystemState::new(app.world_mut()),
-        app,
+        scene,
+        instance: gpu::instance(),
+        gpu: None,
         windows: HashMap::new(),
+        next_key: 0,
         deadline: Instant::now(),
-        exit: AppExit::Success,
+        error: None,
+        #[cfg(windows)]
+        last_visibility: None,
     };
+    run.scene.ready()?;
     event_loop.run_app_on_demand(&mut run)?;
-    Ok(run.exit)
+    run.error.map_or(Ok(()), Err)
 }
 
 fn event_loop(slot: &mut Option<EventLoop<()>>) -> Result<&mut EventLoop<()>> {
@@ -57,13 +64,27 @@ fn event_loop(slot: &mut Option<EventLoop<()>>) -> Result<&mut EventLoop<()>> {
 }
 
 struct Run {
-    // The render world releases its handles before the native windows are dropped.
-    app: App,
-    windows: HashMap<WindowId, OverlayWindow>,
+    scene: Control,
+    windows: HashMap<WindowId, Native>,
+    gpu: Option<Graphics>,
+    instance: wgpu::Instance,
     deadline: Instant,
-    exit: AppExit,
+    error: Option<anyhow::Error>,
+    next_key: u64,
     #[cfg(windows)]
-    monitors: bevy::ecs::system::SystemState<bevy_winit::CreateMonitorParams<'static, 'static>>,
+    last_visibility: Option<Instant>,
+}
+
+struct Native {
+    target: Target,
+    #[cfg(windows)]
+    window: Arc<Window>,
+    output: Output,
+    cursor: Option<Vec2>,
+    #[cfg(windows)]
+    hit_test: Option<bool>,
+    #[cfg(windows)]
+    monitor: winit::monitor::MonitorHandle,
 }
 
 impl ApplicationHandler for Run {
@@ -71,22 +92,35 @@ impl ApplicationHandler for Run {
         self.deadline = Instant::now();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: NativeEvent) {
-        let Some(window) = self.windows.get(&id) else {
+    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+        self.deadline = Instant::now();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
-        let entity = window.entity;
         match event {
-            NativeEvent::CloseRequested | NativeEvent::Destroyed => event_loop.exit(),
-            NativeEvent::Resized(size) => self.resize(entity, size),
-            NativeEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(mut window) = self.app.world_mut().get_mut::<Window>(entity) {
-                    window.resolution.set_scale_factor(scale_factor as f32);
-                }
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                window.resize(size);
+                self.scene.set_output(window.output.clone());
+                self.deadline = Instant::now();
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                window.output.units_per_logical_pixel = scale_factor as f32;
+                window.cursor = None;
+                self.scene.set_output(window.output.clone());
+                self.deadline = Instant::now();
+            }
+            WindowEvent::Focused(false) => self.scene.cancel_pointer(),
             event => {
-                if let Some(event) = pointer_event(entity, window.native.scale_factor(), event) {
-                    self.app.world_mut().write_message(event);
+                if let Some(input) = window.input(event) {
+                    self.scene.input(input);
+                    // Pull a paused overlay out of its topology polling interval.
+                    if self.scene.rate.fps() == 0 {
+                        self.deadline = Instant::now();
+                    }
                 }
             }
         }
@@ -94,21 +128,16 @@ impl ApplicationHandler for Run {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if Instant::now() >= self.deadline {
-            // Let run_on_demand unwind its platform state through exit(), even
-            // if a system or a GPU driver callback unwinds during the frame.
-            let updated = catch_unwind(AssertUnwindSafe(|| self.frame(event_loop)));
-            match updated {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "native overlay frame failed");
-                    self.exit = AppExit::error();
-                    event_loop.exit();
-                }
-                Err(_) => {
-                    tracing::warn!("native overlay frame panicked");
-                    self.exit = AppExit::error();
-                    event_loop.exit();
-                }
+            // Exit normally so the same event loop can restart a failed scene.
+            let result = catch_unwind(AssertUnwindSafe(|| self.frame(event_loop)));
+            let error = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some(anyhow::anyhow!("native avatar frame panicked")),
+            };
+            if let Some(error) = error {
+                self.error = Some(error);
+                event_loop.exit();
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.deadline));
@@ -117,185 +146,123 @@ impl ApplicationHandler for Run {
 
 impl Run {
     fn frame(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        let now = Instant::now();
         #[cfg(windows)]
-        {
-            let world = self.app.world_mut();
-            bevy_winit::create_monitors(event_loop, self.monitors.get_mut(world)?);
-            self.monitors.apply(world);
+        self.sync_monitors(event_loop, now)?;
+        #[cfg(target_os = "linux")]
+        if self.windows.is_empty() {
+            self.open_toplevel(event_loop)?;
         }
-        self.app.update();
-        if let Some(exit) = self.app.should_exit() {
-            self.exit = exit;
+        #[cfg(windows)]
+        self.sync_capture();
+        let gpu = self.gpu.as_ref();
+        if let Some(gpu) = gpu {
+            gpu.available()?;
+        }
+        let Some(active) = self.scene.tick(now, gpu)? else {
             event_loop.exit();
             return Ok(());
-        }
-        self.sync_windows(event_loop)?;
-        self.deadline = Instant::now() + self.app.world().resource::<Control>().rate.interval();
-        Ok(())
-    }
-
-    fn resize(&mut self, entity: Entity, size: PhysicalSize<u32>) {
-        if let Some(mut window) = self.app.world_mut().get_mut::<Window>(entity) {
-            window
-                .resolution
-                .set_physical_resolution(size.width, size.height);
-        }
-    }
-
-    fn sync_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let world = self.app.world_mut();
-        self.windows
-            .retain(|_, window| world.get::<Window>(window.entity).is_some());
-        let mut query = world.query_filtered::<(Entity, &Window, &CursorOptions), With<Output>>();
-        let mut created = Vec::new();
-        for (entity, config, cursor) in query.iter(world) {
-            if let Some(window) = self
-                .windows
-                .values_mut()
-                .find(|window| window.entity == entity)
-            {
-                window.sync(config, cursor);
-            } else {
-                let window = OverlayWindow::new(event_loop, entity, config, cursor)?;
-                created.push((entity, window.handle.clone()));
-                self.windows.insert(window.native.id(), window);
-            }
-        }
-        for (entity, handle) in created {
-            world.entity_mut(entity).insert(handle);
-        }
-        Ok(())
-    }
-}
-
-struct OverlayWindow {
-    entity: Entity,
-    native: WindowWrapper<NativeWindow>,
-    handle: RawHandleWrapper,
-    #[cfg(windows)]
-    geometry: (WindowPosition, PhysicalSize<u32>),
-    #[cfg(windows)]
-    hit_test: Option<bool>,
-}
-
-impl OverlayWindow {
-    fn new(
-        event_loop: &ActiveEventLoop,
-        entity: Entity,
-        config: &Window,
-        cursor: &CursorOptions,
-    ) -> Result<Self> {
-        let native = WindowWrapper::new(event_loop.create_window(attributes(config))?);
-        let handle = RawHandleWrapper::new(&native)?;
-        let mut window = Self {
-            entity,
-            native,
-            handle,
-            #[cfg(windows)]
-            geometry: (config.position, size(config)),
-            #[cfg(windows)]
-            hit_test: None,
         };
-        window.sync(config, cursor);
-        Ok(window)
-    }
-
-    fn sync(&mut self, _config: &Window, _cursor: &CursorOptions) {
-        #[cfg(windows)]
-        {
-            let geometry = (_config.position, size(_config));
-            if self.geometry != geometry {
-                if let Some(position) = position(geometry.0) {
-                    self.native.set_outer_position(position);
-                }
-                let _immediate = self.native.request_inner_size(geometry.1);
-                self.geometry = geometry;
-            }
-            if self.hit_test != Some(_cursor.hit_test) {
-                if self.native.set_cursor_hittest(_cursor.hit_test).is_ok() {
-                    self.hit_test = Some(_cursor.hit_test);
-                }
-                super::windows::non_activating(&self.handle);
+        for window in self.windows.values_mut() {
+            #[cfg(windows)]
+            window.sync_input(&self.scene);
+            if let Some(gpu) = gpu {
+                window.target.render(
+                    gpu,
+                    &window.output,
+                    &self.scene.characters,
+                    active,
+                    self.scene.time,
+                )?;
             }
         }
+        self.deadline = now + self.scene.rate.interval();
+        Ok(())
     }
-}
 
-fn size(window: &Window) -> PhysicalSize<u32> {
-    PhysicalSize::new(window.physical_width(), window.physical_height())
-}
-
-fn position(position: WindowPosition) -> Option<PhysicalPosition<i32>> {
-    match position {
-        WindowPosition::At(position) => Some(PhysicalPosition::new(position.x, position.y)),
-        _ => None,
+    fn target(&mut self, window: &Arc<Window>) -> Result<Target> {
+        let surface = self.instance.create_surface(window.clone())?;
+        if self.gpu.is_none() {
+            self.gpu = Some(Graphics::open(&self.instance, Some(&surface))?);
+        }
+        Target::new(
+            self.gpu
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("avatar GPU unavailable"))?,
+            surface,
+        )
     }
-}
 
-fn attributes(config: &Window) -> WindowAttributes {
-    use bevy::window::WindowLevel;
-    let level = match config.window_level {
-        WindowLevel::AlwaysOnTop => winit::window::WindowLevel::AlwaysOnTop,
-        WindowLevel::AlwaysOnBottom => winit::window::WindowLevel::AlwaysOnBottom,
-        WindowLevel::Normal => winit::window::WindowLevel::Normal,
-    };
-    let mut attrs = NativeWindow::default_attributes()
-        .with_title(&config.title)
-        .with_inner_size(size(config))
-        .with_active(config.focused)
-        .with_window_level(level)
-        .with_resizable(config.resizable)
-        .with_decorations(config.decorations)
-        .with_transparent(config.transparent);
-    if let Some(position) = position(config.position) {
-        attrs = attrs.with_position(position);
-    }
-    #[cfg(windows)]
-    let attrs = {
-        use winit::platform::windows::WindowAttributesExtWindows as _;
-        attrs.with_skip_taskbar(config.skip_taskbar)
-    };
     #[cfg(target_os = "linux")]
-    let attrs = {
+    fn open_toplevel(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         use winit::platform::wayland::WindowAttributesExtWayland as _;
-        attrs.with_name("ene-client-avatar", "")
-    };
-    attrs
+        let window = Arc::new(
+            event_loop.create_window(
+                Window::default_attributes()
+                    .with_title("ene-client-avatar")
+                    .with_name("ene-client-avatar", "")
+                    .with_inner_size(PhysicalSize::new(480, 640))
+                    .with_decorations(false)
+                    .with_transparent(true),
+            )?,
+        );
+        let size = window.inner_size();
+        let output = Output {
+            key: self.next_key,
+            name: "Wayland".into(),
+            origin: Vec2::ZERO,
+            size: Vec2::new(size.width as f32, size.height as f32),
+            units_per_logical_pixel: window.scale_factor() as f32,
+            buffer_scale: 1.,
+        };
+        self.next_key += 1;
+        let target = self.target(&window)?;
+        self.scene.set_output(output.clone());
+        self.windows.insert(
+            window.id(),
+            Native {
+                target,
+                output,
+                cursor: None,
+            },
+        );
+        Ok(())
+    }
 }
 
-fn pointer_event(entity: Entity, scale: f64, event: NativeEvent) -> Option<WindowEvent> {
-    Some(match event {
-        NativeEvent::CursorMoved { position, .. } => {
-            let position = position.to_logical::<f32>(scale);
-            CursorMoved {
-                window: entity,
-                position: Vec2::new(position.x, position.y),
-                delta: None,
+impl Native {
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.output.size = Vec2::new(size.width as f32, size.height as f32);
+    }
+
+    fn input(&mut self, event: WindowEvent) -> Option<Input> {
+        let action = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some(
+                    Vec2::new(position.x as f32, position.y as f32)
+                        / self.output.units_per_logical_pixel,
+                );
+                Action::Move
             }
-            .into()
-        }
-        NativeEvent::MouseInput { state, button, .. } => {
-            let button = match button {
-                NativeButton::Left => MouseButton::Left,
-                NativeButton::Right => MouseButton::Right,
+            WindowEvent::MouseInput { state, button, .. } => match (state, button) {
+                (ElementState::Pressed, MouseButton::Left) => Action::Press,
+                (ElementState::Released, MouseButton::Left) => Action::Release,
+                (ElementState::Pressed, MouseButton::Right) => Action::MenuPress,
+                (ElementState::Released, MouseButton::Right) => Action::MenuRelease,
                 _ => return None,
-            };
-            let state = match state {
-                ElementState::Pressed => ButtonState::Pressed,
-                ElementState::Released => ButtonState::Released,
-            };
-            MouseButtonInput {
-                window: entity,
-                button,
-                state,
-            }
-            .into()
-        }
-        NativeEvent::DroppedFile(path_buf) => FileDragAndDrop::DroppedFile {
-            window: entity,
-            path_buf,
-        }
-        .into(),
-        _ => return None,
-    })
+            },
+            WindowEvent::DroppedFile(path) => Action::Files(vec![path]),
+            _ => return None,
+        };
+        #[cfg(windows)]
+        let fallback =
+            || windows::cursor_position().map(|point| self.output.logical_position(point));
+        #[cfg(not(windows))]
+        let fallback = || None;
+        Some(Input {
+            window: self.output.key,
+            local: self.cursor.or_else(fallback)?,
+            action,
+        })
+    }
 }

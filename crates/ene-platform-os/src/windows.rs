@@ -225,15 +225,6 @@ pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
 
 pub mod input;
 
-/// Select the DirectComposition swapchain, which supports alpha blending.
-pub fn configure_avatar_swapchain() {
-    if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_some() {
-        return;
-    }
-    // SAFETY: std guarantees process environment mutation is thread-safe on Windows.
-    unsafe { std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual") };
-}
-
 /// Stops the overlay while the secure desktop is active or a fullscreen application covers it.
 pub fn avatar_obscured() -> bool {
     use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};

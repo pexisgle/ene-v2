@@ -1,302 +1,149 @@
-//! Clip playback for a character: the pending change, the crossfade, and the
-//! systems that apply them.
+use crate::asset::{Clip, Pose};
+use std::sync::Arc;
 
-use super::{AvatarState, Character, Notification, load_error, load_motion};
-use anyhow::Result;
-use bevy::{animation::graph::AnimationNodeType, prelude::*};
-use ene_client_core::avatar::AvatarEvent;
+const FADE: f32 = 0.3;
 
-const MOTION_FADE_SECS: f32 = 0.3;
-
-pub(super) enum Pending {
-    Initial(u64),
-    Change(MotionChange),
+#[derive(Default)]
+pub(super) struct Playback {
+    current: Option<Playing>,
+    outgoing: Vec<Fade>,
 }
 
-pub(super) struct MotionChange {
-    path: Option<String>,
-    looping: bool,
-    request: Option<u64>,
-    phase: ClipChange,
-}
-
-enum ClipChange {
-    Loading(Handle<AnimationClip>),
-    // Bevy threads a newly assigned graph leaf on the next frame.
-    Attaching {
-        clip: Handle<AnimationClip>,
-        node: AnimationNodeIndex,
-    },
-    Rest,
-}
-
-#[derive(Message)]
-pub(crate) struct MotionOutcome {
-    pub(crate) request: u64,
-    pub(crate) result: Result<()>,
-}
-
-impl Pending {
-    pub(super) fn change(
-        server: &AssetServer,
-        path: Option<String>,
-        looping: bool,
-        request: Option<u64>,
-    ) -> Self {
-        let phase = path.as_ref().map_or(ClipChange::Rest, |path| {
-            ClipChange::Loading(load_motion(server, path))
-        });
-        Self::Change(MotionChange {
-            path,
-            looping,
-            request,
-            phase,
-        })
-    }
-
-    pub(super) fn rejected(&self, reason: anyhow::Error) -> Option<MotionOutcome> {
-        let request = match self {
-            Self::Initial(request) => Some(*request),
-            Self::Change(change) => change.request,
-        }?;
-        Some(MotionOutcome {
-            request,
-            result: Err(reason),
-        })
-    }
-}
-
-pub(super) struct FadingMotion {
-    node: AnimationNodeIndex,
-    start_weight: f32,
+struct Fade {
+    clip: Playing,
+    weight: f32,
     elapsed: f32,
 }
 
-impl Character {
-    pub(super) fn play_motion(&mut self, player: &mut AnimationPlayer, node: AnimationNodeIndex) {
-        if !self.config.playing || self.state != AvatarState::Ready {
-            player.stop_all();
-            self.fading.clear();
-        } else if let Some(previous) = self.main
-            && let Some(animation) = player.animation(previous)
+struct Playing {
+    clip: Arc<Clip>,
+    time: f32,
+    looping: bool,
+    finished: bool,
+    request: Option<u64>,
+    weight: f32,
+}
+
+impl Playback {
+    pub fn change(
+        &mut self,
+        clip: Option<Arc<Clip>>,
+        looping: bool,
+        request: Option<u64>,
+        crossfade: bool,
+    ) {
+        if !crossfade || clip.is_none() {
+            self.outgoing.clear();
+            self.current = None;
+        } else if let Some(current) = self.current.take()
+            && current.weight > 0.
         {
-            let weight = animation.weight();
-            if weight > 0. {
-                self.fading.push(FadingMotion {
-                    node: previous,
-                    start_weight: weight,
-                    elapsed: 0.,
-                });
-            } else {
-                player.stop(previous);
-            }
+            let weight = current.weight;
+            self.outgoing.push(Fade {
+                clip: current,
+                weight,
+                elapsed: 0.,
+            });
         }
-        self.main = Some(node);
-        let start_weight = if self.fading.is_empty() { 1. } else { 0. };
-        let animation = player.start(node).set_weight(start_weight);
-        if self.config.looping {
-            animation.repeat();
-        }
-        if !self.config.playing || self.state != AvatarState::Ready {
-            animation.pause();
-        }
+        self.current = clip.map(|clip| Playing {
+            clip,
+            time: 0.,
+            looping,
+            finished: false,
+            request,
+            weight: f32::from(self.outgoing.is_empty()),
+        });
     }
 
-    pub(super) fn advance_fades(&mut self, player: &mut AnimationPlayer, delta: f32) {
-        // Each outgoing clip fades independently from its visible weight.
-        // Interrupting again leaves all earlier fades on their original clocks.
+    pub fn times(&self) -> Vec<f32> {
+        self.outgoing
+            .iter()
+            .map(|fade| fade.clip.time)
+            .chain(self.current.iter().map(|clip| clip.time))
+            .collect()
+    }
+
+    pub fn advance(&mut self, dt: f32, looping: bool) -> Option<Option<u64>> {
         let mut outgoing = 0.;
-        self.fading.retain_mut(|fade| {
-            fade.elapsed += delta;
-            if fade.elapsed >= MOTION_FADE_SECS {
-                player.stop(fade.node);
+        self.outgoing.retain_mut(|fade| {
+            fade.elapsed += dt;
+            let t = fade.elapsed / FADE;
+            if t >= 1. {
                 return false;
             }
-            if let Some(animation) = player.animation_mut(fade.node) {
-                let t = fade.elapsed / MOTION_FADE_SECS;
-                let weight = fade.start_weight * (1. - t * t * (3. - 2. * t));
-                animation.set_weight(weight);
-                outgoing += weight;
-            }
+            fade.clip.weight = fade.weight * (1. - t * t * (3. - 2. * t));
+            outgoing += fade.clip.weight;
+            fade.clip.advance(dt);
             true
         });
-        if let Some(animation) = self.main.and_then(|node| player.animation_mut(node)) {
-            animation.set_weight((1. - outgoing).max(0.));
+        let current = self.current.as_mut()?;
+        if looping && !current.looping {
+            current.finished = false;
         }
+        current.looping = looping;
+        current.weight = (1. - outgoing).max(0.);
+        current.advance(dt).then_some(current.request)
     }
-}
 
-/// Applies a motion change once its clip is loaded, fading over 300 ms instead
-/// of rebuilding the character.
-pub(super) fn motion_change(
-    server: Res<AssetServer>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut characters: Query<&mut Character>,
-    mut roots: Query<(&mut AnimationPlayer, &AnimationGraphHandle)>,
-    mut outcomes: MessageWriter<MotionOutcome>,
-) {
-    let server = server.into_inner();
-    for mut c in &mut characters {
-        let Some(pending) = c.pending.take() else {
-            continue;
-        };
-        let (request, result) = match pending {
-            Pending::Initial(request) => match &c.state {
-                AvatarState::Loading => {
-                    c.pending = Some(Pending::Initial(request));
-                    continue;
-                }
-                AvatarState::Ready | AvatarState::Suspended => (Some(request), Ok(())),
-                AvatarState::Error(_) => (
-                    Some(request),
-                    Err(anyhow::anyhow!("the animation asset could not be loaded")),
-                ),
-            },
-            Pending::Change(mut change) => {
-                match change.advance(server, &mut graphs, &mut roots, &mut c) {
-                    Some(result) => (change.request, result),
-                    None => {
-                        c.pending = Some(Pending::Change(change));
-                        continue;
-                    }
-                }
-            }
-        };
-        if let Some(request) = request {
-            outcomes.write(MotionOutcome { request, result });
-        }
-    }
-}
-
-impl MotionChange {
-    fn advance(
-        &mut self,
-        server: &AssetServer,
-        graphs: &mut Assets<AnimationGraph>,
-        roots: &mut Query<(&mut AnimationPlayer, &AnimationGraphHandle)>,
-        c: &mut Character,
-    ) -> Option<Result<()>> {
-        if matches!(c.state, AvatarState::Error(_)) {
-            return Some(Err(anyhow::anyhow!(
-                "the animation asset could not be loaded"
-            )));
-        }
-        if let ClipChange::Loading(clip) = &self.phase
-            && let Some(error) = load_error(server, clip.id().untyped(), false)
+    pub fn pose(&self) -> Pose {
+        let mut pose = Pose::default();
+        let mut total = 0.;
+        for clip in self
+            .outgoing
+            .iter()
+            .map(|fade| &fade.clip)
+            .chain(&self.current)
         {
-            warn!(character = %c.id, %error, "the motion did not load");
-            return Some(Err(anyhow::anyhow!(
-                "the animation asset could not be loaded"
-            )));
-        }
-        let (mut player, handle) = roots.get_mut(c.root?).ok()?;
-        let playing = match &self.phase {
-            ClipChange::Rest => None,
-            ClipChange::Loading(clip) => {
-                if !server.is_loaded_with_dependencies(clip.id()) {
-                    return None;
-                }
-                let (node, rebuild) = motion_node(graphs, &handle.0, &player, clip)?;
-                if rebuild {
-                    self.phase = ClipChange::Attaching {
-                        clip: clip.clone(),
-                        node,
-                    };
-                    return None;
-                }
-                Some((clip.clone(), node))
-            }
-            ClipChange::Attaching { clip, node } => Some((clip.clone(), *node)),
-        };
-        c.config.motion = self.path.take();
-        c.config.looping = self.looping;
-        c.motion_request = self.request;
-        if let Some((clip, node)) = playing {
-            c.play_motion(&mut player, node);
-            c.motion = Some(clip);
-        } else {
-            player.stop_all();
-            c.motion = None;
-            c.main = None;
-            c.fading.clear();
-            if let Some(mut graph) = graphs.get_mut(&handle.0)
-                && graph.nodes().count() > 1
-            {
-                *graph = AnimationGraph::new();
+            if clip.weight > 0. {
+                total += clip.weight;
+                pose.mix(clip.clip.sample(clip.time), clip.weight / total);
             }
         }
-        Some(Ok(()))
+        pose
     }
 }
 
-pub(super) fn motion_node(
-    graphs: &mut Assets<AnimationGraph>,
-    handle: &Handle<AnimationGraph>,
-    player: &AnimationPlayer,
-    clip: &Handle<AnimationClip>,
-) -> Option<(AnimationNodeIndex, bool)> {
-    // An active instance may still supply the outgoing pose of a replayed clip.
-    let graph = graphs.get(handle)?;
-    let mut idle = None;
-    for node in graph
-        .nodes()
-        .filter(|&node| !player.is_playing_animation(node))
-    {
-        if let AnimationNodeType::Clip(previous) = &graph.get(node)?.node_type {
-            if previous == clip {
-                return Some((node, false));
-            }
-            idle.get_or_insert(node);
+impl Playing {
+    fn advance(&mut self, dt: f32) -> bool {
+        if self.finished {
+            return false;
         }
-    }
-    let mut graph = graphs.get_mut(handle)?;
-    let node = if let Some(node) = idle {
-        graph.get_mut(node)?.node_type = AnimationNodeType::Clip(clip.clone());
-        node
-    } else {
-        let root = graph.root;
-        graph.add_clip(clip.clone(), 1., root)
-    };
-    Some((node, true))
-}
-
-pub(super) fn advance_fades(
-    time: Res<Time>,
-    mut characters: Query<&mut Character>,
-    mut players: Query<&mut AnimationPlayer>,
-) {
-    let delta = time.into_inner().delta_secs();
-    for mut c in &mut characters {
-        if c.config.playing
-            && c.state == AvatarState::Ready
-            && !c.fading.is_empty()
-            && let Some(mut player) = c.root.and_then(|root| players.get_mut(root).ok())
-        {
-            c.advance_fades(&mut player, delta);
+        let duration = self.clip.duration;
+        let time = self.time + dt;
+        if self.looping {
+            self.time = if duration > 0. { time % duration } else { 0. };
+            return false;
         }
+        self.time = time.min(duration);
+        self.finished = time >= duration;
+        self.finished
     }
 }
 
-pub fn notify_finished(
-    characters: Query<&Character>,
-    players: Query<&AnimationPlayer>,
-    mut events: MessageWriter<Notification>,
-) {
-    for c in &characters {
-        if c.config.playing
-            && !c.config.looping
-            && c.state == AvatarState::Ready
-            && let Some(animation) = c
-                .main
-                .and_then(|node| players.get(c.root?).ok()?.animation(node))
-            && !animation.is_paused()
-            && animation.is_finished()
-            && animation.just_completed()
-        {
-            events.write(Notification(AvatarEvent::Finished {
-                character: c.id.clone(),
-                request_id: c.motion_request,
-            }));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn replay_keeps_the_outgoing_poses_and_finishes_a_one_shot_once() {
+        let clip = Arc::new(
+            Clip::load(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/vrma/idle-breath.vrma"),
+            )
+            .unwrap(),
+        );
+        let mut playback = Playback::default();
+        playback.change(Some(clip.clone()), true, Some(1), false);
+        playback.advance(0.2, true);
+        playback.change(Some(clip.clone()), false, Some(2), true);
+        playback.advance(0.1, false);
+        let times = playback.times();
+        playback.change(Some(clip.clone()), false, Some(3), true);
+        assert_eq!(playback.times(), [times[0], times[1], 0.]);
+        playback.advance(0.31, false);
+        assert_eq!(playback.times().len(), 1);
+        assert_eq!(playback.advance(clip.duration, false), Some(Some(3)));
+        assert_eq!(playback.advance(clip.duration, false), None);
     }
 }

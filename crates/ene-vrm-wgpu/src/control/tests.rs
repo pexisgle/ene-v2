@@ -3,7 +3,7 @@ use crate::{character::Config, desktop::Output};
 use ene_client_core::avatar::{AvatarEvent, AvatarStatus};
 
 struct Harness {
-    app: App,
+    scene: Control,
     input: flume::Sender<Request>,
     output: flume::Receiver<FrameOutput>,
     frame: Arc<AvatarFrameState>,
@@ -11,62 +11,20 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let plugins = DefaultPlugins
-            .build()
-            .disable::<AssetPlugin>()
-            .disable::<bevy::render::RenderPlugin>()
-            .disable::<bevy::log::LogPlugin>();
-        // Workspace tests can enable Bevy's native event loop through feature unification.
-        #[cfg(windows)]
-        let plugins = if plugins.contains::<bevy_winit::WinitPlugin>() {
-            plugins.disable::<bevy_winit::WinitPlugin>()
-        } else {
-            plugins
-        };
-        let mut app = App::new();
-        app.add_plugins(AssetPlugin {
-            unapproved_path_mode: bevy::asset::UnapprovedPathMode::Deny,
-            ..default()
-        })
-        .init_asset::<Shader>()
-        .init_asset_loader::<bevy::shader::ShaderLoader>()
-        .add_plugins(plugins.set(WindowPlugin {
-            primary_window: None,
-            exit_condition: bevy::window::ExitCondition::DontExit,
-            ..default()
-        }))
-        .register_asset_loader(bevy::image::ImageLoader::new(
-            bevy::image::CompressedImageFormats::NONE,
-        ))
-        .add_plugins((
-            bevy::extract::sync_world::SyncWorldPlugin::<bevy::render::RenderApp>::default(),
-            ene_vrm::VrmPlugin,
-            crate::character::setup,
-            crate::desktop::setup,
-        ));
-        let (input, commands) = flume::bounded(64);
+        let (input, requests) = flume::bounded(64);
         let (events, output) = flume::bounded(64);
         let frame = Arc::new(AvatarFrameState::default());
-        setup(
-            &mut app,
-            commands,
-            Control {
-                output: events,
-                rate: FrameRate::Idle,
-                obscured: false,
-            },
-            frame.clone(),
-        );
-        app.world_mut().spawn(Output {
+        let mut scene = Control::new(requests, events, frame.clone(), None).unwrap();
+        scene.set_output(Output {
+            key: 0,
             name: "screen".into(),
-            origin: Vec2::ZERO,
-            size: Vec2::splat(100.),
+            origin: glam::Vec2::ZERO,
+            size: glam::Vec2::splat(100.),
             units_per_logical_pixel: 1.,
+            buffer_scale: 1.,
         });
-        app.finish();
-        app.cleanup();
         Self {
-            app,
+            scene,
             input,
             output,
             frame,
@@ -82,7 +40,7 @@ impl Harness {
                 })
                 .unwrap();
         }
-        self.app.update();
+        self.scene.tick(Instant::now(), None).unwrap();
         self.output
             .try_iter()
             .filter(|event| !matches!(event, FrameOutput::Ready))
@@ -204,11 +162,12 @@ fn updating_size_keeps_the_last_renderer_placement() {
 #[test]
 fn closed_command_channel_stops_the_renderer() {
     let mut harness = Harness::new();
-    harness.app.update();
-    assert_eq!(harness.app.should_exit(), None);
+    assert_eq!(
+        harness.scene.tick(Instant::now(), None).unwrap(),
+        Some(false)
+    );
     drop(harness.input);
-    harness.app.update();
-    assert_eq!(harness.app.should_exit(), Some(AppExit::Success));
+    assert_eq!(harness.scene.tick(Instant::now(), None).unwrap(), None);
 }
 
 #[test]

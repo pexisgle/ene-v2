@@ -1,18 +1,12 @@
-//! In-process VRM overlay driven by Bevy and its wgpu render backend.
+//! In-process VRM overlay rendered directly with wgpu.
 
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![forbid(unsafe_code)]
 
-use bevy::app::{PluginsState, TaskPoolOptions, TaskPoolPlugin};
-use bevy::prelude::*;
-use bevy::render::settings::{MemoryHints, WgpuSettings};
-use bevy::render::{Render, RenderApp, RenderPlugin, settings::RenderCreation};
 use ene_client_core::{
     avatar::{FrameOutput, Request},
     frame::AvatarFrameState,
-    pacing::FrameRate,
 };
-use ene_vrm::VrmPlugin;
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -41,14 +35,18 @@ impl Worker {
 
 struct Scene {
     requests: flume::Receiver<Request>,
-    control: control::Control,
+    output: flume::Sender<FrameOutput>,
     #[cfg(target_os = "linux")]
     wake: exwlshellev::calloop::channel::Channel<()>,
     finished: flume::Sender<()>,
+    #[cfg(any(windows, target_os = "linux"))]
+    native_wake: Arc<NativeWake>,
 }
 
 pub struct CommandSender {
     input: Option<flume::Sender<Request>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    native_wake: Arc<NativeWake>,
     #[cfg(target_os = "linux")]
     wake: exwlshellev::calloop::channel::Sender<()>,
 }
@@ -69,7 +67,11 @@ impl CommandSender {
 
     fn wake(&self) {
         #[cfg(target_os = "linux")]
-        let _disconnected = self.wake.send(());
+        if !self.native_wake.notify() {
+            let _disconnected = self.wake.send(());
+        }
+        #[cfg(windows)]
+        let _notified = self.native_wake.notify();
     }
 }
 
@@ -110,14 +112,14 @@ impl OverlayThread {
         let (finished, stopped) = flume::bounded(1);
         #[cfg(target_os = "linux")]
         let (wake, wake_rx) = exwlshellev::calloop::channel::channel();
+        #[cfg(any(windows, target_os = "linux"))]
+        let native_wake = Arc::new(NativeWake::default());
         self.0
             .send(Scene {
+                #[cfg(any(windows, target_os = "linux"))]
+                native_wake: native_wake.clone(),
                 requests,
-                control: control::Control {
-                    output,
-                    rate: FrameRate::Paused,
-                    obscured: false,
-                },
+                output,
                 #[cfg(target_os = "linux")]
                 wake: wake_rx,
                 finished,
@@ -127,6 +129,8 @@ impl OverlayThread {
             Overlay {
                 commands: CommandSender {
                     input: Some(input),
+                    #[cfg(any(windows, target_os = "linux"))]
+                    native_wake,
                     #[cfg(target_os = "linux")]
                     wake,
                 },
@@ -137,10 +141,9 @@ impl OverlayThread {
     }
 }
 
-fn report_exit(result: std::thread::Result<anyhow::Result<AppExit>>) {
+fn report_exit(result: std::thread::Result<anyhow::Result<()>>) {
     let reason = match result {
-        Ok(Ok(exit)) if exit.is_success() => return,
-        Ok(Ok(exit)) => format!("avatar overlay stopped ({exit:?})"),
+        Ok(Ok(())) => return,
         Ok(Err(error)) => error.to_string(),
         Err(_) => "avatar overlay scene panicked".into(),
     };
@@ -155,35 +158,30 @@ impl Scene {
         #[cfg(any(windows, target_os = "linux"))] native_loop: &mut Option<
             winit::event_loop::EventLoop<()>,
         >,
-    ) -> anyhow::Result<AppExit> {
-        #[cfg(target_os = "linux")]
-        let layer = ene_overlay_shell::wayland::open()?;
-        let mut app = build();
-        if let Some(layout) = desktop::Layout::open(layout) {
-            app.insert_resource(layout);
-        }
-        control::setup(&mut app, self.requests, self.control, frame);
-        #[cfg(target_os = "linux")]
-        if let Some(state) = layer {
-            app.insert_non_send(self.wake);
-            platform::wayland::setup(&mut app, state);
-            return Ok(app.run());
-        }
-        #[cfg(target_os = "linux")]
-        app.add_plugins(platform::toplevel::setup);
+    ) -> anyhow::Result<()> {
         #[cfg(any(windows, target_os = "linux"))]
-        return platform::native::run(app, native_loop);
+        {
+            let scene = control::Control::new(
+                self.requests,
+                self.output,
+                frame,
+                desktop::Layout::open(layout),
+            )?;
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(shell) = ene_overlay_shell::wayland::open()? {
+                    return platform::wayland::run(scene, shell, self.wake);
+                }
+                drop(self.wake);
+            }
+            platform::native::run(scene, native_loop, &self.native_wake)
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
-        Ok(app.run())
+        {
+            drop((self, layout, frame));
+            anyhow::bail!("avatar overlay is unavailable on this platform")
+        }
     }
-}
-
-pub(crate) fn finish_plugins(app: &mut App) {
-    while app.plugins_state() != PluginsState::Ready {
-        bevy::tasks::tick_global_task_pools_on_main_thread();
-    }
-    app.finish();
-    app.cleanup();
 }
 
 impl std::fmt::Debug for CommandSender {
@@ -198,68 +196,31 @@ impl std::fmt::Debug for Overlay {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
+mod asset;
+#[cfg(any(windows, target_os = "linux", test))]
 mod character;
+#[cfg(any(windows, target_os = "linux", test))]
 mod control;
+#[cfg(any(windows, target_os = "linux", test))]
 mod desktop;
+#[cfg(any(windows, target_os = "linux", test))]
+mod gpu;
 mod platform;
-mod rendering;
 
-fn build() -> App {
-    #[cfg(windows)]
-    ene_platform_os::windows::configure_avatar_swapchain();
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Default)]
+pub(crate) struct NativeWake(std::sync::OnceLock<winit::event_loop::EventLoopProxy<()>>);
 
-    let mut app = App::new();
-    app.insert_resource(ClearColor(Color::NONE));
-    // Avoid spreading tiny per-frame jobs across compute workers.
-    let mut task_pool_options = TaskPoolOptions::default();
-    task_pool_options.compute.max_threads = 1;
-    let plugins = DefaultPlugins
-        .build()
-        .disable::<bevy::log::LogPlugin>()
-        .disable::<bevy::app::TerminalCtrlCHandlerPlugin>();
-    app.add_plugins(
-        plugins
-            .set(TaskPoolPlugin { task_pool_options })
-            .disable::<bevy::picking::input::PointerInputPlugin>()
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: bevy::window::ExitCondition::DontExit,
-                ..default()
-            })
-            .set(AssetPlugin {
-                file_path: ".".into(),
-                // The client explicitly selects the avatar files; only those
-                // loads are approved, in `character::reload`.
-                unapproved_path_mode: bevy::asset::UnapprovedPathMode::Deny,
-                ..default()
-            })
-            .set(RenderPlugin {
-                render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
-                    memory_hints: MemoryHints::MemoryUsage,
-                    #[cfg(windows)]
-                    backends: Some(bevy::render::settings::Backends::DX12),
-                    ..default()
-                })),
-                ..default()
-            }),
-    );
-    app.add_plugins((
-        VrmPlugin,
-        character::setup,
-        desktop::setup,
-        rendering::setup,
-    ));
-    #[cfg(windows)]
-    app.add_plugins(platform::windows::setup);
-    // Avoid dispatch overhead between the dependency-ordered VRM systems.
-    app.edit_schedule(PostUpdate, |schedule| {
-        schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
-    });
-    // Small avatar scenes spend more CPU dispatching render systems than they
-    // save by running them concurrently. Pipelined rendering stays enabled.
-    app.sub_app_mut(RenderApp)
-        .edit_schedule(Render, |schedule| {
-            schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
-        });
-    app
+#[cfg(any(windows, target_os = "linux"))]
+impl NativeWake {
+    fn notify(&self) -> bool {
+        self.0
+            .get()
+            .is_some_and(|proxy| proxy.send_event(()).is_ok())
+    }
+
+    fn set(&self, proxy: winit::event_loop::EventLoopProxy<()>) {
+        let _already_set = self.0.set(proxy);
+    }
 }

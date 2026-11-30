@@ -69,7 +69,7 @@ OS API を呼び出すための `unsafe` は上記の 2 クレートに限り、
 
 ### 現在の実装
 
-VRM／VRMA の読み込み・描画・物理シミュレーションは、`ene-vrm-wgpu` に移したオーバーレイから既存の `ene-vrm` と Bevy の wgpu バックエンドを利用します。行動調停と描画頻度の選択は `ene-client-core` に置き、ホスト接続と端末のデバイス配線は `ene-client` が担います。
+`ene-vrm-wgpu` が VRM 1.0 と VRMA 1.0 を読み込み、リターゲット、表情、視線、制約、揺れ物を計算します。頂点のスキニングとモーフ、MToon の描画は wgpu で実行します。従来の Bevy ベースの `ene-vrm` はワークスペースで引き続き利用できます。行動調停と描画頻度の選択は `ene-client-core` に置き、ホスト接続と端末のデバイス配線は `ene-client` が担います。
 Wayland は layer-shell と、利用できない場合の通常ウィンドウを備えます。Windows の DirectComposition は既定で有効です。RenderDoc 用には `WGPU_DX12_PRESENTATION_SYSTEM=Hwnd` を指定します。
 ファイルドロップは UTF-8 のテキストに対応し、1 件 3 KiB 以下を 3 件まで入力欄に添付できます。送信時にファイル名と内容を既存の対話メッセージへ追加します。
 座標を指定して腰掛けられます。Windows で `body.perch` に `follow_window: true` を渡すと前面ウィンドウの上端に追従します。Wayland で位置情報を取得できない場合はモニター上の既定位置を使います。Wayland では、セッションが logind または ScreenSaver のロック状態を公開している場合に画面ロックを検知します。

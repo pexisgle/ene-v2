@@ -1,7 +1,6 @@
 //! Durable renderer placement, scoped to the Desktop client that owns it.
 
 use crate::character::Config;
-use bevy::prelude::*;
 use ene_client_core::avatar::PlacementChanges;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
 };
+use tracing::warn;
 
 const MAX_LAYOUT_BYTES: u64 = 1024 * 1024;
 
@@ -37,7 +37,6 @@ struct Saved {
 
 type Layouts = BTreeMap<String, Saved>;
 
-#[derive(Resource)]
 pub(crate) struct Layout {
     layouts: Layouts,
     pending: async_channel::Sender<Layouts>,

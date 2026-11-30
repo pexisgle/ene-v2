@@ -235,7 +235,7 @@ async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result
         ));
         Ok(())
     })).await?;
-    assert!(search(&host, "wildflowers").await?.items.is_empty());
+    assert_eq!(search(&host, "wildflowers").await?.items, []);
     host.shutdown.cancel();
     running.await?;
     Ok(())
