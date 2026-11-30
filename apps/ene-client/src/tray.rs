@@ -19,6 +19,7 @@ pub(crate) enum Action {
         position: [i32; 2],
     },
     AvatarUnavailable(String),
+    OverlayUnavailable,
     AvatarFiles {
         character: String,
         paths: Vec<std::path::PathBuf>,

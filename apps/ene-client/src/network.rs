@@ -19,7 +19,7 @@ mod voice;
 // The submodules reach this block through `use super::*`, so it carries the
 // names they share: the wire types, the RPC clients and the result alias. A
 // name that only one submodule uses belongs in that submodule instead.
-use crate::renderer::Renderer;
+use crate::renderer::{InstalledModels, Renderer};
 use actions::call;
 use anyhow::{Context, Result, ensure};
 use connection::{Clients, LocalHost};
@@ -207,7 +207,7 @@ impl Network {
             ));
         }
         let mut retry = Duration::from_millis(500);
-        let mut installed = HashMap::new();
+        let mut installed = InstalledModels::default();
         let mut local = LocalHost::default();
         let mut speaker = self.speaker;
         loop {

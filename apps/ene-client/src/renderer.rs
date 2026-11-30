@@ -1,6 +1,8 @@
 use crate::renderer_behavior::Behaviors;
 use anyhow::{Context, Result};
-use ene_client_core::avatar::{AvatarEvent, CharacterConfig, Command, FrameOutput, Request};
+use ene_client_core::avatar::{
+    AvatarEvent, CharacterConfig, Command, FrameOutput, Request, TouchRegion,
+};
 use ene_client_core::{avatar::AvatarStatus, behavior::Activity};
 use ene_rpc as w;
 use ene_vrm_wgpu::Overlay;
@@ -16,6 +18,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+mod supervisor;
+
 /// The motion a character returns to when nothing else says otherwise.
 const IDLE_MOTION: &str = "vrma/idle-breath.vrma";
 
@@ -29,8 +33,34 @@ pub(crate) struct Renderer {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Status {
-    pub(crate) ready: bool,
+    generation: Option<u64>,
     pub(crate) expressions: BTreeMap<String, Vec<String>>,
+}
+
+impl Status {
+    pub(crate) fn available(&self) -> bool {
+        self.generation.is_some()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InstalledModels {
+    generation: Option<u64>,
+    entries: HashMap<String, String>,
+}
+
+impl InstalledModels {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
+    fn for_generation(&mut self, generation: u64) -> &mut HashMap<String, String> {
+        if self.generation != Some(generation) {
+            self.entries.clear();
+            self.generation = Some(generation);
+        }
+        &mut self.entries
+    }
 }
 
 pub(crate) fn normalize_path(path: &Path) -> Option<String> {
@@ -56,59 +86,38 @@ pub(crate) struct ModelSources<'a> {
 }
 
 impl Renderer {
-    pub(crate) fn attach(
-        overlay: Overlay,
-        assets: &Path,
-        stop: CancellationToken,
-        desktop_events: mpsc::Sender<crate::tray::Action>,
-        perception: mpsc::UnboundedSender<String>,
-    ) -> Self {
-        let (requests, work) = mpsc::channel(32);
-        let (health, status) = watch::channel(Status::default());
-        let (activity, signals) = watch::channel((String::new(), Activity::Idle));
-        let next = Arc::new(AtomicU64::new(1));
-        let bridge = Bridge {
-            deferred: HashMap::new(),
-            next: next.clone(),
-            work,
-            desktop_events,
-            perception,
-            stop,
-            behavior: Behaviors::new(assets),
-            activity: signals,
-        };
-        tokio::spawn(async move {
-            bridge.run(overlay, &health).await;
-            health.send_replace(Status::default());
-        });
-        Self {
-            requests,
-            next,
-            status,
-            activity,
-        }
-    }
-
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
         self.status.clone()
     }
 
     pub(crate) fn available(&self) -> bool {
-        self.status.borrow().ready
+        self.status.borrow().available()
     }
 
     pub(crate) async fn command(&self, command: Command) -> Result<bool> {
-        anyhow::ensure!(self.available(), "avatar renderer unavailable");
+        let generation = self.generation()?;
+        self.command_for(generation, command).await
+    }
+
+    fn generation(&self) -> Result<u64> {
+        self.status
+            .borrow()
+            .generation
+            .context("avatar renderer unavailable")
+    }
+
+    async fn command_for(&self, generation: u64, command: Command) -> Result<bool> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, wait) = oneshot::channel();
         self.requests
-            .send((
-                Request {
+            .send(PendingCommand {
+                generation,
+                request: Request {
                     id: Some(id),
                     command,
                 },
                 reply,
-            ))
+            })
             .await
             .context("renderer closed")?;
         Ok(tokio::time::timeout(Duration::from_secs(8), wait).await??)
@@ -129,9 +138,11 @@ impl Renderer {
     pub(crate) async fn sync(
         &self,
         snapshot: &w::Snapshot,
-        installed: &mut HashMap<String, String>,
+        installed: &mut InstalledModels,
         sources: ModelSources<'_>,
     ) -> Result<()> {
+        let generation = self.generation()?;
+        let installed = installed.for_generation(generation);
         let mut live = HashSet::new();
         for companion in &snapshot.companions {
             let Some(character) = snapshot
@@ -194,7 +205,7 @@ impl Renderer {
                     config,
                 }
             };
-            if self.command(command).await? {
+            if self.command_for(generation, command).await? {
                 installed.insert(id, model);
             }
         }
@@ -205,9 +216,12 @@ impl Renderer {
             .collect();
         for id in removed {
             if self
-                .command(Command::Remove {
-                    character: id.clone(),
-                })
+                .command_for(
+                    generation,
+                    Command::Remove {
+                        character: id.clone(),
+                    },
+                )
                 .await?
             {
                 installed.remove(&id);
@@ -217,7 +231,11 @@ impl Renderer {
     }
 }
 
-type PendingCommand = (Request, oneshot::Sender<bool>);
+struct PendingCommand {
+    generation: u64,
+    request: Request,
+    reply: oneshot::Sender<bool>,
+}
 type PendingReplies = HashMap<u64, oneshot::Sender<bool>>;
 
 struct Bridge {
@@ -232,8 +250,10 @@ struct Bridge {
 }
 
 impl Bridge {
-    async fn run(mut self, overlay: Overlay, health: &watch::Sender<Status>) {
+    async fn run(&mut self, overlay: &Overlay, health: &watch::Sender<Status>, generation: u64) {
         let mut replies = PendingReplies::new();
+        let (character, activity) = self.activity.borrow_and_update().clone();
+        self.behavior.activity(character, activity);
         loop {
             let requests = tokio::select! {
                 () = self.stop.cancelled() => break,
@@ -249,7 +269,7 @@ impl Bridge {
                 event = overlay.events.recv_async() => {
                     let Ok(event) = event else { break; };
                     if matches!(event, FrameOutput::Ready) {
-                        health.send_modify(|status| status.ready = true);
+                        health.send_modify(|status| status.generation = Some(generation));
                         continue;
                     }
                     if let FrameOutput::Event(AvatarEvent::State { character, status, expressions, .. }) = &event {
@@ -272,18 +292,21 @@ impl Bridge {
 
     fn accept(
         &mut self,
-        (request, reply): PendingCommand,
+        command: PendingCommand,
         replies: &mut PendingReplies,
         health: &watch::Sender<Status>,
     ) -> Option<Request> {
-        if let Some(character) = self.behavior.drag_target(&request.command) {
-            if let Some((_, replaced)) =
-                self.deferred.insert(character.to_owned(), (request, reply))
-            {
-                let _closed = replaced.send(false);
+        if health.borrow().generation != Some(command.generation) || command.reply.is_closed() {
+            let _closed = command.reply.send(false);
+            return None;
+        }
+        if let Some(character) = self.behavior.drag_target(&command.request.command) {
+            if let Some(replaced) = self.deferred.insert(character.to_owned(), command) {
+                let _closed = replaced.reply.send(false);
             }
             return None;
         }
+        let PendingCommand { request, reply, .. } = command;
         if let Command::Remove { character } = &request.command {
             self.deferred.remove(character);
             update_models(health, character, AvatarStatus::Error, &[]);
@@ -320,10 +343,8 @@ impl Bridge {
                     return self.behavior.rejected(id);
                 }
             }
-            FrameOutput::Event(AvatarEvent::Click { character }) => {
-                let _busy = self
-                    .desktop_events
-                    .try_send(crate::tray::Action::Select(character));
+            FrameOutput::Event(AvatarEvent::Click { character, touch }) => {
+                return self.click(character, touch);
             }
             FrameOutput::Event(AvatarEvent::Finished {
                 character,
@@ -334,7 +355,8 @@ impl Bridge {
             FrameOutput::Event(AvatarEvent::Drag { character, active }) => {
                 let reselected = self.behavior.drag(&character, active);
                 if !active
-                    && let Some((request, reply)) = self.deferred.remove(&character)
+                    && let Some(PendingCommand { request, reply, .. }) =
+                        self.deferred.remove(&character)
                     && !reply.is_closed()
                 {
                     return Some(self.track(request, reply, replies));
@@ -356,14 +378,6 @@ impl Bridge {
             }
             FrameOutput::Event(AvatarEvent::PerchLost { character }) => {
                 return self.behavior.perch_lost(&character);
-            }
-            FrameOutput::Event(AvatarEvent::Touch { character, head }) => {
-                let interaction = if head { "head_pat" } else { "tap" };
-                let report = serde_json::json!({"interaction":interaction,"character":character})
-                    .to_string();
-                let _busy = self.perception.send(report);
-                let id = self.next.fetch_add(1, Ordering::Relaxed);
-                return self.behavior.touch(&character, head, id);
             }
             FrameOutput::Event(AvatarEvent::Files { character, paths }) => {
                 let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -404,6 +418,24 @@ impl Bridge {
         }
         None
     }
+    fn click(&mut self, character: String, touch: Option<TouchRegion>) -> Option<Request> {
+        let mut report = serde_json::json!({"interaction":"click", "character":character});
+        match touch {
+            Some(TouchRegion::Head) => report["target"] = "head".into(),
+            Some(TouchRegion::Body) => report["target"] = "body".into(),
+            None => {}
+        }
+        let _closed = self.perception.send(report.to_string());
+        let motion = touch.and_then(|region| {
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            self.behavior
+                .touch(&character, region == TouchRegion::Head, id)
+        });
+        let _busy = self
+            .desktop_events
+            .try_send(crate::tray::Action::Select(character));
+        motion
+    }
 }
 
 fn update_models(
@@ -426,9 +458,8 @@ fn update_models(
                 .insert(character.to_owned(), expressions.to_vec());
             true
         }
-        AvatarStatus::Loading | AvatarStatus::Error => {
-            health.expressions.remove(character).is_some()
-        }
+        AvatarStatus::Loading => false,
+        AvatarStatus::Error => health.expressions.remove(character).is_some(),
     });
 }
 

@@ -205,6 +205,7 @@ mod tests {
                 clicks,
                 vec![ene_client_core::avatar::AvatarEvent::Click {
                     character: if cached { "a" } else { "b" }.into(),
+                    touch: None,
                 }]
             );
         }

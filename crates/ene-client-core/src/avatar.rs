@@ -125,6 +125,7 @@ pub enum AvatarEvent {
     },
     Click {
         character: String,
+        touch: Option<TouchRegion>,
     },
     Menu {
         character: String,
@@ -137,10 +138,6 @@ pub enum AvatarEvent {
     },
     PerchLost {
         character: String,
-    },
-    Touch {
-        character: String,
-        head: bool,
     },
     Files {
         character: String,
@@ -157,15 +154,20 @@ impl AvatarEvent {
         match self {
             Self::State { character, .. }
             | Self::Finished { character, .. }
-            | Self::Click { character }
+            | Self::Click { character, .. }
             | Self::Menu { character, .. }
             | Self::Drag { character, .. }
             | Self::Head { character, .. }
             | Self::Files { character, .. }
-            | Self::Touch { character, .. }
             | Self::PerchLost { character } => character,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchRegion {
+    Head,
+    Body,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -21,7 +21,7 @@ use bevy::{
     prelude::*,
     window::WindowRef,
 };
-use ene_client_core::avatar::AvatarEvent;
+use ene_client_core::avatar::{AvatarEvent, TouchRegion};
 use std::collections::VecDeque;
 
 #[derive(Resource, Default)]
@@ -75,12 +75,7 @@ pub(super) fn setup(app: &mut App) {
             pointer_events,
             capture_press,
             place_drag,
-            (
-                publish_gestures,
-                publish_menu,
-                publish_drag,
-                publish_touches,
-            ),
+            (publish_gestures, publish_menu, publish_drag),
         )
             .chain(),
     )
@@ -356,13 +351,42 @@ fn place_drag(
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct TouchGeometry<'w, 's> {
+    outputs: Query<'w, 's, &'static Output>,
+    rigs: Query<'w, 's, &'static ene_vrm::Vrm>,
+    transforms: Query<'w, 's, &'static GlobalTransform>,
+}
+
+impl TouchGeometry<'_, '_> {
+    fn into_classifier(self) -> impl Fn(&PointerClick, &Character) -> Option<TouchRegion> {
+        move |click, character| {
+            let NormalizedRenderTarget::Window(window) = click.pointer.target else {
+                return None;
+            };
+            let output = self.outputs.get(window.entity()).ok()?;
+            let head = super::projection::head(character, &self.rigs, &self.transforms)?;
+            let point = desktop_position(output, click.pointer.position);
+            let radius =
+                35. * character.config.size_percent / 100. * output.units_per_logical_pixel;
+            Some(if point.distance_squared(head) <= radius * radius {
+                TouchRegion::Head
+            } else {
+                TouchRegion::Body
+            })
+        }
+    }
+}
+
 fn publish_gestures(
     mut clicks: MessageReader<PointerClick>,
     mut ends: MessageReader<PointerDragEnd>,
     characters: Query<&Character>,
     mut layout: Option<ResMut<Layout>>,
     mut notifications: MessageWriter<Notification>,
+    geometry: TouchGeometry,
 ) {
+    let classify = geometry.into_classifier();
     let mut dragged = false;
     for end in ends.read().filter(|event| {
         event.pointer.id == PointerId::Mouse && event.button == PointerButton::Primary
@@ -384,40 +408,9 @@ fn publish_gestures(
         {
             notifications.write(Notification(AvatarEvent::Click {
                 character: character.id.clone(),
+                touch: classify(click, character),
             }));
         }
-    }
-}
-
-fn publish_touches(
-    mut clicks: MessageReader<PointerClick>,
-    characters: Query<&Character>,
-    outputs: Query<&Output>,
-    rigs: Query<&ene_vrm::Vrm>,
-    transforms: Query<&GlobalTransform>,
-    mut notifications: MessageWriter<Notification>,
-) {
-    for click in clicks
-        .read()
-        .filter(|click| click.button == PointerButton::Primary)
-    {
-        let NormalizedRenderTarget::Window(window) = click.pointer.target else {
-            continue;
-        };
-        let (Ok(character), Ok(output)) =
-            (characters.get(click.entity), outputs.get(window.entity()))
-        else {
-            continue;
-        };
-        let Some(head) = super::projection::head(character, &rigs, &transforms) else {
-            continue;
-        };
-        let point = desktop_position(output, click.pointer.position);
-        let radius = 35. * character.config.size_percent / 100. * output.units_per_logical_pixel;
-        notifications.write(Notification(AvatarEvent::Touch {
-            character: character.id.clone(),
-            head: point.distance_squared(head) <= radius * radius,
-        }));
     }
 }
 

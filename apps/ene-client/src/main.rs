@@ -234,16 +234,23 @@ fn main() -> Result<()> {
     let frame = std::sync::Arc::new(ene_client_core::frame::AvatarFrameState::default());
     #[cfg(target_os = "linux")]
     runtime.spawn(renderer::watch_lock(frame.clone(), stop.clone()));
-    let overlay =
-        ene_vrm_wgpu::Overlay::start(config.with_file_name("avatar-layout.json"), frame.clone());
-    let (renderer, overlay_thread) = attach_overlay(
-        overlay,
-        &runtime,
-        &paths.assets,
-        stop.clone(),
-        desktop_events.clone(),
-        interactions,
-    );
+    let (renderer, overlay_joined) = {
+        let _runtime = runtime.enter();
+        match Renderer::launch(
+            config.with_file_name("avatar-layout.json"),
+            frame.clone(),
+            paths.assets.clone(),
+            stop.clone(),
+            desktop_events.clone(),
+            interactions,
+        ) {
+            Ok((renderer, joined)) => (Some(renderer), Some(joined)),
+            Err(error) => {
+                tracing::warn!(%error, "avatar overlay unavailable");
+                (None, None)
+            }
+        }
+    };
     local.plugins.extend(args.plugin.iter().cloned());
     local.plugins.sort();
     local.plugins.dedup();
@@ -307,32 +314,11 @@ fn main() -> Result<()> {
     stop.cancel();
     // Joining the tray thread is what removes the icon from the shell.
     drop(tray);
+    if let Some(joined) = overlay_joined {
+        let _finished = joined.recv_timeout(std::time::Duration::from_secs(3));
+    }
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
-    if let Some(thread) = overlay_thread {
-        thread.join();
-    }
     Ok(())
-}
-
-fn attach_overlay(
-    overlay: std::io::Result<(ene_vrm_wgpu::Overlay, ene_vrm_wgpu::Worker)>,
-    runtime: &tokio::runtime::Runtime,
-    assets: &Path,
-    stop: CancellationToken,
-    desktop_events: mpsc::Sender<tray::Action>,
-    interactions: mpsc::UnboundedSender<String>,
-) -> (Option<Renderer>, Option<ene_vrm_wgpu::Worker>) {
-    match overlay {
-        Ok((overlay, worker)) => {
-            let _runtime = runtime.enter();
-            let renderer = Renderer::attach(overlay, assets, stop, desktop_events, interactions);
-            (Some(renderer), Some(worker))
-        }
-        Err(error) => {
-            tracing::warn!(%error, "avatar overlay unavailable");
-            (None, None)
-        }
-    }
 }
 
 #[cfg(test)]

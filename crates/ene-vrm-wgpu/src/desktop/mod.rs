@@ -496,7 +496,8 @@ mod tests {
         assert_eq!(
             notifications(&mut app),
             vec![ene_client_core::avatar::AvatarEvent::Click {
-                character: "a".into()
+                character: "a".into(),
+                touch: None,
             }]
         );
         assert_eq!(
@@ -536,7 +537,8 @@ mod tests {
                 assert_eq!(
                     notifications(&mut app),
                     vec![ene_client_core::avatar::AvatarEvent::Click {
-                        character: "a".into()
+                        character: "a".into(),
+                        touch: None,
                     }]
                 );
                 assert_released(&app);
@@ -552,7 +554,8 @@ mod tests {
                 assert_eq!(
                     notifications(&mut app),
                     vec![ene_client_core::avatar::AvatarEvent::Click {
-                        character: "a".into()
+                        character: "a".into(),
+                        touch: None,
                     }]
                 );
                 let character = app.world().get::<Character>(actor).unwrap();
@@ -609,7 +612,8 @@ mod tests {
         assert_eq!(
             notifications(&mut app),
             vec![ene_client_core::avatar::AvatarEvent::Click {
-                character: "a".into()
+                character: "a".into(),
+                touch: None,
             }]
         );
         assert_released(&app);
@@ -667,7 +671,8 @@ mod tests {
         assert_eq!(
             notifications(&mut app),
             vec![ene_client_core::avatar::AvatarEvent::Click {
-                character: expected
+                character: expected,
+                touch: None,
             }]
         );
         app.world_mut()
@@ -681,7 +686,8 @@ mod tests {
         assert_eq!(
             notifications(&mut app),
             vec![ene_client_core::avatar::AvatarEvent::Click {
-                character: expected
+                character: expected,
+                touch: None,
             }]
         );
     }

@@ -528,7 +528,8 @@ mod tests {
             assert_eq!(
                 notifications(&mut app),
                 vec![ene_client_core::avatar::AvatarEvent::Click {
-                    character: "a".into()
+                    character: "a".into(),
+                    touch: None,
                 }]
             );
             assert_released(&app);
@@ -547,7 +548,8 @@ mod tests {
         assert_eq!(
             notifications(&mut app),
             vec![ene_client_core::avatar::AvatarEvent::Click {
-                character: "a".into()
+                character: "a".into(),
+                touch: None,
             }]
         );
         assert_released(&app);

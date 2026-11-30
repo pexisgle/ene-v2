@@ -9,7 +9,7 @@ pub(super) struct Session<'a> {
     pub(super) clients: Clients,
     pub(super) updates: &'a mpsc::Sender<Update>,
     pub(super) requests: &'a mut mpsc::Receiver<Action>,
-    pub(super) installed: &'a mut HashMap<String, String>,
+    pub(super) installed: &'a mut InstalledModels,
     pub(super) local: bool,
     pub(super) speaker: &'a mut bool,
     pub(super) activation: &'a watch::Sender<Vec<w::Activation>>,
@@ -25,7 +25,7 @@ pub(super) struct Live<'a> {
     pub(super) clients: Clients,
     pub(super) updates: &'a mpsc::Sender<Update>,
     pub(super) requests: &'a mut mpsc::Receiver<Action>,
-    pub(super) installed: &'a mut HashMap<String, String>,
+    pub(super) installed: &'a mut InstalledModels,
     pub(super) local: bool,
     pub(super) speaker: &'a mut bool,
     pub(super) activation: &'a watch::Sender<Vec<w::Activation>>,
@@ -110,7 +110,7 @@ impl Network {
                     if status.is_some() {
                         self.refresh_body_capabilities();
                         if self.renderer.as_ref().is_none_or(|renderer| !renderer.available()) {
-                            live.installed.clear();
+                            *live.installed = InstalledModels::default();
                         }
                         live.clients.device.register_device(w::DeviceChange {
                             mutation: mutation(0), device: Some(self.device.clone()).into(), ..Default::default()
@@ -318,22 +318,21 @@ impl Network {
         self.device
             .capabilities
             .retain(|capability| !capability.name.starts_with("body."));
-        if let Some(renderer) = self
-            .renderer
-            .as_ref()
-            .filter(|renderer| renderer.available())
-        {
-            let status = renderer.status();
-            let status = status.borrow();
-            self.device
-                .capabilities
-                .extend(crate::body::capabilities(&self.assets, &status));
-            self.device.capabilities.extend(
-                self.plugins
-                    .iter()
-                    .filter_map(crate::plugins::ClientPlugin::capability),
-            );
+        let Some(watcher) = self.renderer.as_ref().map(Renderer::status) else {
+            return;
+        };
+        let status = watcher.borrow();
+        if !status.available() {
+            return;
         }
+        self.device
+            .capabilities
+            .extend(crate::body::capabilities(&self.assets, &status));
+        self.device.capabilities.extend(
+            self.plugins
+                .iter()
+                .filter_map(crate::plugins::ClientPlugin::capability),
+        );
     }
 
     /// Pushes the current companions into the avatar renderer.

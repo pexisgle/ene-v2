@@ -3,7 +3,7 @@
 use crate::renderer::Status;
 use ene_rpc as w;
 use serde_json::json;
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 /// The gaze capability, declared only when a renderer can honour it.
 fn look_at_capability() -> w::Capability {
@@ -101,9 +101,6 @@ const MOTIONS: &[&str] = &[
 ];
 
 pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability> {
-    if status.expressions.is_empty() {
-        return Vec::new();
-    }
     let motions = MOTIONS
         .iter()
         .filter(|name| crate::network::motion_asset(assets, name).is_ok())
@@ -129,35 +126,37 @@ pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability>
 }
 
 fn expressions(status: &Status) -> Vec<String> {
-    let mut models = status.expressions.values();
-    let mut supported = vec!["neutral".to_owned()];
-    if let Some(first) = models.next() {
-        supported.extend(
-            first
-                .iter()
-                .filter(|name| {
-                    !matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "neutral"
-                            | "aa"
-                            | "ih"
-                            | "ou"
-                            | "ee"
-                            | "oh"
-                            | "blink"
-                            | "blinkleft"
-                            | "blinkright"
-                            | "lookup"
-                            | "lookdown"
-                            | "lookleft"
-                            | "lookright"
-                    ) && models.clone().all(|model| model.contains(name))
-                })
-                .cloned(),
-        );
+    const LEGACY: &[&str] = &["neutral", "happy", "angry", "sad", "relaxed", "surprised"];
+    let available: BTreeSet<_> = status
+        .expressions
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .filter(|name| !name.trim().is_empty() && name.len() <= 64)
+        .collect();
+    let mut supported: Vec<_> = LEGACY
+        .iter()
+        .copied()
+        .filter(|name| *name == "neutral" || available.contains(name))
+        .map(str::to_owned)
+        .collect();
+    // The host's schema is device-wide, so advertise presets used by any avatar.
+    // Keep every available legacy preset ahead of custom names within the RPC size limits.
+    let mut schema_size = preset("body.expression", "", supported.clone())
+        .schema_json
+        .len();
+    for name in available.into_iter().filter(|name| !LEGACY.contains(name)) {
+        if supported.len() == 128 {
+            break;
+        }
+        // One separator follows the existing entries, including `neutral`.
+        let size = json!(name).to_string().len() + 1;
+        if schema_size + size <= 8_000 {
+            schema_size += size;
+            supported.push(name.to_owned());
+        }
     }
     supported.sort_unstable();
-    supported.dedup();
     supported
 }
 
@@ -192,21 +191,31 @@ mod tests {
     }
 
     #[test]
-    fn different_models_offer_their_shared_facial_presets() {
-        let status = Status {
-            ready: true,
-            expressions: [
-                (
-                    "a".into(),
-                    vec!["happy".into(), "angry".into(), "aa".into()],
-                ),
-                (
-                    "b".into(),
-                    vec!["happy".into(), "relaxed".into(), "aa".into()],
-                ),
-            ]
-            .into(),
-        };
-        assert_eq!(expressions(&status), ["happy", "neutral"]);
+    fn different_models_keep_their_individual_facial_presets() {
+        let mut status = Status::default();
+        status.expressions.extend([
+            ("a".into(), vec!["happy".into(), "angry".into()]),
+            ("b".into(), vec!["happy".into(), "relaxed".into()]),
+        ]);
+        assert_eq!(
+            expressions(&status),
+            ["angry", "happy", "neutral", "relaxed"]
+        );
+    }
+
+    #[test]
+    fn custom_presets_cannot_crowd_out_the_standard_presets_or_overflow_the_schema() {
+        let mut names: Vec<_> = (0..150)
+            .map(|n| format!("{n:03}{}", "\"".repeat(60)))
+            .collect();
+        names.extend(["angry".into(), "surprised".into()]);
+        let mut status = Status::default();
+        status.expressions.insert("companion".into(), names);
+        let capability = preset("body.expression", "", expressions(&status));
+        assert!(capability.presets.len() <= 128);
+        assert!(capability.schema_json.len() <= 8_000);
+        for name in ["angry", "neutral", "surprised"] {
+            assert!(capability.presets.iter().any(|preset| preset == name));
+        }
     }
 }

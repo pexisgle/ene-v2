@@ -1,0 +1,224 @@
+use super::*;
+use ene_client_core::frame::AvatarFrameState;
+use ene_vrm_wgpu::Worker;
+use std::io;
+
+impl Renderer {
+    pub(crate) fn launch(
+        layout: PathBuf,
+        frame: Arc<AvatarFrameState>,
+        assets: PathBuf,
+        stop: CancellationToken,
+        desktop_events: mpsc::Sender<crate::tray::Action>,
+        perception: mpsc::UnboundedSender<String>,
+    ) -> io::Result<(Self, std::sync::mpsc::Receiver<()>)> {
+        let (overlay, worker) = Overlay::start(layout.clone(), frame.clone())?;
+        let (requests, work) = mpsc::channel(32);
+        let (health, status) = watch::channel(Status::default());
+        let (activity, signals) = watch::channel((String::new(), Activity::Idle));
+        let (finished, joined) = std::sync::mpsc::channel();
+        let next = Arc::new(AtomicU64::new(1));
+        let bridge = Bridge {
+            deferred: HashMap::new(),
+            next: next.clone(),
+            work,
+            desktop_events,
+            perception,
+            stop,
+            behavior: Behaviors::new(&assets),
+            activity: signals,
+        };
+        tokio::spawn(async move {
+            bridge
+                .supervise((overlay, worker), layout, frame, assets, health)
+                .await;
+            let _closed = finished.send(());
+        });
+        Ok((
+            Self {
+                requests,
+                next,
+                status,
+                activity,
+            },
+            joined,
+        ))
+    }
+}
+
+impl Bridge {
+    async fn supervise(
+        mut self,
+        mut running: (Overlay, Worker),
+        layout: PathBuf,
+        frame: Arc<AvatarFrameState>,
+        assets: PathBuf,
+        health: watch::Sender<Status>,
+    ) {
+        let mut generation = 1;
+        loop {
+            let restartable = self.run_worker(running, &health, generation).await;
+            if self.stop.is_cancelled() {
+                return;
+            }
+            if !restartable {
+                break;
+            }
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            match Overlay::start(layout.clone(), frame.clone()) {
+                Ok(restarted) => running = restarted,
+                Err(error) => {
+                    tracing::warn!(%error, "avatar overlay restart failed");
+                    break;
+                }
+            }
+            self.behavior = Behaviors::new(&assets);
+            generation += 1;
+        }
+        let _busy = self
+            .desktop_events
+            .try_send(crate::tray::Action::OverlayUnavailable);
+    }
+
+    async fn run_worker(
+        &mut self,
+        (overlay, worker): (Overlay, Worker),
+        health: &watch::Sender<Status>,
+        generation: u64,
+    ) -> bool {
+        self.run(&overlay, health, generation).await;
+        tracing::debug!(generation, "avatar overlay command loop ended");
+        health.send_replace(Status::default());
+        self.deferred.clear();
+        if self.stop.is_cancelled() {
+            let _quit = tokio::time::timeout(
+                Duration::from_millis(500),
+                overlay.commands.send(Request {
+                    id: None,
+                    command: Command::Quit {},
+                }),
+            )
+            .await;
+        }
+        // Keep the event receiver open while Bevy drains the last frame.
+        drop(overlay.commands);
+        let restartable = tokio::task::spawn_blocking(move || worker.join())
+            .await
+            .unwrap_or(false);
+        tracing::debug!(generation, "avatar overlay worker joined");
+        restartable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unclassified_avatar_click_reaches_the_host_and_selects_the_companion() {
+        let (_, work) = mpsc::channel(1);
+        let (desktop_events, mut actions) = mpsc::channel(1);
+        let (perception, mut reports) = mpsc::unbounded_channel();
+        let (_, activity) = watch::channel((String::new(), Activity::Idle));
+        let mut bridge = Bridge {
+            deferred: HashMap::new(),
+            next: Arc::new(AtomicU64::new(1)),
+            work,
+            desktop_events,
+            perception,
+            stop: CancellationToken::new(),
+            behavior: Behaviors::new(Path::new("")),
+            activity,
+        };
+        assert!(bridge.click("companion".into(), None).is_none());
+        let report =
+            serde_json::from_str::<serde_json::Value>(&reports.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({"interaction":"click", "character":"companion"})
+        );
+        assert!(
+            matches!(actions.try_recv(), Ok(crate::tray::Action::Select(id)) if id == "companion")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a layer-shell compositor and a functioning Vulkan adapter"]
+    async fn layer_shell_renderer_restarts_and_reinstalls_models() -> Result<()> {
+        let _tracing = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+        let dir = tempfile::tempdir()?;
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let stop = CancellationToken::new();
+        let _cancel = stop.clone().drop_guard();
+        let (desktop_events, _actions) = mpsc::channel(16);
+        let (perception, _reports) = mpsc::unbounded_channel();
+        let (renderer, joined) = Renderer::launch(
+            dir.path().join("layout.json"),
+            Arc::default(),
+            assets.clone(),
+            stop.clone(),
+            desktop_events,
+            perception,
+        )?;
+        let snapshot = w::Snapshot {
+            companions: vec![w::Companion {
+                id: "companion".into(),
+                character_id: "character".into(),
+                ..Default::default()
+            }],
+            characters: vec![w::Character {
+                id: "character".into(),
+                avatar: "assets/ENE.vrm".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut status = renderer.status();
+        let mut installed = InstalledModels::default();
+        let downloaded = HashMap::new();
+        for generation in [1, 2] {
+            tokio::time::timeout(
+                Duration::from_secs(45),
+                status.wait_for(|s| s.generation == Some(generation)),
+            )
+            .await
+            .with_context(|| format!("waiting for generation {generation} to start"))??;
+            if generation == 2 {
+                assert!(!renderer.command_for(1, Command::Quit {}).await?);
+            }
+            renderer
+                .sync(
+                    &snapshot,
+                    &mut installed,
+                    ModelSources {
+                        assets: &assets,
+                        local: true,
+                        scale: 100.0,
+                        override_model: None,
+                        downloaded: &downloaded,
+                    },
+                )
+                .await?;
+            tokio::time::timeout(
+                Duration::from_secs(45),
+                status.wait_for(|s| s.expressions.contains_key("companion")),
+            )
+            .await
+            .with_context(|| format!("waiting for the model in generation {generation}"))??;
+            if generation == 1 {
+                renderer.command(Command::Quit {}).await?;
+            }
+        }
+        stop.cancel();
+        tokio::task::spawn_blocking(move || joined.recv_timeout(Duration::from_secs(45)))
+            .await?
+            .context("waiting for the restarted renderer to shut down")?;
+        Ok(())
+    }
+}

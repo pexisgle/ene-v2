@@ -13,7 +13,14 @@ use ene_client_core::{
     pacing::FrameRate,
 };
 use ene_vrm::VrmPlugin;
-use std::{path::PathBuf, sync::Arc, thread};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 pub struct Overlay {
     pub commands: CommandSender,
@@ -21,15 +28,20 @@ pub struct Overlay {
 }
 
 #[derive(Debug)]
-pub struct Worker(thread::JoinHandle<bevy::app::AppExit>);
+pub struct Worker {
+    thread: thread::JoinHandle<bevy::app::AppExit>,
+    restartable: Arc<AtomicBool>,
+}
 
 impl Worker {
-    pub fn join(self) {
-        match self.0.join() {
+    /// Joins the worker and reports whether its platform event loop can be recreated.
+    pub fn join(self) -> bool {
+        match self.thread.join() {
             Ok(exit) if exit.is_success() => {}
             Ok(exit) => tracing::debug!(?exit, "avatar overlay stopped"),
             Err(_) => tracing::warn!("avatar overlay thread panicked"),
         }
+        self.restartable.load(Ordering::Relaxed)
     }
 }
 
@@ -80,7 +92,11 @@ impl Overlay {
             rate: FrameRate::Paused,
             obscured: false,
         };
-        let worker = thread::Builder::new()
+        // Winit permits only one event loop in the lifetime of a process.
+        let restartable = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let layer_restartable = restartable.clone();
+        let thread = thread::Builder::new()
             .name("ene-overlay".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
@@ -95,6 +111,8 @@ impl Overlay {
                 let use_winit = layer.is_none();
                 #[cfg(not(target_os = "linux"))]
                 let use_winit = true;
+                #[cfg(target_os = "linux")]
+                layer_restartable.store(!use_winit, Ordering::Relaxed);
                 let mut app = build(use_winit);
                 #[cfg(target_os = "linux")]
                 if let Some(state) = layer {
@@ -118,7 +136,10 @@ impl Overlay {
                 },
                 events,
             },
-            Worker(worker),
+            Worker {
+                thread,
+                restartable,
+            },
         ))
     }
 }

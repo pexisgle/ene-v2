@@ -244,6 +244,11 @@ impl Window {
                     self.notice = "アバターのモデルを読み込めませんでした。".into();
                 }
             }
+            Action::OverlayUnavailable => {
+                self.notice =
+                    "アバターを表示できません。表示を再開するには ene を起動し直してください。"
+                        .into();
+            }
             Action::Chat | Action::Select(_) => {
                 if let Action::Select(companion) = action
                     && self
