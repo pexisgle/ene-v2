@@ -4066,6 +4066,7 @@ dependencies = [
  "jiff 1.0.3",
  "jsonschema",
  "keyring-core",
+ "libc",
  "parking_lot 0.13.0",
  "private-fs",
  "proc-macro2",

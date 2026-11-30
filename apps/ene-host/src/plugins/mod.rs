@@ -158,20 +158,20 @@ pub(crate) async fn hooks(
     }
 }
 
-/// Tells every enabled host character plugin what happened to `target` and
-/// returns the actions they asked the host to perform.
-///
-/// A character plugin keeps its own state through [`PluginServices`], so the
-/// same plugin sees the same values on the next event even though each call
-/// loads a fresh instance. A plugin that fails, changed on disk, or runs past
-/// [`CHARACTER_TIMEOUT`] is skipped: the character simply keeps its own
-/// behaviour.
+pub(crate) struct CharacterReaction {
+    pub(crate) plugin_id: String,
+    pub(crate) plugin_revision: i64,
+    pub(crate) package_digest: String,
+    pub(crate) action: CharacterAction,
+}
+
+/// Invokes the enabled host character plugins within the dispatch deadline.
 pub(crate) async fn character(
     db: &sqlx::SqlitePool,
     target: CharacterTarget,
     event: CharacterEvent,
     cancel: &CancellationToken,
-) -> Vec<CharacterAction> {
+) -> Vec<CharacterReaction> {
     let work = async {
         let plugins: Vec<w::Plugin> = {
             let mut read = db.acquire().await?;
@@ -219,7 +219,12 @@ pub(crate) async fn character(
                     Event::Character {
                         target: addressee,
                         action,
-                    } if addressee == target => Some(action),
+                    } if addressee == target => Some(CharacterReaction {
+                        plugin_id: plugin.id.clone(),
+                        plugin_revision: plugin.revision,
+                        package_digest: plugin.package_digest.clone(),
+                        action,
+                    }),
                     _ => None,
                 }));
             }

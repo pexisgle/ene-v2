@@ -64,6 +64,9 @@ zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
 windows = { version = "0.62", features = ["Win32_System_Threading"] }

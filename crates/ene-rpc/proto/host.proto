@@ -128,6 +128,7 @@ message CharacterPackage {
   bytes avatar = 4;
   optional string voice = 5;
   repeated string warnings = 6;
+  VoiceTuning voice_tuning = 7;
 }
 message ExportRequest {
   string id = 1;

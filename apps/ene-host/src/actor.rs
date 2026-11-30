@@ -1,7 +1,6 @@
 use crate::device::DeviceCommands as _;
 use crate::memory::MemoryCommands as _;
 use crate::schedule::ScheduleCommands as _;
-use crate::voice::VoiceCommands as _;
 use crate::work::WorkCommands as _;
 
 use crate::{
@@ -72,6 +71,7 @@ pub(crate) struct Actor {
     pub models: Models,
     pub jobs: JoinSet<()>,
     pub turns: HashMap<String, Turn>,
+    pub(crate) character_reactions: HashMap<String, crate::character::reactions::Pending>,
     pub groups: HashMap<String, Option<String>>,
     pub work: HashMap<String, crate::work::Work>,
     pub approvals: BTreeMap<String, crate::approval::Pending>,
@@ -126,6 +126,7 @@ impl Actor {
             models,
             jobs: JoinSet::new(),
             turns: HashMap::new(),
+            character_reactions: HashMap::new(),
             groups: HashMap::new(),
             work: HashMap::new(),
             approvals: BTreeMap::new(),
@@ -170,9 +171,9 @@ impl Actor {
         // A character plugin learns which companions the host restored before
         // the first turn, so its own state is ready when the dialogue starts.
         for companion in actor.journals.keys().cloned().collect::<Vec<_>>() {
-            if let Err(error) = actor
-                .character(&companion, ene_plugin::CharacterEvent::Activated)
-                .await
+            if let Err(error) =
+                crate::character::reactions::activate_character_plugins(&mut actor, &companion)
+                    .await
             {
                 tracing::debug!(%error, %companion, "character activation was not delivered");
             }
@@ -399,42 +400,6 @@ impl Actor {
             cursor.sequence += 1;
         }
         self.emit(Payload::Snapshot(Box::new(snapshot)));
-        Ok(())
-    }
-
-    /// Tells the enabled host character plugins what happened to
-    /// `companion_id` and applies the actions they ask for.
-    ///
-    /// Each plugin keeps its own state through [`crate::plugins::PluginServices`],
-    /// so a `behavior` entrypoint sees the same values on the next event even
-    /// though every call loads a fresh instance. Nothing here is on the reply
-    /// path: a plugin that fails, changed on disk or runs past the dispatch
-    /// deadline is skipped and the dialogue continues.
-    pub(crate) async fn character(
-        &mut self,
-        companion_id: &str,
-        event: ene_plugin::CharacterEvent,
-    ) -> Result<()> {
-        let companion = self.companion(companion_id).await?;
-        let target = ene_plugin::CharacterTarget {
-            device_id: self
-                .activations
-                .get(companion_id)
-                .map_or_else(|| "host".to_owned(), |active| active.device_id.clone()),
-            character_id: companion.character_id,
-        };
-        let cancel = self.host.shutdown.child_token();
-        let actions = crate::plugins::character(&self.db, target, event, &cancel).await;
-        for action in actions {
-            match action {
-                ene_plugin::CharacterAction::Speak { text } => {
-                    self.speak_if_configured(companion_id, text).await?;
-                }
-                // An expression or a motion is rendered by the device that
-                // owns the avatar, which a host plugin holds no binding to.
-                other => tracing::debug!(?other, "character action has no host renderer"),
-            }
-        }
         Ok(())
     }
 

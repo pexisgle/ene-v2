@@ -90,12 +90,24 @@ impl w::HostService for Api {
         w::Empty,
         |actor, req| actor.delete_record("companion", req).await
     );
-    unary!(
-        export_character,
-        w::ExportRequest,
-        w::CharacterPackage,
-        |actor, req| actor.export_character(req).await
-    );
+    async fn export_character(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::ExportRequest>,
+    ) -> ServiceResult<w::CharacterPackage> {
+        let request = request.to_owned_message();
+        let export = self
+            .0
+            .call(move |actor| {
+                Box::pin(async move { actor.prepare_character_export(request).await })
+            })
+            .await
+            .map_err(rpc)?;
+        tokio::select! {
+            () = self.0.shutdown.cancelled() => Err(ConnectError::unavailable("host is stopped")),
+            package = export.finish() => Response::ok(package),
+        }
+    }
     unary!(
         import_character,
         w::ImportRequest,

@@ -70,7 +70,7 @@ async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
         shutdown_signal().await;
         return;
     }
-    // The desktop holds the write end until it exits, including on a crash.
+    // A caller supervising a short-lived host can close its input to request shutdown.
     let (closed, wait) = tokio::sync::oneshot::channel();
     // Named so a thread dump during a hung shutdown points at this wait. If the
     // OS refuses the thread, the host falls back to signal shutdown rather than

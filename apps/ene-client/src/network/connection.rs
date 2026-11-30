@@ -71,12 +71,18 @@ impl LocalHost {
         self.attempted = Some(std::time::Instant::now());
         let mut command = std::process::Command::new(executable);
         command
-            .env("ENE_HOST_EXIT_ON_STDIN_EOF", "1")
+            .env_remove("ENE_HOST_EXIT_ON_STDIN_EOF")
             .env("ENE_HOST_LOCAL_DEVICE_ID", device)
-            .stdin(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null());
         if let Some(runtime) = discovery.parent() {
             command.env("ENE_HOST_RUNTIME_DIR", runtime);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // Interrupting the desktop's terminal must not stop background work.
+            command.process_group(0);
         }
         #[cfg(windows)]
         {
@@ -94,8 +100,8 @@ impl LocalHost {
 impl Drop for LocalHost {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            drop(child.stdin.take());
-            // The host drains active RPCs before exiting. Reap it off the UI thread.
+            // The host remains available. If it exits while the UI is still open,
+            // reap it off the UI thread.
             let _reaper = std::thread::Builder::new()
                 .name("ene-host-reaper".into())
                 .spawn(move || {

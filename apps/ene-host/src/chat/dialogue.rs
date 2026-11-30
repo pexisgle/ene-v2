@@ -272,14 +272,14 @@ async fn trigger_recorded(actor: &mut Actor, companion: &str, turn: &str) -> Res
 /// clipped to what its state and its actions may use. A plugin that cannot
 /// answer must not fail the turn.
 async fn notify_character(actor: &mut Actor, companion: &str, text: &str) {
-    if let Err(error) = actor
-        .character(
-            companion,
-            ene_plugin::CharacterEvent::ConversationFinished {
-                text: crate::model::truncate(text, 512).to_owned(),
-            },
-        )
-        .await
+    if let Err(error) = crate::character::reactions::queue_character_event(
+        actor,
+        companion,
+        ene_plugin::CharacterEvent::ConversationFinished {
+            text: crate::model::truncate(text, 512).to_owned(),
+        },
+    )
+    .await
     {
         tracing::debug!(%error, "character dialogue event was not delivered");
     }

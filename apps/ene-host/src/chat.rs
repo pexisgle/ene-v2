@@ -202,6 +202,7 @@ impl Actor {
     }
 
     pub(crate) fn cancel_turn(&mut self, companion: &str) {
+        crate::character::reactions::cancel_character_event(self, companion);
         if let Some(turn) = self.turns.remove(companion) {
             turn.cancel.cancel();
             self.clean_group(&turn.id);

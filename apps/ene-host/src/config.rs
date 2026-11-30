@@ -23,7 +23,7 @@ pub struct HostArgs {
     pub(crate) bind: SocketAddr,
     #[arg(long, env = "ENE_HOST_ALLOWED_HOSTS", default_value = "")]
     pub(crate) allowed_hosts: String,
-    /// Exit when the desktop closes the host's stdin.
+    /// Exit when stdin reaches end of file.
     #[arg(
         long,
         env = "ENE_HOST_EXIT_ON_STDIN_EOF",

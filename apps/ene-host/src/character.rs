@@ -7,15 +7,34 @@ use crate::{
 use anyhow::Result;
 use ene_rpc as w;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt as _;
+
+pub(crate) mod reactions;
+
+const MAX_AVATAR_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) trait CharacterPackages {
-    async fn export_character(&self, request: w::ExportRequest) -> Result<w::CharacterPackage>;
+    async fn prepare_character_export(&self, request: w::ExportRequest) -> Result<CharacterExport>;
     async fn import_character(&mut self, request: w::ImportRequest) -> Result<w::Character>;
 }
 
+pub(crate) struct CharacterExport {
+    package: w::CharacterPackage,
+    avatar: Option<PathBuf>,
+}
+
+impl CharacterExport {
+    pub(crate) async fn finish(mut self) -> w::CharacterPackage {
+        if let Some(path) = self.avatar {
+            export_avatar(&mut self.package, &path).await;
+        }
+        self.package
+    }
+}
+
 impl CharacterPackages for Actor {
-    async fn export_character(&self, request: w::ExportRequest) -> Result<w::CharacterPackage> {
+    async fn prepare_character_export(&self, request: w::ExportRequest) -> Result<CharacterExport> {
         if !request.companion_id.is_empty() {
             if !request.id.is_empty() || !request.avatar || request.profile || request.voice {
                 return Err(invalid(
@@ -29,18 +48,19 @@ impl CharacterPackages for Actor {
                 .and_then(|body| body.model.as_deref())
                 .filter(|model| !model.is_empty())
                 .ok_or_else(|| missing("companion avatar override not found"))?;
-            let mut package = w::CharacterPackage {
-                version: 1,
-                ..Default::default()
-            };
-            export_avatar(&mut package, model).await;
-            return Ok(package);
+            return Ok(CharacterExport {
+                package: w::CharacterPackage {
+                    version: 1,
+                    ..Default::default()
+                },
+                avatar: Some(PathBuf::from(model)),
+            });
         }
         let mut db = self.db.acquire().await?;
         let character = store::get::<w::Character>(&mut db, "character", &request.id)
             .await?
             .ok_or_else(|| missing("character not found"))?;
-        let mut package = w::CharacterPackage {
+        let package = w::CharacterPackage {
             version: 1,
             profile: if request.profile {
                 character.profile
@@ -48,13 +68,18 @@ impl CharacterPackages for Actor {
                 Default::default()
             },
             voice: request.voice.then_some(character.voice),
+            voice_tuning: if request.voice {
+                character.voice_tuning
+            } else {
+                Default::default()
+            },
             ..Default::default()
         };
-        if request.avatar && !character.avatar.is_empty() {
-            drop(db);
-            export_avatar(&mut package, &character.avatar).await;
-        }
-        Ok(package)
+        Ok(CharacterExport {
+            package,
+            avatar: (request.avatar && !character.avatar.is_empty())
+                .then(|| PathBuf::from(character.avatar)),
+        })
     }
 
     async fn import_character(&mut self, request: w::ImportRequest) -> Result<w::Character> {
@@ -68,7 +93,7 @@ impl CharacterPackages for Actor {
             .package
             .into_option()
             .ok_or_else(|| invalid("character package required"))?;
-        if package.version != 1 || package.avatar.len() > 32 * 1024 * 1024 {
+        if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
             return Err(invalid("unsupported character package"));
         }
         let mut character = if request.character_id.is_empty() {
@@ -92,6 +117,9 @@ impl CharacterPackages for Actor {
         }
         if let Some(voice) = package.voice {
             character.voice = voice;
+        }
+        if package.voice_tuning.is_set() {
+            character.voice_tuning = package.voice_tuning;
         }
         if !package.avatar.is_empty() {
             if model_metadata(&package.avatar).is_none() {
@@ -118,8 +146,7 @@ impl CharacterPackages for Actor {
     }
 }
 
-async fn export_avatar(package: &mut w::CharacterPackage, model: &str) {
-    let path = Path::new(model);
+async fn export_avatar(package: &mut w::CharacterPackage, path: &Path) {
     match read_avatar(path).await {
         Ok(bytes) if can_redistribute(&bytes) => {
             package.avatar = bytes;
@@ -135,18 +162,39 @@ async fn export_avatar(package: &mut w::CharacterPackage, model: &str) {
 }
 
 async fn read_avatar(path: &Path) -> Result<Vec<u8>> {
-    if tokio::fs::metadata(path).await?.len() > 32 * 1024 * 1024 {
+    if !tokio::fs::metadata(path).await?.is_file() {
+        return Err(invalid("avatar asset is not a regular file"));
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // A file replaced while opening must never block before the type check.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() || metadata.len() > MAX_AVATAR_BYTES as u64 {
+        return Err(invalid("invalid avatar asset type or size"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_AVATAR_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_AVATAR_BYTES {
         return Err(invalid("avatar asset exceeds size limit"));
     }
-    Ok(tokio::fs::read(path).await?)
+    Ok(bytes)
 }
 
 fn model_metadata(data: &[u8]) -> Option<Value> {
-    if data.get(..4)? != b"glTF" || data.get(16..20)? != b"JSON" {
+    let total = u32::from_le_bytes(data.get(8..12)?.try_into().ok()?) as usize;
+    if data.get(..8)? != b"glTF\x02\x00\x00\x00"
+        || total != data.len()
+        || data.get(16..20)? != b"JSON"
+    {
         return None;
     }
     let length = u32::from_le_bytes(data.get(12..16)?.try_into().ok()?) as usize;
-    let document: Value = serde_json::from_slice(data.get(20..20 + length)?).ok()?;
+    let document: Value = serde_json::from_slice(data.get(20..)?.get(..length)?).ok()?;
     let extensions = document.get("extensions")?;
     extensions
         .get("VRMC_vrm")
@@ -199,4 +247,104 @@ pub(crate) fn profile_prompt(profile: &w::Profile) -> String {
         expressions: profile.expressions.clone(),
     }
     .prompt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::configuration::ConfigurationCommands as _;
+
+    #[tokio::test]
+    async fn packages_preserve_voice_tuning_and_respect_the_export_scope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("conversations"))?;
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        let character = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let mut character = actor
+                        .snapshot()
+                        .await?
+                        .characters
+                        .into_iter()
+                        .find(|character| character.id == "ene")
+                        .ok_or_else(|| missing("default character not found"))?;
+                    character.voice = "fixture-speaker".into();
+                    character.voice_tuning = Some(w::VoiceTuning {
+                        speed: 1.3,
+                        pitch: -0.1,
+                        style: "fixture style".into(),
+                        ..Default::default()
+                    })
+                    .into();
+                    actor
+                        .put_character(w::CharacterChange {
+                            mutation: Some(w::Mutation {
+                                request_key: "configure-voice".into(),
+                                revision: character.revision,
+                                ..Default::default()
+                            })
+                            .into(),
+                            character: Some(character).into(),
+                            ..Default::default()
+                        })
+                        .await
+                })
+            })
+            .await?;
+        let voice = host
+            .call(|actor| {
+                Box::pin(actor.prepare_character_export(w::ExportRequest {
+                    id: "ene".into(),
+                    voice: true,
+                    ..Default::default()
+                }))
+            })
+            .await?
+            .finish()
+            .await;
+        let profile = host
+            .call(|actor| {
+                Box::pin(actor.prepare_character_export(w::ExportRequest {
+                    id: "ene".into(),
+                    profile: true,
+                    ..Default::default()
+                }))
+            })
+            .await?
+            .finish()
+            .await;
+        assert!(profile.voice.is_none() && !profile.voice_tuning.is_set());
+        assert_eq!(voice.voice.as_deref(), Some(character.voice.as_str()));
+        let imported = host
+            .call(move |actor| {
+                Box::pin(
+                    actor.import_character(w::ImportRequest {
+                        mutation: Some(w::Mutation {
+                            request_key: "import-voice".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        package: Some(voice).into(),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .await?;
+        assert_eq!(imported.voice_tuning, character.voice_tuning);
+        assert_eq!(imported.voice, character.voice);
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn avatar_export_rejects_directories_and_over_limit_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(read_avatar(dir.path()).await.is_err());
+        let path = dir.path().join("oversized.vrm");
+        std::fs::File::create(&path)?.set_len(MAX_AVATAR_BYTES as u64 + 1)?;
+        assert!(read_avatar(&path).await.is_err());
+        Ok(())
+    }
 }

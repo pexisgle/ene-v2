@@ -156,6 +156,7 @@ impl DeviceCommands for Actor {
         if changed {
             let companion = &activated.companion_id;
             self.stop_speech(companion);
+            crate::character::reactions::cancel_character_event(self, companion);
             self.device_ops
                 .retain(|_, pending| pending.operation.companion_id != *companion);
             self.approvals.retain(|_, pending| {

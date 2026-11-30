@@ -441,6 +441,7 @@ impl ConfigurationCommands for Actor {
         }
         if kind == "companion" {
             self.stop_speech(&request.id);
+            crate::character::reactions::cancel_character_event(self, &request.id);
             self.activations.remove(request.id.as_str());
             self.observations.remove(&request.id);
         }
