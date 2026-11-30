@@ -38,7 +38,9 @@ pub(crate) async fn save<T: Serialize + DeserializeOwned + Send + Sync + Unpin +
     hash: &str,
     value: T,
 ) -> Result<T> {
-    let mut tx = db.begin().await?;
+    // Reserve the writer before reading the receipt so a concurrent background
+    // write cannot make this transaction's read snapshot unwriteable.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(replayed) = store::replay(&mut tx, &key.request_key, hash).await? {
         return Ok(replayed);
     }
@@ -97,4 +99,43 @@ pub(super) async fn retire_connection(
     .bind(id)
     .fetch_optional(db)
     .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn configuration_save_waits_for_a_concurrent_plugin_write() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = store::open(state.path()).await?;
+        let mut writer = db.begin().await?;
+        store::put(&mut writer, "plugin_state", "fixture:key", 0, &true).await?;
+
+        let save_settings = async {
+            let key = w::Mutation {
+                request_key: "fixture-settings".into(),
+                ..Default::default()
+            };
+            save(
+                &db,
+                "character",
+                &key,
+                "fixture",
+                "fixture-fingerprint",
+                true,
+            )
+            .await
+        };
+        tokio::pin!(save_settings);
+        let first = tokio::time::timeout(Duration::from_millis(150), &mut save_settings).await;
+        writer.commit().await?;
+        let saved = match first {
+            Ok(result) => result?,
+            Err(_) => save_settings.await?,
+        };
+        assert!(saved);
+        Ok(())
+    }
 }
