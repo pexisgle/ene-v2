@@ -203,11 +203,14 @@ impl Gltf {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let directory = Dir::open_ambient_dir(directory, ambient_authority())?;
-        let gltf =
-            gltf::Gltf::open(path).with_context(|| format!("could not open {}", path.display()))?;
-        let mut blob = gltf.blob;
-        let buffers = gltf
-            .document
+        let read = || -> gltf::Result<_> {
+            let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+            let gltf::Gltf { document, blob } = gltf::Gltf::from_reader_without_validation(reader)?;
+            Ok((validate_document(document)?, blob))
+        };
+        let (document, mut blob) =
+            read().with_context(|| format!("could not load {}", path.display()))?;
+        let buffers = document
             .buffers()
             .map(|buffer| {
                 let data = match buffer.source() {
@@ -221,7 +224,7 @@ impl Gltf {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            doc: gltf.document,
+            doc: document,
             buffers,
             directory,
         })
@@ -260,6 +263,23 @@ impl Gltf {
     }
 }
 
+fn validate_document(document: gltf::Document) -> gltf::Result<gltf::Document> {
+    let mut json = document.into_json();
+    // gltf-json validates the base format and its own extensions. The VRMC
+    // extensions are validated by the model, motion, and material loaders here.
+    json.extensions_required.retain(|name| {
+        !matches!(
+            name.as_str(),
+            "VRMC_vrm"
+                | "VRMC_vrm_animation"
+                | "VRMC_springBone"
+                | "VRMC_node_constraint"
+                | "VRMC_materials_mtoon"
+        )
+    });
+    gltf::Document::from_json(json)
+}
+
 fn local_data(directory: &Dir, uri: &str) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {
         let (media, encoded) = data.split_once(',').context("invalid data URI")?;
@@ -290,4 +310,25 @@ fn extension<T: serde::de::DeserializeOwned>(
 fn version(version: &str, name: &str) -> Result<()> {
     ensure!(version == "1.0", "{name} requires specVersion 1.0");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_gltf_with_required_vrm_extensions() {
+        let document = |extension| {
+            let data = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "extensionsRequired": ["VRMC_vrm", extension],
+            });
+            gltf::Document::from_json_without_validation(serde_json::from_value(data).unwrap())
+        };
+        assert!(validate_document(document("VRMC_materials_mtoon")).is_ok());
+        assert!(matches!(
+            validate_document(document("UNKNOWN_extension")),
+            Err(gltf::Error::Validation(_)),
+        ));
+    }
 }
