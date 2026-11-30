@@ -33,3 +33,14 @@ pub use client::connect;
 pub use client::{connect_remote, validate_remote_endpoint};
 
 pub mod provider_choices;
+
+impl Rule {
+    /// Explicit modes take precedence over the Boolean used by older records.
+    pub fn effective_mode(&self) -> RuleEffect {
+        match self.effect_mode.as_known() {
+            Some(mode) if mode != RuleEffect::RULE_EFFECT_UNSPECIFIED => mode,
+            _ if self.allow => RuleEffect::RULE_EFFECT_ALLOW,
+            _ => RuleEffect::RULE_EFFECT_DENY,
+        }
+    }
+}

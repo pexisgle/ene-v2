@@ -288,19 +288,26 @@ pub fn gate(
             RuleEffect::Deny | RuleEffect::Confirm => {}
         }
     }
-    Ok(
-        if matches!(action.target.effect, Effect::Delete | Effect::Execute) && (!allowed || ask_llm)
-        {
-            Gate::Card
-        } else if ask_llm {
-            // A rule that defers to the model keeps the decision engine in the loop.
-            Gate::Assess
-        } else if allowed {
-            Gate::Allow
-        } else {
-            Gate::Assess
-        },
-    )
+    if matches!(action.target.effect, Effect::Delete | Effect::Execute) && (!allowed || ask_llm) {
+        return Ok(Gate::Card);
+    }
+    if !ask_llm && (allowed || default_avatar_gesture(&action.target)) {
+        return Ok(Gate::Allow);
+    }
+    // A screen capture needs explicit consent unless a standing rule allows it.
+    Ok(if action.target.operation == "desktop.input" {
+        Gate::Card
+    } else {
+        Gate::Assess
+    })
+}
+
+fn default_avatar_gesture(target: &Target) -> bool {
+    target.device.is_some()
+        && matches!(
+            target.operation.as_str(),
+            "body.motion" | "body.expression" | "body.look_at" | "body.perch"
+        )
 }
 
 pub fn hard_denied(action: &Action) -> bool {

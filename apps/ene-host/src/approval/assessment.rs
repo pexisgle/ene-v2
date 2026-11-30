@@ -100,19 +100,11 @@ fn parse_assessment(reply: &str) -> Result<bool> {
 }
 
 pub(super) fn rule_effect(rule: &w::Rule) -> RuleEffect {
-    match rule.effect_mode.as_known() {
-        Some(w::RuleEffect::RULE_EFFECT_DENY) => RuleEffect::Deny,
-        Some(w::RuleEffect::RULE_EFFECT_CONFIRM) => RuleEffect::Confirm,
-        Some(w::RuleEffect::RULE_EFFECT_ASK_LLM) => RuleEffect::AskLlm,
-        Some(w::RuleEffect::RULE_EFFECT_ALLOW) => RuleEffect::Allow,
-        // Unspecified and unknown wire values fall back to the legacy flag.
-        Some(w::RuleEffect::RULE_EFFECT_UNSPECIFIED) | None => {
-            if rule.allow {
-                RuleEffect::Allow
-            } else {
-                RuleEffect::Deny
-            }
-        }
+    match rule.effective_mode() {
+        w::RuleEffect::RULE_EFFECT_ALLOW => RuleEffect::Allow,
+        w::RuleEffect::RULE_EFFECT_CONFIRM => RuleEffect::Confirm,
+        w::RuleEffect::RULE_EFFECT_ASK_LLM => RuleEffect::AskLlm,
+        _ => RuleEffect::Deny,
     }
 }
 

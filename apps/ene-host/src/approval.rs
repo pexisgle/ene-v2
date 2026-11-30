@@ -162,14 +162,15 @@ fn map_rule(rule: &w::Rule) -> Rule {
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     };
+    let mode = rule_effect(rule);
     Rule {
         digest: rule.digest.clone(),
         operation: optional(&rule.operation),
         receiver: optional(&rule.receiver),
         effect: parse_effect(&rule.effect),
         pattern: optional(&rule.pattern),
-        mode: rule_effect(rule),
-        allow: rule.allow,
+        mode,
+        allow: mode != RuleEffect::Deny,
     }
 }
 
@@ -396,21 +397,7 @@ pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -
             .always_confirm
             .iter()
             .any(|name| name == &action.target().operation);
-    let decision = gate(action, &rules, mode, always)?;
-    if decision == Gate::Assess && action.target().operation == "desktop.input" {
-        // Screen contents are private. A request to capture needs an explicit
-        // decision unless a standing rule already covers it.
-        return Ok(Gate::Card);
-    }
-    if matches!(
-        action.target().operation.as_str(),
-        "body.motion" | "body.expression" | "body.look_at" | "body.perch"
-    ) && action.target().device.is_some()
-        && decision == Gate::Assess
-    {
-        return Ok(Gate::Allow);
-    }
-    Ok(decision)
+    gate(action, &rules, mode, always)
 }
 
 fn requires_card(
@@ -565,6 +552,16 @@ mod tests {
                 serde_json::from_value(json!({"motion": "wave"}))?,
             )?;
             assert_eq!(evaluate(&action, &policy, &[])?, Gate::Allow, "{operation}");
+            for (mode, expected) in [
+                (w::RuleEffect::RULE_EFFECT_ALLOW, Gate::Allow),
+                (w::RuleEffect::RULE_EFFECT_ASK_LLM, Gate::Assess),
+                (w::RuleEffect::RULE_EFFECT_CONFIRM, Gate::Card),
+                (w::RuleEffect::RULE_EFFECT_DENY, Gate::Deny),
+            ] {
+                let mut rule = saved_rule(operation, "body/ene", "read", "", mode);
+                rule.allow = mode == w::RuleEffect::RULE_EFFECT_DENY;
+                assert_eq!(evaluate(&action, &policy, &[rule])?, expected);
+            }
         }
         Ok(())
     }

@@ -130,11 +130,9 @@ fn full_access_row(
 }
 
 fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let has_work_auto = settings
-        .data
-        .rules
-        .iter()
-        .any(|rule| rule.digest == "op:work.*" && rule.allow);
+    let has_work_auto = settings.data.rules.iter().any(|rule| {
+        rule.digest == "op:work.*" && rule.effective_mode() == w::RuleEffect::RULE_EFFECT_ALLOW
+    });
     widgets::row_frame(
         true,
         "作業フォルダーの確認を省略",
@@ -354,17 +352,11 @@ pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
 }
 
 fn rule_badge(rule: &w::Rule, theme: &Theme) -> gpui::AnyElement {
-    let (label, bg, fg) = match (rule.allow, rule.effect_mode.as_known()) {
-        (false, _) | (_, Some(w::RuleEffect::RULE_EFFECT_DENY)) => {
-            ("拒否", theme.danger_soft, theme.danger_fg)
-        }
-        (_, Some(w::RuleEffect::RULE_EFFECT_CONFIRM)) => {
-            ("毎回確認", theme.amber_soft, theme.amber_fg)
-        }
-        (_, Some(w::RuleEffect::RULE_EFFECT_ASK_LLM)) => {
-            ("モデル判定", theme.amber_soft, theme.amber_fg)
-        }
-        _ => ("許可", theme.mint_soft, theme.mint_fg),
+    let (label, bg, fg) = match rule.effective_mode() {
+        w::RuleEffect::RULE_EFFECT_ALLOW => ("許可", theme.mint_soft, theme.mint_fg),
+        w::RuleEffect::RULE_EFFECT_CONFIRM => ("毎回確認", theme.amber_soft, theme.amber_fg),
+        w::RuleEffect::RULE_EFFECT_ASK_LLM => ("モデル判定", theme.amber_soft, theme.amber_fg),
+        _ => ("拒否", theme.danger_soft, theme.danger_fg),
     };
     crate::ui::widgets::status_pill(label, None, bg, fg).into_any_element()
 }
