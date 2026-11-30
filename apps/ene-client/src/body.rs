@@ -2,9 +2,14 @@
 
 use crate::renderer::{Status, normalize_path};
 use anyhow::{Context as _, Result, ensure};
+use ene_client_core::avatar::Command;
 use ene_rpc as w;
-use serde_json::json;
-use std::{collections::BTreeSet, path::Path};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
+
+const YAW: RangeInclusive<f64> = -90.0..=90.0;
+const PITCH: RangeInclusive<f64> = -60.0..=60.0;
+const PERCH_POSTURES: &[&str] = &["sit_idle", "sit_swing_legs", "idle"];
 
 /// The gaze capability, declared only when a renderer can honour it.
 fn look_at_capability() -> w::Capability {
@@ -16,11 +21,11 @@ fn look_at_capability() -> w::Capability {
             "type": "object",
             "properties": {
                 "yaw_deg": {
-                    "type": "number", "minimum": -90, "maximum": 90,
+                    "type": "number", "minimum": YAW.start(), "maximum": YAW.end(),
                     "description": "Horizontal gaze angle in degrees (+left, -right).",
                 },
                 "pitch_deg": {
-                    "type": "number", "minimum": -60, "maximum": 60,
+                    "type": "number", "minimum": PITCH.start(), "maximum": PITCH.end(),
                     "description": "Vertical gaze angle in degrees (+up, -down).",
                 },
                 "reset": {
@@ -28,6 +33,10 @@ fn look_at_capability() -> w::Capability {
                     "description": "When true, clears any gaze override back to animation/neutral.",
                 },
             },
+            "anyOf": [
+                {"required": ["yaw_deg", "pitch_deg"]},
+                {"required": ["reset"], "properties": {"reset": {"const": true}}},
+            ],
             "additionalProperties": false,
         })
         .to_string(),
@@ -36,7 +45,14 @@ fn look_at_capability() -> w::Capability {
 }
 
 /// The perch capability: a logical screen position with an optional posture.
-fn perch_capability() -> w::Capability {
+fn perch_capability(assets: &Path) -> w::Capability {
+    let postures: Vec<_> = PERCH_POSTURES
+        .iter()
+        .copied()
+        .filter(|name| motion_asset(assets, name).is_ok())
+        .map(Some)
+        .chain([None])
+        .collect();
     w::Capability {
         name: "body.perch".into(),
         description: "Move the avatar to logical screen coordinates (e.g. a window edge) and \
@@ -51,7 +67,7 @@ fn perch_capability() -> w::Capability {
                 "follow_window": {"type": "boolean", "description": "Follow the foreground window's top edge on Windows."},
                 "posture": {
                     "type": ["string", "null"],
-                    "enum": ["sit_idle", "sit_swing_legs", "idle", null],
+                    "enum": postures,
                     "description": "Optional resting posture to pair with the perch position.",
                 },
             },
@@ -64,7 +80,7 @@ fn perch_capability() -> w::Capability {
 }
 
 /// Resolves a preset to its asset and default loop setting.
-pub(crate) fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
+fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
     let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
     let file = match normalized.as_str() {
         "idle" => "idle-breath",
@@ -98,6 +114,73 @@ pub(crate) fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> 
     let path = normalize_path(&assets.join("vrma").join(format!("{file}.vrma")))
         .context("motion asset not found")?;
     Ok((path, ene_client_core::behavior::preset_loops(file)))
+}
+
+/// Resolves built-in operations completely before the renderer receives a command.
+pub(crate) fn commands(
+    capability: &str,
+    character: &str,
+    args: &Value,
+    assets: &Path,
+) -> Result<Option<Vec<Command>>> {
+    let name = || args["name"].as_str().context("gesture name missing");
+    let number = |key: &str| {
+        args[key]
+            .as_f64()
+            .filter(|value| (*value as f32).is_finite())
+            .with_context(|| format!("{key} must be a finite number"))
+    };
+    let motion = |name| {
+        let (path, looping) = motion_asset(assets, name)?;
+        Ok::<_, anyhow::Error>(Command::Motion {
+            character: character.into(),
+            motion: Some(path),
+            looping,
+        })
+    };
+    let command = match capability {
+        "body.motion" => motion(name()?)?,
+        "body.expression" => {
+            let name = name()?;
+            Command::Expression {
+                character: character.into(),
+                name: (name != "neutral").then(|| name.to_owned()),
+            }
+        }
+        "body.look_at" => {
+            let (yaw_deg, pitch_deg) = if args["reset"].as_bool() == Some(true) {
+                (None, None)
+            } else {
+                let (yaw, pitch) = (number("yaw_deg")?, number("pitch_deg")?);
+                ensure!(YAW.contains(&yaw), "yaw_deg must be in [-90, 90]");
+                ensure!(PITCH.contains(&pitch), "pitch_deg must be in [-60, 60]");
+                (Some(yaw as f32), Some(pitch as f32))
+            };
+            Command::LookAt {
+                character: character.into(),
+                yaw_deg,
+                pitch_deg,
+            }
+        }
+        "body.perch" => {
+            let place = Command::Place {
+                character: character.into(),
+                monitor: args["monitor"].as_str().map(str::to_owned),
+                position: [number("x")? as f32, number("y")? as f32],
+                follow_foreground: args["follow_window"].as_bool().unwrap_or_default(),
+            };
+            let posture = args["posture"]
+                .as_str()
+                .map(|name| {
+                    ensure!(PERCH_POSTURES.contains(&name), "unsupported perch posture");
+                    motion(name)
+                })
+                .transpose()?;
+            return Ok(Some(std::iter::once(place).chain(posture).collect()));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(vec![command]))
 }
 
 const MOTIONS: &[&str] = &[
@@ -151,7 +234,7 @@ pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability>
             expressions(status),
         ),
         look_at_capability(),
-        perch_capability(),
+        perch_capability(assets),
     ];
     if !motions.is_empty() {
         values.push(preset(
@@ -220,12 +303,63 @@ mod tests {
 
     #[test]
     fn the_geometry_capabilities_use_object_schemas() {
-        for capability in [look_at_capability(), perch_capability()] {
+        for capability in [look_at_capability(), perch_capability(Path::new(""))] {
             let schema: serde_json::Value =
                 serde_json::from_str(&capability.schema_json).expect("schema JSON");
             assert_eq!(schema["type"], "object", "{}", capability.name);
             assert_eq!(schema["additionalProperties"], false, "{}", capability.name);
         }
+    }
+
+    #[test]
+    fn gaze_requires_both_angles_or_a_reset() -> Result<()> {
+        let assets = Path::new("");
+        let name = "body.look_at";
+        assert!(commands(name, "ene", &json!({"yaw_deg": 30}), assets).is_err());
+        assert!(commands(name, "ene", &json!({"yaw_deg": 91, "pitch_deg": 0}), assets).is_err());
+        for (input, yaw, pitch) in [
+            (
+                json!({"yaw_deg": 90, "pitch_deg": -60}),
+                Some(90.0),
+                Some(-60.0),
+            ),
+            (json!({"reset": true}), None, None),
+        ] {
+            let plan = commands(name, "ene", &input, assets)?.expect("built-in command");
+            assert!(
+                matches!(plan.as_slice(), [Command::LookAt { yaw_deg, pitch_deg, .. }] if *yaw_deg == yaw && *pitch_deg == pitch)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn perch_advertises_available_postures_and_plans_them_before_placement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let motions = root.path().join("vrma");
+        std::fs::create_dir(&motions)?;
+        std::fs::write(motions.join("perch-idle.vrma"), [])?;
+        let capability = perch_capability(root.path());
+        let schema: Value = serde_json::from_str(&capability.schema_json)?;
+        assert_eq!(
+            schema["properties"]["posture"]["enum"],
+            json!(["sit_idle", null])
+        );
+        let perch = |posture| {
+            commands(
+                &capability.name,
+                "ene",
+                &json!({"x": 10, "y": 20, "posture": posture}),
+                root.path(),
+            )
+        };
+        assert!(perch("sit_swing_legs").is_err());
+        let plan = perch("sit_idle")?.expect("built-in command");
+        assert!(matches!(
+            plan.as_slice(),
+            [Command::Place { .. }, Command::Motion { looping: true, .. }]
+        ));
+        Ok(())
     }
 
     #[test]

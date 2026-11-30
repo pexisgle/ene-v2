@@ -230,4 +230,30 @@ mod tests {
             Command::Motion { motion: Some(path), looping: true, .. } if path == "perch-idle.vrma"
         ));
     }
+
+    #[test]
+    fn dragging_off_a_perch_resumes_the_idle_posture() {
+        let mut behavior = Behaviors::default();
+        behavior.record(&Request {
+            id: Some(1),
+            command: Command::Motion {
+                character: "ene".into(),
+                motion: Some("perch-idle.vrma".into()),
+                looping: true,
+            },
+        });
+        assert!(behavior.drag("ene", true).is_some());
+        assert!(behavior.perch_lost("ene").is_none());
+        let released = behavior
+            .drag("ene", false)
+            .expect("restore the idle posture");
+        assert!(matches!(
+            released.command,
+            Command::Motion {
+                motion: None,
+                looping: true,
+                ..
+            }
+        ));
+    }
 }

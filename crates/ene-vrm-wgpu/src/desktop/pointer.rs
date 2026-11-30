@@ -295,10 +295,6 @@ fn capture_press(
         let start = desktop_position(screen, event.pointer.position);
         let anchor = Vec2::new(transform.translation.x, -transform.translation.y);
         capture.capture(PointerId::Mouse, event.entity, event.hit.clone());
-        #[cfg(windows)]
-        commands
-            .entity(event.entity)
-            .remove::<crate::control::perch::Perched>();
         if let Some(pointer_entity) = mouse {
             commands.entity(pointer_entity).insert(Placement {
                 start,
@@ -447,6 +443,8 @@ fn publish_drag(
     mut ends: MessageReader<PointerDragEnd>,
     characters: Query<&Character>,
     mut notifications: MessageWriter<Notification>,
+    #[cfg(windows)] perched: Query<(), With<crate::control::perch::Perched>>,
+    #[cfg(windows)] mut commands: Commands,
 ) {
     let events = starts
         .read()
@@ -463,6 +461,15 @@ fn publish_drag(
                 character: character.id.clone(),
                 active,
             }));
+            #[cfg(windows)]
+            if active && perched.contains(entity) {
+                commands
+                    .entity(entity)
+                    .remove::<crate::control::perch::Perched>();
+                notifications.write(Notification(AvatarEvent::PerchLost {
+                    character: character.id.clone(),
+                }));
+            }
         }
     }
 }

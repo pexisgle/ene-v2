@@ -181,7 +181,11 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
     {
         return None;
     }
-    let scale = window.local.avatar_scale;
+    let companion = window
+        .snapshot
+        .companions
+        .iter()
+        .find(|row| row.id == window.companion)?;
     let mut row = div()
         .flex()
         .flex_row()
@@ -190,11 +194,12 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
         .pt(px(4.))
         .border_t_1()
         .border_color(theme.border);
-    for (id, label, next) in [
-        ("pod-avatar-smaller", "小さく", (scale - 10.).max(50.)),
-        ("pod-avatar-larger", "大きく", (scale + 10.).min(200.)),
+    for (id, label, step) in [
+        ("pod-avatar-smaller", "小さく", -10.0),
+        ("pod-avatar-larger", "大きく", 10.0),
     ] {
         let pod = cx.entity();
+        let companion = companion.id.clone();
         row = row.child(pill_button(
             id,
             label,
@@ -202,7 +207,7 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
             theme,
             move |_, cx| {
                 pod.update(cx, |this, cx| {
-                    this.submit(Action::AvatarScale(next));
+                    resize_companion(this, &companion, step);
                     cx.notify();
                 });
             },
@@ -216,6 +221,32 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
         theme,
         move |_, cx| pod.update(cx, |this, cx| this.center_avatar(cx)),
     )))
+}
+
+fn resize_companion(window: &mut Window, id: &str, step: f32) {
+    let Some(mut companion) = window
+        .snapshot
+        .companions
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+    else {
+        return;
+    };
+    let mut avatar = std::mem::take(&mut companion.avatar_override)
+        .into_option()
+        .unwrap_or_default();
+    let current = avatar.size_percent.unwrap_or(window.local.avatar_scale);
+    let next = (current + step).clamp(50.0, 200.0);
+    if next != current {
+        avatar.size_percent = Some(next);
+        companion.avatar_override = Some(avatar).into();
+        window.submit(Action::PutCompanion(w::CompanionChange {
+            mutation: mutation(companion.revision),
+            companion: Some(companion).into(),
+            ..Default::default()
+        }));
+    }
 }
 
 fn nav_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {

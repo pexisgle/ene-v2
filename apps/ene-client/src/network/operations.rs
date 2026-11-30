@@ -1,85 +1,5 @@
 use super::*;
-use crate::body::motion_asset;
-
-/// Reads a finite coordinate or angle from the capability arguments.
-fn number(args: &Value, key: &str) -> Result<f32> {
-    let value = args
-        .get(key)
-        .and_then(Value::as_f64)
-        .with_context(|| format!("{key} is required"))?;
-    let value = value as f32;
-    ensure!(value.is_finite(), "{key} must be finite");
-    Ok(value)
-}
-
-fn motion(character: String, args: &Value, assets: &Path) -> Result<Body> {
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .context("gesture name missing")?;
-    let (motion, looping) = motion_asset(assets, name)?;
-    Ok(Body::Motion {
-        character,
-        motion: Some(motion),
-        looping,
-    })
-}
-
-/// Direct gaze: explicit angles, or `reset` to hand control back to animation.
-fn look_at(character: String, args: &Value) -> Result<Body> {
-    let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
-    let (yaw_deg, pitch_deg) = if reset {
-        (None, None)
-    } else {
-        let yaw = number(args, "yaw_deg")?;
-        let pitch = number(args, "pitch_deg")?;
-        ensure!(
-            (-90.0..=90.0).contains(&yaw),
-            "yaw_deg must be in [-90, 90]"
-        );
-        ensure!(
-            (-60.0..=60.0).contains(&pitch),
-            "pitch_deg must be in [-60, 60]"
-        );
-        (Some(yaw), Some(pitch))
-    };
-    Ok(Body::LookAt {
-        character,
-        yaw_deg,
-        pitch_deg,
-    })
-}
-
-fn perch(character: String, args: &Value) -> Result<Body> {
-    let x = number(args, "x")?;
-    let y = number(args, "y")?;
-    let monitor = args
-        .get("monitor")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Ok(Body::Place {
-        character,
-        monitor,
-        position: [x, y],
-        follow_foreground: args
-            .get("follow_window")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    })
-}
-
-/// The resting posture a perch asks for, if any.
-fn perch_posture(character: &str, args: &Value, assets: &Path) -> Result<Option<Body>> {
-    let Some(posture) = args.get("posture").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let (motion, looping) = motion_asset(assets, posture)?;
-    Ok(Some(Body::Motion {
-        character: character.to_owned(),
-        motion: Some(motion),
-        looping,
-    }))
-}
+use crate::body;
 
 pub(super) struct Executor {
     device: w::Device,
@@ -137,48 +57,32 @@ impl Executor {
                 return Ok(None);
             }
             let renderer = self.renderer.as_ref().context("renderer unavailable")?;
-            let character = command.companion_id.clone();
-            let body = match command.capability.as_str() {
-                "body.expression" => {
-                    let name = args
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .context("gesture name missing")?;
-                    Body::Expression {
-                        character,
-                        name: (name != "neutral").then(|| name.to_owned()),
-                    }
-                }
-                "body.look_at" => look_at(character, &args)?,
-                "body.perch" => {
-                    ensure!(
-                        renderer.command(perch(character.clone(), &args)?).await?,
-                        "renderer rejected the request"
-                    );
-                    if let Some(posture) = perch_posture(&character, &args, &self.assets)? {
-                        ensure!(
-                            renderer.command(posture).await?,
-                            "renderer rejected the request"
-                        );
-                    }
-                    return Ok(None);
-                }
-                "body.motion" => motion(character, &args, &self.assets)?,
-                capability => {
-                    let plugin = self
-                        .plugins
-                        .iter()
-                        .find(|plugin| plugin.serves_body(capability))
-                        .context("capability unsupported")?;
+            let commands = body::commands(
+                &command.capability,
+                &command.companion_id,
+                &args,
+                &self.assets,
+            )?;
+            let commands = if let Some(commands) = commands {
+                commands
+            } else {
+                let plugin = self
+                    .plugins
+                    .iter()
+                    .find(|plugin| plugin.serves_body(&command.capability))
+                    .context("capability unsupported")?;
+                vec![
                     plugin
                         .body(&command, device, args, &self.assets, &self.stop)
-                        .await?
-                }
+                        .await?,
+                ]
             };
-            ensure!(
-                renderer.command(body).await?,
-                "renderer rejected the request"
-            );
+            for body in commands {
+                ensure!(
+                    renderer.command(body).await?,
+                    "renderer rejected the request"
+                );
+            }
             Ok(None)
         }
         .await;
