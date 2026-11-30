@@ -48,7 +48,7 @@ pub(super) fn stop_or_cancel(window: &mut Window, cx: &mut Context<Window>) {
         cx.notify();
         return;
     }
-    if window.working.is_some() || !window.playback.utterance.is_empty() {
+    if window.conversation().running() || !window.playback.utterance.is_empty() {
         window.playback.clear();
         stop_response(window);
         cx.notify();

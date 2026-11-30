@@ -11,29 +11,24 @@ const GREETING: &str = "こんにちは";
 
 /// The speech line the mini bubble shows, preferring the live stream.
 pub(super) fn latest_speech(window: &Window) -> String {
-    if !window.partial.is_empty() {
-        return window.partial.clone();
+    let conversation = window.conversation();
+    if !conversation.partial().is_empty() {
+        return conversation.partial().to_owned();
     }
-    window
-        .history
-        .get(&window.companion)
-        .into_iter()
-        .flat_map(|timeline| timeline.messages.values())
-        .rev()
-        .find(|message| message.role != w::message::Role::Trigger)
+    conversation
+        .messages()
+        .next_back()
         .map_or_else(String::new, |message| message.text.clone())
 }
 
 /// True while a turn is pending and no text delta has arrived yet.
 pub(super) fn thinking(window: &Window) -> bool {
-    window.working.is_some() && window.partial.is_empty()
+    let conversation = window.conversation();
+    conversation.running() && conversation.partial().is_empty()
 }
 
 pub(super) fn history_empty(window: &Window) -> bool {
-    window
-        .history
-        .get(&window.companion)
-        .is_none_or(|timeline| timeline.messages.is_empty())
+    !window.conversation().has_history()
 }
 
 pub(super) fn can_send(window: &Window) -> bool {
@@ -129,7 +124,7 @@ pub(super) fn bubble_body(
 fn mini_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
     let is_thinking = thinking(window);
     let speech = latest_speech(window);
-    let streamed = !window.partial.is_empty();
+    let streamed = !window.conversation().partial().is_empty();
     let speech_row: gpui::AnyElement = if is_thinking {
         thinking_row(theme)
     } else if speech.is_empty() {
@@ -193,14 +188,14 @@ fn expanded_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::
 }
 
 fn transcript(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
-    let Some(timeline) = window.history.get(&window.companion) else {
+    let conversation = window.conversation();
+    let partial = conversation.partial();
+    if !conversation.has_history() && conversation.older_before().is_none() && partial.is_empty() {
         return empty_transcript(window, theme);
-    };
-    let rows = timeline
-        .messages
-        .values()
+    }
+    let rows = conversation
+        .messages()
         .rev()
-        .filter(|message| message.role != w::message::Role::Trigger)
         .map(|message| message_row(message, theme));
     div()
         .id("history")
@@ -211,15 +206,15 @@ fn transcript(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Any
         .overflow_y_scroll()
         .gap(px(8.))
         .when(thinking(window), |this| this.child(thinking_row(theme)))
-        .when(!window.partial.is_empty(), |this| {
+        .when(!partial.is_empty(), |this| {
             this.child(bubble(
                 false,
-                markdown("pod-partial-stream", window.partial.clone()),
+                markdown("pod-partial-stream", partial.to_owned()),
                 theme,
             ))
         })
         .children(rows)
-        .children(older_history(timeline.next_before, cx))
+        .children(older_history(conversation.older_before(), cx))
         .into_any_element()
 }
 
@@ -245,7 +240,7 @@ fn empty_transcript(window: &Window, theme: &Theme) -> gpui::AnyElement {
 }
 
 fn older_history(before: Option<u64>, cx: &Context<Window>) -> Option<gpui::AnyElement> {
-    let before = before.filter(|before| *before != 0)?;
+    let before = before?;
     let pod = cx.entity();
     Some(pill_button(
         "older-history",

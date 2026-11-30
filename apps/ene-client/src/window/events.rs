@@ -9,15 +9,7 @@ pub(super) fn apply_update(
     match update {
         Update::Connection(value) => connection(this, value),
         Update::Event(event) => apply_event(this, event),
-        Update::History(id, before, page) => {
-            let timeline = this.history.entry(id).or_default();
-            if timeline.next_before.is_none() || timeline.next_before == Some(before) {
-                timeline.next_before = Some(page.next_before);
-            }
-            for message in page.messages {
-                timeline.messages.entry(message.position).or_insert(message);
-            }
-        }
+        Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => this.settings.data = settings,
         Update::ClientPlugins(paths) => {
             this.local.plugins = paths;
@@ -135,8 +127,7 @@ fn connection(window: &mut Window, connected: bool) {
     window.playback.clear();
     window.voice.reset();
     window.voice.stt_status = "未接続".into();
-    window.working = None;
-    window.partial.clear();
+    window.conversations.disconnect();
 }
 
 fn apply_event(this: &mut Window, event: w::Event) {
@@ -154,11 +145,12 @@ fn apply_event(this: &mut Window, event: w::Event) {
         .as_ref()
         .is_some_and(|old| old.epoch != cursor.epoch)
     {
-        this.history.clear();
+        this.conversations = Default::default();
     }
     this.cursor = Some(cursor);
     match event.payload {
         Some(Payload::Snapshot(snapshot)) => {
+            this.conversations.retain_companions(&snapshot.companions);
             this.snapshot = *snapshot;
             if !this
                 .snapshot
@@ -176,31 +168,8 @@ fn apply_event(this: &mut Window, event: w::Event) {
                 this.submit(Action::History(this.companion.clone(), 0));
             }
         }
-        Some(Payload::Message(message)) => {
-            this.history
-                .entry(message.companion_id.clone())
-                .or_default()
-                .messages
-                .insert(message.position, *message);
-        }
-        Some(Payload::Delta(delta))
-            if delta.companion_id == this.companion
-                && this.working.as_deref() == Some(&delta.turn_id) =>
-        {
-            if delta.reset {
-                this.partial.clear();
-            } else {
-                this.partial.push_str(&delta.text);
-            }
-        }
-        Some(Payload::Turn(turn)) if turn.companion_id == this.companion => {
-            if turn.outcome == w::Outcome::Running {
-                this.working = Some(turn.turn_id.clone());
-                this.partial.clear();
-            } else if this.working.as_deref() == Some(&turn.turn_id) {
-                this.working = None;
-                this.partial.clear();
-            }
+        Some(payload @ (Payload::Message(_) | Payload::Turn(_) | Payload::Delta(_))) => {
+            this.conversations.apply(payload);
         }
         Some(Payload::Work(work)) => {
             this.snapshot.work.retain(|previous| previous.id != work.id);

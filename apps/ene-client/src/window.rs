@@ -3,6 +3,7 @@ mod attachments;
 mod chat;
 mod composer;
 mod controls;
+mod conversations;
 mod events;
 mod layout;
 mod menu;
@@ -32,7 +33,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window as GpuiWindow, div, px,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::atomic::Ordering,
 };
@@ -58,9 +59,7 @@ pub(crate) struct Window {
     snapshot: w::Snapshot,
     cursor: Option<w::Cursor>,
     companion: String,
-    history: HashMap<String, Timeline>,
-    working: Option<String>,
-    partial: String,
+    conversations: conversations::Conversations,
     connected: bool,
     ever_connected: bool,
     notice: String,
@@ -99,12 +98,6 @@ pub(crate) struct WindowInit {
     pub managed_host: bool,
     pub events: mpsc::UnboundedSender<VoiceEvent>,
     pub frame: std::sync::Arc<ene_client_core::frame::AvatarFrameState>,
-}
-
-#[derive(Default)]
-struct Timeline {
-    messages: BTreeMap<u64, w::Message>,
-    next_before: Option<u64>,
 }
 
 struct Draft {
@@ -166,9 +159,7 @@ impl Window {
             snapshot: w::Snapshot::default(),
             cursor: None,
             companion: String::new(),
-            history: HashMap::new(),
-            working: None,
-            partial: String::new(),
+            conversations: conversations::Conversations::default(),
             connected: false,
             ever_connected: false,
             notice: String::new(),
@@ -320,11 +311,13 @@ impl Window {
     /// Switches the visible companion and reloads its page of history.
     pub(super) fn select_companion(&mut self, companion: String, cx: &mut Context<Self>) {
         self.companion.clone_from(&companion);
-        self.partial.clear();
-        self.working = None;
         self.menu_open = false;
         self.submit(Action::History(companion, 0));
         cx.notify();
+    }
+
+    fn conversation(&self) -> &conversations::Conversation {
+        self.conversations.for_companion(&self.companion)
     }
 }
 

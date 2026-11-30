@@ -63,7 +63,7 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
             ))
         })
         .when(
-            window.working.is_some() || !window.playback.utterance.is_empty(),
+            window.conversation().running() || !window.playback.utterance.is_empty(),
             |this| {
                 let pod = cx.entity();
                 this.child(circle_icon_button(

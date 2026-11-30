@@ -88,7 +88,7 @@ pub(super) fn pod_status(window: &Window) -> PodStatus {
         working: running_work(window).is_some(),
         speaking: !window.playback.utterance.is_empty(),
         sending: window.draft.as_ref().is_some_and(|draft| draft.sending),
-        streaming: window.working.is_some() || !window.partial.is_empty(),
+        streaming: window.conversation().running(),
         listening: !window.voice.interim_text.is_empty() || window.voice.gate_open,
     }
 }
