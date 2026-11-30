@@ -10,14 +10,15 @@ use super::*;
 pub(super) async fn request(
     network: &mut Network,
     action: Action,
-    live: &mut Live<'_>,
+    live: &mut Session<'_>,
 ) -> Result<()> {
     match action {
-        Action::AvatarScale(scale) => resize(network, scale, live).await,
+        Action::AvatarScale(scale) => resize(scale, live).await,
         Action::ResetHistory => reset_history(network, live).await,
         Action::Activate(companion) => {
             let entry = activate(&live.clients, &live.device, &companion, false).await?;
-            live.activation
+            live.state
+                .activation
                 .send_if_modified(|active| upsert_activation(active, entry));
             Ok(())
         }
@@ -26,13 +27,13 @@ pub(super) async fn request(
         Action::Workspace(path) => open_workspace(network, path, live).await,
         Action::Input(enabled) => set_input(network, enabled, live).await,
         Action::Speaker(yes) => {
-            *live.speaker = yes;
+            network.speaker = yes;
             live.speaking.send_replace(yes);
             Ok(())
         }
         action => {
             let clients = live.clients.clone();
-            let updates = live.updates.clone();
+            let updates = live.state.updates.clone();
             let remote = network.remote_config.clone();
             let setup = matches!(
                 action,
@@ -54,7 +55,7 @@ async fn forward(
     config: &Path,
     setup: bool,
 ) {
-    let Err(error) = Box::pin(call(clients, updates.clone(), action, config)).await else {
+    let Err(error) = Box::pin(call(&clients, &updates, action, config)).await else {
         if setup {
             let _closed = updates.send(Update::SetupFinished).await;
         }
@@ -78,34 +79,16 @@ async fn forward(
     let _closed = updates.send(update).await;
 }
 
-/// Resizes every installed character and records the new scale.
-async fn resize(network: &mut Network, scale: f32, live: &Live<'_>) -> Result<()> {
-    let Some(renderer) = &network.renderer else {
-        return Ok(());
-    };
-    for character in live.installed.using_default_scale() {
-        let result = renderer
-            .command(Body::Resize {
-                character: character.clone(),
-                size_percent: scale,
-            })
-            .await;
-        if !matches!(result, Ok(true)) {
-            let _closed = live
-                .updates
-                .send(Update::Notice(
-                    "アバターのサイズを変更できませんでした。".into(),
-                ))
-                .await;
-        }
+async fn resize(scale: f32, live: &Session<'_>) -> Result<()> {
+    if let Some(avatars) = &live.state.avatars {
+        avatars.resize(scale);
+        live.state.updates.send(Update::AvatarScale(scale)).await?;
     }
-    network.avatar_scale = scale;
-    live.updates.send(Update::AvatarScale(scale)).await?;
     Ok(())
 }
 
 /// Clears the host history, which only the local host keeps.
-async fn reset_history(network: &Network, live: &Live<'_>) -> Result<()> {
+async fn reset_history(network: &Network, live: &Session<'_>) -> Result<()> {
     if network.local_host.is_some() && live.local {
         live.clients
             .settings
@@ -116,7 +99,7 @@ async fn reset_history(network: &Network, live: &Live<'_>) -> Result<()> {
 }
 
 /// Turns the `eye.watch` capability on or off and re-registers the device.
-async fn set_eyes(network: &mut Network, eyes: bool, live: &Live<'_>) -> Result<()> {
+async fn set_eyes(network: &mut Network, eyes: bool, live: &Session<'_>) -> Result<()> {
     network.device.eyes_enabled = eyes;
     network
         .device
@@ -140,7 +123,7 @@ async fn set_eyes(network: &mut Network, eyes: bool, live: &Live<'_>) -> Result<
             let message = error
                 .message
                 .unwrap_or_else(|| "操作に失敗しました。".into());
-            live.updates.send(Update::Notice(message)).await?;
+            live.state.updates.send(Update::Notice(message)).await?;
         }
     }
     Ok(())
@@ -151,7 +134,7 @@ async fn set_plugin(
     network: &mut Network,
     path: PathBuf,
     enabled: bool,
-    live: &Live<'_>,
+    live: &Session<'_>,
 ) -> Result<()> {
     let mut paths = network.plugin_paths.clone();
     paths.retain(|item| *item != path);
@@ -162,7 +145,8 @@ async fn set_plugin(
     let loaded =
         tokio::task::spawn_blocking(move || crate::plugins::ClientPlugin::load(&candidate)).await?;
     let Ok(loaded) = loaded else {
-        live.updates
+        live.state
+            .updates
             .send(Update::Notice(
                 "端末プラグインの追加・削除を適用できません。".into(),
             ))
@@ -185,16 +169,18 @@ async fn set_plugin(
     network.plugin_paths = paths;
     network.plugins = loaded.into();
     live.plugins_changed.send_replace(network.plugins.clone());
-    live.updates
+    live.state
+        .updates
         .send(Update::ClientPlugins(network.plugin_paths.clone()))
         .await?;
     Ok(())
 }
 
 /// Opens a workspace, publishes its capabilities and keeps it for file tools.
-async fn open_workspace(network: &mut Network, path: PathBuf, live: &Live<'_>) -> Result<()> {
+async fn open_workspace(network: &mut Network, path: PathBuf, live: &Session<'_>) -> Result<()> {
     let Ok(workspace) = crate::workspace::Workspace::open(&path) else {
-        live.updates
+        live.state
+            .updates
             .send(Update::Notice("作業フォルダーを開けません。".into()))
             .await?;
         return Ok(());
@@ -206,7 +192,8 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Live<'_>) -
     device.capabilities.extend(workspace.specs());
     live.clients.register_device(device.clone()).await?;
     network.device = device;
-    live.updates
+    live.state
+        .updates
         .send(Update::Workspace(workspace.path().to_owned()))
         .await?;
     network.workspace = Some(std::sync::Arc::new(workspace));
@@ -214,7 +201,7 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Live<'_>) -
 }
 
 /// Enables or disables the `desktop.input` capability.
-async fn set_input(network: &mut Network, enabled: bool, live: &mut Live<'_>) -> Result<()> {
+async fn set_input(network: &mut Network, enabled: bool, live: &mut Session<'_>) -> Result<()> {
     live.frames.clear();
     live.capture_scope.cancel();
     let scope = live.scope.clone();

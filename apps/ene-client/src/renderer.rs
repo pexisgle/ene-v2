@@ -29,7 +29,7 @@ pub(crate) struct Renderer {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Status {
-    generation: Option<u64>,
+    pub(crate) generation: Option<u64>,
     pub(crate) expressions: BTreeMap<String, Vec<String>>,
 }
 

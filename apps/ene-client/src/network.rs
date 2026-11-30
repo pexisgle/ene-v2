@@ -19,12 +19,12 @@ mod voice;
 // The submodules reach this block through `use super::*`, so it carries the
 // names they share: the wire types, the RPC clients and the result alias. A
 // name that only one submodule uses belongs in that submodule instead.
-use crate::renderer::{InstalledModels, Renderer};
+use crate::renderer::Renderer;
 use actions::call;
 use anyhow::{Context, Result, ensure};
+pub(crate) use avatar_models::AvatarModels;
 use connection::{Clients, LocalHost};
 use connectrpc::client::{ClientConfig, HttpClient};
-use ene_client_core::avatar::Command as Body;
 use ene_domain::SubscriptionId;
 use ene_rpc::{self as w, event::Payload};
 pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
@@ -32,7 +32,7 @@ use observation::{avatar_perception, observe_enabled};
 use operations::device_result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use session::{Live, Session, subscription};
+use session::{Session, subscription};
 pub(crate) use session::{id, mutation};
 use std::{
     collections::HashMap,
@@ -173,6 +173,13 @@ pub(crate) enum Update {
     SetupFailed(String),
 }
 
+struct ConnectionState {
+    updates: mpsc::Sender<Update>,
+    requests: mpsc::Receiver<Action>,
+    activation: watch::Sender<Vec<w::Activation>>,
+    avatars: Option<AvatarModels>,
+}
+
 impl Network {
     /// Keeps one host connection alive for the lifetime of the application.
     ///
@@ -181,7 +188,7 @@ impl Network {
     /// yet heals without the user doing anything.
     pub(crate) async fn run(
         mut self,
-        mut requests: mpsc::Receiver<Action>,
+        requests: mpsc::Receiver<Action>,
         updates: mpsc::Sender<Update>,
     ) {
         let (activation, _) = watch::channel(Vec::<w::Activation>::new());
@@ -206,9 +213,21 @@ impl Network {
             ));
         }
         let mut retry = Duration::from_millis(500);
-        let mut installed = InstalledModels::default();
+        let avatars = self.renderer.clone().map(|renderer| {
+            AvatarModels::launch(
+                renderer,
+                self.assets.clone(),
+                self.avatar_model.clone(),
+                self.avatar_scale,
+            )
+        });
+        let mut state = ConnectionState {
+            updates,
+            requests,
+            activation,
+            avatars,
+        };
         let mut local = LocalHost::default();
-        let mut speaker = self.speaker;
         loop {
             if self.stop.is_cancelled() {
                 break;
@@ -217,17 +236,10 @@ impl Network {
                 Clients::connect(&self.discovery, &self.remote_config)
             {
                 connection.send_replace(Some(clients.clone()));
-                let args = Session {
-                    clients,
-                    updates: &updates,
-                    requests: &mut requests,
-                    installed: &mut installed,
-                    local: local_host,
-                    speaker: &mut speaker,
-                    activation: &activation,
-                };
-                let result = Box::pin(self.connected(args)).await;
+                let result = Box::pin(self.connected(clients, local_host, &mut state)).await;
                 connection.send_replace(None);
+                state.activation.send_replace(Vec::new());
+                state.avatars.iter().for_each(AvatarModels::disconnect);
                 if result.is_ok() {
                     break;
                 }
@@ -238,19 +250,19 @@ impl Network {
             {
                 local.ensure_running(executable, &self.discovery, &self.device.id);
             }
-            if updates.send(Update::Connection(false)).await.is_err() {
+            if state.updates.send(Update::Connection(false)).await.is_err() {
                 break;
             }
             tokio::select! {
                 () = self.stop.cancelled() => break,
                 () = tokio::time::sleep(retry) => {}
-                action = requests.recv() => match action {
+                action = state.requests.recv() => match action {
                     Some(Action::RemoteHost(target)) => {
                         let update = match actions::save_remote_host(&self.remote_config, target).await {
                             Ok(saved) => Update::RemoteHost(saved),
                             Err(_) => Update::Notice("遠隔ホスト設定を保存できませんでした。".into()),
                         };
-                        if updates.send(update).await.is_err() { break; }
+                        if state.updates.send(update).await.is_err() { break; }
                     }
                     Some(_) => {}
                     None => break,

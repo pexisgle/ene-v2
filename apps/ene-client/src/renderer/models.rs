@@ -9,20 +9,20 @@ use std::{
 
 const IDLE_MOTION: &str = "vrma/idle-breath.vrma";
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum AvatarSource<'a> {
-    Character(&'a str),
-    Companion(&'a str),
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum AvatarSource {
+    Character(String),
+    Companion(String),
 }
 
 pub(crate) fn avatar_source<'a>(
     companion: &'a w::Companion,
     character: &'a w::Character,
-) -> (AvatarSource<'a>, &'a str) {
+) -> (AvatarSource, &'a str) {
     match companion.avatar_override.model.as_deref().map(str::trim) {
-        Some(model) if !model.is_empty() => (AvatarSource::Companion(&companion.id), model),
+        Some(model) if !model.is_empty() => (AvatarSource::Companion(companion.id.clone()), model),
         _ => (
-            AvatarSource::Character(&character.id),
+            AvatarSource::Character(character.id.clone()),
             character.avatar.trim(),
         ),
     }
@@ -37,7 +37,46 @@ struct AvatarBinding {
     model: String,
     monitor: Option<String>,
     position: Option<[f32; 2]>,
-    scale: Option<f32>,
+    scale: f32,
+}
+
+impl AvatarBinding {
+    fn command(
+        &self,
+        character: String,
+        motion: Option<String>,
+        previous: Option<&Self>,
+    ) -> Command {
+        if let Some(previous) = previous
+            && self.model == previous.model
+            && self.monitor == previous.monitor
+            && self.position == previous.position
+        {
+            return Command::Resize {
+                character,
+                size_percent: self.scale,
+            };
+        }
+        let config = CharacterConfig {
+            model: self.model.clone(),
+            motion,
+            size_percent: self.scale,
+            monitor: self.monitor.clone(),
+            position: self.position,
+            ..Default::default()
+        };
+        match previous {
+            Some(previous) => Command::Update {
+                character,
+                config,
+                placement: PlacementChanges {
+                    monitor: self.monitor != previous.monitor,
+                    position: self.position != previous.position,
+                },
+            },
+            None => Command::Add { character, config },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -47,12 +86,6 @@ pub(crate) struct InstalledModels {
 }
 
 impl InstalledModels {
-    pub(crate) fn using_default_scale(&self) -> impl Iterator<Item = &String> {
-        self.entries
-            .iter()
-            .filter_map(|(character, settings)| settings.scale.is_none().then_some(character))
-    }
-
     fn for_generation(&mut self, generation: u64) -> &mut HashMap<String, AvatarBinding> {
         if self.generation != Some(generation) {
             self.entries.clear();
@@ -67,7 +100,7 @@ pub(crate) struct ModelSources<'a> {
     pub(crate) local: bool,
     pub(crate) scale: f32,
     pub(crate) override_model: Option<&'a Path>,
-    pub(crate) downloaded: &'a HashMap<AvatarSource<'a>, PathBuf>,
+    pub(crate) downloaded: &'a HashMap<AvatarSource, Option<PathBuf>>,
 }
 
 impl ModelSources<'_> {
@@ -81,7 +114,7 @@ impl ModelSources<'_> {
             path.to_owned()
         } else if bundled(name) {
             self.assets.join("ENE.vrm")
-        } else if let Some(path) = self.downloaded.get(&key) {
+        } else if let Some(Some(path)) = self.downloaded.get(&key) {
             path.clone()
         } else if self.local && !name.is_empty() {
             self.local_path(Path::new(name))?
@@ -96,7 +129,7 @@ impl ModelSources<'_> {
                 .position
                 .as_option()
                 .map(|position| [position.x, position.y]),
-            scale: settings.size_percent,
+            scale: settings.size_percent.unwrap_or(self.scale),
         })
     }
 
@@ -132,11 +165,11 @@ impl ModelSources<'_> {
 impl Renderer {
     pub(crate) async fn sync(
         &self,
+        generation: u64,
         snapshot: &w::Snapshot,
         installed: &mut InstalledModels,
         sources: ModelSources<'_>,
     ) -> Result<()> {
-        let generation = self.generation()?;
         let installed = installed.for_generation(generation);
         let mut live = HashSet::new();
         let motion = normalize_path(&sources.assets.join(IDLE_MOTION));
@@ -149,27 +182,7 @@ impl Renderer {
             if previous == Some(&binding) {
                 continue;
             }
-            let config = CharacterConfig {
-                model: binding.model.clone(),
-                motion: motion.clone(),
-                size_percent: binding.scale.unwrap_or(sources.scale),
-                monitor: binding.monitor.clone(),
-                position: binding.position,
-                ..Default::default()
-            };
-            let character = companion.id.clone();
-            let command = if let Some(previous) = previous {
-                Command::Update {
-                    character,
-                    config,
-                    placement: PlacementChanges {
-                        monitor: binding.monitor != previous.monitor,
-                        position: binding.position != previous.position,
-                    },
-                }
-            } else {
-                Command::Add { character, config }
-            };
+            let command = binding.command(companion.id.clone(), motion.clone(), previous);
             if self.command_for(generation, command).await? {
                 installed.insert(companion.id.clone(), binding);
             }
@@ -230,7 +243,10 @@ mod tests {
             .into(),
             ..base.clone()
         };
-        let downloaded = HashMap::from([(AvatarSource::Companion("special"), custom.clone())]);
+        let downloaded = HashMap::from([(
+            AvatarSource::Companion("special".into()),
+            Some(custom.clone()),
+        )]);
         let sources = ModelSources {
             assets: dir.path(),
             local: false,
@@ -238,12 +254,12 @@ mod tests {
             override_model: None,
             downloaded: &downloaded,
         };
-        let base = sources.binding(&snapshot, &base).expect("inherited model");
+        let inherited = sources.binding(&snapshot, &base).expect("inherited model");
         let special = sources
             .binding(&snapshot, &special)
             .expect("downloaded override");
         assert_eq!(
-            Some(base.model.as_str()),
+            Some(inherited.model.as_str()),
             normalize_path(&default).as_deref()
         );
         assert_eq!(
@@ -251,15 +267,21 @@ mod tests {
             normalize_path(&custom).as_deref()
         );
         assert_eq!(special.monitor.as_deref(), Some("right"));
-        assert_eq!(special.scale, Some(125.0));
-        let installed = InstalledModels {
-            generation: Some(1),
-            entries: HashMap::from([("normal".into(), base), ("special".into(), special)]),
-        };
-        assert_eq!(
-            installed.using_default_scale().collect::<Vec<_>>(),
-            ["normal"]
-        );
+        assert_eq!(special.scale, 125.0);
+        assert_eq!(inherited.scale, sources.scale);
+        let resized = ModelSources {
+            scale: 150.0,
+            ..sources
+        }
+        .binding(&snapshot, &base)
+        .expect("inherited model");
+        assert!(matches!(
+            resized.command("inherited".into(), None, Some(&inherited)),
+            Command::Resize {
+                size_percent: 150.0,
+                ..
+            }
+        ));
         Ok(())
     }
 }

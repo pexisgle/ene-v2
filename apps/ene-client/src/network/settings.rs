@@ -19,6 +19,59 @@ pub(super) async fn reload(clients: &Clients, updates: &mpsc::Sender<Update>) ->
     Ok(())
 }
 
+pub(super) async fn reload_audit(clients: &Clients, updates: &mpsc::Sender<Update>) -> Result<()> {
+    let audit = clients
+        .settings
+        .audit_history(w::AuditQuery {
+            limit: 50,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    updates.send(Update::Audit(audit.items)).await?;
+    Ok(())
+}
+
+pub(super) async fn setup_search(
+    clients: &Clients,
+    connection: w::Connection,
+    secret: Option<String>,
+) -> Result<()> {
+    let saved = save_connection(clients, connection).await?;
+    if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
+        save_credential(clients, &saved, secret).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn save_credentials(
+    clients: &Clients,
+    connections: Vec<w::Connection>,
+    secret: &str,
+) -> Result<()> {
+    for connection in connections {
+        save_credential(clients, &connection, secret.to_owned()).await?;
+    }
+    Ok(())
+}
+
+async fn save_credential(
+    clients: &Clients,
+    connection: &w::Connection,
+    secret: String,
+) -> Result<(), connectrpc::ConnectError> {
+    clients
+        .settings
+        .set_credential(w::CredentialChange {
+            mutation: mutation(connection.revision),
+            connection_id: connection.id.clone(),
+            secret: Some(secret),
+            ..Default::default()
+        })
+        .await
+        .map(drop)
+}
+
 /// Saves a provider connection with its optional secret, then reports the
 /// models that connection offers.
 pub(super) async fn setup_provider(
@@ -28,23 +81,14 @@ pub(super) async fn setup_provider(
     secret: Option<String>,
 ) -> Result<()> {
     let saved = save_connection(clients, connection).await?;
-    if let Some(secret) = secret {
-        let credential = clients
-            .settings
-            .set_credential(w::CredentialChange {
-                mutation: mutation(saved.revision),
-                connection_id: saved.id.clone(),
-                secret: Some(secret),
-                ..Default::default()
-            })
-            .await;
-        if let Err(error) = credential {
-            reload(clients, updates).await?;
-            return Err(error.into());
-        }
+    if let Some(secret) = secret
+        && let Err(error) = save_credential(clients, &saved, secret).await
+    {
+        reload(clients, updates).await?;
+        return Err(error.into());
     }
     reload(clients, updates).await?;
-    match clients
+    let ids = match clients
         .settings
         .models(w::Id {
             id: saved.id.clone(),
@@ -52,29 +96,23 @@ pub(super) async fn setup_provider(
         })
         .await
     {
-        Ok(models) => {
-            updates
-                .send(Update::Models {
-                    connection: saved.id,
-                    ids: models.into_owned().ids,
-                })
-                .await?;
-        }
-        Err(err)
-            if err.code == connectrpc::ErrorCode::Unauthenticated
-                || err.code == connectrpc::ErrorCode::ResourceExhausted =>
+        Ok(models) => models.into_owned().ids,
+        Err(error)
+            if matches!(
+                error.code,
+                connectrpc::ErrorCode::Unauthenticated | connectrpc::ErrorCode::ResourceExhausted
+            ) =>
         {
-            return Err(err.into());
+            return Err(error.into());
         }
-        Err(_) => {
-            updates
-                .send(Update::Models {
-                    connection: saved.id,
-                    ids: Vec::new(),
-                })
-                .await?;
-        }
-    }
+        Err(_) => Vec::new(),
+    };
+    updates
+        .send(Update::Models {
+            connection: saved.id,
+            ids,
+        })
+        .await?;
     Ok(())
 }
 

@@ -2,35 +2,13 @@
 //! loop that turns the host's event and device streams into updates.
 
 use super::*;
-use crate::renderer::ModelSources;
-
-/// What [`Network::run`] lends to one connection attempt.
-pub(super) struct Session<'a> {
-    pub(super) clients: Clients,
-    pub(super) updates: &'a mpsc::Sender<Update>,
-    pub(super) requests: &'a mut mpsc::Receiver<Action>,
-    pub(super) installed: &'a mut InstalledModels,
-    pub(super) local: bool,
-    pub(super) speaker: &'a mut bool,
-    pub(super) activation: &'a watch::Sender<Vec<w::Activation>>,
-}
-
-/// The state one host connection owns while [`Network::connected`] drives it.
-///
-/// The borrowed half arrives from [`Network::run`]; the channels, frames and
-/// workers are created for this connection and drop with it.
 type ScreenState = std::sync::Arc<tokio::sync::Mutex<Option<crate::computer::Frame>>>;
 
-pub(super) struct Live<'a> {
+pub(super) struct Session<'a> {
     pub(super) clients: Clients,
-    pub(super) updates: &'a mpsc::Sender<Update>,
-    pub(super) requests: &'a mut mpsc::Receiver<Action>,
-    pub(super) installed: &'a mut InstalledModels,
+    pub(super) state: &'a mut ConnectionState,
     pub(super) local: bool,
-    pub(super) speaker: &'a mut bool,
-    pub(super) activation: &'a watch::Sender<Vec<w::Activation>>,
     pub(super) device: String,
-    pub(super) activated: watch::Receiver<Vec<w::Activation>>,
     pub(super) speaking: watch::Sender<bool>,
     pub(super) eye_enabled: watch::Sender<bool>,
     pub(super) plugins_changed: watch::Sender<std::sync::Arc<[crate::plugins::ClientPlugin]>>,
@@ -39,7 +17,6 @@ pub(super) struct Live<'a> {
     pub(super) capture_scope: CancellationToken,
     pub(super) capture_job: Option<tokio::task::AbortHandle>,
     pub(super) workers: tokio::task::JoinSet<()>,
-    avatar_status: Option<watch::Receiver<crate::renderer::Status>>,
     operation_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
@@ -49,11 +26,16 @@ impl Network {
     ///
     /// Returns `Ok` when the connection ended because this desktop closed it,
     /// which is what stops [`Network::run`] from retrying.
-    pub(super) async fn connected(&mut self, args: Session<'_>) -> Result<()> {
+    pub(super) async fn connected(
+        &mut self,
+        clients: Clients,
+        local: bool,
+        state: &mut ConnectionState,
+    ) -> Result<()> {
+        let mut avatar_status = self.renderer.as_ref().map(Renderer::status);
         self.refresh_body_capabilities();
-        let device = args.clients.register_device(self.device.clone()).await?.id;
-        let mut stream = args
-            .clients
+        let device = clients.register_device(self.device.clone()).await?.id;
+        let mut stream = clients
             .state
             .subscribe(w::SubscribeRequest::default())
             .await?;
@@ -65,38 +47,33 @@ impl Network {
         let Some(Payload::Snapshot(snapshot)) = first.payload.as_ref() else {
             anyhow::bail!("host did not send an initial snapshot");
         };
-        let scope = self.stop.child_token();
-        let _close = scope.clone().drop_guard();
-        let mut live = self.attach(args, device, snapshot, scope).await?;
+        let mut live = self.attach(clients, local, state, device, snapshot).await?;
+        let _close = live.scope.clone().drop_guard();
         let mut operations = live
             .clients
             .device
             .operations(subscription(&live.device, 0))
             .await?;
-        self.sync_avatar(snapshot, &mut live).await;
-        live.updates.send(Update::Connection(true)).await?;
-        live.updates.send(Update::Event(first)).await?;
+        live.sync_avatar(snapshot);
+        live.state.updates.send(Update::Connection(true)).await?;
+        live.state.updates.send(Update::Event(first)).await?;
         loop {
             tokio::select! {
                 () = live.scope.cancelled() => return Ok(()),
-                req = live.requests.recv() => {
+                req = live.state.requests.recv() => {
                     let Some(req) = req else { return Ok(()) };
                     super::requests::request(self, req, &mut live).await?;
                 }
                 event = stream.message::<w::Event>() => {
                     let event = event?.context("host subscription closed")?.to_owned_message();
-                    self.subscribed(event, &mut live).await?;
+                    live.subscribed(event).await?;
                 }
                 operation = operations.message::<w::DeviceOperation>() => {
                     let operation = operation?.context("device stream closed")?.to_owned_message();
                     self.operate(operation, &mut live).await?;
                 }
-                status = renderer_changed(&mut live.avatar_status) => {
-                    if status.is_some() {
-                        self.refresh_body_capabilities();
-                        if self.renderer.as_ref().is_none_or(|renderer| !renderer.available()) {
-                            *live.installed = InstalledModels::default();
-                        }
+                () = renderer_changed(&mut avatar_status) => {
+                    if self.refresh_body_capabilities() {
                         live.clients.register_device(self.device.clone()).await?;
                     }
                 }
@@ -105,61 +82,52 @@ impl Network {
         }
     }
 
-    /// Activates every companion, then opens the channels and workers this
-    /// connection runs on.
-    ///
-    /// The returned [`Live`] borrows from `session`, not from the network, so
-    /// the connection loop may keep driving `&mut self` while it runs.
     async fn attach<'s>(
         &self,
-        session: Session<'s>,
+        clients: Clients,
+        local: bool,
+        state: &'s mut ConnectionState,
         device: String,
         snapshot: &w::Snapshot,
-        scope: CancellationToken,
-    ) -> Result<Live<'s>> {
+    ) -> Result<Session<'s>> {
         let mut activations = snapshot.activations.clone();
         for companion in &snapshot.companions {
             if !activations
                 .iter()
                 .any(|active| active.companion_id == companion.id)
             {
-                activations.push(activate(&session.clients, &device, &companion.id, true).await?);
+                activations.push(activate(&clients, &device, &companion.id, true).await?);
             }
         }
-        session.activation.send_replace(activations);
-        let activated = session.activation.subscribe();
-        let (speaking, _) = watch::channel(*session.speaker);
+        state.activation.send_replace(activations);
+        let scope = self.stop.child_token();
+        let (speaking, _) = watch::channel(self.speaker);
         let (eye_enabled, eye_state) = watch::channel(eyes_granted(snapshot, &device));
         let (plugins_changed, plugins) = watch::channel(self.plugins.clone());
         let mut workers = tokio::task::JoinSet::new();
         workers.spawn(audio_worker(
-            session.clients.clone(),
+            clients.clone(),
             device.clone(),
             speaking.subscribe(),
-            session.updates.clone(),
+            state.updates.clone(),
             scope.clone(),
         ));
         workers.spawn(observe_enabled(
-            session.clients.clone(),
+            clients.clone(),
             device.clone(),
             observation::Sources {
-                active: activated.clone(),
+                active: state.activation.subscribe(),
                 enabled: eye_state,
                 plugins,
                 watch: self.watch.clone(),
             },
             scope.clone(),
         ));
-        Ok(Live {
-            clients: session.clients,
-            updates: session.updates,
-            requests: session.requests,
-            installed: session.installed,
-            local: session.local,
-            speaker: session.speaker,
-            activation: session.activation,
+        Ok(Session {
+            clients,
+            state,
+            local,
             device,
-            activated,
             speaking,
             eye_enabled,
             plugins_changed,
@@ -168,43 +136,16 @@ impl Network {
             capture_scope: scope.child_token(),
             capture_job: None,
             workers,
-            avatar_status: self.renderer.as_ref().map(Renderer::status),
             operation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
         })
     }
 
-    /// Applies one event from the host subscription stream.
-    async fn subscribed(&mut self, event: w::Event, live: &mut Live<'_>) -> Result<()> {
-        match event.payload.as_ref() {
-            Some(Payload::Activation(entry)) => {
-                live.activation
-                    .send_if_modified(|active| upsert_activation(active, (**entry).clone()));
-            }
-            Some(Payload::Snapshot(snapshot)) => {
-                live.eye_enabled.send_if_modified(|current| {
-                    let enabled = eyes_granted(snapshot, &live.device);
-                    let changed = enabled != *current;
-                    *current = enabled;
-                    changed
-                });
-                live.activation.send_if_modified(|active| {
-                    if *active == snapshot.activations {
-                        return false;
-                    }
-                    active.clone_from(&snapshot.activations);
-                    true
-                });
-                self.sync_avatar(snapshot, live).await;
-            }
-            _ => {}
-        }
-        prune_frames(&mut live.frames, &live.activated, &live.device);
-        live.updates.send(Update::Event(event)).await?;
-        Ok(())
-    }
-
     /// Claims one device operation and answers it on behalf of this device.
-    async fn operate(&mut self, operation: w::DeviceOperation, live: &mut Live<'_>) -> Result<()> {
+    async fn operate(
+        &mut self,
+        operation: w::DeviceOperation,
+        live: &mut Session<'_>,
+    ) -> Result<()> {
         let generation = operation.generation;
         let claimed = live
             .clients
@@ -229,7 +170,7 @@ impl Network {
         };
         let executor = operations::Executor::from(&*self);
         let frame = live.frames.entry(subscription).or_default().clone();
-        let mut active = live.activated.clone();
+        let mut active = live.state.activation.subscribe();
         let device = live.device.clone();
         let clients = live.clients.clone();
         let slot = live.operation_slots.clone().try_acquire_owned();
@@ -259,7 +200,12 @@ impl Network {
     }
 
     /// Runs one `desktop.input` operation, or rejects it while a capture is busy.
-    async fn capture(&mut self, command: w::DeviceOperation, generation: u64, live: &mut Live<'_>) {
+    async fn capture(
+        &mut self,
+        command: w::DeviceOperation,
+        generation: u64,
+        live: &mut Session<'_>,
+    ) {
         let enabled = self
             .device
             .capabilities
@@ -280,7 +226,7 @@ impl Network {
             return;
         }
         let cancel = live.capture_scope.clone();
-        let mut active = live.activated.clone();
+        let mut active = live.state.activation.subscribe();
         let clients = live.clients.clone();
         let device = live.device.clone();
         live.capture_job = Some(live.workers.spawn(async move {
@@ -297,48 +243,69 @@ impl Network {
         }));
     }
 
-    fn refresh_body_capabilities(&mut self) {
-        self.device
+    fn refresh_body_capabilities(&mut self) -> bool {
+        let mut capabilities: Vec<_> = self
+            .device
             .capabilities
-            .retain(|capability| !capability.name.starts_with("body."));
-        let Some(watcher) = self.renderer.as_ref().map(Renderer::status) else {
-            return;
-        };
-        let status = watcher.borrow();
-        if !status.available() {
-            return;
+            .iter()
+            .filter(|capability| !capability.name.starts_with("body."))
+            .cloned()
+            .collect();
+        if let Some(watcher) = self.renderer.as_ref().map(Renderer::status) {
+            let status = watcher.borrow();
+            if status.available() {
+                capabilities.extend(crate::body::capabilities(&self.assets, &status));
+                capabilities.extend(
+                    self.plugins
+                        .iter()
+                        .filter_map(crate::plugins::ClientPlugin::capability),
+                );
+            }
         }
-        self.device
-            .capabilities
-            .extend(crate::body::capabilities(&self.assets, &status));
-        self.device.capabilities.extend(
-            self.plugins
-                .iter()
-                .filter_map(crate::plugins::ClientPlugin::capability),
-        );
+        if capabilities == self.device.capabilities {
+            return false;
+        }
+        self.device.capabilities = capabilities;
+        true
+    }
+}
+
+impl Session<'_> {
+    fn sync_avatar(&self, snapshot: &w::Snapshot) {
+        if let Some(avatars) = &self.state.avatars {
+            avatars.snapshot(snapshot, (!self.local).then_some(&self.clients.state));
+        }
     }
 
-    /// Pushes the current companions into the avatar renderer.
-    async fn sync_avatar(&self, snapshot: &w::Snapshot, live: &mut Live<'_>) {
-        if let Some(renderer) = self
-            .renderer
-            .as_ref()
-            .filter(|renderer| renderer.available())
-        {
-            let downloaded = if live.local || self.avatar_model.is_some() {
-                HashMap::new()
-            } else {
-                avatar_models::resolve(&live.clients, snapshot).await
-            };
-            let sources = ModelSources {
-                assets: &self.assets,
-                local: live.local,
-                scale: self.avatar_scale,
-                override_model: self.avatar_model.as_deref(),
-                downloaded: &downloaded,
-            };
-            let _result = renderer.sync(snapshot, live.installed, sources).await;
+    /// Applies one event from the host subscription stream.
+    async fn subscribed(&mut self, event: w::Event) -> Result<()> {
+        match event.payload.as_ref() {
+            Some(Payload::Activation(entry)) => {
+                self.state
+                    .activation
+                    .send_if_modified(|active| upsert_activation(active, (**entry).clone()));
+            }
+            Some(Payload::Snapshot(snapshot)) => {
+                self.eye_enabled.send_if_modified(|current| {
+                    let enabled = eyes_granted(snapshot, &self.device);
+                    let changed = enabled != *current;
+                    *current = enabled;
+                    changed
+                });
+                self.state.activation.send_if_modified(|active| {
+                    if *active == snapshot.activations {
+                        return false;
+                    }
+                    active.clone_from(&snapshot.activations);
+                    true
+                });
+                self.sync_avatar(snapshot);
+            }
+            _ => {}
         }
+        prune_frames(&mut self.frames, &self.state.activation, &self.device);
+        self.state.updates.send(Update::Event(event)).await?;
+        Ok(())
     }
 }
 
@@ -358,27 +325,26 @@ pub(super) fn device_can_watch(device: &w::Device) -> bool {
             .any(|cap| cap.name == "eye.watch")
 }
 
-async fn renderer_changed(
-    status: &mut Option<watch::Receiver<crate::renderer::Status>>,
-) -> Option<()> {
-    if let Some(watcher) = status {
-        if watcher.changed().await.is_ok() {
-            return Some(());
+async fn renderer_changed(status: &mut Option<watch::Receiver<crate::renderer::Status>>) {
+    match status {
+        Some(watcher) => {
+            if watcher.changed().await.is_err() {
+                *status = None;
+            }
         }
-        *status = None;
-        return Some(());
+        None => std::future::pending().await,
     }
-    std::future::pending().await
 }
 
 /// Drops the frames of subscriptions that are no longer active on this device.
 fn prune_frames(
     frames: &mut HashMap<SubscriptionId, ScreenState>,
-    activated: &watch::Receiver<Vec<w::Activation>>,
+    activated: &watch::Sender<Vec<w::Activation>>,
     device: &str,
 ) {
+    let activated = activated.borrow();
     frames.retain(|subscription, _| {
-        activated.borrow().iter().any(|active| {
+        activated.iter().any(|active| {
             SubscriptionId::from_generation(active.generation) == Some(*subscription)
                 && active.device_id == device
         })

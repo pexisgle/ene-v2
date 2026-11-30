@@ -178,8 +178,8 @@ mod tests {
             ..Default::default()
         };
         let mut status = renderer.status();
-        let mut installed = InstalledModels::default();
-        let downloaded = HashMap::new();
+        let avatars = crate::network::AvatarModels::launch(renderer.clone(), assets, None, 100.0);
+        avatars.snapshot(&snapshot, None);
         for generation in [1, 2] {
             tokio::time::timeout(
                 Duration::from_secs(45),
@@ -190,19 +190,6 @@ mod tests {
             if generation == 2 {
                 assert!(!renderer.command_for(1, Command::Quit {}).await?);
             }
-            renderer
-                .sync(
-                    &snapshot,
-                    &mut installed,
-                    ModelSources {
-                        assets: &assets,
-                        local: true,
-                        scale: 100.0,
-                        override_model: None,
-                        downloaded: &downloaded,
-                    },
-                )
-                .await?;
             tokio::time::timeout(
                 Duration::from_secs(45),
                 status.wait_for(|s| s.expressions.contains_key("companion")),
