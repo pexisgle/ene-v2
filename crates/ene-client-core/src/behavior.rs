@@ -87,29 +87,43 @@ impl BehaviorArbiter {
     }
 }
 
+const LOOPING_REST_MOTIONS: &[&str] = &[
+    "idle-breath",
+    "idle-sway",
+    "idle-hands-behind",
+    "music-groove",
+    "perch-idle",
+    "perch-kick",
+];
+
+/// Whether a preset loops, given its normalized file stem.
+pub fn preset_loops(stem: &str) -> bool {
+    LOOPING_REST_MOTIONS.contains(&stem) || stem == "drag-held"
+}
+
 pub fn is_resting_motion(path: &str) -> bool {
-    let file = std::path::Path::new(path).file_stem().map(|stem| {
-        stem.to_string_lossy()
+    std::path::Path::new(path).file_stem().is_some_and(|stem| {
+        let stem = stem
+            .to_string_lossy()
             .to_ascii_lowercase()
-            .replace('_', "-")
-    });
-    matches!(
-        file.as_deref(),
-        Some(
-            "idle-breath"
-                | "idle-sway"
-                | "idle-hands-behind"
-                | "music-groove"
-                | "perch-idle"
-                | "perch-kick"
-                | "sleepy-nod"
-        )
-    )
+            .replace('_', "-");
+        LOOPING_REST_MOTIONS.contains(&stem.as_str()) || stem == "sleepy-nod"
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_loops_at_active_pacing_and_a_sleepy_nod_can_play_once() {
+        assert!(preset_loops("perch-idle"));
+        assert!(is_resting_motion("vrma/Perch_Idle.vrma"));
+        assert!(preset_loops("drag-held"));
+        assert!(!is_resting_motion("drag-held.vrma"));
+        assert!(!preset_loops("sleepy-nod"));
+        assert!(is_resting_motion("sleepy-nod.vrma"));
+    }
 
     #[test]
     fn drag_overrides_a_host_gesture_then_reveals_the_latest_activity() {

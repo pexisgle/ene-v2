@@ -55,7 +55,7 @@ pub(super) async fn setup_provider(
         Ok(models) => {
             updates
                 .send(Update::Models {
-                    connection: Some(saved.id),
+                    connection: saved.id,
                     ids: models.into_owned().ids,
                 })
                 .await?;
@@ -69,7 +69,7 @@ pub(super) async fn setup_provider(
         Err(_) => {
             updates
                 .send(Update::Models {
-                    connection: Some(saved.id),
+                    connection: saved.id,
                     ids: Vec::new(),
                 })
                 .await?;

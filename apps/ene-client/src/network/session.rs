@@ -51,46 +51,31 @@ impl Network {
     /// which is what stops [`Network::run`] from retrying.
     pub(super) async fn connected(&mut self, args: Session<'_>) -> Result<()> {
         self.refresh_body_capabilities();
-        let registered = args
-            .clients
-            .device
-            .register_device(w::DeviceChange {
-                mutation: mutation(0),
-                device: Some(self.device.clone()).into(),
-                ..Default::default()
-            })
-            .await?
-            .into_owned();
+        let device = args.clients.register_device(self.device.clone()).await?.id;
         let mut stream = args
             .clients
             .state
             .subscribe(w::SubscribeRequest::default())
             .await?;
-        let Some(first) = stream.message::<w::Event>().await? else {
-            anyhow::bail!("host subscription closed");
-        };
-        let w::Event {
-            payload: Some(Payload::Snapshot(snapshot)),
-            ..
-        } = first.to_owned_message()
-        else {
+        let first = stream
+            .message::<w::Event>()
+            .await?
+            .context("host subscription closed")?
+            .to_owned_message();
+        let Some(Payload::Snapshot(snapshot)) = first.payload.as_ref() else {
             anyhow::bail!("host did not send an initial snapshot");
         };
         let scope = self.stop.child_token();
         let _close = scope.clone().drop_guard();
-        let mut live = self
-            .attach(args, registered.id.clone(), &snapshot, scope)
-            .await?;
+        let mut live = self.attach(args, device, snapshot, scope).await?;
         let mut operations = live
             .clients
             .device
-            .operations(subscription(&registered.id, 0))
+            .operations(subscription(&live.device, 0))
             .await?;
-        self.sync_avatar(&snapshot, &mut live).await;
+        self.sync_avatar(snapshot, &mut live).await;
         live.updates.send(Update::Connection(true)).await?;
-        live.updates
-            .send(Update::Event(first.to_owned_message()))
-            .await?;
+        live.updates.send(Update::Event(first)).await?;
         loop {
             tokio::select! {
                 () = live.scope.cancelled() => return Ok(()),
@@ -112,9 +97,7 @@ impl Network {
                         if self.renderer.as_ref().is_none_or(|renderer| !renderer.available()) {
                             *live.installed = InstalledModels::default();
                         }
-                        live.clients.device.register_device(w::DeviceChange {
-                            mutation: mutation(0), device: Some(self.device.clone()).into(), ..Default::default()
-                        }).await?;
+                        live.clients.register_device(self.device.clone()).await?;
                     }
                 }
                 _ = live.workers.join_next(), if !live.workers.is_empty() => {}
@@ -364,13 +347,15 @@ fn eyes_granted(snapshot: &w::Snapshot, device: &str) -> bool {
         .devices
         .iter()
         .find(|entry| entry.id == device)
-        .is_some_and(|entry| {
-            entry.eyes_enabled
-                && entry
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability.name == "eye.watch")
-        })
+        .is_some_and(device_can_watch)
+}
+
+pub(super) fn device_can_watch(device: &w::Device) -> bool {
+    device.eyes_enabled
+        && device
+            .capabilities
+            .iter()
+            .any(|cap| cap.name == "eye.watch")
 }
 
 async fn renderer_changed(

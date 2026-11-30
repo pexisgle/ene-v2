@@ -51,7 +51,6 @@ impl TurnRunner {
         let (selection, connection) = self.roles.dialogue.clone();
         let model = self.models.model(selection, connection).await?;
         let mut tools = dialogue_tools(trigger)?;
-        tools.retain(|tool| tool.name.as_str() != "body");
         tools.extend(
             super::capabilities::definitions(&self.host, &dialogue.companion, trigger).await?,
         );

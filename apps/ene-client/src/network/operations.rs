@@ -1,4 +1,5 @@
 use super::*;
+use crate::body::motion_asset;
 
 /// Reads a finite coordinate or angle from the capability arguments.
 fn number(args: &Value, key: &str) -> Result<f32> {
@@ -9,53 +10,6 @@ fn number(args: &Value, key: &str) -> Result<f32> {
     let value = value as f32;
     ensure!(value.is_finite(), "{key} must be finite");
     Ok(value)
-}
-
-/// The motion asset for a preset name, and whether it holds a posture.
-pub(crate) fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
-    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
-    let file = match normalized.as_str() {
-        "idle" => "idle-breath",
-        "look-around" => "idle-look-around",
-        "adjust-posture" => "guarded-idle",
-        "nod" => "acknowledge",
-        "tilt-head" => "task-think",
-        "stretch" => "break-stretch",
-        "wave" => "welcome-back",
-        "bow" => "polite-bow",
-        "goodbye" => "goodbye-wave",
-        "peek" => "peek-curious",
-        "surprised" => "tap-surprise",
-        "shy" => "shy-fidget",
-        "cheer" => "cheer-encourage",
-        "sit" | "sit-idle" => "perch-idle",
-        "sit-swing-legs" => "perch-kick",
-        "sit-wave" => "perch-greet",
-        "listen" => "listen-active",
-        "explain" => "speak-explain",
-        "shake-head" => "disagree",
-        other => other,
-    };
-    ensure!(
-        !file.is_empty()
-            && file
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-        "invalid motion name"
-    );
-    let looping = matches!(
-        file,
-        "idle-breath"
-            | "idle-sway"
-            | "idle-hands-behind"
-            | "music-groove"
-            | "perch-idle"
-            | "perch-kick"
-            | "drag-held"
-    );
-    let path = crate::renderer::normalize_path(&assets.join("vrma").join(format!("{file}.vrma")))
-        .context("motion asset not found")?;
-    Ok((path, looping))
 }
 
 fn motion(character: String, args: &Value, assets: &Path) -> Result<Body> {

@@ -7,13 +7,16 @@ pub(crate) use services::PluginServices;
 
 use crate::{actor::Actor, configuration::save, error::invalid, plugin_runtime::Package, store};
 use anyhow::Result;
-use ene_plugin::{CharacterAction, CharacterEvent, CharacterTarget, Event, Extension, Target};
+use ene_plugin::{
+    CharacterAction, CharacterEvent, CharacterTarget, EntryPoint, Event, Extension, Target,
+};
 use ene_rpc as w;
-use std::time::Duration;
+use sqlx::SqlitePool;
+use std::{path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// Plugins one character event reaches, and how long it may take in total.
-const CHARACTER_PLUGINS: usize = 8;
+const MAX_EVENT_PLUGINS: usize = 8;
+const HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 const CHARACTER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) trait PluginCommands {
@@ -98,48 +101,56 @@ impl PluginCommands for Actor {
     }
 }
 
+async fn event_plugins(db: &SqlitePool, extension: Extension) -> Result<Vec<w::Plugin>> {
+    let capability = format!("{extension:?}");
+    let mut read = db.acquire().await?;
+    let plugins = store::list::<w::Plugin>(&mut read, "plugin").await?;
+    Ok(plugins
+        .into_iter()
+        .filter(|plugin| plugin.enabled && plugin.capabilities.contains(&capability))
+        .take(MAX_EVENT_PLUGINS)
+        .collect())
+}
+
+pub(crate) async fn load_registered(plugin: &w::Plugin) -> Result<Option<Package>> {
+    let path = PathBuf::from(&plugin.path);
+    let loaded = tokio::task::spawn_blocking(move || Package::load(&path)).await?;
+    Ok(loaded
+        .ok()
+        .filter(|package| package.revision == plugin.package_digest))
+}
+
+pub(crate) fn host_entrypoints(
+    package: &Package,
+    extension: Extension,
+) -> impl Iterator<Item = &EntryPoint> {
+    package
+        .manifest
+        .entrypoints
+        .iter()
+        .filter(move |entry| entry.target == Target::Host && entry.provides.contains(&extension))
+}
+
 pub(crate) async fn hooks(
-    db: &sqlx::SqlitePool,
+    db: &SqlitePool,
     event: ene_plugin::HookEvent,
-    cancel: &tokio_util::sync::CancellationToken,
+    cancel: &CancellationToken,
 ) -> Vec<ene_plugin::HookDecision> {
     let work = async {
-        let mut read = db.acquire().await?;
-        let plugins: Vec<w::Plugin> = store::list(&mut read, "plugin").await?;
-        drop(read);
         let mut replies = Vec::new();
-        for plugin in plugins
-            .into_iter()
-            .filter(|plugin| {
-                plugin.enabled
-                    && plugin
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability == "Hook")
-            })
-            .take(8)
-        {
-            let path = std::path::PathBuf::from(&plugin.path);
-            let Ok(Ok(package)) = tokio::task::spawn_blocking(move || Package::load(&path)).await
-            else {
+        for plugin in event_plugins(db, Extension::Hook).await? {
+            let Ok(Some(package)) = load_registered(&plugin).await else {
                 continue;
             };
-            if package.revision != plugin.package_digest {
-                continue;
-            }
-            for entry in &package.manifest.entrypoints {
-                if entry.target != ene_plugin::Target::Host
-                    || !entry.provides.contains(&ene_plugin::Extension::Hook)
-                {
-                    continue;
-                }
+            let services = PluginServices::new(plugin.id, db.clone());
+            for entry in host_entrypoints(&package, Extension::Hook) {
                 let reply = crate::plugin_tools::invoke(
                     &package,
                     &entry.id,
                     ene_plugin::Operation::Hook {
                         event: event.clone(),
                     },
-                    PluginServices::new(plugin.id.clone(), db.clone()),
+                    services.clone(),
                     cancel,
                 )
                 .await;
@@ -152,7 +163,7 @@ pub(crate) async fn hooks(
         }
         Ok::<_, anyhow::Error>(replies)
     };
-    match tokio::time::timeout(std::time::Duration::from_millis(500), work).await {
+    match tokio::time::timeout(HOOK_TIMEOUT, work).await {
         Ok(Ok(decisions)) => decisions,
         _ => Vec::new(),
     }
@@ -167,40 +178,19 @@ pub(crate) struct CharacterReaction {
 
 /// Invokes the enabled host character plugins within the dispatch deadline.
 pub(crate) async fn character(
-    db: &sqlx::SqlitePool,
+    db: &SqlitePool,
     target: CharacterTarget,
     event: CharacterEvent,
     cancel: &CancellationToken,
 ) -> Vec<CharacterReaction> {
     let work = async {
-        let plugins: Vec<w::Plugin> = {
-            let mut read = db.acquire().await?;
-            store::list(&mut read, "plugin").await?
-        };
         let mut actions = Vec::new();
-        for plugin in plugins
-            .into_iter()
-            .filter(|plugin| {
-                plugin.enabled
-                    && plugin
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability == "Character")
-            })
-            .take(CHARACTER_PLUGINS)
-        {
-            let path = std::path::PathBuf::from(&plugin.path);
-            let Ok(Ok(package)) = tokio::task::spawn_blocking(move || Package::load(&path)).await
-            else {
+        for plugin in event_plugins(db, Extension::Character).await? {
+            let Ok(Some(package)) = load_registered(&plugin).await else {
                 continue;
             };
-            if package.revision != plugin.package_digest {
-                continue;
-            }
             let services = PluginServices::new(plugin.id.clone(), db.clone());
-            for entry in package.manifest.entrypoints.iter().filter(|entry| {
-                entry.target == Target::Host && entry.provides.contains(&Extension::Character)
-            }) {
+            for entry in host_entrypoints(&package, Extension::Character) {
                 let reply = crate::plugin_tools::invoke(
                     &package,
                     &entry.id,

@@ -176,7 +176,7 @@ async fn setup(clients: &Clients, updates: &mpsc::Sender<Update>, action: Action
                 .into_owned();
             updates
                 .send(Update::Models {
-                    connection: Some(id),
+                    connection: id,
                     ids: models.ids,
                 })
                 .await?;

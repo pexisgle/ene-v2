@@ -1,6 +1,7 @@
 //! Device capabilities derived from the installed motions and loaded avatars.
 
-use crate::renderer::Status;
+use crate::renderer::{Status, normalize_path};
+use anyhow::{Context as _, Result, ensure};
 use ene_rpc as w;
 use serde_json::json;
 use std::{collections::BTreeSet, path::Path};
@@ -62,6 +63,43 @@ fn perch_capability() -> w::Capability {
     }
 }
 
+/// Resolves a preset to its asset and default loop setting.
+pub(crate) fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
+    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
+    let file = match normalized.as_str() {
+        "idle" => "idle-breath",
+        "look-around" => "idle-look-around",
+        "adjust-posture" => "guarded-idle",
+        "nod" => "acknowledge",
+        "tilt-head" => "task-think",
+        "stretch" => "break-stretch",
+        "wave" => "welcome-back",
+        "bow" => "polite-bow",
+        "goodbye" => "goodbye-wave",
+        "peek" => "peek-curious",
+        "surprised" => "tap-surprise",
+        "shy" => "shy-fidget",
+        "cheer" => "cheer-encourage",
+        "sit" | "sit-idle" => "perch-idle",
+        "sit-swing-legs" => "perch-kick",
+        "sit-wave" => "perch-greet",
+        "listen" => "listen-active",
+        "explain" => "speak-explain",
+        "shake-head" => "disagree",
+        other => other,
+    };
+    ensure!(
+        !file.is_empty()
+            && file
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "invalid motion name"
+    );
+    let path = normalize_path(&assets.join("vrma").join(format!("{file}.vrma")))
+        .context("motion asset not found")?;
+    Ok((path, ene_client_core::behavior::preset_loops(file)))
+}
+
 const MOTIONS: &[&str] = &[
     "idle",
     "idle_sway",
@@ -103,7 +141,7 @@ const MOTIONS: &[&str] = &[
 pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability> {
     let motions = MOTIONS
         .iter()
-        .filter(|name| crate::network::motion_asset(assets, name).is_ok())
+        .filter(|name| motion_asset(assets, name).is_ok())
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
     let mut values = vec![

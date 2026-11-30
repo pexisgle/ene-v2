@@ -300,7 +300,7 @@ impl w::ClientService for Api {
                         .device_ops
                         .values()
                         .filter(|op| {
-                            op.device == request.device_id
+                            op.operation.device_id == request.device_id
                                 && (generation == 0 || op.operation.generation == generation)
                         })
                         .map(|op| op.operation.clone())

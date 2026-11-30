@@ -9,7 +9,7 @@ use crate::{
         Package,
         instance::{Instance, Services},
     },
-    plugins::PluginServices,
+    plugins::{PluginServices, host_entrypoints, load_registered},
     store,
 };
 use anyhow::{Result, ensure};
@@ -32,38 +32,27 @@ pub(crate) struct PluginTool {
 }
 
 pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Result<Vec<PluginTool>> {
-    let plugins: Vec<Plugin> = host
+    let (plugins, db) = host
         .call(|actor| {
             Box::pin(async {
                 let mut db = actor.db.acquire().await?;
-                store::list(&mut db, "plugin").await
+                let plugins = store::list::<Plugin>(&mut db, "plugin").await?;
+                Ok((plugins, actor.db.clone()))
             })
         })
         .await?;
-    let db = host
-        .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
-        .await?;
     let mut tools = Vec::new();
     for plugin in plugins.into_iter().filter(|plugin| plugin.enabled).take(12) {
-        let path = std::path::PathBuf::from(&plugin.path);
-        let package = tokio::task::spawn_blocking(move || Package::load(&path)).await?;
-        let Ok(package) = package else {
+        let Some(package) = load_registered(&plugin).await? else {
             continue;
         };
-        if package.revision != plugin.package_digest {
-            continue;
-        }
-        for entry in &package.manifest.entrypoints {
-            if entry.target != ene_plugin::Target::Host
-                || !entry.provides.contains(&Extension::Tool)
-            {
-                continue;
-            }
+        let services = PluginServices::new(plugin.id.clone(), db.clone());
+        for entry in host_entrypoints(&package, Extension::Tool) {
             let result = invoke(
                 &package,
                 &entry.id,
                 ene_plugin::Operation::ListTools,
-                PluginServices::new(plugin.id.clone(), db.clone()),
+                services.clone(),
                 cancel,
             )
             .await;

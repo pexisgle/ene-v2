@@ -102,7 +102,7 @@ pub(super) fn update(actor: &mut Actor, id: ClientId, device: &w::Device) {
     {
         actor
             .device_ops
-            .retain(|_, pending| pending.device != device.id);
+            .retain(|_, pending| pending.operation.device_id != device.id);
         actor
             .approvals
             .retain(|_, pending| pending.card.device_id != device.id);

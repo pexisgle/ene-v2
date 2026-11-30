@@ -3,7 +3,7 @@
 //! Everything the connection loop must not wait on is handed to `forward`, which
 //! runs the round-trip in a worker task and reports the outcome as an update.
 
-use super::session::{activate, upsert_activation};
+use super::session::{activate, device_can_watch, upsert_activation};
 use super::*;
 
 /// Applies one request from the desktop.
@@ -131,25 +131,9 @@ async fn set_eyes(network: &mut Network, eyes: bool, live: &Live<'_>) -> Result<
     if !eyes {
         network.watch.lock().take();
     }
-    let changed = live
-        .clients
-        .device
-        .register_device(w::DeviceChange {
-            mutation: mutation(0),
-            device: Some(network.device.clone()).into(),
-            ..Default::default()
-        })
-        .await;
-    match changed {
-        Ok(reply) => {
-            let device = reply.into_owned();
-            live.eye_enabled.send_replace(
-                device.eyes_enabled
-                    && device
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability.name == "eye.watch"),
-            );
+    match live.clients.register_device(network.device.clone()).await {
+        Ok(device) => {
+            live.eye_enabled.send_replace(device_can_watch(&device));
         }
         Err(error) => {
             live.eye_enabled.send_replace(false);
@@ -196,14 +180,7 @@ async fn set_plugin(
                 .filter_map(crate::plugins::ClientPlugin::capability),
         );
     }
-    live.clients
-        .device
-        .register_device(w::DeviceChange {
-            mutation: mutation(0),
-            device: Some(device.clone()).into(),
-            ..Default::default()
-        })
-        .await?;
+    live.clients.register_device(device.clone()).await?;
     network.device = device;
     network.plugin_paths = paths;
     network.plugins = loaded.into();
@@ -227,14 +204,7 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Live<'_>) -
         .capabilities
         .retain(|cap| !cap.name.starts_with(crate::workspace::PREFIX));
     device.capabilities.extend(workspace.specs());
-    live.clients
-        .device
-        .register_device(w::DeviceChange {
-            mutation: mutation(0),
-            device: Some(device.clone()).into(),
-            ..Default::default()
-        })
-        .await?;
+    live.clients.register_device(device.clone()).await?;
     network.device = device;
     live.updates
         .send(Update::Workspace(workspace.path().to_owned()))
@@ -259,13 +229,6 @@ async fn set_input(network: &mut Network, enabled: bool, live: &mut Live<'_>) ->
             .capabilities
             .push(crate::computer::capability());
     }
-    live.clients
-        .device
-        .register_device(w::DeviceChange {
-            mutation: mutation(0),
-            device: Some(network.device.clone()).into(),
-            ..Default::default()
-        })
-        .await?;
+    live.clients.register_device(network.device.clone()).await?;
     Ok(())
 }

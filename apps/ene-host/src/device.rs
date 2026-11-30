@@ -28,7 +28,6 @@ pub(crate) struct CaptureReceipt {
 
 pub(crate) struct Dispatch {
     pub operation: w::DeviceOperation,
-    pub device: String,
     deadline: Instant,
     claimed: bool,
     cancel: tokio_util::sync::CancellationToken,
@@ -46,12 +45,6 @@ pub(crate) trait DeviceCommands {
         capability: &str,
         args: Map<String, Value>,
     ) -> Result<Action>;
-    async fn gesture(
-        &mut self,
-        companion: &str,
-        capability: &str,
-        args: Map<String, Value>,
-    ) -> Result<()>;
     fn dispatch(
         &mut self,
         operation: &Operation,
@@ -225,31 +218,6 @@ impl DeviceCommands for Actor {
         })
     }
 
-    async fn gesture(
-        &mut self,
-        companion: &str,
-        capability: &str,
-        args: Map<String, Value>,
-    ) -> Result<()> {
-        if let Some(name) = args.get("name").and_then(Value::as_str)
-            && (name.is_empty() || name.len() > 128)
-        {
-            return Err(invalid("invalid gesture"));
-        }
-        let action = self.prepare_device(companion, capability, args)?;
-        let operation = Operation {
-            companion: companion.to_owned(),
-            run: String::new(),
-            brief: "Express the current response".into(),
-            cancel: self.host.shutdown.child_token(),
-        };
-        let host = self.host.clone();
-        self.jobs.spawn(async move {
-            let _result = host.run_device(&operation, action).await;
-        });
-        Ok(())
-    }
-
     fn dispatch(
         &mut self,
         operation: &Operation,
@@ -270,7 +238,8 @@ impl DeviceCommands for Actor {
         if action.target().operation == "desktop.input" {
             if operation.run.is_empty()
                 || self.device_ops.values().any(|pending| {
-                    pending.device == *device && pending.operation.capability == "desktop.input"
+                    pending.operation.device_id == *device
+                        && pending.operation.capability == "desktop.input"
                 })
             {
                 return Err(conflict(
@@ -305,7 +274,6 @@ impl DeviceCommands for Actor {
             operation.id.clone(),
             Dispatch {
                 operation: operation.clone(),
-                device: device.clone(),
                 deadline: Instant::now() + Duration::from_secs(180),
                 claimed: false,
                 cancel,
@@ -330,7 +298,7 @@ impl DeviceCommands for Actor {
             .device_ops
             .get_mut(&request.operation_id)
             .ok_or_else(|| missing("operation expired"))?;
-        if dispatch.device != request.device_id
+        if dispatch.operation.device_id != request.device_id
             || dispatch.operation.generation != request.generation
         {
             return Err(denied("operation belongs to a different activation"));
@@ -353,7 +321,7 @@ impl DeviceCommands for Actor {
             .get(&result.operation_id)
             .ok_or_else(|| missing("operation expired"))?;
         if !dispatch.claimed
-            || dispatch.device != result.device_id
+            || dispatch.operation.device_id != result.device_id
             || dispatch.operation.generation != result.generation
         {
             return Err(denied("operation belongs to a different activation"));
@@ -547,6 +515,13 @@ mod tests {
                         .await?;
                     let (operation, action) = action(actor)?;
                     let digest = action.digest()?;
+                    let different = actor.prepare_device(
+                        "ene",
+                        "work.read",
+                        Map::from_iter([("path".into(), json!("other.txt"))]),
+                    )?;
+                    assert!(actor.dispatch(&operation, &different, &digest).is_err());
+                    assert!(actor.device_ops.is_empty());
                     // No `Operations` stream is connected, so nothing hears the
                     // broadcast; the dispatch must stay queued instead of failing.
                     let answer = actor.dispatch(&operation, &action, &digest)?;
@@ -564,7 +539,7 @@ mod tests {
                     Ok(actor
                         .device_ops
                         .values()
-                        .filter(|pending| pending.device == "test-device")
+                        .filter(|pending| pending.operation.device_id == "test-device")
                         .map(|pending| pending.operation.clone())
                         .collect::<Vec<_>>())
                 })
@@ -577,12 +552,20 @@ mod tests {
         let claim = host
             .call(move |actor| {
                 Box::pin(async move {
-                    actor.claim_device(w::DeviceClaim {
+                    let request = w::DeviceClaim {
                         device_id: "test-device".into(),
                         generation,
                         operation_id,
                         ..Default::default()
-                    })
+                    };
+                    let wrong_generation = w::DeviceClaim {
+                        generation: generation + 1,
+                        ..request.clone()
+                    };
+                    assert!(actor.claim_device(wrong_generation).is_err());
+                    let claimed = actor.claim_device(request.clone())?;
+                    assert!(actor.claim_device(request).is_err());
+                    Ok(claimed)
                 })
             })
             .await?;

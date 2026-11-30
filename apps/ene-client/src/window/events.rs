@@ -49,9 +49,7 @@ pub(super) fn apply_update(
             }
         }
         Update::Models { connection, ids } => {
-            if let Some(connection) = connection {
-                this.settings.models.insert(connection, ids);
-            }
+            this.settings.models.insert(connection, ids);
         }
         Update::McpTools(tools) => {
             let count = tools.len();

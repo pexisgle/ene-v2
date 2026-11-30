@@ -17,6 +17,21 @@ pub(super) struct Clients {
 }
 
 impl Clients {
+    pub(super) async fn register_device(
+        &self,
+        device: w::Device,
+    ) -> Result<w::Device, connectrpc::ConnectError> {
+        Ok(self
+            .device
+            .register_device(w::DeviceChange {
+                mutation: mutation(0),
+                device: Some(device).into(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned())
+    }
+
     pub(super) fn connect(file: &Path, remote: &Path) -> Result<(Self, bool)> {
         // An explicitly configured remote host wins over the local discovery
         // file the managed host publishes.

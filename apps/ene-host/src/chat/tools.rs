@@ -1,48 +1,78 @@
-use crate::device::DeviceCommands as _;
 use crate::schedule::ScheduleCommands as _;
 use crate::work::WorkCommands as _;
 
 use super::*;
 
 pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
-    [
-        ("work", "List delegated work, start or update it, or stop a session", json!({"action":{"enum":["list","start","update","stop"]},"session":{"type":"string"},"instruction":{"type":"string"}})),
-        ("schedule", "Create, list or delete once-only and cron schedules", json!({"action":{"enum":["create","list","delete"]},"id":{"type":"string"},"instruction":{"type":"string"},"at":{"type":"string"},"cron":{"type":"string"},"zone":{"type":"string"}})),
-        ("memory", "Search, remember, correct, forget, share or erase memories", json!({"action":{"enum":["search","remember","correct","forget","share","erase"]},"id":{"type":"string"},"revision":{"type":"integer"},"text":{"type":"string"},"importance":{"type":"integer","minimum":0,"maximum":10},"shared":{"type":"boolean"}})),
-        ("policy", "List pending cards or resolve a directly stated approval. Include exact words from the latest user input.", json!({"action":{"enum":["list","allow","deny","add_text"]},"id":{"type":"string"},"quote":{"type":"string"},"text":{"type":"string"}})),
-        ("skill", "List reusable skills, read one, or record a proven procedure", json!({"action":{"enum":["list","get","save"]},"name":{"type":"string"},"overview":{"type":"string"},"instructions":{"type":"string"}})),
-        ("body", "Request a gesture, gaze direction or perch position for this companion", json!({"capability":{"enum":["body.motion","body.expression","body.look_at","body.perch"]},"name":{"type":"string"},"yaw_deg":{"type":"number","minimum":-90,"maximum":90},"pitch_deg":{"type":"number","minimum":-60,"maximum":60},"reset":{"type":"boolean"},"x":{"type":"number"},"y":{"type":"number"},"monitor":{"type":"string"},"posture":{"enum":["sit_idle","sit_swing_legs","idle"]}})),
-    ].into_iter().filter(|(name, _, _)| {
-        match trigger {
-            Trigger::Event => *name == "body",
-            Trigger::Schedule => matches!(*name, "work" | "body"),
-            _ => true,
-        }
-    }).map(|(name, description, properties)| Ok(ToolDefinition::new(
-        ToolName::new(name)?, description, json!({"type":"object","properties":properties,"additionalProperties":false}),
-    ))).collect()
-}
-
-/// The device arguments for one `body` request.
-///
-/// A motion or a face is addressed by preset name, while gaze and perch carry
-/// their own fields; only the keys the declared schema knows are forwarded.
-fn body_arguments(
-    capability: &str,
-    input: &serde_json::Map<String, Value>,
-) -> serde_json::Map<String, Value> {
-    let keys: &[&str] = match capability {
-        "body.look_at" => &["yaw_deg", "pitch_deg", "reset"],
-        "body.perch" => &["x", "y", "monitor", "posture"],
-        _ => &["name"],
+    if trigger == Trigger::Event {
+        return Ok(Vec::new());
+    }
+    let define = |name, description, properties| {
+        Ok::<_, anyhow::Error>(ToolDefinition::new(
+            ToolName::new(name)?,
+            description,
+            json!({"type": "object", "properties": properties, "additionalProperties": false}),
+        ))
     };
-    keys.iter()
-        .filter_map(|key| {
-            input
-                .get(*key)
-                .map(|value| ((*key).to_owned(), value.clone()))
-        })
-        .collect()
+    let work = define(
+        "work",
+        "List delegated work, start or update it, or stop a session",
+        json!({
+            "action": {"enum": ["list", "start", "update", "stop"]},
+            "session": {"type": "string"},
+            "instruction": {"type": "string"},
+        }),
+    )?;
+    if trigger == Trigger::Schedule {
+        return Ok(vec![work]);
+    }
+    Ok(vec![
+        work,
+        define(
+            "schedule",
+            "Create, list or delete once-only and cron schedules",
+            json!({
+                "action": {"enum": ["create", "list", "delete"]},
+                "id": {"type": "string"},
+                "instruction": {"type": "string"},
+                "at": {"type": "string"},
+                "cron": {"type": "string"},
+                "zone": {"type": "string"},
+            }),
+        )?,
+        define(
+            "memory",
+            "Search, remember, correct, forget, share or erase memories",
+            json!({
+                "action": {"enum": ["search", "remember", "correct", "forget", "share", "erase"]},
+                "id": {"type": "string"},
+                "revision": {"type": "integer"},
+                "text": {"type": "string"},
+                "importance": {"type": "integer", "minimum": 0, "maximum": 10},
+                "shared": {"type": "boolean"},
+            }),
+        )?,
+        define(
+            "policy",
+            "List pending cards or resolve a directly stated approval. Include exact words from the latest user input.",
+            json!({
+                "action": {"enum": ["list", "allow", "deny", "add_text"]},
+                "id": {"type": "string"},
+                "quote": {"type": "string"},
+                "text": {"type": "string"},
+            }),
+        )?,
+        define(
+            "skill",
+            "List reusable skills, read one, or record a proven procedure",
+            json!({
+                "action": {"enum": ["list", "get", "save"]},
+                "name": {"type": "string"},
+                "overview": {"type": "string"},
+                "instructions": {"type": "string"},
+            }),
+        )?,
+    ])
 }
 
 /// One string argument of a tool call, empty when the model left it out.
@@ -92,7 +122,6 @@ async fn dispatch(
             use crate::skills::SkillCommands as _;
             actor.skill(&dialogue.companion, input).await
         }
-        "body" => body_tool(actor, dialogue, input).await,
         _ => Err(invalid("unknown dialogue tool")),
     }
 }
@@ -230,19 +259,6 @@ async fn memory_tool(
             })
             .await?,
     )?)
-}
-
-async fn body_tool(
-    actor: &mut Actor,
-    dialogue: &Dialogue,
-    input: &serde_json::Map<String, Value>,
-) -> Result<String> {
-    let capability = arg(input, "capability").to_owned();
-    let args = body_arguments(&capability, input);
-    actor
-        .gesture(&dialogue.companion, &capability, args)
-        .await?;
-    Ok("Gesture queued.".into())
 }
 
 #[cfg(test)]

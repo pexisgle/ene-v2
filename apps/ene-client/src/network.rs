@@ -30,7 +30,6 @@ use ene_rpc::{self as w, event::Payload};
 pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
 use observation::{avatar_perception, observe_enabled};
 use operations::device_result;
-pub(crate) use operations::motion_asset;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::{Live, Session, subscription};
@@ -149,7 +148,7 @@ pub(crate) enum Update {
     },
     /// Model or speaker ids, attributed to the connection that served them.
     Models {
-        connection: Option<String>,
+        connection: String,
         ids: Vec<String>,
     },
     McpTools(Vec<String>),
