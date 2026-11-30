@@ -1,7 +1,7 @@
 use super::*;
 use ene_client_core::frame::AvatarFrameState;
-use ene_vrm_wgpu::Worker;
-use std::io;
+use ene_vrm_wgpu::{OverlayThread, Worker};
+use std::{io, path::PathBuf};
 
 impl Renderer {
     pub(crate) fn launch(
@@ -12,7 +12,8 @@ impl Renderer {
         desktop_events: mpsc::Sender<crate::tray::Action>,
         perception: mpsc::UnboundedSender<String>,
     ) -> io::Result<(Self, std::sync::mpsc::Receiver<()>)> {
-        let (overlay, worker) = Overlay::start(layout.clone(), frame.clone())?;
+        let thread = OverlayThread::new(layout, frame)?;
+        let running = thread.start()?;
         let (requests, work) = mpsc::channel(32);
         let (health, status) = watch::channel(Status::default());
         let (activity, signals) = watch::channel((String::new(), Activity::Idle));
@@ -29,9 +30,7 @@ impl Renderer {
             activity: signals,
         };
         tokio::spawn(async move {
-            bridge
-                .supervise((overlay, worker), layout, frame, assets, health)
-                .await;
+            bridge.supervise(thread, running, assets, health).await;
             let _closed = finished.send(());
         });
         Ok((
@@ -49,16 +48,15 @@ impl Renderer {
 impl Bridge {
     async fn supervise(
         mut self,
+        thread: OverlayThread,
         mut running: (Overlay, Worker),
-        layout: PathBuf,
-        frame: Arc<AvatarFrameState>,
         assets: PathBuf,
         health: watch::Sender<Status>,
     ) {
         let mut generation = 1;
         loop {
             let restartable = self.run_worker(running, &health, generation).await;
-            if self.stop.is_cancelled() {
+            if self.stop.is_cancelled() || self.work.is_closed() {
                 return;
             }
             if !restartable {
@@ -68,7 +66,7 @@ impl Bridge {
                 () = self.stop.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
-            match Overlay::start(layout.clone(), frame.clone()) {
+            match thread.start() {
                 Ok(restarted) => running = restarted,
                 Err(error) => {
                     tracing::warn!(%error, "avatar overlay restart failed");
@@ -105,10 +103,8 @@ impl Bridge {
         }
         // Keep the event receiver open while Bevy drains the last frame.
         drop(overlay.commands);
-        let restartable = tokio::task::spawn_blocking(move || worker.join())
-            .await
-            .unwrap_or(false);
-        tracing::debug!(generation, "avatar overlay worker joined");
+        let restartable = worker.finished().await;
+        tracing::debug!(generation, "avatar overlay scene stopped");
         restartable
     }
 }
@@ -116,6 +112,8 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, target_os = "linux"))]
+    use ene_rpc as w;
 
     #[test]
     fn an_unclassified_avatar_click_reaches_the_host_and_selects_the_companion() {
@@ -145,10 +143,10 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires a layer-shell compositor and a functioning Vulkan adapter"]
-    async fn layer_shell_renderer_restarts_and_reinstalls_models() -> Result<()> {
+    #[ignore = "requires a native display and a functioning graphics adapter"]
+    async fn renderer_restarts_and_reinstalls_models() -> Result<()> {
         let _tracing = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();

@@ -96,8 +96,8 @@ pub(super) fn render(
     let templates = creating.then(|| character_template::row(cx));
     let fields: Vec<AnyElement> = (0..settings.fields.len())
         .map(|index| match index {
-            AVATAR => avatar_field(settings, cx),
-            VOICE => voice_field(settings, cx),
+            AVATAR => avatar_field(settings, index, "assets/ENE.vrm", cx),
+            VOICE => voice_field(settings, index, false, cx),
             SPEED | PITCH => tuning_field(settings, index, cx),
             _ => plain_field(settings, index),
         })
@@ -124,9 +124,14 @@ fn plain_field(settings: &Settings, index: usize) -> AnyElement {
 }
 
 /// Avatar path with the OS file picker and a reset to the bundled model.
-fn avatar_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+pub(super) fn avatar_field(
+    settings: &Settings,
+    index: usize,
+    default_model: &'static str,
+    cx: &Context<Window>,
+) -> AnyElement {
     let theme = Theme::strawberry_milk();
-    let Some((_, input)) = settings.fields.get(AVATAR) else {
+    let Some((label, input)) = settings.fields.get(index) else {
         return div().into_any_element();
     };
     div()
@@ -146,7 +151,7 @@ fn avatar_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme.ink_muted)
-                        .child(LABELS[AVATAR]),
+                        .child(*label),
                 )
                 .child(
                     div()
@@ -159,9 +164,9 @@ fn avatar_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                             "ファイルを選ぶ",
                             ButtonStyle::new(Tone::Soft),
                             cx,
-                            |window, gpui, cx| {
+                            move |window, gpui, cx| {
                                 window.pick_path_for_field(
-                                    AVATAR,
+                                    index,
                                     gpui::PathPromptOptions {
                                         files: true,
                                         directories: false,
@@ -175,13 +180,17 @@ fn avatar_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                         ))
                         .child(widgets::action_button(
                             "reset-vrm",
-                            "標準に戻す",
+                            if default_model.is_empty() {
+                                "引き継ぐ"
+                            } else {
+                                "標準に戻す"
+                            },
                             ButtonStyle::new(Tone::Ghost).icon(Icon::Refresh),
                             cx,
-                            |window, gpui, cx| {
+                            move |window, gpui, cx| {
                                 window.editor().set_field_value(
-                                    AVATAR,
-                                    "assets/ENE.vrm".into(),
+                                    index,
+                                    default_model.into(),
                                     gpui,
                                     cx,
                                 );
@@ -195,9 +204,14 @@ fn avatar_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 }
 
 /// Speaker binding: a searchable VOICEVOX/TTS picker plus the raw identifier.
-fn voice_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+pub(super) fn voice_field(
+    settings: &Settings,
+    index: usize,
+    inherit: bool,
+    cx: &Context<Window>,
+) -> AnyElement {
     let theme = Theme::strawberry_milk();
-    let Some((_, input)) = settings.fields.get(VOICE) else {
+    let Some((label, input)) = settings.fields.get(index) else {
         return div().into_any_element();
     };
     let choices: Vec<Choice> = settings.speaker_choices();
@@ -208,7 +222,11 @@ fn voice_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let spec = PickerSpec {
         id: key.to_owned(),
         selected: &selected,
-        placeholder: "接続の既定を使用",
+        placeholder: if inherit {
+            "キャラクター設定を使用"
+        } else {
+            "接続の既定を使用"
+        },
         empty_label: "有効な音声接続から話者を取得できませんでした",
         choices: &choices,
         query: &query,
@@ -222,7 +240,7 @@ fn voice_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
         window
             .editor()
-            .set_field_value(VOICE, value.clone(), gpui, cx);
+            .set_field_value(index, value.clone(), gpui, cx);
         window.editor().close_picker();
         cx.notify();
     });
@@ -244,7 +262,7 @@ fn voice_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme.ink_muted)
-                        .child(LABELS[VOICE]),
+                        .child(*label),
                 )
                 .child(widgets::action_button(
                     "character-voice-refresh",
@@ -255,7 +273,9 @@ fn voice_field(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                 )),
         )
         .when(!choices.is_empty(), |this| this.child(picker))
-        .when(choices.is_empty(), |this| this.child(input.render()))
+        .when(inherit || choices.is_empty(), |this| {
+            this.child(input.render())
+        })
         .into_any_element()
 }
 

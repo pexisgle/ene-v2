@@ -1,7 +1,8 @@
 //! `コンパニオン`: characters, the companions built on them and their editors.
 //!
-//! A character owns the persona, the avatar and the voice; a companion owns the
-//! name, the model assignments and residency. Every editor expands inline under
+//! A character supplies the persona, avatar and voice defaults. A companion owns
+//! its name, model assignments, residency, and avatar and voice overrides.
+//! Every editor expands inline under
 //! its own row, and new items open where the `+` was pressed.
 
 use super::{character_form, *};
@@ -341,7 +342,7 @@ fn edit_button(companion: &w::Companion, editing: bool, cx: &Context<Window>) ->
                     window.editor().close_form();
                 } else {
                     window.editor().delete_armed = None;
-                    let specs = [FieldSpec::line("名前", draft.name.clone())];
+                    let specs = companion_fields(&draft);
                     let settings = window.editor();
                     settings.companion = draft.clone();
                     settings.open(Form::Companion, target.clone(), specs, gpui, cx);
@@ -350,6 +351,37 @@ fn edit_button(companion: &w::Companion, editing: bool, cx: &Context<Window>) ->
             }
         },
     )
+}
+
+fn companion_fields(companion: &w::Companion) -> Vec<FieldSpec> {
+    let body = &companion.avatar_override;
+    let voice = &companion.voice_override;
+    let position = body.position.as_option();
+    let number = |value: Option<f32>| value.map_or_default(|value| value.to_string());
+    vec![
+        FieldSpec::line("名前", companion.name.clone()),
+        FieldSpec::line(
+            "VRM パス（空欄でキャラクター設定を使用）",
+            body.model.clone().unwrap_or_default(),
+        ),
+        FieldSpec::line(
+            "モニター名（任意）",
+            body.monitor.clone().unwrap_or_default(),
+        ),
+        FieldSpec::line("初期位置 X（任意）", number(position.map(|p| p.x))),
+        FieldSpec::line("初期位置 Y（任意）", number(position.map(|p| p.y))),
+        FieldSpec::line("表示サイズ（50〜200%、任意）", number(body.size_percent)),
+        FieldSpec::line(
+            "話者 ID（空欄でキャラクター設定を使用）",
+            voice.speaker.clone().unwrap_or_default(),
+        ),
+        FieldSpec::line("話速（0.5〜2.0、任意）", number(voice.speed)),
+        FieldSpec::line("音高（-0.15〜0.15、任意）", number(voice.pitch)),
+        FieldSpec::line(
+            "調子（スタイル名・任意）",
+            voice.style.clone().unwrap_or_default(),
+        ),
+    ]
 }
 
 /// Deletes the companion, arming first and executing on the second press.

@@ -2,6 +2,7 @@
 
 use crate::character::Config;
 use bevy::prelude::*;
+use ene_client_core::avatar::PlacementChanges;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -95,17 +96,20 @@ impl Layout {
     }
 
     /// An explicit binding change supersedes the saved local placement it changed.
-    pub(crate) fn rebind(
-        &mut self,
-        character: &str,
-        update: (Option<String>, Option<[f32; 2]>),
-        applied: &Config,
-    ) {
+    pub(crate) fn rebind(&mut self, character: &str, update: PlacementChanges, applied: &Config) {
         if let Some(saved) = self.layouts.get_mut(character) {
             let next = Saved {
                 binding: Location {
-                    monitor: update.0.or_else(|| saved.binding.monitor.clone()),
-                    position: update.1.or(saved.binding.position),
+                    monitor: if update.monitor {
+                        applied.monitor.clone()
+                    } else {
+                        saved.binding.monitor.clone()
+                    },
+                    position: if update.position {
+                        applied.position
+                    } else {
+                        saved.binding.position
+                    },
                 },
                 local: Location::from(applied),
             };

@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![forbid(unsafe_code)]
 
-use bevy::app::{TaskPoolOptions, TaskPoolPlugin};
+use bevy::app::{PluginsState, TaskPoolOptions, TaskPoolPlugin};
 use bevy::prelude::*;
 use bevy::render::settings::{MemoryHints, WgpuSettings};
 use bevy::render::{Render, RenderApp, RenderPlugin, settings::RenderCreation};
@@ -14,11 +14,10 @@ use ene_client_core::{
 };
 use ene_vrm::VrmPlugin;
 use std::{
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -27,22 +26,25 @@ pub struct Overlay {
     pub events: flume::Receiver<FrameOutput>,
 }
 
+/// A new scene can use the same native event loop after the previous scene exits.
 #[derive(Debug)]
-pub struct Worker {
-    thread: thread::JoinHandle<bevy::app::AppExit>,
-    restartable: Arc<AtomicBool>,
-}
+pub struct OverlayThread(mpsc::Sender<Scene>);
+
+#[derive(Debug)]
+pub struct Worker(flume::Receiver<()>);
 
 impl Worker {
-    /// Joins the worker and reports whether its platform event loop can be recreated.
-    pub fn join(self) -> bool {
-        match self.thread.join() {
-            Ok(exit) if exit.is_success() => {}
-            Ok(exit) => tracing::debug!(?exit, "avatar overlay stopped"),
-            Err(_) => tracing::warn!("avatar overlay thread panicked"),
-        }
-        self.restartable.load(Ordering::Relaxed)
+    pub async fn finished(self) -> bool {
+        self.0.recv_async().await.is_ok()
     }
+}
+
+struct Scene {
+    requests: flume::Receiver<Request>,
+    control: control::Control,
+    #[cfg(target_os = "linux")]
+    wake: exwlshellev::calloop::channel::Channel<()>,
+    finished: flume::Sender<()>,
 }
 
 pub struct CommandSender {
@@ -78,57 +80,51 @@ impl Drop for CommandSender {
     }
 }
 
-impl Overlay {
-    pub fn start(
-        layout_path: PathBuf,
-        frame: Arc<AvatarFrameState>,
-    ) -> std::io::Result<(Self, Worker)> {
-        let (input, requests) = flume::bounded(64);
-        let (output, events) = flume::bounded(128);
-        #[cfg(target_os = "linux")]
-        let (wake, wake_rx) = exwlshellev::calloop::channel::channel();
-        let control = control::Control {
-            output,
-            rate: FrameRate::Paused,
-            obscured: false,
-        };
-        // Winit permits only one event loop in the lifetime of a process.
-        let restartable = Arc::new(AtomicBool::new(false));
-        #[cfg(target_os = "linux")]
-        let layer_restartable = restartable.clone();
-        let thread = thread::Builder::new()
+impl OverlayThread {
+    pub fn new(layout: PathBuf, frame: Arc<AvatarFrameState>) -> io::Result<Self> {
+        let (sender, scenes) = mpsc::channel::<Scene>();
+        thread::Builder::new()
             .name("ene-overlay".into())
             .spawn(move || {
-                #[cfg(target_os = "linux")]
-                let layer = match ene_overlay_shell::wayland::open() {
-                    Ok(layer) => layer,
-                    Err(error) => {
-                        tracing::warn!(%error, "Wayland overlay unavailable");
-                        return bevy::app::AppExit::error();
-                    }
-                };
-                #[cfg(target_os = "linux")]
-                let use_winit = layer.is_none();
-                #[cfg(not(target_os = "linux"))]
-                let use_winit = true;
-                #[cfg(target_os = "linux")]
-                layer_restartable.store(!use_winit, Ordering::Relaxed);
-                let mut app = build(use_winit);
-                #[cfg(target_os = "linux")]
-                if let Some(state) = layer {
-                    app.insert_non_send(wake_rx);
-                    platform::wayland::setup(&mut app, state);
-                } else {
-                    app.add_plugins(platform::toplevel::setup);
+                #[cfg(any(windows, target_os = "linux"))]
+                let mut native_loop = None;
+                for scene in scenes {
+                    let finished = scene.finished.clone();
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        #[cfg(any(windows, target_os = "linux"))]
+                        let exit = scene.run(layout.clone(), frame.clone(), &mut native_loop);
+                        #[cfg(not(any(windows, target_os = "linux")))]
+                        let exit = scene.run(layout.clone(), frame.clone());
+                        exit
+                    }));
+                    report_exit(result);
+                    let _closed = finished.send(());
                 }
-                if let Some(layout) = desktop::Layout::open(layout_path) {
-                    app.insert_resource(layout);
-                }
-                control::setup(&mut app, requests, control, frame);
-                app.run()
             })?;
+        Ok(Self(sender))
+    }
+
+    pub fn start(&self) -> io::Result<(Overlay, Worker)> {
+        let (input, requests) = flume::bounded(64);
+        let (output, events) = flume::bounded(128);
+        let (finished, stopped) = flume::bounded(1);
+        #[cfg(target_os = "linux")]
+        let (wake, wake_rx) = exwlshellev::calloop::channel::channel();
+        self.0
+            .send(Scene {
+                requests,
+                control: control::Control {
+                    output,
+                    rate: FrameRate::Paused,
+                    obscured: false,
+                },
+                #[cfg(target_os = "linux")]
+                wake: wake_rx,
+                finished,
+            })
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
         Ok((
-            Self {
+            Overlay {
                 commands: CommandSender {
                     input: Some(input),
                     #[cfg(target_os = "linux")]
@@ -136,12 +132,58 @@ impl Overlay {
                 },
                 events,
             },
-            Worker {
-                thread,
-                restartable,
-            },
+            Worker(stopped),
         ))
     }
+}
+
+fn report_exit(result: std::thread::Result<anyhow::Result<AppExit>>) {
+    let reason = match result {
+        Ok(Ok(exit)) if exit.is_success() => return,
+        Ok(Ok(exit)) => format!("avatar overlay stopped ({exit:?})"),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "avatar overlay scene panicked".into(),
+    };
+    tracing::warn!(%reason, "avatar overlay unavailable");
+}
+
+impl Scene {
+    fn run(
+        self,
+        layout: PathBuf,
+        frame: Arc<AvatarFrameState>,
+        #[cfg(any(windows, target_os = "linux"))] native_loop: &mut Option<
+            winit::event_loop::EventLoop<()>,
+        >,
+    ) -> anyhow::Result<AppExit> {
+        #[cfg(target_os = "linux")]
+        let layer = ene_overlay_shell::wayland::open()?;
+        let mut app = build();
+        if let Some(layout) = desktop::Layout::open(layout) {
+            app.insert_resource(layout);
+        }
+        control::setup(&mut app, self.requests, self.control, frame);
+        #[cfg(target_os = "linux")]
+        if let Some(state) = layer {
+            app.insert_non_send(self.wake);
+            platform::wayland::setup(&mut app, state);
+            return Ok(app.run());
+        }
+        #[cfg(target_os = "linux")]
+        app.add_plugins(platform::toplevel::setup);
+        #[cfg(any(windows, target_os = "linux"))]
+        return platform::native::run(app, native_loop);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Ok(app.run())
+    }
+}
+
+pub(crate) fn finish_plugins(app: &mut App) {
+    while app.plugins_state() != PluginsState::Ready {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
 }
 
 impl std::fmt::Debug for CommandSender {
@@ -162,7 +204,7 @@ mod desktop;
 mod platform;
 mod rendering;
 
-fn build(_use_winit: bool) -> App {
+fn build() -> App {
     #[cfg(windows)]
     ene_platform_os::windows::configure_avatar_swapchain();
 
@@ -175,10 +217,6 @@ fn build(_use_winit: bool) -> App {
         .build()
         .disable::<bevy::log::LogPlugin>()
         .disable::<bevy::app::TerminalCtrlCHandlerPlugin>();
-    #[cfg(windows)]
-    let plugins = plugins.set(bevy::winit::WinitPlugin {
-        run_on_any_thread: true,
-    });
     app.add_plugins(
         plugins
             .set(TaskPoolPlugin { task_pool_options })
@@ -205,12 +243,6 @@ fn build(_use_winit: bool) -> App {
                 ..default()
             }),
     );
-    #[cfg(target_os = "linux")]
-    if _use_winit {
-        app.add_plugins(bevy_winit::WinitPlugin {
-            run_on_any_thread: true,
-        });
-    }
     app.add_plugins((
         VrmPlugin,
         character::setup,

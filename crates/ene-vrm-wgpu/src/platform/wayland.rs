@@ -3,7 +3,7 @@ use crate::{
     desktop::{self, HitRegions, NativeInput, Output},
 };
 use bevy::{
-    app::{AppExit, PluginsState},
+    app::AppExit,
     picking::pointer::{PointerAction, PointerButton},
     prelude::*,
     window::{RawHandleWrapper, WindowWrapper},
@@ -36,7 +36,7 @@ fn pointer(app: &mut App, output: Entity, local: Vec2, action: PointerAction, av
 type Step = Option<ReturnData<()>>;
 
 fn run(mut app: App, shell: ene_overlay_shell::wayland::LayerShell) -> AppExit {
-    start_plugins(&mut app);
+    crate::finish_plugins(&mut app);
     let Some(wake) = app
         .world_mut()
         .remove_non_send::<exwlshellev::calloop::channel::Channel<()>>()
@@ -66,15 +66,6 @@ fn run(mut app: App, shell: ene_overlay_shell::wayland::LayerShell) -> AppExit {
         return AppExit::error();
     }
     exit_rx.try_recv().unwrap_or(AppExit::Success)
-}
-
-/// Bevy finishes plugin startup on the calling thread before the runner owns it.
-fn start_plugins(app: &mut App) {
-    while app.plugins_state() != PluginsState::Ready {
-        bevy::tasks::tick_global_task_pools_on_main_thread();
-    }
-    app.finish();
-    app.cleanup();
 }
 
 /// Everything one renderer run mutates between dispatches.

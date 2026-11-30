@@ -26,7 +26,11 @@ pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement
 /// Fields plus extras plus the confirm/close footer.
 fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
     let fields: Vec<AnyElement> = (0..settings.fields.len())
-        .map(|index| plain_field(settings, index))
+        .map(|index| match (form, index) {
+            (Form::Companion, 1) => character_form::avatar_field(settings, index, "", cx),
+            (Form::Companion, 6) => character_form::voice_field(settings, index, true, cx),
+            _ => plain_field(settings, index),
+        })
         .collect();
     div()
         .w_full()
@@ -35,6 +39,7 @@ fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElem
         .gap(px(10.))
         .child(extras(settings, form, cx))
         .children(fields)
+        .when_some(settings.form_error, gpui::ParentElement::child)
         .child(footer(form, cx))
         .into_any_element()
 }
@@ -215,6 +220,7 @@ pub(super) fn footer(form: Form, cx: &Context<Window>) -> AnyElement {
                 for action in save::save_form(window.editor(), form, cx) {
                     window.apply_settings(action, cx);
                 }
+                cx.notify();
             },
         ))
         .into_any_element()

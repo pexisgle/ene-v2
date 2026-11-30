@@ -9,11 +9,7 @@ use actor::{
     apply_update,
 };
 use anyhow::Result;
-use bevy::{
-    app::{AppExit, MainScheduleOrder},
-    ecs::schedule::ScheduleLabel,
-    prelude::*,
-};
+use bevy::{app::AppExit, prelude::*};
 use ene_client_core::{
     avatar::{
         AvatarEvent, AvatarStatus, Command, FrameOutput, Rejected, RendererSnapshot, Request,
@@ -33,9 +29,6 @@ pub struct Control {
 
 #[derive(Resource)]
 struct Frame(Arc<AvatarFrameState>);
-
-#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FrameEnd;
 
 enum Disposition {
     Reply(Option<RendererSnapshot>),
@@ -57,9 +50,6 @@ pub fn setup(
         .add_systems(PostUpdate, publish.after(crate::character::notify_finished));
     #[cfg(windows)]
     app.add_systems(PreUpdate, poll_visibility.before(pace));
-    app.world_mut()
-        .resource_mut::<MainScheduleOrder>()
-        .insert_after(Last, FrameEnd);
 }
 
 fn pace(
@@ -185,7 +175,11 @@ fn apply_command(
         Command::Set { character, config } => {
             apply_add_or_set(world, false, target, character, config)
         }
-        Command::Update { character, config } => apply_update(world, target, character, config),
+        Command::Update {
+            character,
+            config,
+            placement,
+        } => apply_update(world, target, character, config, placement),
         Command::Motion {
             motion, looping, ..
         } => {

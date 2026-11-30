@@ -23,9 +23,11 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 ene-platform-os.workspace = true
-bevy = { workspace = true, features = ["bevy_winit", "statically-linked-dxc"] }
+bevy = { workspace = true, features = ["statically-linked-dxc"] }
+bevy_winit = { version = "0.20.1", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bevy_winit = { version = "0.20.1", default-features = false, features = ["wayland"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-csd-adwaita"] }
 ene-overlay-shell = { path = "../ene-overlay-shell" }
 exwlshellev = "0.20.1"

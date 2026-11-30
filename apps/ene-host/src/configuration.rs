@@ -9,6 +9,7 @@ use crate::{
 use anyhow::Result;
 use ene_rpc as w;
 
+mod companion;
 mod storage;
 
 use storage::rule_identity;
@@ -99,6 +100,19 @@ impl ConfigurationCommands for Actor {
         if value.name.trim().is_empty() {
             value.name = character.profile.name.clone();
         }
+        if key.revision > 0
+            && (!value.avatar_override.is_set() || !value.voice_override.is_set())
+            && let Some(previous) =
+                store::get::<w::Companion>(&mut db, "companion", &value.id).await?
+        {
+            if !value.avatar_override.is_set() {
+                value.avatar_override = previous.avatar_override;
+            }
+            if !value.voice_override.is_set() {
+                value.voice_override = previous.voice_override;
+            }
+        }
+        companion::validate_overrides(&value)?;
         let mut roles = std::collections::HashSet::new();
         for model in &value.models {
             if model.model.is_empty()

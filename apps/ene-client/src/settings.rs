@@ -109,6 +109,7 @@ pub(crate) struct Settings {
     pub(super) panels: Panels,
     pub(super) chapter: Chapter,
     pub(super) form: Option<Form>,
+    pub(super) form_error: Option<&'static str>,
     pub(super) target: String,
     pub(in crate::settings) fields: Vec<(&'static str, FieldInput)>,
     pub(super) delete_armed: Option<String>,
@@ -152,6 +153,7 @@ impl Settings {
             panels: Panels::default(),
             chapter: Chapter::default(),
             form: None,
+            form_error: None,
             target: String::new(),
             fields: Vec::new(),
             delete_armed: None,
@@ -286,6 +288,7 @@ impl Settings {
         cx: &mut Context<Window>,
     ) {
         self.form = Some(form);
+        self.form_error = None;
         self.target = target;
         self.fields = specs
             .into_iter()
@@ -312,6 +315,7 @@ impl Settings {
 
     pub(super) fn close_form(&mut self) {
         self.form = None;
+        self.form_error = None;
         self.target.clear();
         self.fields.clear();
         self.picker_key = None;

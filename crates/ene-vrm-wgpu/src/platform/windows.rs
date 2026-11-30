@@ -1,45 +1,26 @@
 use super::{window_input::input, windows_outputs::outputs};
-use crate::{
-    control,
-    desktop::{self, HitRegions, Output},
-};
+use crate::desktop::{self, HitRegions, Output};
 use bevy::{
     camera::visibility::VisibilitySystems,
-    ecs::system::NonSendMarker,
     picking::{hover::PointerCaptureMap, pointer::PointerId},
     prelude::*,
     window::{CursorOptions, Monitor, RawHandleWrapper},
-    winit::{UpdateMode, WinitMonitors, WinitSettings},
 };
+use bevy_winit::WinitMonitors;
 
 pub fn setup(app: &mut App) {
-    app.add_systems(
-        PreUpdate,
-        (read_monitors.pipe(outputs), cursor_position.pipe(input))
-            .chain()
-            .before(desktop::pointer),
-    )
-    .add_systems(PreUpdate, cancel_lost_capture.after(desktop::pointer))
-    .add_systems(
-        Update,
-        sync_update_mode.run_if(resource_changed::<control::Control>),
-    )
-    .add_systems(
-        PostUpdate,
-        hit_test.after(VisibilitySystems::CheckVisibility),
-    )
-    .add_systems(control::FrameEnd, window_styles);
-}
-
-fn sync_update_mode(control: Res<control::Control>, mut settings: ResMut<WinitSettings>) {
-    let mode = UpdateMode::Reactive {
-        wait: control.into_inner().rate.interval(),
-        react_to_device_events: false,
-        react_to_user_events: true,
-        react_to_window_events: true,
-    };
-    settings.focused_mode = mode;
-    settings.unfocused_mode = mode;
+    app.init_resource::<WinitMonitors>()
+        .add_systems(
+            PreUpdate,
+            (read_monitors.pipe(outputs), cursor_position.pipe(input))
+                .chain()
+                .before(desktop::pointer),
+        )
+        .add_systems(PreUpdate, cancel_lost_capture.after(desktop::pointer))
+        .add_systems(
+            PostUpdate,
+            hit_test.after(VisibilitySystems::CheckVisibility),
+        );
 }
 
 fn read_monitors(
@@ -93,12 +74,9 @@ fn cursor_position() -> Option<Vec2> {
     Some(Vec2::new(x as f32, y as f32))
 }
 
-// Winit rewrites styles in Last, so restore non-activation afterwards.
-fn window_styles(windows: Query<&RawHandleWrapper, With<Output>>, _main_thread: NonSendMarker) {
-    for handle in &windows {
-        if let raw_window_handle::RawWindowHandle::Win32(handle) = handle.get_window_handle() {
-            ene_platform_os::windows::set_non_activating(handle.hwnd);
-        }
+pub(super) fn non_activating(handle: &RawHandleWrapper) {
+    if let raw_window_handle::RawWindowHandle::Win32(handle) = handle.get_window_handle() {
+        ene_platform_os::windows::set_non_activating(handle.hwnd);
     }
 }
 

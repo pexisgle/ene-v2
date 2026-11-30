@@ -1,5 +1,8 @@
 //! OS-specific desktop integration.
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod native;
+
 #[cfg(windows)]
 pub(crate) mod windows;
 

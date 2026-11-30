@@ -79,7 +79,13 @@ pub(super) fn save_form(settings: &mut Settings, form: Form, cx: &Context<Window
             Form::Provider => vec![provider_action(&drafts)],
             Form::Credential => credential_actions(&drafts),
             Form::Character => vec![character_action(&drafts)],
-            Form::Companion | Form::Role => vec![companion_action(&drafts, form)],
+            Form::Companion | Form::Role => match companion_action(&drafts, form) {
+                Ok(action) => vec![action],
+                Err(error) => {
+                    settings.form_error = Some(error);
+                    return Vec::new();
+                }
+            },
             Form::Policy => vec![policy_action(&drafts)],
             Form::Rule => rule_action(&drafts).into_iter().collect(),
             Form::Plugin => vec![Action::PutPlugin(w::PluginChange {
@@ -217,7 +223,7 @@ fn character_action(drafts: &Drafts<'_>) -> Action {
     })
 }
 
-fn companion_action(drafts: &Drafts<'_>, form: Form) -> Action {
+fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {
     let settings = drafts.settings;
     let mut companion = settings.companion.clone();
     if form == Form::Companion {
@@ -225,6 +231,46 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Action {
         if !name.is_empty() {
             companion.name = name;
         }
+        let text = |index| {
+            let value = drafts.text(index);
+            (!value.is_empty()).then_some(value)
+        };
+        let number = |index, range: std::ops::RangeInclusive<f32>| {
+            text(index)
+                .map(|text| {
+                    text.parse::<f32>()
+                        .ok()
+                        .filter(|number| range.contains(number))
+                        .ok_or("座標・表示サイズ・話速・音高を指定範囲の数値で入力してください。")
+                })
+                .transpose()
+        };
+        let coordinates = f32::MIN..=f32::MAX;
+        let position = match (number(3, coordinates.clone())?, number(4, coordinates)?) {
+            (None, None) => None,
+            (Some(x), Some(y)) => Some(w::AvatarPosition {
+                x,
+                y,
+                ..Default::default()
+            }),
+            _ => return Err("初期位置を指定する場合は、X と Y の両方を入力してください。"),
+        };
+        let avatar = w::AvatarOverride {
+            model: text(1),
+            monitor: text(2),
+            position: position.into(),
+            size_percent: number(5, 50.0..=200.0)?,
+            ..Default::default()
+        };
+        let voice = w::VoiceOverride {
+            speaker: text(6),
+            speed: number(7, 0.5..=2.0)?,
+            pitch: number(8, -0.15..=0.15)?,
+            style: text(9),
+            ..Default::default()
+        };
+        companion.avatar_override = Some(avatar).into();
+        companion.voice_override = Some(voice).into();
     } else {
         companion.models.retain(|model| model.role != settings.role);
         let model = drafts.text(0);
@@ -238,11 +284,11 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Action {
             });
         }
     }
-    Action::PutCompanion(w::CompanionChange {
+    Ok(Action::PutCompanion(w::CompanionChange {
         mutation: mutation(companion.revision),
         companion: Some(companion).into(),
         ..Default::default()
-    })
+    }))
 }
 
 /// The vector width an embedding assignment pins, `0` for every other role.

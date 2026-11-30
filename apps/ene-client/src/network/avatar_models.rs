@@ -1,38 +1,46 @@
 use super::*;
+use crate::renderer::{AvatarSource, avatar_source, bundled};
 use sha2::{Digest as _, Sha256};
 
-pub(super) async fn resolve(clients: &Clients, snapshot: &w::Snapshot) -> HashMap<String, PathBuf> {
+pub(super) async fn resolve<'a>(
+    clients: &Clients,
+    snapshot: &'a w::Snapshot,
+) -> HashMap<AvatarSource<'a>, PathBuf> {
     let Some(dirs) = directories::ProjectDirs::from("", "", "ene") else {
         return HashMap::new();
     };
     let cache = dirs.cache_dir().join("avatars");
     let mut output = HashMap::new();
-    for character in &snapshot.characters {
-        let name = character.avatar.trim();
-        if name.is_empty()
-            || matches!(
-                name.to_ascii_lowercase().as_str(),
-                "ene.vrm" | "assets/ene.vrm"
-            )
-            || !snapshot
-                .companions
-                .iter()
-                .any(|item| item.character_id == character.id)
-        {
+    let mut visited = std::collections::HashSet::new();
+    for companion in &snapshot.companions {
+        let Some(character) = snapshot
+            .characters
+            .iter()
+            .find(|item| item.id == companion.character_id)
+        else {
+            continue;
+        };
+        let (key, name) = avatar_source(companion, character);
+        if name.is_empty() || bundled(name) || !visited.insert(key) {
             continue;
         }
-        if let Ok(path) = fetch(clients, &cache, &character.id).await {
-            output.insert(character.id.clone(), path);
+        if let Ok(path) = fetch(clients, &cache, key).await {
+            output.insert(key, path);
         }
     }
     output
 }
 
-async fn fetch(clients: &Clients, cache: &Path, id: &str) -> Result<PathBuf> {
+async fn fetch(clients: &Clients, cache: &Path, source: AvatarSource<'_>) -> Result<PathBuf> {
+    let (id, companion_id) = match source {
+        AvatarSource::Character(id) => (id, ""),
+        AvatarSource::Companion(id) => ("", id),
+    };
     let package = clients
         .state
         .export_character(w::ExportRequest {
             id: id.into(),
+            companion_id: companion_id.into(),
             avatar: true,
             ..Default::default()
         })

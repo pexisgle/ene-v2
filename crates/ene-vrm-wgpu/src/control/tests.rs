@@ -16,8 +16,6 @@ impl Harness {
             .disable::<AssetPlugin>()
             .disable::<bevy::render::RenderPlugin>()
             .disable::<bevy::log::LogPlugin>();
-        #[cfg(windows)]
-        let plugins = plugins.disable::<bevy::winit::WinitPlugin>();
         let mut app = App::new();
         app.add_plugins(AssetPlugin {
             unapproved_path_mode: bevy::asset::UnapprovedPathMode::Deny,
@@ -159,6 +157,7 @@ fn updating_size_keeps_the_last_renderer_placement() {
         Command::Update {
             character: "a".into(),
             config: Config::for_model("a.vrm").with_scale(120.),
+            placement: Default::default(),
         },
         Command::Get {},
         Command::Update {
@@ -166,6 +165,19 @@ fn updating_size_keeps_the_last_renderer_placement() {
             config: Config {
                 position: Some([30., 40.]),
                 ..Config::for_model("a.vrm")
+            },
+            placement: ene_client_core::avatar::PlacementChanges {
+                position: true,
+                ..Default::default()
+            },
+        },
+        Command::Get {},
+        Command::Update {
+            character: "a".into(),
+            config: Config::for_model("a.vrm"),
+            placement: ene_client_core::avatar::PlacementChanges {
+                position: true,
+                ..Default::default()
             },
         },
         Command::Get {},
@@ -176,6 +188,9 @@ fn updating_size_keeps_the_last_renderer_placement() {
     let moved = &view(&messages[5]).characters[0].config;
     assert_eq!(moved.position, Some([30., 40.]));
     assert_eq!(moved.monitor.as_deref(), Some("screen"));
+    let reset = &view(&messages[7]).characters[0].config;
+    assert_eq!(reset.position, Some([50., 80.]));
+    assert_eq!(reset.monitor.as_deref(), Some("screen"));
 }
 
 #[test]

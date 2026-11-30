@@ -58,7 +58,9 @@ impl Behaviors {
         match &request.command {
             Command::Add { character, config }
             | Command::Set { character, config }
-            | Command::Update { character, config } => {
+            | Command::Update {
+                character, config, ..
+            } => {
                 let behavior = self.companions.entry(character.clone()).or_default();
                 if let Some(motion) = &config.motion {
                     behavior.set_base(Some(motion.clone()));

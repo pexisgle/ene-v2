@@ -1,14 +1,11 @@
 use crate::renderer_behavior::Behaviors;
 use anyhow::{Context, Result};
-use ene_client_core::avatar::{
-    AvatarEvent, CharacterConfig, Command, FrameOutput, Request, TouchRegion,
-};
+use ene_client_core::avatar::{AvatarEvent, Command, FrameOutput, Request, TouchRegion};
 use ene_client_core::{avatar::AvatarStatus, behavior::Activity};
-use ene_rpc as w;
 use ene_vrm_wgpu::Overlay;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+    collections::{BTreeMap, HashMap},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -18,10 +15,9 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+mod models;
 mod supervisor;
-
-/// The motion a character returns to when nothing else says otherwise.
-const IDLE_MOTION: &str = "vrma/idle-breath.vrma";
+pub(crate) use models::{AvatarSource, InstalledModels, ModelSources, avatar_source, bundled};
 
 #[derive(Clone)]
 pub(crate) struct Renderer {
@@ -43,26 +39,6 @@ impl Status {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct InstalledModels {
-    generation: Option<u64>,
-    entries: HashMap<String, String>,
-}
-
-impl InstalledModels {
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
-        self.entries.keys()
-    }
-
-    fn for_generation(&mut self, generation: u64) -> &mut HashMap<String, String> {
-        if self.generation != Some(generation) {
-            self.entries.clear();
-            self.generation = Some(generation);
-        }
-        &mut self.entries
-    }
-}
-
 pub(crate) fn normalize_path(path: &Path) -> Option<String> {
     let canonical = path.canonicalize().ok()?;
     let raw = canonical.to_string_lossy();
@@ -70,19 +46,6 @@ pub(crate) fn normalize_path(path: &Path) -> Option<String> {
         return Some(format!(r"\\{network}"));
     }
     Some(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned())
-}
-
-/// Where a companion's avatar model comes from and how large it is drawn.
-pub(crate) struct ModelSources<'a> {
-    /// The asset directory a VRM and its motions are resolved against.
-    pub(crate) assets: &'a Path,
-    /// Whether models outside the asset directory may be loaded.
-    pub(crate) local: bool,
-    /// The size the avatar is drawn at.
-    pub(crate) scale: f32,
-    /// Renders this VRM instead of the character's own avatar.
-    pub(crate) override_model: Option<&'a Path>,
-    pub(crate) downloaded: &'a HashMap<String, PathBuf>,
 }
 
 impl Renderer {
@@ -133,101 +96,6 @@ impl Renderer {
             *activity = state;
             true
         });
-    }
-
-    pub(crate) async fn sync(
-        &self,
-        snapshot: &w::Snapshot,
-        installed: &mut InstalledModels,
-        sources: ModelSources<'_>,
-    ) -> Result<()> {
-        let generation = self.generation()?;
-        let installed = installed.for_generation(generation);
-        let mut live = HashSet::new();
-        for companion in &snapshot.companions {
-            let Some(character) = snapshot
-                .characters
-                .iter()
-                .find(|item| item.id == companion.character_id)
-            else {
-                continue;
-            };
-            if character.avatar.is_empty() {
-                continue;
-            }
-            let raw = character.avatar.trim();
-            let candidate = PathBuf::from(raw);
-            let model = if let Some(override_model) = sources.override_model {
-                override_model.to_owned()
-            } else if raw.eq_ignore_ascii_case("assets/ENE.vrm")
-                || raw.eq_ignore_ascii_case("ENE.vrm")
-            {
-                sources.assets.join("ENE.vrm")
-            } else if let Some(path) = sources.downloaded.get(&character.id) {
-                path.clone()
-            } else if sources.local && candidate.is_absolute() {
-                candidate
-            } else if sources.local
-                && let Some(file) = candidate.file_name()
-            {
-                let user = directories::ProjectDirs::from("", "", "ene")
-                    .map(|dirs| dirs.data_local_dir().join("models").join(file));
-                let installed = sources.assets.join(file);
-                user.filter(|path| path.is_file())
-                    .or_else(|| installed.is_file().then_some(installed))
-                    .unwrap_or(candidate)
-            } else {
-                continue;
-            };
-            let Some(model) = normalize_path(&model) else {
-                continue;
-            };
-            live.insert(companion.id.clone());
-            if installed.get(&companion.id) == Some(&model) {
-                continue;
-            }
-            let motion = normalize_path(&sources.assets.join(IDLE_MOTION));
-            let config = CharacterConfig {
-                model: model.clone(),
-                motion,
-                size_percent: sources.scale,
-                ..Default::default()
-            };
-            let id = companion.id.clone();
-            let command = if installed.contains_key(&id) {
-                Command::Update {
-                    character: id.clone(),
-                    config,
-                }
-            } else {
-                Command::Add {
-                    character: id.clone(),
-                    config,
-                }
-            };
-            if self.command_for(generation, command).await? {
-                installed.insert(id, model);
-            }
-        }
-        let removed: Vec<_> = installed
-            .keys()
-            .filter(|key| !live.contains(*key))
-            .cloned()
-            .collect();
-        for id in removed {
-            if self
-                .command_for(
-                    generation,
-                    Command::Remove {
-                        character: id.clone(),
-                    },
-                )
-                .await?
-            {
-                installed.remove(&id);
-            }
-        }
-        Ok(())
     }
 }
 

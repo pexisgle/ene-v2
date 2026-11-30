@@ -16,6 +16,26 @@ pub(crate) trait CharacterPackages {
 
 impl CharacterPackages for Actor {
     async fn export_character(&self, request: w::ExportRequest) -> Result<w::CharacterPackage> {
+        if !request.companion_id.is_empty() {
+            if !request.id.is_empty() || !request.avatar || request.profile || request.voice {
+                return Err(invalid(
+                    "companion export supports only the avatar override",
+                ));
+            }
+            let companion = self.companion(&request.companion_id).await?;
+            let model = companion
+                .avatar_override
+                .as_option()
+                .and_then(|body| body.model.as_deref())
+                .filter(|model| !model.is_empty())
+                .ok_or_else(|| missing("companion avatar override not found"))?;
+            let mut package = w::CharacterPackage {
+                version: 1,
+                ..Default::default()
+            };
+            export_avatar(&mut package, model).await;
+            return Ok(package);
+        }
         let mut db = self.db.acquire().await?;
         let character = store::get::<w::Character>(&mut db, "character", &request.id)
             .await?
@@ -31,19 +51,8 @@ impl CharacterPackages for Actor {
             ..Default::default()
         };
         if request.avatar && !character.avatar.is_empty() {
-            let path = Path::new(&character.avatar);
-            match read_avatar(path).await {
-                Ok(bytes) if can_redistribute(&bytes) => {
-                    package.avatar = bytes;
-                    package.avatar_name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_owned);
-                }
-                _ => package
-                    .warnings
-                    .push("再配布許可を確認できないため、モデルを除外しました。".into()),
-            }
+            drop(db);
+            export_avatar(&mut package, &character.avatar).await;
         }
         Ok(package)
     }
@@ -106,6 +115,22 @@ impl CharacterPackages for Actor {
             crate::configuration::save(&self.db, "character", key, &id, &hash, character).await?;
         self.announce_snapshot().await?;
         Ok(saved)
+    }
+}
+
+async fn export_avatar(package: &mut w::CharacterPackage, model: &str) {
+    let path = Path::new(model);
+    match read_avatar(path).await {
+        Ok(bytes) if can_redistribute(&bytes) => {
+            package.avatar = bytes;
+            package.avatar_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+        }
+        _ => package
+            .warnings
+            .push("再配布許可を確認できないため、モデルを除外しました。".into()),
     }
 }
 

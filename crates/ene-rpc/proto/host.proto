@@ -82,6 +82,24 @@ message Companion {
   string name = 4;
   repeated ModelSelection models = 5;
   bool resident = 6;
+  AvatarOverride avatar_override = 7;
+  VoiceOverride voice_override = 8;
+}
+message AvatarOverride {
+  optional string model = 1;
+  optional string monitor = 2;
+  AvatarPosition position = 3;
+  optional float size_percent = 4;
+}
+message AvatarPosition {
+  float x = 1;
+  float y = 2;
+}
+message VoiceOverride {
+  optional string speaker = 1;
+  optional float speed = 2;
+  optional float pitch = 3;
+  optional string style = 4;
 }
 message CharacterChange {
   Mutation mutation = 1;
@@ -116,6 +134,8 @@ message ExportRequest {
   bool profile = 2;
   bool avatar = 3;
   bool voice = 4;
+  // An avatar-only export of this companion's VRM override.
+  string companion_id = 5;
 }
 message ImportRequest {
   Mutation mutation = 1;

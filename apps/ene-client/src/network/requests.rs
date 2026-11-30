@@ -83,7 +83,7 @@ async fn resize(network: &mut Network, scale: f32, live: &Live<'_>) -> Result<()
     let Some(renderer) = &network.renderer else {
         return Ok(());
     };
-    for character in live.installed.keys() {
+    for character in live.installed.using_default_scale() {
         let result = renderer
             .command(Body::Resize {
                 character: character.clone(),

@@ -8,22 +8,38 @@ use crate::{
 };
 use anyhow::Result;
 use bevy::prelude::*;
+use ene_client_core::avatar::PlacementChanges;
 
 pub(super) fn apply_update(
     world: &mut World,
     target: Option<Entity>,
     character: String,
     mut config: Config,
+    placement: PlacementChanges,
 ) -> Result<()> {
     let entity = target.ok_or(anyhow::anyhow!("unknown character"))?;
     let previous = world
         .get::<Character>(entity)
         .ok_or(anyhow::anyhow!("unknown character"))?;
-    let placement = (config.monitor.clone(), config.position);
-    config.monitor = config.monitor.or_else(|| previous.config.monitor.clone());
-    config.position = config.position.or(previous.config.position);
-    apply_add_or_set(world, false, target, character, config)?;
-    if placement.0.is_some() || placement.1.is_some() {
+    if !placement.monitor {
+        config.monitor.clone_from(&previous.config.monitor);
+    }
+    if !placement.position {
+        config.position = previous.config.position;
+    }
+    if config.model == previous.config.model && !matches!(previous.state, AvatarState::Error(_)) {
+        // A layout or scale change shouldn't interrupt a gesture.
+        let mut previous = world
+            .get_mut::<Character>(entity)
+            .ok_or_else(|| anyhow::anyhow!("unknown character"))?;
+        validate_config(&config)?;
+        previous.config.size_percent = config.size_percent;
+        previous.config.monitor = config.monitor;
+        previous.config.position = config.position;
+    } else {
+        apply_add_or_set(world, false, target, character, config)?;
+    }
+    if placement.monitor || placement.position {
         let _recorded = world.try_resource_scope(|world, mut layout: Mut<Layout>| {
             if let Some(avatar) = world.get::<Character>(entity) {
                 layout.rebind(&avatar.id, placement, &avatar.config);

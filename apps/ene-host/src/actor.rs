@@ -218,6 +218,7 @@ impl Actor {
     }
 
     async fn restore(&mut self) -> Result<()> {
+        crate::legacy_companions::restore(&self.db, &self.state).await?;
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         if companions.is_empty()

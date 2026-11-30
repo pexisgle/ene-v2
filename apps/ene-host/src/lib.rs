@@ -11,6 +11,7 @@ mod error;
 mod harness;
 mod journal;
 mod keyring;
+mod legacy_companions;
 mod mcp;
 mod memory;
 mod model;

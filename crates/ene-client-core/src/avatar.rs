@@ -48,6 +48,12 @@ pub struct Request {
     pub command: Command,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacementChanges {
+    pub monitor: bool,
+    pub position: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Add {
@@ -58,11 +64,12 @@ pub enum Command {
         character: String,
         config: CharacterConfig,
     },
-    /// Changes configuration while keeping any omitted monitor or position at
-    /// its current renderer value. `Set` replaces the entire configuration.
+    /// Updates the configuration, preserving local placement fields whose
+    /// bindings did not change. `Set` replaces the entire configuration.
     Update {
         character: String,
         config: CharacterConfig,
+        placement: PlacementChanges,
     },
     Motion {
         character: String,
