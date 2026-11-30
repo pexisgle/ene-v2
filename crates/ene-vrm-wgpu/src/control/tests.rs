@@ -16,6 +16,13 @@ impl Harness {
             .disable::<AssetPlugin>()
             .disable::<bevy::render::RenderPlugin>()
             .disable::<bevy::log::LogPlugin>();
+        // Workspace tests can enable Bevy's native event loop through feature unification.
+        #[cfg(windows)]
+        let plugins = if plugins.contains::<bevy_winit::WinitPlugin>() {
+            plugins.disable::<bevy_winit::WinitPlugin>()
+        } else {
+            plugins
+        };
         let mut app = App::new();
         app.add_plugins(AssetPlugin {
             unapproved_path_mode: bevy::asset::UnapprovedPathMode::Deny,
@@ -25,6 +32,7 @@ impl Harness {
         .init_asset_loader::<bevy::shader::ShaderLoader>()
         .add_plugins(plugins.set(WindowPlugin {
             primary_window: None,
+            exit_condition: bevy::window::ExitCondition::DontExit,
             ..default()
         }))
         .register_asset_loader(bevy::image::ImageLoader::new(
@@ -196,6 +204,8 @@ fn updating_size_keeps_the_last_renderer_placement() {
 #[test]
 fn closed_command_channel_stops_the_renderer() {
     let mut harness = Harness::new();
+    harness.app.update();
+    assert_eq!(harness.app.should_exit(), None);
     drop(harness.input);
     harness.app.update();
     assert_eq!(harness.app.should_exit(), Some(AppExit::Success));
