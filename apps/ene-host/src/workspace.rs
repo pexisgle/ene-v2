@@ -441,6 +441,7 @@ fn save(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::approval::ApprovalCommands as _;
     use ene_rpc::{self as w, event::Payload};
 
     #[tokio::test]
