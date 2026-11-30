@@ -96,9 +96,20 @@ impl Conversations {
         }
     }
 
-    pub(super) fn retain_companions(&mut self, companions: &[w::Companion]) {
-        self.0
-            .retain(|id, _| companions.iter().any(|companion| &companion.id == id));
+    pub(super) fn restore_snapshot(&mut self, snapshot: &w::Snapshot) {
+        self.disconnect();
+        for turn in &snapshot.active_turns {
+            self.0.entry(turn.companion_id.clone()).or_default().reply = Some(Reply {
+                turn: turn.turn_id.clone(),
+                text: turn.partial_text.clone(),
+            });
+        }
+        self.0.retain(|id, _| {
+            snapshot
+                .companions
+                .iter()
+                .any(|companion| &companion.id == id)
+        });
     }
 }
 
@@ -169,6 +180,42 @@ mod tests {
         assert!(state.for_companion("other").running());
         state.disconnect();
         assert!(!state.for_companion("other").running());
+    }
+
+    #[test]
+    fn reconnect_restores_the_reply_and_accepts_subsequent_deltas() {
+        let mut state = Conversations::default();
+        state.apply(turn("ene", "current", w::Outcome::Running));
+        state.apply(delta("ene", "current", "first", false));
+        state.disconnect();
+        assert!(!state.for_companion("ene").running());
+
+        let mut snapshot = w::Snapshot {
+            companions: vec![w::Companion {
+                id: "ene".into(),
+                ..Default::default()
+            }],
+            active_turns: vec![w::ActiveTurn {
+                companion_id: "ene".into(),
+                turn_id: "current".into(),
+                partial_text: "first during disconnect".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.restore_snapshot(&snapshot);
+        assert!(state.for_companion("ene").running());
+        state.apply(delta("ene", "previous", " discarded", false));
+        state.apply(delta("ene", "current", " after reconnect", false));
+        assert_eq!(
+            state.for_companion("ene").partial(),
+            "first during disconnect after reconnect"
+        );
+        assert!(state.for_companion("ene").running());
+
+        snapshot.active_turns.clear();
+        state.restore_snapshot(&snapshot);
+        assert!(!state.for_companion("ene").running());
     }
 
     #[test]

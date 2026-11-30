@@ -278,6 +278,7 @@ impl WorkCommands for Actor {
             work.active = Some(Turn {
                 id: run.id.clone(),
                 cancel: cancel.clone(),
+                partial_text: String::new(),
             });
             work.last_activity = Instant::now();
             work.warned = false;
@@ -602,6 +603,7 @@ mod tests {
                         active: Some(Turn {
                             id: "active".into(),
                             cancel: cancel.clone(),
+                            partial_text: String::new(),
                         }),
                         revision: 1,
                         last_activity: Instant::now(),

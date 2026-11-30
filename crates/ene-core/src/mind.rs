@@ -153,6 +153,12 @@ pub struct Prompt<'a> {
     pub input: &'a str,
 }
 
+impl Message {
+    pub fn prompt_tokens(&self) -> usize {
+        self.text.chars().count() + 16
+    }
+}
+
 impl<'a> Prompt<'a> {
     fn fixed_tokens(&self) -> usize {
         self.system.chars().count()
@@ -168,7 +174,7 @@ impl<'a> Prompt<'a> {
             + self
                 .history
                 .iter()
-                .map(|message| message.text.chars().count() + 16)
+                .map(Message::prompt_tokens)
                 .sum::<usize>()
     }
 
@@ -179,7 +185,7 @@ impl<'a> Prompt<'a> {
         let mut offset = self.history.len();
         for index in (0..self.history.len()).rev() {
             let message = &self.history[index];
-            total += message.text.chars().count() + 16;
+            total += message.prompt_tokens();
             if total > budget {
                 break;
             }

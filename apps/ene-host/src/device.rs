@@ -1,4 +1,3 @@
-use crate::approval::ApprovalCommands as _;
 use crate::plugins::ToolObservation as _;
 use crate::voice::VoiceCommands as _;
 
@@ -8,7 +7,7 @@ pub(crate) mod perception;
 
 use crate::{
     actor::{Actor, Host, id},
-    approval::Operation,
+    approval::{Authorization, Operation},
     error::{conflict, denied, invalid, missing},
     store,
 };
@@ -18,7 +17,10 @@ use ene_domain::{ClientId, CompanionId};
 use ene_rpc::{self as w, event::Payload};
 use serde_json::{Map, Value};
 use std::time::Duration;
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{broadcast, oneshot},
+    time::Instant,
+};
 
 pub(crate) struct CaptureReceipt {
     run: String,
@@ -30,6 +32,7 @@ pub(crate) struct Dispatch {
     pub operation: w::DeviceOperation,
     deadline: Instant,
     claimed: bool,
+    authorization_revision: u64,
     cancel: tokio_util::sync::CancellationToken,
     reply: oneshot::Sender<w::DeviceResult>,
 }
@@ -39,6 +42,14 @@ pub(crate) trait DeviceCommands {
     async fn activate(&mut self, request: w::ActivationRequest) -> Result<w::Activation>;
     fn active(&self, device: &str, generation: u64) -> Result<&w::Activation>;
     fn require_device(&self, device: &str, generation: u64) -> Result<()>;
+    fn subscribe_operations(
+        &mut self,
+        device: String,
+        generation: u64,
+    ) -> Result<(
+        Vec<w::DeviceOperation>,
+        broadcast::Receiver<w::DeviceOperation>,
+    )>;
     fn prepare_device(
         &self,
         companion: &str,
@@ -49,7 +60,7 @@ pub(crate) trait DeviceCommands {
         &mut self,
         operation: &Operation,
         action: &Action,
-        digest: &str,
+        authorization: &Authorization,
     ) -> Result<oneshot::Receiver<w::DeviceResult>>;
     fn claim_device(&mut self, request: w::DeviceClaim) -> Result<w::DeviceOperation>;
     fn complete_device(&mut self, result: w::DeviceResult) -> Result<w::Empty>;
@@ -57,6 +68,39 @@ pub(crate) trait DeviceCommands {
 }
 
 impl DeviceCommands for Actor {
+    fn subscribe_operations(
+        &mut self,
+        device: String,
+        generation: u64,
+    ) -> Result<(
+        Vec<w::DeviceOperation>,
+        broadcast::Receiver<w::DeviceOperation>,
+    )> {
+        self.require_device(&device, generation)?;
+        let pending = self
+            .device_ops
+            .values()
+            .filter(|dispatch| {
+                let operation = &dispatch.operation;
+                operation.device_id == device
+                    && (generation == 0 || operation.generation == generation)
+                    && operation.capability != "desktop.input"
+                    && dispatch.authorization_revision == self.authorization_revision
+                    && !dispatch.claimed
+                    && !dispatch.cancel.is_cancelled()
+                    && dispatch.deadline > Instant::now()
+                    && !dispatch.reply.is_closed()
+            })
+            .map(|dispatch| dispatch.operation.clone())
+            .collect();
+        let receiver = self
+            .operations
+            .entry((device, generation))
+            .or_insert_with(|| broadcast::channel(64).0)
+            .subscribe();
+        Ok((pending, receiver))
+    }
+
     async fn register_device(&mut self, request: w::DeviceChange) -> Result<w::Device> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("register_device", &request))?;
@@ -222,20 +266,20 @@ impl DeviceCommands for Actor {
         &mut self,
         operation: &Operation,
         action: &Action,
-        digest: &str,
+        authorization: &Authorization,
     ) -> Result<oneshot::Receiver<w::DeviceResult>> {
-        self.check_operation(&operation.companion, &operation.run, action)?;
-        action.verify(digest)?;
+        authorization.verify(self, operation, action)?;
         let candidate = self.prepare_device(
             &operation.companion,
             &action.target().operation,
             action.arguments().clone(),
         )?;
-        candidate.verify(digest)?;
+        candidate.verify(&authorization.digest)?;
         let Some((device, generation)) = &action.target().device else {
             return Err(invalid("device binding required"));
         };
-        if action.target().operation == "desktop.input" {
+        let interactive = action.target().operation == "desktop.input";
+        if interactive {
             if operation.run.is_empty()
                 || self.device_ops.values().any(|pending| {
                     pending.operation.device_id == *device
@@ -256,7 +300,6 @@ impl DeviceCommands for Actor {
             {
                 return Err(conflict("capture a fresh screenshot for this work run"));
             }
-            self.device_frames.remove(generation);
         }
         let cancel = operation.cancel.clone();
         let operation = w::DeviceOperation {
@@ -270,25 +313,30 @@ impl DeviceCommands for Actor {
             ..Default::default()
         };
         let (reply, receive) = oneshot::channel();
+        // Generation zero subscribes to all current activations of this device.
+        let mut delivered = false;
+        for key in [(device.clone(), *generation), (device.clone(), 0)] {
+            if let Some(sender) = self.operations.get(&key) {
+                delivered |= sender.send(operation.clone()).is_ok();
+            }
+        }
+        if interactive {
+            if !delivered {
+                return Err(conflict("the active device is not connected"));
+            }
+            self.device_frames.remove(generation);
+        }
         self.device_ops.insert(
             operation.id.clone(),
             Dispatch {
                 operation: operation.clone(),
                 deadline: Instant::now() + Duration::from_secs(180),
                 claimed: false,
+                authorization_revision: authorization.revision,
                 cancel,
                 reply,
             },
         );
-        if self.operations.send(operation.clone()).is_err()
-            && operation.capability == "desktop.input"
-        {
-            // Interactive input is bound to a fresh screen frame, so a
-            // disconnected device cannot run it later. Every other capability
-            // stays queued for the reconnect replay until the deadline.
-            self.device_ops.remove(&operation.id);
-            return Err(conflict("the active device is not connected"));
-        }
         Ok(receive)
     }
 
@@ -304,6 +352,7 @@ impl DeviceCommands for Actor {
             return Err(denied("operation belongs to a different activation"));
         }
         if dispatch.claimed
+            || dispatch.authorization_revision != self.authorization_revision
             || dispatch.deadline <= Instant::now()
             || dispatch.reply.is_closed()
             || dispatch.cancel.is_cancelled()
@@ -374,10 +423,14 @@ impl DeviceCommands for Actor {
     }
 
     fn expire_dispatches(&mut self) {
+        self.operations
+            .retain(|_, sender| sender.receiver_count() != 0);
         self.device_frames
             .retain(|_, frame| frame.expires > Instant::now());
         self.device_ops.retain(|_, dispatch| {
             dispatch.deadline > Instant::now()
+                && (dispatch.claimed
+                    || dispatch.authorization_revision == self.authorization_revision)
                 && !dispatch.reply.is_closed()
                 && !dispatch.cancel.is_cancelled()
         });
@@ -390,7 +443,7 @@ impl Host {
         operation: &Operation,
         action: Action,
     ) -> Result<w::DeviceResult> {
-        let digest = self.authorize(operation, action.clone()).await?;
+        let authorization = self.authorize(operation, action.clone()).await?;
         let tool = action.target().operation.clone();
         self.observe_tool(operation, &tool, None).await;
         let result = async {
@@ -407,7 +460,7 @@ impl Host {
                         if operation.cancel.is_cancelled() {
                             return Err(denied("operation cancelled"));
                         }
-                        actor.dispatch(&operation, &action, &digest)
+                        actor.dispatch(&operation, &action, &authorization)
                     })
                 })
                 .await?;
@@ -442,6 +495,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::configuration::ConfigurationCommands as _;
     use serde_json::json;
 
     fn mutation(key: &str) -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mutation>> {
@@ -472,7 +526,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         std::fs::create_dir_all(root.path().join("conversations"))?;
         let (host, running) = Actor::start(root.path().to_owned()).await?;
-        let (generation, answer) = host
+        let (generation, operation, action) = host
             .call(|actor| {
                 Box::pin(async move {
                     actor
@@ -513,35 +567,42 @@ mod tests {
                             ..Default::default()
                         })
                         .await?;
+                    actor
+                        .put_rule(w::RuleChange {
+                            mutation: mutation("allow-read"),
+                            rule: Some(w::Rule {
+                                operation: "work.read".into(),
+                                allow: true,
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        })
+                        .await?;
                     let (operation, action) = action(actor)?;
-                    let digest = action.digest()?;
+                    Ok((active.generation, operation, action))
+                })
+            })
+            .await?;
+        let authorization = host.authorize(&operation, action.clone()).await?;
+        let (answer, pending) = host
+            .call(move |actor| {
+                Box::pin(async move {
                     let different = actor.prepare_device(
                         "ene",
                         "work.read",
                         Map::from_iter([("path".into(), json!("other.txt"))]),
                     )?;
-                    assert!(actor.dispatch(&operation, &different, &digest).is_err());
+                    assert!(
+                        actor
+                            .dispatch(&operation, &different, &authorization)
+                            .is_err()
+                    );
                     assert!(actor.device_ops.is_empty());
-                    // No `Operations` stream is connected, so nothing hears the
-                    // broadcast; the dispatch must stay queued instead of failing.
-                    let answer = actor.dispatch(&operation, &action, &digest)?;
-                    assert_eq!(actor.device_ops.len(), 1);
-                    Ok((active.generation, answer))
-                })
-            })
-            .await?;
-        // The device reconnects and `ClientService/Operations` replays what is
-        // still pending for it.
-        let pending = host
-            .call(move |actor| {
-                Box::pin(async move {
-                    actor.require_device("test-device", generation)?;
-                    Ok(actor
-                        .device_ops
-                        .values()
-                        .filter(|pending| pending.operation.device_id == "test-device")
-                        .map(|pending| pending.operation.clone())
-                        .collect::<Vec<_>>())
+                    let answer = actor.dispatch(&operation, &action, &authorization)?;
+                    let (pending, _) =
+                        actor.subscribe_operations("test-device".into(), generation)?;
+                    Ok((answer, pending))
                 })
             })
             .await?;
@@ -549,32 +610,25 @@ mod tests {
         assert_eq!(pending[0].capability, "work.read");
         assert_eq!(pending[0].generation, generation);
         let operation_id = pending[0].id.clone();
-        let claim = host
-            .call(move |actor| {
-                Box::pin(async move {
-                    let request = w::DeviceClaim {
-                        device_id: "test-device".into(),
-                        generation,
-                        operation_id,
-                        ..Default::default()
-                    };
-                    let wrong_generation = w::DeviceClaim {
-                        generation: generation + 1,
-                        ..request.clone()
-                    };
-                    assert!(actor.claim_device(wrong_generation).is_err());
-                    let claimed = actor.claim_device(request.clone())?;
-                    assert!(actor.claim_device(request).is_err());
-                    Ok(claimed)
-                })
-            })
-            .await?;
         host.call(move |actor| {
             Box::pin(async move {
+                let request = w::DeviceClaim {
+                    device_id: "test-device".into(),
+                    generation,
+                    operation_id,
+                    ..Default::default()
+                };
+                let wrong_generation = w::DeviceClaim {
+                    generation: generation + 1,
+                    ..request.clone()
+                };
+                assert!(actor.claim_device(wrong_generation).is_err());
+                let claimed = actor.claim_device(request.clone())?;
+                assert!(actor.claim_device(request).is_err());
                 actor.complete_device(w::DeviceResult {
                     device_id: "test-device".into(),
                     generation,
-                    operation_id: claim.id,
+                    operation_id: claimed.id,
                     outcome: w::Outcome::Completed.into(),
                     result_json: "{\"text\":\"notes\"}".into(),
                     ..Default::default()
@@ -585,74 +639,6 @@ mod tests {
         let result = answer.await?;
         assert_eq!(result.outcome, w::Outcome::Completed);
         assert_eq!(result.result_json, "{\"text\":\"notes\"}");
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn interactive_input_fails_when_the_device_is_disconnected() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        std::fs::create_dir_all(root.path().join("conversations"))?;
-        let (host, running) = Actor::start(root.path().to_owned()).await?;
-        let refused = host
-            .call(|actor| {
-                Box::pin(async move {
-                    actor
-                        .register_device(w::DeviceChange {
-                            mutation: mutation("device"),
-                            device: Some(w::Device {
-                                id: "test-display".into(),
-                                capabilities: vec![w::Capability {
-                                    name: "desktop.input".into(),
-                                    schema_json: json!({"type":"object"}).to_string(),
-                                    ..Default::default()
-                                }],
-                                ..Default::default()
-                            })
-                            .into(),
-                            ..Default::default()
-                        })
-                        .await?;
-                    grants::set(
-                        actor,
-                        w::DeviceCapabilityChange {
-                            device_id: "test-display".into(),
-                            names: vec!["desktop.input".into()],
-                            mutation: mutation("grant"),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    actor
-                        .activate(w::ActivationRequest {
-                            companion_id: "ene".into(),
-                            mutation: mutation("activate"),
-                            device_id: "test-display".into(),
-                            ..Default::default()
-                        })
-                        .await?;
-                    let action = actor.prepare_device(
-                        "ene",
-                        "desktop.input",
-                        Map::from_iter([("action".into(), json!("click"))]),
-                    )?;
-                    let operation = Operation {
-                        companion: "ene".into(),
-                        run: String::new(),
-                        brief: String::new(),
-                        cancel: actor.host.shutdown.child_token(),
-                    };
-                    let digest = action.digest()?;
-                    // Interactive input is bound to a fresh frame, so it fails
-                    // rather than waiting for a device that is not connected.
-                    let refused = actor.dispatch(&operation, &action, &digest).is_err();
-                    assert!(actor.device_ops.is_empty());
-                    Ok(refused)
-                })
-            })
-            .await?;
-        assert!(refused);
         host.shutdown.cancel();
         running.await?;
         Ok(())

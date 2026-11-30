@@ -27,6 +27,7 @@ message Snapshot {
   repeated Activation activations = 6;
   repeated WorkSession work = 7;
   string host_version = 8;
+  repeated ActiveTurn active_turns = 9;
 }
 message SubscribeRequest {
   Cursor after = 1;
@@ -231,6 +232,11 @@ message TurnState {
   string companion_id = 1;
   string turn_id = 2;
   Outcome outcome = 3;
+}
+message ActiveTurn {
+  string companion_id = 1;
+  string turn_id = 2;
+  string partial_text = 3;
 }
 enum Outcome {
   OUTCOME_UNSPECIFIED = 0;

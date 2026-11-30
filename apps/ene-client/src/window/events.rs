@@ -150,7 +150,7 @@ fn apply_event(this: &mut Window, event: w::Event) {
     this.cursor = Some(cursor);
     match event.payload {
         Some(Payload::Snapshot(snapshot)) => {
-            this.conversations.retain_companions(&snapshot.companions);
+            this.conversations.restore_snapshot(&snapshot);
             this.snapshot = *snapshot;
             if !this
                 .snapshot

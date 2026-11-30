@@ -1,4 +1,3 @@
-use crate::approval::ApprovalCommands as _;
 use crate::plugins::ToolObservation as _;
 
 use crate::{
@@ -213,19 +212,12 @@ impl Workspace {
             },
             arguments,
         )?;
-        let digest = host.authorize(operation, action.clone()).await?;
-        let companion = operation.companion.clone();
-        let run = operation.run.clone();
-        host.call(move |actor| {
-            Box::pin(async move {
-                actor.check_operation(&companion, &run, &action)?;
-                action.verify(&digest)
-            })
-        })
-        .await?;
+        let authorization = host.authorize(operation, action.clone()).await?;
         let tool = format!("work.{name}");
         host.observe_tool(operation, &tool, None).await;
         let result = async {
+            host.verify_authorization(operation.clone(), action, authorization)
+                .await?;
             let cancel = &operation.cancel;
             if let Some(argv) = argv {
                 let (program, args) = argv.split_first().context("workspace task is empty")?;

@@ -271,10 +271,7 @@ impl ConfigurationCommands for Actor {
         }
         drop(db);
         let saved = save(&self.db, "policy", key, "owner", &hash, value).await?;
-        if !self.approvals.is_empty() {
-            self.approvals.clear();
-            self.announce_snapshot().await?;
-        }
+        self.authorization_changed().await?;
         Ok(saved)
     }
 
@@ -316,10 +313,7 @@ impl ConfigurationCommands for Actor {
         drop(db);
         let rule_id = value.digest.clone();
         let saved = save(&self.db, "rule", key, &rule_id, &hash, value).await?;
-        if !self.approvals.is_empty() {
-            self.approvals.clear();
-            self.announce_snapshot().await?;
-        }
+        self.authorization_changed().await?;
         Ok(saved)
     }
 
@@ -428,8 +422,18 @@ impl ConfigurationCommands for Actor {
         if let Some(path) = plugin_path {
             crate::plugins::retire(&self.state, &path).await;
         }
-        if kind == "connection" {
-            self.models.mcp.evict(&request.id).await;
+        match kind {
+            "connection" => self.models.mcp.evict(&request.id).await,
+            "rule" => self.authorization_changed().await?,
+            "character" => self.announce_snapshot().await?,
+            "companion" => {
+                self.stop_speech(&request.id);
+                crate::character::reactions::cancel_character_event(self, &request.id);
+                self.activations.remove(request.id.as_str());
+                self.observations.remove(&request.id);
+                self.announce_snapshot().await?;
+            }
+            _ => {}
         }
         if let Some(slot) = retired {
             let models = self.models.clone();
@@ -438,15 +442,6 @@ impl ConfigurationCommands for Actor {
                     tracing::warn!("retired credential could not be removed from keychain");
                 }
             });
-        }
-        if kind == "companion" {
-            self.stop_speech(&request.id);
-            crate::character::reactions::cancel_character_event(self, &request.id);
-            self.activations.remove(request.id.as_str());
-            self.observations.remove(&request.id);
-        }
-        if matches!(kind, "character" | "companion") {
-            self.announce_snapshot().await?;
         }
         Ok(response)
     }

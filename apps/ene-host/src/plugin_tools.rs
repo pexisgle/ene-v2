@@ -127,11 +127,13 @@ impl PluginTool {
         )?;
         host.observe_tool(operation, &self.definition.name, None)
             .await;
-        let digest = host.authorize(operation, action.clone()).await?;
-        action.verify(&digest)?;
+        let authorization = host.authorize(operation, action.clone()).await?;
         let plugin = self.plugin.clone();
+        let candidate = action.clone();
+        let scope = operation.clone();
         host.call(move |actor| {
             Box::pin(async move {
+                authorization.verify(actor, &scope, &candidate)?;
                 let mut db = actor.db.acquire().await?;
                 let current: Option<Plugin> = store::get(&mut db, "plugin", &plugin.id).await?;
                 if !current.is_some_and(|current| {

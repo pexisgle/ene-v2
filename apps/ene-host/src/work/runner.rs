@@ -1,4 +1,3 @@
-use crate::approval::ApprovalCommands as _;
 use crate::memory::MemoryCommands as _;
 use crate::plugins::ToolObservation as _;
 use crate::skills::SkillCommands as _;
@@ -408,22 +407,20 @@ async fn call_external(
         },
         args,
     )?;
-    if context.uncertain.lock().contains(&action.digest()?) {
+    let digest = action.digest()?;
+    if context.uncertain.lock().contains(&digest) {
         return Err(unknown_effect());
     }
     host.observe_tool(operation, &tool.spec.name, None).await;
-    let digest = host.authorize(operation, action.clone()).await?;
+    let authorization = host.authorize(operation, action.clone()).await?;
     let id = tool.peer.connection.id.clone();
     let expected = tool.peer.connection.revision;
     let name = tool.spec.name.clone();
     let candidate = action.clone();
-    let digest_for_check = digest.clone();
-    let companion = operation.companion.clone();
-    let run = operation.run.clone();
+    let scope = operation.clone();
     host.call(move |actor| {
         Box::pin(async move {
-            actor.check_operation(&companion, &run, &candidate)?;
-            candidate.verify(&digest_for_check)?;
+            authorization.verify(actor, &scope, &candidate)?;
             let connection = actor.connection(&id).await?;
             if connection.revision != expected
                 || !connection.enabled
@@ -435,7 +432,6 @@ async fn call_external(
         })
     })
     .await?;
-    action.verify(&digest)?;
     let params = rmcp::model::CallToolRequestParams::new(tool.spec.name.clone())
         .with_arguments(action.arguments().clone());
     let result = tokio::select! {

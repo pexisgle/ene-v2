@@ -96,6 +96,7 @@ impl Host {
 pub(crate) struct Turn {
     pub id: String,
     pub cancel: CancellationToken,
+    pub partial_text: String,
 }
 
 pub(crate) struct Actor {
@@ -110,6 +111,7 @@ pub(crate) struct Actor {
     pub groups: HashMap<String, Option<String>>,
     pub work: HashMap<String, crate::work::Work>,
     pub approvals: BTreeMap<String, crate::approval::Pending>,
+    pub authorization_revision: u64,
     pub reflecting: HashMap<String, u64>,
     pub reports: VecDeque<(String, String)>,
     /// Notices a client must see but that must not force a dialogue turn. They
@@ -126,7 +128,7 @@ pub(crate) struct Actor {
     pub speech_floor: Option<(String, String)>,
     pub devices: HashMap<ClientId, w::Device>,
     pub device_ops: HashMap<String, crate::device::Dispatch>,
-    pub operations: broadcast::Sender<w::DeviceOperation>,
+    pub operations: HashMap<(String, u64), broadcast::Sender<w::DeviceOperation>>,
     pub observations: HashMap<String, crate::device::perception::Observation>,
     pub eye_generation: u64,
     pub device_grants: Vec<String>,
@@ -165,6 +167,7 @@ impl Actor {
             groups: HashMap::new(),
             work: HashMap::new(),
             approvals: BTreeMap::new(),
+            authorization_revision: 0,
             reflecting: HashMap::new(),
             reports: VecDeque::new(),
             notices: HashMap::new(),
@@ -181,7 +184,7 @@ impl Actor {
             devices: HashMap::new(),
             device_ops: HashMap::new(),
             device_frames: HashMap::new(),
-            operations: broadcast::channel(64).0,
+            operations: HashMap::new(),
             observations: HashMap::new(),
             eye_generation: 0,
             managed_device: std::env::var("ENE_HOST_LOCAL_DEVICE_ID")
@@ -427,8 +430,18 @@ impl Actor {
             activations: self.activations.values().cloned().collect(),
             work: store::list(&mut db, "work").await?,
             host_version: env!("CARGO_PKG_VERSION").into(),
+            active_turns: self.active_turns(),
             ..Default::default()
         })
+    }
+
+    pub(crate) async fn authorization_changed(&mut self) -> Result<()> {
+        self.authorization_revision += 1;
+        if !self.approvals.is_empty() {
+            self.approvals.clear();
+            self.announce_snapshot().await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn announce_snapshot(&mut self) -> Result<()> {

@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Pending {
     pub card: w::Approval,
     action: Action,
-    policy_revision: i64,
-    response: oneshot::Sender<bool>,
+    revision: u64,
+    response: oneshot::Sender<Option<u64>>,
 }
 
 #[derive(Clone)]
@@ -37,16 +37,49 @@ pub(crate) struct Operation {
     pub cancel: CancellationToken,
 }
 
+pub(crate) struct Authorization {
+    pub(crate) digest: String,
+    companion: String,
+    run: String,
+    pub(crate) revision: u64,
+}
+
+impl Authorization {
+    pub(crate) fn verify(
+        &self,
+        actor: &Actor,
+        operation: &Operation,
+        action: &Action,
+    ) -> Result<()> {
+        if self.revision != actor.authorization_revision {
+            return Err(conflict("policy changed before execution"));
+        }
+        if operation.cancel.is_cancelled()
+            || self.companion != operation.companion
+            || self.run != operation.run
+        {
+            return Err(denied("operation is no longer authorized"));
+        }
+        actor.check_operation(&operation.companion, &operation.run, action)?;
+        action.verify(&self.digest)
+    }
+}
+
 struct AssessmentInput {
     stage: Gate,
     models: Models,
     policy: w::Policy,
     rules: Vec<w::Rule>,
     assessment: Option<(w::ModelSelection, w::Connection)>,
+    revision: u64,
 }
 
 impl Host {
-    pub(crate) async fn authorize(&self, operation: &Operation, action: Action) -> Result<String> {
+    pub(crate) async fn authorize(
+        &self,
+        operation: &Operation,
+        action: Action,
+    ) -> Result<Authorization> {
         let digest = action.digest()?;
         let candidate = action.clone();
         let companion = operation.companion.clone();
@@ -69,59 +102,59 @@ impl Host {
 
         let operation_for_stage = operation.clone();
         let candidate = action.clone();
-        let policy_revision = input.policy.revision;
+        let previous = input.revision;
         let (response, revision) = self
             .call(move |actor| {
                 Box::pin(async move {
                     actor
-                        .approval_stage(operation_for_stage, candidate, policy_revision, judged)
+                        .approval_stage(operation_for_stage, candidate, previous, judged)
                         .await
                 })
             })
             .await?;
-        if let Some(response) = response {
+        let revision = if let Some(response) = response {
             let approved = tokio::select! {
                 () = operation.cancel.cancelled() => return Err(denied("operation cancelled")),
-                approved = response => approved.unwrap_or(false),
+                approved = response => approved.ok().flatten(),
             };
-            if !approved {
-                return Err(denied("operation refused"));
-            }
-        }
+            approved.ok_or_else(|| denied("operation refused"))?
+        } else {
+            revision
+        };
         if operation.cancel.is_cancelled() {
             return Err(denied("operation cancelled"));
         }
-        let candidate = action.clone();
-        let companion = operation.companion.clone();
-        let run = operation.run.clone();
-        let authorized = digest.clone();
-        self.call(move |actor| {
-            Box::pin(async move {
-                actor.check_operation(&companion, &run, &candidate)?;
-                candidate.verify(&authorized)?;
-                let settings = actor.settings().await?;
-                let policy = settings.policy.into_option().unwrap_or_default();
-                if policy.revision != revision
-                    || evaluate(&candidate, &policy, &settings.rules)? == Gate::Deny
-                {
-                    return Err(conflict("policy changed before execution"));
-                }
-                Ok(())
-            })
+        Ok(Authorization {
+            digest,
+            companion: operation.companion.clone(),
+            run: operation.run.clone(),
+            revision,
         })
-        .await?;
-        Ok(digest)
+    }
+
+    pub(crate) async fn verify_authorization(
+        &self,
+        operation: Operation,
+        action: Action,
+        authorization: Authorization,
+    ) -> Result<()> {
+        self.call(move |actor| {
+            Box::pin(async move { authorization.verify(actor, &operation, &action) })
+        })
+        .await
     }
 }
+
+type ApprovalResponse = oneshot::Receiver<Option<u64>>;
 
 pub(crate) trait ApprovalCommands {
     async fn approval_stage(
         &mut self,
         operation: Operation,
         action: Action,
-        previous: i64,
+        previous: u64,
         assessed: bool,
-    ) -> Result<(Option<oneshot::Receiver<bool>>, i64)>;
+    ) -> Result<(Option<ApprovalResponse>, u64)>;
     async fn answer(&mut self, request: w::ApprovalAnswer) -> Result<w::Empty>;
     async fn answer_from(
         &mut self,
@@ -154,6 +187,7 @@ async fn gate_input(
         policy,
         rules,
         assessment,
+        revision: actor.authorization_revision,
     })
 }
 
@@ -192,9 +226,9 @@ impl ApprovalCommands for Actor {
         &mut self,
         operation: Operation,
         action: Action,
-        previous: i64,
+        previous: u64,
         assessed: bool,
-    ) -> Result<(Option<oneshot::Receiver<bool>>, i64)> {
+    ) -> Result<(Option<ApprovalResponse>, u64)> {
         let Operation {
             companion,
             run,
@@ -209,6 +243,7 @@ impl ApprovalCommands for Actor {
         let settings = self.settings().await?;
         let policy = settings.policy.into_option().unwrap_or_default();
         let stage = evaluate(&action, &policy, &settings.rules)?;
+        let revision = self.authorization_revision;
         let name = &action.target().operation;
         let mut db = self.db.acquire().await?;
         match stage {
@@ -218,11 +253,11 @@ impl ApprovalCommands for Actor {
             }
             Gate::Allow => {
                 store::audit(&mut db, name, "allowed", "mechanical").await?;
-                Ok((None, policy.revision))
+                Ok((None, revision))
             }
-            Gate::Assess if assessed && previous == policy.revision => {
+            Gate::Assess if assessed && previous == revision => {
                 store::audit(&mut db, name, "allowed", "assessment").await?;
-                Ok((None, policy.revision))
+                Ok((None, revision))
             }
             Gate::Card | Gate::Assess => {
                 let card = w::Approval {
@@ -250,7 +285,7 @@ impl ApprovalCommands for Actor {
                     Pending {
                         card: card.clone(),
                         action,
-                        policy_revision: policy.revision,
+                        revision,
                         response,
                     },
                 );
@@ -259,7 +294,7 @@ impl ApprovalCommands for Actor {
                     format!("[Approval pending] {}", card.operation),
                 );
                 self.emit(Payload::Approval(Box::new(card)));
-                Ok((Some(receive), policy.revision))
+                Ok((Some(receive), revision))
             }
         }
     }
@@ -299,7 +334,7 @@ impl ApprovalCommands for Actor {
             .await?
             .unwrap_or_default();
         let rules = store::list(&mut tx, "rule").await?;
-        if policy.revision != pending.policy_revision
+        if self.authorization_revision != pending.revision
             || evaluate(&pending.action, &policy, &rules)? == Gate::Deny
         {
             return Err(conflict("policy changed while approval was pending"));
@@ -315,6 +350,7 @@ impl ApprovalCommands for Actor {
             return Err(denied("this operation requires confirmation every time"));
         }
         let allow = choice != Choice::Deny;
+        let mut rule_added = false;
         if choice == Choice::AlwaysAllow {
             let rule = w::Rule {
                 digest: pending.action.rule_digest()?,
@@ -329,6 +365,7 @@ impl ApprovalCommands for Actor {
                 .is_none()
             {
                 store::put(&mut tx, "rule", &rule.digest, 0, &rule).await?;
+                rule_added = true;
             }
         }
         store::audit(
@@ -341,8 +378,16 @@ impl ApprovalCommands for Actor {
         let response = w::Empty::default();
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
+        if rule_added {
+            self.authorization_revision += 1;
+        }
         if let Some(pending) = self.approvals.remove(&request.id) {
-            let _closed = pending.response.send(allow);
+            let _closed = pending
+                .response
+                .send(allow.then_some(self.authorization_revision));
+        }
+        if rule_added {
+            self.approvals.clear();
         }
         self.announce_snapshot().await?;
         Ok(response)

@@ -2825,6 +2825,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "percent-encoding",
  "pin-project",
  "rustls",
@@ -2837,6 +2838,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
+ "tower-http",
  "tracing",
  "wasm-bindgen-futures",
 ]
@@ -3943,6 +3945,7 @@ dependencies = [
  "ene-rpc",
  "ene-vrm-wgpu",
  "enigo",
+ "futures-util",
  "globset",
  "gpui-kit",
  "hex",
@@ -12144,10 +12147,12 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
 ]
 

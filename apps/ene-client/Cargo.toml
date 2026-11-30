@@ -48,6 +48,10 @@ uuid.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+connectrpc = { workspace = true, features = ["server"] }
+futures-util.workspace = true
+
 [build-dependencies]
 embed-resource = "3"
 

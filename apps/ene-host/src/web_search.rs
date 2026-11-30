@@ -1,4 +1,3 @@
-use crate::approval::ApprovalCommands as _;
 use crate::plugins::ToolObservation as _;
 
 use crate::{
@@ -105,7 +104,7 @@ pub(crate) async fn invoke(
             ("limit".into(), json!(limit)),
         ]),
     )?;
-    let digest = host.authorize(operation, action.clone()).await?;
+    let authorization = host.authorize(operation, action.clone()).await?;
     host.observe_tool(operation, "web_search", None).await;
     let result = async {
         let models = host
@@ -129,8 +128,7 @@ pub(crate) async fn invoke(
         let scope = operation.clone();
         host.call(move |actor| {
             Box::pin(async move {
-                actor.check_operation(&scope.companion, &scope.run, &action)?;
-                action.verify(&digest)?;
+                authorization.verify(actor, &scope, &action)?;
                 if actor.connection(&admitted.id).await? != admitted || scope.cancel.is_cancelled() {
                     return Err(conflict("search connection changed"));
                 }

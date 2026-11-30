@@ -297,23 +297,11 @@ impl w::ClientService for Api {
         request: ServiceRequest<'_, w::AudioSubscription>,
     ) -> ServiceResult<ServiceStream<w::DeviceOperation>> {
         let request = request.to_owned_message();
-        let generation = request.generation;
-        let device_id = request.device_id.clone();
         let host = self.0.clone();
         let (pending, mut rx) = host
             .call(move |actor| {
                 Box::pin(async move {
-                    actor.require_device(&request.device_id, generation)?;
-                    let pending = actor
-                        .device_ops
-                        .values()
-                        .filter(|op| {
-                            op.operation.device_id == request.device_id
-                                && (generation == 0 || op.operation.generation == generation)
-                        })
-                        .map(|op| op.operation.clone())
-                        .collect::<Vec<_>>();
-                    Ok((pending, actor.operations.subscribe()))
+                    actor.subscribe_operations(request.device_id, request.generation)
                 })
             })
             .await
@@ -321,9 +309,7 @@ impl w::ClientService for Api {
         let stream: ServiceStream<w::DeviceOperation> = Box::pin(async_stream::try_stream! {
             for value in pending { yield value; }
             while let Some(value) = receive(&host, &mut rx).await? {
-                if value.device_id == device_id && (generation == 0 || value.generation == generation) {
-                    yield value;
-                }
+                yield value;
             }
         });
         Response::ok(stream)

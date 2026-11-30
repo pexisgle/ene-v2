@@ -169,13 +169,13 @@ async fn observe_reply(
                     {
                         return Ok((false, None));
                     }
-                    actor.emit(Payload::Delta(Box::new(w::TextDelta {
+                    actor.emit_delta(w::TextDelta {
                         companion_id: dialogue.companion.clone(),
                         turn_id: dialogue.turn.clone(),
                         text: delta,
                         reset: cleared,
                         ..Default::default()
-                    })));
+                    });
                     let queue = if request_speech {
                         actor.speech_queue(&dialogue.companion).await?
                     } else {

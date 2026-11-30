@@ -432,6 +432,7 @@ async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
         actor.turns.insert("busy".into(), crate::actor::Turn {
             id: "dialogue".into(),
             cancel: actor.host.shutdown.child_token(),
+            partial_text: String::new(),
         });
         for index in 0..33 {
             let id = format!("schedule-{index}");
@@ -504,6 +505,44 @@ async fn subscribe_with_recent_cursor_replays_delta_events() -> Result<()> {
         })
     })
     .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| Box::pin(async {
+        let (_, mut first) = actor.subscribe_since(None).await?;
+        actor.turns.insert("ene".into(), crate::actor::Turn {
+            id: "reply".into(), cancel: actor.host.shutdown.child_token(), partial_text: String::new(),
+        });
+        let delta = |turn_id: &str, text: &str, reset| w::TextDelta {
+            companion_id: "ene".into(), turn_id: turn_id.into(), text: text.into(), reset, ..Default::default()
+        };
+        actor.emit_delta(delta("reply", "first", false));
+        assert!(matches!(first.try_recv()?.payload, Some(Payload::Delta(delta)) if delta.text == "first"));
+        drop(first);
+        actor.emit_delta(delta("reply", " ignored reset text", true));
+        actor.emit_delta(delta("old", "ignored stale reply", false));
+        actor.emit_delta(delta("reply", "while offline", false));
+
+        let (initial, mut reconnected) = actor.subscribe_since(None).await?;
+        let [event] = initial.as_slice() else { anyhow::bail!("expected an initial snapshot") };
+        let Some(Payload::Snapshot(snapshot)) = &event.payload else { anyhow::bail!("expected an initial snapshot") };
+        assert_eq!(snapshot.active_turns, [w::ActiveTurn {
+            companion_id: "ene".into(), turn_id: "reply".into(), partial_text: "while offline".into(), ..Default::default()
+        }]);
+        actor.emit_delta(delta("reply", " after reconnect", false));
+        let update = reconnected.try_recv()?;
+        assert_eq!(update.cursor.sequence, event.cursor.sequence + 1);
+        assert!(matches!(update.payload, Some(Payload::Delta(delta)) if delta.turn_id == "reply" && delta.text == " after reconnect"));
+        actor.cancel_turn("ene").await;
+        assert_eq!(actor.snapshot().await?.active_turns, []);
+        Ok(())
+    })).await?;
     host.shutdown.cancel();
     running.await?;
     Ok(())

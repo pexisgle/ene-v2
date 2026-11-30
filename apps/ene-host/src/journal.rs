@@ -81,9 +81,8 @@ impl Journal {
         }
         drop(reader);
         journal.restore_summary().await?;
-        let start = journal.index.summary_through as usize;
         journal.entries = journal
-            .read_disk(start.saturating_sub(RECENT_PAGE)..journal.len())
+            .read_disk(journal.len().saturating_sub(RECENT_PAGE)..journal.len())
             .await?;
         Ok(journal)
     }
@@ -113,9 +112,72 @@ impl Journal {
         self.index.message_count as usize
     }
 
-    pub(crate) fn unsummarized(&self) -> &[Message] {
-        let start = self.index.summary_through as usize;
-        &self.entries[start - self.resident_start()..]
+    pub(crate) fn unsummarized_start(&self) -> usize {
+        self.index.summary_through as usize
+    }
+
+    pub(crate) async fn prompt_history(
+        &self,
+        turn: &str,
+        mut budget: usize,
+    ) -> Result<Vec<Message>> {
+        let start = self.unsummarized_start();
+        let mut end = self.len();
+        if self.entries.last().is_some_and(|last| last.turn_id == turn) {
+            end = end.saturating_sub(1);
+        }
+        let mut history = Vec::new();
+        let resident = self.resident_start();
+        while end > start {
+            let first = if end > resident {
+                start.max(resident)
+            } else {
+                start.max(end.saturating_sub(RECENT_PAGE))
+            };
+            for message in self.messages(first..end).await?.iter().rev() {
+                history.push(message.clone());
+                // Retain the first message past the cap so prompt fitting still detects truncation.
+                let Some(remaining) = budget.checked_sub(message.prompt_tokens()) else {
+                    history.reverse();
+                    return Ok(history);
+                };
+                budget = remaining;
+            }
+            end = first;
+        }
+        history.reverse();
+        Ok(history)
+    }
+
+    pub(crate) async fn reflection_messages(&self, mut budget: usize) -> Result<Vec<Message>> {
+        let end = self.len().saturating_sub(4);
+        let mut position = self.unsummarized_start();
+        let mut messages: Vec<Message> = Vec::new();
+        let mut boundary = 0;
+        while position <= end && position < self.len() {
+            let page = self
+                .messages(position..(position + RECENT_PAGE).min(end + 1))
+                .await?;
+            for message in page.iter() {
+                if messages
+                    .last()
+                    .is_some_and(|previous| previous.turn_id != message.turn_id)
+                {
+                    boundary = messages.len();
+                }
+                let Some(remaining) = budget
+                    .checked_sub(message.text.chars().count() + 128)
+                    .filter(|_| position < end)
+                else {
+                    messages.truncate(boundary);
+                    return Ok(messages);
+                };
+                budget = remaining;
+                messages.push(message.clone());
+                position += 1;
+            }
+        }
+        Ok(messages)
     }
 
     fn resident_start(&self) -> usize {
@@ -257,15 +319,13 @@ impl Journal {
         }
         self.index = next;
         match record {
-            Record::Entry { message, .. } => self.entries.push(message),
-            Record::Summary(summary) => {
-                let keep_from = (summary.through as usize).saturating_sub(RECENT_PAGE);
-                let discard = keep_from.saturating_sub(self.resident_start());
-                if discard > 0 {
-                    self.entries = self.entries.split_off(discard);
+            Record::Entry { message, .. } => {
+                if self.entries.len() == RECENT_PAGE {
+                    self.entries.remove(0);
                 }
-                self.summary = Some(summary);
+                self.entries.push(message);
             }
+            Record::Summary(summary) => self.summary = Some(summary),
             Record::Injection { .. } => {}
         }
         Ok(())
@@ -312,8 +372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_indexed_journal_reopens_with_only_the_summary_tail_and_recent_page() -> Result<()>
-    {
+    async fn large_indexed_journal_reopens_with_only_the_recent_page() -> Result<()> {
         const COUNT: usize = 2_000;
         const THROUGH: usize = 1_950;
         let root = tempfile::tempdir()?;
@@ -359,12 +418,12 @@ mod tests {
         )
         .await?;
         assert_eq!(journal.len(), COUNT);
-        assert_eq!(journal.entries.len(), COUNT - THROUGH + RECENT_PAGE);
+        assert_eq!(journal.entries.len(), RECENT_PAGE);
         assert_eq!(
             journal.entries[0].text,
-            format!("entry {}", THROUGH - RECENT_PAGE)
+            format!("entry {}", COUNT - RECENT_PAGE)
         );
-        assert_eq!(journal.unsummarized()[0].text, format!("entry {THROUGH}"));
+        assert_eq!(journal.unsummarized_start(), THROUGH);
         assert_eq!(
             journal.entries.last().map(|entry| entry.text.as_str()),
             Some("entry 1999")
@@ -380,10 +439,57 @@ mod tests {
             .await?;
         let journal = Journal::open(path, "ene".into(), db, CancellationToken::new()).await?;
         assert_eq!(journal.entries.len(), RECENT_PAGE);
-        assert!(journal.unsummarized().is_empty());
+        assert_eq!(journal.unsummarized_start(), journal.len());
         let summary = journal.summary.context("recovered summary missing")?;
         assert_eq!(summary.through, COUNT as u64);
         assert_eq!(summary.text, "interrupted summary");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_summary_failures_keep_the_journal_cache_bounded_after_restart() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("ene.jsonl");
+        let db = crate::store::open(root.path()).await?;
+        let count = 3 * RECENT_PAGE;
+        let mut journal = Journal::open(
+            path.clone(),
+            "ene".into(),
+            db.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+        for position in 0..count {
+            journal.append(entry(position, None)).await?;
+            if (position + 1) % RECENT_PAGE == 0 {
+                let failed = journal
+                    .append(Record::Summary(Summary {
+                        through: (position + 2) as u64,
+                        text: "summary with an invalid boundary".into(),
+                    }))
+                    .await;
+                assert!(failed.is_err());
+            }
+            assert_eq!(journal.entries.len(), (position + 1).min(RECENT_PAGE));
+        }
+        assert!(journal.summary.is_none());
+        drop(journal);
+
+        let journal = Journal::open(path, "ene".into(), db, CancellationToken::new()).await?;
+        assert_eq!(journal.entries.len(), RECENT_PAGE);
+        assert_eq!(journal.len(), count);
+        assert_eq!(journal.unsummarized_start(), 0);
+        let reflection = journal
+            .reflection_messages(2 * ("entry 0".len() + 128))
+            .await?;
+        assert_eq!(
+            reflection
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["entry 0", "entry 1"]
+        );
         Ok(())
     }
 

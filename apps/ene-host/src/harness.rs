@@ -94,8 +94,7 @@ pub(crate) async fn try_run(
         "harness.prompt",
         serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
     )?;
-    let digest = host.authorize(operation, action.clone()).await?;
-    action.verify(&digest)?;
+    let authorization = host.authorize(operation, action.clone()).await?;
     let cwd = if connection.cwd.trim().is_empty() {
         tokio::fs::create_dir_all(&cwd).await?;
         cwd
@@ -131,6 +130,7 @@ pub(crate) async fn try_run(
                             store::get::<String>(&mut db, "acp_session", &key).await
                         })
                     }).await?;
+                    host.verify_authorization(operation.clone(), action, authorization).await?;
                     let (report, resumable) = acp(permission, cwd, &entry.command, &env, prompt, saved.clone()).await?;
                     if saved.is_none() && let Some(resumable) = resumable {
                         host.call(move |actor| Box::pin(async move {
@@ -140,7 +140,10 @@ pub(crate) async fn try_run(
                     }
                     Ok(report)
                 },
-                ene_plugin::Target::Host => wasm(permission, package, entry.id, cwd, prompt).await,
+                ene_plugin::Target::Host => {
+                    host.verify_authorization(operation.clone(), action, authorization).await?;
+                    wasm(permission, package, entry.id, cwd, prompt).await
+                },
                 ene_plugin::Target::Client => Err(denied("harness is declared for a different target")),
             }
         } => result?,
@@ -193,19 +196,28 @@ impl HarnessPermission {
                 .context("tool name missing")?
                 .to_owned();
             let action = self.action(&name, arguments_of(&call))?;
-            let digest = self.host.authorize(&self.operation, action.clone()).await?;
-            action.verify(&digest)?;
-            Ok::<String, anyhow::Error>(name)
+            let authorization = self.host.authorize(&self.operation, action.clone()).await?;
+            Ok::<_, anyhow::Error>((name, action, authorization))
         }
         .await;
-        let tool = decision.as_deref().unwrap_or("harness.tool");
+        let tool = decision
+            .as_ref()
+            .map_or("harness.tool", |(name, _, _)| name);
         if decision.is_ok() {
             self.host.observe_tool(&self.operation, tool, None).await;
         }
         self.host
             .observe_tool(&self.operation, tool, Some(decision.is_err()))
             .await;
-        let kind = if decision.is_ok() {
+        let allowed = match decision {
+            Ok((_, action, authorization)) => self
+                .host
+                .verify_authorization(self.operation.clone(), action, authorization)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        let kind = if allowed {
             PermissionOptionKind::AllowOnce
         } else {
             PermissionOptionKind::RejectOnce

@@ -308,7 +308,73 @@ async fn approval_cannot_be_consumed_with_a_different_digest() -> Result<()> {
     assert!(!confirmation.is_finished());
     host.call(move |actor| Box::pin(actor.answer(request)))
         .await?;
-    assert_eq!(confirmation.await??, digest);
+    assert_eq!(confirmation.await??.digest, digest);
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let (rule, action) = host
+        .call(|actor| {
+            Box::pin(async {
+                seed_dialogue_activation(actor).await?;
+                let rule = actor
+                    .put_rule(w::RuleChange {
+                        mutation: mutation("allow-before-dispatch", 0),
+                        rule: Some(w::Rule {
+                            operation: "eye.watch".into(),
+                            effect_mode: w::RuleEffect::RULE_EFFECT_ALLOW.into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                let action = actor.prepare_device("ene", "eye.watch", Default::default())?;
+                Ok((rule, action))
+            })
+        })
+        .await?;
+    let operation = Operation {
+        companion: "ene".into(),
+        run: String::new(),
+        brief: "watch the active window".into(),
+        cancel: host.shutdown.child_token(),
+    };
+    let authorization = host.authorize(&operation, action.clone()).await?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            let rule = actor
+                .put_rule(w::RuleChange {
+                    mutation: mutation("confirm-before-dispatch", 1),
+                    rule: Some(w::Rule {
+                        effect_mode: w::RuleEffect::RULE_EFFECT_CONFIRM.into(),
+                        ..rule
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            assert_eq!(
+                crate::approval::evaluate(&action, &w::Policy::default(), &[rule])?,
+                ene_core::policy::Gate::Card
+            );
+            let error = actor
+                .dispatch(&operation, &action, &authorization)
+                .expect_err("the new rule requires a card");
+            assert_eq!(
+                error.downcast_ref::<ApiError>().map(|error| error.0),
+                Some(ErrorCode::Aborted)
+            );
+            assert!(actor.device_ops.is_empty());
+            Ok(())
+        })
+    })
+    .await?;
     host.shutdown.cancel();
     running.await?;
     Ok(())
@@ -324,6 +390,7 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
         actor.turns.insert("ene".into(), crate::actor::Turn {
             id: "dialogue".into(),
             cancel: cancel.clone(),
+            partial_text: String::new(),
         });
         let action = Action::new(Target {
             receiver: "fixture-desktop".into(),

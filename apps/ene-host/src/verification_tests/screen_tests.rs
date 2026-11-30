@@ -168,11 +168,9 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
         .call(move |actor| {
             Box::pin(async move {
                 let generation = seed_screen_work(actor, endpoint).await?;
-                Ok((
-                    actor.events.subscribe(),
-                    actor.operations.subscribe(),
-                    generation,
-                ))
+                let (_, operations) =
+                    actor.subscribe_operations("test-display".into(), generation)?;
+                Ok((actor.events.subscribe(), operations, generation))
             })
         })
         .await?;
@@ -236,5 +234,111 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
     host.shutdown.cancel();
     actor.await?;
     fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_capture_requires_the_target_stream_and_never_replays() -> Result<()> {
+    use anyhow::Context as _;
+    use serde_json::json;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let (generation, mut other, operation, action) = host
+        .call(move |actor| {
+            Box::pin(async move {
+                let generation = seed_screen_work(actor, endpoint).await?;
+                actor
+                    .register_device(w::DeviceChange {
+                        mutation: mutation("other-device", 0),
+                        device: Some(w::Device {
+                            id: "other-device".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                let (_, other) = actor.subscribe_operations("other-device".into(), 0)?;
+                actor
+                    .put_rule(w::RuleChange {
+                        mutation: mutation("allow-capture", 0),
+                        rule: Some(w::Rule {
+                            operation: "desktop.input".into(),
+                            effect_mode: w::RuleEffect::RULE_EFFECT_ALLOW.into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                let run = actor
+                    .send_work(w::WorkInput {
+                        mutation: mutation("capture-work", 0),
+                        companion_id: "ene".into(),
+                        instruction: "Capture my current screen.".into(),
+                        ..Default::default()
+                    })
+                    .await?
+                    .id;
+                let active = actor
+                    .work
+                    .values()
+                    .filter_map(|work| work.active.as_ref())
+                    .find(|active| active.id == run)
+                    .context("work run is active")?;
+                let operation = Operation {
+                    companion: "ene".into(),
+                    run,
+                    brief: String::new(),
+                    cancel: active.cancel.clone(),
+                };
+                let action = actor.prepare_device(
+                    "ene",
+                    "desktop.input",
+                    serde_json::from_value(json!({"action":"screenshot"}))?,
+                )?;
+                Ok((generation, other, operation, action))
+            })
+        })
+        .await?;
+    let authorization = host.authorize(&operation, action.clone()).await?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            let refused = actor
+                .dispatch(&operation, &action, &authorization)
+                .expect_err("target is offline");
+            assert_eq!(
+                refused.downcast_ref::<ApiError>().map(|error| error.1),
+                Some("the active device is not connected")
+            );
+            assert!(matches!(
+                other.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+
+            let (pending, mut target) =
+                actor.subscribe_operations("test-display".into(), generation)?;
+            assert_eq!(pending, []);
+            let _answer = actor.dispatch(&operation, &action, &authorization)?;
+            assert_eq!(target.try_recv()?.run_id, operation.run);
+            drop(target);
+
+            let (pending, mut target) =
+                actor.subscribe_operations("test-display".into(), generation)?;
+            assert_eq!(pending, []);
+            assert!(matches!(
+                target.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            Ok(())
+        })
+    })
+    .await?;
+    drop(listener);
+    host.shutdown.cancel();
+    running.await?;
     Ok(())
 }

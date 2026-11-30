@@ -27,7 +27,13 @@ pub(super) async fn start_dialogue(
             return Ok(());
         }
     };
-    let mut context = conversation(actor, &companion, &turn, input).await?;
+    let history_budget = actor
+        .models
+        .catalog
+        .context(&connection, &selection.model)
+        .unwrap_or(16_000);
+    let mut context =
+        conversation(actor, &companion, &turn, input, history_budget as usize).await?;
     if trigger == Trigger::Group {
         context.system.push_str("\n音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければツールを使わず <silent/> とだけ答えてください。");
     }
@@ -42,6 +48,7 @@ pub(super) async fn start_dialogue(
         Turn {
             id: turn.clone(),
             cancel: cancel.clone(),
+            partial_text: String::new(),
         },
     );
     actor.turn_state(companion.id.clone(), turn.clone(), w::Outcome::Running);
@@ -80,6 +87,7 @@ async fn conversation(
     companion: &w::Companion,
     turn: &str,
     input: String,
+    history_budget: usize,
 ) -> Result<Conversation> {
     let character = {
         let mut db = actor.db.acquire().await?;
@@ -104,12 +112,7 @@ async fn conversation(
         .summary
         .as_ref()
         .map_or("", |summary| summary.text.as_str());
-    let history = journal.unsummarized();
-    let history = if history.last().is_some_and(|last| last.turn_id == turn) {
-        &history[..history.len() - 1]
-    } else {
-        history
-    };
+    let history = journal.prompt_history(turn, history_budget).await?;
     Ok(Conversation {
         system: format!(
             "{SYSTEM}\nコンパニオン名: {}\n人格設定: {}",
@@ -117,7 +120,7 @@ async fn conversation(
             crate::character::profile_prompt(&character.profile)
         ),
         summary: summary.into(),
-        history: history.to_vec(),
+        history,
         dynamic,
         state: mind,
         observation,

@@ -1,6 +1,6 @@
 //! Streaming speech-to-text: one `VoiceService/Input` stream per utterance.
 
-use super::{Clients, Duration, Update, subscription, w};
+use super::{Clients, Duration, HttpClient, Update, subscription, w};
 use crate::sound::{Segment, VoiceDiagnostics, VoiceEvent};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +13,7 @@ enum Feed {
 
 /// What the stream reports back once the host answered.
 struct Outcome {
+    utterance: u64,
     text: String,
     is_final: bool,
     diagnostic: bool,
@@ -63,6 +64,7 @@ struct State {
     diagnostics: VoiceDiagnostics,
     emitted: VoiceDiagnostics,
     feed: Option<mpsc::UnboundedSender<Feed>>,
+    utterance: u64,
     diagnostic: bool,
     audible: bool,
 }
@@ -161,10 +163,14 @@ impl State {
         self.feed = Some(feed);
         self.diagnostics.stt_status = "送信中".into();
         tokio::spawn(stream(
-            clients,
-            sources.device.clone(),
-            generation,
-            diagnostic,
+            clients.voice,
+            w::AudioInput {
+                device_id: sources.device.clone(),
+                generation,
+                diagnostic,
+                ..Default::default()
+            },
+            self.utterance,
             feeds,
             sources.outcomes.clone(),
         ));
@@ -172,13 +178,15 @@ impl State {
 
     fn stop(&mut self) {
         self.feed = None;
+        self.utterance += 1;
         self.diagnostics.interim_text.clear();
-        if self.diagnostics.stt_status != "認識中" {
-            self.diagnostics.stt_status = "待機中".into();
-        }
+        self.diagnostics.stt_status = "待機中".into();
     }
 
     async fn outcome(&mut self, outcome: Outcome, updates: &mpsc::Sender<Update>) {
+        if outcome.utterance != self.utterance {
+            return;
+        }
         if outcome.is_final {
             self.diagnostics.stt_status = "認識完了".into();
             self.diagnostics.interim_text.clear();
@@ -216,77 +224,83 @@ impl State {
     }
 }
 
-/// Opens the host stream, feeds it, then collects every transcription.
+/// Sends audio and reads transcriptions on independent halves of one RPC.
 async fn stream(
-    clients: Clients,
-    device: String,
-    generation: u64,
-    diagnostic: bool,
+    voice: w::VoiceServiceClient<HttpClient>,
+    binding: w::AudioInput,
+    utterance: u64,
     mut feeds: mpsc::UnboundedReceiver<Feed>,
     outcomes: mpsc::UnboundedSender<Outcome>,
 ) {
-    let Ok(mut stream) = clients.voice.input().await else {
+    let Ok(stream) = voice.input().await else {
         return;
     };
-    if !diagnostic {
-        let interrupt = super::w::AudioInput {
-            device_id: device.clone(),
-            generation,
-            interrupt: true,
-            ..Default::default()
-        };
-        if stream.send(interrupt).await.is_err() {
-            return;
-        }
-    }
-    let mut rate = 0;
-    while let Some(feed) = feeds.recv().await {
-        match feed {
-            Feed::Chunk { pcm, sample_rate } => {
-                rate = sample_rate;
-                let chunk = super::w::AudioInput {
-                    device_id: device.clone(),
-                    generation,
-                    sample_rate,
-                    pcm,
-                    diagnostic,
-                    ..Default::default()
-                };
-                if stream.send(chunk).await.is_err() {
-                    return;
-                }
+    let (mut send, mut receive) = stream.into_split();
+    let diagnostic = binding.diagnostic;
+    let sending = async move {
+        if !diagnostic {
+            let interrupt = w::AudioInput {
+                interrupt: true,
+                ..binding.clone()
+            };
+            if send.send(interrupt).await.is_err() {
+                return false;
             }
-            Feed::Commit => {
-                let commit = super::w::AudioInput {
-                    device_id: device.clone(),
-                    generation,
-                    sample_rate: rate,
-                    commit: true,
-                    diagnostic,
-                    request_key: super::id(),
-                    ..Default::default()
-                };
-                if let Err(error) = stream.send(commit).await {
-                    tracing::debug!(%error, "the speech commit was rejected");
-                    return;
-                }
-                stream.close_send();
-                while let Ok(Some(transcription)) =
-                    stream.message::<super::w::Transcription>().await
-                {
-                    let message = transcription.to_owned_message();
-                    let outcome = Outcome {
-                        text: message.text,
-                        is_final: message.is_final,
-                        diagnostic,
+        }
+        let mut rate = 0;
+        while let Some(feed) = feeds.recv().await {
+            match feed {
+                Feed::Chunk { pcm, sample_rate } => {
+                    rate = sample_rate;
+                    let chunk = w::AudioInput {
+                        sample_rate,
+                        pcm,
+                        ..binding.clone()
                     };
-                    if outcomes.send(outcome).is_err() {
-                        return;
+                    if send.send(chunk).await.is_err() {
+                        return false;
                     }
                 }
+                Feed::Commit => {
+                    let commit = w::AudioInput {
+                        sample_rate: rate,
+                        commit: true,
+                        request_key: super::id(),
+                        ..binding
+                    };
+                    if let Err(error) = send.send(commit).await {
+                        tracing::debug!(%error, "the speech commit was rejected");
+                        return false;
+                    }
+                    send.close_send();
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let receiving = async move {
+        while let Ok(Some(transcription)) = receive.message::<w::Transcription>().await {
+            let message = transcription.to_owned_message();
+            let outcome = Outcome {
+                utterance,
+                text: message.text,
+                is_final: message.is_final,
+                diagnostic,
+            };
+            if outcomes.send(outcome).is_err() {
                 return;
             }
         }
+    };
+    tokio::pin!(receiving);
+    tokio::select! {
+        committed = sending => {
+            if committed {
+                receiving.await;
+            }
+        }
+        () = &mut receiving => {}
     }
 }
 
@@ -330,5 +344,82 @@ pub(super) async fn audio_worker(
                 changed = enabled.changed() => { if changed.is_err() { break; } }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+    use connectrpc::{Response, Router, Server, ServiceStream, bidi_streaming_handler_fn};
+    use futures_util::StreamExt as _;
+
+    #[tokio::test]
+    async fn transcription_reaches_the_desktop_before_commit() -> anyhow::Result<()> {
+        let router = Router::new().route_bidi_stream(
+            "ene.host.v2.VoiceService",
+            "Input",
+            bidi_streaming_handler_fn(|_, requests: ServiceStream<w::AudioInput>| async move {
+                let replies: ServiceStream<w::Transcription> = Box::pin(requests.map(|request| {
+                    let input = request?;
+                    Ok(w::Transcription {
+                        text: if input.commit { "finished" } else { "partial" }.into(),
+                        is_final: input.commit,
+                        ..Default::default()
+                    })
+                }));
+                Response::ok(replies)
+            }),
+        );
+        let server = Server::bind("127.0.0.1:0")
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        let endpoint = format!("http://{}", server.local_addr()?);
+        let server = tokio::spawn(server.serve(router));
+        let voice = w::VoiceServiceClient::new(
+            HttpClient::plaintext_http2_only(),
+            connectrpc::client::ClientConfig::new(endpoint.parse()?),
+        );
+        let (feed, feeds) = mpsc::unbounded_channel();
+        let (outcomes, mut reported) = mpsc::unbounded_channel();
+        let binding = w::AudioInput {
+            device_id: "desktop".into(),
+            generation: 1,
+            diagnostic: true,
+            ..Default::default()
+        };
+        let capture = tokio::spawn(stream(voice, binding, 1, feeds, outcomes));
+        feed.send(Feed::Chunk {
+            pcm: vec![0, 0],
+            sample_rate: 24_000,
+        })
+        .expect("audio chunk");
+
+        let mut state = State {
+            utterance: 1,
+            ..Default::default()
+        };
+        let (updates, mut displayed) = mpsc::channel(8);
+        let partial = tokio::time::timeout(Duration::from_secs(5), reported.recv())
+            .await?
+            .context("partial transcription")?;
+        state.outcome(partial, &updates).await;
+        assert_eq!(state.diagnostics.interim_text, "partial");
+        assert!(
+            matches!(displayed.try_recv()?, Update::Transcription { text, is_final: false, diagnostic: true } if text == "partial")
+        );
+
+        feed.send(Feed::Commit).expect("audio commit");
+        let final_reply = tokio::time::timeout(Duration::from_secs(5), reported.recv())
+            .await?
+            .context("final transcription")?;
+        assert!(final_reply.is_final);
+        assert_eq!(final_reply.text, "finished");
+        state.stop();
+        state.outcome(final_reply, &updates).await;
+        assert_eq!(state.diagnostics.stt_status, "待機中");
+        tokio::time::timeout(Duration::from_secs(5), capture).await??;
+        server.abort();
+        Ok(())
     }
 }
