@@ -4,43 +4,11 @@ use anyhow::{Result, bail};
 use rubato::Resampler;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 
-/// The wire rate the host expects for speech input and produces for playback.
-pub(crate) const WIRE_RATE: u32 = 24_000;
 /// The rate the voice-activity detector requires.
 pub(crate) const VAD_RATE: u32 = 16_000;
 /// Samples converted at a time: small enough to stay inside a frame budget,
 /// large enough for the FFT filter to stay efficient.
 const STREAM_CHUNK: usize = 480;
-/// Bytes of one mono 16-bit PCM sample.
-pub(crate) const FRAME_BYTES: usize = 2;
-
-/// Converts little-endian 16-bit PCM into normalized samples.
-pub(crate) fn decode(pcm: &[u8]) -> Vec<f32> {
-    pcm.as_chunks::<FRAME_BYTES>()
-        .0
-        .iter()
-        .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32_768.0)
-        .collect()
-}
-
-/// Converts normalized samples into little-endian 16-bit PCM.
-pub(crate) fn encode(samples: &[f32]) -> Vec<u8> {
-    let mut pcm = Vec::with_capacity(samples.len() * FRAME_BYTES);
-    for &sample in samples {
-        pcm.extend_from_slice(&to_i16(sample).to_le_bytes());
-    }
-    pcm
-}
-
-/// Clamps one sample into the 16-bit range, mapping NaN to silence.
-pub(crate) fn to_i16(sample: f32) -> i16 {
-    let value = if sample.is_finite() {
-        sample.clamp(-1., 1.)
-    } else {
-        0.
-    };
-    (value * 32_767.0).round() as i16
-}
 
 fn convert_error(error: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("the sample rate cannot be converted: {error}")
@@ -156,6 +124,7 @@ impl StreamingResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ene_rpc::pcm::WIRE_RATE;
 
     fn tone(rate: u32, samples: usize) -> Vec<f32> {
         (0..samples)
@@ -217,21 +186,5 @@ mod tests {
             produced <= expected,
             "produced {produced} against {expected}"
         );
-    }
-
-    #[test]
-    fn round_tripping_pcm_bytes_keeps_the_signal() {
-        let input = [i16::MIN, -12_345, 0, 12_345, i16::MAX];
-        let pcm = input
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect::<Vec<u8>>();
-        let decoded = decode(&pcm);
-        assert_eq!(decoded.len(), input.len());
-        let encoded = encode(&decoded);
-        assert_eq!(encoded.len(), pcm.len());
-        assert_eq!(to_i16(f32::NAN), 0);
-        assert_eq!(to_i16(2.0), 32_767);
-        assert_eq!(to_i16(-2.0), -32_767);
     }
 }

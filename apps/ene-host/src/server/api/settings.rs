@@ -3,20 +3,6 @@ use crate::plugins::PluginCommands as _;
 
 use super::*;
 
-impl Api {
-    async fn connection(
-        &self,
-        id: String,
-    ) -> Result<(crate::model::Models, w::Connection), ConnectError> {
-        self.0
-            .call(move |actor| {
-                Box::pin(async move { Ok((actor.models.clone(), actor.connection(&id).await?)) })
-            })
-            .await
-            .map_err(rpc)
-    }
-}
-
 #[allow(refining_impl_trait)]
 impl w::SettingsService for Api {
     unary!(reset_history, w::Empty, w::Empty, |actor, _req| {

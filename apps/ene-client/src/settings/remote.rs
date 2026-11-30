@@ -153,7 +153,7 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                             .remote_token
                             .update(cx, |input, cx| input.set_value("", gpui, cx));
                         window.apply_settings(
-                            Action::RemoteHost(Some(crate::network::RemoteHost {
+                            Action::RemoteHost(Some(crate::network::HostTarget {
                                 endpoint,
                                 token,
                             })),
@@ -163,19 +163,4 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                 )),
         )
         .into_any_element()
-}
-
-/// Reads the saved remote endpoint from the protected config beside the desktop
-/// settings file, so the GUI can show what it will connect to next launch.
-pub(in crate::settings) fn read_host(config: &Path) -> Option<String> {
-    let path = crate::network::remote_path(config);
-    let handle = std::fs::File::open(path).ok()?;
-    if private_fs::verify(&handle).is_err() {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_reader(handle).ok()?;
-    value
-        .get("endpoint")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
 }

@@ -10,7 +10,8 @@ mod speech;
 mod synthesis;
 mod transcription;
 
-pub(crate) use pcm::{TRANSCRIPTION_RATE, WIRE_RATE, resample_pcm16_mono};
+pub(crate) use ene_rpc::pcm::WIRE_RATE;
+pub(crate) use pcm::{TRANSCRIPTION_RATE, resample_pcm16_mono};
 use speech::{Utterance, speak_sentences};
 pub(crate) use synthesis::synthesize;
 pub(crate) use transcription::transcribe;

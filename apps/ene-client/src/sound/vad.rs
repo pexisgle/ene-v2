@@ -1,8 +1,9 @@
 //! Voice-activity gating: `earshot` scoring, tone rejection and utterance framing.
 
 use super::Segment;
-use super::pcm::{StreamingResampler, VAD_RATE, WIRE_RATE, encode};
+use super::pcm::{StreamingResampler, VAD_RATE};
 use anyhow::Result;
+use ene_rpc::pcm::{WIRE_RATE, encode};
 use std::collections::VecDeque;
 
 /// One detector frame: 16 ms of 24 kHz audio, converted to 256 samples of 16 kHz.

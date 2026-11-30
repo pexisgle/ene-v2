@@ -1,9 +1,21 @@
 use super::*;
 
-#[derive(Deserialize)]
-struct Discovery {
-    endpoint: String,
-    token: String,
+const REMOTE_FILE: &str = "remote.json";
+
+pub(crate) fn remote_path(config: &Path) -> PathBuf {
+    config.with_file_name("private").join(REMOTE_FILE)
+}
+
+fn open_verified(path: &Path) -> Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    private_fs::verify(&file)?;
+    Ok(file)
+}
+
+/// Shows the configured endpoint even when the credential file needs repair.
+pub(crate) fn remote_endpoint(config: &Path) -> Option<String> {
+    let value: Value = serde_json::from_reader(open_verified(&remote_path(config)).ok()?).ok()?;
+    value.get("endpoint")?.as_str().map(str::to_owned)
 }
 
 #[derive(Clone)]
@@ -36,9 +48,7 @@ impl Clients {
         // An explicitly configured remote host wins over the local discovery
         // file the managed host publishes.
         let chosen = if remote.is_file() { remote } else { file };
-        let handle = std::fs::File::open(chosen)?;
-        private_fs::verify(&handle)?;
-        let Discovery { endpoint, token } = serde_json::from_reader(handle)?;
+        let HostTarget { endpoint, token } = serde_json::from_reader(open_verified(chosen)?)?;
         let local = endpoint.starts_with("http://");
         let (transport, config) = if local {
             w::connect(&endpoint, &token)?
@@ -123,5 +133,68 @@ impl Drop for LocalHost {
                     let _status = child.wait();
                 });
         }
+    }
+}
+
+/// Writes or removes the protected remote host target in the desktop configuration directory.
+///
+/// The token never leaves the private config file, and the endpoint is validated
+/// with the same https-only rules the client enforces at connect time.
+pub(super) async fn save_remote_host(
+    path: &Path,
+    target: Option<HostTarget>,
+) -> Result<Option<String>> {
+    let runtime = path
+        .parent()
+        .context("remote configuration has no parent directory")?
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        use private_fs::{Durability, PrivateDir};
+        let file = runtime.join(REMOTE_FILE);
+        let Some(mut target) = target else {
+            if file.exists() {
+                PrivateDir::ensure(&runtime)?.remove_file(REMOTE_FILE, Durability::None)?;
+            }
+            return Ok(None);
+        };
+        target.endpoint = target.endpoint.trim().to_owned();
+        target.token = target.token.trim().to_owned();
+        ene_rpc::validate_remote_endpoint(&target.endpoint)
+            .map_err(|error| anyhow::anyhow!("remote endpoint rejected: {error}"))?;
+        ensure!(!target.token.is_empty(), "remote host token required");
+        if let Some(parent) = runtime.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        PrivateDir::ensure(&runtime)?
+            .write_atomic_durable(REMOTE_FILE, &serde_json::to_vec(&target)?)?;
+        Ok(Some(target.endpoint))
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_credentials_are_written_to_the_same_private_path_used_on_launch() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join("desktop-v2.json");
+        let path = remote_path(&config);
+        let target = HostTarget {
+            endpoint: "https://ene.example.com/rpc".into(),
+            token: "fixture-token".into(),
+        };
+        assert_eq!(
+            save_remote_host(&path, Some(target)).await?.as_deref(),
+            Some("https://ene.example.com/rpc")
+        );
+        let saved: HostTarget = serde_json::from_reader(open_verified(&path)?)?;
+        assert_eq!(saved.token, "fixture-token");
+        assert_eq!(remote_endpoint(&config), Some(saved.endpoint));
+        save_remote_host(&path, None).await?;
+        assert!(!path.exists());
+        Ok(())
     }
 }

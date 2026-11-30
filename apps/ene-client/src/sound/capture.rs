@@ -1,6 +1,6 @@
 //! Microphone capture: mixing down, wire-rate conversion and VAD framing.
 
-use super::pcm::{StreamingResampler, WIRE_RATE};
+use super::pcm::StreamingResampler;
 use super::vad::VoiceGate;
 use super::{Amplitude, Meter, Segment, Signal, VoiceEvent};
 use anyhow::{Context, Result};
@@ -8,6 +8,7 @@ use cpal::{
     FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use ene_rpc::pcm::WIRE_RATE;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

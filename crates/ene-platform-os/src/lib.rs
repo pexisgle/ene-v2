@@ -1,5 +1,6 @@
 mod observation;
 pub use observation::{Observation, ObservedWindow, Window};
+pub mod process;
 #[cfg(target_os = "linux")]
 pub mod screen_lock;
 

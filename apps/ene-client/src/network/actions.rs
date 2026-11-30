@@ -1,3 +1,4 @@
+use super::connection::save_remote_host;
 use super::settings::{
     probe, reload, reload_audit, save_credentials, setup_provider, setup_search, setup_voice,
 };
@@ -264,70 +265,4 @@ async fn save_new(path: PathBuf, package: &impl Serialize) -> Result<()> {
     file.write_all(&bytes).await?;
     file.sync_all().await?;
     Ok(())
-}
-
-/// Writes or removes the protected remote host target in the desktop configuration directory.
-///
-/// The token never leaves the private config file, and the endpoint is validated
-/// with the same https-only rules the client enforces at connect time.
-pub(super) async fn save_remote_host(
-    path: &Path,
-    target: Option<RemoteHost>,
-) -> Result<Option<String>> {
-    let runtime = path
-        .parent()
-        .context("remote configuration has no parent directory")?
-        .to_owned();
-    tokio::task::spawn_blocking(move || {
-        use private_fs::{Durability, PrivateDir};
-        let file = runtime.join("remote.json");
-        let Some(target) = target else {
-            if file.exists() {
-                PrivateDir::ensure(&runtime)?.remove_file("remote.json", Durability::None)?;
-            }
-            return Ok(None);
-        };
-        let endpoint = target.endpoint.trim().to_owned();
-        ene_rpc::validate_remote_endpoint(&endpoint)
-            .map_err(|error| anyhow::anyhow!("remote endpoint rejected: {error}"))?;
-        anyhow::ensure!(
-            !target.token.trim().is_empty(),
-            "remote host token required"
-        );
-        if let Some(parent) = runtime.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let payload = serde_json::json!({ "endpoint": endpoint, "token": target.token.trim() });
-        PrivateDir::ensure(&runtime)?
-            .write_atomic_durable("remote.json", &serde_json::to_vec(&payload)?)?;
-        Ok(Some(endpoint))
-    })
-    .await?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn remote_credentials_are_written_to_the_same_private_path_used_on_launch() -> Result<()>
-    {
-        let root = tempfile::tempdir()?;
-        let path = super::super::remote_path(&root.path().join("desktop-v2.json"));
-        let target = RemoteHost {
-            endpoint: "https://ene.example.com/rpc".into(),
-            token: "fixture-token".into(),
-        };
-        assert_eq!(
-            save_remote_host(&path, Some(target)).await?.as_deref(),
-            Some("https://ene.example.com/rpc")
-        );
-        let file = std::fs::File::open(&path)?;
-        private_fs::verify(&file)?;
-        let value: Value = serde_json::from_reader(file)?;
-        assert_eq!(value["token"], "fixture-token");
-        save_remote_host(&path, None).await?;
-        assert!(!path.exists());
-        Ok(())
-    }
 }

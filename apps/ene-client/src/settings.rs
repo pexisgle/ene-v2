@@ -209,7 +209,7 @@ impl Settings {
                 .placeholder("Owner Bearer トークン")
                 .masked(true)
         });
-        self.remote_current = remote::read_host(config);
+        self.remote_current = crate::network::remote_endpoint(config);
         if let Some(endpoint) = self.remote_current.clone() {
             self.remote_endpoint
                 .update(cx, |input, cx| input.set_value(endpoint, window, cx));

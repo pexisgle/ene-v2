@@ -58,12 +58,13 @@ impl Access {
     pub(super) fn publish(&self, endpoint: &str) -> Result<String> {
         let mut token = [0u8; 32];
         getrandom::fill(&mut token)?;
-        let token = URL_SAFE_NO_PAD.encode(token);
-        self.directory.write_atomic_durable(
-            "connection.json",
-            &serde_json::to_vec(&serde_json::json!({"endpoint": endpoint, "token": token}))?,
-        )?;
-        Ok(token)
+        let target = ene_rpc::HostTarget {
+            endpoint: endpoint.into(),
+            token: URL_SAFE_NO_PAD.encode(token),
+        };
+        self.directory
+            .write_atomic_durable("connection.json", &serde_json::to_vec(&target)?)?;
+        Ok(target.token)
     }
 }
 

@@ -14,7 +14,7 @@ use connectrpc::{
     ConnectError, InboundStream, RequestContext, Response, ServiceRequest, ServiceResult,
     ServiceStream,
 };
-use ene_rpc::{self as w, event::Payload};
+use ene_rpc as w;
 use futures_util::StreamExt as _;
 use std::{
     sync::Arc,
@@ -40,6 +40,20 @@ pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
 }
 
 struct Api(Host);
+
+impl Api {
+    async fn connection(
+        &self,
+        id: String,
+    ) -> Result<(crate::model::Models, w::Connection), ConnectError> {
+        self.0
+            .call(move |actor| {
+                Box::pin(async move { Ok((actor.models.clone(), actor.connection(&id).await?)) })
+            })
+            .await
+            .map_err(rpc)
+    }
+}
 
 macro_rules! unary {
     ($method:ident, $input:ty, $output:ty, |$actor:ident, $request:ident| $body:expr) => {
@@ -148,20 +162,8 @@ impl w::HostService for Api {
             .model
             .into_option()
             .ok_or_else(|| ConnectError::invalid_argument("model required"))?;
-        let (models, connection) = self
-            .0
-            .call(move |actor| {
-                Box::pin(async move {
-                    let connection = actor.connection(&selection.connection_id).await?;
-                    Ok((actor.models.clone(), (selection, connection)))
-                })
-            })
-            .await
-            .map_err(rpc)?;
-        let model = models
-            .model(connection.0, connection.1)
-            .await
-            .map_err(rpc)?;
+        let (models, connection) = self.connection(selection.connection_id.clone()).await?;
+        let model = models.model(selection, connection).await.map_err(rpc)?;
         let system = format!(
             "Reply once using the following fictional character profile.\n{}",
             crate::character::profile_prompt(&profile)
@@ -196,25 +198,20 @@ impl w::HostService for Api {
                 match event {
                     Ok(event) => yield event,
                     Err(RecvError::Lagged(_)) => {
-                        let (snapshot, fresh) = host.call(|actor| Box::pin(async {
-                            Ok((actor.snapshot().await?, actor.events.subscribe()))
-                        })).await.map_err(rpc)?;
+                        let (initial, fresh) = host
+                            .call(|actor| Box::pin(actor.subscribe_since(None)))
+                            .await
+                            .map_err(rpc)?;
                         events = fresh;
-                        yield snapshot_event(snapshot);
+                        for event in initial {
+                            yield event;
+                        }
                     }
                     Err(RecvError::Closed) => break,
                 }
             }
         });
         Response::ok(stream)
-    }
-}
-
-fn snapshot_event(snapshot: w::Snapshot) -> w::Event {
-    w::Event {
-        cursor: snapshot.cursor.clone(),
-        payload: Some(Payload::Snapshot(Box::new(snapshot))),
-        ..Default::default()
     }
 }
 
@@ -486,6 +483,7 @@ async fn receive<T: Clone>(
 mod tests {
     use super::*;
     use crate::actor::Actor;
+    use ene_rpc::event::Payload;
     use tokio_util::sync::CancellationToken;
 
     #[test]

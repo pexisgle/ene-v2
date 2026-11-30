@@ -1,7 +1,7 @@
 //! Speaker playback: wire-rate resampling, the output stream and lip sync.
 
 use super::Amplitude;
-use super::pcm::{StreamingResampler, WIRE_RATE, decode};
+use super::pcm::StreamingResampler;
 use anyhow::{Context, Result};
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
@@ -9,6 +9,7 @@ use cpal::{
 };
 use ene_client_core::frame::AvatarFrameState;
 use ene_rpc::AudioOutput;
+use ene_rpc::pcm::{WIRE_RATE, decode};
 use parking_lot::Mutex;
 use std::{collections::VecDeque, sync::Arc};
 

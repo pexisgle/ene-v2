@@ -22,6 +22,7 @@ croner.workspace = true
 directories = "6"
 ene-core.workspace = true
 ene-domain.workspace = true
+ene-platform-os.workspace = true
 ene-plugin.workspace = true
 ene-plugin-runtime.workspace = true
 ene-rpc.workspace = true
@@ -69,7 +70,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
-windows = { version = "0.62", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 regex = "1"

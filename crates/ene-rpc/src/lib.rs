@@ -32,7 +32,21 @@ pub use client::connect;
 #[cfg(all(not(target_family = "wasm"), feature = "client-tls"))]
 pub use client::{connect_remote, validate_remote_endpoint};
 
+pub mod pcm;
 pub mod provider_choices;
+
+/// The JSON record for protected host discovery and remote settings.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct HostTarget {
+    pub endpoint: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for HostTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("HostTarget").finish_non_exhaustive()
+    }
+}
 
 impl Rule {
     /// Explicit modes take precedence over the Boolean used by older records.

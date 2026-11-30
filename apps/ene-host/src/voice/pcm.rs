@@ -1,15 +1,14 @@
 //! PCM conversion for the voice pipeline: `rubato` FFT resampling and WAV framing.
 //!
 //! Engines answer at their own rate, so every synthesized clip is normalized to
-//! [`WIRE_RATE`] with the same FFT filter, and capture is converted to
+//! [`ene_rpc::pcm::WIRE_RATE`] with the same FFT filter, and capture is converted to
 //! [`TRANSCRIPTION_RATE`] before it becomes a WAV. Linear interpolation was
 //! audibly rough at these ratios; the FFT filter keeps the formants intact.
 
 use anyhow::{Context, Result, ensure};
 use rubato::{Resampler as _, audioadapter_buffers::direct::InterleavedSlice};
 
-/// The rate the host and the desktop agree on for synthesized speech.
-pub(crate) const WIRE_RATE: u32 = 24_000;
+use ene_rpc::pcm::{SAMPLE_BYTES, decode, encode};
 
 /// The rate transcription engines expect.
 pub(crate) const TRANSCRIPTION_RATE: u32 = 16_000;
@@ -21,19 +20,14 @@ const CLIP_CHUNK: usize = 1_024;
 /// Converts 16-bit mono PCM between two rates, preserving the clip length.
 pub(crate) fn resample_pcm16_mono(pcm: &[u8], from: u32, to: u32) -> Result<Vec<u8>> {
     ensure!(
-        pcm.len().is_multiple_of(2),
+        pcm.len().is_multiple_of(SAMPLE_BYTES),
         "the audio has an odd number of PCM bytes"
     );
     ensure!(from > 0 && to > 0, "the audio has no sample rate");
     if from == to || pcm.is_empty() {
         return Ok(pcm.to_vec());
     }
-    let samples: Vec<f32> = pcm
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32_768.0)
-        .collect();
+    let samples = decode(pcm);
     let expected = ((samples.len() as f64) * f64::from(to) / f64::from(from)).round() as usize;
     let mut converted = convert(from, to, &samples)?;
     converted.truncate(expected);
@@ -58,20 +52,6 @@ fn convert(from: u32, to: u32, samples: &[f32]) -> Result<Vec<f32>> {
     Ok(output.take_data())
 }
 
-/// Encodes samples as 16-bit little-endian mono PCM, clamping out of range values.
-pub(crate) fn encode(samples: &[f32]) -> Vec<u8> {
-    let mut pcm = Vec::with_capacity(samples.len() * 2);
-    for sample in samples {
-        let value = if sample.is_finite() {
-            (sample.clamp(-1., 1.) * 32_767.).round() as i16
-        } else {
-            0
-        };
-        pcm.extend_from_slice(&value.to_le_bytes());
-    }
-    pcm
-}
-
 /// Frames 16-bit mono PCM as a WAV the transcription engines accept.
 pub(crate) fn wav(rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
     ensure!(
@@ -79,7 +59,7 @@ pub(crate) fn wav(rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
         "the audio sample rate cannot be written to a WAV"
     );
     ensure!(
-        pcm.len().is_multiple_of(2),
+        pcm.len().is_multiple_of(SAMPLE_BYTES),
         "the audio has an odd number of PCM bytes"
     );
     let size = u32::try_from(pcm.len()).context("the audio is too large for a WAV")?;
@@ -101,6 +81,7 @@ pub(crate) fn wav(rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ene_rpc::pcm::WIRE_RATE;
 
     fn pcm_bytes(len: usize) -> Vec<u8> {
         (0..len)

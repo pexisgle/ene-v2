@@ -3997,7 +3997,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
- "windows 0.62.2",
  "winit",
  "x11rb 0.14.0",
  "xcap",
@@ -4052,6 +4051,7 @@ dependencies = [
  "directories",
  "ene-core",
  "ene-domain",
+ "ene-platform-os",
  "ene-plugin",
  "ene-plugin-runtime",
  "ene-rpc",
@@ -4093,7 +4093,6 @@ dependencies = [
  "url",
  "uuid",
  "wav-codec",
- "windows 0.62.2",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
 ]
@@ -4123,6 +4122,7 @@ name = "ene-platform-os"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "process-wrap",
  "thiserror 2.0.21",
  "windows 0.62.2",
  "zbus 5.19.0",

@@ -136,7 +136,7 @@ impl Engine {
     }
 
     async fn start_local(&self, base: &str, options: &Options) -> Result<()> {
-        use process_wrap::tokio::{CommandWrap, KillOnDrop};
+        use process_wrap::tokio::CommandWrap;
 
         let url = crate::model::check_endpoint(base)?;
         ensure!(
@@ -176,10 +176,10 @@ impl Engine {
                     command.current_dir(parent);
                 }
             });
-            crate::process::contain(&mut command);
+            ene_platform_os::process::contain(&mut command);
             *process = Some(Process {
                 endpoint: base.to_owned(),
-                child: command.wrap(KillOnDrop).spawn()?,
+                child: command.spawn()?,
             });
         }
         tokio::time::timeout(Duration::from_secs(25), async {

@@ -5,7 +5,7 @@
 
 use super::{OUTPUT_LIMIT, PREFIX, WorkToolError, files::Workspace};
 use ene_rpc as w;
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use process_wrap::tokio::CommandWrap;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -69,8 +69,7 @@ async fn shell(
             .stderr(Stdio::piped());
         arguments(child, command);
     });
-    contain(&mut process);
-    process.wrap(KillOnDrop);
+    ene_platform_os::process::contain(&mut process);
     let mut child = process
         .spawn()
         .map_err(|_| WorkToolError::ShellUnavailable)?;
@@ -99,21 +98,6 @@ async fn shell(
         "stderr": stderr,
         "truncated": stdout_cut || stderr_cut,
     }))
-}
-
-/// Containment: the whole tree dies with the command, not just its parent.
-fn contain(command: &mut CommandWrap) {
-    #[cfg(unix)]
-    command.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    {
-        // A job object recomputes creation flags from `CreationFlags`, so the
-        // console-window suppression has to be registered beside it.
-        command.wrap(process_wrap::tokio::CreationFlags(
-            windows::Win32::System::Threading::CREATE_NO_WINDOW,
-        ));
-        command.wrap(process_wrap::tokio::JobObject);
-    }
 }
 
 #[cfg(windows)]

@@ -16,20 +16,6 @@ impl Drop for Child {
     }
 }
 
-/// A job object on its own would overwrite the caller's creation flags, so the
-/// console-window suppression is registered through `CreationFlags` beside it.
-pub(crate) fn contain(command: &mut CommandWrap) {
-    #[cfg(unix)]
-    command.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    {
-        command.wrap(process_wrap::tokio::CreationFlags(
-            windows::Win32::System::Threading::CREATE_NO_WINDOW,
-        ));
-        command.wrap(process_wrap::tokio::JobObject);
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn spawn(executable: &str, args: &[String]) -> Result<(Child, ChildStdin, ChildStdout)> {
     spawn_with(executable, args, None, &[])
@@ -77,8 +63,7 @@ fn launch(mut command: tokio::process::Command, extra_env: &[(String, String)]) 
         command.env(name, value);
     }
     let mut command = CommandWrap::from(command);
-    contain(&mut command);
-    command.wrap(process_wrap::tokio::KillOnDrop);
+    ene_platform_os::process::contain(&mut command);
     Ok(Child(Some(command.spawn()?)))
 }
 

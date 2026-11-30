@@ -24,8 +24,10 @@ use actions::call;
 use anyhow::{Context, Result, ensure};
 pub(crate) use avatar_models::AvatarModels;
 use connection::{Clients, LocalHost};
+pub(crate) use connection::{remote_endpoint, remote_path};
 use connectrpc::client::{ClientConfig, HttpClient};
 use ene_domain::SubscriptionId;
+pub(crate) use ene_rpc::HostTarget;
 use ene_rpc::{self as w, event::Payload};
 pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
 use observation::{avatar_perception, observe_enabled};
@@ -118,18 +120,7 @@ pub(crate) enum Action {
     Input(bool),
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
-    RemoteHost(Option<RemoteHost>),
-}
-
-pub(crate) fn remote_path(config: &Path) -> PathBuf {
-    config.with_file_name("private").join("remote.json")
-}
-
-/// An HTTPS ingress the desktop should connect to instead of the local host.
-#[derive(Clone)]
-pub(crate) struct RemoteHost {
-    pub(crate) endpoint: String,
-    pub(crate) token: String,
+    RemoteHost(Option<HostTarget>),
 }
 
 pub(crate) enum Update {
@@ -258,7 +249,7 @@ impl Network {
                 () = tokio::time::sleep(retry) => {}
                 action = state.requests.recv() => match action {
                     Some(Action::RemoteHost(target)) => {
-                        let update = match actions::save_remote_host(&self.remote_config, target).await {
+                        let update = match connection::save_remote_host(&self.remote_config, target).await {
                             Ok(saved) => Update::RemoteHost(saved),
                             Err(_) => Update::Notice("遠隔ホスト設定を保存できませんでした。".into()),
                         };
