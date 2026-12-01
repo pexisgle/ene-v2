@@ -25,14 +25,6 @@ set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-# The pinned channel comes from rust-toolchain.toml so this check cannot drift
-# away from the toolchain the rest of the repo builds with.
-channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$root/rust-toolchain.toml")"
-if [ -z "$channel" ]; then
-	printf 'FAIL cannot read `channel` from rust-toolchain.toml\n' >&2
-	exit 1
-fi
-
 if [ "$#" -eq 0 ]; then
 	set -- -p ene-platform-os
 fi
@@ -50,21 +42,23 @@ expr_file="$(mktemp)"
 trap 'rm -f "$expr_file"' EXIT
 cat >"$expr_file" <<'NIX'
 let
-  flake = builtins.getFlake "path:@ROOT@";
+  flake = builtins.getFlake ("git+file://" + builtins.getEnv "ENE_WINDOWS_CHECK_ROOT");
   p = import flake.inputs.nixpkgs {
     system = "x86_64-linux";
     overlays = [ flake.inputs.rust-overlay.overlays.default ];
   };
-  rust = p.rust-bin.stable."@CHANNEL@".default.override {
+  channel = (builtins.fromTOML (builtins.readFile (flake.outPath + "/rust-toolchain.toml"))).toolchain.channel;
+  rust = p.rust-bin.stable.${channel}.minimal.override {
     targets = [ "x86_64-pc-windows-gnu" ];
   };
   # `pthreads` supplies the pthread.h and sched.h that aws-lc-sys needs when a
   # crate in the graph links rustls. Without it the check fails inside C, which
   # says nothing about the Rust code under test.
-  pthreads = p.pkgsCross.mingwW64.windows.pthreads;
+  cross = p.pkgsCross.mingw-msvcrt-x86_64;
+  pthreads = cross.windows.pthreads;
   tools = p.symlinkJoin {
     name = "ene-windows-check";
-    paths = [ rust p.clang p.lld p.pkg-config p.pkgsCross.mingwW64.stdenv.cc pthreads ];
+    paths = [ rust p.buf p.clang p.lld p.pkg-config cross.stdenv.cc pthreads ];
   };
 in {
   inherit tools;
@@ -72,7 +66,7 @@ in {
 }
 NIX
 
-sed -i "s|@ROOT@|$root|; s|@CHANNEL@|$channel|" "$expr_file"
+export ENE_WINDOWS_CHECK_ROOT="$root"
 
 include_dir="$(nix eval --impure --raw --expr "((import $expr_file).include)" 2>/dev/null)"
 if [ -z "$include_dir" ]; then
@@ -84,7 +78,6 @@ exec nix shell --impure --file "$expr_file" tools -c env -C "$root" \
 	CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 	CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
 	CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++ \
-	CPATH="$include_dir" \
 	CFLAGS_x86_64_pc_windows_gnu="-I$include_dir" \
 	CXXFLAGS_x86_64_pc_windows_gnu="-I$include_dir" \
 	AWS_LC_SYS_NO_JITTER_ENTROPY=1 \

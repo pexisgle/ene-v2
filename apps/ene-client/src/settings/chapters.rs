@@ -28,15 +28,6 @@ impl Chapter {
         }
     }
 
-    pub(crate) fn from_key(key: &str) -> Self {
-        match key {
-            "connections" => Self::Connections,
-            "voice" => Self::Voice,
-            "device" => Self::Device,
-            _ => Self::Companions,
-        }
-    }
-
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Companions => "コンパニオン",

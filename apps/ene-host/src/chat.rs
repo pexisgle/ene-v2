@@ -1,6 +1,3 @@
-use crate::memory::MemoryCommands as _;
-use crate::voice::VoiceCommands as _;
-
 mod capabilities;
 mod dialogue;
 mod reflection;
@@ -45,7 +42,6 @@ struct Conversation {
     system: String,
     summary: String,
     history: Vec<Message>,
-    dynamic: String,
     state: w::Mind,
     observation: Option<(String, String)>,
     notices: Vec<String>,
@@ -95,10 +91,7 @@ impl Actor {
     }
 
     fn validate_input(text: &str) -> Result<()> {
-        if text.trim().is_empty()
-            || text.chars().count() > 32_000
-            || rig_memory::estimate_tokens(&[rig_core::completion::Message::user(text)]) > 8_000
-        {
+        if text.trim().is_empty() || text.encode_utf16().nth(32_000).is_some() {
             return Err(invalid("invalid dialogue input size"));
         }
         Ok(())
@@ -196,7 +189,7 @@ impl Actor {
             return Ok(replayed);
         }
         self.cancel_turn(&request.id).await;
-        self.stop_speech(&request.id);
+        crate::voice::stop_speech(self, &request.id);
         let reply = w::Empty::default();
         store::acknowledge(&mut tx, &mutation.request_key, &hash, &reply).await?;
         tx.commit().await?;
@@ -317,7 +310,7 @@ impl Actor {
         } else {
             context.unwrap_or(16_000)
         };
-        let mind = self.mind(companion_id).await?;
+        let mind = crate::memory::mind(self, companion_id).await?;
         let journal = self.journal(companion_id).await?;
         let reflection_budget = (capacity as usize).saturating_sub(6000).max(1000);
         let conversation = journal.reflection_messages(reflection_budget).await?;
@@ -331,6 +324,10 @@ impl Actor {
         let previous_summary = journal.summary.as_ref().map(|summary| summary.text.clone());
         let snippet = reflection::reflection_snippet(&conversation);
         let existing = reflection_memories(self, companion_id, &snippet).await?;
+        let existing_revisions = existing
+            .iter()
+            .map(|memory| (memory.id.clone(), memory.revision))
+            .collect();
         let existing: Vec<_> = existing
             .iter()
             .map(|memory| {
@@ -366,14 +363,13 @@ impl Actor {
                         if actor.reflecting.remove(&companion) == Some(through)
                             && let Ok(reflection) = result
                         {
-                            actor
-                                .commit_reflection(
-                                    &companion,
+                            crate::memory::commit_reflection(actor, &companion,
                                     ReflectionProgress {
                                         through,
                                         mind_revision,
                                         reflection,
                                         visible,
+                                        existing_revisions,
                                         provenance,
                                     },
                                 )
@@ -420,4 +416,17 @@ pub(crate) fn mutation() -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mu
         ..Default::default()
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dialogue_input_limit_counts_utf16_units() {
+        for (unit, limit) in [("a", 32000), ("あ", 32000), ("🙂", 16000)] {
+            assert!(Actor::validate_input(&unit.repeat(limit)).is_ok());
+            assert!(Actor::validate_input(&unit.repeat(limit + 1)).is_err());
+        }
+        assert!(Actor::validate_input("  \n ").is_err());
+    }
 }

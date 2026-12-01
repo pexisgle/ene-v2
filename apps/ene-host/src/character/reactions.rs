@@ -2,7 +2,6 @@ use crate::{
     actor::{Actor, id},
     plugins::{self, CharacterReaction},
     store,
-    voice::VoiceCommands as _,
 };
 use anyhow::Result;
 use ene_plugin::{CharacterAction, CharacterEvent, CharacterTarget};
@@ -136,7 +135,7 @@ async fn apply_character_reactions(
             continue;
         }
         if let CharacterAction::Speak { text } = reaction.action {
-            actor.speak_if_configured(companion, text).await?;
+            crate::voice::speak_if_configured(actor, companion, text).await?;
         }
     }
     Ok(())

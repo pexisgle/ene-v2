@@ -74,7 +74,12 @@ pub enum InputError {
 }
 
 /// Applies a batch after checking that the captured desktop and target are still current.
-pub fn apply_input(focus: u64, tick: u32, action: Input<'_>) -> anyhow::Result<()> {
+pub fn apply_input(
+    focus: u64,
+    tick: u32,
+    action: Input<'_>,
+    permitted: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
     let mut events = Vec::new();
     let target = match action {
         Input::Move(point) => {
@@ -134,6 +139,7 @@ pub fn apply_input(focus: u64, tick: u32, action: Input<'_>) -> anyhow::Result<(
     if current.focus != focus || current.input_tick != tick {
         return Err(InputError::Changed.into());
     }
+    anyhow::ensure!(permitted(), "desktop input permission expired");
     let sent = send_input(&events);
     if sent == events.len() {
         return Ok(());

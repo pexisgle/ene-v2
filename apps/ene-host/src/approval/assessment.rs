@@ -113,24 +113,7 @@ mod tests {
     use super::*;
     use ene_core::policy::Target;
 
-    fn saved_rule(
-        operation: &str,
-        receiver: &str,
-        effect: &str,
-        pattern: &str,
-        mode: w::RuleEffect,
-    ) -> w::Rule {
-        w::Rule {
-            digest: format!("op:{operation}"),
-            operation: operation.into(),
-            receiver: receiver.into(),
-            effect: effect.into(),
-            allow: true,
-            pattern: pattern.into(),
-            effect_mode: mode.into(),
-            ..Default::default()
-        }
-    }
+    use super::super::tests::saved_rule;
 
     fn action(operation: &str, arguments: Value) -> Result<Action> {
         Action::new(

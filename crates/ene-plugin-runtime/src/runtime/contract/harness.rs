@@ -86,9 +86,10 @@ fn validate_tool_update(update: &ToolCallUpdate) -> Result<()> {
 }
 
 fn validate_plan(plan: &Plan) -> Result<()> {
-    if plan.entries.len() > MAX_PLAN_ENTRIES {
-        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-    }
+    anyhow::ensure!(
+        plan.entries.len() <= MAX_PLAN_ENTRIES,
+        "invalid_plugin_contract"
+    );
     for entry in &plan.entries {
         bounded(&entry.content, MAX_PLAN_TEXT)?;
     }
@@ -96,24 +97,21 @@ fn validate_plan(plan: &Plan) -> Result<()> {
 }
 
 fn validate_options(options: &[PermissionOption]) -> Result<()> {
-    if options.is_empty() || options.len() > MAX_OPTIONS {
-        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-    }
+    anyhow::ensure!(
+        !options.is_empty() && options.len() <= MAX_OPTIONS,
+        "invalid_plugin_contract"
+    );
     let mut ids = std::collections::HashSet::new();
     for option in options {
         identifier(option.option_id.0.as_ref())?;
         bounded(&option.name, MAX_TITLE)?;
-        if !ids.insert(&option.option_id) {
-            return Err(anyhow::anyhow!("invalid_plugin_contract"));
-        }
+        anyhow::ensure!(ids.insert(&option.option_id), "invalid_plugin_contract");
     }
     Ok(())
 }
 
 fn content(items: &[ToolCallContent]) -> Result<()> {
-    if items.len() > MAX_TOOL_CONTENT {
-        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-    }
+    anyhow::ensure!(items.len() <= MAX_TOOL_CONTENT, "invalid_plugin_contract");
     for item in items {
         match item {
             ToolCallContent::Content(content) => text(&content.content)?,
@@ -124,9 +122,7 @@ fn content(items: &[ToolCallContent]) -> Result<()> {
 }
 
 fn locations<'a>(paths: impl ExactSizeIterator<Item = &'a ToolCallLocation>) -> Result<()> {
-    if paths.len() > MAX_TOOL_LOCATIONS {
-        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-    }
+    anyhow::ensure!(paths.len() <= MAX_TOOL_LOCATIONS, "invalid_plugin_contract");
     for location in paths {
         bounded(
             location
@@ -171,16 +167,15 @@ fn raw(value: Option<&serde_json::Value>) -> Result<()> {
 }
 
 fn identifier(value: &str) -> Result<()> {
-    if value.is_empty() || value.len() > MAX_IDENTIFIER || value.chars().any(char::is_control) {
-        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-    }
+    anyhow::ensure!(
+        !value.is_empty() && value.len() <= MAX_IDENTIFIER && !value.chars().any(char::is_control),
+        "invalid_plugin_contract"
+    );
     Ok(())
 }
 
 fn bounded(value: &str, limit: usize) -> Result<()> {
-    if value.len() > limit {
-        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-    }
+    anyhow::ensure!(value.len() <= limit, "invalid_plugin_contract");
     Ok(())
 }
 

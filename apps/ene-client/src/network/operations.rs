@@ -30,27 +30,19 @@ impl Executor {
         &self,
         command: w::DeviceOperation,
         device: &str,
-        frame: &mut Option<crate::computer::Frame>,
     ) -> w::DeviceResult {
         if command.capability.starts_with(crate::workspace::PREFIX) {
             return self.execute_file(command, device).await;
         }
         let result = async {
             let args: Value = serde_json::from_str(&command.arguments_json)?;
-            if command.capability == "desktop.input" {
+            if command.capability == "eye.watch" {
+                ensure!(self.device.eyes_enabled, "the eyes are off");
                 ensure!(
                     self.device
                         .capabilities
                         .iter()
-                        .any(|cap| cap.name == command.capability),
-                    "desktop input disabled"
-                );
-                return crate::computer::execute(frame, command.run_id.clone(), args).await;
-            }
-            if command.capability == "eye.watch" {
-                ensure!(self.device.eyes_enabled, "the eyes are off");
-                ensure!(
-                    super::observation::supported(),
+                        .any(|cap| cap.name == "eye.watch"),
                     "this platform cannot watch windows"
                 );
                 *self.watch.lock() = super::observation::Watch::parse(&args)?;
@@ -90,34 +82,19 @@ impl Executor {
     }
 
     async fn execute_file(&self, command: w::DeviceOperation, device: &str) -> w::DeviceResult {
-        use base64::Engine as _;
         let result = async {
             let workspace = self.workspace.clone().context("workspace not configured")?;
             let args = serde_json::from_str(&command.arguments_json)?;
-            let mut output = workspace.run(&command.capability, args).await?;
-            let frame = if let Some(encoded) = output
-                .as_object_mut()
-                .and_then(|object| object.remove("image_base64"))
-            {
-                let encoded = encoded.as_str().context("invalid image data")?;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
-                let mut reader =
-                    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-                let mut limits = image::Limits::default();
-                limits.max_image_width = Some(8192);
-                limits.max_image_height = Some(8192);
-                reader.limits(limits);
-                Some(crate::computer::encode(reader.decode()?.into_rgb8())?)
-            } else {
-                None
-            };
-            Ok::<_, anyhow::Error>((output.to_string(), frame))
+            workspace
+                .run(&command.capability, args)
+                .await
+                .map_err(anyhow::Error::from)
         }
         .await;
         match result {
-            Ok((output, frame)) => {
-                let mut result = device_result(command, device, Ok(frame));
-                result.result_json = output;
+            Ok(output) => {
+                let mut result = device_result(command, device, Ok(output.frame));
+                result.result_json = output.metadata.to_string();
                 result
             }
             Err(error) => device_result(command, device, Err(error)),

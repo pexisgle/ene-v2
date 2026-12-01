@@ -141,7 +141,10 @@ fn transformed(vertex: Vertex, outline: bool) -> Fragment {
     let uv = vec4f(vertex.uv0, vertex.uv1);
     var xy = position.xy * avatar.scale;
     if outline {
-        let width = material.details.y * textureSampleLevel(outline_tex, outline_sampler, uv_at(uv, 6u), 0.0).g;
+        var width = material.details.y;
+        if has_texture(6u) {
+            width *= textureSampleLevel(outline_tex, outline_sampler, uv_at(animated(uv), 6u), 0.0).g;
+        }
         let pixels = select(avatar.scale, view.size.y, (material.flags.z & 8u) != 0u);
         xy += n.xy * width * pixels;
     }

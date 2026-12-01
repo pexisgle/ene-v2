@@ -76,7 +76,6 @@ pub enum Command {
         motion: Option<String>,
         looping: bool,
     },
-    Get {},
     Remove {
         character: String,
     },
@@ -186,35 +185,7 @@ pub enum FrameOutput {
     Ready,
     Reply {
         id: u64,
-        result: Result<Option<RendererSnapshot>, Rejected>,
+        result: Result<(), Rejected>,
     },
     Event(AvatarEvent),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CharacterSnapshot {
-    pub character: String,
-    pub status: AvatarStatus,
-    pub error: Option<String>,
-    pub config: CharacterConfig,
-    pub expression: Option<String>,
-    pub lip: f32,
-    pub lip_level: f32,
-    pub expression_weight: f32,
-    pub animation_times: Vec<f32>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MonitorSnapshot {
-    pub name: String,
-    pub origin: [f32; 2],
-    pub size: [f32; 2],
-    pub units_per_logical_pixel: f32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RendererSnapshot {
-    pub characters: Vec<CharacterSnapshot>,
-    pub monitors: Vec<MonitorSnapshot>,
-    pub fps: u32,
 }

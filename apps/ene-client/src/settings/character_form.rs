@@ -106,7 +106,10 @@ pub(super) fn render(
         .gap(px(12.))
         .children(templates)
         .children(fields)
-        .when_some(preview_reply(settings, &theme), gpui::ParentElement::child)
+        .when_some(
+            preview_reply(settings, None, &theme),
+            gpui::ParentElement::child,
+        )
         .child(form_actions(settings, snapshot, creating, cx))
         .into_any_element()
 }
@@ -322,9 +325,13 @@ fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
         .into_any_element()
 }
 
-pub(super) fn preview_reply(settings: &Settings, theme: &Theme) -> Option<AnyElement> {
+pub(super) fn preview_reply(
+    settings: &Settings,
+    row: Option<&str>,
+    theme: &Theme,
+) -> Option<AnyElement> {
     let reply = &settings.preview_reply;
-    if reply.is_empty() {
+    if reply.is_empty() || settings.preview_row.as_deref() != row {
         return None;
     }
     Some(
@@ -357,8 +364,8 @@ fn form_actions(
                 .find(|model| model.role == Role::Dialogue)
         })
         .cloned();
-    let can_preview = model.is_some() && !settings.preview_pending;
-    let pending = settings.preview_pending;
+    let pending = settings.preview_pending.is_some() && settings.preview_row.is_none();
+    let can_preview = model.is_some() && !pending;
     let label = if pending {
         "試用中…"
     } else {
@@ -384,16 +391,7 @@ fn form_actions(
                 if profile.name.trim().is_empty() {
                     return;
                 }
-                window.editor().preview_pending = true;
-                window.apply_settings(
-                    Action::Preview(w::PreviewRequest {
-                        profile: Some(profile).into(),
-                        model: Some(model).into(),
-                        input: "初対面です。簡単に自己紹介をお願いします。".into(),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
+                window.preview_character(None, profile, model, cx);
             },
         ))
         .child(widgets::action_button(

@@ -1,12 +1,6 @@
-use crate::character::CharacterPackages as _;
-use crate::device::{DeviceCommands as _, perception::PerceptionCommands as _};
-use crate::memory::MemoryCommands as _;
-use crate::voice::VoiceCapture as _;
-use crate::voice::VoiceCommands as _;
-
 use super::auth;
 use crate::{actor::Host, error::rpc, mcp::Mcp, store};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::middleware;
 use connectrpc::{
     ConnectError, InboundStream, RequestContext, Response, ServiceRequest, ServiceResult,
@@ -40,6 +34,24 @@ pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
 struct Api(Host);
 
 impl Api {
+    async fn run_job<T: Send + 'static>(
+        &self,
+        job: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.0
+            .call(move |actor| {
+                Box::pin(async move {
+                    actor.jobs.spawn(async move {
+                        let _closed = reply.send(job.await);
+                    });
+                    Ok(())
+                })
+            })
+            .await?;
+        receive.await.context("host stopped during the job")?
+    }
+
     async fn connection(
         &self,
         id: String,
@@ -111,7 +123,9 @@ impl w::HostService for Api {
         let export = self
             .0
             .call(move |actor| {
-                Box::pin(async move { actor.prepare_character_export(request).await })
+                Box::pin(
+                    async move { crate::character::prepare_character_export(actor, request).await },
+                )
             })
             .await
             .map_err(rpc)?;
@@ -124,14 +138,15 @@ impl w::HostService for Api {
         import_character,
         w::ImportRequest,
         w::Character,
-        |actor, req| actor.import_character(req).await
+        |actor, req| crate::character::import_character(actor, req).await
     );
-    unary!(get_mind, w::Id, w::Mind, |actor, req| actor
-        .mind(&req.id)
-        .await);
-    unary!(put_mind, w::MindChange, w::Mind, |actor, req| actor
-        .put_mind(req)
-        .await);
+    unary!(get_mind, w::Id, w::Mind, |actor, req| crate::memory::mind(
+        actor, &req.id
+    )
+    .await);
+    unary!(put_mind, w::MindChange, w::Mind, |actor, req| {
+        crate::memory::put_mind(actor, req).await
+    });
     async fn search_memories(
         &self,
         _: RequestContext,
@@ -150,7 +165,7 @@ impl w::HostService for Api {
         change_memory,
         w::MemoryChange,
         w::MemoryChangeResult,
-        |actor, req| actor.change_memory(req).await
+        |actor, req| crate::memory::change_memory(actor, req).await
     );
 
     async fn preview(
@@ -266,28 +281,29 @@ impl w::ClientService for Api {
         |actor, req| crate::device::grants::set(actor, req).await
     );
     unary!(register_device, w::DeviceChange, w::Device, |actor, req| {
-        actor.register_device(req).await
+        crate::device::register_device(actor, req).await
     });
     unary!(
         activate,
         w::ActivationRequest,
         w::Activation,
-        |actor, req| actor.activate(req).await
+        |actor, req| crate::device::activate(actor, req).await
     );
     unary!(
         get_perception_frame,
         w::PerceptionFrameRequest,
         w::ScreenFrame,
-        |actor, req| actor.perception_frame(&req)
+        |actor, req| crate::device::perception::perception_frame(actor, &req)
     );
     unary!(report_perception, w::Perception, w::Empty, |actor, req| {
-        actor.perception(req).await
+        crate::device::perception::perception(actor, req).await
     });
     unary!(claim, w::DeviceClaim, w::DeviceOperation, |actor, req| {
-        actor.claim_device(req)
+        crate::device::claim_device(actor, &req)
     });
-    unary!(complete, w::DeviceResult, w::Empty, |actor, req| actor
-        .complete_device(req));
+    unary!(complete, w::DeviceResult, w::Empty, |actor, req| {
+        crate::device::complete_device(actor, req)
+    });
 
     async fn operations(
         &self,
@@ -299,7 +315,11 @@ impl w::ClientService for Api {
         let (pending, mut rx) = host
             .call(move |actor| {
                 Box::pin(async move {
-                    actor.subscribe_operations(request.device_id, request.generation)
+                    crate::device::subscribe_operations(
+                        actor,
+                        request.device_id,
+                        request.generation,
+                    )
                 })
             })
             .await
@@ -316,9 +336,9 @@ impl w::ClientService for Api {
 
 #[allow(refining_impl_trait)]
 impl w::VoiceService for Api {
-    unary!(speak, w::SpeakRequest, w::Empty, |actor, req| actor
-        .speak(req)
-        .await);
+    unary!(speak, w::SpeakRequest, w::Empty, |actor, req| {
+        crate::voice::speak(actor, req).await
+    });
 
     async fn input(
         &self,
@@ -341,8 +361,8 @@ impl w::VoiceService for Api {
                     let device = chunk.device_id.clone();
                     let generation = chunk.generation;
                     host.call(move |actor| Box::pin(async move {
-                        let companion = actor.active(&device, generation)?.companion_id.clone();
-                        actor.stop_speech(&companion);
+                        let companion = crate::device::active(actor, &device, generation)?.companion_id.clone();
+                        crate::voice::stop_speech(actor, &companion);
                         Ok(())
                     })).await.map_err(rpc)?;
                 }
@@ -367,7 +387,7 @@ impl w::VoiceService for Api {
                         device, generation, rate, pcm: buffer.clone(),
                         request_key: chunk.request_key.clone(), diagnostic, finalize: false,
                     };
-                    match host.transcribe(capture).await {
+                    match crate::voice::transcribe_capture(&host, capture).await {
                         Ok(transcription) => yield transcription,
                         Err(error) => tracing::debug!(%error, "the interim transcript was skipped"),
                     }
@@ -377,7 +397,7 @@ impl w::VoiceService for Api {
                         Err(ConnectError::aborted("audio commit does not match its source"))?;
                     }
                     interim = Interim::default();
-                    yield host.transcribe(crate::voice::AudioCapture {
+                    yield crate::voice::transcribe_capture(&host, crate::voice::AudioCapture {
                         device, generation, rate, pcm: std::mem::take(&mut buffer),
                         request_key: chunk.request_key, diagnostic, finalize: true,
                     }).await.map_err(rpc)?;
@@ -399,7 +419,7 @@ impl w::VoiceService for Api {
         let mut rx = host
             .call(move |actor| {
                 Box::pin(async move {
-                    actor.require_device(&request.device_id, generation)?;
+                    crate::device::require_device(actor, &request.device_id, generation)?;
                     Ok(actor.audio.subscribe())
                 })
             })
@@ -417,7 +437,7 @@ impl w::VoiceService for Api {
                 let device = device_id.clone();
                 let binding = value.generation;
                 let active = host.call(move |actor| Box::pin(async move {
-                    Ok(actor.active(&device, binding).is_ok())
+                    Ok(crate::device::active(actor, &device, binding).is_ok())
                 })).await.map_err(rpc)?;
                 if active { yield value; }
             }

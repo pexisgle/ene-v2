@@ -14,8 +14,7 @@ pub(super) struct Session<'a> {
     pub(super) plugins_changed: watch::Sender<std::sync::Arc<[crate::plugins::ClientPlugin]>>,
     pub(super) frames: HashMap<SubscriptionId, ScreenState>,
     pub(super) scope: CancellationToken,
-    pub(super) capture_scope: CancellationToken,
-    pub(super) capture_job: Option<tokio::task::AbortHandle>,
+    portal_slot: std::sync::Arc<tokio::sync::Semaphore>,
     pub(super) workers: tokio::task::JoinSet<()>,
     operation_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -33,8 +32,7 @@ impl Network {
         state: &mut ConnectionState,
     ) -> Result<()> {
         let mut avatar_status = self.renderer.as_ref().map(Renderer::status);
-        self.refresh_body_capabilities();
-        let device = clients.register_device(self.device.clone()).await?.id;
+        let (device, watch_available) = self.register_session(&clients, &state.updates).await?;
         let mut stream = clients
             .state
             .subscribe(w::SubscribeRequest::default())
@@ -60,6 +58,10 @@ impl Network {
         loop {
             tokio::select! {
                 () = live.scope.cancelled() => return Ok(()),
+                changed = self.access.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    self.update_access(&mut live, watch_available).await?;
+                }
                 req = live.state.requests.recv() => {
                     let Some(req) = req else { return Ok(()) };
                     super::requests::request(self, req, &mut live).await?;
@@ -80,6 +82,40 @@ impl Network {
                 _ = live.workers.join_next(), if !live.workers.is_empty() => {}
             }
         }
+    }
+
+    async fn register_session(
+        &mut self,
+        clients: &Clients,
+        updates: &mpsc::Sender<Update>,
+    ) -> Result<(String, bool)> {
+        let watch_available = tokio::task::spawn_blocking(watch_supported).await?;
+        updates
+            .send(Update::WatchAvailable(watch_available))
+            .await?;
+        self.declare_access(watch_available);
+        self.refresh_body_capabilities();
+        let device = clients.register_device(self.device.clone()).await?.id;
+        Ok((device, watch_available))
+    }
+
+    fn declare_access(&mut self, watch_available: bool) {
+        let access = self.access.borrow_and_update();
+        access.declare(&mut self.device, watch_available);
+        if !access.eyes {
+            self.watch.lock().take();
+        }
+    }
+
+    async fn update_access(&mut self, live: &mut Session<'_>, watch_available: bool) -> Result<()> {
+        self.declare_access(watch_available);
+        if !self.device.eyes_enabled {
+            live.eye_enabled.send_replace(false);
+        }
+        live.frames.clear();
+        let device = live.clients.register_device(self.device.clone()).await?;
+        live.eye_enabled.send_replace(device_can_watch(&device));
+        Ok(())
     }
 
     async fn attach<'s>(
@@ -113,11 +149,13 @@ impl Network {
             scope.clone(),
         ));
         workers.spawn(observe_enabled(
-            clients.clone(),
+            clients.device.clone(),
             device.clone(),
             observation::Sources {
                 active: state.activation.subscribe(),
                 enabled: eye_state,
+                access: self.access.clone(),
+                touches: self.perception.subscribe(),
                 plugins,
                 watch: self.watch.clone(),
             },
@@ -133,8 +171,7 @@ impl Network {
             plugins_changed,
             frames: HashMap::new(),
             scope: scope.clone(),
-            capture_scope: scope.child_token(),
-            capture_job: None,
+            portal_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             workers,
             operation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
         })
@@ -161,32 +198,50 @@ impl Network {
             return Ok(());
         };
         let command = claimed.into_owned();
-        if command.capability == "desktop.input" && crate::computer::portal_session() {
-            self.capture(command, generation, live).await;
-            return Ok(());
-        }
         let Some(subscription) = SubscriptionId::from_generation(generation) else {
             return Ok(());
         };
-        let executor = operations::Executor::from(&*self);
-        let frame = live.frames.entry(subscription).or_default().clone();
-        let mut active = live.state.activation.subscribe();
+        let is_input = command.capability == "desktop.input";
+        let frame = is_input.then(|| live.frames.entry(subscription).or_default().clone());
+        let slots = if is_input && crate::computer::portal_session() {
+            &live.portal_slot
+        } else {
+            &live.operation_slots
+        };
+        let slot = slots.clone().try_acquire_owned();
+        let scope = live.scope.clone();
+        let input = if self.access.has_changed().unwrap_or(true) {
+            None
+        } else {
+            self.access.borrow().input.clone()
+        };
+        let active = live.state.activation.subscribe();
         let device = live.device.clone();
         let clients = live.clients.clone();
-        let slot = live.operation_slots.clone().try_acquire_owned();
+        let executor = operations::Executor::from(&*self);
         live.workers.spawn(async move {
             let result = if let Ok(_slot) = slot {
                 let run = async {
-                    if command.capability == "desktop.input" {
+                    let Some(frame) = frame else {
+                        return executor.execute(command.clone(), &device).await;
+                    };
+                    let result = async {
+                        let input = input.context("desktop input disabled")?;
+                        let permitted = input_permit(scope, input.clone(), active.clone(), device.clone(), generation);
                         let mut frame = frame.lock().await;
-                        executor.execute(command.clone(), &device, &mut frame).await
-                    } else {
-                        executor.execute(command.clone(), &device, &mut None).await
-                    }
+                        let args = serde_json::from_str(&command.arguments_json)?;
+                        tokio::select! {
+                            biased;
+                            () = input.cancelled() => anyhow::bail!("desktop input disabled"),
+                            result = crate::computer::execute(&mut frame, command.run_id.clone(), args, permitted) => result,
+                        }
+                    }.await;
+                    device_result(command.clone(), &device, result)
                 };
+                let mut changes = active.clone();
                 tokio::select! {
                     biased;
-                    _ = active.wait_for(|entries| !entries.iter().any(|entry| entry.generation == generation && entry.device_id == device)) => {
+                    _ = changes.wait_for(|entries| !entries.iter().any(|entry| entry.generation == generation && entry.device_id == device)) => {
                         device_result(command.clone(), &device, Err(anyhow::anyhow!("activation changed")))
                     },
                     result = run => result,
@@ -197,50 +252,6 @@ impl Network {
             let _stale = clients.device.complete(result).await;
         });
         Ok(())
-    }
-
-    /// Runs one `desktop.input` operation, or rejects it while a capture is busy.
-    async fn capture(
-        &mut self,
-        command: w::DeviceOperation,
-        generation: u64,
-        live: &mut Session<'_>,
-    ) {
-        let enabled = self
-            .device
-            .capabilities
-            .iter()
-            .any(|cap| cap.name == command.capability);
-        if !enabled
-            || live
-                .capture_job
-                .as_ref()
-                .is_some_and(|job| !job.is_finished())
-        {
-            let result = device_result(
-                command,
-                &live.device,
-                Err(anyhow::anyhow!("capture unavailable")),
-            );
-            let _stale = live.clients.device.complete(result).await;
-            return;
-        }
-        let cancel = live.capture_scope.clone();
-        let mut active = live.state.activation.subscribe();
-        let clients = live.clients.clone();
-        let device = live.device.clone();
-        live.capture_job = Some(live.workers.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(anyhow::anyhow!("capture cancelled")),
-                _ = active.wait_for(|entries| !entries.iter().any(|active| active.generation == generation)) => Err(anyhow::anyhow!("activation changed")),
-                result = async {
-                    let args = serde_json::from_str(&command.arguments_json)?;
-                    crate::computer::execute(&mut None, command.run_id.clone(), args).await
-                } => result,
-            };
-            let _stale = clients.device.complete(device_result(command, &device, result)).await;
-        }));
     }
 
     fn refresh_body_capabilities(&mut self) -> bool {
@@ -267,6 +278,23 @@ impl Network {
         }
         self.device.capabilities = capabilities;
         true
+    }
+}
+
+fn input_permit(
+    scope: CancellationToken,
+    opt_in: CancellationToken,
+    active: watch::Receiver<Vec<w::Activation>>,
+    device: String,
+    generation: u64,
+) -> impl Fn() -> bool + Send + 'static {
+    move || {
+        !scope.is_cancelled()
+            && !opt_in.is_cancelled()
+            && active
+                .borrow()
+                .iter()
+                .any(|entry| entry.generation == generation && entry.device_id == device)
     }
 }
 
@@ -410,5 +438,61 @@ pub(super) fn subscription(device_id: &str, generation: u64) -> w::AudioSubscrip
         device_id: device_id.into(),
         generation,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn offline_opt_out_is_used_by_the_next_registration() {
+        let (ui, mut settings) = watch::channel(DeviceAccess::new(true, true));
+        let old = settings.borrow().input.clone().unwrap();
+        let mut device = w::Device::default();
+        settings.borrow_and_update().declare(&mut device, true);
+        assert!(device_can_watch(&device));
+        ui.send_modify(|access| access.set(false, false));
+        settings.borrow_and_update().declare(&mut device, true);
+        assert!(!device_can_watch(&device));
+        assert!(
+            !device
+                .capabilities
+                .iter()
+                .any(|cap| cap.name == "desktop.input")
+        );
+        ui.send_modify(|access| access.set(false, true));
+        assert!(old.is_cancelled());
+        assert!(!settings.borrow().input.as_ref().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn a_worker_waiting_for_focus_cannot_submit_after_activation_moves() {
+        let active = w::Activation {
+            device_id: "local".into(),
+            generation: 2,
+            ..Default::default()
+        };
+        let (activations, receiver) = watch::channel(vec![active]);
+        let permit = input_permit(
+            CancellationToken::new(),
+            CancellationToken::new(),
+            receiver,
+            "local".into(),
+            2,
+        );
+        assert!(permit());
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            usize::from(permit())
+        });
+        activations.send_replace(vec![w::Activation {
+            device_id: "other".into(),
+            generation: 3,
+            ..Default::default()
+        }]);
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
     }
 }

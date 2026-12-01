@@ -70,8 +70,7 @@ async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
             ..Default::default()
         })
         .await?;
-    actor
-        .register_device(w::DeviceChange {
+    crate::device::register_device(actor, w::DeviceChange {
             mutation: mutation("device", 0),
             device: Some(w::Device {
                 id: "test-display".into(),
@@ -96,14 +95,16 @@ async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
         },
     )
     .await?;
-    let active = actor
-        .activate(w::ActivationRequest {
+    let active = crate::device::activate(
+        actor,
+        w::ActivationRequest {
             companion_id: "ene".into(),
             mutation: mutation("activate", 0),
             device_id: "test-display".into(),
             ..Default::default()
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(active.generation)
 }
 
@@ -129,24 +130,27 @@ async fn deliver_screen_frame(host: &Host, operation_id: String, generation: u64
                     generation,
                     ..Default::default()
                 };
-                actor.claim_device(claim.clone())?;
-                let rejected = actor.claim_device(claim).is_err();
-                actor.complete_device(w::DeviceResult {
-                    device_id: "test-display".into(),
-                    operation_id,
-                    generation,
-                    outcome: w::Outcome::Completed.into(),
-                    result_json: json!({"frame_id":frame_id,"width":1,"height":1}).to_string(),
-                    frame: Some(w::ScreenFrame {
-                        id: frame_id,
-                        width: 1,
-                        height: 1,
-                        jpeg,
+                crate::device::claim_device(actor, &claim)?;
+                let rejected = crate::device::claim_device(actor, &claim).is_err();
+                crate::device::complete_device(
+                    actor,
+                    w::DeviceResult {
+                        device_id: "test-display".into(),
+                        operation_id,
+                        generation,
+                        outcome: w::Outcome::Completed.into(),
+                        result_json: json!({"frame_id":frame_id,"width":1,"height":1}).to_string(),
+                        frame: Some(w::ScreenFrame {
+                            id: frame_id,
+                            width: 1,
+                            height: 1,
+                            jpeg,
+                            ..Default::default()
+                        })
+                        .into(),
                         ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                })?;
+                    },
+                )?;
                 Ok(rejected)
             })
         })
@@ -169,7 +173,7 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
             Box::pin(async move {
                 let generation = seed_screen_work(actor, endpoint).await?;
                 let (_, operations) =
-                    actor.subscribe_operations("test-display".into(), generation)?;
+                    crate::device::subscribe_operations(actor, "test-display".into(), generation)?;
                 Ok((actor.events.subscribe(), operations, generation))
             })
         })
@@ -196,13 +200,16 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
     assert_eq!(approval.run_id, receipt.id);
     assert!(operations.try_recv().is_err());
     host.call(move |actor| {
-        Box::pin(actor.answer(w::ApprovalAnswer {
-            mutation: mutation("allow-screen", 0),
-            id: approval.id,
-            digest: approval.digest,
-            choice: w::approval_answer::Choice::Allow.into(),
-            ..Default::default()
-        }))
+        Box::pin(crate::approval::answer(
+            actor,
+            w::ApprovalAnswer {
+                mutation: mutation("allow-screen", 0),
+                id: approval.id,
+                digest: approval.digest,
+                choice: w::approval_answer::Choice::Allow.into(),
+                ..Default::default()
+            },
+        ))
     })
     .await?;
     let command = tokio::time::timeout(Duration::from_secs(5), operations.recv()).await??;
@@ -262,8 +269,9 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
         .call(move |actor| {
             Box::pin(async move {
                 let generation = seed_screen_work(actor, endpoint).await?;
-                actor
-                    .register_device(w::DeviceChange {
+                crate::device::register_device(
+                    actor,
+                    w::DeviceChange {
                         mutation: mutation("other-device", 0),
                         device: Some(w::Device {
                             id: "other-device".into(),
@@ -271,9 +279,11 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                         })
                         .into(),
                         ..Default::default()
-                    })
-                    .await?;
-                let (_, other) = actor.subscribe_operations("other-device".into(), 0)?;
+                    },
+                )
+                .await?;
+                let (_, other) =
+                    crate::device::subscribe_operations(actor, "other-device".into(), 0)?;
                 actor
                     .put_rule(w::RuleChange {
                         mutation: mutation("allow-capture", 0),
@@ -307,7 +317,8 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                     brief: String::new(),
                     cancel: active.cancel.clone(),
                 };
-                let action = actor.prepare_device(
+                let action = crate::device::prepare_device(
+                    actor,
                     "ene",
                     "desktop.input",
                     serde_json::from_value(json!({"action":"screenshot"}))?,
@@ -319,8 +330,7 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
     let authorization = host.authorize(&operation, action.clone()).await?;
     host.call(move |actor| {
         Box::pin(async move {
-            let refused = actor
-                .dispatch(&operation, &action, &authorization)
+            let refused = crate::device::dispatch(actor, &operation, &action, &authorization)
                 .expect_err("target is offline");
             assert_eq!(
                 refused.downcast_ref::<ApiError>().map(|error| error.1),
@@ -332,14 +342,14 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
             ));
 
             let (pending, mut target) =
-                actor.subscribe_operations("test-display".into(), generation)?;
+                crate::device::subscribe_operations(actor, "test-display".into(), generation)?;
             assert_eq!(pending, []);
-            let _answer = actor.dispatch(&operation, &action, &authorization)?;
+            let _answer = crate::device::dispatch(actor, &operation, &action, &authorization)?;
             assert_eq!(target.try_recv()?.run_id, operation.run);
             drop(target);
 
             let (pending, mut target) =
-                actor.subscribe_operations("test-display".into(), generation)?;
+                crate::device::subscribe_operations(actor, "test-display".into(), generation)?;
             assert_eq!(pending, []);
             assert!(matches!(
                 target.try_recv(),

@@ -1,5 +1,3 @@
-use crate::plugins::ToolObservation as _;
-
 use crate::{
     actor::Host,
     approval::Operation,
@@ -125,8 +123,7 @@ impl PluginTool {
             },
             arguments,
         )?;
-        host.observe_tool(operation, &self.definition.name, None)
-            .await;
+        crate::plugins::observe_tool(host, operation, &self.definition.name, None).await;
         let authorization = host.authorize(operation, action.clone()).await?;
         let plugin = self.plugin.clone();
         let candidate = action.clone();
@@ -164,8 +161,13 @@ impl PluginTool {
         )
         .await?;
         let result: ToolInvokeResult = serde_json::from_value(value)?;
-        host.observe_tool(operation, &self.definition.name, Some(result.is_error))
-            .await;
+        crate::plugins::observe_tool(
+            host,
+            operation,
+            &self.definition.name,
+            Some(result.is_error),
+        )
+        .await;
         ensure!(
             !result.is_error,
             "plugin reported an unsuccessful operation"

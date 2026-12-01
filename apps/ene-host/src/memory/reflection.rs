@@ -15,15 +15,15 @@ pub(crate) struct ReflectionProgress {
     pub mind_revision: i64,
     pub reflection: Reflection,
     pub visible: HashMap<String, i64>,
+    pub existing_revisions: HashMap<String, i64>,
     pub provenance: String,
 }
 
 /// Sentences of one reflection window that reflection still has to write.
 const CONTEXT_LIMIT: usize = 20;
 
-/// Memories, citations and the checkpoint always commit. Only the `心の状態`
-/// carries a revision check, so a dialogue update only discards that update.
-pub(super) async fn commit(
+/// Discard stale proposals independently of the summary and other changes.
+pub(crate) async fn commit_reflection(
     actor: &mut Actor,
     companion: &str,
     progress: ReflectionProgress,
@@ -33,13 +33,20 @@ pub(super) async fn commit(
         return Err(invalid("invalid summary"));
     }
     let patch = reflection.mind.filter(|patch| !patch.is_empty());
-    let mut tx = actor.db.begin().await?;
+    let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
     let current: w::Mind = store::get(&mut tx, "mind", companion)
         .await?
         .unwrap_or_default();
     let unchanged = current.revision == progress.mind_revision;
     for fact in reflection.facts.into_iter().take(Reflection::MAX_FACTS) {
-        add_reflected_fact(&mut tx, companion, fact, &progress.provenance).await?;
+        add_reflected_fact(
+            &mut tx,
+            companion,
+            fact,
+            &progress.existing_revisions,
+            &progress.provenance,
+        )
+        .await?;
     }
     for key in reflection.cited_memories {
         if let Some(&revision) = progress.visible.get(&key) {
@@ -104,6 +111,7 @@ async fn add_reflected_fact(
     db: &mut SqliteConnection,
     companion: &str,
     fact: Fact,
+    existing_revisions: &HashMap<String, i64>,
     provenance: &str,
 ) -> Result<()> {
     let text = fact.text.trim();
@@ -115,24 +123,23 @@ async fn add_reflected_fact(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
-    let target = match supersedes {
-        Some(id) => {
-            sqlx::query_scalar::<_, u8>(
-                "SELECT importance FROM memories WHERE id=? AND (companion_id=? OR shared=1)",
-            )
-            .bind(id)
-            .bind(companion)
-            .fetch_optional(&mut *db)
-            .await?
+    if let Some(id) = supersedes {
+        let Some(&revision) = existing_revisions.get(id) else {
+            return Ok(());
+        };
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE id=? AND revision=?
+             AND (companion_id=? OR shared=1) AND importance>=2 AND superseded_by IS NULL)",
+        )
+        .bind(id)
+        .bind(revision)
+        .bind(companion)
+        .fetch_one(&mut *db)
+        .await?;
+        if !current {
+            return Ok(());
         }
-        None => None,
-    };
-    if target.is_some_and(|importance| importance <= 1) {
-        // A forgotten recollection stays forgotten, even when reflection names
-        // it as the memory its new fact supersedes.
-        return Ok(());
-    }
-    if target.is_none() {
+    } else {
         let forgotten: Vec<String> = sqlx::query_scalar(
             "SELECT text FROM memories WHERE (companion_id=? OR shared=1) AND importance<=1 ORDER BY updated_at DESC LIMIT 200",
         ).bind(companion).fetch_all(&mut *db).await?;
@@ -159,12 +166,7 @@ async fn add_reflected_fact(
         provenance: provenance.into(),
         ..Default::default()
     };
-    insert(db, &memory).await?;
-    if let Some(id) = supersedes.filter(|_| target.is_some()) {
-        sqlx::query("UPDATE memories SET importance=min(importance,2),superseded_by=?,revision=revision+1,updated_at=unixepoch() WHERE id=?")
-            .bind(&memory.id).bind(id).execute(&mut *db).await?;
-    }
-    Ok(())
+    insert(db, &memory, supersedes).await
 }
 
 /// Routes the patch through [`MindPatch::apply`] so the four evolving areas keep

@@ -4,11 +4,11 @@ use crate::{
     error::{conflict, invalid, missing},
     store,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use ene_rpc::{self as w, event::Payload, memory_change::Operation, memory_change_result::Status};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::SqliteConnection;
 
-pub(super) async fn apply(
+pub(crate) async fn change_memory(
     actor: &mut Actor,
     request: w::MemoryChange,
 ) -> Result<w::MemoryChangeResult> {
@@ -35,7 +35,7 @@ pub(super) async fn apply(
         .await?;
     if receipt_erased == Some(true) {
         tx.commit().await?;
-        checkpoint(&actor.db).await?;
+        store::flush_erasure(&actor.db).await?;
         actor.emit(Payload::Notice(Box::new(w::Notice {
             companion_id: value.companion_id,
             memory_status: Status::Erased.into(),
@@ -50,7 +50,7 @@ pub(super) async fn apply(
         validate_fact(&value.text, value.importance)?;
         value.id = id();
         value.revision = 1;
-        insert(&mut tx, &value).await?;
+        insert(&mut tx, &value, None).await?;
     } else {
         let previous = sqlx::query_as::<_, MemoryRow>(
             "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE id=? AND (companion_id=? OR shared=1)"
@@ -78,17 +78,9 @@ pub(super) async fn apply(
     };
     tx.commit().await?;
     if operation == Operation::Erase {
-        checkpoint(&actor.db).await?;
+        store::flush_erasure(&actor.db).await?;
     }
     Ok(result)
-}
-
-async fn checkpoint(db: &SqlitePool) -> Result<()> {
-    let busy = sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)")
-        .fetch_one(db)
-        .await?;
-    ensure!(busy == 0, "could not flush erased memory");
-    Ok(())
 }
 
 async fn change(
@@ -110,9 +102,7 @@ async fn change(
                 provenance: new.provenance.clone(),
                 ..Default::default()
             };
-            insert(&mut *db, &replacement).await?;
-            sqlx::query("UPDATE memories SET importance=min(importance,2),superseded_by=?,revision=revision+1,updated_at=unixepoch() WHERE id=?")
-                .bind(&replacement.id).bind(&old.id).execute(db).await?;
+            insert(db, &replacement, Some(&old.id)).await?;
             return Ok(replacement);
         }
         Operation::Forget => old.importance = 0,
@@ -123,10 +113,6 @@ async fn change(
             }
         }
         Operation::Erase => {
-            sqlx::query("DELETE FROM memory_embeddings WHERE memory_id=?")
-                .bind(&old.id)
-                .execute(&mut *db)
-                .await?;
             sqlx::query("DELETE FROM memories WHERE id=?")
                 .bind(&old.id)
                 .execute(&mut *db)

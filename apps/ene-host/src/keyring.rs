@@ -106,21 +106,13 @@ pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) 
 }
 
 fn read_headless_file(path: &Path) -> Result<HashMap<String, String>> {
-    use private_fs::{FileAccess, FileCreation, OpenOptions, PrivateDir};
+    use private_fs::PrivateDir;
     let parent = path.parent().context("credential file parent missing")?;
     let name = path.file_name().context("credential file name missing")?;
     let dir = PrivateDir::open(parent)?;
-    let mut file = dir.open_file_with(
-        name,
-        OpenOptions {
-            access: FileAccess::Read,
-            creation: FileCreation::Existing,
-            ..Default::default()
-        },
-    )?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(serde_json::from_reader(std::io::BufReader::new(
+        dir.open_file(name)?,
+    ))?)
 }
 
 fn write_headless_file(path: &Path, map: &HashMap<String, String>) -> Result<()> {

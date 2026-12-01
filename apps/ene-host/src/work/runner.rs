@@ -1,7 +1,3 @@
-use crate::memory::MemoryCommands as _;
-use crate::plugins::ToolObservation as _;
-use crate::skills::SkillCommands as _;
-
 use super::*;
 use tools::{add_device_tools, mind_tools};
 
@@ -77,12 +73,7 @@ pub(super) async fn run_work(
     }
     let context = WorkContext {
         search,
-        operation: Operation {
-            companion: operation.companion.clone(),
-            run: operation.run.clone(),
-            brief: operation.brief.clone(),
-            cancel: operation.cancel.clone(),
-        },
+        operation: operation.clone(),
         tools,
         plugin_tools,
         uncertain: Default::default(),
@@ -183,15 +174,10 @@ async fn reachable_tools(
 /// The effect an MCP tool declares in its connection options, falling back to
 /// the words in its name when the connection declares none.
 fn tool_effect(options: &Value, name: &str) -> Effect {
-    match options["tool_effects"][name].as_str() {
-        Some("read") => Effect::Read,
-        Some("write") => Effect::Write,
-        Some("send") => Effect::Send,
-        Some("delete") => Effect::Delete,
-        Some("system") => Effect::System,
-        Some("payment") => Effect::Payment,
-        _ => guessed_effect(name),
-    }
+    options["tool_effects"][name]
+        .as_str()
+        .and_then(crate::approval::parse_effect)
+        .unwrap_or_else(|| guessed_effect(name))
 }
 
 fn guessed_effect(name: &str) -> Effect {
@@ -294,17 +280,9 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
             let text = truncate(text, 2000).to_owned();
             host.call(move |actor| {
                 Box::pin(async move {
-                    let work = actor
-                        .work
-                        .values_mut()
-                        .find(|work| {
-                            work.active
-                                .as_ref()
-                                .is_some_and(|run| run.id == context.operation.run)
-                        })
-                        .ok_or_else(|| denied("work run no longer active"))?;
-                    work.last_activity = Instant::now();
-                    work.warned = false;
+                    if !actor.touch_work(&context.operation.run) {
+                        return Err(denied("work run no longer active"));
+                    }
                     actor.report(
                         context.operation.companion.clone(),
                         format!("[Work progress] {text}"),
@@ -342,7 +320,11 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
         "mind_read" => {
             let companion = context.operation.companion.clone();
             host.call(move |actor| {
-                Box::pin(async move { Ok(serde_json::to_string(&actor.mind(&companion).await?)?) })
+                Box::pin(async move {
+                    Ok(serde_json::to_string(
+                        &crate::memory::mind(actor, &companion).await?,
+                    )?)
+                })
             })
             .await
         }
@@ -356,7 +338,7 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
                     }) {
                         return Err(denied("work run no longer active"));
                     }
-                    actor.skill(&context.operation.companion, &args).await
+                    crate::skills::skill(actor, &context.operation.companion, &args).await
                 })
             })
             .await
@@ -417,7 +399,7 @@ async fn call_external(
         Box::pin(async move { check_mcp_receiver(actor, &expected, &name).await })
     })
     .await?;
-    host.observe_tool(operation, &tool.spec.name, None).await;
+    crate::plugins::observe_tool(host, operation, &tool.spec.name, None).await;
     let authorization = host.authorize(operation, action.clone()).await?;
     let expected = tool.peer.connection.clone();
     let name = tool.spec.name.clone();
@@ -441,7 +423,8 @@ async fn call_external(
         context.uncertain.lock().insert(digest);
         return Err(unknown_effect());
     };
-    host.observe_tool(
+    crate::plugins::observe_tool(
+        host,
         operation,
         &tool.spec.name,
         Some(result.is_error == Some(true)),
@@ -451,7 +434,7 @@ async fn call_external(
     Ok(serde_json::to_string(&result)?)
 }
 
-fn unknown_effect() -> anyhow::Error {
+pub(super) fn unknown_effect() -> anyhow::Error {
     crate::error::ApiError(
         connectrpc::ErrorCode::Unknown,
         "外部操作の成否を確認できません。自動再送を停止しました。",
@@ -518,5 +501,26 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
     .await?;
     host.shutdown.cancel();
     running.await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn declared_execute_uses_the_execution_approval_gate() -> Result<()> {
+    let effect = tool_effect(&json!({"tool_effects":{"build":"execute"}}), "build");
+    let action = Action::new(
+        Target {
+            receiver: "mcp/local".into(),
+            revision: "1".into(),
+            operation: "build".into(),
+            effect,
+            device: None,
+        },
+        Map::new(),
+    )?;
+    assert_eq!(
+        crate::approval::evaluate(&action, &w::Policy::default(), &[])?,
+        ene_core::policy::Gate::Card
+    );
     Ok(())
 }

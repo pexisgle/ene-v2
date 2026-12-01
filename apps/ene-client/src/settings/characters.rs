@@ -30,6 +30,7 @@ pub(super) fn row(
         .then(|| character_form::render(settings, snapshot, cx));
     widgets::card(theme)
         .child(row)
+        .children(character_form::preview_reply(settings, Some(&id), theme))
         .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
         .when(
             settings.editing(Form::Companion, &format!("new-companion/{id}"))
@@ -188,7 +189,8 @@ fn preview_button(
     model: &w::ModelSelection,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let profile = character.profile.clone();
+    let id = character.id.clone();
+    let profile = (*character.profile).clone();
     let model = model.clone();
     widgets::action_button(
         format!("{}-preview", character.id),
@@ -196,15 +198,7 @@ fn preview_button(
         ButtonStyle::new(Tone::Soft).icon(Icon::Sparkles),
         cx,
         move |window, _, cx| {
-            window.apply_settings(
-                Action::Preview(w::PreviewRequest {
-                    profile: profile.clone(),
-                    model: Some(model.clone()).into(),
-                    input: "初対面です。簡単に自己紹介をお願いします。".into(),
-                    ..Default::default()
-                }),
-                cx,
-            );
+            window.preview_character(Some(id.clone()), profile.clone(), model.clone(), cx);
         },
     )
 }

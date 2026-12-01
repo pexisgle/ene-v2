@@ -14,6 +14,20 @@ const OUTPUT_LIMIT: usize = 24 * 1024;
 const SCAN_LIMIT: usize = 20_000;
 const GREP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESULTS: usize = 500;
+pub(crate) struct Output {
+    pub(crate) metadata: Value,
+    pub(crate) frame: Option<ene_rpc::ScreenFrame>,
+}
+
+impl From<Value> for Output {
+    fn from(metadata: Value) -> Self {
+        Self {
+            metadata,
+            frame: None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WorkToolError {
     #[error("the workspace has changed")]
@@ -53,6 +67,10 @@ pub(crate) enum WorkToolError {
     #[error("the command exceeded the 60 second limit")]
     CommandTimedOut,
     #[error(transparent)]
+    Image(#[from] image::ImageError),
+    #[error(transparent)]
+    EncodeFrame(#[from] anyhow::Error),
+    #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
     Regex(#[from] regex::Error),
@@ -71,9 +89,9 @@ impl Workspace {
         self: Arc<Self>,
         capability: &str,
         input: Value,
-    ) -> Result<Value, WorkToolError> {
+    ) -> Result<Output, WorkToolError> {
         if shell::owns(capability) {
-            return shell::run_shell(&self, input).await;
+            return shell::run_shell(&self, input).await.map(Into::into);
         }
         self.execute(capability, input).await
     }

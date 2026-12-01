@@ -1,5 +1,5 @@
 use super::*;
-use crate::{approval::Operation, device::DeviceCommands as _};
+use crate::approval::Operation;
 use serde_json::Map;
 
 fn exposed(capability: &w::Capability, trigger: Trigger) -> bool {
@@ -59,13 +59,14 @@ pub(super) async fn definitions(
 
 pub(super) async fn invoke(
     host: &Host,
-    dialogue: &Dialogue,
+    dialogue: &std::sync::Arc<Dialogue>,
     name: &str,
     input: Map<String, Value>,
 ) -> Result<String> {
     let companion = dialogue.companion.clone();
     let turn = dialogue.turn.clone();
     let name = name.to_owned();
+    let dialogue = dialogue.clone();
     let operation = Operation {
         companion: companion.clone(),
         run: turn.clone(),
@@ -75,13 +76,6 @@ pub(super) async fn invoke(
     let action = host
         .call(move |actor| {
             Box::pin(async move {
-                if !actor
-                    .turns
-                    .get(&companion)
-                    .is_some_and(|current| current.id == turn)
-                {
-                    return Err(invalid("dialogue turn is no longer active"));
-                }
                 let mut eligible = available(actor, &companion)
                     .iter()
                     .filter(|cap| exposed(cap, Trigger::User) && alias(cap) == name);
@@ -89,10 +83,71 @@ pub(super) async fn invoke(
                     .next()
                     .filter(|_| eligible.next().is_none())
                     .ok_or_else(|| missing("device capability no longer available"))?;
-                actor.prepare_device(&companion, &capability.name, input)
+                let action =
+                    crate::device::prepare_device(actor, &companion, &capability.name, input)?;
+                super::tools::check_tool(
+                    actor,
+                    &dialogue,
+                    action.target().operation.starts_with("body."),
+                )
+                .await?;
+                Ok(action)
             })
         })
         .await?;
     let reply = host.run_device(&operation, action).await?;
     Ok(reply.result_json)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let (host, running) = Actor::start(state.path().to_owned()).await?;
+    let dialogue = std::sync::Arc::new(Dialogue {
+        companion: "ene".into(),
+        turn: "group".into(),
+        direct: Some("move".into()),
+        cancel: host.shutdown.child_token(),
+        grouped: true,
+        scheduled: false,
+        deferred: Default::default(),
+    });
+    let mut stream = host
+        .call({
+            let dialogue = dialogue.clone();
+            move |actor| {
+                Box::pin(async move {
+                    actor
+                        .groups
+                        .insert(dialogue.turn.clone(), Some("other".into()));
+                    actor.turns.insert(
+                        dialogue.companion.clone(),
+                        crate::actor::Turn {
+                            id: dialogue.turn.clone(),
+                            cancel: dialogue.cancel.clone(),
+                            partial_text: String::new(),
+                        },
+                    );
+                    crate::verification_tests::body_operation_stream(actor)
+                })
+            }
+        })
+        .await?;
+    let name = crate::device::grants::tool_name("body.motion");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        invoke(&host, &dialogue, &name, Map::new()),
+    )
+    .await?;
+    assert!(
+        result
+            .expect_err("other owns the utterance")
+            .to_string()
+            .contains("owns this utterance")
+    );
+    assert!(stream.try_recv().is_err());
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
 }

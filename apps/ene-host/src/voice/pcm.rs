@@ -62,19 +62,22 @@ pub(crate) fn wav(rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
         pcm.len().is_multiple_of(SAMPLE_BYTES),
         "the audio has an odd number of PCM bytes"
     );
-    let size = u32::try_from(pcm.len()).context("the audio is too large for a WAV")?;
+    ensure!(
+        pcm.len() <= (u32::MAX - 36) as usize,
+        "the audio is too large for a WAV"
+    );
     let mut data = Vec::with_capacity(44 + pcm.len());
-    data.extend(b"RIFF");
-    data.extend((36 + size).to_le_bytes());
-    data.extend(b"WAVEfmt ");
-    data.extend(16u32.to_le_bytes());
-    data.extend([1, 0, 1, 0]);
-    data.extend(rate.to_le_bytes());
-    data.extend(rate.saturating_mul(2).to_le_bytes());
-    data.extend([2, 0, 16, 0]);
-    data.extend(b"data");
-    data.extend(size.to_le_bytes());
-    data.extend(pcm);
+    let spec = wav_codec::WavSpec {
+        channels: 1,
+        sample_rate: rate,
+        bits_per_sample: 16,
+        sample_format: wav_codec::SampleFormat::Int,
+    };
+    let mut writer = wav_codec::WavWriter::new(std::io::Cursor::new(&mut data), spec)?;
+    for sample in pcm.as_chunks::<2>().0 {
+        writer.write_sample(i16::from_le_bytes(*sample))?;
+    }
+    writer.finalize()?;
     Ok(data)
 }
 

@@ -240,12 +240,20 @@ impl Wire {
 
     /// Forwards the meter only when it moved enough to be visible.
     fn report(&mut self, meter: Meter) {
-        if meter == self.last && meter.level.abs_diff(self.last.level) < LEVEL_STEP {
+        if !meter_changed(self.last, meter) {
             return;
         }
         self.last = meter;
         let _closed = self.signals.events.send(VoiceEvent::State(meter));
     }
+}
+
+fn meter_changed(previous: Meter, next: Meter) -> bool {
+    (Meter {
+        level: previous.level,
+        ..next
+    }) != previous
+        || next.level.abs_diff(previous.level) >= LEVEL_STEP
 }
 
 fn mixdown<T>(buffer: &[T], channels: usize) -> Vec<f32>
@@ -295,6 +303,15 @@ mod tests {
         assert!((mono[1] + 0.2).abs() < 1e-6);
         assert!(mono[2].abs() < 1e-6);
         assert_eq!(mixdown(&[f32::NAN], 1), vec![0.0]);
+    }
+
+    #[test]
+    fn one_level_of_jitter_is_ignored_but_gate_changes_are_reported() {
+        let before = Meter::default();
+        let next = Meter { level: 1, ..before };
+        assert!(!meter_changed(before, next));
+        assert!(meter_changed(before, Meter { level: 2, ..before }));
+        assert!(meter_changed(before, Meter { gate: true, ..next }));
     }
 
     #[test]

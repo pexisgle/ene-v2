@@ -180,9 +180,9 @@ mod guest {
     pub fn ene_invoke(Json(operation): Json<Operation>) -> FnResult<Json<Value>> {
         match operation {
             Operation::Transcribe { request } => {
-                if request.sample_rate != 24_000 || request.pcm_base64.is_empty() {
+                if request.sample_rate != 16_000 || request.pcm_base64.is_empty() {
                     return Err(
-                        extism_pdk::Error::msg("expected nonempty 24 kHz fixture audio").into(),
+                        extism_pdk::Error::msg("expected nonempty 16 kHz fixture audio").into(),
                     );
                 }
                 return Ok(Json(serde_json::to_value(TranscriptionResult {

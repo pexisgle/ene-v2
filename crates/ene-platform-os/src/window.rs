@@ -88,19 +88,6 @@ impl PodWindow {
         }
     }
 
-    /// Shows or hides the pod without taking focus.
-    pub fn set_visible(self, visible: bool) {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
-        // SAFETY: `self.0` is a live window handle; `ShowWindow` only changes
-        // that window's visibility.
-        unsafe {
-            let _discarded = ShowWindow(self.0, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
-        if visible {
-            self.keep_topmost();
-        }
-    }
-
     /// Keeps the pod above other windows without activating it.
     pub fn keep_topmost(self) {
         // SAFETY: `self.0` is a live window handle (see `current`).

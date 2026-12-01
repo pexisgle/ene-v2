@@ -42,6 +42,7 @@ fn attach_pod_window() {
 
 /// The window and tray wiring handed to the gpui event loop.
 pub(crate) struct DesktopInit {
+    pub(crate) access: tokio::sync::watch::Sender<network::DeviceAccess>,
     pub(crate) actions: mpsc::Sender<network::Action>,
     pub(crate) updates: mpsc::Receiver<network::Update>,
     pub(crate) renderer: Option<Renderer>,
@@ -57,6 +58,7 @@ pub(crate) struct DesktopInit {
 pub(crate) fn open(init: DesktopInit) {
     let DesktopInit {
         actions,
+        access,
         updates,
         renderer,
         config,
@@ -103,6 +105,7 @@ pub(crate) fn open(init: DesktopInit) {
                             cx,
                             window::WindowInit {
                                 actions,
+                                access,
                                 updates,
                                 renderer,
                                 config,

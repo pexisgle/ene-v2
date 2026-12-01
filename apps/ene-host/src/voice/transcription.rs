@@ -31,7 +31,7 @@ pub(crate) async fn transcribe(
     let options = Options::parse(&model.connection)?;
     let language = options.language();
     if let Some(plugin) = model.plugin() {
-        let (reply, events) = plugin
+        let (reply, events, _) = plugin
             .invoke(
                 ene_plugin::Operation::Transcribe {
                     request: ene_plugin::TranscriptionRequest {

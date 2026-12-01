@@ -259,7 +259,8 @@ fn edit_cell(connection: &w::Connection, editing: bool, cx: &Context<Window>) ->
                 .filter(|kind| *kind != w::ProviderKind::Unspecified)
                 .unwrap_or(w::ProviderKind::OpenaiCompatible);
             settings.all_mcp_tools = draft.mcp_tools.all;
-            settings.schema_raw = false;
+            settings.schema_raw = schema_options::is_agent_platform(&draft.adapter)
+                && schema_options::Options::parse(&draft.options_json).is_none();
             settings.open(Form::Provider, id.clone(), specs, gpui, cx);
             cx.notify();
         },
@@ -298,13 +299,13 @@ fn delete_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
 /// The probe outcome of one connection as an explicit state word.
 fn probe_pill(settings: &Settings, id: &str, theme: &Theme) -> AnyElement {
     match settings.probe_result(id) {
-        Some(Ok(())) => crate::ui::widgets::status_pill(
+        Some(w::probe_result::Status::Ok) => crate::ui::widgets::status_pill(
             "接続先を確認済み",
             Some(theme.mint),
             theme.mint_soft,
             theme.mint_fg,
         ),
-        Some(Err(_)) => crate::ui::widgets::status_pill(
+        Some(_) => crate::ui::widgets::status_pill(
             "接続エラー",
             Some(theme.danger),
             theme.danger_soft,

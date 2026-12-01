@@ -1,7 +1,7 @@
-use super::{COMMAND_KEYS, PATH_KEYS, RuleEffect, URL_KEYS};
+use super::{Action, COMMAND_KEYS, PATH_KEYS, RuleEffect, URL_KEYS};
 use globset::{GlobBuilder, GlobMatcher};
-use serde_json::{Map, Value};
-use url::Url;
+use serde_json::Value;
+use url::{Host, Url};
 
 /// The kind of typed target a pattern is compared against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,7 +25,7 @@ fn target_kind(key: &str) -> Option<TargetKind> {
 }
 
 /// Collects the typed targets a saved rule pattern is matched against.
-fn collect_targets(key: Option<&str>, value: &Value, out: &mut Vec<(TargetKind, String)>) {
+fn collect_targets<'a>(key: Option<&str>, value: &'a Value, out: &mut Vec<(TargetKind, &'a str)>) {
     match value {
         Value::Object(entries) => {
             for (name, value) in entries {
@@ -41,15 +41,10 @@ fn collect_targets(key: Option<&str>, value: &Value, out: &mut Vec<(TargetKind, 
             let Some(kind) = key.and_then(target_kind) else {
                 return;
             };
-            let text = text.trim();
             if text.is_empty() {
                 return;
             }
-            match kind {
-                TargetKind::Path => out.push((kind, normalize_path(text))),
-                TargetKind::Url => out.push((kind, text.to_owned())),
-                TargetKind::Command => out.push((kind, text.to_owned())),
-            }
+            out.push((kind, text));
         }
         _ => {}
     }
@@ -57,19 +52,119 @@ fn collect_targets(key: Option<&str>, value: &Value, out: &mut Vec<(TargetKind, 
 
 fn normalize_path(value: &str) -> String {
     value
-        .replace('\\', "/")
+        .replace(std::path::MAIN_SEPARATOR, "/")
         .split('/')
         .filter(|part| *part != ".")
         .collect::<Vec<_>>()
         .join("/")
 }
 
-fn glob_for(kind: TargetKind, pattern: &str) -> Option<GlobMatcher> {
-    let (pattern, case_insensitive) = match kind {
-        TargetKind::Path => (normalize_path(pattern), cfg!(windows)),
-        TargetKind::Command => (pattern.to_owned(), cfg!(windows)),
-        TargetKind::Url => (pattern.to_owned(), true),
+// A command or URL component is text, including on Windows where a filesystem
+// glob would treat backslashes as path separators. Only '*' is a wildcard.
+fn text_matches(pattern: &str, value: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let prefix = parts.next().unwrap_or_default();
+    let Some(suffix) = parts.next_back() else {
+        return value == prefix;
     };
+    let Some(mut rest) = value
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for part in parts {
+        let Some((_, tail)) = rest.split_once(part) else {
+            return false;
+        };
+        rest = tail;
+    }
+    true
+}
+
+fn optional_matches(pattern: Option<&str>, value: Option<&str>, allow_extra: bool) -> bool {
+    match pattern {
+        Some(pattern) => value.is_some_and(|value| text_matches(pattern, value)),
+        None => value.is_none() || allow_extra,
+    }
+}
+
+fn url_matches(rule: &Url, value: &Url) -> bool {
+    // A trailing star can still cover a query or fragment on a matching path.
+    // Each explicitly scoped component must match its own part of the URL.
+    rule.scheme() == value.scheme()
+        && rule.port() == value.port()
+        && text_matches(rule.username(), value.username())
+        && optional_matches(rule.password(), value.password(), false)
+        && optional_matches(
+            rule.host_str().map(str::to_ascii_lowercase).as_deref(),
+            value.host_str().map(str::to_ascii_lowercase).as_deref(),
+            false,
+        )
+        && text_matches(rule.path(), value.path())
+        && optional_matches(rule.query(), value.query(), rule.path().ends_with('*'))
+        && optional_matches(
+            rule.fragment(),
+            value.fragment(),
+            rule.query().unwrap_or(rule.path()).ends_with('*'),
+        )
+}
+
+// url::Url requires a concrete scheme and numeric port. A wildcard in either
+// field is matched against the destination before parsing the rest of the rule.
+fn wildcard_authority(pattern: &str, value: &Url) -> Option<Url> {
+    let (scheme, rest) = pattern.split_once("://")?;
+    if !text_matches(&scheme.to_ascii_lowercase(), value.scheme()) {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host_port = authority.rsplit('@').next()?;
+    if let Some((_, port)) = host_port.rsplit_once(':')
+        && port.contains('*')
+        && port.bytes().all(|b| b == b'*' || b.is_ascii_digit())
+    {
+        let actual = value.port_or_known_default()?.to_string();
+        if !text_matches(port, &actual) {
+            return None;
+        }
+        return Url::parse(&format!(
+            "{}://{}{}{}",
+            value.scheme(),
+            &authority[..authority.len() - port.len()],
+            actual,
+            &rest[end..]
+        ))
+        .ok();
+    }
+    Url::parse(&format!("{}://{rest}", value.scheme())).ok()
+}
+
+fn matches_url(pattern: &str, text: &str, mode: RuleEffect) -> bool {
+    // Historical rules may be arbitrary globs over the entire URL. An
+    // ambiguous restriction remains effective; a scoped allow needs a host.
+    let restrictive = |value: &str| {
+        mode != RuleEffect::Allow
+            && text_matches(&pattern.to_ascii_lowercase(), &value.to_ascii_lowercase())
+    };
+    let Ok(value) = Url::parse(text) else {
+        return restrictive(text);
+    };
+    if let Some(rule) = Url::parse(pattern)
+        .ok()
+        .or_else(|| wildcard_authority(pattern, &value))
+    {
+        return url_matches(&rule, &value);
+    }
+    Host::parse(pattern)
+        .ok()
+        .zip(value.host_str())
+        .is_some_and(|(rule, host)| text_matches(&rule.to_string(), &host.to_ascii_lowercase()))
+        || restrictive(text)
+        || restrictive(&value[url::Position::BeforePath..])
+}
+
+fn path_glob(pattern: &str) -> Option<GlobMatcher> {
     let pattern: String = pattern
         .chars()
         .flat_map(|ch| {
@@ -81,7 +176,6 @@ fn glob_for(kind: TargetKind, pattern: &str) -> Option<GlobMatcher> {
         })
         .collect();
     GlobBuilder::new(&pattern)
-        .case_insensitive(case_insensitive)
         .backslash_escape(true)
         .build()
         .ok()
@@ -89,37 +183,26 @@ fn glob_for(kind: TargetKind, pattern: &str) -> Option<GlobMatcher> {
 }
 
 /// A scoped allow must cover every extracted target in the operation.
-pub(super) fn pattern_matches(
-    pattern: &str,
-    arguments: &Map<String, Value>,
-    mode: RuleEffect,
-) -> bool {
+pub(super) fn pattern_matches(pattern: &str, action: &Action, mode: RuleEffect) -> bool {
     let pattern = pattern.trim();
     if pattern == "*" {
         return true;
     }
     let mut candidates = Vec::new();
-    for (key, value) in arguments {
+    for (key, value) in &action.arguments {
         collect_targets(Some(key), value, &mut candidates);
     }
     if candidates.is_empty() {
         return false;
     }
-    let globs = [TargetKind::Path, TargetKind::Command, TargetKind::Url]
-        .map(|kind| glob_for(kind, pattern));
-    let matches = |(kind, value): &(TargetKind, String)| {
-        let index = match kind {
-            TargetKind::Path => 0,
-            TargetKind::Command => 1,
-            TargetKind::Url => 2,
-        };
-        globs[index].as_ref().is_some_and(|glob| {
-            glob.is_match(value)
-                || (*kind == TargetKind::Url
-                    && Url::parse(value)
-                        .ok()
-                        .is_some_and(|url| url.host_str().is_some_and(|host| glob.is_match(host))))
-        })
+    let workspace = action.target.receiver.starts_with("workspace/");
+    let path = path_glob(&normalize_path(pattern));
+    let matches = |&(kind, value): &(TargetKind, &str)| match kind {
+        TargetKind::Path if workspace => path
+            .as_ref()
+            .is_some_and(|g| g.is_match(normalize_path(value))),
+        TargetKind::Path | TargetKind::Command => text_matches(pattern, value),
+        TargetKind::Url => matches_url(pattern, value, mode),
     };
     if mode == RuleEffect::Allow {
         candidates.iter().all(matches)

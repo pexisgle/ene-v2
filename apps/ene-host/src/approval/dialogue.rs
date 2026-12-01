@@ -108,17 +108,17 @@ pub(crate) async fn policy_tool(
                 && (cards.len() == 1 || normalized.contains(&pending.card.id))
         })
         .ok_or_else(|| denied("approval target is ambiguous"))?;
-    actor
-        .answer_from(
-            w::ApprovalAnswer {
-                mutation: crate::chat::mutation(),
-                id: pending.card.id.clone(),
-                digest: pending.card.digest.clone(),
-                choice: direct_choice.into(),
-                ..Default::default()
-            },
-            "dialogue",
-        )
-        .await?;
+    answer_from(
+        actor,
+        w::ApprovalAnswer {
+            mutation: crate::chat::mutation(),
+            id: pending.card.id.clone(),
+            digest: pending.card.digest.clone(),
+            choice: direct_choice.into(),
+            ..Default::default()
+        },
+        "dialogue",
+    )
+    .await?;
     Ok("Approval recorded.".into())
 }

@@ -21,3 +21,8 @@ extism-pdk = { version = "1.4.1", default-features = false }
 [[example]]
 name = "reference"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "speech_fixture"
+path = "tests/fixtures/speech.rs"
+crate-type = ["cdylib"]

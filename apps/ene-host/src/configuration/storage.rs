@@ -30,6 +30,34 @@ pub(super) fn rule_identity(rule: &w::Rule) -> String {
     digest
 }
 
+/// Stage external settings data off the actor. Once the actor publishes it,
+/// it sends the old key or path to retire. Dropping the sender discards the
+/// staged data, including when shutdown interrupts a blocking OS operation.
+pub(crate) async fn staged<T: Send + 'static, R, D: FnOnce(String)>(
+    prepare: impl FnOnce() -> Result<(T, Option<String>, D)> + Send + 'static,
+    publish: impl AsyncFnOnce(T, tokio::sync::oneshot::Sender<Option<String>>) -> Result<R>,
+) -> Result<R> {
+    let (ready, prepared) = tokio::sync::oneshot::channel();
+    let (accept, accepted) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || match prepare() {
+        Ok((value, staged, discard)) => {
+            let _closed = ready.send(Ok(value));
+            if let Some(retired) = accepted.blocking_recv().unwrap_or(staged) {
+                discard(retired);
+            }
+        }
+        Err(error) => {
+            let _closed = ready.send(Err(error));
+        }
+    });
+    let result = match prepared.await? {
+        Ok(value) => publish(value, accept).await,
+        Err(error) => Err(error),
+    };
+    worker.await?;
+    result
+}
+
 pub(crate) async fn save<T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static>(
     db: &SqlitePool,
     kind: &str,

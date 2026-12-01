@@ -3,7 +3,7 @@ use x11rb::{
     connection::Connection as _,
     protocol::{
         screensaver::{self, ConnectionExt as _},
-        xproto::{ConnectionExt as _, ImageFormat, ImageOrder},
+        xproto::ConnectionExt as _,
     },
     rust_connection::RustConnection,
 };
@@ -92,68 +92,44 @@ pub(super) fn check_target(point: Option<(i32, i32)>, focus: u64) -> Result<()> 
 
 pub(super) fn capture(region: Bounds) -> Result<RgbImage> {
     let (connection, screen) = x11rb::connect(None)?;
-    let setup = connection.setup();
-    let screen = &setup.roots[screen];
+    let screen = &connection.setup().roots[screen];
     ensure!(
         u64::from(region.width) * u64::from(region.height) <= 40_000_000,
         "screen is too large"
     );
-    let image = connection
-        .get_image(
-            ImageFormat::Z_PIXMAP,
-            screen.root,
-            0,
-            0,
-            region.width.try_into()?,
-            region.height.try_into()?,
-            u32::MAX,
-        )?
-        .reply()?;
-    let format = setup
-        .pixmap_formats
-        .iter()
-        .find(|format| format.depth == image.depth)
-        .context("X11 pixmap format missing")?;
+    let (image, visual_id) = x11rb::image::Image::get(
+        &connection,
+        screen.root,
+        0,
+        0,
+        region.width.try_into()?,
+        region.height.try_into()?,
+    )?;
+    ensure!(
+        matches!(
+            image.bits_per_pixel(),
+            x11rb::image::BitsPerPixel::B24 | x11rb::image::BitsPerPixel::B32
+        ),
+        "unsupported X11 pixel format"
+    );
     let visual = screen
         .allowed_depths
         .iter()
         .flat_map(|depth| &depth.visuals)
-        .find(|visual| visual.visual_id == screen.root_visual)
+        .find(|visual| visual.visual_id == visual_id)
         .context("X11 screen visual missing")?;
-    let bytes = usize::from(format.bits_per_pixel / 8);
-    ensure!(matches!(bytes, 3 | 4), "unsupported X11 pixel format");
-    let stride = image.data.len() / region.height as usize;
-    ensure!(
-        stride >= region.width as usize * bytes,
-        "incomplete X11 image"
-    );
-    let little_endian = setup.image_byte_order == ImageOrder::LSB_FIRST;
-    let channel = |pixel: u32, mask: u32| {
-        if mask == 0 {
-            return 0;
-        }
-        let shift = mask.trailing_zeros();
-        (u64::from((pixel & mask) >> shift) * 255 / u64::from(mask >> shift)) as u8
-    };
-    let mut rgb = Vec::with_capacity(region.width as usize * region.height as usize * 3);
-    for row in image.data.chunks(stride).take(region.height as usize) {
-        for pixel in row.chunks_exact(bytes).take(region.width as usize) {
-            let mut word = [0; 4];
-            let value = if little_endian {
-                word[..bytes].copy_from_slice(pixel);
-                u32::from_le_bytes(word)
-            } else {
-                word[4 - bytes..].copy_from_slice(pixel);
-                u32::from_be_bytes(word)
-            };
-            rgb.extend([
-                channel(value, visual.red_mask),
-                channel(value, visual.green_mask),
-                channel(value, visual.blue_mask),
-            ]);
-        }
+    let masks = [visual.red_mask, visual.green_mask, visual.blue_mask];
+    Ok(RgbImage::from_fn(region.width, region.height, |x, y| {
+        let pixel = image.get_pixel(x as u16, y as u16);
+        image::Rgb(masks.map(|mask| scale(pixel, mask)))
+    }))
+}
+fn scale(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
     }
-    RgbImage::from_raw(region.width, region.height, rgb).context("incomplete X11 image")
+    let shift = mask.trailing_zeros();
+    (u64::from((pixel & mask) >> shift) * 255 / u64::from(mask >> shift)) as u8
 }
 
 #[cfg(test)]
@@ -197,7 +173,13 @@ mod tests {
 
         let mut frame = None;
         async fn shot(frame: &mut Option<Frame>) -> Result<Option<w::ScreenFrame>> {
-            execute(frame, "test-run".into(), json!({"action":"screenshot"})).await
+            execute(
+                frame,
+                "test-run".into(),
+                json!({"action":"screenshot"}),
+                || true,
+            )
+            .await
         }
         let image = shot(&mut frame).await?.context("empty screenshot")?;
         assert!(image.jpeg.starts_with(&[0xff, 0xd8]));
@@ -210,7 +192,7 @@ mod tests {
         );
         let incorrect = json!({"action":"key","key":"Enter","frame_id":image.id});
         assert!(
-            execute(&mut frame, "wrong-run".into(), incorrect)
+            execute(&mut frame, "wrong-run".into(), incorrect, || true)
                 .await
                 .is_err()
         );
@@ -224,12 +206,12 @@ mod tests {
             let image = shot(&mut frame).await?.context("empty screenshot")?;
             action["frame_id"] = json!(image.id);
             assert!(
-                execute(&mut frame, "test-run".into(), action.clone())
+                execute(&mut frame, "test-run".into(), action.clone(), || true)
                     .await?
                     .is_none()
             );
             assert!(
-                execute(&mut frame, "test-run".into(), action)
+                execute(&mut frame, "test-run".into(), action, || true)
                     .await
                     .is_err()
             );
@@ -247,7 +229,8 @@ mod tests {
             execute(
                 &mut frame,
                 "test-run".into(),
-                json!({"action":"key","key":"Enter","frame_id":stale.id})
+                json!({"action":"key","key":"Enter","frame_id":stale.id}),
+                || true
             )
             .await
             .is_err()

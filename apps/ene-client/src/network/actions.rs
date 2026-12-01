@@ -66,12 +66,12 @@ pub(super) async fn call(
             let tools = clients
                 .settings
                 .mcp_tools(w::Id {
-                    id,
+                    id: id.clone(),
                     ..Default::default()
                 })
                 .await?
                 .into_owned();
-            updates.send(Update::McpTools(tools.ids)).await?;
+            updates.send(Update::McpTools(id, tools.ids)).await?;
             return Ok(());
         }
         Action::History(companion, before) => {
@@ -96,13 +96,13 @@ pub(super) async fn call(
         Action::DeleteCompanion(query) => {
             return Ok(clients.state.delete_companion(query).await.map(drop)?);
         }
-        Action::Preview(query) => {
+        Action::Preview(id, query) => {
             let preview = clients
                 .state
                 .preview(query)
                 .await
                 .map(|reply| reply.into_owned().text);
-            updates.send(Update::PreviewReply(preview)).await?;
+            updates.send(Update::PreviewReply(id, preview)).await?;
             return Ok(());
         }
         Action::Import(path) => return import(clients, path).await,
@@ -117,8 +117,6 @@ pub(super) async fn call(
         | Action::AvatarScale(_)
         | Action::ResetHistory
         | Action::Workspace(_)
-        | Action::Eyes(_)
-        | Action::Input(_)
         | Action::Speaker(_)
         | Action::ClientPlugin { .. } => anyhow::bail!("connection action routed to an RPC worker"),
     }?;
@@ -219,11 +217,18 @@ async fn setup_model(
 
 /// Reads one character package from disk and imports it.
 async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
+    use tokio::io::AsyncReadExt as _;
+    const LIMIT: u64 = 48 * 1024 * 1024;
+    let file = tokio::fs::File::open(path).await?;
+    let metadata = file.metadata().await?;
     ensure!(
-        tokio::fs::metadata(&path).await?.len() <= 48 * 1024 * 1024,
-        "character file too large"
+        metadata.is_file() && metadata.len() <= LIMIT,
+        "invalid character file size"
     );
-    let package = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() as u64 <= LIMIT, "character file too large");
+    let package = serde_json::from_slice(&bytes)?;
     clients
         .state
         .import_character(w::ImportRequest {
@@ -243,26 +248,46 @@ async fn export(
     path: PathBuf,
 ) -> Result<()> {
     let package = clients.state.export_character(request).await?.into_owned();
-    save_new(path, &package).await?;
-    updates
-        .send(Update::Notice(if package.warnings.is_empty() {
-            "書き出しました。".into()
-        } else {
-            package.warnings.join("\n")
-        }))
-        .await?;
+    let notice = if package.warnings.is_empty() {
+        "書き出しました。".into()
+    } else {
+        package.warnings.join("\n")
+    };
+    tokio::task::spawn_blocking(move || save_new(&path, &package)).await??;
+    updates.send(Update::Notice(notice)).await?;
     Ok(())
 }
 
-async fn save_new(path: PathBuf, package: &impl Serialize) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let bytes = serde_json::to_vec(package)?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
-    file.write_all(&bytes).await?;
-    file.sync_all().await?;
+fn save_new(path: &Path, package: &impl Serialize) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut writer = std::io::BufWriter::new(file.as_file_mut());
+    serde_json::to_writer(&mut writer, package)?;
+    writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?
+        .sync_all()?;
+    file.persist_noclobber(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_publishes_only_complete_new_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("character.json");
+        let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
+        assert!(save_new(&path, &invalid).is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        save_new(&path, &"first")?;
+        assert!(save_new(&path, &"second").is_err());
+        assert_eq!(std::fs::read_to_string(path)?, r#""first""#);
+        Ok(())
+    }
 }

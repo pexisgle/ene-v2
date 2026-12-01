@@ -1,5 +1,5 @@
 use crate::voice::{Tuning, options::Options};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use ene_rpc::Connection;
 use serde::Deserialize;
 use serde_json::Value;
@@ -161,7 +161,10 @@ impl Engine {
         }) {
             let program = engine_path(options.engine_path.clone())
                 .ok_or_else(|| crate::error::missing("VOICEVOX engine not installed"))?;
-            let port = url.port().unwrap_or(50021).to_string();
+            let port = url
+                .port_or_known_default()
+                .context("missing HTTP port")?
+                .to_string();
             let host = url
                 .host_str()
                 .unwrap_or("127.0.0.1")
@@ -405,6 +408,22 @@ mod tests {
         );
         assert!(is_sakura_endpoint("https://api.ai.sakura.ad.jp/v1"));
         assert!(!is_sakura_endpoint("http://127.0.0.1:50021"));
+    }
+
+    #[test]
+    fn a_local_engine_uses_the_effective_http_port() -> Result<()> {
+        for (address, port) in [
+            ("http://localhost", 50021),
+            ("http://localhost:80", 80),
+            ("http://localhost:10000", 10000),
+        ] {
+            let base = endpoint(&Connection {
+                endpoint: address.into(),
+                ..Default::default()
+            })?;
+            assert_eq!(url::Url::parse(&base)?.port_or_known_default(), Some(port));
+        }
+        Ok(())
     }
 
     #[test]

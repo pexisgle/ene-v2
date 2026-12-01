@@ -290,10 +290,6 @@ impl Instance {
                         let value = self.call::<EmbeddingResult>("ene_invoke", input, Some(context.clone()), cancel, timeout).await?;
                         Ok(serde_json::to_value(value)?)
                     }
-                    Operation::Synthesize { .. } => {
-                        let value = self.call::<SynthesisResult>("ene_invoke", input, Some(context.clone()), cancel, timeout).await?;
-                        Ok(serde_json::to_value(value)?)
-                    }
                     Operation::Transcribe { .. } => {
                         let value = self.call::<TranscriptionResult>("ene_invoke", input, Some(context.clone()), cancel, timeout).await?;
                         Ok(serde_json::to_value(value)?)
@@ -306,7 +302,13 @@ impl Instance {
         let plugin = self.plugin.take();
         let result = async {
             let value = result?;
-            context.validator.lock().finish()?;
+            {
+                let events = context.validator.lock();
+                events.finish()?;
+                if events.needs_audio_handle() {
+                    <SynthesisResult as serde::Deserialize>::deserialize(&value)?;
+                }
+            }
             tokio::select! { biased;
                 _ = cancel.cancelled() => return Err(anyhow::anyhow!("cancelled")),
                 _ = context.events.closed() => return Err(anyhow::anyhow!("cancelled")),
@@ -318,12 +320,6 @@ impl Instance {
             self.plugin = plugin;
         }
         result
-    }
-
-    /// Whether a plugin is still attached. A cancelled or failed call takes
-    /// the plugin out; the owner reloads the instance before the next call.
-    pub fn is_usable(&self) -> bool {
-        self.plugin.is_some()
     }
 
     /// Run the guest's initialization hook. A provider entry declares its

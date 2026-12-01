@@ -13,7 +13,6 @@ use rig_core::{
         registry::ProviderId,
     },
 };
-use serde::Deserialize;
 use std::{future::Future, time::Duration};
 
 const CANDIDATES: &[&str] = &[
@@ -32,20 +31,9 @@ const CANDIDATES: &[&str] = &[
     "gemini-2.5-pro",
 ];
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Options {
-    project_id: String,
-    location: String,
-}
-
 pub(crate) fn publisher(connection: &Connection) -> Result<String> {
-    let options: Options = if connection.options_json.trim().is_empty() {
-        Options::default()
-    } else {
-        serde_json::from_str(&connection.options_json)
-            .map_err(|_| invalid("invalid Google Agent Platform options"))?
-    };
+    let options = agent_platform::Options::parse(&connection.options_json)
+        .ok_or_else(|| invalid("invalid Google Agent Platform options"))?;
     agent_platform::publisher(
         &connection.endpoint,
         options.project_id.trim(),
@@ -105,10 +93,7 @@ impl AgentPlatform {
     pub(super) async fn models(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for batch in CANDIDATES.chunks(4) {
-            let requests: Vec<_> = batch
-                .iter()
-                .map(|&model| self.verify_model(model))
-                .collect();
+            let requests = batch.iter().map(|&model| self.verify_model(model));
             for result in futures_util::future::join_all(requests).await {
                 if let Some(model) = result? {
                     names.push(model.to_owned());
@@ -145,7 +130,10 @@ impl AgentPlatform {
             )
             .into()),
             status if status.is_success() => {
-                let body: serde_json::Value = response.json().await.unwrap_or_default();
+                let Ok(bytes) = super::bounded_body(response, 16 * 1024).await else {
+                    return Ok(None);
+                };
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
                 let valid = body
                     .get("totalTokens")
                     .and_then(serde_json::Value::as_u64)

@@ -55,6 +55,7 @@ impl Playback {
         });
     }
 
+    #[cfg(test)]
     pub fn times(&self) -> Vec<f32> {
         self.outgoing
             .iter()

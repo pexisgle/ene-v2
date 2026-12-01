@@ -1,8 +1,9 @@
 //! Speech contract: synthesis and transcription.
 //!
-//! Audio does not travel in one reply. A synthesis answer is a handle the host
-//! reads back in chunks ([`crate::ServiceRequest::AudioRead`]), because a
-//! minute of speech is larger than the message bound a single reply has.
+//! A synthesis guest can emit [`crate::Event::Audio`] chunks, mark the last
+//! one `done`, and return JSON `null`. It can also return a [`SynthesisResult`]
+//! with a response handle opened during the call. The host reads that handle
+//! through the same broker and checks the declared length.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

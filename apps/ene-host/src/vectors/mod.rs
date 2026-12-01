@@ -9,7 +9,7 @@ use crate::{
     model::{Model, truncate},
     store,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use ene_core::mind::{recall_rank, recall_score};
 use ene_rpc::Memory;
 use sqlx::SqlitePool;
@@ -28,9 +28,6 @@ const SEMANTIC_HITS: usize = 64;
 
 /// Candidate memories one ranking considers, newest first.
 const CANDIDATES: i64 = 1024;
-
-/// The widest vector a provider may answer with.
-const MAX_DIMENSIONS: usize = 8192;
 
 /// How long the vector half of an explicit search may take before the lexical
 /// hits stand alone.
@@ -57,7 +54,7 @@ impl Space {
                 .ok()
                 .filter(serde_json::Value::is_object)
                 .unwrap_or_else(|| serde_json::json!({}));
-        let canonical = serde_json::json!({
+        let mut canonical = serde_json::json!({
             "adapter": model.connection.adapter.trim(),
             "endpoint": model.connection.endpoint.trim_end_matches('/'),
             "model": model.selection.model.trim(),
@@ -65,6 +62,13 @@ impl Space {
             "dimensions": dimensions,
             "preprocessing": PREP,
         });
+        if let Some(plugin) = model.plugin() {
+            canonical["plugin"] = serde_json::json!([
+                model.connection.plugin_id,
+                model.connection.entrypoint,
+                plugin.package_revision()
+            ]);
+        }
         let fingerprint = store::fingerprint(&canonical)?;
         Ok(Self {
             id: format!(
@@ -89,7 +93,6 @@ async fn embedding_of(
         .await?;
     let query = vectors
         .pop()
-        .filter(|vector| !vector.is_empty() && vector.len() <= MAX_DIMENSIONS)
         .ok_or_else(|| anyhow::anyhow!("invalid query embedding"))?;
     let space = Space::of(model, query.len())?;
     if model.selection.dimensions == 0 {
@@ -172,10 +175,6 @@ async fn similarities(
             .map(|(_, row)| truncate(&row.text, 1500).to_owned())
             .collect();
         let vectors = model.embed(input, cancel).await?;
-        ensure!(
-            vectors.len() == missing.len(),
-            "embedding batch size changed"
-        );
         let mut tx = db.begin().await?;
         for ((index, row), vector) in missing.into_iter().zip(vectors) {
             if persist(&mut tx, space, row, &vector).await? {
@@ -196,7 +195,7 @@ async fn persist(
     row: &MemoryRow,
     vector: &[f64],
 ) -> Result<bool> {
-    if vector.len() != space.dimensions || !vector.iter().all(|value| (*value as f32).is_finite()) {
+    if vector.len() != space.dimensions {
         return Ok(false);
     }
     Ok(sqlx::query(
@@ -231,21 +230,23 @@ pub(crate) async fn recall(
     let (space, query) = embedding_of(db, model, question, cancel).await?;
     let rows = candidates(db, companion, 2, false, None, CANDIDATES).await?;
     let semantic = similarities(db, model, &space, &query, &rows, cancel).await?;
-    let lexical: Vec<_> = memories.iter().map(|memory| &memory.id).collect();
+    let lexical_rows = crate::memory::current_rows(db, companion, memories, false).await?;
+    let lexical: Vec<_> = lexical_rows.iter().map(|row| &row.id).collect();
     let semantic: Vec<_> = semantic
         .iter()
         .take(SEMANTIC_HITS)
         .map(|(index, _)| &rows[*index].id)
         .collect();
-    let ranks: HashMap<_, _> = recall_rank([lexical, semantic])
+    let mut ranks: HashMap<_, _> = recall_rank([lexical, semantic])
         .into_iter()
         .map(|(key, rank)| (key.clone(), rank))
         .collect();
     let now = crate::actor::now();
-    let mut candidates: Vec<_> = rows
+    let mut candidates: Vec<_> = lexical_rows
         .into_iter()
+        .chain(rows)
         .filter_map(|row| {
-            let relevance = *ranks.get(&row.id)?;
+            let relevance = ranks.remove(&row.id)?;
             let score = recall_score(relevance, row.importance, row.last_used, now);
             Some((Memory::from(row), score))
         })
@@ -556,6 +557,7 @@ mod tests {
         remember(&db, "erased", "original").await?;
         let pending = candidates(&db, "ene", 2, false, None, 10).await?;
         assert_eq!(pending.len(), 2);
+        sqlx::query("INSERT INTO memory_embeddings SELECT 'test',id,revision,zeroblob(4),unixepoch() FROM memories").execute(&db).await?;
         sqlx::query("UPDATE memories SET revision=2, text='corrected' WHERE id='edited'")
             .execute(&db)
             .await?;
@@ -586,17 +588,65 @@ mod tests {
         let db = store::open(state.path()).await?;
         let (endpoint, fixture) = embeddings().await?;
         let model = embedding_model(&db, state.path(), &endpoint, 3).await?;
-        remember(&db, "oldest", "tea").await?;
+        remember(&db, "oldest", "original lexical match").await?;
         sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
             INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used)
             SELECT 'new-'||i,'ene',0,1,'tea',6,'test',unixepoch()+10,unixepoch()+10 FROM n")
             .bind(CANDIDATES).execute(&db).await?;
-        sqlx::query("INSERT INTO memory_embeddings SELECT ?,id,revision,zeroblob(12),unixepoch() FROM memories WHERE id<>'oldest'")
+        let cancel = CancellationToken::new();
+        let hits = recall(
+            &db,
+            &model,
+            Recall {
+                companion: "ene",
+                question: "original lexical match",
+                memories: &[memory("oldest")],
+            },
+            &cancel,
+        )
+        .await?;
+        assert!(hits.iter().any(|m| m.id == "oldest"));
+        sqlx::query("INSERT OR REPLACE INTO memory_embeddings SELECT ?,id,revision,zeroblob(12),unixepoch() FROM memories WHERE id<>'oldest'")
             .bind(Space::of(&model, 3)?.id).execute(&db).await?;
         assert_eq!(
             backfill_once(&db, &model, "ene", &CancellationToken::new()).await?,
             1
         );
+        fixture.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_embedding_provider_does_not_starve_the_next_companion() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = store::open(state.path()).await?;
+        let (endpoint, fixture) = embeddings().await?;
+        for (id, url) in [("a", format!("{endpoint}/unavailable")), ("b", endpoint)] {
+            let mut model = embedding_model(&db, state.path(), &url, 3).await?;
+            model.connection.id = id.into();
+            model.selection.connection_id = id.into();
+            let companion = ene_rpc::Companion {
+                id: id.into(),
+                models: vec![model.selection],
+                ..Default::default()
+            };
+            let mut write = db.acquire().await?;
+            store::put(&mut write, "companion", id, 0, &companion).await?;
+            store::put(&mut write, "connection", id, 0, &model.connection).await?;
+            remember(&db, id, "tea").await?;
+            sqlx::query("UPDATE memories SET companion_id=? WHERE id=?")
+                .bind(id)
+                .bind(id)
+                .execute(&mut *write)
+                .await?;
+        }
+        let cancel = CancellationToken::new();
+        let models = Models::new(db.clone(), state.path().to_owned())?;
+        crate::memory::backfill_cycle(&models, &db, &cancel).await?;
+        let indexed: Vec<String> = sqlx::query_scalar("SELECT memory_id FROM memory_embeddings")
+            .fetch_all(&db)
+            .await?;
+        assert_eq!(indexed, ["b"]);
         fixture.abort();
         Ok(())
     }

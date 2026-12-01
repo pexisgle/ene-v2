@@ -43,6 +43,10 @@ pub(crate) struct PluginProvider {
 }
 
 impl PluginProvider {
+    pub(crate) fn package_revision(&self) -> &str {
+        &self.package.revision
+    }
+
     pub(crate) async fn open(
         db: SqlitePool,
         models: &Models,
@@ -135,19 +139,19 @@ impl PluginProvider {
         &self,
         operation: Operation,
         cancel: &CancellationToken,
-    ) -> Result<(Value, Vec<Event>)> {
+    ) -> Result<(Value, Vec<Event>, Arc<ProviderServices>)> {
         let mut instance = Instance::load(
             self.package.clone(),
             self.connection.entrypoint.clone(),
             cancel,
         )
         .await?;
-        let services = ProviderServices {
+        let services = Arc::new(ProviderServices {
             provider: self.clone(),
             broker: HttpBroker::with_lifetime(self.grant.clone(), None, cancel.child_token())?,
-        };
+        });
         let (sender, mut receiver) = mpsc::channel(32);
-        let result = instance.invoke(operation, Arc::new(services), sender, cancel);
+        let result = instance.invoke(operation, services.clone(), sender, cancel);
         let collect = async {
             let mut events = Vec::new();
             while let Some(event) = receiver.recv().await {
@@ -156,13 +160,13 @@ impl PluginProvider {
             events
         };
         let (result, events) = tokio::join!(result, collect);
-        Ok((result?, events))
+        Ok((result?, events, services))
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
-        let (_, events) = self
+        let (_, events, _) = self
             .invoke(
                 Operation::ListModels {
                     endpoint: self.connection.endpoint.clone(),
@@ -218,7 +222,7 @@ impl PluginProvider {
         let http_request = self.build_http_request(request, false)?;
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
-        let (_, events) = self
+        let (_, events, _) = self
             .invoke(
                 Operation::GenerateHttp {
                     request: http_request,
@@ -265,7 +269,8 @@ impl HttpGrants for Grant {
             && url.origin() == self.endpoint.origin()
             && url
                 .path()
-                .starts_with(self.endpoint.path().trim_end_matches('/'))
+                .strip_prefix(self.endpoint.path().trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
     fn authorize(&self, provider: &str, headers: &mut HeaderMap) -> Result<(), Failure> {
@@ -277,9 +282,16 @@ impl HttpGrants for Grant {
     }
 }
 
-struct ProviderServices {
+pub(crate) struct ProviderServices {
     provider: PluginProvider,
     broker: HttpBroker,
+}
+
+impl ProviderServices {
+    pub(crate) async fn read_audio(&self, handle: &str) -> Result<ene_plugin::HttpChunk, Failure> {
+        self.check().await?;
+        self.broker.read(handle).await
+    }
 }
 
 impl Services for ProviderServices {
@@ -319,7 +331,9 @@ impl Services for ProviderServices {
                         .open(&self.provider.grant.provider, request)
                         .await?
                 }
-                ServiceRequest::HttpRead { handle } => self.broker.read(&handle).await?,
+                ServiceRequest::HttpRead { handle } | ServiceRequest::AudioRead { handle } => {
+                    self.broker.read(&handle).await?
+                }
                 ServiceRequest::HttpClose { handle } => {
                     self.broker.close(&handle)?;
                     return Ok(Value::Null);
@@ -388,4 +402,25 @@ fn response_headers(raw: BTreeMap<String, String>) -> Result<HeaderMap> {
 
 fn plugin_error() -> HttpError {
     HttpError::permanent(std::io::Error::other("plugin exchange failed"))
+}
+
+#[test]
+fn provider_grant_keeps_requests_under_the_configured_path() -> Result<()> {
+    let grant = Grant {
+        endpoint: Url::parse("https://example.org/v1/")?,
+        headers: HeaderMap::new(),
+        provider: "fixture".into(),
+    };
+    for (path, allowed) in [
+        ("/v1", true),
+        ("/v1/audio", true),
+        ("/v10", false),
+        ("/v1-copy", false),
+    ] {
+        assert_eq!(
+            grant.allows("fixture", &grant.endpoint.join(path)?),
+            allowed
+        );
+    }
+    Ok(())
 }

@@ -1,5 +1,3 @@
-use crate::plugins::ToolObservation as _;
-
 use crate::{
     actor::Host,
     approval::Operation,
@@ -105,7 +103,7 @@ pub(crate) async fn invoke(
         ]),
     )?;
     let authorization = host.authorize(operation, action.clone()).await?;
-    host.observe_tool(operation, "web_search", None).await;
+    crate::plugins::observe_tool(host, operation, "web_search", None).await;
     let result = async {
         let models = host
             .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
@@ -147,8 +145,7 @@ pub(crate) async fn invoke(
         )
     }
     .await;
-    host.observe_tool(operation, "web_search", Some(result.is_err()))
-        .await;
+    crate::plugins::observe_tool(host, operation, "web_search", Some(result.is_err())).await;
     result
 }
 

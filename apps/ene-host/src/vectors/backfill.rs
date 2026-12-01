@@ -4,9 +4,9 @@
 //! a delay. This cycle embeds what nobody asked for yet, bounded per call so
 //! the provider is never saturated by one companion's backlog.
 
-use super::{MAX_DIMENSIONS, Space, candidates, embedding_of, persist, record_dimensions};
+use super::{Space, candidates, embedding_of, persist, record_dimensions};
 use crate::model::{Model, truncate};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use sqlx::SqlitePool;
 use tokio_util::sync::CancellationToken;
 
@@ -62,17 +62,7 @@ pub(crate) async fn backfill_once(
             .map(|row| truncate(&row.text, 1500).to_owned())
             .collect();
         let vectors = model.embed(input, cancel).await?;
-        ensure!(vectors.len() == batch.len(), "embedding batch size changed");
         let dimensions = vectors[0].len();
-        ensure!(
-            (1..=MAX_DIMENSIONS).contains(&dimensions)
-                && vectors.iter().all(|v| v.len() == dimensions),
-            "invalid embedding dimensions"
-        );
-        ensure!(
-            pinned == 0 || pinned == dimensions,
-            "embedding dimensions changed"
-        );
         if space.dimensions != dimensions {
             record_dimensions(db, model, dimensions).await?;
             space = Space::of(model, dimensions)?;

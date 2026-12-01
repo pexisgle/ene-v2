@@ -3950,8 +3950,8 @@ dependencies = [
  "gpui-kit",
  "hex",
  "image",
+ "jsonschema",
  "ksni",
- "libc",
  "parking_lot 0.13.0",
  "private-fs",
  "process-wrap",
@@ -4004,6 +4004,7 @@ name = "ene-domain"
 version = "0.1.8"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -4050,13 +4051,11 @@ dependencies = [
  "regex",
  "reqwest",
  "rig-core",
- "rig-memory",
  "rig-reqwest",
  "rmcp",
  "rubato",
  "serde",
  "serde_json",
- "serde_json_canonicalizer",
  "sha2 0.11.2",
  "sqlx",
  "subtle",
@@ -4183,6 +4182,7 @@ dependencies = [
  "ene-platform-os",
  "exwlshellev",
  "flume",
+ "futures-util",
  "glam",
  "gltf",
  "image",
@@ -10121,20 +10121,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "rig-memory"
-version = "0.47.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a29509f0a89f4f865ecaee6296c8ff48fc39ff23ad0769515f95ea65ca0bb7e"
-dependencies = [
- "base64 0.23.1",
- "memchr",
- "rig-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]

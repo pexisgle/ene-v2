@@ -9,11 +9,36 @@
       "target": "host",
       "file": "reference.wasm",
       "provides": [
-        "character"
+        "character",
+        "hook"
       ],
       "uses": [
         "state"
       ]
+    },
+    {
+      "id": "speech",
+      "target": "host",
+      "file": "reference.wasm",
+      "provides": [
+        "stt"
+      ],
+      "provider": {
+        "id": "reference-stt",
+        "endpoint": "https://example.invalid",
+        "destinations": [
+          "https://example.invalid"
+        ],
+        "auth": {
+          "type": "none"
+        },
+        "models": [
+          {
+            "id": "reference",
+            "name": "Reference transcript"
+          }
+        ]
+      }
     },
     {
       "id": "harness",

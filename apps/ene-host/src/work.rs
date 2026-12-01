@@ -1,5 +1,3 @@
-use crate::device::DeviceCommands as _;
-
 mod device_tool;
 mod runner;
 mod status;
@@ -7,7 +5,7 @@ mod tools;
 
 use runner::run_work;
 pub(crate) use status::active_work;
-use status::session_status;
+use status::{halt_session, session_status};
 
 use crate::{
     actor::{Actor, Host, Turn, id, now},
@@ -66,37 +64,6 @@ fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&st
     };
 }
 
-async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<()> {
-    let Some(work) = actor.work.get_mut(session) else {
-        return Ok(());
-    };
-    let active = work.active.take();
-    if let Some(active) = &active {
-        active.cancel.cancel();
-        actor
-            .approvals
-            .retain(|_, pending| pending.card.run_id != active.id);
-    }
-    for run in &mut work.session.runs {
-        if matches!(
-            run.outcome.as_known(),
-            Some(w::Outcome::Running | w::Outcome::Unspecified)
-        ) {
-            run.outcome = w::Outcome::Stopped.into();
-            run.report = "作業を中断しました。実行済みの変更は元に戻りません。".into();
-        }
-    }
-    work.session.closed |= closed;
-    let mut db = actor.db.acquire().await?;
-    store::put(&mut db, "work", session, work.revision, &work.session).await?;
-    let stopped = session_status(&work.session, active.as_ref().map(|run| run.id.as_str()));
-    actor.work.remove(session);
-    drop(db);
-    actor.emit(Payload::Work(Box::new(stopped)));
-    actor.announce_snapshot().await?;
-    Ok(())
-}
-
 impl Actor {
     pub(crate) async fn restore_work(&mut self) -> Result<()> {
         let mut db = self.db.acquire().await?;
@@ -105,7 +72,6 @@ impl Actor {
         )
         .fetch_all(&mut *db)
         .await?;
-        let mut queued = Vec::new();
         for (id, mut revision, body) in rows {
             let mut session = body.0;
             let mut changed = false;
@@ -126,7 +92,6 @@ impl Actor {
                     .iter()
                     .any(|run| run.outcome == w::Outcome::Unspecified)
             {
-                queued.push(id.clone());
                 self.work.insert(
                     id,
                     Work {
@@ -139,18 +104,29 @@ impl Actor {
                 );
             }
         }
-        drop(db);
-        for session in queued {
-            self.start_work(&session).await?;
-        }
         Ok(())
     }
 
     pub(crate) async fn send_work(&mut self, request: w::WorkInput) -> Result<w::Receipt> {
+        self.submit_work(request, None).await
+    }
+
+    pub(crate) async fn submit_work(
+        &mut self,
+        request: w::WorkInput,
+        schedule_turn: Option<&str>,
+    ) -> Result<w::Receipt> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("work", &request))?;
         let mut tx = self.db.begin().await?;
+        if let Some(turn) = schedule_turn {
+            sqlx::query("UPDATE schedule_deliveries SET work_started=1 WHERE turn_id=?")
+                .bind(turn)
+                .execute(&mut *tx)
+                .await?;
+        }
         if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
+            tx.commit().await?;
             return Ok(saved);
         }
         if request.instruction.trim().is_empty() || request.instruction.len() > 12000 {
@@ -232,88 +208,104 @@ impl Actor {
         work.session = session;
         work.revision = revision + 1;
         if work.active.is_none() {
-            self.start_work(&session_id).await?;
+            // The queue and its receipt are durable. The next tick retries a failed start.
+            let _queued = self.start_work(&session_id).await;
         }
         Ok(receipt)
     }
 
-    fn start_work<'a>(
-        &'a mut self,
-        session_id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let work = self
-                .work
-                .get_mut(session_id)
-                .ok_or_else(|| missing("work session unavailable"))?;
-            let Some(index) = work
-                .session
-                .runs
-                .iter()
-                .position(|run| run.outcome == w::Outcome::Unspecified)
-            else {
-                self.work.remove(session_id);
-                return Ok(());
-            };
-            let run = &mut work.session.runs[index];
-            run.outcome = w::Outcome::Running.into();
-            run.started_at = now();
-            let cancel = self.host.shutdown.child_token();
-            work.active = Some(Turn {
-                id: run.id.clone(),
-                cancel: cancel.clone(),
-                partial_text: String::new(),
-            });
-            work.last_activity = Instant::now();
-            work.warned = false;
-            let operation = Operation {
-                companion: work.session.companion_id.clone(),
-                run: run.id.clone(),
-                brief: run.instruction.clone(),
-                cancel,
-            };
-            let history = work.session.runs[index.saturating_sub(4)..index]
-                .iter()
-                .map(|run| {
-                    format!(
-                        "Instruction: {}\nReport: {}",
-                        truncate(&run.instruction, 1200),
-                        truncate(&run.report, 1200)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut db = self.db.acquire().await?;
-            store::put(&mut db, "work", session_id, work.revision, &work.session).await?;
-            work.revision += 1;
-            let status = session_status(&work.session, Some(&operation.run));
-            self.emit(Payload::Work(Box::new(status)));
-            let companion = self.companion(&operation.companion).await?;
-            let binding = self.selection(&companion, Role::Work).await;
-            drop(db);
-            let host = self.host.clone();
-            let models = self.models.clone();
-            let session_id = session_id.to_owned();
-            self.jobs.spawn(async move {
-                let result =
-                    run_work(&host, &models, &operation, binding, &history, &session_id).await;
-                let _closed = host
+    async fn start_work(&mut self, session_id: &str) -> Result<()> {
+        let work = self
+            .work
+            .get(session_id)
+            .ok_or_else(|| missing("work session unavailable"))?;
+        let mut session = work.session.clone();
+        let Some(index) = session
+            .runs
+            .iter()
+            .position(|run| run.outcome == w::Outcome::Unspecified)
+        else {
+            return Ok(());
+        };
+        let companion = self.companion(&session.companion_id).await?;
+        let binding = self.selection(&companion, Role::Work).await;
+        let run = &mut session.runs[index];
+        run.outcome = w::Outcome::Running.into();
+        run.started_at = now();
+        let operation = Operation {
+            companion: session.companion_id.clone(),
+            run: run.id.clone(),
+            brief: run.instruction.clone(),
+            cancel: self.host.shutdown.child_token(),
+        };
+        let history = session.runs[index.saturating_sub(4)..index]
+            .iter()
+            .map(|run| {
+                format!(
+                    "Instruction: {}\nReport: {}",
+                    truncate(&run.instruction, 1200),
+                    truncate(&run.report, 1200)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let status = session_status(&session, Some(&operation.run));
+        store::put(
+            &mut *self.db.acquire().await?,
+            "work",
+            session_id,
+            work.revision,
+            &session,
+        )
+        .await?;
+        let work = self
+            .work
+            .get_mut(session_id)
+            .context("work session missing")?;
+        work.session = session;
+        work.revision += 1;
+        work.active = Some(Turn {
+            id: operation.run.clone(),
+            cancel: operation.cancel.clone(),
+            partial_text: String::new(),
+        });
+        work.last_activity = Instant::now();
+        work.warned = false;
+        self.emit(Payload::Work(Box::new(status)));
+        let host = self.host.clone();
+        let models = self.models.clone();
+        let session_id = session_id.to_owned();
+        self.jobs.spawn(async move {
+            let result = Arc::new(
+                run_work(&host, &models, &operation, binding, &history, &session_id).await,
+            );
+            loop {
+                let session = session_id.clone();
+                let run = operation.run.clone();
+                let result = result.clone();
+                if host
                     .call(move |actor| {
-                        Box::pin(async move {
-                            actor.finish_work(&session_id, &operation.run, result).await
-                        })
+                        Box::pin(async move { actor.finish_work(&session, &run, &result).await })
                     })
-                    .await;
-            });
-            Ok(())
-        })
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::select! {
+                    () = operation.cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        });
+        Ok(())
     }
 
     async fn finish_work(
         &mut self,
         session_id: &str,
         run_id: &str,
-        result: Result<String>,
+        result: &Result<String>,
     ) -> Result<()> {
         let Some(work) = self.work.get_mut(session_id) else {
             return Ok(());
@@ -325,8 +317,8 @@ impl Actor {
         {
             return Ok(());
         }
-        let run = work
-            .session
+        let mut session = work.session.clone();
+        let run = session
             .runs
             .iter_mut()
             .find(|run| run.id == run_id)
@@ -334,7 +326,7 @@ impl Actor {
         match result {
             Ok(report) => {
                 run.outcome = w::Outcome::Completed.into();
-                run.report = report;
+                run.report.clone_from(report);
             }
             Err(error) => {
                 run.outcome = if error
@@ -355,19 +347,27 @@ impl Actor {
                     .into();
             }
         }
-        let companion = work.session.companion_id.clone();
+        let companion = session.companion_id.clone();
         let report = run.report.clone();
-        work.active = None;
         let mut db = self.db.acquire().await?;
-        store::put(&mut db, "work", session_id, work.revision, &work.session).await?;
+        store::put(&mut db, "work", session_id, work.revision, &session).await?;
+        work.active = None;
+        work.session = session;
         work.revision += 1;
         let status = session_status(&work.session, Some(run_id));
+        if !work
+            .session
+            .runs
+            .iter()
+            .any(|run| run.outcome == w::Outcome::Unspecified)
+        {
+            self.work.remove(session_id);
+        }
         drop(db);
         self.approvals
             .retain(|_, pending| pending.card.run_id != run_id);
         self.emit(Payload::Work(Box::new(status)));
         self.report(companion, format!("[Work outcome] {report}"));
-        self.start_work(session_id).await?;
         Ok(())
     }
 
@@ -434,7 +434,25 @@ impl Actor {
         Ok(())
     }
 
-    pub(crate) fn tick_work(&mut self) {
+    pub(crate) async fn tick_work(&mut self) {
+        let queued: Vec<_> = self
+            .work
+            .iter()
+            .filter(|(_, work)| {
+                work.active.is_none()
+                    && work
+                        .session
+                        .runs
+                        .iter()
+                        .any(|run| run.outcome == w::Outcome::Unspecified)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session in queued {
+            if self.start_work(&session).await.is_err() {
+                tracing::warn!("queued work could not start");
+            }
+        }
         let mut notices = Vec::new();
         for work in self.work.values_mut() {
             if work.active.is_some()
@@ -547,6 +565,69 @@ mod tests {
             .await?
             .context("work session missing")?;
         assert_eq!(session.device_id, "device-7");
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_start_and_completion_preserve_retryable_work() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let fail = "CREATE TRIGGER fail_step BEFORE UPDATE ON records
+                WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END";
+                sqlx::query(fail).execute(&actor.db).await?;
+                let request = w::WorkInput {
+                    session_id: "retry".into(),
+                    companion_id: "ene".into(),
+                    instruction: "check a fixture".into(),
+                    mutation: crate::chat::mutation(),
+                    ..Default::default()
+                };
+                let accepted = actor.send_work(request.clone()).await?;
+                assert!(actor.work["retry"].active.is_none());
+                assert_eq!(
+                    actor.work["retry"].session.runs[0].outcome,
+                    w::Outcome::Unspecified
+                );
+                assert_eq!(actor.send_work(request).await?, accepted);
+                sqlx::query("DROP TRIGGER fail_step")
+                    .execute(&actor.db)
+                    .await?;
+                actor.tick_work().await;
+                assert_eq!(
+                    actor.work["retry"].session.runs[0].outcome,
+                    w::Outcome::Running
+                );
+                sqlx::query(fail).execute(&actor.db).await?;
+                let result = Ok("done".into());
+                assert!(
+                    actor
+                        .finish_work("retry", &accepted.id, &result)
+                        .await
+                        .is_err()
+                );
+                assert!(actor.work["retry"].active.is_some());
+                assert_eq!(
+                    actor.work["retry"].session.runs[0].outcome,
+                    w::Outcome::Running
+                );
+                sqlx::query("DROP TRIGGER fail_step")
+                    .execute(&actor.db)
+                    .await?;
+                actor.finish_work("retry", &accepted.id, &result).await?;
+                let stored: w::WorkSession =
+                    store::get(&mut *actor.db.acquire().await?, "work", "retry")
+                        .await?
+                        .context("work missing")?;
+                assert_eq!(stored.runs.len(), 1);
+                assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
+                Ok(())
+            })
+        })
+        .await?;
         host.shutdown.cancel();
         running.await?;
         Ok(())

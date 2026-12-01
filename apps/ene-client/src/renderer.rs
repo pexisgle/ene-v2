@@ -15,6 +15,12 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AvatarTouch {
+    pub(crate) character: String,
+    pub(crate) region: Option<TouchRegion>,
+}
+
 mod models;
 mod supervisor;
 pub(crate) use models::{AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled};
@@ -124,7 +130,7 @@ struct Bridge {
     next: Arc<AtomicU64>,
     work: mpsc::Receiver<PendingCommand>,
     desktop_events: mpsc::Sender<crate::tray::Action>,
-    perception: mpsc::UnboundedSender<String>,
+    perception: tokio::sync::broadcast::Sender<AvatarTouch>,
     stop: CancellationToken,
     behavior: Behaviors,
     activity: watch::Receiver<(String, Activity)>,
@@ -300,13 +306,10 @@ impl Bridge {
         None
     }
     fn click(&mut self, character: String, touch: Option<TouchRegion>) -> Option<Request> {
-        let mut report = serde_json::json!({"interaction":"click", "character":character});
-        match touch {
-            Some(TouchRegion::Head) => report["target"] = "head".into(),
-            Some(TouchRegion::Body) => report["target"] = "body".into(),
-            None => {}
-        }
-        let _closed = self.perception.send(report.to_string());
+        let _unobserved = self.perception.send(AvatarTouch {
+            character: character.clone(),
+            region: touch,
+        });
         let motion = touch.and_then(|region| {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
             self.behavior

@@ -1,5 +1,4 @@
 use super::*;
-use crate::voice::{VoiceCapture as _, VoiceCommands as _};
 
 fn voice_fixture_router() -> axum::Router {
     use axum::{Json, Router, body::Bytes, routing::post};
@@ -83,8 +82,9 @@ async fn activate_audio_device(
     device_key: &str,
     activations: &[(&str, &str)],
 ) -> Result<u64> {
-    actor
-        .register_device(w::DeviceChange {
+    crate::device::register_device(
+        actor,
+        w::DeviceChange {
             mutation: mutation(device_key, 0),
             device: Some(w::Device {
                 id: "test-audio".into(),
@@ -92,19 +92,22 @@ async fn activate_audio_device(
             })
             .into(),
             ..Default::default()
-        })
-        .await?;
+        },
+    )
+    .await?;
     let mut generation = 0;
     for (companion, key) in activations {
-        generation = actor
-            .activate(w::ActivationRequest {
+        generation = crate::device::activate(
+            actor,
+            w::ActivationRequest {
                 companion_id: (*companion).into(),
                 mutation: mutation(key, 0),
                 device_id: "test-audio".into(),
                 ..Default::default()
-            })
-            .await?
-            .generation;
+            },
+        )
+        .await?
+        .generation;
     }
     Ok(generation)
 }
@@ -142,21 +145,25 @@ async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device()
             })
         })
         .await?;
-    let input = host.transcribe(mic_capture("test-mic", generation)).await?;
+    let input =
+        crate::voice::transcribe_capture(&host, mic_capture("test-mic", generation)).await?;
     assert_eq!(input.text, "The microphone fixture");
     assert_ne!(input.id, "");
     assert!(
-        host.transcribe(mic_capture("stale-mic", generation + 1))
+        crate::voice::transcribe_capture(&host, mic_capture("stale-mic", generation + 1))
             .await
             .is_err()
     );
     host.call(|actor| {
-        Box::pin(actor.speak(w::SpeakRequest {
-            mutation: mutation("voice-speak", 0),
-            companion_id: "ene".into(),
-            text: "The speaker fixture".into(),
-            ..Default::default()
-        }))
+        Box::pin(crate::voice::speak(
+            actor,
+            w::SpeakRequest {
+                mutation: mutation("voice-speak", 0),
+                companion_id: "ene".into(),
+                text: "The speaker fixture".into(),
+                ..Default::default()
+            },
+        ))
     })
     .await?;
     let (first, end) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -254,8 +261,7 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
                 .await?;
                 let audio = actor.audio.subscribe();
                 let events = actor.events.subscribe();
-                let first = actor
-                    .speech_queue("ene")
+                let first = crate::voice::speech_queue(actor, "ene")
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("no speech queue for the first companion"))?;
                 assert_eq!(
@@ -272,8 +278,7 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
     let (queue, floor, stopped) = host
         .call(|actor| {
             Box::pin(async move {
-                let queue = actor
-                    .speech_queue("ken")
+                let queue = crate::voice::speech_queue(actor, "ken")
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("no speech queue for the second companion"))?;
                 Ok((

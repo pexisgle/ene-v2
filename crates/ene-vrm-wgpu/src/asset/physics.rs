@@ -198,6 +198,7 @@ struct Shape {
     offset: [f32; 3],
     #[serde(default)]
     tail: [f32; 3],
+    #[serde(default)]
     radius: f32,
 }
 
@@ -469,4 +470,34 @@ impl Chain {
 
 fn on_sphere(point: Vec3, center: Vec3, radius: f32, fallback: Vec3) -> Vec3 {
     center + (point - center).try_normalize().unwrap_or(fallback) * radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_and_capsule_default_to_zero_radius() -> Result<()> {
+        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+            "asset":{"version":"2.0"}, "nodes":[{}], "extensions":{"VRMC_springBone":{
+                "specVersion":"1.0", "colliders":[
+                    {"node":0,"shape":{"sphere":{}}},
+                    {"node":0,"shape":{"capsule":{"tail":[0,1,0]}}},
+                    {"node":0,"shape":{"sphere":{"radius":0.25}}}
+                ]
+            }}
+        }))?)?;
+        let rig = Rig::read(&doc, Default::default())?;
+        let springs = Springs::read(&doc, &rig)?;
+        assert_eq!(
+            springs
+                .colliders
+                .iter()
+                .map(|c| c.radius)
+                .collect::<Vec<_>>(),
+            [0., 0., 0.25]
+        );
+        assert_eq!(springs.colliders[1].tail, Vec3::Y);
+        Ok(())
+    }
 }

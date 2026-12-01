@@ -1,5 +1,3 @@
-use crate::plugins::ToolObservation as _;
-
 use crate::{
     actor::{Host, id},
     approval::Operation,
@@ -214,7 +212,7 @@ impl Workspace {
         )?;
         let authorization = host.authorize(operation, action.clone()).await?;
         let tool = format!("work.{name}");
-        host.observe_tool(operation, &tool, None).await;
+        crate::plugins::observe_tool(host, operation, &tool, None).await;
         let result = async {
             host.verify_authorization(operation.clone(), action, authorization)
                 .await?;
@@ -238,8 +236,7 @@ impl Workspace {
             .await?
         }
         .await;
-        host.observe_tool(operation, &tool, Some(result.is_err()))
-            .await;
+        crate::plugins::observe_tool(host, operation, &tool, Some(result.is_err())).await;
         result
     }
 }
@@ -441,7 +438,7 @@ fn save(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::approval::ApprovalCommands as _;
+
     use ene_rpc::{self as w, event::Payload};
 
     #[tokio::test]
@@ -523,8 +520,9 @@ mod tests {
                 std::fs::write(project.join("notes.txt"), "three with manual changes")?;
             }
             host.call(move |actor| {
-                Box::pin(
-                    actor.answer(w::ApprovalAnswer {
+                Box::pin(crate::approval::answer(
+                    actor,
+                    w::ApprovalAnswer {
                         mutation: Some(w::Mutation {
                             request_key: id(),
                             ..Default::default()
@@ -534,8 +532,8 @@ mod tests {
                         digest: card.digest,
                         choice: w::approval_answer::Choice::Allow.into(),
                         ..Default::default()
-                    }),
-                )
+                    },
+                ))
             })
             .await?;
             let result = task.await?;

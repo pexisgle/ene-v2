@@ -7,9 +7,7 @@ pub(super) struct BoundedJson<T, const LIMIT: usize>(pub T);
 
 impl<T: DeserializeOwned, const LIMIT: usize> FromBytesOwned for BoundedJson<T, LIMIT> {
     fn from_bytes_owned(raw: &[u8]) -> std::result::Result<Self, extism::Error> {
-        if raw.len() > LIMIT {
-            return Err(anyhow::anyhow!("invalid_plugin_contract"));
-        }
+        anyhow::ensure!(raw.len() <= LIMIT, "invalid_plugin_contract");
         Ok(Self(Json::<T>::from_bytes_owned(raw)?.0))
     }
 }
@@ -19,9 +17,7 @@ impl<T: Serialize, const LIMIT: usize> ToBytes<'_> for BoundedJson<T, LIMIT> {
 
     fn to_bytes(&self) -> std::result::Result<Vec<u8>, extism::Error> {
         let bytes = Json(&self.0).to_bytes()?;
-        if bytes.len() > LIMIT {
-            return Err(anyhow::anyhow!("invalid_plugin_contract"));
-        }
+        anyhow::ensure!(bytes.len() <= LIMIT, "invalid_plugin_contract");
         Ok(bytes)
     }
 }

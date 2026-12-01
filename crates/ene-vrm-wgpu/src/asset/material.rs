@@ -1,6 +1,7 @@
 use super::version;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Vec2, Vec3, Vec4};
+use gltf::json::extensions::texture::{Info as TextureExtensions, TextureTransform};
 use gltf::{
     Document,
     material::AlphaMode,
@@ -123,29 +124,8 @@ struct TextureInfo {
     extensions: TextureExtensions,
 }
 
-#[derive(Default, Deserialize)]
-struct TextureExtensions {
-    #[serde(rename = "KHR_texture_transform")]
-    transform: Option<TextureTransform>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TextureTransform {
-    #[serde(default = "unit_uv")]
-    scale: [f32; 2],
-    #[serde(default)]
-    offset: [f32; 2],
-    #[serde(default)]
-    rotation: f32,
-    tex_coord: Option<u32>,
-}
-
 fn one() -> f32 {
     1.
-}
-fn unit_uv() -> [f32; 2] {
-    [1.; 2]
 }
 
 #[derive(Deserialize)]
@@ -206,25 +186,31 @@ fn read_material(doc: &Document, gltf: &gltf::Material<'_>) -> Result<Material> 
     material.slots[8] = slot(pbr.metallic_roughness_texture());
     if let Some(normal) = gltf.normal_texture() {
         material.normal_scale = normal.scale();
-        material.slots[9] = Slot {
-            texture: Some(texture(&normal.texture())),
-            uv: normal.tex_coord(),
-            ..Slot::default()
-        };
+        material.slots[9] = transformed_slot(
+            &normal.texture(),
+            normal.tex_coord(),
+            normal
+                .extension_value("KHR_texture_transform")
+                .map(TextureTransform::deserialize)
+                .transpose()?,
+        )?;
     }
     if let Some(occlusion) = gltf.occlusion_texture() {
         material.occlusion_strength = occlusion.strength();
-        material.slots[10] = Slot {
-            texture: Some(texture(&occlusion.texture())),
-            uv: occlusion.tex_coord(),
-            ..Slot::default()
-        };
+        material.slots[10] = transformed_slot(
+            &occlusion.texture(),
+            occlusion.tex_coord(),
+            occlusion
+                .extension_value("KHR_texture_transform")
+                .map(TextureTransform::deserialize)
+                .transpose()?,
+        )?;
     }
     if let Some(value) = gltf.extension_value("VRMC_materials_mtoon") {
         apply_toon(
             doc,
             &mut material,
-            serde_json::from_value(value.clone()).context("invalid MToon material")?,
+            Toon::deserialize(value).context("invalid MToon material")?,
         )?;
     }
     Ok(material)
@@ -285,20 +271,30 @@ fn apply_toon(doc: &Document, material: &mut Material, toon: Toon) -> Result<()>
                 .textures()
                 .nth(info.index)
                 .context("MToon texture index out of range")?;
-            let mut uv = info.tex_coord;
-            let transform = info.extensions.transform.map_or(Mat3::IDENTITY, |value| {
-                uv = value.tex_coord.unwrap_or(uv);
-                uv_matrix(value.scale, value.rotation, value.offset)
-            });
-            ensure!(transform.is_finite(), "invalid MToon UV transform");
-            material.slots[index + 1] = Slot {
-                texture: Some(self::texture(&texture)),
-                uv,
-                transform,
-            };
+            material.slots[index + 1] =
+                transformed_slot(&texture, info.tex_coord, info.extensions.texture_transform)?;
         }
     }
     Ok(())
+}
+
+fn transformed_slot(
+    source: &gltf::Texture<'_>,
+    uv: u32,
+    transform: Option<TextureTransform>,
+) -> Result<Slot> {
+    let (uv, transform) = transform.map_or((uv, Mat3::IDENTITY), |transform| {
+        (
+            transform.tex_coord.unwrap_or(uv),
+            uv_matrix(transform.scale.0, transform.rotation.0, transform.offset.0),
+        )
+    });
+    ensure!(transform.is_finite(), "invalid texture UV transform");
+    Ok(Slot {
+        texture: Some(texture(source)),
+        uv,
+        transform,
+    })
 }
 
 fn slot(info: Option<gltf::texture::Info<'_>>) -> Slot {

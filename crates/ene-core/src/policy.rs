@@ -56,14 +56,6 @@ pub enum Mode {
     FullAccess,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Choice {
-    Allow,
-    AlwaysAllow,
-    Deny,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Target {
     pub receiver: String,
@@ -95,7 +87,7 @@ impl Action {
             confirmation: false,
         };
         ensure!(
-            serde_json_canonicalizer::to_vec(&action)?.len() <= 64 * 1024,
+            identity_bytes(&action)?.len() <= 64 * 1024,
             "operation arguments exceed limit"
         );
         Ok(action)
@@ -119,9 +111,7 @@ impl Action {
     }
 
     pub fn digest(&self) -> Result<String> {
-        Ok(hex::encode(Sha256::digest(
-            serde_json_canonicalizer::to_vec(self)?,
-        )))
+        fingerprint(self)
     }
 
     /// Returns the reusable rule digest bound to the exact receiver, revision,
@@ -133,9 +123,7 @@ impl Action {
         if let Some((_, generation)) = &mut target.device {
             *generation = 0;
         }
-        Ok(hex::encode(Sha256::digest(
-            serde_json_canonicalizer::to_vec(&target)?,
-        )))
+        fingerprint(&target)
     }
 
     pub fn verify(&self, expected: &str) -> Result<()> {
@@ -145,6 +133,34 @@ impl Action {
         );
         Ok(())
     }
+}
+
+/// Identifies an approved action or a durable request, independent of JSON key order.
+pub fn fingerprint(value: &impl Serialize) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(identity_bytes(value)?)))
+}
+
+fn identity_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
+    fn needs_exact_numbers(value: &Value) -> bool {
+        match value {
+            Value::Number(n) => n
+                .as_f64()
+                .is_some_and(|n| n.abs() >= 9_007_199_254_740_992.0),
+            Value::Object(map) => map.values().any(needs_exact_numbers),
+            Value::Array(items) => items.iter().any(needs_exact_numbers),
+            _ => false,
+        }
+    }
+    let mut value = serde_json::to_value(value)?;
+    if !needs_exact_numbers(&value) {
+        return Ok(serde_json_canonicalizer::to_vec(&value)?);
+    }
+    // JCS rounds integers outside the interoperable range to binary64. Keep
+    // their exact JSON representation and distinguish it from old receipts.
+    value.sort_all_objects();
+    let mut bytes = b"\0ene-exact-json-v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &value)?;
+    Ok(bytes)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -193,7 +209,7 @@ impl Rule {
         }
         let pattern = self.pattern.as_deref().map(str::trim);
         if let Some(pattern) = pattern.filter(|pattern| !pattern.is_empty())
-            && !pattern_matches(pattern, &action.arguments, self.effective_mode())
+            && !pattern_matches(pattern, action, self.effective_mode())
         {
             return false;
         }
@@ -231,9 +247,6 @@ pub fn operation_matches(pattern: &str, operation: &str) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return false;
-    }
-    if pattern == "*" {
-        return true;
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return operation.starts_with(prefix);
@@ -483,6 +496,28 @@ mod tests {
     }
 
     #[test]
+    fn numeric_identity_preserves_existing_receipts_and_exact_large_integers() -> Result<()> {
+        let ordinary = json!({"b": [42, 1.5], "a": null});
+        assert_eq!(
+            fingerprint(&ordinary)?,
+            hex::encode(Sha256::digest(serde_json_canonicalizer::to_vec(&ordinary)?))
+        );
+        let large = 1_u64 << 53;
+        let a = for_operation("lookup", Effect::Read, json!({"id": [large]}))?;
+        let b = for_operation("lookup", Effect::Read, json!({"id": [large + 1]}))?;
+        assert!(b.verify(&a.digest()?).is_err());
+        assert_ne!(
+            fingerprint(&large)?,
+            hex::encode(Sha256::digest(serde_json_canonicalizer::to_vec(&large)?))
+        );
+        assert_eq!(
+            fingerprint(&json!({"id": large, "z": 1}))?,
+            fingerprint(&json!({"z": 1, "id": large}))?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn binding_covers_destination_and_arguments() -> Result<()> {
         let original = action(Effect::Send)?;
         let digest = original.digest()?;
@@ -672,6 +707,128 @@ mod tests {
     }
 
     #[test]
+    fn target_patterns_preserve_case_outside_url_hosts() -> Result<()> {
+        let with_query = "https://*.EXAMPLE.com/A?Q=X";
+        let subdomain = "https://*.Example.com/A";
+        for (key, pattern, value, expected) in [
+            (
+                "url",
+                "HTTPS://*.EXAMPLE.com/A?Q=X",
+                "https://Sub.Example.com/A?Q=X",
+                true,
+            ),
+            ("url", with_query, "https://sub.example.com/a?Q=X", false),
+            ("url", with_query, "https://sub.example.com/A?Q=x", false),
+            ("url", "*.EXAMPLE.COM", "https://sub.example.com/a", true),
+            (
+                "url",
+                subdomain,
+                "https://other.test/sub.example.com/A",
+                false,
+            ),
+            (
+                "url",
+                subdomain,
+                "https://other.test/?sub.example.com/A",
+                false,
+            ),
+            ("url", subdomain, "https://user@sub.example.com/A", false),
+            ("url", subdomain, "https://sub.example.com:444/A", false),
+            ("url", subdomain, "https://sub.example.com:443/A", true),
+            (
+                "url",
+                "HTTPS://*.Example.com/A",
+                r"https://sub.example.com\a",
+                false,
+            ),
+            (
+                "url",
+                "https://user:Secret@example.com/A",
+                "https://user:secret@example.com/A",
+                false,
+            ),
+            (
+                "url",
+                "https://example.com/*/Notes",
+                "https://example.com/?doc=/Notes",
+                false,
+            ),
+            (
+                "url",
+                "https://example.com/*",
+                "https://example.com/Notes?Doc=X#Part",
+                true,
+            ),
+            (
+                "url",
+                "https://example.com/A?Q=*X",
+                "https://example.com/A?Q=y#X",
+                false,
+            ),
+            (
+                "url",
+                "https://example.com/A#Part",
+                "https://example.com/A#part",
+                false,
+            ),
+            ("url", "*.EXAMPLE.COM", "unparsed.example.com", false),
+            (
+                "url",
+                "*://*.EXAMPLE.com/A",
+                "https://sub.example.com/A",
+                true,
+            ),
+            (
+                "url",
+                "https://example.com:8*/A",
+                "https://example.com:8443/A",
+                true,
+            ),
+            (
+                "url",
+                "https://example.com:8*/A",
+                "https://example.com:443/A",
+                false,
+            ),
+            ("url", "*/Notes", "https://example.com/Notes", false),
+            ("command", r"Read A\File", "Read A/File", false),
+            ("command", r"Read A\*", r"Read A\File", true),
+            ("command", "run *A*B", "run A B", true),
+            ("command", "run *A*B", "run B A", false),
+            ("path", "Docs/*", "docs/index", false),
+            ("command", "Show *", "show entry", false),
+        ] {
+            let action = for_operation("read", Effect::Read, json!({(key): value}))?;
+            assert_eq!(
+                pattern_matches(pattern, &action, RuleEffect::Allow),
+                expected,
+                "{value}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_url_globs_preserve_restrictions_and_remote_paths_use_literal_separators()
+    -> Result<()> {
+        let action = for_operation(
+            "fetch",
+            Effect::Read,
+            json!({"url":"https://example.com/Notes"}),
+        )?;
+        for mode in [RuleEffect::Confirm, RuleEffect::Deny] {
+            for pattern in ["*/Notes", "/Notes", "*://EXAMPLE.com/*"] {
+                assert!(pattern_matches(pattern, &action, mode));
+            }
+        }
+        let mut remote = for_operation("read", Effect::Read, json!({"path":r"Notes\File.txt"}))?;
+        remote.target.receiver = "device/remote".into();
+        assert!(!pattern_matches("Notes/*.txt", &remote, RuleEffect::Allow));
+        assert!(pattern_matches(r"Notes\*.txt", &remote, RuleEffect::Allow));
+        Ok(())
+    }
+
+    #[test]
     fn typed_pattern_rules_match_extracted_targets() -> Result<()> {
         let path_rule = Rule {
             pattern: Some("src/*.rs".into()),
@@ -745,7 +902,7 @@ mod tests {
             Gate::Assess
         );
 
-        // Windows separators normalise before matching.
+        // A local workspace follows its own OS when interpreting path separators.
         let windows_rule = Rule {
             pattern: Some("notes/*.txt".into()),
             ..operation_rule("work.write", None)
@@ -757,7 +914,11 @@ mod tests {
         )?;
         assert_eq!(
             gate(&windows, &[windows_rule], Mode::Standard, false)?,
-            Gate::Allow
+            if cfg!(windows) {
+                Gate::Allow
+            } else {
+                Gate::Assess
+            }
         );
         Ok(())
     }

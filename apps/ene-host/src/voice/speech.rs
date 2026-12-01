@@ -3,7 +3,7 @@
 //! The actor holds the speech floor while this job runs, so a cancelled floor
 //! stops the stream without waiting for the engine to answer.
 
-use super::{AudioPacket, Tuning, VoiceCommands as _, WIRE_RATE, resample_pcm16_mono, synthesize};
+use super::{AudioPacket, Tuning, WIRE_RATE, resample_pcm16_mono, synthesize};
 use crate::{
     actor::Host,
     model::{Model, Models, truncate},
@@ -182,7 +182,7 @@ async fn close(utterance: &Utterance, cancel: &CancellationToken) {
         .host
         .call(move |actor| {
             Box::pin(async move {
-                actor.finish_speech(&spoken, &finished);
+                crate::voice::finish_speech(actor, &spoken, &finished);
                 Ok(())
             })
         })

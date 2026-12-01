@@ -7,7 +7,6 @@ use crate::{
         Package,
         instance::{DenyServices, Instance},
     },
-    plugins::ToolObservation as _,
     store,
 };
 use agent_client_protocol::{
@@ -204,10 +203,9 @@ impl HarnessPermission {
             .as_ref()
             .map_or("harness.tool", |(name, _, _)| name);
         if decision.is_ok() {
-            self.host.observe_tool(&self.operation, tool, None).await;
+            crate::plugins::observe_tool(&self.host, &self.operation, tool, None).await;
         }
-        self.host
-            .observe_tool(&self.operation, tool, Some(decision.is_err()))
+        crate::plugins::observe_tool(&self.host, &self.operation, tool, Some(decision.is_err()))
             .await;
         let allowed = match decision {
             Ok((_, action, authorization)) => self

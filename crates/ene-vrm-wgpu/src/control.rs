@@ -1,7 +1,6 @@
 mod actor;
 #[cfg(windows)]
 pub(crate) mod perch;
-mod snapshot;
 
 use crate::{
     character::{Character, Loader},
@@ -10,7 +9,7 @@ use crate::{
 };
 use anyhow::Result;
 use ene_client_core::{
-    avatar::{AvatarEvent, Command, FrameOutput, Rejected, RendererSnapshot, Request},
+    avatar::{AvatarEvent, Command, FrameOutput, Rejected, Request},
     frame::AvatarFrameState,
     pacing::FrameRate,
 };
@@ -187,7 +186,7 @@ impl Control {
             let quitting = matches!(command, Command::Quit {});
             let result = self.command(command, id);
             match (id, result) {
-                (Some(id), Ok(Reply::Immediate(snapshot))) => self.send(reply(id, Ok(snapshot)))?,
+                (Some(id), Ok(Reply::Immediate)) => self.send(reply(id, Ok(())))?,
                 (Some(id), Err(error)) => self.send(reply(id, Err(error)))?,
                 (None, Err(error)) => tracing::warn!(%error, "dropped a one-way command"),
                 _ => {}
@@ -225,7 +224,7 @@ impl Control {
 }
 
 enum Reply {
-    Immediate(Option<RendererSnapshot>),
+    Immediate,
     Deferred,
 }
 
@@ -238,7 +237,7 @@ fn send(out: &flume::Sender<FrameOutput>, message: FrameOutput) -> Result<()> {
     }
 }
 
-fn reply(id: u64, result: Result<Option<RendererSnapshot>>) -> FrameOutput {
+fn reply(id: u64, result: Result<()>) -> FrameOutput {
     FrameOutput::Reply {
         id,
         result: result.map_err(|error| Rejected(error.to_string())),

@@ -1,7 +1,3 @@
-use crate::device::DeviceCommands as _;
-use crate::memory::MemoryCommands as _;
-use crate::schedule::ScheduleCommands as _;
-
 use crate::{
     error::{ApiError, denied, missing},
     journal::Journal,
@@ -77,7 +73,8 @@ impl Host {
                     let companion = &request.companion_id;
                     actor.companion(companion).await?;
                     Ok(w::Memories {
-                        items: actor.visible_memories(companion, items, true).await?,
+                        items: crate::memory::visible_memories(actor, companion, items, true)
+                            .await?,
                         ..Default::default()
                     })
                 })
@@ -474,6 +471,7 @@ impl Actor {
     }
 
     async fn tick(&mut self) -> Result<()> {
+        self.tick_work().await;
         if let Some(index) = self
             .reports
             .iter()
@@ -482,9 +480,8 @@ impl Actor {
         {
             self.trigger(&companion, text).await?;
         }
-        self.tick_schedule().await?;
-        self.tick_work();
-        self.expire_dispatches();
+        crate::schedule::tick_schedule(self).await?;
+        crate::device::expire_dispatches(self);
         crate::device::perception::expire(&mut self.observations);
         Ok(())
     }

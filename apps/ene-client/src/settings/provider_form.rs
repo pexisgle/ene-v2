@@ -260,19 +260,20 @@ fn preset_button(preset: crate::provider_choices::Preset, cx: &Context<Window>) 
         cx,
         move |window, gpui, cx| {
             let settings = window.editor();
-            let stored = schema_options::parse(&settings.connection.options_json);
+            let google = schema_options::is_agent_platform(preset.adapter);
+            let keep_options = google && schema_options::is_agent_platform(&adapter(settings, cx));
             settings.provider = preset.kind;
             settings.set_field_value(NAME, preset.label.to_owned(), gpui, cx);
             settings.set_field_value(ENDPOINT, preset.endpoint.to_owned(), gpui, cx);
-            if settings.fields.get(ADAPTER).is_some() {
-                settings.set_field_value(ADAPTER, preset.adapter.to_owned(), gpui, cx);
-            }
-            settings.set_field_value(OPTIONS_JSON, preset.options.to_owned(), gpui, cx);
-            if schema_options::is_agent_platform(preset.adapter)
-                && settings.fields.get(SCHEMA_PROJECT).is_some()
-            {
-                settings.set_field_value(SCHEMA_PROJECT, stored.0, gpui, cx);
-                settings.set_field_value(SCHEMA_LOCATION, stored.1, gpui, cx);
+            settings.set_field_value(ADAPTER, preset.adapter.to_owned(), gpui, cx);
+            if !keep_options {
+                settings.set_field_value(OPTIONS_JSON, preset.options.to_owned(), gpui, cx);
+                if google {
+                    let options =
+                        schema_options::Options::parse(preset.options).unwrap_or_default();
+                    settings.set_field_value(SCHEMA_PROJECT, options.project_id, gpui, cx);
+                    settings.set_field_value(SCHEMA_LOCATION, options.location, gpui, cx);
+                }
             }
             cx.notify();
         },

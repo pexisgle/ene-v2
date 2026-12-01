@@ -197,24 +197,6 @@ fn local_settings(args: &Args, config: &Path) -> Result<Local> {
     Ok(local)
 }
 
-/// Everything the host is asked to grant this device.
-fn device_capabilities(
-    local: &Local,
-    workspace: Option<&workspace::Workspace>,
-) -> Vec<w::Capability> {
-    let mut capabilities = Vec::new();
-    if local.eyes && network::watch_supported() {
-        capabilities.push(network::watch_capability());
-    }
-    if local.input && computer::available() {
-        capabilities.push(computer::capability());
-    }
-    if let Some(workspace) = workspace {
-        capabilities.extend(workspace.specs());
-    }
-    capabilities
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     let _subscriber = tracing_subscriber::fmt()
@@ -239,7 +221,7 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .build()?;
     let (desktop_events, tray_actions) = mpsc::channel(16);
-    let (interactions, perception) = mpsc::unbounded_channel();
+    let (interactions, _) = tokio::sync::broadcast::channel(32);
     let frame = std::sync::Arc::new(ene_client_core::frame::AvatarFrameState::default());
     #[cfg(target_os = "linux")]
     runtime.spawn(renderer::watch_lock(frame.clone(), stop.clone()));
@@ -251,7 +233,7 @@ fn main() -> Result<()> {
             paths.assets.clone(),
             stop.clone(),
             desktop_events.clone(),
-            interactions,
+            interactions.clone(),
         ) {
             Ok((renderer, joined)) => (Some(renderer), Some(joined)),
             Err(error) => {
@@ -263,16 +245,20 @@ fn main() -> Result<()> {
     local.plugins.extend(args.plugin.iter().cloned());
     local.plugins.sort();
     local.plugins.dedup();
-    let (plugins, plugin_notice) = match plugins::ClientPlugin::load(&local.plugins) {
-        Ok(plugins) => (plugins, None),
-        Err(_) => (
-            Vec::new(),
-            Some("端末プラグインを読み込めません。設定を確認してください。"),
-        ),
-    };
+    let (updates, incoming) = mpsc::channel(96);
+    let plugins = plugins::ClientPlugin::load(&local.plugins).unwrap_or_else(|_| {
+        let _sent = updates.try_send(network::Update::Notice(
+            "端末プラグインを読み込めません。設定を確認してください。".into(),
+        ));
+        Vec::new()
+    });
     local.input |= args.allow_input;
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
-    let capabilities = device_capabilities(&local, workspace.as_ref());
+    let (access, permissions) =
+        tokio::sync::watch::channel(network::DeviceAccess::new(local.eyes, local.input));
+    let capabilities = workspace
+        .as_ref()
+        .map_or_else(Vec::new, workspace::Workspace::specs);
     let device = w::Device {
         id: local.id.clone(),
         label: args.client_name.clone(),
@@ -281,11 +267,7 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let (actions, requests) = mpsc::channel(64);
-    let (updates, incoming) = mpsc::channel(96);
     let (voice_events, voice_audio) = mpsc::unbounded_channel();
-    if let Some(notice) = plugin_notice {
-        let _sent = updates.try_send(network::Update::Notice(notice.into()));
-    }
     let managed_host = paths.local_host.is_some();
     let network = Network {
         discovery: paths.discovery,
@@ -294,6 +276,7 @@ fn main() -> Result<()> {
         local_host: paths.local_host,
         assets: paths.assets,
         device,
+        access: permissions,
         renderer: renderer.clone(),
         plugins: plugins.into(),
         plugin_paths: local.plugins.clone(),
@@ -303,7 +286,7 @@ fn main() -> Result<()> {
         avatar_model: paths.model,
         workspace: workspace.map(std::sync::Arc::new),
         voice: Some(voice_audio),
-        perception: renderer.is_some().then_some(perception),
+        perception: interactions,
         watch: network::WatchState::default(),
     };
     let network_config = config.clone();
@@ -315,6 +298,7 @@ fn main() -> Result<()> {
     let tray = tray::start(runtime.handle(), stop.clone(), desktop_events);
     desktop::open(desktop::DesktopInit {
         actions,
+        access,
         updates: incoming,
         renderer,
         config,

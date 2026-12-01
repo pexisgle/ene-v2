@@ -141,6 +141,7 @@ impl Character {
                 .is_some_and(|path| !ene_client_core::behavior::is_resting_motion(path))
     }
 
+    #[cfg(test)]
     pub fn times(&self) -> Vec<f32> {
         self.playback.times()
     }
@@ -399,10 +400,7 @@ fn motion_reply(
     output: &mut Vec<FrameOutput>,
 ) {
     if let Some(id) = request {
-        output.push(FrameOutput::Reply {
-            id,
-            result: result.map(|()| None),
-        });
+        output.push(FrameOutput::Reply { id, result });
     }
 }
 

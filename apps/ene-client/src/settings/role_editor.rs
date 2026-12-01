@@ -66,23 +66,6 @@ fn dimensions_text(dimensions: u32) -> String {
 
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
-    let roles = ROLES.iter().copied().map(|(role, label)| {
-        widgets::action_button(
-            format!("role-choice-{label}"),
-            label,
-            ButtonStyle::new(if settings.role == role {
-                Tone::Primary
-            } else {
-                Tone::Ghost
-            })
-            .icon(role_icon(role)),
-            cx,
-            move |window, _, cx| {
-                window.editor().role = role;
-                cx.notify();
-            },
-        )
-    });
     let connections = settings
         .data
         .connections
@@ -131,15 +114,6 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(roles),
-        )
         .child(
             div()
                 .w_full()

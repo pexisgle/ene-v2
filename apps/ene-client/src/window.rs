@@ -55,6 +55,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 pub(crate) struct Window {
+    access: tokio::sync::watch::Sender<crate::network::DeviceAccess>,
+    watch_available: bool,
     actions: mpsc::Sender<Action>,
     snapshot: w::Snapshot,
     cursor: Option<w::Cursor>,
@@ -90,6 +92,7 @@ pub(crate) struct Window {
 }
 
 pub(crate) struct WindowInit {
+    pub access: tokio::sync::watch::Sender<crate::network::DeviceAccess>,
     pub actions: mpsc::Sender<Action>,
     pub updates: mpsc::Receiver<Update>,
     pub renderer: Option<Renderer>,
@@ -111,6 +114,7 @@ impl Window {
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Self>, init: WindowInit) -> Self {
         let WindowInit {
             actions,
+            access,
             mut updates,
             renderer,
             config,
@@ -156,6 +160,8 @@ impl Window {
         let playback = Playback::new(frame);
         Self {
             actions,
+            access,
+            watch_available: false,
             snapshot: w::Snapshot::default(),
             cursor: None,
             companion: String::new(),

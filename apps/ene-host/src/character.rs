@@ -7,17 +7,13 @@ use crate::{
 use anyhow::Result;
 use ene_rpc as w;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt as _;
 
 pub(crate) mod reactions;
 
 const MAX_AVATAR_BYTES: usize = 32 * 1024 * 1024;
-
-pub(crate) trait CharacterPackages {
-    async fn prepare_character_export(&self, request: w::ExportRequest) -> Result<CharacterExport>;
-    async fn import_character(&mut self, request: w::ImportRequest) -> Result<w::Character>;
-}
 
 pub(crate) struct CharacterExport {
     package: w::CharacterPackage,
@@ -33,117 +29,121 @@ impl CharacterExport {
     }
 }
 
-impl CharacterPackages for Actor {
-    async fn prepare_character_export(&self, request: w::ExportRequest) -> Result<CharacterExport> {
-        if !request.companion_id.is_empty() {
-            if !request.id.is_empty() || !request.avatar || request.profile || request.voice {
-                return Err(invalid(
-                    "companion export supports only the avatar override",
-                ));
-            }
-            let companion = self.companion(&request.companion_id).await?;
-            let model = companion
-                .avatar_override
-                .as_option()
-                .and_then(|body| body.model.as_deref())
-                .filter(|model| !model.is_empty())
-                .ok_or_else(|| missing("companion avatar override not found"))?;
-            return Ok(CharacterExport {
-                package: w::CharacterPackage {
-                    version: 1,
-                    ..Default::default()
-                },
-                avatar: Some(PathBuf::from(model)),
-            });
+pub(crate) async fn prepare_character_export(
+    actor: &Actor,
+    request: w::ExportRequest,
+) -> Result<CharacterExport> {
+    if !request.companion_id.is_empty() {
+        if !request.id.is_empty() || !request.avatar || request.profile || request.voice {
+            return Err(invalid(
+                "companion export supports only the avatar override",
+            ));
         }
-        let mut db = self.db.acquire().await?;
-        let character = store::get::<w::Character>(&mut db, "character", &request.id)
-            .await?
-            .ok_or_else(|| missing("character not found"))?;
-        let package = w::CharacterPackage {
-            version: 1,
-            profile: if request.profile {
-                character.profile
-            } else {
-                Default::default()
-            },
-            voice: request.voice.then_some(character.voice),
-            voice_tuning: if request.voice {
-                character.voice_tuning
-            } else {
-                Default::default()
-            },
-            ..Default::default()
-        };
-        Ok(CharacterExport {
-            package,
-            avatar: (request.avatar && !character.avatar.is_empty())
-                .then(|| PathBuf::from(character.avatar)),
-        })
-    }
-
-    async fn import_character(&mut self, request: w::ImportRequest) -> Result<w::Character> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("import_character", &request))?;
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        let package = request
-            .package
-            .into_option()
-            .ok_or_else(|| invalid("character package required"))?;
-        if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
-            return Err(invalid("unsupported character package"));
-        }
-        let mut character = if request.character_id.is_empty() {
-            w::Character {
-                id: id(),
-                profile: Some(w::Profile {
-                    name: "コンパニオン".into(),
-                    ..Default::default()
-                })
-                .into(),
+        let companion = actor.companion(&request.companion_id).await?;
+        let model = companion
+            .avatar_override
+            .as_option()
+            .and_then(|body| body.model.as_deref())
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| missing("companion avatar override not found"))?;
+        return Ok(CharacterExport {
+            package: w::CharacterPackage {
+                version: 1,
                 ..Default::default()
-            }
-        } else {
-            store::get(&mut db, "character", &request.character_id)
-                .await?
-                .ok_or_else(|| missing("character not found"))?
-        };
-        if package.profile.is_set() {
-            validate_profile(&package.profile)?;
-            character.profile = package.profile;
-        }
-        if let Some(voice) = package.voice {
-            character.voice = voice;
-        }
-        if package.voice_tuning.is_set() {
-            character.voice_tuning = package.voice_tuning;
-        }
-        if !package.avatar.is_empty() {
-            if model_metadata(&package.avatar).is_none() {
-                return Err(invalid("invalid VRM asset"));
-            }
-            let path = self
-                .state
-                .join("avatars")
-                .join(format!("{}.vrm", store::fingerprint(&package.avatar)?));
-            if !tokio::fs::try_exists(&path).await? {
-                let staging = self.state.join("avatars").join(format!("{}.tmp", id()));
-                tokio::fs::write(&staging, &package.avatar).await?;
-                tokio::fs::rename(&staging, &path).await?;
-            }
-            character.avatar = path.to_string_lossy().into_owned();
-        }
-        character.revision = key.revision + 1;
-        drop(db);
-        let id = character.id.clone();
-        let saved =
-            crate::configuration::save(&self.db, "character", key, &id, &hash, character).await?;
-        self.announce_snapshot().await?;
-        Ok(saved)
+            },
+            avatar: Some(PathBuf::from(model)),
+        });
     }
+    let mut db = actor.db.acquire().await?;
+    let character = store::get::<w::Character>(&mut db, "character", &request.id)
+        .await?
+        .ok_or_else(|| missing("character not found"))?;
+    let package = w::CharacterPackage {
+        version: 1,
+        profile: if request.profile {
+            character.profile
+        } else {
+            Default::default()
+        },
+        voice: request.voice.then_some(character.voice),
+        voice_tuning: if request.voice {
+            character.voice_tuning
+        } else {
+            Default::default()
+        },
+        ..Default::default()
+    };
+    Ok(CharacterExport {
+        package,
+        avatar: (request.avatar && !character.avatar.is_empty())
+            .then(|| PathBuf::from(character.avatar)),
+    })
+}
+
+pub(crate) async fn import_character(
+    actor: &mut Actor,
+    request: w::ImportRequest,
+) -> Result<w::Character> {
+    let key = store::key(request.mutation.as_option())?;
+    let hash = store::fingerprint(&("import_character", &request))?;
+    let mut db = actor.db.acquire().await?;
+    if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
+        return Ok(saved);
+    }
+    let package = request
+        .package
+        .into_option()
+        .ok_or_else(|| invalid("character package required"))?;
+    if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
+        return Err(invalid("unsupported character package"));
+    }
+    let mut character = if request.character_id.is_empty() {
+        w::Character {
+            id: id(),
+            profile: Some(w::Profile {
+                name: "コンパニオン".into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    } else {
+        store::get(&mut db, "character", &request.character_id)
+            .await?
+            .ok_or_else(|| missing("character not found"))?
+    };
+    if package.profile.is_set() {
+        validate_profile(&package.profile)?;
+        character.profile = package.profile;
+    }
+    if let Some(voice) = package.voice {
+        character.voice = voice;
+    }
+    if package.voice_tuning.is_set() {
+        character.voice_tuning = package.voice_tuning;
+    }
+    if !package.avatar.is_empty() {
+        if model_metadata(&package.avatar).is_none() {
+            return Err(invalid("invalid VRM asset"));
+        }
+        let path = actor.state.join("avatars").join(format!(
+            "{}.vrm",
+            hex::encode(Sha256::digest(&package.avatar))
+        ));
+        if !tokio::fs::try_exists(&path).await? {
+            let staging = actor.state.join("avatars").join(format!("{}.tmp", id()));
+            tokio::fs::write(&staging, &package.avatar).await?;
+            tokio::fs::rename(&staging, &path).await?;
+        }
+        character.avatar = path.to_string_lossy().into_owned();
+    }
+    character.revision = key.revision + 1;
+    drop(db);
+    let id = character.id.clone();
+    let saved =
+        crate::configuration::save(&actor.db, "character", key, &id, &hash, character).await?;
+    actor.announce_snapshot().await?;
+    Ok(saved)
 }
 
 async fn export_avatar(package: &mut w::CharacterPackage, path: &Path) {
@@ -293,22 +293,28 @@ mod tests {
             .await?;
         let voice = host
             .call(|actor| {
-                Box::pin(actor.prepare_character_export(w::ExportRequest {
-                    id: "ene".into(),
-                    voice: true,
-                    ..Default::default()
-                }))
+                Box::pin(prepare_character_export(
+                    actor,
+                    w::ExportRequest {
+                        id: "ene".into(),
+                        voice: true,
+                        ..Default::default()
+                    },
+                ))
             })
             .await?
             .finish()
             .await;
         let profile = host
             .call(|actor| {
-                Box::pin(actor.prepare_character_export(w::ExportRequest {
-                    id: "ene".into(),
-                    profile: true,
-                    ..Default::default()
-                }))
+                Box::pin(prepare_character_export(
+                    actor,
+                    w::ExportRequest {
+                        id: "ene".into(),
+                        profile: true,
+                        ..Default::default()
+                    },
+                ))
             })
             .await?
             .finish()
@@ -317,8 +323,9 @@ mod tests {
         assert_eq!(voice.voice.as_deref(), Some(character.voice.as_str()));
         let imported = host
             .call(move |actor| {
-                Box::pin(
-                    actor.import_character(w::ImportRequest {
+                Box::pin(import_character(
+                    actor,
+                    w::ImportRequest {
                         mutation: Some(w::Mutation {
                             request_key: "import-voice".into(),
                             ..Default::default()
@@ -326,8 +333,8 @@ mod tests {
                         .into(),
                         package: Some(voice).into(),
                         ..Default::default()
-                    }),
-                )
+                    },
+                ))
             })
             .await?;
         assert_eq!(imported.voice_tuning, character.voice_tuning);

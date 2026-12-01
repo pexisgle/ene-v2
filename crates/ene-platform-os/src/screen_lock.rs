@@ -34,7 +34,6 @@ impl ScreenLock {
 }
 
 async fn logind() -> Option<Proxy<'static>> {
-    let session = std::env::var("XDG_SESSION_ID").ok()?;
     let system = Connection::system().await.ok()?;
     let manager = Proxy::new(
         &system,
@@ -44,7 +43,20 @@ async fn logind() -> Option<Proxy<'static>> {
     )
     .await
     .ok()?;
-    let path: OwnedObjectPath = manager.call("GetSession", &(session,)).await.ok()?;
+    let session: Option<OwnedObjectPath> = match std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => manager.call("GetSession", &(id,)).await.ok(),
+        None => None,
+    };
+    let path = match session {
+        Some(path) => path,
+        None => manager
+            .call("GetSessionByPID", &(std::process::id(),))
+            .await
+            .ok()?,
+    };
     Proxy::new_owned(
         system.clone(),
         "org.freedesktop.login1",

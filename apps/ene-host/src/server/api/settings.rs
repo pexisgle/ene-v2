@@ -1,6 +1,3 @@
-use crate::approval::ApprovalCommands as _;
-use crate::plugins::PluginCommands as _;
-
 use super::*;
 
 #[allow(refining_impl_trait)]
@@ -26,12 +23,14 @@ impl w::SettingsService for Api {
         w::Empty,
         |actor, req| actor.delete_record("connection", req).await
     );
-    unary!(
-        set_credential,
-        w::CredentialChange,
-        w::Empty,
-        |actor, req| actor.set_credential(req).await
-    );
+    async fn set_credential(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::CredentialChange>,
+    ) -> ServiceResult<w::Empty> {
+        let job = crate::configuration::credential::set(self.0.clone(), request.to_owned_message());
+        Response::ok(self.run_job(job).await.map_err(rpc)?)
+    }
     unary!(put_policy, w::PolicyChange, w::Policy, |actor, req| actor
         .put_policy(req)
         .await);
@@ -41,12 +40,17 @@ impl w::SettingsService for Api {
     unary!(delete_rule, w::DeleteRequest, w::Empty, |actor, req| actor
         .delete_record("rule", req)
         .await);
-    unary!(answer, w::ApprovalAnswer, w::Empty, |actor, req| actor
-        .answer(req)
-        .await);
-    unary!(put_plugin, w::PluginChange, w::Plugin, |actor, req| actor
-        .put_plugin(req)
-        .await);
+    unary!(answer, w::ApprovalAnswer, w::Empty, |actor, req| {
+        crate::approval::answer(actor, req).await
+    });
+    async fn put_plugin(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::PluginChange>,
+    ) -> ServiceResult<w::Plugin> {
+        let job = crate::plugins::put_plugin(self.0.clone(), request.to_owned_message());
+        Response::ok(self.run_job(job).await.map_err(rpc)?)
+    }
     unary!(delete_plugin, w::DeleteRequest, w::Empty, |actor, req| {
         actor.delete_record("plugin", req).await
     });
@@ -157,10 +161,11 @@ impl w::SettingsService for Api {
         self.0.call(move |actor| Box::pin(async move {
             let mut db = actor.db.acquire().await?;
             let current: Option<w::Connection> = store::get(&mut db, "connection", &persisted.connection_id).await?;
-            if current.is_some_and(|entry| entry.revision == persisted.connection_revision) {
-                sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('probe',?,1,?) ON CONFLICT(kind,id) DO UPDATE SET revision=revision+1,body=excluded.body")
-                    .bind(&persisted.connection_id).bind(sqlx::types::Json(&persisted)).execute(&mut *db).await?;
+            if current.is_none_or(|entry| entry.revision != persisted.connection_revision) {
+                return Err(crate::error::conflict("connection changed during the check"));
             }
+            sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('probe',?,1,?) ON CONFLICT(kind,id) DO UPDATE SET revision=revision+1,body=excluded.body")
+                .bind(&persisted.connection_id).bind(sqlx::types::Json(&persisted)).execute(&mut *db).await?;
             Ok(())
         })).await.map_err(rpc)?;
         Response::ok(answer)

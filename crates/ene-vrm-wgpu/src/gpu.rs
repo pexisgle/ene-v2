@@ -8,6 +8,7 @@ pub(crate) use model::GpuModel;
 pub(crate) use surface::Target;
 
 use anyhow::{Context, Result};
+use futures_util::FutureExt as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -97,10 +98,10 @@ impl Graphics {
         );
         let mut entries = vec![buffer(0, both, false)];
         for i in 0..crate::asset::SLOTS as u32 {
-            let visibility = if i == 6 {
-                vertex
-            } else {
-                ShaderStages::FRAGMENT
+            let visibility = match i {
+                5 => both,   // UV animation mask
+                6 => vertex, // outline width
+                _ => ShaderStages::FRAGMENT,
             };
             entries.extend([
                 BindGroupLayoutEntry {
@@ -201,11 +202,7 @@ fn binding(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
 /// Vulkan and DX12 resolve wgpu's initialization and error scopes during the
 /// native call. Keep that assumption explicit without waiting in the event loop.
 fn native_result<T>(future: impl Future<Output = T>) -> Result<T> {
-    match std::pin::pin!(future).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-    {
-        std::task::Poll::Ready(value) => Ok(value),
-        std::task::Poll::Pending => {
-            anyhow::bail!("wgpu native operation did not complete synchronously")
-        }
-    }
+    future
+        .now_or_never()
+        .context("wgpu native operation did not complete synchronously")
 }

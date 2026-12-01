@@ -1,5 +1,9 @@
+mod touch;
+
 use super::*;
 use std::sync::Arc;
+
+type DeviceClient = w::ClientServiceClient<HttpClient>;
 
 /// How often the foreground window is sampled.
 const SAMPLE: Duration = Duration::from_secs(5);
@@ -103,10 +107,7 @@ impl Watch {
 /// The rule the host registered; `None` means nothing is watched.
 pub(crate) type WatchState = Arc<parking_lot::Mutex<Option<Watch>>>;
 
-/// Whether this platform can report a foreground window at all.
-///
-/// A platform without the hook declares no `eye.watch`, so the host never
-/// publishes a tool this client cannot honour.
+/// Whether this desktop can provide the foreground window required by `eye.watch`.
 pub(crate) fn supported() -> bool {
     #[cfg(windows)]
     {
@@ -176,6 +177,8 @@ fn observation_text(sample: &Sample, trigger: Option<NotifyOn>) -> String {
 pub(super) struct Sources {
     pub(super) active: watch::Receiver<Vec<w::Activation>>,
     pub(super) enabled: watch::Receiver<bool>,
+    pub(super) access: watch::Receiver<DeviceAccess>,
+    pub(super) touches: tokio::sync::broadcast::Receiver<crate::renderer::AvatarTouch>,
     pub(super) plugins: watch::Receiver<Arc<[crate::plugins::ClientPlugin]>>,
     pub(super) watch: WatchState,
 }
@@ -183,7 +186,7 @@ pub(super) struct Sources {
 impl Sources {
     /// The generations that watch this device; empty while observation is off.
     fn targets(&self, device: &str) -> Vec<u64> {
-        if !*self.enabled.borrow() {
+        if self.stale() {
             return Vec::new();
         }
         self.active
@@ -196,7 +199,11 @@ impl Sources {
 
     /// Whether the toggle or the activation list moved while a sample was out.
     fn stale(&self) -> bool {
-        !*self.enabled.borrow() || self.active.has_changed().unwrap_or(true)
+        !self.access.borrow().eyes
+            || !*self.enabled.borrow()
+            || self.enabled.has_changed().unwrap_or(true)
+            || self.access.has_changed().unwrap_or(true)
+            || self.active.has_changed().unwrap_or(true)
     }
 
     /// The transition this window represents, if the `eye.watch` rule fired.
@@ -220,6 +227,8 @@ struct Progress {
     reported: Option<tokio::time::Instant>,
     #[cfg(target_os = "linux")]
     observer: Option<crate::observe_linux::Observer>,
+    #[cfg(target_os = "linux")]
+    lock: Option<ene_platform_os::screen_lock::ScreenLock>,
 }
 
 impl Progress {
@@ -228,6 +237,19 @@ impl Progress {
         self.sample = None;
         self.window = None;
         self.reported = None;
+    }
+
+    async fn darkened(
+        &mut self,
+        sources: &Sources,
+        clients: &DeviceClient,
+        device: &str,
+        targets: &[u64],
+    ) {
+        if self.sample.is_some() {
+            report_observation(sources, clients, device, targets, ("", ""), None).await;
+        }
+        self.restart();
     }
 
     /// Forgets the last report and drops the observer with it.
@@ -239,8 +261,37 @@ impl Progress {
         }
     }
 
+    /// A Wayland lock surface can leave the last toplevel marked as active.
+    async fn unlocked(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if crate::computer::portal_session() {
+            return tokio::time::timeout(Duration::from_secs(2), async {
+                if self.lock.is_none() {
+                    self.lock = ene_platform_os::screen_lock::ScreenLock::open().await;
+                }
+                if let Some(lock) = &self.lock {
+                    match lock.active().await {
+                        Some(locked) => return !locked,
+                        None => self.lock = None,
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+        }
+        true
+    }
+
     /// Reads the foreground window through the channel this platform allows.
-    fn observation(&mut self) -> ene_platform_os::Observation {
+    fn observation(&mut self, unlocked: bool) -> ene_platform_os::Observation {
+        if !unlocked {
+            #[cfg(target_os = "linux")]
+            {
+                self.observer = None;
+            }
+            return ene_platform_os::Observation::default();
+        }
         #[cfg(target_os = "linux")]
         {
             // On Wayland the observer only opens through the compositor's
@@ -279,28 +330,43 @@ enum Perception {
 
 /// Samples the foreground window and reports what it sees to the host.
 pub(super) async fn observe_enabled(
-    clients: Clients,
+    clients: DeviceClient,
     device: String,
     mut sources: Sources,
     stop: CancellationToken,
 ) {
     let mut progress = Progress::default();
+    let mut last_touch = HashMap::new();
+    let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + SAMPLE, SAMPLE);
+    samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
+            changed = sources.access.changed() => {
+                if changed.is_err() { break; }
+                sources.touches = sources.touches.resubscribe();
+                progress.restart();
+            }
             changed = sources.enabled.changed() => {
                 if changed.is_err() { break; }
+                sources.touches = sources.touches.resubscribe();
                 progress.restart();
             }
             changed = sources.active.changed() => {
                 if changed.is_err() { break; }
+                sources.touches = sources.touches.resubscribe();
                 progress.forget();
             }
             changed = sources.plugins.changed() => {
                 if changed.is_err() { break; }
                 progress.forget();
             }
-            () = tokio::time::sleep(SAMPLE) => {
+            report = sources.touches.recv() => {
+                if let Ok(touch) = report && !sources.stale() && progress.unlocked().await {
+                    touch::report_touch(&clients, &device, &sources, touch, &mut last_touch).await;
+                }
+            }
+            _ = samples.tick() => {
                 if !sample_once(&clients, &device, &mut sources, &mut progress, &stop).await {
                     break;
                 }
@@ -309,12 +375,9 @@ pub(super) async fn observe_enabled(
     }
 }
 
-/// One sampling round.
-///
-/// Returns `false` when the session ended while a perception plugin was
-/// interpreting the window.
+/// Returns `false` if the session ended during the sample.
 async fn sample_once(
-    clients: &Clients,
+    clients: &DeviceClient,
     device: &str,
     sources: &mut Sources,
     progress: &mut Progress,
@@ -324,15 +387,12 @@ async fn sample_once(
     if targets.is_empty() {
         return true;
     }
-    let observation = progress.observation();
+    let unlocked = progress.unlocked().await;
+    let observation = progress.observation(unlocked);
     let ene_platform_os::ObservedWindow::Window(window) = observation.window else {
         // A locked or unreadable desktop stops the periodic reports; the host
         // is told once that the screen went dark.
-        let was_reported = progress.sample.take().is_some();
-        progress.forget();
-        if was_reported {
-            report_observation(clients, device, &targets, "", "", None).await;
-        }
+        progress.darkened(sources, clients, device, &targets).await;
         return true;
     };
     let sample = Sample {
@@ -350,6 +410,7 @@ async fn sample_once(
     let (text, interpretation) = match perceive(sources, stop, &sample).await {
         Perception::Stopped => return false,
         Perception::Restarted => {
+            sources.touches = sources.touches.resubscribe();
             progress.forget();
             return true;
         }
@@ -364,15 +425,16 @@ async fn sample_once(
     } else {
         None
     };
-    if sources.stale() {
+    if !progress.unlocked().await {
+        progress.darkened(sources, clients, device, &targets).await;
         return true;
     }
     report_observation(
+        sources,
         clients,
         device,
         &targets,
-        &text,
-        &interpretation,
+        (&text, &interpretation),
         frame.as_ref(),
     )
     .await;
@@ -393,6 +455,7 @@ async fn perceive(sources: &mut Sources, stop: &CancellationToken, sample: &Samp
     };
     tokio::select! {
         () = stop.cancelled() => Perception::Stopped,
+        _ = sources.access.changed() => Perception::Restarted,
         _ = sources.active.changed() => Perception::Restarted,
         _ = sources.enabled.changed() => Perception::Restarted,
         _ = sources.plugins.changed() => Perception::Restarted,
@@ -405,49 +468,19 @@ async fn perceive(sources: &mut Sources, stop: &CancellationToken, sample: &Samp
     }
 }
 
-/// Reports an avatar interaction the renderer saw, such as a click.
-pub(super) async fn avatar_perception(
-    mut clients: watch::Receiver<Option<Clients>>,
-    device: String,
-    mut reports: mpsc::UnboundedReceiver<String>,
-    active: watch::Receiver<Vec<w::Activation>>,
-    stop: CancellationToken,
-) {
-    let mut last = HashMap::<String, tokio::time::Instant>::new();
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => break,
-            report = reports.recv() => {
-                let Some(report) = report else { break; };
-                let Some(clients) = clients.borrow_and_update().clone() else { continue; };
-                let Some(character) = serde_json::from_str::<Value>(&report).ok()
-                    .and_then(|data| data["character"].as_str().map(str::to_owned))
-                else { continue; };
-                let generation = active.borrow().iter()
-                    .find(|entry| entry.device_id == device && entry.companion_id == character)
-                    .map(|entry| entry.generation);
-                let Some(generation) = generation else { continue; };
-                let now = tokio::time::Instant::now();
-                last.retain(|_, previous| now.duration_since(*previous) < Duration::from_millis(500));
-                if last.contains_key(&character) { continue; }
-                last.insert(character, now);
-                report_observation(&clients, &device, &[generation], &report, "", None).await;
-            }
-        }
-    }
-}
-
 async fn report_observation(
-    clients: &Clients,
+    sources: &Sources,
+    clients: &DeviceClient,
     device: &str,
     targets: &[u64],
-    text: &str,
-    interpretation: &str,
+    (text, interpretation): (&str, &str),
     frame: Option<&w::ScreenFrame>,
 ) {
     for &generation in targets {
+        if sources.stale() {
+            return;
+        }
         let _stale = clients
-            .device
             .report_perception(w::Perception {
                 device_id: device.into(),
                 generation,
@@ -477,6 +510,15 @@ mod tests {
             r#"{{"target_pattern":"ene","match_kind":"title","notify_on":"{notify_on}","enabled":true}}"#
         ))
         .expect("a parsed watch rule")
+    }
+
+    #[test]
+    fn a_locked_screen_produces_no_foreground_window() {
+        let mut progress = Progress::default();
+        assert!(!matches!(
+            progress.observation(false).window,
+            ene_platform_os::ObservedWindow::Window(_)
+        ));
     }
 
     #[test]

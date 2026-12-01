@@ -5,7 +5,11 @@ pub(crate) use installation::retire;
 
 pub(crate) use services::PluginServices;
 
-use crate::{actor::Actor, configuration::save, error::invalid, plugin_runtime::Package, store};
+use crate::{
+    error::{conflict, invalid},
+    plugin_runtime::Package,
+    store,
+};
 use anyhow::Result;
 use ene_plugin::{
     CharacterAction, CharacterEvent, CharacterTarget, EntryPoint, Event, Extension, Target,
@@ -19,86 +23,106 @@ const MAX_EVENT_PLUGINS: usize = 8;
 const HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 const CHARACTER_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) trait PluginCommands {
-    async fn put_plugin(&mut self, request: w::PluginChange) -> Result<w::Plugin>;
-}
-
-impl PluginCommands for Actor {
-    async fn put_plugin(&mut self, request: w::PluginChange) -> Result<w::Plugin> {
-        let mutation = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_plugin", &request))?;
-        let mut plugin = request
-            .plugin
-            .into_option()
-            .ok_or_else(|| invalid("plugin required"))?;
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        let previous: Option<w::Plugin> = store::get(&mut db, "plugin", &plugin.id).await?;
-        drop(db);
-        let path = std::path::PathBuf::from(&plugin.path);
-        let package = tokio::task::spawn_blocking(move || Package::load(&path)).await??;
-        if !plugin.id.is_empty() && plugin.id != package.manifest.id {
-            return Err(invalid("plugin package ID differs from its registration"));
-        }
-        plugin.id = package.manifest.id.clone();
-        plugin.label = package.manifest.name.clone();
-        plugin.package_digest = package.revision.clone();
-        plugin.revision = mutation.revision + 1;
-        plugin.destinations = package
-            .manifest
-            .entrypoints
-            .iter()
-            .flat_map(|entry| entry.provider.iter())
-            .flat_map(|provider| provider.destinations.iter().cloned())
-            .collect();
-        plugin.destinations.sort();
-        plugin.destinations.dedup();
-        plugin.capabilities = package
-            .manifest
-            .entrypoints
-            .iter()
-            .flat_map(|entry| entry.provides.iter())
-            .map(|extension| format!("{extension:?}"))
-            .collect();
-        plugin.capabilities.sort();
-        plugin.capabilities.dedup();
-        let id = plugin.id.clone();
-        let installed = if previous.as_ref().is_some_and(|old| {
-            old.path == plugin.path
-                && old.package_digest == plugin.package_digest
-                && installation::is_installed(&self.state, std::path::Path::new(&old.path))
-        }) {
-            None
-        } else {
-            let state = self.state.clone();
-            let installed =
-                tokio::task::spawn_blocking(move || installation::install(&state, &package))
-                    .await??;
-            plugin.path = installed
-                .to_str()
-                .ok_or_else(|| invalid("invalid installation path"))?
-                .to_owned();
-            Some(installed)
-        };
-        match save(&self.db, "plugin", mutation, &id, &hash, plugin).await {
-            Ok(saved) => {
-                if installed.is_some()
-                    && let Some(previous) = previous
-                {
-                    retire(&self.state, &previous.path).await;
-                }
-                Ok(saved)
+pub(crate) async fn put_plugin(
+    host: crate::actor::Host,
+    request: w::PluginChange,
+) -> Result<w::Plugin> {
+    let mutation = store::key(request.mutation.as_option())?.clone();
+    let hash = store::fingerprint(&("put_plugin", &request))?;
+    let mut plugin = request
+        .plugin
+        .into_option()
+        .ok_or_else(|| invalid("plugin required"))?;
+    let (saved, previous, state) = host
+        .call({
+            let id = plugin.id.clone();
+            let key = mutation.request_key.clone();
+            let hash = hash.clone();
+            move |actor| {
+                Box::pin(async move {
+                    let mut db = actor.db.acquire().await?;
+                    let saved = store::replay::<w::Plugin>(&mut db, &key, &hash).await?;
+                    let previous = store::get::<w::Plugin>(&mut db, "plugin", &id).await?;
+                    Ok((saved, previous, actor.state.clone()))
+                })
             }
-            Err(error) => {
-                if let Some(installed) = installed {
-                    retire(&self.state, &installed.to_string_lossy()).await;
-                }
-                Err(error)
-            }
-        }
+        })
+        .await?;
+    if let Some(saved) = saved {
+        return Ok(saved);
     }
+    let previous_path = previous.as_ref().map(|plugin| plugin.path.clone());
+    let revision = mutation.revision;
+    crate::configuration::staged(
+        move || {
+            let path = std::path::PathBuf::from(&plugin.path);
+            let package = Package::load(&path)?;
+            if !plugin.id.is_empty() && plugin.id != package.manifest.id {
+                return Err(invalid("plugin package ID differs from its registration"));
+            }
+            plugin.id = package.manifest.id.clone();
+            plugin.label = package.manifest.name.clone();
+            plugin.package_digest = package.revision.clone();
+            plugin.revision = revision + 1;
+            plugin.destinations = package
+                .manifest
+                .entrypoints
+                .iter()
+                .flat_map(|entry| entry.provider.iter())
+                .flat_map(|provider| provider.destinations.iter().cloned())
+                .collect();
+            plugin.destinations.sort();
+            plugin.destinations.dedup();
+            plugin.capabilities = package
+                .manifest
+                .entrypoints
+                .iter()
+                .flat_map(|entry| entry.provides.iter())
+                .map(|extension| format!("{extension:?}"))
+                .collect();
+            plugin.capabilities.sort();
+            plugin.capabilities.dedup();
+
+            let installed = if previous.as_ref().is_some_and(|old| {
+                old.path == plugin.path
+                    && old.package_digest == plugin.package_digest
+                    && installation::is_installed(&state, std::path::Path::new(&old.path))
+            }) {
+                None
+            } else {
+                plugin.path = installation::install(&state, &package)?;
+                Some(plugin.path.clone())
+            };
+
+            let copied = installed.is_some();
+            Ok(((plugin, copied), installed, move |path: String| {
+                installation::retire(&state, &path);
+            }))
+        },
+        async move |(plugin, copied), accept| {
+            host.call(move |actor| {
+                Box::pin(async move {
+                    let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
+                    if let Some(saved) =
+                        store::replay(&mut tx, &mutation.request_key, &hash).await?
+                    {
+                        return Ok(saved);
+                    }
+                    let current = store::get::<w::Plugin>(&mut tx, "plugin", &plugin.id).await?;
+                    if current.as_ref().map(|item| &item.path) != previous_path.as_ref() {
+                        return Err(conflict("plugin registration changed"));
+                    }
+                    store::put(&mut tx, "plugin", &plugin.id, mutation.revision, &plugin).await?;
+                    store::acknowledge(&mut tx, &mutation.request_key, &hash, &plugin).await?;
+                    tx.commit().await?;
+                    let _closed = accept.send(if copied { previous_path } else { None });
+                    Ok(plugin)
+                })
+            })
+            .await
+        },
+    )
+    .await
 }
 
 async fn event_plugins(db: &SqlitePool, extension: Extension) -> Result<Vec<w::Plugin>> {
@@ -227,41 +251,30 @@ pub(crate) async fn character(
     }
 }
 
-pub(crate) trait ToolObservation {
-    async fn observe_tool(
-        &self,
-        operation: &crate::approval::Operation,
-        tool: &str,
-        result: Option<bool>,
-    );
-}
-
-impl ToolObservation for crate::actor::Host {
-    async fn observe_tool(
-        &self,
-        operation: &crate::approval::Operation,
-        tool: &str,
-        result: Option<bool>,
-    ) {
-        let db = self
-            .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
-            .await;
-        let Ok(db) = db else {
-            return;
-        };
-        let companion_id = operation.companion.clone();
-        let tool_name = tool.to_owned();
-        let event = match result {
-            Some(is_error) => ene_plugin::HookEvent::PostTool {
-                companion_id,
-                tool_name,
-                is_error,
-            },
-            None => ene_plugin::HookEvent::PreTool {
-                companion_id,
-                tool_name,
-            },
-        };
-        let _observed = hooks(&db, event, &operation.cancel).await;
-    }
+pub(crate) async fn observe_tool(
+    host: &crate::actor::Host,
+    operation: &crate::approval::Operation,
+    tool: &str,
+    result: Option<bool>,
+) {
+    let db = host
+        .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
+        .await;
+    let Ok(db) = db else {
+        return;
+    };
+    let companion_id = operation.companion.clone();
+    let tool_name = tool.to_owned();
+    let event = match result {
+        Some(is_error) => ene_plugin::HookEvent::PostTool {
+            companion_id,
+            tool_name,
+            is_error,
+        },
+        None => ene_plugin::HookEvent::PreTool {
+            companion_id,
+            tool_name,
+        },
+    };
+    let _observed = hooks(&db, event, &operation.cancel).await;
 }

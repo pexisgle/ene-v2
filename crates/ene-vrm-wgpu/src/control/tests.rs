@@ -55,64 +55,57 @@ fn add() -> Command {
     }
 }
 
-fn view(message: &FrameOutput) -> &RendererSnapshot {
-    let FrameOutput::Reply {
-        result: Ok(Some(snapshot)),
-        ..
-    } = message
-    else {
-        panic!("expected a snapshot, got {message:?}");
-    };
-    snapshot
-}
-
 #[test]
 fn commands_are_ordered_and_invalid_changes_are_atomic() {
-    let messages = Harness::new().batch(vec![
+    let mut h = Harness::new();
+    let config = Config {
+        playing: false,
+        ..Config::for_model("a.vrm")
+    };
+    let replies = h.batch(vec![
         add(),
         Command::Set {
             character: "a".into(),
-            config: Config {
-                playing: false,
-                ..Config::for_model("a.vrm")
-            },
+            config: config.clone(),
         },
-        Command::Get {},
         Command::Set {
             character: "a".into(),
             config: Config::for_model("bad"),
         },
-        Command::Get {},
-        Command::Remove {
-            character: "a".into(),
-        },
-        Command::Get {},
     ]);
-    let config = &view(&messages[2]).characters[0].config;
-    assert!(!config.playing);
-    assert_eq!(config.monitor.as_deref(), Some("screen"));
-    assert_eq!(config.position, Some([50., 80.]));
     assert!(matches!(
-        &messages[3],
-        FrameOutput::Reply {
-            id: 4,
-            result: Err(_)
-        }
-    ));
-    assert_eq!(view(&messages[2]), view(&messages[4]));
-    assert_eq!(view(&messages[6]).characters, []);
-    assert!(matches!(
-        &messages[7],
-        FrameOutput::Event(AvatarEvent::State {
-            status: AvatarStatus::Loading,
+        replies.as_slice(),
+        [
+            FrameOutput::Reply {
+                id: 1,
+                result: Ok(())
+            },
+            FrameOutput::Reply {
+                id: 2,
+                result: Ok(())
+            },
+            FrameOutput::Reply {
+                id: 3,
+                result: Err(_)
+            },
+            FrameOutput::Event(AvatarEvent::State {
+                status: AvatarStatus::Loading,
+                ..
+            }),
             ..
-        })
+        ]
     ));
+    assert_eq!(h.scene.characters[0].config, config);
+    h.batch(vec![Command::Remove {
+        character: "a".into(),
+    }]);
+    assert!(h.scene.characters.is_empty());
 }
 
 #[test]
 fn updating_size_keeps_the_last_renderer_placement() {
-    let messages = Harness::new().batch(vec![
+    let mut h = Harness::new();
+    h.batch(vec![
         add(),
         Command::Place {
             character: "a".into(),
@@ -125,38 +118,28 @@ fn updating_size_keeps_the_last_renderer_placement() {
             config: Config::for_model("a.vrm").with_scale(120.),
             placement: Default::default(),
         },
-        Command::Get {},
-        Command::Update {
+    ]);
+    let resized = &h.scene.characters[0].config;
+    assert_eq!(resized.position, Some([10., 20.]));
+    assert_eq!(resized.size_percent, 120.);
+    for (position, expected) in [(Some([30., 40.]), [30., 40.]), (None, [50., 80.])] {
+        h.batch(vec![Command::Update {
             character: "a".into(),
             config: Config {
-                position: Some([30., 40.]),
+                position,
                 ..Config::for_model("a.vrm")
             },
             placement: ene_client_core::avatar::PlacementChanges {
                 position: true,
                 ..Default::default()
             },
-        },
-        Command::Get {},
-        Command::Update {
-            character: "a".into(),
-            config: Config::for_model("a.vrm"),
-            placement: ene_client_core::avatar::PlacementChanges {
-                position: true,
-                ..Default::default()
-            },
-        },
-        Command::Get {},
-    ]);
-    let resized = &view(&messages[3]).characters[0].config;
-    assert_eq!(resized.position, Some([10., 20.]));
-    assert_eq!(resized.size_percent, 120.);
-    let moved = &view(&messages[5]).characters[0].config;
-    assert_eq!(moved.position, Some([30., 40.]));
-    assert_eq!(moved.monitor.as_deref(), Some("screen"));
-    let reset = &view(&messages[7]).characters[0].config;
-    assert_eq!(reset.position, Some([50., 80.]));
-    assert_eq!(reset.monitor.as_deref(), Some("screen"));
+        }]);
+        let config = &h.scene.characters[0].config;
+        assert_eq!(config.monitor.as_deref(), Some("screen"));
+        assert_eq!(config.position, position);
+        let placement = Placement::new(config, &h.scene.outputs, 0.).unwrap();
+        assert_eq!(placement.origin.to_array(), expected);
+    }
 }
 
 #[test]
@@ -182,15 +165,8 @@ fn shared_audio_amplitude_updates_only_the_speaking_avatar() {
             config: Config::for_model("b.vrm"),
         },
     ]);
-    let messages = h.batch(vec![Command::Get {}]);
-    let mut characters = view(&messages[0]).characters.iter();
-    assert!(
-        characters.any(|character| (character.character.as_str(), character.lip) == ("a", 0.42))
-    );
-    let b = view(&messages[0])
-        .characters
-        .iter()
-        .find(|character| character.character == "b")
-        .unwrap();
-    assert_eq!(b.lip, 0.);
+    assert_eq!(h.scene.characters[0].id, "a");
+    assert_eq!(h.scene.characters[0].lip, 0.42);
+    assert_eq!(h.scene.characters[1].id, "b");
+    assert_eq!(h.scene.characters[1].lip, 0.);
 }

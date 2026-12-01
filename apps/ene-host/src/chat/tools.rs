@@ -1,5 +1,3 @@
-use crate::schedule::ScheduleCommands as _;
-
 use super::*;
 
 pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
@@ -92,7 +90,7 @@ pub(super) async fn execute_tool(
     if name.as_str() == "memory" && arg(&input, "action") == "search" {
         host.call({
             let dialogue = dialogue.clone();
-            move |actor| Box::pin(async move { check_tool(actor, &dialogue, "memory").await })
+            move |actor| Box::pin(async move { check_tool(actor, &dialogue, true).await })
         })
         .await?;
         let memories = host
@@ -112,7 +110,7 @@ pub(super) async fn execute_tool(
         .await
 }
 
-async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, name: &str) -> Result<()> {
+pub(super) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {
     if dialogue.cancel.is_cancelled()
         || !actor
             .turns
@@ -121,7 +119,7 @@ async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, name: &str) -> Resul
     {
         return Err(invalid("dialogue turn is no longer active"));
     }
-    if matches!(name, "work" | "policy" | "schedule" | "memory") && !actor.claim(dialogue).await {
+    if claim && !actor.claim(dialogue).await {
         return Err(invalid("another companion owns this utterance"));
     }
     Ok(())
@@ -133,30 +131,29 @@ async fn dispatch(
     name: &str,
     input: &serde_json::Map<String, Value>,
 ) -> Result<String> {
-    check_tool(actor, dialogue, name).await?;
+    let claim = name != "skill" || arg(input, "action") == "save";
+    check_tool(actor, dialogue, claim).await?;
     match name {
         "work" if arg(input, "action") == "list" => list_work(actor, dialogue).await,
         "work" if arg(input, "action") == "stop" => stop_work(actor, dialogue, input).await,
         "work" => start_work(actor, dialogue, input).await,
-        "schedule" => actor.schedule_tool(&dialogue.companion, input).await,
+        "schedule" => crate::schedule::schedule_tool(actor, &dialogue.companion, input).await,
         "memory" => memory_tool(actor, dialogue, input).await,
         "policy" => crate::approval::policy_tool(actor, dialogue, input).await,
-        "skill" => {
-            use crate::skills::SkillCommands as _;
-            actor.skill(&dialogue.companion, input).await
-        }
+        "skill" => crate::skills::skill(actor, &dialogue.companion, input).await,
         _ => Err(invalid("unknown dialogue tool")),
     }
 }
 
 async fn list_work(actor: &mut Actor, dialogue: &Dialogue) -> Result<String> {
-    let mut db = actor.db.acquire().await?;
-    let sessions = store::list::<w::WorkSession>(&mut db, "work").await?;
+    let sessions = sqlx::query_scalar::<_, sqlx::types::Json<w::WorkSession>>(
+        "SELECT body FROM records WHERE kind='work' AND json_extract(body,'$.companionId')=? ORDER BY id DESC LIMIT 20",
+    )
+    .bind(&dialogue.companion)
+    .fetch_all(&actor.db)
+    .await?;
     let summary: Vec<_> = sessions
         .into_iter()
-        .filter(|work| work.companion_id == dialogue.companion)
-        .rev()
-        .take(20)
         .map(|work| {
             let recent = work.runs.last().map(|run| {
                 json!({
@@ -199,21 +196,24 @@ async fn start_work(
         }
     }
     let receipt = actor
-        .send_work(w::WorkInput {
-            mutation: if dialogue.scheduled {
-                Some(w::Mutation {
-                    request_key: crate::schedule::work_key(&dialogue.turn),
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                mutation()
+        .submit_work(
+            w::WorkInput {
+                mutation: if dialogue.scheduled {
+                    Some(w::Mutation {
+                        request_key: crate::schedule::work_key(&dialogue.turn),
+                        ..Default::default()
+                    })
+                    .into()
+                } else {
+                    mutation()
+                },
+                companion_id: dialogue.companion.clone(),
+                session_id: arg(input, "session").into(),
+                instruction: arg(input, "instruction").into(),
+                ..Default::default()
             },
-            companion_id: dialogue.companion.clone(),
-            session_id: arg(input, "session").into(),
-            instruction: arg(input, "instruction").into(),
-            ..Default::default()
-        })
+            dialogue.scheduled.then_some(dialogue.turn.as_str()),
+        )
         .await?;
     Ok(serde_json::to_string(&receipt)?)
 }
@@ -255,8 +255,9 @@ async fn memory_tool(
             .unwrap_or(false),
         ..Default::default()
     };
-    let result = actor
-        .change_memory(w::MemoryChange {
+    let result = crate::memory::change_memory(
+        actor,
+        w::MemoryChange {
             operation: operation.into(),
             memory: Some(memory).into(),
             mutation: Some(w::Mutation {
@@ -266,8 +267,9 @@ async fn memory_tool(
             })
             .into(),
             ..Default::default()
-        })
-        .await?;
+        },
+    )
+    .await?;
     match result.status.as_known() {
         Some(w::memory_change_result::Status::Erased) => Ok(r#"{"status":"erased"}"#.into()),
         Some(w::memory_change_result::Status::Applied) => {
@@ -281,7 +283,6 @@ async fn memory_tool(
 mod tests {
     use super::*;
     use crate::actor::Actor;
-    use crate::skills::SkillCommands as _;
     use serde_json::{Map, Value, json};
 
     fn arguments(value: Value) -> Map<String, Value> {
@@ -289,6 +290,57 @@ mod tests {
             Value::Object(map) => map,
             _ => Map::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_group_winner_can_save_a_skill() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                actor.groups.insert("group".into(), None);
+                let dialogue = |name: &str| Dialogue {
+                    companion: name.into(),
+                    turn: "group".into(),
+                    grouped: true,
+                    scheduled: false,
+                    direct: Some("save my skill".into()),
+                    cancel: Default::default(),
+                    deferred: Default::default(),
+                };
+                let first = dialogue("first");
+                let second = dialogue("second");
+                for candidate in [&first, &second] {
+                    actor.turns.insert(
+                        candidate.companion.clone(),
+                        crate::actor::Turn {
+                            id: candidate.turn.clone(),
+                            cancel: candidate.cancel.clone(),
+                            partial_text: String::new(),
+                        },
+                    );
+                }
+                dispatch(
+                    actor,
+                    &second,
+                    "skill",
+                    &arguments(json!({"action":"list"})),
+                )
+                .await?;
+                let save = arguments(json!({"action":"save","name":"one","instructions":"one"}));
+                dispatch(actor, &first, "skill", &save).await?;
+                assert!(dispatch(actor, &second, "skill", &save).await.is_err());
+                let owners: Vec<String> = sqlx::query_scalar("SELECT companion_id FROM skills")
+                    .fetch_all(&actor.db)
+                    .await?;
+                assert_eq!(owners, ["first"]);
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
     }
 
     #[test]
@@ -314,17 +366,17 @@ mod tests {
         let saved = host
             .call(|actor| {
                 Box::pin(async move {
-                    actor
-                        .skill(
-                            "ene",
-                            &arguments(json!({
-                                "action": "save",
-                                "name": "brew-tea",
-                                "overview": "Steeping tea without bitterness",
-                                "instructions": "Boil water, steep three minutes, then pour."
-                            })),
-                        )
-                        .await
+                    crate::skills::skill(
+                        actor,
+                        "ene",
+                        &arguments(json!({
+                            "action": "save",
+                            "name": "brew-tea",
+                            "overview": "Steeping tea without bitterness",
+                            "instructions": "Boil water, steep three minutes, then pour."
+                        })),
+                    )
+                    .await
                 })
             })
             .await?;
@@ -332,9 +384,7 @@ mod tests {
         let listed = host
             .call(|actor| {
                 Box::pin(async move {
-                    actor
-                        .skill("ene", &arguments(json!({"action": "list"})))
-                        .await
+                    crate::skills::skill(actor, "ene", &arguments(json!({"action": "list"}))).await
                 })
             })
             .await?;
@@ -349,9 +399,12 @@ mod tests {
         let fetched = host
             .call(|actor| {
                 Box::pin(async move {
-                    actor
-                        .skill("ene", &arguments(json!({"action":"get","name":"brew-tea"})))
-                        .await
+                    crate::skills::skill(
+                        actor,
+                        "ene",
+                        &arguments(json!({"action":"get","name":"brew-tea"})),
+                    )
+                    .await
                 })
             })
             .await?;

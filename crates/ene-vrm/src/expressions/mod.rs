@@ -58,35 +58,6 @@ impl Binds {
     }
 }
 
-/// Reads the facial expression names bound to a loaded VRM scene.
-#[derive(bevy::ecs::system::SystemParam)]
-pub struct FacialExpressions<'w, 's>(Query<'w, 's, &'static Binds>);
-
-impl std::fmt::Debug for FacialExpressions<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FacialExpressions").finish_non_exhaustive()
-    }
-}
-
-impl FacialExpressions<'_, '_> {
-    pub fn into_reader(self) -> impl Fn(Entity) -> Vec<String> {
-        move |root| self.names(root).collect()
-    }
-
-    fn names(&self, root: Entity) -> impl Iterator<Item = String> {
-        self.0
-            .get(root)
-            .ok()
-            .into_iter()
-            .flat_map(|binds| &binds.bindings)
-            .filter(|binding| binding.category.is_none())
-            .map(|binding| match &binding.name {
-                ExpressionName::Preset(name) => format!("{name:?}").to_ascii_lowercase(),
-                ExpressionName::Custom(name) => name.clone(),
-            })
-    }
-}
-
 fn material_slots(bindings: &[ExpressionBinding]) -> HashSet<usize> {
     bindings
         .iter()

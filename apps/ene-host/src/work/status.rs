@@ -1,4 +1,4 @@
-use super::{Work, w};
+use super::{Actor, Payload, Result, Work, store, w};
 
 pub(super) fn session_status(session: &w::WorkSession, run_id: Option<&str>) -> w::WorkSession {
     let runs = run_id
@@ -30,4 +30,35 @@ pub(crate) fn active_work<'a>(work: impl Iterator<Item = &'a Work>) -> Vec<w::Wo
         .collect();
     active.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     active
+}
+
+pub(super) async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<()> {
+    let Some(work) = actor.work.get_mut(session) else {
+        return Ok(());
+    };
+    let active = work.active.take();
+    if let Some(active) = &active {
+        active.cancel.cancel();
+        actor
+            .approvals
+            .retain(|_, pending| pending.card.run_id != active.id);
+    }
+    for run in &mut work.session.runs {
+        if matches!(
+            run.outcome.as_known(),
+            Some(w::Outcome::Running | w::Outcome::Unspecified)
+        ) {
+            run.outcome = w::Outcome::Stopped.into();
+            run.report = "作業を中断しました。実行済みの変更は元に戻りません。".into();
+        }
+    }
+    work.session.closed |= closed;
+    let mut db = actor.db.acquire().await?;
+    store::put(&mut db, "work", session, work.revision, &work.session).await?;
+    let stopped = session_status(&work.session, active.as_ref().map(|run| run.id.as_str()));
+    actor.work.remove(session);
+    drop(db);
+    actor.emit(Payload::Work(Box::new(stopped)));
+    actor.announce_snapshot().await?;
+    Ok(())
 }

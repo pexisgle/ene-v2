@@ -182,7 +182,7 @@ fn mic_stage(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> A
                 },
                 ButtonStyle::new(Tone::Ghost).icon(if muted { Icon::Mic } else { Icon::MicOff }),
                 cx,
-                |window, _, cx| window.toggle_mic_mute_with(cx),
+                |window, _, cx| window.toggle_microphone_mute(cx),
             ))
             .into_any_element(),
         theme,

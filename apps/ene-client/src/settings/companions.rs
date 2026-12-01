@@ -37,10 +37,6 @@ pub(super) fn render(
         .child(header)
         .children(import_open.then(|| forms::form_body(settings, cx)))
         .children(create_panel)
-        .when_some(
-            character_form::preview_reply(settings, &theme),
-            gpui::ParentElement::child,
-        )
         .child(widgets::section_heading("コンパニオン", None, &theme))
         .child(
             div()

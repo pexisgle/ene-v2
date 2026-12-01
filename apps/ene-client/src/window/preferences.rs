@@ -41,18 +41,43 @@ impl Window {
         voice::apply_voice_speaker(self);
     }
 
-    pub(crate) fn apply_settings(&mut self, action: Action, cx: &mut Context<Self>) {
-        match &action {
-            Action::Eyes(value) => {
-                self.local.eyes = *value;
-                self.persist();
-            }
-            Action::Input(value) => {
-                self.local.input = *value;
-                self.persist();
-            }
-            _ => {}
+    pub(crate) fn preview_character(
+        &mut self,
+        row: Option<String>,
+        profile: w::Profile,
+        model: w::ModelSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let id = uuid::Uuid::new_v4();
+        let request = w::PreviewRequest {
+            profile: Some(profile).into(),
+            model: Some(model).into(),
+            input: "初対面です。簡単に自己紹介をお願いします。".into(),
+            ..Default::default()
+        };
+        if self.submit(Action::Preview(id, request)) {
+            self.settings.preview_pending = Some(id);
+            self.settings.preview_row = row;
+            self.settings.preview_reply.clear();
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_device_access(
+        &mut self,
+        eyes: Option<bool>,
+        input: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.local.eyes = eyes.unwrap_or(self.local.eyes);
+        self.local.input = input.unwrap_or(self.local.input);
+        self.access
+            .send_modify(|access| access.set(self.local.eyes, self.local.input));
+        self.persist();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_settings(&mut self, action: Action, cx: &mut Context<Self>) {
         self.submit(action);
         cx.notify();
     }
@@ -99,10 +124,6 @@ impl Window {
             self.notice = "終了時のホスト設定を保存できませんでした。".into();
         }
         cx.notify();
-    }
-
-    pub(crate) fn toggle_mic_mute_with(&mut self, cx: &mut Context<Self>) {
-        self.toggle_microphone_mute(cx);
     }
 
     /// Turns always-on voice detection on or off.
@@ -418,6 +439,7 @@ impl Render for SettingsWindow {
                     crate::settings::Studio {
                         companion_id: &owner.companion,
                         local: &owner.local,
+                        watch_available: owner.watch_available,
                         managed: owner.managed_host,
                         pod_visible: owner.pod_visible,
                     },

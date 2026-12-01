@@ -3,7 +3,7 @@
 //! Everything the connection loop must not wait on is handed to `forward`, which
 //! runs the round-trip in a worker task and reports the outcome as an update.
 
-use super::session::{activate, device_can_watch, upsert_activation};
+use super::session::{activate, upsert_activation};
 use super::*;
 
 /// Applies one request from the desktop.
@@ -22,10 +22,8 @@ pub(super) async fn request(
                 .send_if_modified(|active| upsert_activation(active, entry));
             Ok(())
         }
-        Action::Eyes(eyes) => set_eyes(network, eyes, live).await,
         Action::ClientPlugin { path, enabled } => set_plugin(network, path, enabled, live).await,
         Action::Workspace(path) => open_workspace(network, path, live).await,
-        Action::Input(enabled) => set_input(network, enabled, live).await,
         Action::Speaker(yes) => {
             network.speaker = yes;
             live.speaking.send_replace(yes);
@@ -98,37 +96,6 @@ async fn reset_history(network: &Network, live: &Session<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Turns the `eye.watch` capability on or off and re-registers the device.
-async fn set_eyes(network: &mut Network, eyes: bool, live: &Session<'_>) -> Result<()> {
-    network.device.eyes_enabled = eyes;
-    network
-        .device
-        .capabilities
-        .retain(|cap| cap.name != "eye.watch");
-    if eyes && observation::supported() {
-        network
-            .device
-            .capabilities
-            .push(observation::watch_capability());
-    }
-    if !eyes {
-        network.watch.lock().take();
-    }
-    match live.clients.register_device(network.device.clone()).await {
-        Ok(device) => {
-            live.eye_enabled.send_replace(device_can_watch(&device));
-        }
-        Err(error) => {
-            live.eye_enabled.send_replace(false);
-            let message = error
-                .message
-                .unwrap_or_else(|| "操作に失敗しました。".into());
-            live.state.updates.send(Update::Notice(message)).await?;
-        }
-    }
-    Ok(())
-}
-
 /// Adds or removes a client plugin, then re-registers its capabilities.
 async fn set_plugin(
     network: &mut Network,
@@ -197,25 +164,5 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Session<'_>
         .send(Update::Workspace(workspace.path().to_owned()))
         .await?;
     network.workspace = Some(std::sync::Arc::new(workspace));
-    Ok(())
-}
-
-/// Enables or disables the `desktop.input` capability.
-async fn set_input(network: &mut Network, enabled: bool, live: &mut Session<'_>) -> Result<()> {
-    live.frames.clear();
-    live.capture_scope.cancel();
-    let scope = live.scope.clone();
-    live.capture_scope = scope.child_token();
-    network
-        .device
-        .capabilities
-        .retain(|cap| cap.name != "desktop.input");
-    if enabled && crate::computer::available() {
-        network
-            .device
-            .capabilities
-            .push(crate::computer::capability());
-    }
-    live.clients.register_device(network.device.clone()).await?;
     Ok(())
 }

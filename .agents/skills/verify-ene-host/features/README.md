@@ -12,6 +12,11 @@ directory set up in [Drive](../SKILL.md#drive).
 - [Text conversation](text-conversation.md) covers sending a message, matching its reply, and reopening history.
 - [Approval policy](approval-policy.md) covers saving and reading the owner's free-text policy.
 
+The CI journey `approved_stdio_mcp_result_reaches_conversation_history` starts a local
+model fixture and a stdio echo server, answers the host's approval card, and reads the
+reply from conversation history. Run it with Python available using
+`cargo nextest run -p ene-host --run-ignored only -E 'test(approved_stdio_mcp)'`.
+
 Record the sub-feature ID, entry point, request, and response or event. For a mutation,
 record a separate read and any persistence or side effect the recipe asks for. Treat unmet
 preconditions as failures to complete that journey and record the attempted step. When

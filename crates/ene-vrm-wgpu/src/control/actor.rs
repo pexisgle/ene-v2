@@ -48,13 +48,6 @@ impl Control {
                 }
                 return Ok(Reply::Deferred);
             }
-            Command::Get {} => {
-                return Ok(Reply::Immediate(Some(super::snapshot::snapshot(
-                    &self.characters,
-                    &self.outputs,
-                    self.rate,
-                ))));
-            }
             Command::Remove { character } => {
                 let index = self.index(&character)?;
                 if self.pointer.target() == Some(self.characters[index].key) {
@@ -106,14 +99,14 @@ impl Control {
                 if follow_foreground {
                     #[cfg(windows)]
                     if self.attach(index) {
-                        return Ok(Reply::Immediate(None));
+                        return Ok(Reply::Immediate);
                     }
                     self.position(index, monitor, None)?;
                 }
             }
             Command::Quit {} => {}
         }
-        Ok(Reply::Immediate(None))
+        Ok(Reply::Immediate)
     }
 
     fn index(&self, id: &str) -> Result<usize> {

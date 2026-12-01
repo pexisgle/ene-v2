@@ -140,8 +140,13 @@ impl Events {
         }
     }
 
+    pub(super) fn needs_audio_handle(&self) -> bool {
+        self.extension == Extension::Tts && self.count == 0
+    }
+
     pub fn finish(&self) -> Result<()> {
         let complete = match self.extension {
+            Extension::Tts if self.count > 0 => self.state == StreamState::Finished,
             Extension::Llm => self.state == StreamState::Finished,
             Extension::Harness if self.cancelling_harness => self.state == StreamState::Finished,
             Extension::Harness => self.state != StreamState::Streaming,

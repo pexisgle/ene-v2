@@ -1,5 +1,5 @@
 use super::*;
-use crate::{actor::now, schedule::ScheduleCommands as _};
+use crate::actor::now;
 use ene_core::mind::{Message, Role};
 
 #[tokio::test]
@@ -16,7 +16,7 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
     let turn = host
         .call(|actor| {
             Box::pin(async move {
-                actor.tick_schedule().await?;
+                crate::schedule::tick_schedule(actor).await?;
                 assert!(actor.turns.is_empty(), "there is no dialogue model");
                 let turn =
                     sqlx::query_scalar::<_, String>("SELECT turn_id FROM schedule_deliveries")
@@ -62,7 +62,7 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
             sqlx::query("UPDATE schedule_deliveries SET ready_at=0")
                 .execute(&actor.db)
                 .await?;
-            actor.tick_schedule().await?;
+            crate::schedule::tick_schedule(actor).await?;
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM schedules")
                     .fetch_one(&actor.db)
@@ -95,8 +95,9 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
                 })
                 .await?;
             for device in ["one", "two"] {
-                actor
-                    .register_device(w::DeviceChange {
+                crate::device::register_device(
+                    actor,
+                    w::DeviceChange {
                         mutation: mutation(device, 0),
                         device: Some(w::Device {
                             id: device.into(),
@@ -104,15 +105,23 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
                         })
                         .into(),
                         ..Default::default()
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
             }
-            let first = actor.activate(activation("ene", "one", "first")).await?;
-            let other = actor.activate(activation("other", "two", "second")).await?;
-            let changed = actor.activate(activation("ene", "two", "third")).await?;
-            assert!(actor.active("one", first.generation).is_err());
-            assert_eq!(actor.active("two", other.generation)?.companion_id, "other");
-            assert_eq!(actor.active("two", changed.generation)?.companion_id, "ene");
+            let first = crate::device::activate(actor, activation("ene", "one", "first")).await?;
+            let other =
+                crate::device::activate(actor, activation("other", "two", "second")).await?;
+            let changed = crate::device::activate(actor, activation("ene", "two", "third")).await?;
+            assert!(crate::device::active(actor, "one", first.generation).is_err());
+            assert_eq!(
+                crate::device::active(actor, "two", other.generation)?.companion_id,
+                "other"
+            );
+            assert_eq!(
+                crate::device::active(actor, "two", changed.generation)?.companion_id,
+                "ene"
+            );
             Ok(())
         })
     })
@@ -368,8 +377,9 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
     let (old, updated) = host
         .call(|actor| {
             Box::pin(async move {
-                let old = actor
-                    .change_memory(w::MemoryChange {
+                let old = crate::memory::change_memory(
+                    actor,
+                    w::MemoryChange {
                         mutation: mutation("mem-old", 0),
                         operation: w::memory_change::Operation::Remember.into(),
                         memory: Some(w::Memory {
@@ -380,11 +390,13 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
                         })
                         .into(),
                         ..Default::default()
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 let old = applied_memory(old);
-                let updated = actor
-                    .change_memory(w::MemoryChange {
+                let updated = crate::memory::change_memory(
+                    actor,
+                    w::MemoryChange {
                         mutation: mutation("mem-new", old.revision),
                         operation: w::memory_change::Operation::Correct.into(),
                         memory: Some(w::Memory {
@@ -396,10 +408,11 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
                         })
                         .into(),
                         ..Default::default()
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 let updated = applied_memory(updated);
-                let recalled = actor.recall("ene", "メロンソーダ").await?;
+                let recalled = crate::memory::recall(actor, "ene", "メロンソーダ").await?;
                 assert!(
                     recalled.iter().all(|item| item.id != old.id),
                     "auto recall must exclude superseded memories"
@@ -442,7 +455,7 @@ async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
             sqlx::query("INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at) VALUES(?,?,?,?)")
                 .bind(&id).bind(index).bind(&id).bind(index).execute(&actor.db).await?;
         }
-        actor.tick_schedule().await?;
+        crate::schedule::tick_schedule(actor).await?;
         let attempted: Vec<String> = sqlx::query_scalar(
             "SELECT schedule_id FROM schedule_deliveries WHERE attempts > 0",
         ).fetch_all(&actor.db).await?;
@@ -465,7 +478,7 @@ async fn overdue_cron_schedule_advances_from_now_without_catchup_storm() -> Resu
                 .bind(two_hours_ago)
                 .execute(&actor.db)
                 .await?;
-            actor.tick_schedule().await?;
+            crate::schedule::tick_schedule(actor).await?;
             let next_due =
                 sqlx::query_scalar::<_, i64>("SELECT due FROM schedules WHERE id='cron-1'")
                     .fetch_one(&actor.db)
@@ -560,57 +573,60 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
     let (host, running) = start(root.path()).await?;
     let cancel = host.shutdown.child_token();
     let base_clone = base.clone();
-    host.call(move |actor| {
-        Box::pin(async move {
-            let search = actor
-                .put_connection(w::ConnectionChange {
-                    mutation: mutation("search-1", 0),
-                    connection: Some(w::Connection {
-                        id: "searx".into(),
-                        name: "SearXNG".into(),
-                        kind: w::ProviderKind::Search.into(),
-                        adapter: "searxng".into(),
-                        endpoint: base_clone,
-                        enabled: true,
+    let stdio_no_var = host
+        .call(move |actor| {
+            Box::pin(async move {
+                let search = actor
+                    .put_connection(w::ConnectionChange {
+                        mutation: mutation("search-1", 0),
+                        connection: Some(w::Connection {
+                            id: "searx".into(),
+                            name: "SearXNG".into(),
+                            kind: w::ProviderKind::Search.into(),
+                            adapter: "searxng".into(),
+                            endpoint: base_clone,
+                            enabled: true,
+                            ..Default::default()
+                        })
+                        .into(),
                         ..Default::default()
                     })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            crate::web_search::probe(&actor.models, &search, &cancel).await?;
+                    .await?;
+                crate::web_search::probe(&actor.models, &search, &cancel).await?;
 
-            let stdio_no_var = actor
-                .put_connection(w::ConnectionChange {
-                    mutation: mutation("stdio-1", 0),
-                    connection: Some(w::Connection {
-                        id: "stdio-no-var".into(),
-                        name: "Stdio No Var".into(),
-                        kind: w::ProviderKind::McpStdio.into(),
-                        command: "echo".into(),
-                        enabled: true,
+                let stdio_no_var = actor
+                    .put_connection(w::ConnectionChange {
+                        mutation: mutation("stdio-1", 0),
+                        connection: Some(w::Connection {
+                            id: "stdio-no-var".into(),
+                            name: "Stdio No Var".into(),
+                            kind: w::ProviderKind::McpStdio.into(),
+                            command: "echo".into(),
+                            enabled: true,
+                            ..Default::default()
+                        })
+                        .into(),
                         ..Default::default()
                     })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            let err = actor
-                .set_credential(w::CredentialChange {
-                    mutation: mutation("cred-reject", stdio_no_var.revision),
-                    connection_id: stdio_no_var.id.clone(),
-                    secret: Some("secret".into()),
-                    ..Default::default()
-                })
-                .await;
-            assert!(
-                err.is_err(),
-                "McpStdio without secret_env_var must reject credential"
-            );
-            Ok(())
+                    .await?;
+                Ok(stdio_no_var)
+            })
         })
-    })
-    .await?;
+        .await?;
+    let err = crate::configuration::credential::set(
+        host.clone(),
+        w::CredentialChange {
+            mutation: mutation("cred-reject", stdio_no_var.revision),
+            connection_id: stdio_no_var.id,
+            secret: Some("secret".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        err.is_err(),
+        "McpStdio without secret_env_var must reject credential"
+    );
     host.shutdown.cancel();
     running.await?;
     server.abort();

@@ -45,12 +45,9 @@ jobs:
           sudo apt-get update
           # clang and lld are required by .cargo/config.toml's Linux linker.
           # libasound2-dev is required by cpal, which ene-client uses for audio.
-          sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev
+          sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev xvfb xauth
           cargo fmt --all -- --check
           buf lint
-          # ene-plugin's `reference` example and the openrouter guest are the two
-          # Wasm plugin build checks CI keeps. Both must compile for the guest
-          # target, because a plugin only ever runs inside the Extism host.
           cargo clippy --profile ci --locked -p ene-plugin --examples --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --profile ci --locked -p ene-openrouter-wasm --target wasm32-unknown-unknown -- -D warnings
           # Wasm builds must expose the protobuf messages without native RPC transport.
@@ -73,10 +70,7 @@ jobs:
 
       - name: Build test Wasm plugins
         run: |
-          # `reference` is ene-plugin's own example guest; the openrouter guest is
-          # a workspace crate under examples/plugins. Both ship as cdylibs, so a
-          # release build proves the guest profiles link, not just type-check.
-          cargo build --release --locked -p ene-plugin --example reference --target wasm32-unknown-unknown
+          cargo build --release --locked -p ene-plugin --examples --target wasm32-unknown-unknown
           cargo build --release --locked -p ene-openrouter-wasm --target wasm32-unknown-unknown
 
       - name: Clippy
@@ -87,14 +81,20 @@ jobs:
       - name: Tests
         run: cargo nextest run --profile ci --cargo-profile ci --workspace --locked
 
-      - name: Reference desktop plugin
+      - name: Exercise Wasm plugins and stdio MCP
         env:
+          ENE_TEST_SPEECH_WASM: ${{ github.workspace }}/target/wasm32-unknown-unknown/release/examples/speech_fixture.wasm
+          ENE_TEST_OPENROUTER_WASM: ${{ github.workspace }}/target/wasm32-unknown-unknown/release/ene_openrouter_wasm.wasm
           ENE_TEST_DESKTOP_PLUGIN: ${{ github.workspace }}/examples/plugins/reference
         run: |
           cp target/wasm32-unknown-unknown/release/examples/reference.wasm examples/plugins/reference/
-          cargo nextest run --profile ci --cargo-profile ci -p ene-client --locked --run-ignored only -E 'test(sandboxed_desktop_plugin_interprets)'
+          cargo nextest run --profile ci --cargo-profile ci -p ene-client -p ene-host --locked --run-ignored only -E 'test(sandboxed_desktop_plugin_interprets) | test(openrouter_guest_streams) | test(speech_guest_reads) | test(reference_guest_handles) | test(approved_stdio_mcp)'
+
+      - name: X11 input and capture
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo nextest run --profile ci --cargo-profile ci -p ene-client --locked --run-ignored only -E 'test(x11_captures_and_executes_all_desktop_input)'
 
       - name: GPU tests
         if: runner.os == 'Linux'
         run: |
-          WGPU_BACKEND=vulkan cargo nextest run --profile ci --cargo-profile ci -p ene-vrm -p ene-vrm-wgpu --locked --lib --run-ignored only -E 'test(material::tests) | test(draws_the_bundled_avatar)' -j 1 --no-capture
+          WGPU_BACKEND=vulkan cargo nextest run --profile ci --cargo-profile ci -p ene-vrm -p ene-vrm-wgpu --locked --lib --run-ignored only -E 'test(material::tests) | test(draws_the_bundled_avatar) | test(outline_width_samples_the_animated_uv)' -j 1 --no-capture

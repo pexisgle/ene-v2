@@ -31,7 +31,7 @@ pub(crate) async fn synthesize(
         };
     }
     if let Some(plugin) = model.plugin() {
-        let (_, events) = plugin
+        let (reply, events, services) = plugin
             .invoke(
                 ene_plugin::Operation::Synthesize {
                     request: ene_plugin::SynthesisRequest {
@@ -47,36 +47,7 @@ pub(crate) async fn synthesize(
                 cancel,
             )
             .await?;
-        let mut rate = 0;
-        let mut pcm = Vec::new();
-        let mut finished = false;
-        for event in events {
-            if let ene_plugin::Event::Audio {
-                data_base64,
-                sample_rate,
-                done,
-            } = event
-            {
-                ensure!(
-                    !finished && (sample_rate == 0 || rate == 0 || sample_rate == rate),
-                    "invalid plugin audio sequence"
-                );
-                if sample_rate > 0 {
-                    rate = sample_rate;
-                }
-                pcm.extend(STANDARD.decode(data_base64)?);
-                ensure!(
-                    pcm.len() <= 12 * 1024 * 1024,
-                    "plugin returned too much audio"
-                );
-                finished = done;
-            }
-        }
-        ensure!(
-            finished && (8000..=192_000).contains(&rate),
-            "plugin did not return complete PCM audio"
-        );
-        return Ok((pcm, rate));
+        return plugin_audio(reply, events, services.as_ref()).await;
     }
     if let Some(provider) = model.gemini() {
         let voice = if voice.trim().is_empty() {
@@ -92,6 +63,74 @@ pub(crate) async fn synthesize(
         return crate::voicevox::decode_wav(&response.audio);
     }
     openai_speech(model, text, voice, tuning, cancel).await
+}
+
+const MAX_PLUGIN_AUDIO: usize = 12 * 1024 * 1024;
+
+async fn plugin_audio(
+    reply: serde_json::Value,
+    events: Vec<ene_plugin::Event>,
+    services: &crate::plugin_provider::ProviderServices,
+) -> Result<(Vec<u8>, u32)> {
+    if events.is_empty() {
+        let audio: ene_plugin::SynthesisResult = serde_json::from_value(reply)?;
+        ensure!(
+            audio.bytes <= MAX_PLUGIN_AUDIO as u64 && (8000..=192_000).contains(&audio.sample_rate),
+            "invalid plugin audio handle"
+        );
+        let mut data = Vec::new();
+        loop {
+            let chunk = services.read_audio(&audio.handle).await?;
+            ensure!(
+                (200..300).contains(&chunk.status),
+                "plugin audio request failed"
+            );
+            data.extend(STANDARD.decode(chunk.data_base64)?);
+            ensure!(
+                data.len() as u64 <= audio.bytes,
+                "plugin exceeded declared audio size"
+            );
+            if chunk.done {
+                break;
+            }
+        }
+        ensure!(data.len() as u64 == audio.bytes, "incomplete plugin audio");
+        if audio.format == ene_plugin::AudioFormat::Wav {
+            return crate::voicevox::decode_wav(&data);
+        }
+        ensure!(data.len().is_multiple_of(2), "invalid PCM audio length");
+        return Ok((data, audio.sample_rate));
+    }
+    let mut rate = 0;
+    let mut pcm = Vec::new();
+    let mut finished = false;
+    for event in events {
+        if let ene_plugin::Event::Audio {
+            data_base64,
+            sample_rate,
+            done,
+        } = event
+        {
+            ensure!(
+                !finished && (sample_rate == 0 || rate == 0 || sample_rate == rate),
+                "invalid plugin audio sequence"
+            );
+            if sample_rate > 0 {
+                rate = sample_rate;
+            }
+            pcm.extend(STANDARD.decode(data_base64)?);
+            ensure!(
+                pcm.len() <= MAX_PLUGIN_AUDIO,
+                "plugin returned too much audio"
+            );
+            finished = done;
+        }
+    }
+    ensure!(
+        finished && pcm.len().is_multiple_of(2) && (8000..=192_000).contains(&rate),
+        "plugin did not return complete PCM audio"
+    );
+    Ok((pcm, rate))
 }
 
 /// OpenAI-compatible speech, including the Sakura AI Engine's `/audio/speech`.

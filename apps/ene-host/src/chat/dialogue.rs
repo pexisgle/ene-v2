@@ -1,5 +1,4 @@
 use crate::chat::turn::{TurnRoles, TurnRunner};
-use crate::schedule::ScheduleCommands as _;
 
 use super::*;
 
@@ -95,17 +94,16 @@ async fn conversation(
             .await?
             .ok_or_else(|| missing("character not found"))?
     };
-    let mut mind = actor.mind(&companion.id).await?;
+    let mut mind = crate::memory::mind(actor, &companion.id).await?;
     if now().saturating_sub(mind.observed_at) >= 21600 {
         mind.emotion.clear();
     }
-    let memories = actor.recall(&companion.id, &input).await?;
+    let memories = crate::memory::recall(actor, &companion.id, &input).await?;
     let observation = actor
         .observations
         .get(&companion.id)
         .and_then(|current| current.value.clone());
     let notices = actor.notices.remove(&companion.id).unwrap_or_default();
-    let dynamic = dynamic(&mind, &memories, observation.as_ref(), &notices)?;
     let journal = actor.journal(&companion.id).await?;
     journal.restore_summary().await?;
     let summary = journal
@@ -121,7 +119,6 @@ async fn conversation(
         ),
         summary: summary.into(),
         history,
-        dynamic,
         state: mind,
         observation,
         notices,
@@ -192,10 +189,10 @@ async fn persist_dialogue(
         notify_character(actor, &dialogue.companion, &text).await;
     }
     if dialogue.scheduled {
-        actor.complete_schedule(&dialogue.turn).await?;
+        crate::schedule::complete_schedule(actor, &dialogue.turn).await?;
     }
     if reply && !streamed {
-        actor.speak_if_configured(&dialogue.companion, text).await?;
+        crate::voice::speak_if_configured(actor, &dialogue.companion, text).await?;
     }
     Ok(())
 }
@@ -280,12 +277,12 @@ async fn notify_character(actor: &mut Actor, companion: &str, text: &str) {
 }
 
 impl Conversation {
-    pub(super) fn prompt(&self) -> Prompt<'_> {
+    pub(super) fn prompt<'a>(&'a self, dynamic: &'a str) -> Prompt<'a> {
         Prompt {
             system: &self.system,
             summary: &self.summary,
             history: &self.history,
-            dynamic: &self.dynamic,
+            dynamic,
             input: &self.input,
         }
     }

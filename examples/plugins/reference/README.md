@@ -1,6 +1,6 @@
 # 参照 Wasm プラグイン
 
-キャラクター動作、ACP v1 の権限相談、音声契約を実演するプラグインです。
+キャラクター動作、ライフサイクルフック、ACP v1 の権限相談、音声認識を実演するプラグインです。音声認識の接続に `speech` を選ぶと、16 kHz の入力に対して固定の文字列 `reference transcript` を返します。外部への通信は行いません。
 
 ```sh
 cargo build --release --locked -p ene-plugin --example reference --target wasm32-unknown-unknown

@@ -17,7 +17,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_std::{ambient_authority, fs::Dir};
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, io::Cursor, path::Path};
+
+// The bundled ENE.vrm contains 939 MiB of decoded RGBA8 textures.
+const MODEL_TEXTURE_BYTES: u64 = 1024 * 1024 * 1024;
 
 type Bones = BTreeMap<String, NodeRef>;
 
@@ -182,7 +185,7 @@ impl Model {
             meshes,
             joints,
             materials,
-            images: gltf.images()?,
+            images: gltf.images(MODEL_TEXTURE_BYTES)?,
             expressions,
             constraints,
             springs,
@@ -234,31 +237,34 @@ impl Gltf {
         self.buffers.get(buffer.index()).map(Vec::as_slice)
     }
 
-    fn images(&self) -> Result<Vec<image::RgbaImage>> {
-        self.doc
-            .images()
-            .map(|image| {
-                let owned;
-                let bytes = match image.source() {
-                    gltf::image::Source::View { view, .. } => self
-                        .buffer(&view.buffer())
-                        .and_then(|buffer| {
-                            buffer.get(view.offset()..view.offset().checked_add(view.length())?)
-                        })
-                        .context("glTF image buffer is out of range")?,
-                    gltf::image::Source::Uri { uri, .. } => {
-                        owned = local_data(&self.directory, uri)?;
-                        &owned
-                    }
-                };
-                let mut decoder =
-                    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-                let mut limits = image::Limits::default();
-                limits.max_image_width = Some(8192);
-                limits.max_image_height = Some(8192);
-                decoder.limits(limits);
-                Ok(decoder.decode()?.into_rgba8())
-            })
+    fn images(&self, max_bytes: u64) -> Result<Vec<image::RgbaImage>> {
+        let mut budget = image::Limits::default();
+        budget.max_image_width = Some(8192);
+        budget.max_image_height = Some(8192);
+        budget.max_alloc = Some(max_bytes);
+        let mut encoded = Vec::new();
+        for image in self.doc.images() {
+            let bytes: Cow<'_, [u8]> = match image.source() {
+                gltf::image::Source::View { view, .. } => self
+                    .buffer(&view.buffer())
+                    .and_then(|buffer| {
+                        buffer.get(view.offset()..view.offset().checked_add(view.length())?)
+                    })
+                    .context("glTF image buffer is out of range")?
+                    .into(),
+                gltf::image::Source::Uri { uri, .. } => local_data(&self.directory, uri)?.into(),
+            };
+            let format = image::guess_format(&bytes)?;
+            let (width, height) =
+                image::ImageReader::with_format(Cursor::new(&*bytes), format).into_dimensions()?;
+            budget
+                .reserve_buffer(width, height, image::ColorType::Rgba8)
+                .context("VRM images exceed texture memory or dimension limits")?;
+            encoded.push((bytes, format));
+        }
+        encoded
+            .into_iter()
+            .map(|(bytes, format)| Ok(image::load(Cursor::new(bytes), format)?.into_rgba8()))
             .collect()
     }
 }
@@ -303,7 +309,7 @@ fn extension<T: serde::de::DeserializeOwned>(
     value: Option<&serde_json::Value>,
     name: &str,
 ) -> Result<T> {
-    serde_json::from_value(value.with_context(|| format!("missing {name}"))?.clone())
+    T::deserialize(value.with_context(|| format!("missing {name}"))?)
         .with_context(|| format!("invalid {name}"))
 }
 
@@ -330,6 +336,54 @@ mod tests {
             validate_document(document("UNKNOWN_extension")),
             Err(gltf::Error::Validation(_)),
         ));
+    }
+
+    #[test]
+    fn normal_and_occlusion_use_the_authored_atlas_transform() -> Result<()> {
+        let transform = serde_json::json!({"KHR_texture_transform": {
+            "scale": [0.5, 0.25], "rotation": std::f32::consts::FRAC_PI_2,
+            "offset": [0.25, 0.5], "texCoord": 1
+        }});
+        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+            "asset": {"version":"2.0"}, "images":[{"uri":"atlas.png"}], "textures":[{"source":0}],
+            "materials": [{
+                "normalTexture":{"index":0, "extensions":transform},
+                "occlusionTexture":{"index":0, "extensions":transform}
+            }, {"normalTexture":{"index":0,"texCoord":1}, "occlusionTexture":{"index":0}}]
+        }))?)?;
+        let materials = material::read(&doc)?;
+        for slot in &materials[0].slots[9..] {
+            assert_eq!(slot.uv, 1);
+            assert!(
+                slot.transform
+                    .transform_point2(glam::Vec2::ONE)
+                    .abs_diff_eq(glam::Vec2::Y, 1e-6)
+            );
+        }
+        assert_eq!(materials[1].slots[9].uv, 1);
+        assert_eq!(materials[1].slots[10].uv, 0);
+        assert_eq!(materials[1].slots[9].transform, glam::Mat3::IDENTITY);
+        Ok(())
+    }
+
+    #[test]
+    fn image_budget_counts_rgba_bytes_across_the_model() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        image::GrayImage::new(4, 4).save(dir.path().join("mask.png"))?;
+        let model = dir.path().join("images.gltf");
+        std::fs::write(
+            &model,
+            br#"{"asset":{"version":"2.0"},"images":[{"uri":"mask.png"},{"uri":"mask.png"}]}"#,
+        )?;
+        let gltf = Gltf::load(&model)?;
+        assert_eq!(gltf.images(128)?.len(), 2);
+        assert!(
+            gltf.images(127)
+                .unwrap_err()
+                .to_string()
+                .contains("texture memory")
+        );
+        Ok(())
     }
 
     #[test]

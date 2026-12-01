@@ -31,12 +31,23 @@ pub(super) async fn invoke(
     let companion = context.operation.companion.clone();
     let action = host
         .call(move |actor| {
-            Box::pin(async move { actor.prepare_device(&companion, &capability, args) })
+            Box::pin(
+                async move { crate::device::prepare_device(actor, &companion, &capability, args) },
+            )
         })
         .await?;
+    dispatch(host, context, action).await
+}
+
+async fn dispatch(host: &Host, context: &WorkContext, action: Action) -> Result<ToolOutput> {
     let digest = action.digest()?;
+    let side_effect =
+        action.target().effect != Effect::Read || action.target().operation.starts_with("body.");
+    if side_effect && context.uncertain.lock().contains(&digest) {
+        return Err(super::runner::unknown_effect());
+    }
     let response = host.run_device(&context.operation, action).await?;
-    if response.outcome == w::Outcome::Unknown {
+    if side_effect && response.outcome == w::Outcome::Unknown {
         context.uncertain.lock().insert(digest);
     }
     Ok(ToolOutput {
@@ -47,4 +58,58 @@ pub(super) async fn invoke(
             None
         },
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_unanswered_body_action_is_dispatched_only_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, actor) = Actor::start(root.path().to_owned()).await?;
+    let (action, mut operations) = host
+        .call(|actor| {
+            Box::pin(async move {
+                let rx = crate::verification_tests::body_operation_stream(actor)?;
+                Ok((
+                    crate::device::prepare_device(actor, "ene", "body.motion", Map::new())?,
+                    rx,
+                ))
+            })
+        })
+        .await?;
+    let context = WorkContext {
+        operation: Operation {
+            companion: "ene".into(),
+            run: String::new(),
+            brief: String::new(),
+            cancel: host.shutdown.child_token(),
+        },
+        search: None,
+        tools: Default::default(),
+        plugin_tools: Default::default(),
+        uncertain: Default::default(),
+        image_input: false,
+    };
+    let lost_reply = async {
+        let published = operations.recv().await?;
+        host.call(move |actor| {
+            Box::pin(async move {
+                actor
+                    .device_ops
+                    .remove(&published.id)
+                    .context("operation missing")?;
+                Ok(())
+            })
+        })
+        .await
+    };
+    let (first, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(dispatch(&host, &context, action.clone()), lost_reply)
+    })
+    .await??;
+    assert!(first.text.contains("OUTCOME_UNCERTAIN"));
+    assert!(dispatch(&host, &context, action).await.is_err());
+    assert!(operations.try_recv().is_err());
+    host.shutdown.cancel();
+    actor.await?;
+    Ok(())
 }

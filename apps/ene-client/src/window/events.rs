@@ -7,6 +7,7 @@ pub(super) fn apply_update(
     cx: &mut Context<Window>,
 ) {
     match update {
+        Update::WatchAvailable(available) => this.watch_available = available,
         Update::Connection(value) => connection(this, value),
         Update::Event(event) => apply_event(this, event),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
@@ -43,13 +44,22 @@ pub(super) fn apply_update(
         Update::Models { connection, ids } => {
             this.settings.models.insert(connection, ids);
         }
-        Update::McpTools(tools) => {
+        Update::McpTools(connection, tools) => {
+            if !this
+                .settings
+                .editing(crate::settings::Form::Provider, &connection)
+            {
+                return;
+            }
             let count = tools.len();
             this.settings.mcp_tools = tools;
             this.notice = format!("公開可能な MCP ツールを {count} 件取得しました。");
         }
-        Update::PreviewReply(result) => {
-            this.settings.preview_pending = false;
+        Update::PreviewReply(id, result) => {
+            if this.settings.preview_pending != Some(id) {
+                return;
+            }
+            this.settings.preview_pending = None;
             match result {
                 Ok(text) => this.settings.preview_reply = text,
                 Err(error) => {
@@ -60,7 +70,6 @@ pub(super) fn apply_update(
             }
         }
         Update::Audit(audit) => this.settings.audit = audit,
-        Update::Probe { connection, result } => this.settings.record_probe(connection, result),
         Update::RemoteHost(endpoint) => {
             this.settings.remote_current = endpoint;
             this.notice = if this.settings.remote_current.is_some() {
@@ -119,7 +128,7 @@ fn connection(window: &mut Window, connected: bool) {
         return;
     }
     window.onboarding.idle();
-    window.settings.preview_pending = false;
+    window.settings.clear_editor_results();
     window.settings.models.clear();
     if let Some(draft) = &mut window.draft {
         draft.sending = false;

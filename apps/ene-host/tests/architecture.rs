@@ -248,28 +248,27 @@ fn blank_item(item: &syn::Item, keep: &mut [bool]) {
 }
 
 fn is_per_test(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("cfg") && attr_text_has_test_word(attr))
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| requires_test(&meta))
+    })
 }
 
-/// A `cfg` attribute whose tokens name `test`, which covers the plain
-/// `cfg(test)` and nested forms such as `cfg(any(test, feature = "x"))`. A
-/// `feature` value spelled `test` is the one false positive, and no crate here
-/// defines one.
-fn attr_text_has_test_word(attr: &syn::Attribute) -> bool {
-    cfg_names_test(&attr.meta)
-}
-
-fn cfg_names_test(meta: &syn::Meta) -> bool {
-    match meta {
-        syn::Meta::Path(path) => path.is_ident("test"),
-        syn::Meta::List(list) => list.tokens.to_string().split_whitespace().any(|token| {
-            let trimmed = token.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '_');
-            trimmed == "test"
-        }),
-        syn::Meta::NameValue(_) => false,
-    }
+fn requires_test(meta: &syn::Meta) -> bool {
+    let list = match meta {
+        syn::Meta::Path(path) => return path.is_ident("test"),
+        syn::Meta::List(list) => list,
+        syn::Meta::NameValue(_) => return false,
+    };
+    let Ok(args) = list.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return false;
+    };
+    (list.path.is_ident("all") && args.iter().any(requires_test))
+        || (list.path.is_ident("any") && !args.is_empty() && args.iter().all(requires_test))
 }
 
 /// Drop a trailing `//` comment while keeping `//` that sits inside a string.
@@ -528,23 +527,10 @@ fn rule_rpc_no_ecs_resource(root: &Path, base: &Baselines) -> Res<Measurement> {
     let pattern = Regex::new(
         r"\b(?:World|Resource|NonSend|NonSendMut|SystemState|SystemParam|SystemSet|Bundle)\b|\b(?:Res|ResMut|Commands|Query|Entity)\s*<",
     )?;
-    let mut found = BTreeMap::new();
-    let mut count = 0;
-    for path in rust_files_under(root, "apps/ene-host/src/server")? {
-        let rel = path.strip_prefix(root)?.to_path_buf();
-        if !is_production(&rel) {
-            continue;
-        }
-        let prod = production_source(&path)?;
-        let hits = count_matches(&prod.text, &pattern);
-        if hits > 0 {
-            found.insert(rel.display().to_string(), hits);
-            count += hits;
-        }
-    }
+    let found = server_matches(root, &pattern)?;
     Ok(Measurement {
         rule: "rpc_no_ecs_resource",
-        count,
+        count: found.values().sum(),
         max: base.rpc_ecs_resources,
         detail: format!("the RPC layer must not own ECS state. sites: {found:?}"),
     })
@@ -557,29 +543,32 @@ fn rule_server_owned_state(root: &Path, base: &Baselines) -> Res<Measurement> {
     let pattern = Regex::new(
         r"\bArc\s*<\s*(?:tokio::sync::|std::sync::)?(?:Mutex|RwLock)\b|\b(?:static\s+mut|OnceLock|lazy_static|LazyLock)\b",
     )?;
-    let mut found = BTreeMap::new();
-    let mut count = 0;
-    for path in rust_files_under(root, "apps/ene-host/src/server")? {
-        let rel = path.strip_prefix(root)?.to_path_buf();
-        if !is_production(&rel) {
-            continue;
-        }
-        let prod = production_source(&path)?;
-        let hits = count_matches(&prod.text, &pattern);
-        if hits > 0 {
-            found.insert(rel.display().to_string(), hits);
-            count += hits;
-        }
-    }
+    let found = server_matches(root, &pattern)?;
     Ok(Measurement {
         rule: "server_owned_state",
-        count,
+        count: found.values().sum(),
         max: base.server_owned_state,
         detail: format!(
             "the server must reach host state through the `Host` actor handle, not a lock of \
              its own. sites: {found:?}"
         ),
     })
+}
+
+fn server_matches(root: &Path, pattern: &Regex) -> Res<BTreeMap<String, usize>> {
+    let mut found = BTreeMap::new();
+    for path in rust_files_under(root, "apps/ene-host/src/server")? {
+        let rel = path.strip_prefix(root)?.to_path_buf();
+        if !is_production(&rel) {
+            continue;
+        }
+        let prod = production_source(&path)?;
+        let hits = count_matches(&prod.text, pattern);
+        if hits > 0 {
+            found.insert(rel.display().to_string(), hits);
+        }
+    }
+    Ok(found)
 }
 
 fn rule_prod_block_on(root: &Path, base: &Baselines) -> Res<Measurement> {
@@ -688,7 +677,7 @@ fn stripper_ignores_test_items_and_keeps_production_lines() -> Res<()> {
         "}\n",
         "fn after() {}\n",
         "#[cfg(any(test, feature = \"x\"))]\n",
-        "fn also_test() {}\n",
+        "fn production_feature() {}\n",
     );
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("sample.rs");
@@ -700,7 +689,12 @@ fn stripper_ignores_test_items_and_keeps_production_lines() -> Res<()> {
         .collect();
     assert_eq!(
         kept,
-        vec!["fn before() {}", "fn after() {}"],
+        vec![
+            "fn before() {}",
+            "fn after() {}",
+            "#[cfg(any(test, feature = \"x\"))]",
+            "fn production_feature() {}"
+        ],
         "only non-test production lines may survive the strip"
     );
     Ok(())

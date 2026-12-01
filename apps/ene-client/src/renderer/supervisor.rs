@@ -10,7 +10,7 @@ impl Renderer {
         assets: PathBuf,
         stop: CancellationToken,
         desktop_events: mpsc::Sender<crate::tray::Action>,
-        perception: mpsc::UnboundedSender<String>,
+        perception: tokio::sync::broadcast::Sender<AvatarTouch>,
     ) -> io::Result<(Self, std::sync::mpsc::Receiver<()>)> {
         let thread = OverlayThread::new(layout, frame)?;
         let running = thread.start()?;
@@ -154,7 +154,7 @@ mod tests {
     fn an_unclassified_avatar_click_reaches_the_host_and_selects_the_companion() {
         let (_, work) = mpsc::channel(1);
         let (desktop_events, mut actions) = mpsc::channel(1);
-        let (perception, mut reports) = mpsc::unbounded_channel();
+        let (perception, mut reports) = tokio::sync::broadcast::channel(32);
         let (_, activity) = watch::channel((String::new(), Activity::Idle));
         let mut bridge = Bridge {
             deferred: HashMap::new(),
@@ -167,11 +167,12 @@ mod tests {
             activity,
         };
         assert!(bridge.click("companion".into(), None).is_none());
-        let report =
-            serde_json::from_str::<serde_json::Value>(&reports.try_recv().unwrap()).unwrap();
         assert_eq!(
-            report,
-            serde_json::json!({"interaction":"click", "character":"companion"})
+            reports.try_recv().unwrap(),
+            AvatarTouch {
+                character: "companion".into(),
+                region: None
+            }
         );
         assert!(
             matches!(actions.try_recv(), Ok(crate::tray::Action::Select(id)) if id == "companion")
@@ -190,7 +191,7 @@ mod tests {
         let stop = CancellationToken::new();
         let _cancel = stop.clone().drop_guard();
         let (desktop_events, _actions) = mpsc::channel(16);
-        let (perception, _reports) = mpsc::unbounded_channel();
+        let (perception, _reports) = tokio::sync::broadcast::channel(32);
         let (renderer, joined) = Renderer::launch(
             dir.path().join("layout.json"),
             Arc::default(),

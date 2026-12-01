@@ -42,12 +42,10 @@ process-wrap.workspace = true
 reqwest.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
-rig-memory = "0.47.1"
 rmcp.workspace = true
 rubato.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_json_canonicalizer.workspace = true
 sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
 subtle = "2"

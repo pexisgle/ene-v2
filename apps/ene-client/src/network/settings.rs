@@ -122,21 +122,9 @@ pub(super) async fn probe(
     updates: &mpsc::Sender<Update>,
     query: w::ProbeRequest,
 ) -> Result<()> {
-    let connection = query.connection_id.clone();
-    let probed = clients
-        .settings
-        .probe(query)
-        .await
-        .and_then(|response| require_probe(&response.into_owned()));
-    let result = match &probed {
-        Ok(_) => Ok(()),
-        Err(error) => Err(error
-            .message
-            .clone()
-            .unwrap_or_else(|| "接続を確認できませんでした。".to_owned())),
-    };
-    updates.send(Update::Probe { connection, result }).await?;
-    probed?;
+    let response = clients.settings.probe(query).await?;
+    reload(clients, updates).await?;
+    require_probe(&response.into_owned())?;
     updates
         .send(Update::Notice("接続を確認しました。".into()))
         .await?;

@@ -1,6 +1,8 @@
 mod agent_platform;
 pub(crate) mod catalog;
 mod endpoints;
+#[cfg(test)]
+mod plugin_tests;
 mod response;
 pub(crate) use endpoints::{check_endpoint, is_sakura, native_provider, receiver};
 
@@ -427,8 +429,9 @@ impl Model {
         // the provider decides, and recall reads the width from the answer.
         let dimensions = usize::try_from(self.selection.dimensions).unwrap_or(0);
         let pinned = (dimensions > 0).then_some(dimensions);
-        if let Some(plugin) = self.plugin() {
-            let (value, _) = plugin
+        let count = inputs.len();
+        let vectors: Vec<Vec<f64>> = if let Some(plugin) = self.plugin() {
+            let (value, _, _) = plugin
                 .invoke(
                     ene_plugin::Operation::Embed {
                         request: ene_plugin::EmbeddingRequest {
@@ -443,28 +446,31 @@ impl Model {
                 )
                 .await?;
             let result: ene_plugin::EmbeddingResult = serde_json::from_value(value)?;
-            return Ok(result
+            result
                 .vectors
                 .into_iter()
                 .map(|vector| vector.into_iter().map(f64::from).collect())
-                .collect());
-        }
-        let adapter = if let Some(gemini) = self.gemini() {
-            gemini.embedding(&self.selection.model, pinned).erase()
+                .collect()
         } else {
-            self.openai()?
-                .embedding(&self.selection.model, pinned)
-                .erase()
+            let adapter = if let Some(gemini) = self.gemini() {
+                gemini.embedding(&self.selection.model, pinned).erase()
+            } else {
+                self.openai()?
+                    .embedding(&self.selection.model, pinned)
+                    .erase()
+            };
+            let vectors = tokio::select! {
+                () = cancel.cancelled() => anyhow::bail!("embedding cancelled"),
+                reply = adapter.call(inputs) => reply.map_err(provider_error)?,
+            };
+            vectors
+                .embeddings
+                .into_iter()
+                .map(|vector| vector.vec)
+                .collect()
         };
-        let vectors = tokio::select! {
-            () = cancel.cancelled() => anyhow::bail!("embedding cancelled"),
-            reply = adapter.call(inputs) => reply.map_err(provider_error)?,
-        };
-        Ok(vectors
-            .embeddings
-            .into_iter()
-            .map(|vector| vector.vec)
-            .collect())
+        response::validate_embeddings(&vectors, count, pinned)?;
+        Ok(vectors)
     }
 
     fn output_limit(&self) -> Option<u64> {

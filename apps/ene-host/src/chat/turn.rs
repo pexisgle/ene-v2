@@ -7,6 +7,7 @@
 
 use super::dialogue::dynamic;
 use super::*;
+use anyhow::Context as _;
 
 /// The model roles one dialogue turn resolved before it was spawned.
 pub(super) struct TurnRoles {
@@ -47,7 +48,6 @@ impl TurnRunner {
         trigger: Trigger,
         context: &mut Conversation,
     ) -> Result<(String, bool, crate::model::TurnUsage)> {
-        self.retrieve(dialogue, context).await?;
         let (selection, connection) = self.roles.dialogue.clone();
         let model = self.models.model(selection, connection).await?;
         let mut tools = dialogue_tools(trigger)?;
@@ -56,8 +56,15 @@ impl TurnRunner {
         );
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
         let observed = observe_reply(&self.host, dialogue, receive);
+        self.retrieve(dialogue, context).await?;
+        let dynamic = dynamic(
+            &context.state,
+            &context.memories,
+            context.observation.as_ref(),
+            &context.notices,
+        )?;
         let generation = model.respond(
-            context.prompt(),
+            context.prompt(&dynamic),
             tools,
             &dialogue.cancel,
             (!dialogue.scheduled).then_some(output),
@@ -85,10 +92,12 @@ impl TurnRunner {
         dialogue: &std::sync::Arc<Dialogue>,
         context: &mut Conversation,
     ) -> Result<()> {
-        let Some((selection, connection)) = self.roles.embedding.clone() else {
-            return Ok(());
-        };
         let retrieval = async {
+            let (selection, connection) = self
+                .roles
+                .embedding
+                .clone()
+                .context("embedding role unavailable")?;
             let model = self.models.model(selection, connection).await?;
             crate::vectors::recall(
                 &self.db,
@@ -102,25 +111,20 @@ impl TurnRunner {
             )
             .await
         };
-        let Ok(Ok(memories)) =
-            tokio::time::timeout(std::time::Duration::from_secs(8), retrieval).await
-        else {
-            return Ok(());
-        };
+        let memories =
+            match tokio::time::timeout(std::time::Duration::from_secs(8), retrieval).await {
+                Ok(Ok(memories)) => memories,
+                _ => std::mem::take(&mut context.memories),
+            };
         let companion = dialogue.companion.clone();
-        let memories = self
+        context.memories = self
             .host
             .call(move |actor| {
-                Box::pin(async move { actor.visible_memories(&companion, memories, false).await })
+                Box::pin(async move {
+                    crate::memory::visible_memories(actor, &companion, memories, false).await
+                })
             })
             .await?;
-        context.memories = memories;
-        context.dynamic = dynamic(
-            &context.state,
-            &context.memories,
-            context.observation.as_ref(),
-            &context.notices,
-        )?;
         Ok(())
     }
 }
@@ -175,7 +179,7 @@ async fn observe_reply(
                         ..Default::default()
                     });
                     let queue = if request_speech {
-                        actor.speech_queue(&dialogue.companion).await?
+                        crate::voice::speech_queue(actor, &dialogue.companion).await?
                     } else {
                         None
                     };

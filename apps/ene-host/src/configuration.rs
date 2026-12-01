@@ -1,5 +1,3 @@
-use crate::voice::VoiceCommands as _;
-
 use crate::{
     actor::{Actor, id},
     error::{conflict, invalid, missing},
@@ -10,10 +8,20 @@ use anyhow::Result;
 use ene_rpc as w;
 
 mod companion;
+pub(crate) mod credential;
 mod storage;
 
 use storage::rule_identity;
-pub(crate) use storage::{identifier, save};
+pub(crate) use storage::{identifier, save, staged};
+
+pub(crate) async fn policy_rules(
+    db: &mut sqlx::SqliteConnection,
+) -> Result<(w::Policy, Vec<w::Rule>)> {
+    Ok((
+        store::get(db, "policy", "owner").await?.unwrap_or_default(),
+        store::list(db, "rule").await?,
+    ))
+}
 
 impl Actor {
     pub(crate) async fn settings(&self) -> Result<w::Settings> {
@@ -26,16 +34,12 @@ impl Actor {
                     && connection.revision == probe.connection_revision
             })
         });
+        let (policy, rules) = policy_rules(&mut db).await?;
         Ok(w::Settings {
             connections,
             last_checks,
-            policy: Some(
-                store::get(&mut db, "policy", "owner")
-                    .await?
-                    .unwrap_or_default(),
-            )
-            .into(),
-            rules: store::list(&mut db, "rule").await?,
+            policy: Some(policy).into(),
+            rules,
             plugins: store::list(&mut db, "plugin").await?,
             ..Default::default()
         })
@@ -302,76 +306,6 @@ impl Actor {
         Ok(saved)
     }
 
-    pub(crate) async fn set_credential(
-        &mut self,
-        request: w::CredentialChange,
-    ) -> Result<w::Empty> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&(
-            "set_credential",
-            &request.connection_id,
-            request.secret.is_some(),
-            key.revision,
-        ))?;
-        let mut connection = self.connection(&request.connection_id).await?;
-        let mut tx = self.db.begin().await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        if connection.revision != key.revision {
-            return Err(conflict("provider changed"));
-        }
-        if connection.credential_env.is_some()
-            || (connection.kind == w::ProviderKind::McpStdio
-                && connection.secret_env_var.trim().is_empty())
-        {
-            return Err(invalid(
-                "this provider does not accept a keychain credential",
-            ));
-        }
-        if request
-            .secret
-            .as_ref()
-            .is_some_and(|secret| secret.is_empty() || secret.len() > 4096)
-        {
-            return Err(invalid("invalid credential length"));
-        }
-        let previous =
-            sqlx::query_scalar::<_, String>("SELECT slot FROM credentials WHERE connection_id=?")
-                .bind(&connection.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        connection.credential_configured = request.secret.is_some();
-        let slot = id();
-        if let Some(secret) = request.secret {
-            let destination = crate::model::receiver(&connection)?;
-            self.models
-                .write_credential(slot.clone(), Some(secret))
-                .await?;
-            sqlx::query("INSERT INTO credentials VALUES(?,?,?) ON CONFLICT(connection_id) DO UPDATE SET destination=excluded.destination,slot=excluded.slot")
-                .bind(&connection.id).bind(destination).bind(&slot).execute(&mut *tx).await?;
-        } else {
-            sqlx::query("DELETE FROM credentials WHERE connection_id=?")
-                .bind(&connection.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        store::put_connection(&mut tx, key.revision, &mut connection).await?;
-        let response = w::Empty::default();
-        store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
-        tx.commit().await?;
-        self.models.mcp.evict(&connection.id).await;
-        if let Some(previous) = previous {
-            let models = self.models.clone();
-            self.jobs.spawn(async move {
-                if models.write_credential(previous, None).await.is_err() {
-                    tracing::warn!("retired credential could not be removed from keychain");
-                }
-            });
-        }
-        Ok(response)
-    }
-
     pub(crate) async fn delete_record(
         &mut self,
         kind: &'static str,
@@ -400,14 +334,16 @@ impl Actor {
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
         if let Some(path) = plugin_path {
-            crate::plugins::retire(&self.state, &path).await;
+            let state = self.state.clone();
+            self.jobs
+                .spawn_blocking(move || crate::plugins::retire(&state, &path));
         }
         match kind {
             "connection" => self.models.mcp.evict(&request.id).await,
             "rule" => self.authorization_changed().await?,
             "character" => self.announce_snapshot().await?,
             "companion" => {
-                self.stop_speech(&request.id);
+                crate::voice::stop_speech(self, &request.id);
                 crate::character::reactions::cancel_character_event(self, &request.id);
                 self.activations.remove(request.id.as_str());
                 self.observations.remove(&request.id);

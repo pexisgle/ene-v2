@@ -1,10 +1,10 @@
 use crate::error::{conflict, invalid};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+pub(crate) use ene_core::policy::fingerprint;
 use ene_rpc::{AuditEntry, Connection, Mutation};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 use sqlx::{
-    FromRow, Sqlite, SqliteConnection, SqlitePool,
+    Executor, FromRow, Sqlite, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
     types::Json,
 };
@@ -12,18 +12,30 @@ use std::{path::Path, time::Duration};
 
 pub(crate) async fn open(directory: &Path) -> Result<SqlitePool> {
     let pool = SqlitePool::connect_with(
-        SqliteConnectOptions::new()
-            .filename(directory.join("ene-v2.sqlite"))
+        write_options(&directory.join("ene-v2.sqlite"))
             .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Full)
-            .foreign_keys(true)
-            .pragma("secure_delete", "ON")
-            .busy_timeout(Duration::from_secs(5)),
+            .journal_mode(SqliteJournalMode::Wal),
     )
     .await?;
     sqlx::migrate!().run(&pool).await?;
     Ok(pool)
+}
+
+pub(crate) fn write_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true)
+        .pragma("secure_delete", "ON")
+        .busy_timeout(Duration::from_secs(5))
+}
+
+pub(crate) async fn flush_erasure<'c>(db: impl Executor<'c, Database = Sqlite>) -> Result<()> {
+    let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(db)
+        .await?;
+    ensure!(busy == 0, "could not flush erased data");
+    Ok(())
 }
 
 pub(crate) async fn get<T: DeserializeOwned + Send + Unpin + 'static>(
@@ -127,12 +139,6 @@ pub(crate) async fn delete(
         return Err(conflict("record changed since it was read"));
     }
     Ok(())
-}
-
-pub(crate) fn fingerprint(value: &impl Serialize) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(
-        serde_json_canonicalizer::to_vec(value)?,
-    )))
 }
 
 pub(crate) fn key(mutation: Option<&Mutation>) -> Result<&Mutation> {

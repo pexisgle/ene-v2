@@ -4,8 +4,6 @@ mod dialogue;
 use assessment::{assess, assessment_payload, rule_effect};
 pub(crate) use dialogue::policy_tool;
 
-use crate::device::DeviceCommands as _;
-
 use crate::{
     actor::{Actor, Host, id},
     chat::Dialogue,
@@ -59,7 +57,7 @@ impl Authorization {
         {
             return Err(denied("operation is no longer authorized"));
         }
-        actor.check_operation(&operation.companion, &operation.run, action)?;
+        check_operation(actor, &operation.companion, &operation.run, action)?;
         action.verify(&self.digest)
     }
 }
@@ -105,9 +103,7 @@ impl Host {
         let (response, revision) = self
             .call(move |actor| {
                 Box::pin(async move {
-                    actor
-                        .approval_stage(operation_for_stage, candidate, previous, judged)
-                        .await
+                    approval_stage(actor, operation_for_stage, candidate, previous, judged).await
                 })
             })
             .await?;
@@ -146,33 +142,15 @@ impl Host {
 
 type ApprovalResponse = oneshot::Receiver<Option<u64>>;
 
-pub(crate) trait ApprovalCommands {
-    async fn approval_stage(
-        &mut self,
-        operation: Operation,
-        action: Action,
-        previous: u64,
-        assessed: bool,
-    ) -> Result<(Option<ApprovalResponse>, u64)>;
-    async fn answer(&mut self, request: w::ApprovalAnswer) -> Result<w::Empty>;
-    async fn answer_from(
-        &mut self,
-        request: w::ApprovalAnswer,
-        source: &'static str,
-    ) -> Result<w::Empty>;
-    fn check_operation(&self, companion: &str, run: &str, action: &Action) -> Result<()>;
-}
-
 async fn gate_input(
     actor: &Actor,
     companion: &str,
     run: &str,
     action: &Action,
 ) -> Result<AssessmentInput> {
-    actor.check_operation(companion, run, action)?;
-    let settings = actor.settings().await?;
-    let policy = settings.policy.into_option().unwrap_or_default();
-    let rules = settings.rules;
+    check_operation(actor, companion, run, action)?;
+    let (policy, rules) =
+        crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
     let stage = evaluate(action, &policy, &rules)?;
     let assessment = if stage == Gate::Assess {
         let companion = actor.companion(companion).await?;
@@ -220,207 +198,201 @@ pub(crate) fn parse_effect(name: &str) -> Option<Effect> {
     }
 }
 
-impl ApprovalCommands for Actor {
-    async fn approval_stage(
-        &mut self,
-        operation: Operation,
-        action: Action,
-        previous: u64,
-        assessed: bool,
-    ) -> Result<(Option<ApprovalResponse>, u64)> {
-        let Operation {
-            companion,
-            run,
-            cancel,
-            ..
-        } = operation;
-        if cancel.is_cancelled() {
-            return Err(denied("operation cancelled"));
-        }
-        let digest = action.digest()?;
-        self.check_operation(&companion, &run, &action)?;
-        let settings = self.settings().await?;
-        let policy = settings.policy.into_option().unwrap_or_default();
-        let stage = evaluate(&action, &policy, &settings.rules)?;
-        let revision = self.authorization_revision;
-        let name = &action.target().operation;
-        let mut db = self.db.acquire().await?;
-        match stage {
-            Gate::Deny => {
-                store::audit(&mut db, name, "denied", "mechanical").await?;
-                Err(denied("operation prohibited"))
-            }
-            Gate::Allow => {
-                store::audit(&mut db, name, "allowed", "mechanical").await?;
-                Ok((None, revision))
-            }
-            Gate::Assess if assessed && previous == revision => {
-                store::audit(&mut db, name, "allowed", "assessment").await?;
-                Ok((None, revision))
-            }
-            Gate::Card | Gate::Assess => {
-                let card = w::Approval {
-                    id: id(),
-                    companion_id: companion,
-                    run_id: run,
-                    operation: name.clone(),
-                    receiver: action.target().receiver.clone(),
-                    effect: effect_name(action.target().effect).into(),
-                    arguments_json: serde_json::to_string(action.arguments())?,
-                    digest,
-                    card_only: stage == Gate::Card,
-                    standing_allowed: !requires_card(&policy, name, &settings.rules, &action)?,
-                    device_id: action
-                        .target()
-                        .device
-                        .as_ref()
-                        .map_or_else(String::new, |(id, _)| id.clone()),
-                    ..Default::default()
-                };
-                store::audit(&mut db, name, "pending", "card").await?;
-                let (response, receive) = oneshot::channel();
-                self.approvals.insert(
-                    card.id.clone(),
-                    Pending {
-                        card: card.clone(),
-                        action,
-                        revision,
-                        response,
-                    },
-                );
-                self.report(
-                    card.companion_id.clone(),
-                    format!("[Approval pending] {}", card.operation),
-                );
-                self.emit(Payload::Approval(Box::new(card)));
-                Ok((Some(receive), revision))
-            }
-        }
+pub(crate) async fn approval_stage(
+    actor: &mut Actor,
+    operation: Operation,
+    action: Action,
+    previous: u64,
+    assessed: bool,
+) -> Result<(Option<ApprovalResponse>, u64)> {
+    let Operation {
+        companion,
+        run,
+        cancel,
+        ..
+    } = operation;
+    if cancel.is_cancelled() {
+        return Err(denied("operation cancelled"));
     }
-
-    async fn answer(&mut self, request: w::ApprovalAnswer) -> Result<w::Empty> {
-        self.answer_from(request, "card").await
-    }
-
-    async fn answer_from(
-        &mut self,
-        request: w::ApprovalAnswer,
-        source: &'static str,
-    ) -> Result<w::Empty> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("approval", &request))?;
-        let mut tx = self.db.begin().await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
+    let digest = action.digest()?;
+    check_operation(actor, &companion, &run, &action)?;
+    let mut db = actor.db.acquire().await?;
+    let (policy, rules) = crate::configuration::policy_rules(&mut db).await?;
+    let stage = evaluate(&action, &policy, &rules)?;
+    let revision = actor.authorization_revision;
+    let name = &action.target().operation;
+    match stage {
+        Gate::Deny => {
+            store::audit(&mut db, name, "denied", "mechanical").await?;
+            Err(denied("operation prohibited"))
         }
-        let pending = self
-            .approvals
-            .get(&request.id)
-            .ok_or_else(|| missing("approval no longer pending"))?;
-        if pending.card_only_for(source) {
-            return Err(denied("approval requires a card"));
+        Gate::Allow => {
+            store::audit(&mut db, name, "allowed", "mechanical").await?;
+            Ok((None, revision))
         }
-        self.check_operation(
-            &pending.card.companion_id,
-            &pending.card.run_id,
-            &pending.action,
-        )?;
-        pending
-            .action
-            .verify(&request.digest)
-            .map_err(|_| conflict("approval digest changed"))?;
-        let policy: w::Policy = store::get(&mut tx, "policy", "owner")
-            .await?
-            .unwrap_or_default();
-        let rules = store::list(&mut tx, "rule").await?;
-        if self.authorization_revision != pending.revision
-            || evaluate(&pending.action, &policy, &rules)? == Gate::Deny
-        {
-            return Err(conflict("policy changed while approval was pending"));
+        Gate::Assess if assessed && previous == revision => {
+            store::audit(&mut db, name, "allowed", "assessment").await?;
+            Ok((None, revision))
         }
-        let choice = request
-            .choice
-            .as_known()
-            .filter(|choice| *choice != Choice::Unspecified)
-            .ok_or_else(|| invalid("approval choice required"))?;
-        if choice == Choice::AlwaysAllow
-            && requires_card(&policy, &pending.card.operation, &rules, &pending.action)?
-        {
-            return Err(denied("this operation requires confirmation every time"));
-        }
-        let allow = choice != Choice::Deny;
-        let mut rule_added = false;
-        if choice == Choice::AlwaysAllow {
-            let rule = w::Rule {
-                digest: pending.action.rule_digest()?,
-                operation: pending.card.operation.clone(),
-                receiver: pending.card.receiver.clone(),
-                effect: pending.card.effect.clone(),
-                allow: true,
+        Gate::Card | Gate::Assess => {
+            let card = w::Approval {
+                id: id(),
+                companion_id: companion,
+                run_id: run,
+                operation: name.clone(),
+                receiver: action.target().receiver.clone(),
+                effect: effect_name(action.target().effect).into(),
+                arguments_json: serde_json::to_string(action.arguments())?,
+                digest,
+                card_only: stage == Gate::Card,
+                standing_allowed: !requires_card(&policy, name, &rules, &action)?,
+                device_id: action
+                    .target()
+                    .device
+                    .as_ref()
+                    .map_or_else(String::new, |(id, _)| id.clone()),
                 ..Default::default()
             };
-            if store::get::<w::Rule>(&mut tx, "rule", &rule.digest)
-                .await?
-                .is_none()
-            {
-                store::put(&mut tx, "rule", &rule.digest, 0, &rule).await?;
-                rule_added = true;
-            }
+            store::audit(&mut db, name, "pending", "card").await?;
+            let (response, receive) = oneshot::channel();
+            actor.approvals.insert(
+                card.id.clone(),
+                Pending {
+                    card: card.clone(),
+                    action,
+                    revision,
+                    response,
+                },
+            );
+            actor.report(
+                card.companion_id.clone(),
+                format!("[Approval pending] {}", card.operation),
+            );
+            actor.emit(Payload::Approval(Box::new(card)));
+            Ok((Some(receive), revision))
         }
-        store::audit(
-            &mut tx,
-            &pending.card.operation,
-            if allow { "allowed" } else { "denied" },
-            source,
-        )
-        .await?;
-        let response = w::Empty::default();
-        store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
-        tx.commit().await?;
-        if rule_added {
-            self.authorization_revision += 1;
-        }
-        if let Some(pending) = self.approvals.remove(&request.id) {
-            let _closed = pending
-                .response
-                .send(allow.then_some(self.authorization_revision));
-        }
-        if rule_added {
-            self.approvals.clear();
-        }
-        self.announce_snapshot().await?;
-        Ok(response)
     }
+}
 
-    fn check_operation(&self, companion: &str, run: &str, action: &Action) -> Result<()> {
-        let dialogue = action.target().device.is_some()
-            && (action.target().operation.starts_with("body.")
-                || action.target().operation.starts_with("eye."))
-            && self
-                .turns
-                .get(companion)
-                .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());
-        if !run.is_empty()
-            && !dialogue
-            && !self.work.values().any(|work| {
-                work.session.companion_id == companion
-                    && work
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.id == run && !active.cancel.is_cancelled())
-            })
-        {
-            return Err(denied("work run is no longer active"));
-        }
-        if let Some((device, generation)) = &action.target().device
-            && self
-                .active(device, *generation)
-                .map_or(true, |active| active.companion_id != companion)
-        {
-            return Err(conflict("device activation changed"));
-        }
-        Ok(())
+pub(crate) async fn answer(actor: &mut Actor, request: w::ApprovalAnswer) -> Result<w::Empty> {
+    answer_from(actor, request, "card").await
+}
+
+async fn answer_from(
+    actor: &mut Actor,
+    request: w::ApprovalAnswer,
+    source: &'static str,
+) -> Result<w::Empty> {
+    let key = store::key(request.mutation.as_option())?;
+    let hash = store::fingerprint(&("approval", &request))?;
+    let mut tx = actor.db.begin().await?;
+    if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
+        return Ok(saved);
     }
+    let pending = actor
+        .approvals
+        .get(&request.id)
+        .ok_or_else(|| missing("approval no longer pending"))?;
+    if pending.card_only_for(source) {
+        return Err(denied("approval requires a card"));
+    }
+    check_operation(
+        actor,
+        &pending.card.companion_id,
+        &pending.card.run_id,
+        &pending.action,
+    )?;
+    pending
+        .action
+        .verify(&request.digest)
+        .map_err(|_| conflict("approval digest changed"))?;
+    let (policy, rules) = crate::configuration::policy_rules(&mut tx).await?;
+    if actor.authorization_revision != pending.revision
+        || evaluate(&pending.action, &policy, &rules)? == Gate::Deny
+    {
+        return Err(conflict("policy changed while approval was pending"));
+    }
+    let choice = request
+        .choice
+        .as_known()
+        .filter(|choice| *choice != Choice::Unspecified)
+        .ok_or_else(|| invalid("approval choice required"))?;
+    if choice == Choice::AlwaysAllow
+        && requires_card(&policy, &pending.card.operation, &rules, &pending.action)?
+    {
+        return Err(denied("this operation requires confirmation every time"));
+    }
+    let allow = choice != Choice::Deny;
+    let mut rule_added = false;
+    if choice == Choice::AlwaysAllow {
+        let rule = w::Rule {
+            digest: pending.action.rule_digest()?,
+            operation: pending.card.operation.clone(),
+            receiver: pending.card.receiver.clone(),
+            effect: pending.card.effect.clone(),
+            allow: true,
+            ..Default::default()
+        };
+        if store::get::<w::Rule>(&mut tx, "rule", &rule.digest)
+            .await?
+            .is_none()
+        {
+            store::put(&mut tx, "rule", &rule.digest, 0, &rule).await?;
+            rule_added = true;
+        }
+    }
+    store::audit(
+        &mut tx,
+        &pending.card.operation,
+        if allow { "allowed" } else { "denied" },
+        source,
+    )
+    .await?;
+    let response = w::Empty::default();
+    store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
+    tx.commit().await?;
+    if rule_added {
+        actor.authorization_revision += 1;
+    }
+    if let Some(pending) = actor.approvals.remove(&request.id) {
+        let _closed = pending
+            .response
+            .send(allow.then_some(actor.authorization_revision));
+    }
+    if rule_added {
+        actor.approvals.clear();
+    }
+    actor.announce_snapshot().await?;
+    Ok(response)
+}
+
+fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -> Result<()> {
+    let dialogue = action.target().device.is_some()
+        && (action.target().operation.starts_with("body.")
+            || action.target().operation.starts_with("eye."))
+        && actor
+            .turns
+            .get(companion)
+            .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());
+    if !run.is_empty()
+        && !dialogue
+        && !actor.work.values().any(|work| {
+            work.session.companion_id == companion
+                && work
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.id == run && !active.cancel.is_cancelled())
+        })
+    {
+        return Err(denied("work run is no longer active"));
+    }
+    if let Some((device, generation)) = &action.target().device
+        && crate::device::active(actor, device, *generation)
+            .map_or(true, |active| active.companion_id != companion)
+    {
+        return Err(conflict("device activation changed"));
+    }
+    Ok(())
 }
 
 impl Pending {
@@ -488,7 +460,7 @@ mod tests {
         )
     }
 
-    fn saved_rule(
+    pub(super) fn saved_rule(
         operation: &str,
         receiver: &str,
         effect: &str,

@@ -29,8 +29,8 @@ use connectrpc::client::{ClientConfig, HttpClient};
 use ene_domain::SubscriptionId;
 pub(crate) use ene_rpc::HostTarget;
 use ene_rpc::{self as w, event::Payload};
+use observation::observe_enabled;
 pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
-use observation::{avatar_perception, observe_enabled};
 use operations::device_result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +45,47 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use voice::audio_worker;
 
+/// Local opt-in. Each enablement gets a fresh token so an old operation cannot
+/// regain permission when the switch is turned off and on again.
+#[derive(Clone)]
+pub(crate) struct DeviceAccess {
+    pub(crate) eyes: bool,
+    pub(crate) input: Option<CancellationToken>,
+}
+
+impl DeviceAccess {
+    pub(crate) fn new(eyes: bool, input: bool) -> Self {
+        Self {
+            eyes,
+            input: input.then(CancellationToken::new),
+        }
+    }
+
+    pub(crate) fn set(&mut self, eyes: bool, input: bool) {
+        self.eyes = eyes;
+        if self.input.is_some() != input {
+            if let Some(token) = self.input.take() {
+                token.cancel();
+            } else {
+                self.input = Some(CancellationToken::new());
+            }
+        }
+    }
+
+    fn declare(&self, device: &mut w::Device, watch_supported: bool) {
+        device.eyes_enabled = self.eyes;
+        device
+            .capabilities
+            .retain(|cap| cap.name != "eye.watch" && cap.name != "desktop.input");
+        if self.eyes && watch_supported {
+            device.capabilities.push(watch_capability());
+        }
+        if self.input.is_some() && crate::computer::available() {
+            device.capabilities.push(crate::computer::capability());
+        }
+    }
+}
+
 pub(crate) struct Network {
     pub discovery: PathBuf,
     pub connection_override: bool,
@@ -52,6 +93,7 @@ pub(crate) struct Network {
     pub local_host: Option<PathBuf>,
     pub assets: PathBuf,
     pub device: w::Device,
+    pub access: watch::Receiver<DeviceAccess>,
     pub renderer: Option<Renderer>,
     pub plugins: std::sync::Arc<[crate::plugins::ClientPlugin]>,
     pub plugin_paths: Vec<PathBuf>,
@@ -63,7 +105,7 @@ pub(crate) struct Network {
     pub workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
     pub voice: Option<mpsc::UnboundedReceiver<crate::sound::VoiceEvent>>,
     /// Avatar interactions the renderer saw, such as a click.
-    pub perception: Option<mpsc::UnboundedReceiver<String>>,
+    pub perception: tokio::sync::broadcast::Sender<crate::renderer::AvatarTouch>,
     /// The `eye.watch` rule the host registered.
     pub watch: WatchState,
 }
@@ -112,19 +154,18 @@ pub(crate) enum Action {
     ResetHistory,
     AvatarScale(f32),
     TestSpeech(String, String),
-    Preview(w::PreviewRequest),
+    Preview(uuid::Uuid, w::PreviewRequest),
     Import(PathBuf),
     Export(w::ExportRequest, PathBuf),
     Activate(String),
-    Eyes(bool),
     DeviceCapabilities(w::DeviceCapabilityChange),
-    Input(bool),
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
 }
 
 pub(crate) enum Update {
+    WatchAvailable(bool),
     Connection(bool),
     Event(w::Event),
     History(String, u64, w::History),
@@ -143,14 +184,12 @@ pub(crate) enum Update {
         connection: String,
         ids: Vec<String>,
     },
-    McpTools(Vec<String>),
-    PreviewReply(std::result::Result<String, connectrpc::ConnectError>),
+    McpTools(String, Vec<String>),
+    PreviewReply(
+        uuid::Uuid,
+        std::result::Result<String, connectrpc::ConnectError>,
+    ),
     Audit(Vec<w::AuditEntry>),
-    /// A probe of one connection finished, for the badge in `接続`.
-    Probe {
-        connection: String,
-        result: Result<(), String>,
-    },
     /// The remote host target changed; `Some` is the saved endpoint.
     RemoteHost(Option<String>),
     Audio(w::AudioOutput),
@@ -209,15 +248,6 @@ impl Network {
                 activation.subscribe(),
                 self.device.id.clone(),
                 updates.clone(),
-                self.stop.clone(),
-            ));
-        }
-        if let Some(perception) = self.perception.take() {
-            tokio::spawn(avatar_perception(
-                connection.subscribe(),
-                self.device.id.clone(),
-                perception,
-                activation.subscribe(),
                 self.stop.clone(),
             ));
         }

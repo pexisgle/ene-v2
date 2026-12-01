@@ -22,13 +22,11 @@ pub(crate) mod radius {
 
 /// Visual token table for `ene-client` ("Strawberry Milk Capsule").
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Theme {
     pub bg_surface: Hsla,
     pub bg_milk: Hsla,
     pub bg_blush: Hsla,
     pub bg_user_msg: Hsla,
-    pub bg_input: Hsla,
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_fg: Hsla,
@@ -65,7 +63,6 @@ impl Theme {
             bg_milk: rgb(0xfadce6).into(),
             bg_blush: rgb(0xfff4f8).into(),
             bg_user_msg: rgb(0xfce2ec).into(),
-            bg_input: rgb(0xfffdfd).into(),
             accent: rgb(0xcf2e68).into(),
             accent_hover: rgb(0xb52358).into(),
             accent_fg: rgb(0xffffff).into(),
@@ -212,7 +209,6 @@ fn pick_linux_ui_font(available: &[String]) -> String {
 
 /// Deterministic pastel companion badge colors.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct CompanionPalette {
     pub bg: Hsla,
     pub fg: Hsla,

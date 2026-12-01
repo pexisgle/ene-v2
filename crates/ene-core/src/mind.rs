@@ -86,11 +86,7 @@ fn normalized_memory(text: &str) -> String {
 
 fn memory_overlap(left: &str, right: &str) -> f64 {
     fn bigrams(text: &str) -> HashSet<(char, char)> {
-        let characters: Vec<char> = text.chars().collect();
-        characters
-            .windows(2)
-            .map(|pair| (pair[0], pair[1]))
-            .collect()
+        text.chars().zip(text.chars().skip(1)).collect()
     }
     let left = bigrams(left);
     let right = bigrams(right);

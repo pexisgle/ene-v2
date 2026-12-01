@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use glam::{Mat3, Mat4, Vec3};
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 use wgpu::{
-    util::{BufferInitDescriptor, DeviceExt},
+    util::{BufferInitDescriptor, DeviceExt, TextureDataOrder},
     *,
 };
 
@@ -375,32 +375,25 @@ pub(super) fn texture(
     height: u32,
     pixels: &[u8],
 ) -> Texture {
-    let size = Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&TextureDescriptor {
-        label: Some("VRM texture"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[TextureFormat::Rgba8UnormSrgb],
-    });
-    queue.write_texture(
-        texture.as_image_copy(),
-        pixels,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
+    device.create_texture_with_data(
+        queue,
+        &TextureDescriptor {
+            label: Some("VRM texture"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[TextureFormat::Rgba8UnormSrgb],
         },
-        size,
-    );
-    texture
+        TextureDataOrder::LayerMajor,
+        pixels,
+    )
 }
 
 fn sampler(device: &Device, sampler: Sampler) -> wgpu::Sampler {

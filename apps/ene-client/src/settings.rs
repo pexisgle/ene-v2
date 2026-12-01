@@ -82,6 +82,7 @@ pub(super) struct Panels {
 pub(crate) struct Studio<'a> {
     pub(crate) companion_id: &'a str,
     pub(crate) local: &'a crate::Local,
+    pub(crate) watch_available: bool,
     pub(crate) managed: bool,
     pub(crate) pod_visible: bool,
 }
@@ -100,11 +101,10 @@ pub(crate) struct Settings {
     pub(crate) models: BTreeMap<String, Vec<String>>,
     pub(crate) mcp_tools: Vec<String>,
     pub(crate) preview_reply: String,
+    pub(crate) preview_row: Option<String>,
     pub(crate) audit: Vec<w::AuditEntry>,
     /// The saved remote HTTPS endpoint, when one is configured.
     pub(crate) remote_current: Option<String>,
-    /// Per-connection probe outcome for the badge in `接続`.
-    pub(crate) probe: BTreeMap<String, Result<(), String>>,
     pub(crate) voice: voice::VoiceTest,
     pub(super) panels: Panels,
     pub(super) chapter: Chapter,
@@ -119,7 +119,7 @@ pub(crate) struct Settings {
     pub(super) credential_bulk: bool,
     /// Whether the Google Agent Platform block shows the raw JSON editor.
     pub(super) schema_raw: bool,
-    pub(super) preview_pending: bool,
+    pub(super) preview_pending: Option<uuid::Uuid>,
     pub(super) connection: w::Connection,
     pub(super) character: w::Character,
     pub(super) companion: w::Companion,
@@ -144,9 +144,9 @@ impl Settings {
             models: BTreeMap::new(),
             mcp_tools: Vec::new(),
             preview_reply: String::new(),
+            preview_row: None,
             audit: Vec::new(),
             remote_current: None,
-            probe: BTreeMap::new(),
             voice: voice::VoiceTest::new(window, cx),
             panels: Panels::default(),
             chapter: Chapter::default(),
@@ -158,7 +158,7 @@ impl Settings {
             credential_armed: None,
             credential_bulk: false,
             schema_raw: false,
-            preview_pending: false,
+            preview_pending: None,
             connection: w::Connection::default(),
             character: w::Character::default(),
             companion: w::Companion::default(),
@@ -193,9 +193,7 @@ impl Settings {
         self.voice.rebind(window, cx);
         self.mcp.rebind(window, cx);
         self.search.rebind(window, cx);
-        self.form = None;
-        self.target.clear();
-        self.fields.clear();
+        self.close_form();
         self.remote_endpoint =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://ene.example.com/rpc"));
         self.remote_token = cx.new(|cx| {
@@ -228,13 +226,13 @@ impl Settings {
         }
     }
 
-    pub(crate) fn record_probe(&mut self, connection: String, result: Result<(), String>) {
-        self.probe.insert(connection, result);
-    }
-
-    /// The last probe outcome for a connection, `None` while unchecked.
-    pub(super) fn probe_result(&self, connection: &str) -> Option<&Result<(), String>> {
-        self.probe.get(connection)
+    pub(super) fn probe_result(&self, connection_id: &str) -> Option<w::probe_result::Status> {
+        self.data
+            .last_checks
+            .iter()
+            .find(|probe| probe.connection_id == connection_id)?
+            .status
+            .as_known()
     }
 
     /// Whether a connection serves speech, so its model list is a speaker list.
@@ -251,7 +249,6 @@ impl Settings {
         self.close_form();
         self.delete_armed = None;
         self.credential_armed = None;
-        self.preview_pending = false;
         self.full_access_confirmation = None;
         self.panels = Panels::default();
     }
@@ -264,6 +261,7 @@ impl Settings {
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
+        self.clear_editor_results();
         self.form = Some(form);
         self.form_error = None;
         self.target = target;
@@ -291,12 +289,20 @@ impl Settings {
     }
 
     pub(super) fn close_form(&mut self) {
+        self.clear_editor_results();
         self.form = None;
         self.form_error = None;
         self.target.clear();
         self.fields.clear();
         self.credential_bulk = false;
         self.schema_raw = false;
+    }
+
+    pub(crate) fn clear_editor_results(&mut self) {
+        self.mcp_tools.clear();
+        self.preview_reply.clear();
+        self.preview_row = None;
+        self.preview_pending = None;
     }
 
     /// True when the open form edits the row `target` of the given kind.
@@ -350,19 +356,10 @@ impl Settings {
         studio: Studio<'_>,
     ) -> impl IntoElement {
         let theme = Theme::strawberry_milk();
-        let items: Vec<widgets::ChapterItem> = Chapter::ALL
-            .into_iter()
-            .map(|chapter| widgets::ChapterItem {
-                id: chapter.key(),
-                label: chapter.label(),
-                icon: chapter.icon(),
-            })
-            .collect();
         let switcher = cx.entity();
-        let sidebar = widgets::sidebar(&items, self.chapter.key(), &theme, move |key| {
+        let sidebar = widgets::sidebar(self.chapter, &theme, move |chapter| {
             let switcher = switcher.clone();
             Box::new(move |_, cx| {
-                let chapter = Chapter::from_key(key);
                 switcher.update(cx, |window, cx| {
                     window.switch_chapter(chapter);
                     cx.notify();

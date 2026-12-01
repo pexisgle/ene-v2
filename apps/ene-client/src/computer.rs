@@ -57,103 +57,84 @@ pub(crate) fn available() -> bool {
     false
 }
 
+pub(crate) fn automatic_capture_available() -> bool {
+    available() && !portal_session()
+}
+
 pub(crate) fn portal_session() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 pub(crate) fn capability() -> w::Capability {
-    let point = json!({"type":"integer","minimum":0,"maximum":EDGE-1});
-    let choice = |name: &str, mut fields: serde_json::Map<String, Value>| {
-        fields.insert("action".into(), json!({"const":name}));
-        if name != "screenshot" {
-            fields.insert("frame_id".into(), json!({"type":"string","format":"uuid"}));
-        }
-        let required = fields.keys().cloned().collect::<Vec<_>>();
-        json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
-    };
-    let choices = if portal_session() {
-        vec![choice("screenshot", serde_json::Map::new())]
-    } else {
-        vec![
-            choice("screenshot", serde_json::Map::new()),
-            choice(
-                "move",
-                serde_json::Map::from_iter([
-                    ("x".into(), point.clone()),
-                    ("y".into(), point.clone()),
-                ]),
-            ),
-            choice(
-                "click",
-                serde_json::Map::from_iter([
-                    ("x".into(), point.clone()),
-                    ("y".into(), point.clone()),
-                    ("button".into(), json!({"enum":["left","right","double"]})),
-                ]),
-            ),
-            choice(
-                "scroll",
-                serde_json::Map::from_iter([
-                    ("x".into(), point.clone()),
-                    ("y".into(), point),
-                    (
-                        "steps".into(),
-                        json!({"type":"integer","minimum":-12,"maximum":12,"not":{"const":0}}),
-                    ),
-                ]),
-            ),
-            choice(
-                "type_text",
-                serde_json::Map::from_iter([(
-                    "text".into(),
-                    json!({"type":"string","minLength":1,"maxLength":512}),
-                )]),
-            ),
-            choice(
-                "key",
-                serde_json::Map::from_iter([("key".into(), json!({"enum":KEYS}))]),
-            ),
-        ]
-    };
     w::Capability {
         name: "desktop.input".into(),
-        schema_json: json!({"type":"object","oneOf":choices}).to_string(),
+        schema_json: input_schema(portal_session()).to_string(),
         ..Default::default()
     }
 }
 
-#[derive(Deserialize)]
+fn input_schema(portal: bool) -> Value {
+    if portal {
+        return json!({"type":"object","properties":{"action":{"const":"screenshot"}},"required":["action"],"additionalProperties":false});
+    }
+    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| {
+            settings.inline_subschemas = true;
+            settings.meta_schema = None;
+        })
+        .into_generator()
+        .into_root_schema_for::<Input>()
+        .to_value();
+    schema["type"] = json!("object");
+    schema
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Input {
     Screenshot,
     Move {
+        #[schemars(extend("format" = "uuid"))]
         frame_id: String,
+        #[schemars(range(max = EDGE - 1))]
         x: u32,
+        #[schemars(range(max = EDGE - 1))]
         y: u32,
     },
     Click {
+        #[schemars(extend("format" = "uuid"))]
         frame_id: String,
+        #[schemars(range(max = EDGE - 1))]
         x: u32,
+        #[schemars(range(max = EDGE - 1))]
         y: u32,
         button: Click,
     },
     Scroll {
+        #[schemars(extend("format" = "uuid"))]
         frame_id: String,
+        #[schemars(range(max = EDGE - 1))]
         x: u32,
+        #[schemars(range(max = EDGE - 1))]
         y: u32,
+        #[schemars(range(min = -12, max = 12), extend("not" = {"const": 0}))]
         steps: i32,
     },
     TypeText {
+        #[schemars(extend("format" = "uuid"))]
         frame_id: String,
+        #[schemars(length(min = 1, max = 512))]
         text: String,
     },
     Key {
+        #[schemars(extend("format" = "uuid"))]
         frame_id: String,
+        #[schemars(extend("enum" = KEYS))]
         key: String,
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Click {
     Left,
@@ -218,7 +199,9 @@ pub(crate) async fn execute(
     frame: &mut Option<Frame>,
     run: String,
     args: Value,
+    permitted: impl Fn() -> bool + Send + 'static,
 ) -> Result<Option<w::ScreenFrame>> {
+    ensure!(permitted(), "desktop input permission expired");
     ensure!(
         available() && !run.is_empty(),
         "desktop capability unavailable"
@@ -236,29 +219,33 @@ pub(crate) async fn execute(
     if matches!(input, Input::Screenshot) {
         *frame = None;
         let (next, wire) =
-            tokio::task::spawn_blocking(move || native::physical(|| capture(run))).await??;
+            tokio::task::spawn_blocking(move || native::physical(|| capture(run, &permitted)))
+                .await??;
         *frame = Some(next);
         return Ok(Some(wire));
     }
     let frame = frame.take().context("capture a fresh screenshot first")?;
-    tokio::task::spawn_blocking(move || native::physical(|| apply(&frame, &run, &input))).await??;
+    tokio::task::spawn_blocking(move || {
+        native::physical(|| apply(&frame, &run, &input, &permitted))
+    })
+    .await??;
     Ok(None)
 }
 
 /// Captures only on platforms that can observe without opening a share dialog.
 pub(crate) async fn observe_frame() -> Option<w::ScreenFrame> {
-    if !available() || portal_session() {
+    if !automatic_capture_available() {
         return None;
     }
-    tokio::task::spawn_blocking(|| native::physical(|| capture(String::new())))
+    tokio::task::spawn_blocking(|| native::physical(|| capture(String::new(), &|| true)))
         .await
         .ok()?
         .ok()
         .map(|(_, frame)| frame)
 }
 
-fn capture(run: String) -> Result<(Frame, w::ScreenFrame)> {
-    let desktop = focused(None)?;
+fn capture(run: String, permitted: &impl Fn() -> bool) -> Result<(Frame, w::ScreenFrame)> {
+    let desktop = focused(None, permitted, native::desktop)?;
     let at = Instant::now();
     let pixels = native::capture(desktop.region)?;
     ensure!(
@@ -328,14 +315,20 @@ fn resize(pixels: RgbImage) -> (RgbImage, (u32, u32)) {
     )
 }
 
-fn focused(expected: Option<Desktop>) -> Result<Desktop> {
+fn focused(
+    expected: Option<Desktop>,
+    permitted: &impl Fn() -> bool,
+    mut read: impl FnMut() -> Result<Desktop>,
+) -> Result<Desktop> {
     let until = Instant::now() + Duration::from_secs(4);
     loop {
-        if let Ok(desktop) = native::desktop()
+        ensure!(permitted(), "desktop input permission expired");
+        if let Ok(desktop) = read()
             && expected.is_none_or(|before| {
                 before.focus == desktop.focus && before.region == desktop.region
             })
         {
+            ensure!(permitted(), "desktop input permission expired");
             return Ok(desktop);
         }
         ensure!(
@@ -346,7 +339,7 @@ fn focused(expected: Option<Desktop>) -> Result<Desktop> {
     }
 }
 
-fn apply(frame: &Frame, run: &str, input: &Input) -> Result<()> {
+fn apply(frame: &Frame, run: &str, input: &Input, permitted: &impl Fn() -> bool) -> Result<()> {
     let expected = match input {
         Input::Move { frame_id, .. }
         | Input::Click { frame_id, .. }
@@ -365,7 +358,7 @@ fn apply(frame: &Frame, run: &str, input: &Input) -> Result<()> {
         ),
         _ => None,
     };
-    let current = focused(Some(frame.desktop))?;
+    let current = focused(Some(frame.desktop), permitted, native::desktop)?;
     let pixels = native::capture(current.region)?;
     ensure!(
         <[u8; 32]>::from(Sha256::digest(pixels.as_raw())) == frame.pixels,
@@ -376,17 +369,26 @@ fn apply(frame: &Frame, run: &str, input: &Input) -> Result<()> {
         "desktop changed during verification"
     );
     #[cfg(windows)]
-    return native::send(input, coordinates, current);
+    return native::send(input, coordinates, current, permitted);
     #[cfg(not(windows))]
-    send_native(input, coordinates, frame.desktop.focus)
+    send_native(input, coordinates, frame.desktop.focus, permitted)
 }
 
 #[cfg(not(windows))]
-fn send_native(input: &Input, coordinates: Option<(i32, i32)>, focus: u64) -> Result<()> {
+fn send_native(
+    input: &Input,
+    coordinates: Option<(i32, i32)>,
+    focus: u64,
+    permitted: &impl Fn() -> bool,
+) -> Result<()> {
     native::check_target(coordinates, focus)?;
     let mut enigo = Enigo::new(&Settings::default())?;
+    ensure!(permitted(), "desktop input permission expired");
     if let Some((x, y)) = coordinates {
         enigo.move_mouse(x, y, Coordinate::Abs)?;
+        if !permitted() {
+            return Err(UncertainInput.into());
+        }
     }
     match input {
         Input::Move { .. } => {}
@@ -400,6 +402,9 @@ fn send_native(input: &Input, coordinates: Option<(i32, i32)>, focus: u64) -> Re
                 Direction::Click,
             )?;
             if matches!(button, Click::Double) {
+                if !permitted() {
+                    return Err(UncertainInput.into());
+                }
                 enigo.button(Button::Left, Direction::Click)?;
             }
         }
@@ -468,6 +473,79 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_schema_preserves_desktop_and_portal_limits() {
+        let schema = input_schema(false);
+        let portal = input_schema(true);
+        let desktop = jsonschema::validator_for(&schema).unwrap();
+        let portal = jsonschema::validator_for(&portal).unwrap();
+        let frame = uuid::Uuid::nil().to_string();
+        for (action, ok) in [
+            (json!({"action":"screenshot"}), true),
+            (json!({"action":"screenshot","extra":1}), false),
+            (
+                json!({"action":"move","frame_id":frame,"x":1279,"y":0}),
+                true,
+            ),
+            (
+                json!({"action":"move","frame_id":frame,"x":1280,"y":0}),
+                false,
+            ),
+            (
+                json!({"action":"click","frame_id":frame,"x":1,"y":2,"button":"double"}),
+                true,
+            ),
+            (
+                json!({"action":"scroll","frame_id":frame,"x":1,"y":2,"steps":0}),
+                false,
+            ),
+            (
+                json!({"action":"scroll","frame_id":frame,"x":1,"y":2,"steps":-12}),
+                true,
+            ),
+            (json!({"action":"key","frame_id":frame,"key":"Tab"}), true),
+            (
+                json!({"action":"key","frame_id":frame,"key":"other"}),
+                false,
+            ),
+            (
+                json!({"action":"type_text","frame_id":frame,"text":"a".repeat(513)}),
+                false,
+            ),
+            (json!({"action":"move","x":1,"y":2}), false),
+        ] {
+            assert_eq!(desktop.is_valid(&action), ok, "{action}");
+            assert_eq!(
+                portal.is_valid(&action),
+                action == json!({"action":"screenshot"})
+            );
+        }
+    }
+
+    #[test]
+    fn revoking_input_during_focus_lookup_prevents_submission() {
+        let enabled = std::cell::Cell::new(true);
+        let read = || {
+            enabled.set(false);
+            Ok(Desktop {
+                focus: 1,
+                region: Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                activity: None,
+                tick: None,
+            })
+        };
+        let mut submitted = 0;
+        if focused(None, &|| enabled.get(), read).is_ok() {
+            submitted += 1;
+        }
+        assert_eq!(submitted, 0);
+    }
 
     #[test]
     fn scaled_coordinates_preserve_negative_origins() -> Result<()> {

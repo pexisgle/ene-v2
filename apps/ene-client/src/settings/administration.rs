@@ -97,15 +97,15 @@ fn hardware_card(
             activation,
             theme,
         ))
-        .child(eyes_row(local, theme, cx))
+        .child(eyes_row(local, studio.watch_available, theme, cx))
         .child(
             div()
                 .px(px(16.))
                 .pb(px(12.))
                 .text_xs()
                 .text_color(theme.ink_muted)
-                .child(if cfg!(windows) {
-                    "オンの間、活動情報をモデルの提供元に送ります。画像対応モデルには操作中のモニターの画像も送ります。"
+                .child(if crate::computer::automatic_capture_available() {
+                    "オンの間、活動情報をモデルの提供元に送ります。画像対応モデルには画面の画像も送ります。"
                 } else {
                     "オンの間、ウィンドウと活動情報を、設定されたモデルの提供元に送ります。"
                 }),
@@ -135,19 +135,24 @@ fn hardware_card(
         .into_any_element()
 }
 
-fn eyes_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn eyes_row(
+    local: &crate::Local,
+    available: bool,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
     let eyes = local.eyes;
     switch_row(
         "dev-eyes-toggle",
         "目の見守り",
         Switch {
             on: eyes,
-            enabled: crate::network::watch_supported() || eyes,
+            enabled: available || eyes,
             status: if eyes { "活動を評価" } else { "オフ" },
             off_dot: false,
         },
         widgets::deferred(cx, move |window, _, cx| {
-            window.apply_settings(Action::Eyes(!eyes), cx);
+            window.set_device_access(Some(!eyes), None, cx);
         }),
         theme,
     )
@@ -169,7 +174,7 @@ fn input_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyEl
             off_dot: false,
         },
         widgets::deferred(cx, move |window, _, cx| {
-            window.apply_settings(Action::Input(!input), cx);
+            window.set_device_access(None, Some(!input), cx);
         }),
         theme,
     )

@@ -15,7 +15,10 @@ use tokio_util::sync::CancellationToken;
 mod change;
 mod reflection;
 
-pub(crate) use reflection::{ReflectionProgress, memories as reflection_memories};
+pub(crate) use change::change_memory;
+pub(crate) use reflection::{
+    ReflectionProgress, commit_reflection, memories as reflection_memories,
+};
 
 #[derive(Clone, FromRow)]
 pub(crate) struct MemoryRow {
@@ -88,15 +91,13 @@ fn fts_terms(query: &str) -> Vec<String> {
         if terms.len() >= TERM_LIMIT {
             break;
         }
-        if token.chars().count() < 3 {
+        if token.chars().nth(2).is_none() {
             continue;
         }
         if token.chars().any(wide) {
-            let characters: Vec<char> = token.chars().collect();
+            let characters: Vec<char> = token.chars().take(TERM_LIMIT - terms.len() + 2).collect();
             for window in characters.windows(3) {
-                if terms.len() < TERM_LIMIT {
-                    terms.push(quoted(&window.iter().collect::<String>()));
-                }
+                terms.push(quoted(&window.iter().collect::<String>()));
             }
         } else {
             terms.push(quoted(token));
@@ -150,108 +151,95 @@ fn pinned_within(rows: impl IntoIterator<Item = MemoryRow>) -> HashMap<String, M
     selected
 }
 
-pub(crate) trait MemoryCommands {
-    async fn mind(&self, companion: &str) -> Result<w::Mind>;
-    async fn put_mind(&mut self, request: w::MindChange) -> Result<w::Mind>;
-    async fn recall(&self, companion: &str, query: &str) -> Result<Vec<w::Memory>>;
-    async fn visible_memories(
-        &self,
-        companion: &str,
-        candidates: Vec<w::Memory>,
-        include_inactive: bool,
-    ) -> Result<Vec<w::Memory>>;
-    async fn change_memory(&mut self, request: w::MemoryChange) -> Result<w::MemoryChangeResult>;
-    async fn commit_reflection(
-        &mut self,
-        companion: &str,
-        progress: ReflectionProgress,
-    ) -> Result<()>;
+pub(crate) async fn mind(actor: &Actor, companion: &str) -> Result<w::Mind> {
+    actor.companion(companion).await?;
+    let mut db = actor.db.acquire().await?;
+    Ok(store::get(&mut db, "mind", companion)
+        .await?
+        .unwrap_or_default())
 }
 
-impl MemoryCommands for Actor {
-    async fn mind(&self, companion: &str) -> Result<w::Mind> {
-        self.companion(companion).await?;
-        let mut db = self.db.acquire().await?;
-        Ok(store::get(&mut db, "mind", companion)
+pub(crate) async fn put_mind(actor: &mut Actor, request: w::MindChange) -> Result<w::Mind> {
+    actor.companion(&request.companion_id).await?;
+    let key = store::key(request.mutation.as_option())?;
+    let hash = store::fingerprint(&("put_mind", &request))?;
+    let mut mind = request
+        .mind
+        .into_option()
+        .ok_or_else(|| invalid("state required"))?;
+    if serde_json::to_vec(&mind)?.len() > 8000 {
+        return Err(invalid("mind state exceeds size limit"));
+    }
+    mind.revision = key.revision + 1;
+    mind.observed_at = now();
+    save(&actor.db, "mind", key, &request.companion_id, &hash, mind).await
+}
+
+pub(crate) async fn recall(actor: &Actor, companion: &str, query: &str) -> Result<Vec<w::Memory>> {
+    let mut db = actor.db.acquire().await?;
+    let pinned: Vec<MemoryRow> = sqlx::query_as(
+        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10 AND superseded_by IS NULL
+         ORDER BY max(last_used,updated_at) DESC,id LIMIT 64",
+    ).bind(companion).fetch_all(&mut *db).await?;
+    let selected = pinned_within(pinned);
+    let lexical = search(&mut db, companion, query, 2, 50, false).await?;
+    let keys: Vec<_> = lexical.iter().map(|row| &row.id).collect();
+    let ranks = recall_rank([keys, Vec::new()]);
+    let time = now();
+    let mut relevant = lexical
+        .iter()
+        .filter(|row| !selected.contains_key(&row.id))
+        .collect::<Vec<_>>();
+    relevant.sort_by(|a, b| {
+        let score =
+            |row: &MemoryRow| recall_score(ranks[&row.id], row.importance, row.last_used, time);
+        score(b).total_cmp(&score(a))
+    });
+    let mut pinned: Vec<_> = selected.into_values().collect();
+    pinned.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.id.cmp(&b.id)));
+    Ok(pinned
+        .into_iter()
+        .chain(relevant.into_iter().take(6).cloned())
+        .map(Into::into)
+        .collect())
+}
+
+pub(crate) async fn visible_memories(
+    actor: &Actor,
+    companion: &str,
+    candidates: Vec<w::Memory>,
+    include_inactive: bool,
+) -> Result<Vec<w::Memory>> {
+    Ok(
+        current_rows(&actor.db, companion, &candidates, include_inactive)
             .await?
-            .unwrap_or_default())
-    }
-
-    async fn put_mind(&mut self, request: w::MindChange) -> Result<w::Mind> {
-        self.companion(&request.companion_id).await?;
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_mind", &request))?;
-        let mut mind = request
-            .mind
-            .into_option()
-            .ok_or_else(|| invalid("state required"))?;
-        if serde_json::to_vec(&mind)?.len() > 8000 {
-            return Err(invalid("mind state exceeds size limit"));
-        }
-        mind.revision = key.revision + 1;
-        mind.observed_at = now();
-        save(&self.db, "mind", key, &request.companion_id, &hash, mind).await
-    }
-
-    async fn recall(&self, companion: &str, query: &str) -> Result<Vec<w::Memory>> {
-        let mut db = self.db.acquire().await?;
-        let pinned: Vec<MemoryRow> = sqlx::query_as(
-            "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10 AND superseded_by IS NULL
-             ORDER BY max(last_used,updated_at) DESC,id LIMIT 64",
-        ).bind(companion).fetch_all(&mut *db).await?;
-        let selected = pinned_within(pinned);
-        let lexical = search(&mut db, companion, query, 2, 50, false).await?;
-        let keys: Vec<_> = lexical.iter().map(|row| &row.id).collect();
-        let ranks = recall_rank([keys, Vec::new()]);
-        let time = now();
-        let mut relevant = lexical
-            .iter()
-            .filter(|row| !selected.contains_key(&row.id))
-            .collect::<Vec<_>>();
-        relevant.sort_by(|a, b| {
-            let score =
-                |row: &MemoryRow| recall_score(ranks[&row.id], row.importance, row.last_used, time);
-            score(b).total_cmp(&score(a))
-        });
-        let mut pinned: Vec<_> = selected.into_values().collect();
-        pinned.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.id.cmp(&b.id)));
-        Ok(pinned
             .into_iter()
-            .chain(relevant.into_iter().take(6).cloned())
             .map(Into::into)
-            .collect())
-    }
+            .collect(),
+    )
+}
 
-    async fn visible_memories(
-        &self,
-        companion: &str,
-        candidates: Vec<w::Memory>,
-        include_inactive: bool,
-    ) -> Result<Vec<w::Memory>> {
-        let mut db = self.db.acquire().await?;
-        let mut current = Vec::new();
-        for memory in candidates {
-            if sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM memories WHERE id=? AND revision=?
-                 AND (companion_id=? OR shared=1) AND (? OR (importance>=2 AND superseded_by IS NULL)))",
-            ).bind(&memory.id).bind(memory.revision).bind(companion).bind(include_inactive).fetch_one(&mut *db).await? {
-                current.push(memory);
-            }
-        }
-        Ok(current)
+pub(crate) async fn current_rows(
+    db: &SqlitePool,
+    companion: &str,
+    candidates: &[w::Memory],
+    include_inactive: bool,
+) -> Result<Vec<MemoryRow>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
     }
-
-    async fn change_memory(&mut self, request: w::MemoryChange) -> Result<w::MemoryChangeResult> {
-        change::apply(self, request).await
-    }
-
-    async fn commit_reflection(
-        &mut self,
-        companion: &str,
-        progress: ReflectionProgress,
-    ) -> Result<()> {
-        reflection::commit(self, companion, progress).await
-    }
+    let keys: Vec<_> = candidates.iter().map(|m| (&m.id, m.revision)).collect();
+    Ok(sqlx::query_as(
+        "SELECT m.* FROM json_each(?) j JOIN memories m
+        ON m.id=json_extract(j.value,'$[0]') AND m.revision=json_extract(j.value,'$[1]')
+        WHERE (m.companion_id=? OR m.shared=1) AND (? OR (m.importance>=2 AND m.superseded_by IS NULL))
+        ORDER BY j.key",
+    )
+    .bind(sqlx::types::Json(keys))
+    .bind(companion)
+    .bind(include_inactive)
+    .fetch_all(db)
+    .await?)
 }
 
 pub(crate) async fn search_memories(
@@ -323,7 +311,7 @@ pub(crate) async fn backfill(models: Models, db: SqlitePool, shutdown: Cancellat
     }
 }
 
-async fn backfill_cycle(
+pub(crate) async fn backfill_cycle(
     models: &Models,
     db: &SqlitePool,
     shutdown: &CancellationToken,
@@ -339,9 +327,9 @@ async fn backfill_cycle(
         let Some(model) = embedding_model(models, db, &companion.id).await else {
             continue;
         };
-        let stored = crate::vectors::backfill_once(db, &model, &companion.id, shutdown).await?;
-        if stored > 0 {
-            tracing::debug!(companion = %companion.id, stored, "embeddings stored");
+        let result = crate::vectors::backfill_once(db, &model, &companion.id, shutdown).await;
+        if !matches!(result, Ok(0)) {
+            tracing::debug!(companion = %companion.id, failed = result.is_err(), stored = result.ok(), "embedding backfill finished");
         }
     }
     Ok(())
@@ -356,10 +344,18 @@ fn validate_fact(text: &str, importance: u32) -> Result<()> {
     Ok(())
 }
 
-async fn insert(db: &mut SqliteConnection, memory: &w::Memory) -> Result<()> {
+async fn insert(
+    db: &mut SqliteConnection,
+    memory: &w::Memory,
+    supersedes: Option<&str>,
+) -> Result<()> {
     sqlx::query("INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used) VALUES(?,?,?,?,?,?,?,unixepoch(),unixepoch())")
         .bind(&memory.id).bind(&memory.companion_id).bind(memory.shared).bind(memory.revision)
-        .bind(&memory.text).bind(memory.importance).bind(&memory.provenance).execute(db).await?;
+        .bind(&memory.text).bind(memory.importance).bind(&memory.provenance).execute(&mut *db).await?;
+    if let Some(id) = supersedes {
+        sqlx::query("UPDATE memories SET importance=min(importance,2),superseded_by=?,revision=revision+1,updated_at=unixepoch() WHERE id=?")
+            .bind(&memory.id).bind(id).execute(db).await?;
+    }
     Ok(())
 }
 

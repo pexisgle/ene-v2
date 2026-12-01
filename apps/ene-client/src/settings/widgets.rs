@@ -19,12 +19,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
-/// One berry pill in the chapter rail.
-pub(super) struct ChapterItem {
-    pub(super) id: &'static str,
-    pub(super) label: &'static str,
-    pub(super) icon: Icon,
-}
+use super::Chapter;
 
 /// One card: surface fill, hairline border and the surface radius.
 pub(super) fn card(theme: &Theme) -> gpui::Div {
@@ -270,16 +265,15 @@ pub(super) fn titlebar(theme: &Theme) -> AnyElement {
 
 /// The 196px `#fadce6` rail of berry pills.
 pub(super) fn sidebar(
-    items: &[ChapterItem],
-    active: &'static str,
+    active: Chapter,
     theme: &Theme,
-    on_pick: impl Fn(&'static str) -> Box<dyn Fn(&mut Window, &mut App) + 'static>,
+    on_pick: impl Fn(Chapter) -> Box<dyn Fn(&mut Window, &mut App) + 'static>,
 ) -> AnyElement {
-    let pills = items.iter().map(|item| {
-        let selected = item.id == active;
-        let press = on_pick(item.id);
+    let pills = Chapter::ALL.into_iter().map(|chapter| {
+        let selected = chapter == active;
+        let press = on_pick(chapter);
         div()
-            .id(SharedString::from(format!("chapter-{}", item.id)))
+            .id(SharedString::from(format!("chapter-{}", chapter.key())))
             .w_full()
             .px(px(14.))
             .py(px(9.))
@@ -299,7 +293,7 @@ pub(super) fn sidebar(
             })
             .on_click(move |_, window, cx| press(window, cx))
             .child(icon(
-                item.icon,
+                chapter.icon(),
                 15.,
                 if selected {
                     theme.accent_fg
@@ -316,7 +310,7 @@ pub(super) fn sidebar(
                         gpui::FontWeight::MEDIUM
                     })
                     .text_color(if selected { theme.accent_fg } else { theme.ink })
-                    .child(item.label),
+                    .child(chapter.label()),
             )
             .into_any_element()
     });

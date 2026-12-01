@@ -272,9 +272,44 @@ pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
     }
 }
 
+pub(super) fn validate_embeddings(
+    vectors: &[Vec<f64>],
+    count: usize,
+    pinned: Option<usize>,
+) -> Result<()> {
+    let width = vectors.first().map_or(0, Vec::len);
+    ensure!(
+        count == vectors.len()
+            && (1..=8192).contains(&width)
+            && pinned.is_none_or(|n| n == width)
+            && vectors
+                .iter()
+                .all(|v| v.len() == width && v.iter().all(|x| (*x as f32).is_finite())),
+        "invalid embedding response"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedding_response_matches_input_count_and_space() {
+        assert!(validate_embeddings(&[vec![1., 2.]], 1, Some(2)).is_ok());
+        for (vectors, count, pinned) in [
+            (vec![], 1, None),
+            (vec![vec![1.], vec![2.]], 1, None),
+            (vec![vec![1.]], 1, Some(2)),
+            (vec![vec![]], 1, None),
+            (vec![vec![1.], vec![1., 2.]], 2, None),
+            (vec![vec![0.; 8193]], 1, None),
+            (vec![vec![f64::MAX]], 1, None),
+            (vec![vec![f64::NAN]], 1, None),
+        ] {
+            assert!(validate_embeddings(&vectors, count, pinned).is_err());
+        }
+    }
     use rig_core::message::{CallId, ToolName, ToolResult};
 
     fn tool_result(id: &str, text: String, is_error: bool) -> Result<Arc<Message>> {

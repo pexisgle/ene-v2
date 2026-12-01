@@ -1,6 +1,3 @@
-use crate::plugins::ToolObservation as _;
-use crate::voice::VoiceCommands as _;
-
 pub(crate) mod grants;
 mod helpers;
 pub(crate) mod perception;
@@ -37,404 +34,388 @@ pub(crate) struct Dispatch {
     reply: oneshot::Sender<w::DeviceResult>,
 }
 
-pub(crate) trait DeviceCommands {
-    async fn register_device(&mut self, request: w::DeviceChange) -> Result<w::Device>;
-    async fn activate(&mut self, request: w::ActivationRequest) -> Result<w::Activation>;
-    fn active(&self, device: &str, generation: u64) -> Result<&w::Activation>;
-    fn require_device(&self, device: &str, generation: u64) -> Result<()>;
-    fn subscribe_operations(
-        &mut self,
-        device: String,
-        generation: u64,
-    ) -> Result<(
-        Vec<w::DeviceOperation>,
-        broadcast::Receiver<w::DeviceOperation>,
-    )>;
-    fn prepare_device(
-        &self,
-        companion: &str,
-        capability: &str,
-        args: Map<String, Value>,
-    ) -> Result<Action>;
-    fn dispatch(
-        &mut self,
-        operation: &Operation,
-        action: &Action,
-        authorization: &Authorization,
-    ) -> Result<oneshot::Receiver<w::DeviceResult>>;
-    fn claim_device(&mut self, request: w::DeviceClaim) -> Result<w::DeviceOperation>;
-    fn complete_device(&mut self, result: w::DeviceResult) -> Result<w::Empty>;
-    fn expire_dispatches(&mut self);
+pub(crate) fn subscribe_operations(
+    actor: &mut Actor,
+    device: String,
+    generation: u64,
+) -> Result<(
+    Vec<w::DeviceOperation>,
+    broadcast::Receiver<w::DeviceOperation>,
+)> {
+    require_device(actor, &device, generation)?;
+    let pending = actor
+        .device_ops
+        .values()
+        .filter(|dispatch| {
+            let operation = &dispatch.operation;
+            operation.device_id == device
+                && (generation == 0 || operation.generation == generation)
+                && operation.capability != "desktop.input"
+                && dispatch.authorization_revision == actor.authorization_revision
+                && !dispatch.claimed
+                && !dispatch.cancel.is_cancelled()
+                && dispatch.deadline > Instant::now()
+                && !dispatch.reply.is_closed()
+        })
+        .map(|dispatch| dispatch.operation.clone())
+        .collect();
+    let receiver = actor
+        .operations
+        .entry((device, generation))
+        .or_insert_with(|| broadcast::channel(64).0)
+        .subscribe();
+    Ok((pending, receiver))
 }
 
-impl DeviceCommands for Actor {
-    fn subscribe_operations(
-        &mut self,
-        device: String,
-        generation: u64,
-    ) -> Result<(
-        Vec<w::DeviceOperation>,
-        broadcast::Receiver<w::DeviceOperation>,
-    )> {
-        self.require_device(&device, generation)?;
-        let pending = self
-            .device_ops
-            .values()
-            .filter(|dispatch| {
-                let operation = &dispatch.operation;
-                operation.device_id == device
-                    && (generation == 0 || operation.generation == generation)
-                    && operation.capability != "desktop.input"
-                    && dispatch.authorization_revision == self.authorization_revision
-                    && !dispatch.claimed
-                    && !dispatch.cancel.is_cancelled()
-                    && dispatch.deadline > Instant::now()
-                    && !dispatch.reply.is_closed()
-            })
-            .map(|dispatch| dispatch.operation.clone())
-            .collect();
-        let receiver = self
-            .operations
-            .entry((device, generation))
-            .or_insert_with(|| broadcast::channel(64).0)
-            .subscribe();
-        Ok((pending, receiver))
+pub(crate) async fn register_device(
+    actor: &mut Actor,
+    request: w::DeviceChange,
+) -> Result<w::Device> {
+    let key = store::key(request.mutation.as_option())?;
+    let hash = store::fingerprint(&("register_device", &request))?;
+    let mut device = request
+        .device
+        .into_option()
+        .ok_or_else(|| invalid("device is missing"))?;
+    let mut db = actor.db.acquire().await?;
+    let receipt: Option<w::Device> = store::replay(&mut db, &key.request_key, &hash).await?;
+    if let Some(saved) = &receipt {
+        device.id.clone_from(&saved.id);
+        if let Some(current) = actor.devices.get(saved.id.as_str()) {
+            return Ok(current.clone());
+        }
+    } else if device.id.is_empty() {
+        device.id = id();
     }
-
-    async fn register_device(&mut self, request: w::DeviceChange) -> Result<w::Device> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("register_device", &request))?;
-        let mut device = request
-            .device
-            .into_option()
-            .ok_or_else(|| invalid("device is missing"))?;
-        let mut db = self.db.acquire().await?;
-        let receipt: Option<w::Device> = store::replay(&mut db, &key.request_key, &hash).await?;
-        if let Some(saved) = &receipt {
-            device.id.clone_from(&saved.id);
-            if let Some(current) = self.devices.get(saved.id.as_str()) {
-                return Ok(current.clone());
-            }
-        } else if device.id.is_empty() {
-            device.id = id();
-        }
-        let client = ClientId::try_from(device.id.clone())
-            .map_err(|_| invalid("invalid device identifier"))?;
-        if device.capabilities.len() > 32 || device.label.len() > 256 {
-            return Err(invalid("invalid capability declaration"));
-        }
-        grants::validate(&device.capabilities)?;
-        device.declared_capabilities = std::mem::take(&mut device.capabilities);
-        let saved = store::get(&mut db, "device_grant", &device.id).await?;
-        grants::apply(
-            &mut device,
-            saved.as_ref(),
-            &self.device_grants,
-            self.managed_device.as_ref() == Some(&client),
-        );
-        if receipt.is_none() {
-            store::acknowledge(&mut db, &key.request_key, &hash, &device).await?;
-        }
-        drop(db);
-        grants::update(self, client, &device);
-        self.observations.retain(|companion, _| {
-            self.activations
-                .get(companion.as_str())
-                .is_none_or(|active| active.device_id != device.id)
-        });
-        self.announce_snapshot().await?;
-        Ok(device)
+    let client =
+        ClientId::try_from(device.id.clone()).map_err(|_| invalid("invalid device identifier"))?;
+    if device.capabilities.len() > 32 || device.label.len() > 256 {
+        return Err(invalid("invalid capability declaration"));
     }
-
-    async fn activate(&mut self, request: w::ActivationRequest) -> Result<w::Activation> {
-        let key = store::key(request.mutation.as_option())?;
-        self.companion(&request.companion_id).await?;
-        let companion_id = CompanionId::try_from(request.companion_id.clone())
-            .map_err(|_| invalid("invalid companion identifier"))?;
-        if !self.devices.contains_key(request.device_id.as_str()) {
-            return Err(missing("device not registered"));
-        }
-        let hash = store::fingerprint(&("activate", &self.cursor.epoch, &request))?;
-        let mut tx = self.db.begin().await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        let previous = self.activations.get(&companion_id);
-        let changed = previous.is_none_or(|active| {
-            !request.only_if_unassigned && active.device_id != request.device_id
-        });
-        let activated = if changed {
-            let generation = sqlx::query_scalar::<_, i64>(
-                "UPDATE device_generation SET generation=generation+1 WHERE id=1 RETURNING generation",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            w::Activation {
-                device_id: request.device_id,
-                companion_id: request.companion_id,
-                generation: u64::try_from(generation)?,
-                ..Default::default()
-            }
-        } else {
-            previous.context("activation missing")?.clone()
-        };
-        if changed {
-            sqlx::query(
-                "INSERT INTO records(kind,id,revision,body) VALUES('activation',?,1,?)
-                         ON CONFLICT(kind,id) DO UPDATE SET revision=revision+1,body=excluded.body",
-            )
-            .bind(&activated.companion_id)
-            .bind(sqlx::types::Json(&activated))
-            .execute(&mut *tx)
-            .await?;
-        }
-        store::acknowledge(&mut tx, &key.request_key, &hash, &activated).await?;
-        tx.commit().await?;
-        if changed {
-            let companion = &activated.companion_id;
-            self.stop_speech(companion);
-            crate::character::reactions::cancel_character_event(self, companion);
-            self.device_ops
-                .retain(|_, pending| pending.operation.companion_id != *companion);
-            self.approvals.retain(|_, pending| {
-                pending.card.companion_id != *companion || pending.card.device_id.is_empty()
-            });
-            self.observations.remove(companion);
-            self.activations.insert(companion_id, activated.clone());
-            self.emit(Payload::Activation(Box::new(activated.clone())));
-            self.announce_snapshot().await?;
-        }
-        Ok(activated)
+    grants::validate(&device.capabilities)?;
+    device.declared_capabilities = std::mem::take(&mut device.capabilities);
+    let saved = store::get(&mut db, "device_grant", &device.id).await?;
+    grants::apply(
+        &mut device,
+        saved.as_ref(),
+        &actor.device_grants,
+        actor.managed_device.as_ref() == Some(&client),
+    );
+    if receipt.is_none() {
+        store::acknowledge(&mut db, &key.request_key, &hash, &device).await?;
     }
-
-    fn active(&self, device: &str, generation: u64) -> Result<&w::Activation> {
-        if !self.devices.contains_key(device) {
-            return Err(denied("device is not registered"));
-        }
-        self.activations
-            .values()
-            .find(|active| active.device_id == device && active.generation == generation)
-            .ok_or_else(|| denied("device is not active"))
-    }
-
-    fn require_device(&self, device: &str, generation: u64) -> Result<()> {
-        if generation == 0 && self.devices.contains_key(device) {
-            return Ok(());
-        }
-        self.active(device, generation).map(|_| ())
-    }
-
-    fn prepare_device(
-        &self,
-        companion: &str,
-        capability: &str,
-        args: Map<String, Value>,
-    ) -> Result<Action> {
-        let active = self
+    drop(db);
+    grants::update(actor, client, &device);
+    actor.observations.retain(|companion, _| {
+        actor
             .activations
-            .get(companion)
-            .ok_or_else(|| missing("no active device"))?;
-        let device = self
-            .devices
-            .get(active.device_id.as_str())
-            .ok_or_else(|| missing("no active device"))?;
-        let declared = device
+            .get(companion.as_str())
+            .is_none_or(|active| active.device_id != device.id)
+    });
+    actor.announce_snapshot().await?;
+    Ok(device)
+}
+
+pub(crate) async fn activate(
+    actor: &mut Actor,
+    request: w::ActivationRequest,
+) -> Result<w::Activation> {
+    let key = store::key(request.mutation.as_option())?;
+    actor.companion(&request.companion_id).await?;
+    let companion_id = CompanionId::try_from(request.companion_id.clone())
+        .map_err(|_| invalid("invalid companion identifier"))?;
+    if !actor.devices.contains_key(request.device_id.as_str()) {
+        return Err(missing("device not registered"));
+    }
+    let hash = store::fingerprint(&("activate", &actor.cursor.epoch, &request))?;
+    let mut tx = actor.db.begin().await?;
+    if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
+        return Ok(saved);
+    }
+    let previous = actor.activations.get(&companion_id);
+    let changed = previous
+        .is_none_or(|active| !request.only_if_unassigned && active.device_id != request.device_id);
+    let activated = if changed {
+        let generation = sqlx::query_scalar::<_, i64>(
+            "UPDATE device_generation SET generation=generation+1 WHERE id=1 RETURNING generation",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        w::Activation {
+            device_id: request.device_id,
+            companion_id: request.companion_id,
+            generation: u64::try_from(generation)?,
+            ..Default::default()
+        }
+    } else {
+        previous.context("activation missing")?.clone()
+    };
+    if changed {
+        sqlx::query(
+            "INSERT INTO records(kind,id,revision,body) VALUES('activation',?,1,?)
+                     ON CONFLICT(kind,id) DO UPDATE SET revision=revision+1,body=excluded.body",
+        )
+        .bind(&activated.companion_id)
+        .bind(sqlx::types::Json(&activated))
+        .execute(&mut *tx)
+        .await?;
+    }
+    store::acknowledge(&mut tx, &key.request_key, &hash, &activated).await?;
+    tx.commit().await?;
+    if changed {
+        let companion = &activated.companion_id;
+        crate::voice::stop_speech(actor, companion);
+        crate::character::reactions::cancel_character_event(actor, companion);
+        actor
+            .device_ops
+            .retain(|_, pending| pending.operation.companion_id != *companion);
+        actor.approvals.retain(|_, pending| {
+            pending.card.companion_id != *companion || pending.card.device_id.is_empty()
+        });
+        actor.observations.remove(companion);
+        actor.activations.insert(companion_id, activated.clone());
+        actor.emit(Payload::Activation(Box::new(activated.clone())));
+        actor.announce_snapshot().await?;
+    }
+    Ok(activated)
+}
+
+pub(crate) fn active<'a>(
+    actor: &'a Actor,
+    device: &str,
+    generation: u64,
+) -> Result<&'a w::Activation> {
+    if !actor.devices.contains_key(device) {
+        return Err(denied("device is not registered"));
+    }
+    actor
+        .activations
+        .values()
+        .find(|active| active.device_id == device && active.generation == generation)
+        .ok_or_else(|| denied("device is not active"))
+}
+
+pub(crate) fn require_device(actor: &Actor, device: &str, generation: u64) -> Result<()> {
+    if generation == 0 && actor.devices.contains_key(device) {
+        return Ok(());
+    }
+    active(actor, device, generation).map(|_| ())
+}
+
+pub(crate) fn prepare_device(
+    actor: &Actor,
+    companion: &str,
+    capability: &str,
+    args: Map<String, Value>,
+) -> Result<Action> {
+    let active = actor
+        .activations
+        .get(companion)
+        .ok_or_else(|| missing("no active device"))?;
+    let device = actor
+        .devices
+        .get(active.device_id.as_str())
+        .ok_or_else(|| missing("no active device"))?;
+    let declared = device
+        .capabilities
+        .iter()
+        .find(|entry| entry.name == capability)
+        .ok_or_else(|| denied("capability has not been granted"))?;
+    let schema: Value = serde_json::from_str(&declared.schema_json)?;
+    if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
+        return Err(invalid("capability arguments do not match schema"));
+    }
+    Action::new(
+        Target {
+            receiver: format!("device/{}", device.id),
+            revision: store::fingerprint(declared)?,
+            operation: capability.into(),
+            effect: helpers::effect(capability, &args),
+            device: Some((device.id.clone(), active.generation)),
+        },
+        args,
+    )
+    .map(|action| {
+        action.with_confirmation(declared.approval == w::capability::Approval::AlwaysConfirm)
+    })
+}
+
+pub(crate) fn dispatch(
+    actor: &mut Actor,
+    operation: &Operation,
+    action: &Action,
+    authorization: &Authorization,
+) -> Result<oneshot::Receiver<w::DeviceResult>> {
+    authorization.verify(actor, operation, action)?;
+    let candidate = prepare_device(
+        actor,
+        &operation.companion,
+        &action.target().operation,
+        action.arguments().clone(),
+    )?;
+    candidate.verify(&authorization.digest)?;
+    let Some((device, generation)) = &action.target().device else {
+        return Err(invalid("device binding required"));
+    };
+    let interactive = action.target().operation == "desktop.input";
+    if interactive {
+        if operation.run.is_empty()
+            || actor.device_ops.values().any(|pending| {
+                pending.operation.device_id == *device
+                    && pending.operation.capability == "desktop.input"
+            })
+        {
+            return Err(conflict(
+                "another screen operation is in progress or a work run is missing",
+            ));
+        }
+        if action.arguments().get("action").and_then(Value::as_str) != Some("screenshot")
+            && !actor.device_frames.get(generation).is_some_and(|frame| {
+                frame.run == operation.run
+                    && frame.expires > Instant::now()
+                    && action.arguments().get("frame_id").and_then(Value::as_str) == Some(&frame.id)
+            })
+        {
+            return Err(conflict("capture a fresh screenshot for this work run"));
+        }
+    }
+    let cancel = operation.cancel.clone();
+    let operation = w::DeviceOperation {
+        id: id(),
+        device_id: device.clone(),
+        capability: action.target().operation.clone(),
+        arguments_json: serde_json::to_string(action.arguments())?,
+        generation: *generation,
+        companion_id: operation.companion.clone(),
+        run_id: operation.run.clone(),
+        ..Default::default()
+    };
+    let (reply, receive) = oneshot::channel();
+    // Generation zero subscribes to all current activations of this device.
+    let mut delivered = false;
+    for key in [(device.clone(), *generation), (device.clone(), 0)] {
+        if let Some(sender) = actor.operations.get(&key) {
+            delivered |= sender.send(operation.clone()).is_ok();
+        }
+    }
+    if interactive {
+        if !delivered {
+            return Err(conflict("the active device is not connected"));
+        }
+        actor.device_frames.remove(generation);
+    }
+    actor.device_ops.insert(
+        operation.id.clone(),
+        Dispatch {
+            operation,
+            deadline: Instant::now() + Duration::from_secs(180),
+            claimed: false,
+            authorization_revision: authorization.revision,
+            cancel,
+            reply,
+        },
+    );
+    Ok(receive)
+}
+
+pub(crate) fn claim_device(
+    actor: &mut Actor,
+    request: &w::DeviceClaim,
+) -> Result<w::DeviceOperation> {
+    active(actor, &request.device_id, request.generation)?;
+    let dispatch = actor
+        .device_ops
+        .get_mut(&request.operation_id)
+        .ok_or_else(|| missing("operation expired"))?;
+    if dispatch.operation.device_id != request.device_id
+        || dispatch.operation.generation != request.generation
+    {
+        return Err(denied("operation belongs to a different activation"));
+    }
+    if dispatch.claimed
+        || dispatch.authorization_revision != actor.authorization_revision
+        || dispatch.deadline <= Instant::now()
+        || dispatch.reply.is_closed()
+        || dispatch.cancel.is_cancelled()
+    {
+        return Err(conflict("operation was already claimed or has expired"));
+    }
+    dispatch.claimed = true;
+    Ok(dispatch.operation.clone())
+}
+
+pub(crate) fn complete_device(actor: &mut Actor, result: w::DeviceResult) -> Result<w::Empty> {
+    active(actor, &result.device_id, result.generation)?;
+    let dispatch = actor
+        .device_ops
+        .get(&result.operation_id)
+        .ok_or_else(|| missing("operation expired"))?;
+    if !dispatch.claimed
+        || dispatch.operation.device_id != result.device_id
+        || dispatch.operation.generation != result.generation
+    {
+        return Err(denied("operation belongs to a different activation"));
+    }
+    if !matches!(
+        result.outcome.as_known(),
+        Some(w::Outcome::Completed | w::Outcome::Failed | w::Outcome::Unknown)
+    ) || result.result_json.len() > 65536
+    {
+        return Err(invalid("invalid device operation outcome"));
+    }
+    if result.outcome == w::Outcome::Completed
+        && let Some(device) = actor.devices.get(result.device_id.as_str())
+        && let Some(spec) = device
             .capabilities
             .iter()
-            .find(|entry| entry.name == capability)
-            .ok_or_else(|| denied("capability has not been granted"))?;
-        let schema: Value = serde_json::from_str(&declared.schema_json)?;
-        if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
-            return Err(invalid("capability arguments do not match schema"));
+            .find(|capability| capability.name == dispatch.operation.capability)
+        && !spec.output_schema_json.is_empty()
+    {
+        let schema: Value = serde_json::from_str(&spec.output_schema_json)?;
+        let output: Value = serde_json::from_str(&result.result_json)?;
+        if !jsonschema::is_valid(&schema, &output) {
+            return Err(invalid("device result does not match the declared schema"));
         }
-        Action::new(
-            Target {
-                receiver: format!("device/{}", device.id),
-                revision: store::fingerprint(declared)?,
-                operation: capability.into(),
-                effect: helpers::effect(capability, &args),
-                device: Some((device.id.clone(), active.generation)),
-            },
-            args,
-        )
-        .map(|action| {
-            action.with_confirmation(declared.approval == w::capability::Approval::AlwaysConfirm)
-        })
     }
-
-    fn dispatch(
-        &mut self,
-        operation: &Operation,
-        action: &Action,
-        authorization: &Authorization,
-    ) -> Result<oneshot::Receiver<w::DeviceResult>> {
-        authorization.verify(self, operation, action)?;
-        let candidate = self.prepare_device(
-            &operation.companion,
-            &action.target().operation,
-            action.arguments().clone(),
+    if let Some(frame) = result.frame.as_option() {
+        helpers::frame(
+            &result,
+            frame,
+            &dispatch.operation.capability,
+            &dispatch.operation.arguments_json,
         )?;
-        candidate.verify(&authorization.digest)?;
-        let Some((device, generation)) = &action.target().device else {
-            return Err(invalid("device binding required"));
-        };
-        let interactive = action.target().operation == "desktop.input";
-        if interactive {
-            if operation.run.is_empty()
-                || self.device_ops.values().any(|pending| {
-                    pending.operation.device_id == *device
-                        && pending.operation.capability == "desktop.input"
-                })
-            {
-                return Err(conflict(
-                    "another screen operation is in progress or a work run is missing",
-                ));
-            }
-            if action.arguments().get("action").and_then(Value::as_str) != Some("screenshot")
-                && !self.device_frames.get(generation).is_some_and(|frame| {
-                    frame.run == operation.run
-                        && frame.expires > Instant::now()
-                        && action.arguments().get("frame_id").and_then(Value::as_str)
-                            == Some(&frame.id)
-                })
-            {
-                return Err(conflict("capture a fresh screenshot for this work run"));
-            }
-        }
-        let cancel = operation.cancel.clone();
-        let operation = w::DeviceOperation {
-            id: id(),
-            device_id: device.clone(),
-            capability: action.target().operation.clone(),
-            arguments_json: serde_json::to_string(action.arguments())?,
-            generation: *generation,
-            companion_id: operation.companion.clone(),
-            run_id: operation.run.clone(),
-            ..Default::default()
-        };
-        let (reply, receive) = oneshot::channel();
-        // Generation zero subscribes to all current activations of this device.
-        let mut delivered = false;
-        for key in [(device.clone(), *generation), (device.clone(), 0)] {
-            if let Some(sender) = self.operations.get(&key) {
-                delivered |= sender.send(operation.clone()).is_ok();
-            }
-        }
-        if interactive {
-            if !delivered {
-                return Err(conflict("the active device is not connected"));
-            }
-            self.device_frames.remove(generation);
-        }
-        self.device_ops.insert(
-            operation.id.clone(),
-            Dispatch {
-                operation: operation.clone(),
-                deadline: Instant::now() + Duration::from_secs(180),
-                claimed: false,
-                authorization_revision: authorization.revision,
-                cancel,
-                reply,
+    }
+    if dispatch.operation.capability == "desktop.input"
+        && let Some(frame) = result.frame.as_option()
+    {
+        actor.device_frames.insert(
+            result.generation,
+            CaptureReceipt {
+                run: dispatch.operation.run_id.clone(),
+                id: frame.id.clone(),
+                expires: Instant::now() + Duration::from_secs(60),
             },
         );
-        Ok(receive)
     }
+    if let Some(dispatch) = actor.device_ops.remove(&result.operation_id) {
+        let _closed = dispatch.reply.send(result);
+    }
+    Ok(w::Empty::default())
+}
 
-    fn claim_device(&mut self, request: w::DeviceClaim) -> Result<w::DeviceOperation> {
-        self.active(&request.device_id, request.generation)?;
-        let dispatch = self
-            .device_ops
-            .get_mut(&request.operation_id)
-            .ok_or_else(|| missing("operation expired"))?;
-        if dispatch.operation.device_id != request.device_id
-            || dispatch.operation.generation != request.generation
-        {
-            return Err(denied("operation belongs to a different activation"));
-        }
-        if dispatch.claimed
-            || dispatch.authorization_revision != self.authorization_revision
-            || dispatch.deadline <= Instant::now()
-            || dispatch.reply.is_closed()
-            || dispatch.cancel.is_cancelled()
-        {
-            return Err(conflict("operation was already claimed or has expired"));
-        }
-        dispatch.claimed = true;
-        Ok(dispatch.operation.clone())
-    }
-
-    fn complete_device(&mut self, result: w::DeviceResult) -> Result<w::Empty> {
-        self.active(&result.device_id, result.generation)?;
-        let dispatch = self
-            .device_ops
-            .get(&result.operation_id)
-            .ok_or_else(|| missing("operation expired"))?;
-        if !dispatch.claimed
-            || dispatch.operation.device_id != result.device_id
-            || dispatch.operation.generation != result.generation
-        {
-            return Err(denied("operation belongs to a different activation"));
-        }
-        if !matches!(
-            result.outcome.as_known(),
-            Some(w::Outcome::Completed | w::Outcome::Failed | w::Outcome::Unknown)
-        ) || result.result_json.len() > 65536
-        {
-            return Err(invalid("invalid device operation outcome"));
-        }
-        if result.outcome == w::Outcome::Completed
-            && let Some(device) = self.devices.get(result.device_id.as_str())
-            && let Some(spec) = device
-                .capabilities
-                .iter()
-                .find(|capability| capability.name == dispatch.operation.capability)
-            && !spec.output_schema_json.is_empty()
-        {
-            let schema: Value = serde_json::from_str(&spec.output_schema_json)?;
-            let output: Value = serde_json::from_str(&result.result_json)?;
-            if !jsonschema::is_valid(&schema, &output) {
-                return Err(invalid("device result does not match the declared schema"));
-            }
-        }
-        if let Some(frame) = result.frame.as_option() {
-            helpers::frame(
-                &result,
-                frame,
-                &dispatch.operation.capability,
-                &dispatch.operation.arguments_json,
-            )?;
-        }
-        if dispatch.operation.capability == "desktop.input"
-            && let Some(frame) = result.frame.as_option()
-        {
-            self.device_frames.insert(
-                result.generation,
-                CaptureReceipt {
-                    run: dispatch.operation.run_id.clone(),
-                    id: frame.id.clone(),
-                    expires: Instant::now() + Duration::from_secs(60),
-                },
-            );
-        }
-        if let Some(dispatch) = self.device_ops.remove(&result.operation_id) {
-            let _closed = dispatch.reply.send(result);
-        }
-        Ok(w::Empty::default())
-    }
-
-    fn expire_dispatches(&mut self) {
-        self.operations
-            .retain(|_, sender| sender.receiver_count() != 0);
-        self.device_frames
-            .retain(|_, frame| frame.expires > Instant::now());
-        self.device_ops.retain(|_, dispatch| {
-            dispatch.deadline > Instant::now()
-                && (dispatch.claimed
-                    || dispatch.authorization_revision == self.authorization_revision)
-                && !dispatch.reply.is_closed()
-                && !dispatch.cancel.is_cancelled()
-        });
-    }
+pub(crate) fn expire_dispatches(actor: &mut Actor) {
+    actor
+        .operations
+        .retain(|_, sender| sender.receiver_count() != 0);
+    actor
+        .device_frames
+        .retain(|_, frame| frame.expires > Instant::now());
+    actor.device_ops.retain(|_, dispatch| {
+        dispatch.deadline > Instant::now()
+            && (dispatch.claimed || dispatch.authorization_revision == actor.authorization_revision)
+            && !dispatch.reply.is_closed()
+            && !dispatch.cancel.is_cancelled()
+    });
 }
 
 impl Host {
@@ -445,7 +426,7 @@ impl Host {
     ) -> Result<w::DeviceResult> {
         let authorization = self.authorize(operation, action.clone()).await?;
         let tool = action.target().operation.clone();
-        self.observe_tool(operation, &tool, None).await;
+        crate::plugins::observe_tool(self, operation, &tool, None).await;
         let result = async {
             let operation = Operation {
                 companion: operation.companion.clone(),
@@ -460,7 +441,7 @@ impl Host {
                         if operation.cancel.is_cancelled() {
                             return Err(denied("operation cancelled"));
                         }
-                        actor.dispatch(&operation, &action, &authorization)
+                        dispatch(actor, &operation, &action, &authorization)
                     })
                 })
                 .await?;
@@ -478,7 +459,8 @@ impl Host {
             Ok::<w::DeviceResult, anyhow::Error>(result)
         }
         .await;
-        self.observe_tool(
+        crate::plugins::observe_tool(
+            self,
             operation,
             &tool,
             Some(
@@ -506,7 +488,8 @@ mod tests {
     }
 
     fn action(actor: &Actor) -> Result<(Operation, Action)> {
-        let action = actor.prepare_device(
+        let action = prepare_device(
+            actor,
             "ene",
             "work.read",
             Map::from_iter([("path".into(), json!("notes.txt"))]),
@@ -528,8 +511,9 @@ mod tests {
         let (generation, operation, action) = host
             .call(|actor| {
                 Box::pin(async move {
-                    actor
-                        .register_device(w::DeviceChange {
+                    register_device(
+                        actor,
+                        w::DeviceChange {
                             mutation: mutation("device"),
                             device: Some(w::Device {
                                 id: "test-device".into(),
@@ -542,12 +526,10 @@ mod tests {
                             })
                             .into(),
                             ..Default::default()
-                        })
-                        .await?;
-                    assert_eq!(
-                        actor.devices["test-device"].capabilities,
-                        [] as [w::Capability; 0]
-                    );
+                        },
+                    )
+                    .await?;
+                    assert_eq!(actor.devices["test-device"].capabilities, []);
                     grants::set(
                         actor,
                         w::DeviceCapabilityChange {
@@ -558,14 +540,16 @@ mod tests {
                         },
                     )
                     .await?;
-                    let active = actor
-                        .activate(w::ActivationRequest {
+                    let active = activate(
+                        actor,
+                        w::ActivationRequest {
                             companion_id: "ene".into(),
                             mutation: mutation("activate"),
                             device_id: "test-device".into(),
                             ..Default::default()
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                     actor
                         .put_rule(w::RuleChange {
                             mutation: mutation("allow-read"),
@@ -587,20 +571,17 @@ mod tests {
         let (answer, pending) = host
             .call(move |actor| {
                 Box::pin(async move {
-                    let different = actor.prepare_device(
+                    let different = prepare_device(
+                        actor,
                         "ene",
                         "work.read",
                         Map::from_iter([("path".into(), json!("other.txt"))]),
                     )?;
-                    assert!(
-                        actor
-                            .dispatch(&operation, &different, &authorization)
-                            .is_err()
-                    );
+                    assert!(dispatch(actor, &operation, &different, &authorization).is_err());
                     assert!(actor.device_ops.is_empty());
-                    let answer = actor.dispatch(&operation, &action, &authorization)?;
+                    let answer = dispatch(actor, &operation, &action, &authorization)?;
                     let (pending, _) =
-                        actor.subscribe_operations("test-device".into(), generation)?;
+                        subscribe_operations(actor, "test-device".into(), generation)?;
                     Ok((answer, pending))
                 })
             })
@@ -621,17 +602,20 @@ mod tests {
                     generation: generation + 1,
                     ..request.clone()
                 };
-                assert!(actor.claim_device(wrong_generation).is_err());
-                let claimed = actor.claim_device(request.clone())?;
-                assert!(actor.claim_device(request).is_err());
-                actor.complete_device(w::DeviceResult {
-                    device_id: "test-device".into(),
-                    generation,
-                    operation_id: claimed.id,
-                    outcome: w::Outcome::Completed.into(),
-                    result_json: "{\"text\":\"notes\"}".into(),
-                    ..Default::default()
-                })
+                assert!(claim_device(actor, &wrong_generation).is_err());
+                let claimed = claim_device(actor, &request)?;
+                assert!(claim_device(actor, &request).is_err());
+                complete_device(
+                    actor,
+                    w::DeviceResult {
+                        device_id: "test-device".into(),
+                        generation,
+                        operation_id: claimed.id,
+                        outcome: w::Outcome::Completed.into(),
+                        result_json: "{\"text\":\"notes\"}".into(),
+                        ..Default::default()
+                    },
+                )
             })
         })
         .await?;

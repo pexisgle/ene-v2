@@ -30,6 +30,7 @@ pub(super) fn send(
     action: &Input,
     coordinates: Option<(i32, i32)>,
     desktop: Desktop,
+    permitted: &impl Fn() -> bool,
 ) -> Result<()> {
     use ene_platform_os::windows::input::{self, Button, Input as Native, InputError, Key, Point};
     let point = || {
@@ -73,6 +74,7 @@ pub(super) fn send(
         desktop.focus,
         desktop.tick.context("input activity unavailable")?,
         native,
+        permitted,
     )
     .map_err(|error| {
         if matches!(error.downcast_ref(), Some(InputError::Partial)) {

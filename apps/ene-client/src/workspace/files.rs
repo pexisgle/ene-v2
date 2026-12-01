@@ -1,10 +1,10 @@
+use super::Output;
 use super::{
     FILE_LIMIT, IMAGE_LIMIT, MAX_RESULTS, OUTPUT_LIMIT, WorkToolError,
     helpers::{Edit, edit, glob, relative, text},
     search::{Browse, Search, max_results},
     shell,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cap_std::{ambient_authority, fs::Dir};
 use cap_tempfile::TempFile;
 use ene_rpc as w;
@@ -97,7 +97,7 @@ enum FileChange<'a> {
 struct FileTool {
     name: &'static str,
     spec: fn(&Workspace) -> w::Capability,
-    run: fn(&Workspace, Value) -> Result<Value, WorkToolError>,
+    run: fn(&Workspace, Value) -> Result<Output, WorkToolError>,
 }
 
 // Declare each tool's advertised schema and parser together.
@@ -107,7 +107,7 @@ macro_rules! file_tools {
         const FILE_TOOLS: &[FileTool] = &[$(FileTool {
             name: concat!($prefix, $name),
             spec: |workspace| workspace.spec::<$args>($name, $description),
-            run: |workspace, input| ($run)(workspace, workspace.arguments::<$args>(input)?),
+            run: |workspace, input| ($run)(workspace, workspace.arguments::<$args>(input)?).map(Into::into),
         }),+];
     };
 }
@@ -199,7 +199,7 @@ impl Workspace {
         self: Arc<Self>,
         capability: &str,
         input: Value,
-    ) -> Result<Value, WorkToolError> {
+    ) -> Result<Output, WorkToolError> {
         let tool = FILE_TOOLS
             .iter()
             .find(|tool| tool.name == capability)
@@ -275,17 +275,12 @@ impl Workspace {
         if metadata.len() > FILE_LIMIT as u64 {
             return Err(WorkToolError::FileTooLarge);
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let file = {
-            use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
-            // A replacement FIFO between metadata and open must not block before fstat.
-            self.dir.open_with(
-                path,
-                OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK),
-            )?
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        let file = self.dir.open(path)?;
+        use cap_fs_ext::OpenOptionsSyncExt as _;
+        // A replacement FIFO between metadata and open must not block before fstat.
+        let file = self.dir.open_with(
+            path,
+            cap_std::fs::OpenOptions::new().read(true).nonblock(true),
+        )?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("path must name a regular file").into());
         }
@@ -302,13 +297,21 @@ impl Workspace {
         path: &Path,
         offset: NonZeroUsize,
         limit: usize,
-    ) -> Result<Value, WorkToolError> {
+    ) -> Result<Output, WorkToolError> {
         let bytes = self.load(path)?;
-        if image::guess_format(&bytes).is_ok() {
+        if let Ok(format) = image::guess_format(&bytes) {
             if bytes.len() > IMAGE_LIMIT {
                 return Err(WorkToolError::ImageTooLarge);
             }
-            return Ok(json!({"path": path, "image_base64": STANDARD.encode(&bytes)}));
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            reader.limits(limits);
+            return Ok(Output {
+                metadata: json!({"path": path}),
+                frame: Some(crate::computer::encode(reader.decode()?.into_rgb8())?),
+            });
         }
         let offset = offset.get();
         let mut lines = text(&bytes)?
@@ -330,7 +333,7 @@ impl Workspace {
             next_line += 1;
         }
         Ok(
-            json!({"path": path, "text": content, "revision": hex::encode(Sha256::digest(&bytes)), "next_offset": lines.peek().map(|_| next_line)}),
+            json!({"path": path, "text": content, "revision": hex::encode(Sha256::digest(&bytes)), "next_offset": lines.peek().map(|_| next_line)}).into(),
         )
     }
 
@@ -390,6 +393,20 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn workspace_image_is_returned_as_a_frame() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        image::RgbImage::new(2, 3).save(dir.path().join("tiny.png"))?;
+        let workspace = Arc::new(Workspace::open(dir.path())?);
+        let args = json!({"workspace":workspace.binding, "path":"tiny.png"});
+        let output = workspace.run("work.read", args).await?;
+        assert_eq!(output.metadata, json!({"path":"tiny.png"}));
+        let frame = output.frame.expect("image read must carry a frame");
+        assert_eq!((frame.width, frame.height), (2, 3));
+        assert!(frame.jpeg.starts_with(&[0xff, 0xd8]));
+        Ok(())
+    }
+
     #[test]
     fn workspace_write_requires_the_revision_that_was_read() -> Result<(), WorkToolError> {
         let directory = tempfile::tempdir()?;
@@ -397,7 +414,7 @@ mod tests {
         let path = Path::new("notes.md");
         workspace.change(path, FileChange::Write("before", None))?;
         let result = workspace.read(path, NonZeroUsize::MIN, 1)?;
-        let revision = result["revision"].as_str().expect("file revision");
+        let revision = result.metadata["revision"].as_str().expect("file revision");
         std::fs::write(directory.path().join(path), "changed by user")?;
         assert!(matches!(
             workspace.change(path, FileChange::Write("overwrite", Some(revision))),
