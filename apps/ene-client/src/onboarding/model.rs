@@ -24,8 +24,7 @@ impl Onboarding {
         let companion = companion.clone();
         let busy = self.busy;
         div()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(6.))
             .pt(px(8.))
             .border_t_1()
@@ -45,9 +44,7 @@ impl Onboarding {
             .child(Input::new(&self.name))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .gap(px(6.))
                     .child(pill_button(
                         "setup-apply",
@@ -104,14 +101,11 @@ impl Onboarding {
     ) -> gpui::Div {
         let count = matched.len();
         div()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(4.))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .gap(px(4.))
                     .child(icon(Icon::Search, 12., theme.ink_muted))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.filter)))

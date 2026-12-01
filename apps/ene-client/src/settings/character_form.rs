@@ -101,8 +101,7 @@ pub(super) fn render(
         .collect();
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(12.))
         .children(templates)
         .children(fields)
@@ -127,14 +126,11 @@ pub(super) fn avatar_field(
     };
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(
@@ -146,9 +142,7 @@ pub(super) fn avatar_field(
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .h_flex()
                         .gap(px(6.))
                         .child(widgets::action_button(
                             "pick-vrm",
@@ -176,7 +170,7 @@ pub(super) fn avatar_field(
                             } else {
                                 "標準に戻す"
                             },
-                            ButtonStyle::new(Tone::Ghost).icon(Icon::Refresh),
+                            ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
                             cx,
                             move |window, gpui, cx| {
                                 window.editor().set_field_value(
@@ -231,14 +225,11 @@ pub(super) fn voice_field(
     };
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(
@@ -251,7 +242,7 @@ pub(super) fn voice_field(
                 .child(widgets::action_button(
                     "character-voice-refresh",
                     "話者一覧を取得",
-                    ButtonStyle::new(Tone::Ghost).icon(Icon::Refresh),
+                    ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
                     cx,
                     |window, _, cx| window.request_speakers(cx),
                 )),
@@ -281,8 +272,7 @@ fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
     let caption = LABELS.get(index).copied().unwrap_or(label);
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(
             div()
@@ -294,9 +284,7 @@ fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(6.))
                 .child(widgets::action_button(
                     format!("character-step-down-{index}"),
@@ -373,9 +361,7 @@ fn form_actions(
     };
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_end()
         .gap(px(8.))
         .child(widgets::action_button(

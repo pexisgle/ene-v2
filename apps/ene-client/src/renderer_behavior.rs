@@ -57,7 +57,6 @@ impl Behaviors {
         let Some(id) = request.id else { return };
         match &request.command {
             Command::Add { character, config }
-            | Command::Set { character, config }
             | Command::Update {
                 character, config, ..
             } => {

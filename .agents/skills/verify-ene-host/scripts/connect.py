@@ -2,7 +2,7 @@
 """Call the scratch host over Connect. Supply request JSON or @file."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -32,13 +32,10 @@ def open_call(target, method, body, timeout, streaming=False, authenticated=True
     }
     if authenticated:
         headers["Authorization"] = f"Bearer {token}"
-    client = HTTPConnection(host, port, timeout=timeout)
-    try:
+    with closing(HTTPConnection(host, port, timeout=timeout)) as client:
         client.request("POST", f"{prefix}/{method}", body, headers)
         with client.getresponse() as response:
             yield response
-    finally:
-        client.close()
 
 
 def emit(payload):

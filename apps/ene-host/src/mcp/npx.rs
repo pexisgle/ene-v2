@@ -16,8 +16,7 @@ use std::{
 };
 
 #[cfg(windows)]
-/// Suppresses the console window a Windows child process would otherwise open.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NPX_CLI: &str = "node_modules/npm/bin/npx-cli.js";
 #[cfg(windows)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
@@ -26,14 +25,14 @@ const NPX_DIRECT_BOOTSTRAP_JS: &str = include_str!("npx_bootstrap.js");
 /// Returns true when `command` refers to `npx` (bare name or path, with or
 /// without a Windows wrapper extension).
 pub(super) fn is_npx_command(command: &str) -> bool {
-    let base = command_basename(command.trim());
+    let base = command
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
     ["npx", "npx.cmd", "npx.ps1", "npx.exe"]
         .iter()
         .any(|candidate| base.eq_ignore_ascii_case(candidate))
-}
-
-fn command_basename(command: &str) -> &str {
-    command.rsplit(['/', '\\']).next().unwrap_or(command)
 }
 
 /// The executable and arguments to spawn for `command`. Windows resolves `npx`
@@ -117,101 +116,85 @@ async fn resolve_launch(
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty());
 
-    let mut npx_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = explicit_dir {
-        push_unique_dir(&mut npx_dirs, dir.to_path_buf());
-    }
-    for dir in path_dirs {
-        if has_any_file(dir, &["npx.cmd", "npx.ps1", "npx.exe", "npx"]) {
-            push_unique_dir(&mut npx_dirs, dir.clone());
-        }
-    }
-
-    if let Some(mut node) = find_node_exe(explicit_dir, &npx_dirs, path_dirs) {
-        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = explicit_dir {
-            push_unique_dir(&mut candidate_dirs, dir.to_path_buf());
-        }
-        if let Some(dir) = node.parent() {
-            push_unique_dir(&mut candidate_dirs, dir.to_path_buf());
-        }
-        for dir in &npx_dirs {
-            push_unique_dir(&mut candidate_dirs, dir.clone());
-        }
-        if find_bundled_npx_cli(&candidate_dirs).is_none()
-            && let Some(real_node) = probe_node_exec_path(&node).await
-        {
-            if let Some(dir) = real_node.parent() {
-                push_unique_dir(&mut candidate_dirs, dir.to_path_buf());
-            }
-            node = real_node;
-        }
-        if let Some(prefix_js) = find_bundled_npm_prefix(&candidate_dirs)
-            && let Some(prefix) = probe_npm_prefix(&node, &prefix_js).await
-        {
-            let cli = npm_npx_cli_in(&prefix);
-            if cli.is_file() {
-                return Ok(NpxLaunch::NodeCli {
-                    node_exe: node,
-                    npx_cli_js: cli,
-                });
-            }
-        }
-        if let Some(cli) = find_bundled_npx_cli(&candidate_dirs) {
-            return Ok(NpxLaunch::NodeCli {
-                node_exe: node,
-                npx_cli_js: cli,
-            });
-        }
-        if let Some(appdata) = appdata {
-            let cli = npm_npx_cli_in(&Path::new(appdata).join("npm"));
-            if cli.is_file() {
-                return Ok(NpxLaunch::NodeCli {
-                    node_exe: node,
-                    npx_cli_js: cli,
-                });
-            }
-        }
-    }
-
     if explicit_dir.is_some()
         && explicit_path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         && explicit_path.is_file()
     {
-        return Ok(NpxLaunch::DirectExecutable(explicit_path.to_path_buf()));
+        return Ok(NpxLaunch::DirectExecutable(explicit_path.to_owned()));
     }
-    if let Some(npx_exe) = find_file_in_dirs(path_dirs, "npx.exe") {
-        return Ok(NpxLaunch::DirectExecutable(npx_exe));
+
+    let npx_dirs: Vec<_> = explicit_dir
+        .into_iter()
+        .map(Path::to_owned)
+        .chain(
+            path_dirs
+                .iter()
+                .filter(|dir| {
+                    ["npx.cmd", "npx.ps1", "npx.exe", "npx"]
+                        .iter()
+                        .any(|name| dir.join(name).is_file())
+                })
+                .cloned(),
+        )
+        .collect();
+    if let Some(mut node) = find_file_in_dirs(&npx_dirs, "node.exe")
+        .or_else(|| find_file_in_dirs(path_dirs, "node.exe"))
+    {
+        let mut candidate_dirs: Vec<_> = explicit_dir
+            .into_iter()
+            .chain(node.parent())
+            .map(Path::to_owned)
+            .chain(npx_dirs)
+            .collect();
+        if find_file_in_dirs(&candidate_dirs, NPX_CLI).is_none()
+            && let Some(real_node) =
+                run_node_probe(&node, &[OsStr::new("-p"), OsStr::new("process.execPath")]).await
+            && real_node.is_file()
+        {
+            if let Some(dir) = real_node.parent() {
+                candidate_dirs.push(dir.to_owned());
+            }
+            node = real_node;
+        }
+        let mut cli = None;
+        if let Some(prefix_js) =
+            find_file_in_dirs(&candidate_dirs, "node_modules/npm/bin/npm-prefix.js")
+            && let Some(prefix) = run_node_probe(&node, &[prefix_js.as_os_str()]).await
+        {
+            cli = Some(prefix.join(NPX_CLI)).filter(|path| path.is_file());
+        }
+        if let Some(npx_cli_js) = cli
+            .or_else(|| find_file_in_dirs(&candidate_dirs, NPX_CLI))
+            .or_else(|| {
+                appdata
+                    .map(|dir| Path::new(dir).join("npm").join(NPX_CLI))
+                    .filter(|path| path.is_file())
+            })
+        {
+            return Ok(NpxLaunch::NodeCli {
+                node_exe: node,
+                npx_cli_js,
+            });
+        }
     }
+
     if explicit_dir.is_some()
         && explicit_path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
         && explicit_path.is_file()
     {
-        return Ok(NpxLaunch::DirectExecutable(explicit_path.to_path_buf()));
+        return Ok(NpxLaunch::DirectExecutable(explicit_path.to_owned()));
     }
-    if let Some(npx_cmd) = find_file_in_dirs(path_dirs, "npx.cmd") {
-        return Ok(NpxLaunch::DirectExecutable(npx_cmd));
+    if let Some(path) = ["npx.exe", "npx.cmd"]
+        .into_iter()
+        .find_map(|name| find_file_in_dirs(path_dirs, name))
+    {
+        return Ok(NpxLaunch::DirectExecutable(path));
     }
     bail!("`{raw_command}` needs npx-cli.js next to node.exe, or an npx.exe on PATH")
-}
-
-#[cfg(windows)]
-fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
-    if !dirs
-        .iter()
-        .any(|existing| existing.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
-    {
-        dirs.push(dir);
-    }
-}
-
-#[cfg(windows)]
-fn has_any_file(dir: &Path, names: &[&str]) -> bool {
-    names.iter().any(|name| dir.join(name).is_file())
 }
 
 #[cfg(windows)]
@@ -222,63 +205,10 @@ fn find_file_in_dirs(dirs: &[PathBuf], file_name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn find_node_exe(
-    explicit_dir: Option<&Path>,
-    npx_dirs: &[PathBuf],
-    path_dirs: &[PathBuf],
-) -> Option<PathBuf> {
-    if let Some(dir) = explicit_dir {
-        let candidate = dir.join("node.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Some(found) = find_file_in_dirs(npx_dirs, "node.exe") {
-        return Some(found);
-    }
-    find_file_in_dirs(path_dirs, "node.exe")
-}
-
-#[cfg(windows)]
-fn npm_npx_cli_in(root: &Path) -> PathBuf {
-    root.join("node_modules")
-        .join("npm")
-        .join("bin")
-        .join("npx-cli.js")
-}
-
-#[cfg(windows)]
-fn npm_prefix_js_in(root: &Path) -> PathBuf {
-    root.join("node_modules")
-        .join("npm")
-        .join("bin")
-        .join("npm-prefix.js")
-}
-
-#[cfg(windows)]
-fn find_bundled_npx_cli(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter()
-        .map(|dir| npm_npx_cli_in(dir))
-        .find(|candidate| candidate.is_file())
-}
-
-#[cfg(windows)]
-fn find_bundled_npm_prefix(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter()
-        .map(|dir| npm_prefix_js_in(dir))
-        .find(|candidate| candidate.is_file())
-}
-
-#[cfg(windows)]
 async fn run_node_probe(node_exe: &Path, args: &[&OsStr]) -> Option<PathBuf> {
     let mut command = tokio::process::Command::new(node_exe);
-    command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
+    command.args(args);
+    let output = tokio::time::timeout(PROBE_TIMEOUT, crate::process::output(command))
         .await
         .ok()?
         .ok()?;
@@ -287,24 +217,7 @@ async fn run_node_probe(node_exe: &Path, args: &[&OsStr]) -> Option<PathBuf> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let line = stdout.lines().find(|line| !line.trim().is_empty())?.trim();
-    let path = PathBuf::from(line);
-    (!path.as_os_str().is_empty()).then_some(path)
-}
-
-#[cfg(windows)]
-async fn probe_node_exec_path(node_exe: &Path) -> Option<PathBuf> {
-    let resolved = run_node_probe(
-        node_exe,
-        &[OsStr::new("-p"), OsStr::new("process.execPath")],
-    )
-    .await?;
-    resolved.is_file().then_some(resolved)
-}
-
-#[cfg(windows)]
-async fn probe_npm_prefix(node_exe: &Path, prefix_js: &Path) -> Option<PathBuf> {
-    let prefix = run_node_probe(node_exe, &[prefix_js.as_os_str()]).await?;
-    prefix.is_dir().then_some(prefix)
+    Some(PathBuf::from(line))
 }
 
 #[cfg(test)]
@@ -344,7 +257,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let node_dir = root.path().join("nodejs");
         let node_exe = node_dir.join("node.exe");
-        let cli_js = npm_npx_cli_in(&node_dir);
+        let cli_js = node_dir.join(NPX_CLI);
         std::fs::create_dir_all(cli_js.parent().unwrap_or(&node_dir))?;
         std::fs::write(&node_exe, b"")?;
         std::fs::write(&cli_js, b"")?;

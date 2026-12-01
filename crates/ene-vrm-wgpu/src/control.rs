@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::Result;
 use ene_client_core::{
-    avatar::{AvatarEvent, Command, FrameOutput, Rejected, Request},
+    avatar::{AvatarEvent, Command, FrameOutput, Request},
     frame::AvatarFrameState,
     pacing::FrameRate,
 };
@@ -186,8 +186,14 @@ impl Control {
             let quitting = matches!(command, Command::Quit {});
             let result = self.command(command, id);
             match (id, result) {
-                (Some(id), Ok(Reply::Immediate)) => self.send(reply(id, Ok(())))?,
-                (Some(id), Err(error)) => self.send(reply(id, Err(error)))?,
+                (_, Ok(Reply::Deferred)) => {}
+                (Some(id), result) => send(
+                    &self.output,
+                    FrameOutput::Reply {
+                        id,
+                        accepted: result.is_ok(),
+                    },
+                )?,
                 (None, Err(error)) => tracing::warn!(%error, "dropped a one-way command"),
                 _ => {}
             }
@@ -200,7 +206,7 @@ impl Control {
 
     fn stop(&mut self) -> Result<bool> {
         for actor in &mut self.characters {
-            actor.cancel("the renderer is shutting down", &mut self.events);
+            actor.cancel(&mut self.events);
         }
         if !self.output.is_disconnected() {
             self.publish()?;
@@ -217,10 +223,6 @@ impl Control {
         }
         Ok(())
     }
-
-    fn send(&self, message: FrameOutput) -> Result<()> {
-        send(&self.output, message)
-    }
 }
 
 enum Reply {
@@ -234,13 +236,6 @@ fn send(out: &flume::Sender<FrameOutput>, message: FrameOutput) -> Result<()> {
             Ok(())
         }
         Err(error) => Err(error.into()),
-    }
-}
-
-fn reply(id: u64, result: Result<()>) -> FrameOutput {
-    FrameOutput::Reply {
-        id,
-        result: result.map_err(|error| Rejected(error.to_string())),
     }
 }
 

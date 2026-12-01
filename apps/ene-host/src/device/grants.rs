@@ -7,7 +7,7 @@ use anyhow::Result;
 use ene_domain::ClientId;
 use ene_rpc as w;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Grants {
@@ -19,13 +19,7 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
     let mut names = HashSet::new();
     let mut aliases = HashSet::new();
     for capability in capabilities {
-        let alias = if capability.tool_name.is_empty() {
-            tool_name(&capability.name)
-        } else {
-            capability.tool_name.clone()
-        };
-        let tools_exposed = capability.name.starts_with("body.")
-            || (capability.name.starts_with("eye.") && !capability.tool_name.is_empty());
+        let alias = dialogue_tool(capability);
         if capability.name.is_empty()
             || capability.name.len() > 100
             || capability.presets.len() > 128
@@ -37,14 +31,15 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
             || (!capability.output_schema_json.is_empty()
                 && !serde_json::from_str::<serde_json::Value>(&capability.output_schema_json)?
                     .is_object())
-            || (tools_exposed && !aliases.insert(alias.clone()))
-            || (!capability.tool_name.is_empty()
-                && (!tools_exposed
-                    || alias.len() > 64
-                    || !alias.starts_with("device_")
-                    || !alias
+            || (!capability.tool_name.is_empty() && alias.is_none())
+            || alias.is_some_and(|name| {
+                name.len() > 64
+                    || !name.starts_with("device_")
+                    || !name
                         .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')))
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    || !aliases.insert(name)
+            })
         {
             return Err(invalid("invalid capability declaration"));
         }
@@ -96,7 +91,11 @@ pub(super) fn apply(
     };
 }
 
-pub(super) fn update(actor: &mut Actor, id: ClientId, device: &w::Device) {
+pub(super) async fn update(
+    actor: &mut Actor,
+    id: ClientId,
+    device: w::Device,
+) -> Result<w::Device> {
     if let Some(previous) = actor.devices.insert(id, device.clone())
         && previous.capabilities != device.capabilities
     {
@@ -107,6 +106,14 @@ pub(super) fn update(actor: &mut Actor, id: ClientId, device: &w::Device) {
             .approvals
             .retain(|_, pending| pending.card.device_id != device.id);
     }
+    actor.observations.retain(|companion, _| {
+        actor
+            .activations
+            .get(companion.as_str())
+            .is_none_or(|active| active.device_id != device.id)
+    });
+    actor.announce_snapshot().await?;
+    Ok(device)
 }
 
 pub(crate) async fn set(
@@ -144,15 +151,19 @@ pub(crate) async fn set(
     apply(&mut device, Some(&grants), &[], false);
     store::acknowledge(&mut tx, &key.request_key, &hash, &device).await?;
     tx.commit().await?;
-    update(actor, id, &device);
-    actor.observations.retain(|companion, _| {
-        actor
-            .activations
-            .get(companion.as_str())
-            .is_none_or(|active| active.device_id != device.id)
-    });
-    actor.announce_snapshot().await?;
-    Ok(device)
+    update(actor, id, device).await
+}
+
+pub(crate) fn dialogue_tool(capability: &w::Capability) -> Option<Cow<'_, str>> {
+    if capability.tool_name.is_empty() {
+        capability
+            .name
+            .starts_with("body.")
+            .then(|| tool_name(&capability.name).into())
+    } else {
+        (capability.name.starts_with("body.") || capability.name.starts_with("eye."))
+            .then(|| capability.tool_name.as_str().into())
+    }
 }
 
 pub(crate) fn tool_name(name: &str) -> String {
@@ -167,4 +178,20 @@ pub(crate) fn tool_name(name: &str) -> String {
         let digest = hex::encode(Sha256::digest(name));
         format!("device_{}_{}", &suffix[..40], &digest[..16])
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_eye_tool_cannot_shadow_a_body_operation() {
+    let body = w::Capability {
+        name: "body.motion".into(),
+        schema_json: "{}".into(),
+        ..Default::default()
+    };
+    let eye = w::Capability {
+        name: "eye.watch".into(),
+        tool_name: "device_body_motion".into(),
+        ..body.clone()
+    };
+    assert!(validate(&[body, eye]).is_err());
 }

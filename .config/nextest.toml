@@ -1,16 +1,6 @@
-# nextest profiles.
-#
-# CI runs `cargo nextest run --profile ci --cargo-profile ci ...`, so this
-# profile must exist: without it nextest exits with "profile `ci` not found"
-# before running a single test. The rustc `[profile.ci]` in Cargo.toml is a
-# different mechanism (`--cargo-profile ci`) and does not define this.
-
 [profile.default]
 fail-fast = false
-retries = 0
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [profile.ci]
-fail-fast = false
 retries = 1
-slow-timeout = { period = "60s", terminate-after = 2 }

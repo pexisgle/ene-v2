@@ -1,4 +1,5 @@
 use crate::asset::{Clip, Pose};
+use glam::FloatExt as _;
 use std::sync::Arc;
 
 const FADE: f32 = 0.3;
@@ -34,7 +35,6 @@ impl Playback {
     ) {
         if !crossfade || clip.is_none() {
             self.outgoing.clear();
-            self.current = None;
         } else if let Some(current) = self.current.take()
             && current.weight > 0.
         {
@@ -68,11 +68,10 @@ impl Playback {
         let mut outgoing = 0.;
         self.outgoing.retain_mut(|fade| {
             fade.elapsed += dt;
-            let t = fade.elapsed / FADE;
-            if t >= 1. {
+            if fade.elapsed >= FADE {
                 return false;
             }
-            fade.clip.weight = fade.weight * (1. - t * t * (3. - 2. * t));
+            fade.clip.weight = fade.weight * (1. - fade.elapsed.smoothstep(0., FADE));
             outgoing += fade.clip.weight;
             fade.clip.advance(dt);
             true

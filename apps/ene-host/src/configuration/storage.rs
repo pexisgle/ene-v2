@@ -7,27 +7,14 @@ pub(crate) fn identifier(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-/// The store identity of a rule saved without a digest. Receiver, effect and
-/// pattern qualify it so rules differing only there do not overwrite each other,
-/// and the leading `op:<operation>[@<receiver>]` stays readable to `Rule::matches`.
-pub(super) fn rule_identity(rule: &w::Rule) -> String {
-    let mut digest = format!("op:{}", rule.operation);
-    if !rule.receiver.is_empty() {
-        digest.push('@');
-        digest.push_str(&rule.receiver);
-    }
-    let mut qualifiers = Vec::new();
-    if !rule.effect.is_empty() {
-        qualifiers.push(format!("effect={}", rule.effect));
-    }
-    if !rule.pattern.is_empty() {
-        qualifiers.push(format!("pattern={}", rule.pattern));
-    }
-    if !qualifiers.is_empty() {
-        digest.push('#');
-        digest.push_str(&qualifiers.join(","));
-    }
-    digest
+pub(crate) fn rule_id(rule: &w::Rule) -> Result<String> {
+    store::fingerprint(&(
+        &rule.operation,
+        &rule.receiver,
+        &rule.effect,
+        &rule.pattern,
+        &rule.digest,
+    ))
 }
 
 /// Stage external settings data off the actor. Once the actor publishes it,
@@ -66,13 +53,39 @@ pub(crate) async fn save<T: Serialize + DeserializeOwned + Send + Sync + Unpin +
     hash: &str,
     value: T,
 ) -> Result<T> {
+    save_with_receipt(db, key, hash, async move |tx| {
+        store::put(tx, kind, id, key.revision, &value).await?;
+        Ok(value)
+    })
+    .await
+}
+
+pub(crate) async fn save_setting<T: store::Setting + DeserializeOwned + Send + Unpin + 'static>(
+    db: &SqlitePool,
+    key: &w::Mutation,
+    hash: &str,
+    mut value: T,
+) -> Result<T> {
+    save_with_receipt(db, key, hash, async move |tx| {
+        store::put_setting(tx, key.revision, &mut value).await?;
+        Ok(value)
+    })
+    .await
+}
+
+async fn save_with_receipt<T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static>(
+    db: &SqlitePool,
+    key: &w::Mutation,
+    hash: &str,
+    write: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<T>,
+) -> Result<T> {
     // Reserve the writer before reading the receipt so a concurrent background
     // write cannot make this transaction's read snapshot unwriteable.
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(replayed) = store::replay(&mut tx, &key.request_key, hash).await? {
         return Ok(replayed);
     }
-    store::put(&mut tx, kind, id, key.revision, &value).await?;
+    let value = write(&mut tx).await?;
     store::acknowledge(&mut tx, &key.request_key, hash, &value).await?;
     tx.commit().await?;
     Ok(value)

@@ -265,7 +265,7 @@ struct Grant {
 impl HttpGrants for Grant {
     fn allows(&self, provider: &str, url: &Url) -> bool {
         provider == self.provider
-            && ene_core::policy::safe_url(url)
+            && ene_domain::safe_http_url(url)
             && url.origin() == self.endpoint.origin()
             && url
                 .path()

@@ -5,7 +5,39 @@
 
 use crate::window::Window;
 use gpui::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui::{App, Context, Entity, IntoElement, Window as GpuiWindow};
+use gpui::{
+    App, AppContext as _, Context, Entity, IntoElement, SharedString, Window as GpuiWindow,
+};
+
+pub(super) fn line_input(
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+    label: &'static str,
+    value: impl Into<SharedString>,
+    masked: bool,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(label)
+            .default_value(value)
+            .masked(masked)
+    })
+}
+
+pub(super) fn multiline_input(
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+    label: &'static str,
+    value: impl Into<SharedString>,
+    rows: usize,
+) -> Entity<TextareaState> {
+    cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .placeholder(label)
+            .rows(rows)
+            .default_value(value)
+    })
+}
 
 pub(super) enum FieldInput {
     Line(Entity<InputState>),
@@ -48,7 +80,6 @@ impl FieldInput {
 pub(super) struct FieldSpec {
     pub(super) label: &'static str,
     pub(super) value: String,
-    pub(super) multiline: bool,
     pub(super) rows: usize,
     pub(super) masked: bool,
 }
@@ -58,7 +89,6 @@ impl FieldSpec {
         Self {
             label,
             value,
-            multiline: false,
             rows: 1,
             masked: false,
         }
@@ -73,11 +103,8 @@ impl FieldSpec {
 
     pub(super) fn multi(label: &'static str, value: String, rows: usize) -> Self {
         Self {
-            label,
-            value,
-            multiline: true,
             rows,
-            masked: false,
+            ..Self::line(label, value)
         }
     }
 }

@@ -9,10 +9,6 @@ impl Control {
     pub(super) fn command(&mut self, command: Command, request: Option<u64>) -> Result<Reply> {
         match command {
             Command::Add { character, config } => self.add(character, config)?,
-            Command::Set { character, config } => {
-                let index = self.index(&character)?;
-                self.set(index, config)?;
-            }
             Command::Update {
                 character,
                 config,
@@ -54,7 +50,7 @@ impl Control {
                     self.cancel_pointer();
                 }
                 let mut actor = self.characters.remove(index);
-                actor.cancel("a newer operation superseded this motion", &mut self.events);
+                actor.cancel(&mut self.events);
             }
             Command::Center { character, monitor } => {
                 let index = self.index(&character)?;
@@ -132,30 +128,6 @@ impl Control {
         Ok(())
     }
 
-    fn set(&mut self, index: usize, mut config: Config) -> Result<()> {
-        validate_config(&config)?;
-        let actor = &mut self.characters[index];
-        let changed_motion = actor.config.motion != config.motion;
-        if matches!(actor.state, AvatarState::Error(_))
-            || actor.config.model != config.model
-            || (actor.state == AvatarState::Loading && changed_motion)
-        {
-            actor.config = config;
-            actor.reload(&self.loader, None, &mut self.events);
-        } else if changed_motion {
-            let path = std::mem::replace(&mut config.motion, actor.config.motion.clone());
-            let looping = std::mem::replace(&mut config.looping, actor.config.looping);
-            actor.queue_motion(&self.loader, path, looping, None, &mut self.events)?;
-            actor.config = config;
-        } else {
-            if actor.state != AvatarState::Loading {
-                actor.cancel("a newer operation superseded this motion", &mut self.events);
-            }
-            actor.config = config;
-        }
-        Ok(())
-    }
-
     fn update(
         &mut self,
         index: usize,
@@ -169,15 +141,15 @@ impl Control {
         if !placement.position {
             config.position = actor.config.position;
         }
+        validate_config(&config)?;
         if config.model == actor.config.model && !matches!(actor.state, AvatarState::Error(_)) {
-            validate_config(&config)?;
             actor.config.size_percent = config.size_percent;
             actor.config.monitor = config.monitor;
             actor.config.position = config.position;
         } else {
-            self.set(index, config)?;
+            actor.config = config;
+            actor.reload(&self.loader, None, &mut self.events);
         }
-        let actor = &self.characters[index];
         if (placement.monitor || placement.position)
             && let Some(layout) = &mut self.layout
         {

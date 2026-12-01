@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use tokio::process::{ChildStdin, ChildStdout};
 
 pub(crate) struct Child(Option<Box<dyn ChildWrapper>>);
@@ -72,11 +72,24 @@ pub(crate) async fn run_task(
     args: &[String],
     root: &std::path::Path,
 ) -> Result<String> {
-    use tokio::io::AsyncReadExt as _;
     let mut command = rmcp::transport::which_command(executable)?;
+    command.args(args).current_dir(root);
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = output(command).await?;
+    Ok(serde_json::json!({
+        "exit_code": status.code(),
+        "stdout": crate::model::truncate(&String::from_utf8_lossy(&stdout), 5000),
+        "stderr": crate::model::truncate(&String::from_utf8_lossy(&stderr), 5000),
+    })
+    .to_string())
+}
+
+pub(crate) async fn output(mut command: tokio::process::Command) -> Result<Output> {
+    use tokio::io::AsyncReadExt as _;
     command
-        .args(args)
-        .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -92,7 +105,7 @@ pub(crate) async fn run_task(
         .stderr()
         .take()
         .context("child stderr missing")?;
-    async fn output(reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    async fn read(reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut reader = reader.take(16_385);
         reader.read_to_end(&mut bytes).await?;
@@ -101,13 +114,12 @@ pub(crate) async fn run_task(
         }
         Ok(bytes)
     }
-    let (status, stdout, stderr) = tokio::try_join!(inner.wait(), output(stdout), output(stderr))?;
-    Ok(serde_json::json!({
-        "exit_code": status.code(),
-        "stdout": crate::model::truncate(&String::from_utf8_lossy(&stdout), 5000),
-        "stderr": crate::model::truncate(&String::from_utf8_lossy(&stderr), 5000),
+    let (status, stdout, stderr) = tokio::try_join!(inner.wait(), read(stdout), read(stderr))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
     })
-    .to_string())
 }
 
 #[cfg(all(test, target_os = "linux"))]

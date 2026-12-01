@@ -144,8 +144,7 @@ fn mini_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyE
     };
     let work = layout::running_work(window);
     div()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .child(
             div()
@@ -172,8 +171,7 @@ fn mini_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyE
 fn expanded_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
     let work = layout::running_work(window);
     div()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .flex_1()
         .min_h_0()
@@ -222,8 +220,7 @@ fn empty_transcript(window: &Window, theme: &Theme) -> gpui::AnyElement {
     div()
         .flex_1()
         .min_h_0()
-        .flex()
-        .flex_col()
+        .v_flex()
         .items_center()
         .justify_center()
         .gap(px(8.))
@@ -275,8 +272,7 @@ fn message_row(message: &w::Message, theme: &Theme) -> gpui::AnyElement {
 fn bubble(own: bool, body: gpui::AnyElement, theme: &Theme) -> gpui::AnyElement {
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .when(own, gpui::Styled::items_end)
         .when(!own, gpui::Styled::items_start)
         .child(
@@ -328,9 +324,7 @@ fn live_stt_pill(text: &str, theme: &Theme) -> gpui::AnyElement {
         .bg(theme.mint_soft)
         .px(px(10.))
         .py(px(4.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .gap(px(6.))
         .child(icon(Icon::Mic, 12., theme.mint_fg))
         .child(

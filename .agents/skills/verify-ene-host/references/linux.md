@@ -145,7 +145,7 @@ diff -u "$evidence/companion-saved.json" "$evidence/companion-retry.json"
 jq -e --slurpfile before "$evidence/companion-rename-request.json" '
     .name == "Verification Companion" and .id == "ene" and
     .characterId == $before[0].companion.characterId and
-    (.revision | tonumber) == (($before[0].mutation.revision | tonumber) + 1)
+    (.revision | tonumber) > ($before[0].mutation.revision | tonumber)
 ' "$evidence/companion-saved.json"
 ```
 
@@ -210,7 +210,7 @@ crop the image to the scratch Settings window.
 
 Capture `snapshot companion-after-desktop`. Require the same companion ID and
 character ID, the new name, `avatarOverride.sizePercent` of `110`, and a revision
-one greater than the baseline.
+greater than the baseline.
 
 Quit the scratch desktop when the name is verified. If your desktop has a
 StatusNotifierItem host, use `ene を終了` in the tray. You can also close the

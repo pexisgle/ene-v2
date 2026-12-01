@@ -7,7 +7,7 @@ use crate::{
     gpu::{GpuModel, Graphics},
 };
 use anyhow::Result;
-use ene_client_core::avatar::{AvatarEvent, AvatarStatus, FrameOutput, Rejected};
+use ene_client_core::avatar::{AvatarEvent, AvatarStatus, FrameOutput};
 use glam::{Mat4, Vec2, Vec3};
 use loader::{Load, asset_path, poll};
 use motion::Playback;
@@ -141,13 +141,13 @@ impl Character {
                 .is_some_and(|path| !ene_client_core::behavior::is_resting_motion(path))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn times(&self) -> Vec<f32> {
         self.playback.times()
     }
 
     pub fn reload(&mut self, loader: &Loader, request: Option<u64>, output: &mut Vec<FrameOutput>) {
-        self.cancel("a newer operation superseded this motion", output);
+        self.cancel(output);
         self.avatar = None;
         self.placement = None;
         self.last_head = None;
@@ -175,11 +175,7 @@ impl Character {
             }
             Err(error) => {
                 self.fail(&error, output);
-                motion_reply(
-                    request,
-                    Err(Rejected("the animation asset could not be loaded".into())),
-                    output,
-                );
+                motion_reply(request, false, output);
             }
         }
     }
@@ -193,14 +189,14 @@ impl Character {
         output: &mut Vec<FrameOutput>,
     ) -> Result<()> {
         let motion = Motion::load(loader, path, looping, request, false)?;
-        self.cancel("a newer operation superseded this motion", output);
+        self.cancel(output);
         self.pending = Some(motion);
         Ok(())
     }
 
-    pub fn cancel(&mut self, reason: &str, output: &mut Vec<FrameOutput>) {
+    pub fn cancel(&mut self, output: &mut Vec<FrameOutput>) {
         if let Some(motion) = self.pending.take() {
-            motion_reply(motion.request, Err(Rejected(reason.to_owned())), output);
+            motion_reply(motion.request, false, output);
         }
     }
 
@@ -223,7 +219,7 @@ impl Character {
         self.avatar = None;
         self.state = AvatarState::Error(format!("{error:#}"));
         self.notify(output);
-        self.cancel("the animation asset could not be loaded", output);
+        self.cancel(output);
     }
 
     pub fn poll(&mut self, has_output: bool, output: &mut Vec<FrameOutput>) {
@@ -251,14 +247,14 @@ impl Character {
                 .map_or(Some(Ok(None)), |clip| poll(clip).map(|clip| clip.map(Some)))
             && let Some(motion) = self.pending.take()
         {
-            let reply = match result {
+            let accepted = match result {
                 Ok(clip) => {
                     self.config.motion = motion.path;
                     self.config.looping = motion.looping;
                     let crossfade = self.config.playing && self.state == AvatarState::Ready;
                     self.playback
                         .change(clip, motion.looping, motion.request, crossfade);
-                    Ok(())
+                    true
                 }
                 Err(error) => {
                     if motion.initial {
@@ -266,10 +262,10 @@ impl Character {
                     } else {
                         tracing::warn!(character = %self.id, %error, "the motion did not load");
                     }
-                    Err(Rejected("the animation asset could not be loaded".into()))
+                    false
                 }
             };
-            motion_reply(motion.request, reply, output);
+            motion_reply(motion.request, accepted, output);
         }
         if self.pending.is_none()
             && let Some(loading) = self.loading.as_mut()
@@ -394,13 +390,9 @@ impl Motion {
     }
 }
 
-fn motion_reply(
-    request: Option<u64>,
-    result: std::result::Result<(), Rejected>,
-    output: &mut Vec<FrameOutput>,
-) {
+fn motion_reply(request: Option<u64>, accepted: bool, output: &mut Vec<FrameOutput>) {
     if let Some(id) = request {
-        output.push(FrameOutput::Reply { id, result });
+        output.push(FrameOutput::Reply { id, accepted });
     }
 }
 

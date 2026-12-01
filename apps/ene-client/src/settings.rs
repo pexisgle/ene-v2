@@ -33,6 +33,8 @@ pub(crate) use chapters::Chapter;
 use connections::is_mcp;
 use dropdown::{Choice, Picker};
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
+use fields::{line_input, multiline_input};
+use gpui::base::StyledExt;
 pub(in crate::settings) use roles::{ROLES, role_icon};
 
 use crate::{
@@ -44,14 +46,16 @@ use ene_rpc::{self as w, model_selection::Role};
 use gpui::component::input::{Input, InputState, TextareaState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div,
-    px,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div, px,
 };
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+
+const REMOTE_ENDPOINT: &str = "https://ene.example.com/rpc";
+const REMOTE_TOKEN: &str = "Owner Bearer トークン";
 
 /// Which editor form is open; the target row decides where it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,13 +174,8 @@ impl Settings {
             export_profile: true,
             export_avatar: true,
             export_voice: true,
-            remote_endpoint: cx
-                .new(|cx| InputState::new(window, cx).placeholder("https://ene.example.com/rpc")),
-            remote_token: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Owner Bearer トークン")
-                    .masked(true)
-            }),
+            remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
+            remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
             mcp: mcp_wizard::McpWizard::new(window, cx),
             search: web_search_card::SearchCard::new(window, cx),
         }
@@ -194,18 +193,15 @@ impl Settings {
         self.mcp.rebind(window, cx);
         self.search.rebind(window, cx);
         self.close_form();
-        self.remote_endpoint =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://ene.example.com/rpc"));
-        self.remote_token = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Owner Bearer トークン")
-                .masked(true)
-        });
         self.remote_current = crate::network::remote_endpoint(config);
-        if let Some(endpoint) = self.remote_current.clone() {
-            self.remote_endpoint
-                .update(cx, |input, cx| input.set_value(endpoint, window, cx));
-        }
+        self.remote_endpoint = line_input(
+            window,
+            cx,
+            REMOTE_ENDPOINT,
+            self.remote_current.clone().unwrap_or_default(),
+            false,
+        );
+        self.remote_token = line_input(window, cx, REMOTE_TOKEN, "", true);
         let active = web_search_card::active(&self.data.connections).cloned();
         self.search.sync(active.as_ref(), window, cx);
     }
@@ -268,20 +264,12 @@ impl Settings {
         self.fields = specs
             .into_iter()
             .map(|spec| {
-                let input = if spec.multiline {
-                    FieldInput::Multi(cx.new(|cx| {
-                        TextareaState::new(window, cx)
-                            .rows(spec.rows)
-                            .placeholder(spec.label)
-                            .default_value(spec.value)
-                    }))
+                let input = if spec.rows > 1 {
+                    FieldInput::Multi(multiline_input(
+                        window, cx, spec.label, spec.value, spec.rows,
+                    ))
                 } else {
-                    FieldInput::Line(cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .placeholder(spec.label)
-                            .default_value(spec.value)
-                            .masked(spec.masked)
-                    }))
+                    FieldInput::Line(line_input(window, cx, spec.label, spec.value, spec.masked))
                 };
                 (spec.label, input)
             })
@@ -380,8 +368,7 @@ impl Settings {
         };
         div()
             .size_full()
-            .flex()
-            .flex_col()
+            .v_flex()
             .bg(theme.bg_surface)
             .text_color(theme.ink)
             .child(widgets::titlebar(&theme))

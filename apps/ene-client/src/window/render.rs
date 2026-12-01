@@ -16,8 +16,7 @@ fn frame(window: &Window, cx: &Context<Window>) -> AnyElement {
         .font_family(resolve_ui_font_family(cx))
         .text_color(theme.ink)
         .p(px(14.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .justify_end()
         .gap(px(10.))
         .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
@@ -60,7 +59,10 @@ impl Render for Window {
         }
         let desired = layout::desired_size(self);
         layout::apply_size(self, desired, window, cx);
-        pod::ensure_topmost();
+        #[cfg(windows)]
+        if let Some(pod) = ene_platform_os::window::PodWindow::for_window(window) {
+            pod.keep_topmost();
+        }
         frame(self, cx)
     }
 }

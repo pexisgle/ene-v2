@@ -305,7 +305,7 @@ fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
     if role != Role::Embedding {
         return 0;
     }
-    let fixed = crate::provider_choices::embedding_model_dimensions(
+    let fixed = ene_rpc::provider_choices::embedding_model_dimensions(
         &drafts.settings.connection.adapter,
         &drafts.text(0),
     );
@@ -333,19 +333,17 @@ fn rule_action(drafts: &Drafts<'_>) -> Option<Action> {
     if operation.is_empty() {
         return None;
     }
-    let receiver = drafts.text(1);
-    let digest = if receiver.is_empty() {
-        format!("op:{operation}")
+    let mode = if drafts.settings.rule_allow {
+        w::RuleEffect::Allow
     } else {
-        format!("op:{operation}@{receiver}")
+        w::RuleEffect::Deny
     };
     Some(Action::PutRule(w::RuleChange {
         mutation: mutation(0),
         rule: Some(w::Rule {
-            digest,
             operation,
-            receiver,
-            allow: drafts.settings.rule_allow,
+            receiver: drafts.text(1),
+            effect_mode: mode.into(),
             ..Default::default()
         })
         .into(),

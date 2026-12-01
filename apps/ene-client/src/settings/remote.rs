@@ -37,8 +37,7 @@ pub(super) fn card(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     );
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(
             div()
@@ -89,8 +88,7 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .border_t_1()
         .border_color(theme.border)
         .p(px(16.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(widgets::labeled_field(
             "遠隔エンドポイント（HTTPS /rpc 必須）",
@@ -108,16 +106,14 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(widgets::action_button(
                     "dev-remote-clear",
                     "ローカルに戻す",
                     ButtonStyle::new(Tone::Ghost)
-                        .icon(Icon::Refresh)
+                        .icon(Icon::RefreshCw)
                         .enabled(has_current),
                     cx,
                     |window, gpui, cx| {

@@ -1,8 +1,7 @@
-//! Identifiers shared by the host and its clients.
+//! Identifiers and endpoint rules shared by the host and its clients.
 
 pub mod agent_platform;
 
-use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,8 +22,7 @@ pub fn validate_id(value: &str) -> Result<(), InvalidId> {
 
 macro_rules! identifier {
     ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(try_from = "String")]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
         impl $name {
@@ -52,13 +50,28 @@ macro_rules! identifier {
 
 identifier!(ClientId);
 identifier!(CompanionId);
-identifier!(ConnectionId);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SubscriptionId(std::num::NonZeroU64);
-
-impl SubscriptionId {
-    pub fn from_generation(generation: u64) -> Option<Self> {
-        std::num::NonZeroU64::new(generation).map(Self)
+pub fn safe_http_url(url: &url::Url) -> bool {
+    fn allowed_v4(ip: std::net::Ipv4Addr) -> bool {
+        !(ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
     }
+
+    matches!(url.scheme(), "https" | "http")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host() {
+            Some(url::Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                !matches!(name, "" | "metadata.google.internal" | "metadata.azure.com")
+                    && !name.ends_with(".metadata.google.internal")
+            }
+            Some(url::Host::Ipv4(ip)) => allowed_v4(ip),
+            Some(url::Host::Ipv6(ip)) => {
+                !ip.is_unicast_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip.to_ipv4_mapped().is_none_or(allowed_v4)
+            }
+            None => false,
+        }
 }

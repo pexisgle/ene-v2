@@ -47,14 +47,3 @@ impl std::fmt::Debug for HostTarget {
         formatter.debug_struct("HostTarget").finish_non_exhaustive()
     }
 }
-
-impl Rule {
-    /// Explicit modes take precedence over the Boolean used by older records.
-    pub fn effective_mode(&self) -> RuleEffect {
-        match self.effect_mode.as_known() {
-            Some(mode) if mode != RuleEffect::RULE_EFFECT_UNSPECIFIED => mode,
-            _ if self.allow => RuleEffect::RULE_EFFECT_ALLOW,
-            _ => RuleEffect::RULE_EFFECT_DENY,
-        }
-    }
-}

@@ -31,8 +31,7 @@ pub(super) fn render(
         .map(|character| characters::row(settings, snapshot, character, &theme, cx));
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(16.))
         .child(header)
         .children(import_open.then(|| forms::form_body(settings, cx)))
@@ -41,8 +40,7 @@ pub(super) fn render(
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .gap(px(10.))
                 .when(snapshot.companions.is_empty(), |list| {
                     list.child(widgets::card(&theme).child(empty_line(
@@ -70,8 +68,7 @@ pub(super) fn render(
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .gap(px(10.))
                 .when(snapshot.characters.is_empty(), |list| {
                     list.child(widgets::card(&theme).child(empty_line(
@@ -98,10 +95,7 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
     let importing = settings.creating(Form::Package);
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
+        .v_flex()
         .gap(px(12.))
         .child(widgets::chapter_header(
             "コンパニオン",
@@ -110,9 +104,7 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
         ))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(8.))
                 .child(widgets::action_button(
                     "comp-toggle-import",
@@ -183,9 +175,7 @@ fn companion_row(
         .w_full()
         .px(px(16.))
         .py(px(12.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(12.))
         .child(identity(snapshot, companion, active, theme))
@@ -216,14 +206,11 @@ fn identity(
     div()
         .flex_1()
         .min_w_0()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(2.))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(8.))
                 .child(
                     div()
@@ -264,9 +251,7 @@ fn controls(
     let armed = settings.delete_armed.as_deref() == Some(companion.id.as_str());
     div()
         .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .gap(px(8.))
         .child(residency_switch(companion, resident, theme, cx))
         .child(edit_button(companion, editing, cx))
@@ -284,9 +269,7 @@ fn residency_switch(
     let id = companion.id.clone();
     let target = companion.clone();
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .gap(px(6.))
         .child(
             div()

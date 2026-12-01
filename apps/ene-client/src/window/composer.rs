@@ -16,9 +16,7 @@ pub(super) fn render_capsule_dock(window: &Window, cx: &Context<Window>) -> AnyE
         .w_full()
         .flex_shrink_0()
         .relative()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .gap(px(8.))
         .child(capsule(window, &theme, cx))
         .child(menu_orb(window, &theme, cx))
@@ -36,9 +34,7 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
         .border_color(theme.border_float)
         .shadow(theme.float_shadow())
         .px(px(6.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .gap(px(4.))
         .child(
             div().flex_1().min_w_0().pl(px(4.)).child(
@@ -160,7 +156,7 @@ fn hold_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoEl
 fn menu_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let pod = cx.entity();
     let open = window.menu_open;
-    floating_orb_button("pod-menu", Icon::More, open, theme, move |_, cx| {
+    floating_orb_button("pod-menu", Icon::Ellipsis, open, theme, move |_, cx| {
         pod.update(cx, |this, cx| {
             this.menu_open = !open;
             cx.notify();

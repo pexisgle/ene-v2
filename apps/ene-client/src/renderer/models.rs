@@ -150,23 +150,15 @@ impl ModelSources<'_> {
         }
         let name = path.file_name()?;
         let dirs = directories::ProjectDirs::from("", "", "ene")?;
-        let search = [
+        [
             dirs.data_local_dir().join("models"),
             dirs.data_dir().join("models"),
             dirs.cache_dir().join("models"),
             self.assets.to_owned(),
-        ];
-        let legacy = cfg!(windows).then(|| {
-            [
-                dirs.config_dir().with_file_name("models"),
-                dirs.config_local_dir().with_file_name("models"),
-            ]
-        });
-        search
-            .into_iter()
-            .chain(legacy.into_iter().flatten())
-            .map(|directory| directory.join(name))
-            .find(|path| path.is_file())
+        ]
+        .into_iter()
+        .map(|directory| directory.join(name))
+        .find(|path| path.is_file())
     }
 }
 

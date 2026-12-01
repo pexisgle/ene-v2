@@ -9,7 +9,7 @@ use super::*;
 impl Window {
     pub(crate) fn setup_preset(
         &mut self,
-        preset: crate::provider_choices::Preset,
+        preset: ene_rpc::provider_choices::Preset,
         window: &mut GpuiWindow,
         cx: &mut Context<Self>,
     ) {
@@ -170,44 +170,6 @@ impl Window {
             Action::Policy(w::PolicyChange {
                 mutation: mutation(policy.revision),
                 policy: Some(policy).into(),
-                ..Default::default()
-            }),
-            cx,
-        );
-    }
-
-    /// Adds or removes the one-click `work.*` allow rule.
-    pub(crate) fn toggle_work_rule(&mut self, allow: bool, cx: &mut Context<Self>) {
-        if !allow {
-            let digest = self
-                .settings
-                .data
-                .rules
-                .iter()
-                .find(|rule| rule.digest == "op:work.*")
-                .map(|rule| rule.digest.clone());
-            if let Some(id) = digest {
-                self.apply_settings(
-                    Action::DeleteRule(w::DeleteRequest {
-                        mutation: mutation(1),
-                        id,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-            }
-            return;
-        }
-        self.apply_settings(
-            Action::PutRule(w::RuleChange {
-                mutation: mutation(0),
-                rule: Some(w::Rule {
-                    digest: "op:work.*".into(),
-                    operation: "work.*".into(),
-                    allow: true,
-                    ..Default::default()
-                })
-                .into(),
                 ..Default::default()
             }),
             cx,
@@ -427,8 +389,7 @@ impl Render for SettingsWindow {
         self.owner.update(cx, |owner, cx| {
             div()
                 .size_full()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .font_family(font)
                 .bg(theme.bg_surface)
                 .text_color(theme.ink)

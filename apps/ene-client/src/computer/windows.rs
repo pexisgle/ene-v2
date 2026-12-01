@@ -48,25 +48,11 @@ pub(super) fn send(
                 Click::Double => Button::Double,
             },
         },
-        Input::Scroll { steps, .. } => {
-            ensure!(
-                *steps != 0 && (-12..=12).contains(steps),
-                "invalid scroll distance"
-            );
-            Native::Scroll {
-                point: point()?,
-                steps: *steps,
-            }
-        }
-        Input::TypeText { text, .. } => {
-            ensure!(
-                !text.is_empty()
-                    && text.encode_utf16().count() <= 512
-                    && !text.chars().any(char::is_control),
-                "enter at most 512 units of plain text"
-            );
-            Native::Text(text)
-        }
+        Input::Scroll { steps, .. } => Native::Scroll {
+            point: point()?,
+            steps: *steps,
+        },
+        Input::TypeText { text, .. } => Native::Text(text),
         Input::Key { key, .. } => Native::Key(Key::parse(key).context("unsupported key")?),
         Input::Screenshot => anyhow::bail!("screenshot is not an input action"),
     };

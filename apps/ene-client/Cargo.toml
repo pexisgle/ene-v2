@@ -13,7 +13,7 @@ base64.workspace = true
 cap-std.workspace = true
 cap-fs-ext.workspace = true
 cap-tempfile = "4.0.3"
-globset = "0.4"
+globset.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 regex = "1"
@@ -41,7 +41,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
 tempfile.workspace = true
-tokio-util = { workspace = true, features = ["codec", "rt"] }
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true

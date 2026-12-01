@@ -222,11 +222,11 @@ impl Bridge {
     ) -> Option<Request> {
         match event {
             FrameOutput::Ready => {}
-            FrameOutput::Reply { id, result } => {
+            FrameOutput::Reply { id, accepted } => {
                 if let Some(reply) = replies.remove(&id) {
-                    let _closed = reply.send(result.is_ok());
+                    let _closed = reply.send(accepted);
                 }
-                if result.is_err() {
+                if !accepted {
                     return self.behavior.rejected(id);
                 }
             }

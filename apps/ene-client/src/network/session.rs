@@ -2,6 +2,8 @@
 //! loop that turns the host's event and device streams into updates.
 
 use super::*;
+use std::num::NonZeroU64;
+
 type ScreenState = std::sync::Arc<tokio::sync::Mutex<Option<crate::computer::Frame>>>;
 
 pub(super) struct Session<'a> {
@@ -12,7 +14,7 @@ pub(super) struct Session<'a> {
     pub(super) speaking: watch::Sender<bool>,
     pub(super) eye_enabled: watch::Sender<bool>,
     pub(super) plugins_changed: watch::Sender<std::sync::Arc<[crate::plugins::ClientPlugin]>>,
-    pub(super) frames: HashMap<SubscriptionId, ScreenState>,
+    pub(super) frames: HashMap<NonZeroU64, ScreenState>,
     pub(super) scope: CancellationToken,
     portal_slot: std::sync::Arc<tokio::sync::Semaphore>,
     pub(super) workers: tokio::task::JoinSet<()>,
@@ -198,7 +200,7 @@ impl Network {
             return Ok(());
         };
         let command = claimed.into_owned();
-        let Some(subscription) = SubscriptionId::from_generation(generation) else {
+        let Some(subscription) = NonZeroU64::new(generation) else {
             return Ok(());
         };
         let is_input = command.capability == "desktop.input";
@@ -366,15 +368,14 @@ async fn renderer_changed(status: &mut Option<watch::Receiver<crate::renderer::S
 
 /// Drops the frames of subscriptions that are no longer active on this device.
 fn prune_frames(
-    frames: &mut HashMap<SubscriptionId, ScreenState>,
+    frames: &mut HashMap<NonZeroU64, ScreenState>,
     activated: &watch::Sender<Vec<w::Activation>>,
     device: &str,
 ) {
     let activated = activated.borrow();
     frames.retain(|subscription, _| {
         activated.iter().any(|active| {
-            SubscriptionId::from_generation(active.generation) == Some(*subscription)
-                && active.device_id == device
+            NonZeroU64::new(active.generation) == Some(*subscription) && active.device_id == device
         })
     });
 }

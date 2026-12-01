@@ -29,21 +29,6 @@ fn voice_fixture_router() -> axum::Router {
 /// Publishes the voice fixture, gives the character its fixture voice, and selects
 /// the synthesis and transcription models.
 async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> {
-    let connection = actor
-        .put_connection(w::ConnectionChange {
-            mutation: mutation("voice-provider", 0),
-            connection: Some(w::Connection {
-                name: "voice fixture".into(),
-                endpoint,
-                enabled: true,
-                kind: w::ProviderKind::OpenaiCompatible.into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        })
-        .await?;
-    let mut companion = actor.companion("ene").await?;
     let mut character = actor.snapshot().await?.characters.remove(0);
     character.voice = "fixture-voice".into();
     actor
@@ -53,25 +38,13 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
             ..Default::default()
         })
         .await?;
-    companion.models.extend(
-        [
-            w::model_selection::Role::Synthesis,
-            w::model_selection::Role::Transcription,
-        ]
-        .map(|role| w::ModelSelection {
-            role: role.into(),
-            connection_id: connection.id.clone(),
-            model: "fixture".into(),
-            ..Default::default()
-        }),
-    );
-    actor
-        .put_companion(w::CompanionChange {
-            mutation: mutation("voice-companion", companion.revision),
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    seed_models(
+        actor,
+        endpoint,
+        &[Role::Synthesis, Role::Transcription],
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -189,40 +162,15 @@ async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device()
     Ok(())
 }
 
-fn synthesis_model(connection_id: String) -> w::ModelSelection {
-    w::ModelSelection {
-        role: w::model_selection::Role::Synthesis.into(),
-        connection_id,
-        model: "fixture".into(),
-        ..Default::default()
-    }
-}
-
 /// Publishes the unreachable synthesis fixture and gives both companions a voice.
 async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
-    let connection = actor
-        .put_connection(w::ConnectionChange {
-            mutation: mutation("floor-provider", 0),
-            connection: Some(w::Connection {
-                name: "floor fixture".into(),
-                endpoint: "http://127.0.0.1:9/v1".into(),
-                enabled: true,
-                kind: w::ProviderKind::OpenaiCompatible.into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        })
-        .await?;
-    let mut first = actor.companion("ene").await?;
-    first.models.push(synthesis_model(connection.id.clone()));
-    actor
-        .put_companion(w::CompanionChange {
-            mutation: mutation("floor-first", first.revision),
-            companion: Some(first).into(),
-            ..Default::default()
-        })
-        .await?;
+    let first = seed_models(
+        actor,
+        "http://127.0.0.1:9/v1".into(),
+        &[Role::Synthesis],
+        None,
+    )
+    .await?;
     actor
         .put_companion(w::CompanionChange {
             mutation: mutation("floor-second", 0),
@@ -230,7 +178,7 @@ async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
                 id: "ken".into(),
                 character_id: "ene".into(),
                 name: "ケン".into(),
-                models: vec![synthesis_model(connection.id)],
+                models: first.models,
                 ..Default::default()
             })
             .into(),

@@ -17,8 +17,7 @@ pub(super) fn plugins_and_danger(
     let add_client = settings.creating(Form::ClientPlugin);
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(widgets::section_heading(
             "プラグイン管理",
@@ -100,17 +99,14 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                 .border_color(theme.border)
                 .px(px(16.))
                 .py(px(12.))
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(10.))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
+                        .v_flex()
                         .gap(px(2.))
                         .child(
                             div()
@@ -142,9 +138,7 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                 .child(
                     div()
                         .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .h_flex()
                         .gap(px(8.))
                         .child(crate::ui::widgets::toggle_switch(
                             format!("plugin-toggle-{id}"),
@@ -199,15 +193,12 @@ fn client_plugins_header(
         .border_color(theme.border)
         .px(px(16.))
         .py(px(12.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(10.))
         .child(
             div()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .child(
                     div()
                         .text_sm()
@@ -258,9 +249,7 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                 .border_color(theme.border)
                 .px(px(16.))
                 .py(px(8.))
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(
@@ -304,15 +293,12 @@ fn danger_card(managed: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement
         .border_color(theme.danger)
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(10.))
         .child(
             div()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .child(
                     div()
                         .text_sm()

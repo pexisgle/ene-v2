@@ -1,33 +1,25 @@
 use super::{Material, Mesh, Pose, Rig, Transform};
 use anyhow::{Result, ensure};
-use glam::{EulerRot, Mat3, Quat, Vec3, Vec4};
+use glam::{EulerRot, Mat3, Quat, Vec4};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct Definitions {
-    #[serde(default)]
     preset: BTreeMap<String, Expression>,
-    #[serde(default)]
     custom: BTreeMap<String, Expression>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct Expression {
-    #[serde(default)]
     is_binary: bool,
-    #[serde(default)]
     override_mouth: Override,
-    #[serde(default)]
     override_blink: Override,
-    #[serde(default)]
     override_look_at: Override,
-    #[serde(default)]
     morph_target_binds: Vec<MorphBind>,
-    #[serde(default)]
     material_color_binds: Vec<ColorBind>,
-    #[serde(default)]
     texture_transform_binds: Vec<UvBind>,
 }
 
@@ -309,26 +301,22 @@ impl Expression {
             let base = &model.materials[bind.material];
             let material = &mut face.materials[bind.material];
             let target = Vec4::from_array(bind.target_value);
-            if matches!(bind.property, ColorProperty::Color) {
-                material.base += (target - base.base) * weight;
-                continue;
-            }
             let (current, original) = match bind.property {
                 ColorProperty::EmissionColor => (&mut material.emission, base.emission),
                 ColorProperty::ShadeColor => (&mut material.shade, base.shade),
                 ColorProperty::MatcapColor => (&mut material.matcap, base.matcap),
                 ColorProperty::RimColor => (&mut material.rim, base.rim),
                 ColorProperty::OutlineColor => (&mut material.outline, base.outline),
-                ColorProperty::Color => continue,
+                ColorProperty::Color => {
+                    material.base += (target - base.base) * weight;
+                    continue;
+                }
             };
             *current += (target.truncate() - original) * weight;
         }
         for bind in &self.texture_transform_binds {
-            let target = Mat3::from_cols(
-                Vec3::X * bind.scale[0],
-                Vec3::Y * bind.scale[1],
-                Vec3::new(bind.offset[0], bind.offset[1], 1.),
-            );
+            let target =
+                Mat3::from_scale_angle_translation(bind.scale.into(), 0., bind.offset.into());
             let material = &mut face.materials[bind.material];
             let base = &model.materials[bind.material];
             for (slot, original) in material.slots.iter_mut().zip(base.slots) {

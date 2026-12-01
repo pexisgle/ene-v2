@@ -10,7 +10,6 @@ mod network;
 mod observe_linux;
 mod onboarding;
 mod plugins;
-mod provider_choices;
 mod renderer;
 mod renderer_behavior;
 mod settings;

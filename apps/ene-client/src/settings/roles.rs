@@ -17,13 +17,13 @@ pub(super) const ROLES: &[(Role, &str)] = &[
 /// The icon the assignment table shows beside each role.
 pub(super) const fn role_icon(role: Role) -> Icon {
     match role {
-        Role::Dialogue => Icon::ChatBubble,
-        Role::Work => Icon::Sliders,
+        Role::Dialogue => Icon::MessageCircle,
+        Role::Work => Icon::SlidersVertical,
         Role::Perception => Icon::Eye,
-        Role::Reflection => Icon::UserBook,
+        Role::Reflection => Icon::BookUser,
         Role::Policy => Icon::Shield,
         Role::Embedding => Icon::Search,
-        Role::Synthesis => Icon::Volume,
+        Role::Synthesis => Icon::Volume2,
         Role::Transcription => Icon::Mic,
         Role::Unspecified => Icon::Plug,
     }

@@ -16,11 +16,10 @@ pub fn decode(pcm: &[u8]) -> Vec<f32> {
 
 /// Converts normalized samples into little-endian 16-bit PCM.
 pub fn encode(samples: &[f32]) -> Vec<u8> {
-    let mut pcm = Vec::with_capacity(samples.len() * SAMPLE_BYTES);
-    for &sample in samples {
-        pcm.extend_from_slice(&to_i16(sample).to_le_bytes());
-    }
-    pcm
+    samples
+        .iter()
+        .flat_map(|&sample| to_i16(sample).to_le_bytes())
+        .collect()
 }
 
 /// Clamps one sample into the 16-bit range, mapping NaN to silence.

@@ -4,12 +4,12 @@
 //! `private-fs`; the host only supplies the paths and token.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use io_lifetimes::AsFilelike;
-use private_fs::{Durability, FileAccess, FileCreation, OpenOptions, PrivateDir, PrivateFile};
-#[cfg(test)]
-use std::path::PathBuf;
+use private_fs::{
+    Durability, FileAccess, FileCreation, OpenOptions, PrivateDir, PrivateFile, Publication,
+};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -18,10 +18,7 @@ use anyhow::Result;
 pub(super) struct Access {
     _locks: [PrivateFile; 2],
     directory: PrivateDir,
-    /// The discovery file the tests read back; production code reaches the
-    /// same path through `directory` and `publish`.
-    #[cfg(test)]
-    pub connection: PathBuf,
+    pub(super) receipt_key: [u8; 32],
 }
 
 impl Access {
@@ -35,23 +32,47 @@ impl Access {
         let directory = PrivateDir::ensure(runtime)?;
         let options = OpenOptions {
             access: FileAccess::ReadWrite,
-            creation: FileCreation::OpenOrCreate,
             ..Default::default()
         };
-        let locks = [
-            state.open_file_with("host.lock", options)?,
-            directory.open_file_with("host.lock", options)?,
+        let mut receipt_key = [0; 32];
+        let state_lock = match state.open_file_with("host.lock", options) {
+            Err(private_fs::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+                let mut lock = state.atomic_with_policy(
+                    "host.lock",
+                    Durability::Full,
+                    Publication::CreateNew,
+                )?;
+                getrandom::fill(&mut receipt_key)?;
+                lock.write_all(&receipt_key)?;
+                lock.commit()?;
+                state.open_file_with("host.lock", options)?
+            }
+            result => result?,
+        };
+        let mut locks = [
+            state_lock,
+            directory.open_file_with(
+                "host.lock",
+                OpenOptions {
+                    creation: FileCreation::OpenOrCreate,
+                    ..options
+                },
+            )?,
         ];
         for lock in &locks {
             lock.as_filelike_view::<File>()
                 .try_lock()
                 .map_err(|_| io::Error::other("state or runtime directory already in use"))?;
         }
+        anyhow::ensure!(
+            locks[0].as_filelike_view::<File>().metadata()?.len() == 32,
+            "invalid credential receipt key"
+        );
+        locks[0].read_exact(&mut receipt_key)?;
         Ok(Self {
             _locks: locks,
             directory,
-            #[cfg(test)]
-            connection: runtime.join("connection.json"),
+            receipt_key,
         })
     }
 
@@ -86,25 +107,30 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let state = root.join("state");
         let runtime = root.join("runtime");
+        let connection = runtime.join("connection.json");
         let first = Access::acquire(&state, &runtime).unwrap();
+        let receipt_key = first.receipt_key;
         let first_token = first.publish("http://127.0.0.1:1234/rpc").unwrap();
-        private_fs::verify(&File::open(&first.connection).unwrap()).unwrap();
+        private_fs::verify(&File::open(&connection).unwrap()).unwrap();
         let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&first.connection).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&connection).unwrap()).unwrap();
         assert_eq!(value["token"], first_token);
         first.publish("http://127.0.0.1:4321/rpc").unwrap();
         let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&first.connection).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&connection).unwrap()).unwrap();
         assert_eq!(value["endpoint"], "http://127.0.0.1:4321/rpc");
         assert!(Access::acquire(&state, &root.join("other-runtime")).is_err());
         assert!(Access::acquire(&root.join("other-state"), &runtime).is_err());
-        let connection = first.connection.clone();
         drop(first);
         assert!(!connection.exists());
         let second = Access::acquire(&state, &runtime).unwrap();
+        assert_eq!(second.receipt_key, receipt_key);
         assert_ne!(
             first_token,
             second.publish("http://127.0.0.1:1234/rpc").unwrap()
         );
+        drop(second);
+        fs::write(state.join("host.lock"), []).unwrap();
+        assert!(Access::acquire(&state, &runtime).is_err());
     }
 }

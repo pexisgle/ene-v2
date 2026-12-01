@@ -8,7 +8,7 @@ use crate::{
     actor::{Actor, Host, id},
     chat::Dialogue,
     error::{conflict, denied, invalid, missing},
-    model::{Models, truncate},
+    model::Models,
     store,
 };
 use anyhow::Result;
@@ -63,7 +63,6 @@ impl Authorization {
 }
 
 struct AssessmentInput {
-    stage: Gate,
     models: Models,
     policy: w::Policy,
     rules: Vec<w::Rule>,
@@ -86,13 +85,11 @@ impl Host {
                 Box::pin(async move { gate_input(actor, &companion, &run, &candidate).await })
             })
             .await?;
-        let judged = if input.stage == Gate::Assess {
-            if let Some((selection, connection)) = input.assessment {
-                let data = assessment_payload(&action, operation, &input.policy, &input.rules)?;
-                assess(&input.models, selection, connection, operation, &data).await?
-            } else {
-                false
-            }
+        let judged = if let Some((selection, connection)) = input.assessment
+            && let Some(data) =
+                assessment_payload(&action, &operation.brief, &input.policy, &input.rules)?
+        {
+            assess(&input.models, selection, connection, operation, &data).await?
         } else {
             false
         };
@@ -152,14 +149,13 @@ async fn gate_input(
     let (policy, rules) =
         crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
     let stage = evaluate(action, &policy, &rules)?;
-    let assessment = if stage == Gate::Assess {
+    let assessment = if matches!(stage, Gate::Assess { .. }) {
         let companion = actor.companion(companion).await?;
         actor.selection(&companion, Role::Policy).await.ok()
     } else {
         None
     };
     Ok(AssessmentInput {
-        stage,
         models: actor.models.clone(),
         policy,
         rules,
@@ -168,33 +164,24 @@ async fn gate_input(
     })
 }
 
-fn map_rule(rule: &w::Rule) -> Rule {
-    let optional = |value: &str| {
-        let value = value.trim();
-        (!value.is_empty()).then(|| value.to_owned())
-    };
-    let mode = rule_effect(rule);
-    Rule {
-        digest: rule.digest.clone(),
-        operation: optional(&rule.operation),
-        receiver: optional(&rule.receiver),
-        effect: parse_effect(&rule.effect),
-        pattern: optional(&rule.pattern),
-        mode,
-        allow: mode != RuleEffect::Deny,
-    }
+fn map_rule(rule: &w::Rule) -> Result<Rule<'_>> {
+    Ok(Rule {
+        digest: &rule.digest,
+        operation: &rule.operation,
+        receiver: &rule.receiver,
+        effect: parse_effect(&rule.effect)?,
+        pattern: &rule.pattern,
+        mode: rule_effect(rule),
+    })
 }
 
-pub(crate) fn parse_effect(name: &str) -> Option<Effect> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "read" => Some(Effect::Read),
-        "write" => Some(Effect::Write),
-        "execute" => Some(Effect::Execute),
-        "send" => Some(Effect::Send),
-        "delete" => Some(Effect::Delete),
-        "payment" => Some(Effect::Payment),
-        "system" => Some(Effect::System),
-        _ => None,
+pub(crate) fn parse_effect(name: &str) -> Result<Option<Effect>> {
+    if name.is_empty() {
+        Ok(None)
+    } else {
+        name.parse()
+            .map(Some)
+            .map_err(|_| invalid("valid rule effect required"))
     }
 }
 
@@ -230,22 +217,22 @@ pub(crate) async fn approval_stage(
             store::audit(&mut db, name, "allowed", "mechanical").await?;
             Ok((None, revision))
         }
-        Gate::Assess if assessed && previous == revision => {
+        Gate::Assess { .. } if assessed && previous == revision => {
             store::audit(&mut db, name, "allowed", "assessment").await?;
             Ok((None, revision))
         }
-        Gate::Card | Gate::Assess => {
+        Gate::Card { standing_allowed } | Gate::Assess { standing_allowed } => {
             let card = w::Approval {
                 id: id(),
                 companion_id: companion,
                 run_id: run,
                 operation: name.clone(),
                 receiver: action.target().receiver.clone(),
-                effect: effect_name(action.target().effect).into(),
+                effect: action.target().effect.to_string(),
                 arguments_json: serde_json::to_string(action.arguments())?,
                 digest,
-                card_only: stage == Gate::Card,
-                standing_allowed: !requires_card(&policy, name, &rules, &action)?,
+                card_only: matches!(stage, Gate::Card { .. }),
+                standing_allowed,
                 device_id: action
                     .target()
                     .device
@@ -307,9 +294,8 @@ async fn answer_from(
         .verify(&request.digest)
         .map_err(|_| conflict("approval digest changed"))?;
     let (policy, rules) = crate::configuration::policy_rules(&mut tx).await?;
-    if actor.authorization_revision != pending.revision
-        || evaluate(&pending.action, &policy, &rules)? == Gate::Deny
-    {
+    let stage = evaluate(&pending.action, &policy, &rules)?;
+    if actor.authorization_revision != pending.revision || stage == Gate::Deny {
         return Err(conflict("policy changed while approval was pending"));
     }
     let choice = request
@@ -317,27 +303,28 @@ async fn answer_from(
         .as_known()
         .filter(|choice| *choice != Choice::Unspecified)
         .ok_or_else(|| invalid("approval choice required"))?;
-    if choice == Choice::AlwaysAllow
-        && requires_card(&policy, &pending.card.operation, &rules, &pending.action)?
-    {
-        return Err(denied("this operation requires confirmation every time"));
+    if choice == Choice::AlwaysAllow && !pending.card.standing_allowed {
+        return Err(denied(
+            "the current policy does not permit a standing allow rule",
+        ));
     }
     let allow = choice != Choice::Deny;
     let mut rule_added = false;
     if choice == Choice::AlwaysAllow {
-        let rule = w::Rule {
+        let mut rule = w::Rule {
             digest: pending.action.rule_digest()?,
             operation: pending.card.operation.clone(),
             receiver: pending.card.receiver.clone(),
             effect: pending.card.effect.clone(),
-            allow: true,
+            effect_mode: w::RuleEffect::Allow.into(),
             ..Default::default()
         };
-        if store::get::<w::Rule>(&mut tx, "rule", &rule.digest)
+        rule.id = crate::configuration::rule_id(&rule)?;
+        if store::get::<w::Rule>(&mut tx, "rule", &rule.id)
             .await?
             .is_none()
         {
-            store::put(&mut tx, "rule", &rule.digest, 0, &rule).await?;
+            store::put_setting(&mut tx, 0, &mut rule).await?;
             rule_added = true;
         }
     }
@@ -402,7 +389,7 @@ impl Pending {
 }
 
 pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -> Result<Gate> {
-    let rules = rules.iter().map(map_rule).collect::<Vec<_>>();
+    let rules = rules.iter().map(map_rule).collect::<Result<Vec<_>>>()?;
     let mode = if policy.full_access {
         Mode::FullAccess
     } else {
@@ -414,32 +401,6 @@ pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -
             .iter()
             .any(|name| name == &action.target().operation);
     gate(action, &rules, mode, always)
-}
-
-fn requires_card(
-    policy: &w::Policy,
-    name: &str,
-    rules: &[w::Rule],
-    action: &Action,
-) -> Result<bool> {
-    Ok(action.requires_confirmation()
-        || policy.always_confirm.iter().any(|rule| rule == name)
-        || ene_core::policy::has_confirmation_rule(
-            action,
-            &rules.iter().map(map_rule).collect::<Vec<_>>(),
-        )?)
-}
-
-fn effect_name(effect: Effect) -> &'static str {
-    match effect {
-        Effect::Read => "read",
-        Effect::Write => "write",
-        Effect::Execute => "execute",
-        Effect::Send => "send",
-        Effect::Delete => "delete",
-        Effect::Payment => "payment",
-        Effect::System => "system",
-    }
 }
 
 #[cfg(test)]
@@ -468,11 +429,9 @@ mod tests {
         mode: w::RuleEffect,
     ) -> w::Rule {
         w::Rule {
-            digest: format!("op:{operation}"),
             operation: operation.into(),
             receiver: receiver.into(),
             effect: effect.into(),
-            allow: true,
             pattern: pattern.into(),
             effect_mode: mode.into(),
             ..Default::default()
@@ -484,27 +443,23 @@ mod tests {
         let rule = saved_rule(
             "work.*",
             "workspace/local",
-            "Read",
+            "read",
             "src/*.rs",
             w::RuleEffect::RULE_EFFECT_CONFIRM,
         );
-        let mapped = map_rule(&rule);
-        assert_eq!(mapped.digest, "op:work.*");
-        assert_eq!(mapped.operation.as_deref(), Some("work.*"));
-        assert_eq!(mapped.receiver.as_deref(), Some("workspace/local"));
-        // Effect names normalise, so a UI spelling cannot silently widen a rule.
+        let mapped = map_rule(&rule)?;
+        assert_eq!(mapped.operation, "work.*");
+        assert_eq!(mapped.receiver, "workspace/local");
         assert_eq!(mapped.effect, Some(Effect::Read));
-        assert_eq!(mapped.pattern.as_deref(), Some("src/*.rs"));
-        assert!(mapped.allow);
-        assert_eq!(mapped.effective_mode(), RuleEffect::Confirm);
-
-        let legacy = w::Rule {
-            digest: "op:work.*".into(),
-            operation: "work.*".into(),
-            allow: false,
-            ..Default::default()
-        };
-        assert_eq!(map_rule(&legacy).effective_mode(), RuleEffect::Deny);
+        assert_eq!(mapped.pattern, "src/*.rs");
+        assert_eq!(mapped.mode, RuleEffect::Confirm);
+        for mode in [0, 99] {
+            let unknown = w::Rule {
+                effect_mode: mode.into(),
+                ..rule.clone()
+            };
+            assert_eq!(map_rule(&unknown)?.mode, RuleEffect::Deny);
+        }
         Ok(())
     }
 
@@ -522,8 +477,18 @@ mod tests {
             w::RuleEffect::RULE_EFFECT_ALLOW,
         )];
         assert_eq!(evaluate(&read, &policy, &rules)?, Gate::Allow);
-        assert_eq!(evaluate(&write, &policy, &rules)?, Gate::Assess);
-        assert_eq!(evaluate(&exec, &policy, &rules)?, Gate::Card);
+        assert_eq!(
+            evaluate(&write, &policy, &rules)?,
+            Gate::Assess {
+                standing_allowed: true
+            }
+        );
+        assert_eq!(
+            evaluate(&exec, &policy, &rules)?,
+            Gate::Card {
+                standing_allowed: true
+            }
+        );
         // The same rule without an effect keeps covering every permission class.
         let open = vec![saved_rule(
             "work.*",
@@ -549,7 +514,12 @@ mod tests {
             w::RuleEffect::RULE_EFFECT_ALLOW,
         )];
         assert_eq!(evaluate(&source, &policy, &rules)?, Gate::Allow);
-        assert_eq!(evaluate(&notes, &policy, &rules)?, Gate::Assess);
+        assert_eq!(
+            evaluate(&notes, &policy, &rules)?,
+            Gate::Assess {
+                standing_allowed: true
+            }
+        );
 
         for operation in [
             "body.motion",
@@ -570,12 +540,21 @@ mod tests {
             assert_eq!(evaluate(&action, &policy, &[])?, Gate::Allow, "{operation}");
             for (mode, expected) in [
                 (w::RuleEffect::RULE_EFFECT_ALLOW, Gate::Allow),
-                (w::RuleEffect::RULE_EFFECT_ASK_LLM, Gate::Assess),
-                (w::RuleEffect::RULE_EFFECT_CONFIRM, Gate::Card),
+                (
+                    w::RuleEffect::RULE_EFFECT_ASK_LLM,
+                    Gate::Assess {
+                        standing_allowed: false,
+                    },
+                ),
+                (
+                    w::RuleEffect::RULE_EFFECT_CONFIRM,
+                    Gate::Card {
+                        standing_allowed: false,
+                    },
+                ),
                 (w::RuleEffect::RULE_EFFECT_DENY, Gate::Deny),
             ] {
-                let mut rule = saved_rule(operation, "body/ene", "read", "", mode);
-                rule.allow = mode == w::RuleEffect::RULE_EFFECT_DENY;
+                let rule = saved_rule(operation, "body/ene", "read", "", mode);
                 assert_eq!(evaluate(&action, &policy, &[rule])?, expected);
             }
         }

@@ -36,11 +36,11 @@ const KINDS: [(w::ProviderKind, &str); 7] = [
 ];
 
 /// The preset groups, each with the role it serves.
-const GROUPS: [(&str, &[crate::provider_choices::Preset]); 4] = [
-    ("対話・作業", crate::provider_choices::CHAT),
-    ("音声合成（TTS）", crate::provider_choices::TTS),
-    ("音声認識（STT）", crate::provider_choices::STT),
-    ("埋め込み", crate::provider_choices::EMBEDDING),
+const GROUPS: [(&str, &[ene_rpc::provider_choices::Preset]); 4] = [
+    ("対話・作業", ene_rpc::provider_choices::CHAT),
+    ("音声合成（TTS）", ene_rpc::provider_choices::TTS),
+    ("音声認識（STT）", ene_rpc::provider_choices::STT),
+    ("埋め込み", ene_rpc::provider_choices::EMBEDDING),
 ];
 
 /// The provider editor's field specs, in the order `save` reads them.
@@ -129,8 +129,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let agent_platform = schema_options::is_agent_platform(&adapter(settings, cx));
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(
             div()
@@ -188,9 +187,7 @@ fn visible_fields(settings: &Settings, cx: &App) -> Vec<usize> {
 fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(
@@ -216,9 +213,9 @@ fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
 /// The categorized preset pills, one labeled row per role.
 fn preset_groups(settings: &Settings, cx: &Context<Window>) -> Vec<AnyElement> {
     let theme = Theme::strawberry_milk();
-    let groups: &[(&str, &[crate::provider_choices::Preset])] =
+    let groups: &[(&str, &[ene_rpc::provider_choices::Preset])] =
         if settings.provider == w::ProviderKind::Search {
-            &[("Web 検索", crate::provider_choices::SEARCH)]
+            &[("Web 検索", ene_rpc::provider_choices::SEARCH)]
         } else {
             &GROUPS
         };
@@ -228,8 +225,7 @@ fn preset_groups(settings: &Settings, cx: &Context<Window>) -> Vec<AnyElement> {
             let buttons = presets.iter().map(|preset| preset_button(*preset, cx));
             div()
                 .w_full()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .gap(px(4.))
                 .child(
                     div()
@@ -252,7 +248,7 @@ fn preset_groups(settings: &Settings, cx: &Context<Window>) -> Vec<AnyElement> {
         .collect()
 }
 
-fn preset_button(preset: crate::provider_choices::Preset, cx: &Context<Window>) -> AnyElement {
+fn preset_button(preset: ene_rpc::provider_choices::Preset, cx: &Context<Window>) -> AnyElement {
     widgets::action_button(
         format!("preset-{}", preset.label),
         preset.label,
@@ -286,15 +282,12 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
     let has_connection = !id.is_empty();
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(
@@ -318,16 +311,14 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(widgets::action_button(
                     "mcp-fetch-tools",
                     "MCP ツールを取得",
                     ButtonStyle::new(Tone::Ghost)
-                        .icon(Icon::Refresh)
+                        .icon(Icon::RefreshCw)
                         .enabled(has_connection),
                     cx,
                     move |window, _, cx| {
@@ -393,8 +384,7 @@ fn tool_chips(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEl
     });
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .child(
             div()

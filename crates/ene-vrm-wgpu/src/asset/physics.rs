@@ -1,8 +1,9 @@
 use super::{Rig, Transform, extension, version};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
+use petgraph::{algo::toposort, graphmap::DiGraphMap};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub(crate) struct Constraints(Vec<Constraint>);
 
@@ -43,9 +44,17 @@ struct Constraint {
     rule: Rule,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TransformNode {
+    Local(usize),
+    World(usize),
+}
+
 impl Constraints {
     pub(super) fn read(doc: &gltf::Document, rig: &Rig) -> Result<Self> {
-        let mut constraints = Vec::new();
+        use TransformNode::{Local, World};
+        let mut constraints = HashMap::new();
+        let mut dependencies = DiGraphMap::<TransformNode, ()>::new();
         for node in doc.nodes() {
             let Some(data) = node.extension_value("VRMC_node_constraint") else {
                 continue;
@@ -76,41 +85,41 @@ impl Constraints {
                     && (0. ..=1.).contains(&weight),
                 "invalid VRM node constraint"
             );
-            constraints.push(Constraint {
-                target,
-                source: input.source,
-                weight,
-                rule,
-            });
+            if matches!(rule, Rule::Aim(_)) {
+                dependencies.add_edge(World(input.source), Local(target), ());
+                if let Some(parent) = rig.parent[target] {
+                    dependencies.add_edge(World(parent), Local(target), ());
+                }
+            } else {
+                dependencies.add_edge(Local(input.source), Local(target), ());
+            }
+            constraints.insert(
+                Local(target),
+                Constraint {
+                    target,
+                    source: input.source,
+                    weight,
+                    rule,
+                },
+            );
         }
-        let mut ordered = Vec::with_capacity(constraints.len());
-        let mut pending: HashSet<_> = constraints.iter().map(|rule| rule.target).collect();
-        while !constraints.is_empty() {
-            let index = constraints
-                .iter()
-                .position(|rule| {
-                    let pending_ancestor = |mut node| {
-                        while let Some(index) = node {
-                            if pending.contains(&index) && index != rule.target {
-                                return true;
-                            }
-                            node = rig.parent[index];
-                        }
-                        false
-                    };
-                    if matches!(rule.rule, Rule::Aim(_)) {
-                        !pending_ancestor(Some(rule.source))
-                            && !pending_ancestor(rig.parent[rule.target])
-                    } else {
-                        !pending.contains(&rule.source)
-                    }
-                })
-                .context("VRM node constraints contain a cycle")?;
-            let rule = constraints.remove(index);
-            pending.remove(&rule.target);
-            ordered.push(rule);
+        if constraints.values().any(|c| matches!(c.rule, Rule::Aim(_))) {
+            // Share each parent transform between all aims that read its descendants.
+            for (node, &parent) in rig.parent.iter().enumerate() {
+                dependencies.add_edge(Local(node), World(node), ());
+                if let Some(parent) = parent {
+                    dependencies.add_edge(World(parent), World(node), ());
+                }
+            }
         }
-        Ok(Self(ordered))
+        let order = toposort(&dependencies, None)
+            .map_err(|_| anyhow::anyhow!("VRM node constraints contain a cycle"))?;
+        Ok(Self(
+            order
+                .into_iter()
+                .filter_map(|node| constraints.remove(&node))
+                .collect(),
+        ))
     }
 
     pub fn apply(&self, rig: &Rig, local: &mut [Transform]) {
@@ -344,15 +353,8 @@ impl Springs {
             let Some(next) = iter.peek() else {
                 break;
             };
-            let mut parent = rig.parent[next.node];
-            while let Some(index) = parent {
-                if index == props.node {
-                    break;
-                }
-                parent = rig.parent[index];
-            }
             ensure!(
-                parent.is_some(),
+                rig.ancestors(next.node).any(|parent| parent == props.node),
                 "VRM spring joints must follow the node hierarchy"
             );
             let tail = rig.rest[props.node]
@@ -469,12 +471,27 @@ impl Chain {
 }
 
 fn on_sphere(point: Vec3, center: Vec3, radius: f32, fallback: Vec3) -> Vec3 {
-    center + (point - center).try_normalize().unwrap_or(fallback) * radius
+    center + (point - center).normalize_or(fallback) * radius
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aiming_at_a_descendant_would_read_the_constraints_own_output() -> Result<()> {
+        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+            "asset": {"version":"2.0"},
+            "nodes": [{"children":[1], "extensions":{"VRMC_node_constraint":{
+                "specVersion":"1.0", "constraint":{"aim":{"source":1, "aimAxis":"PositiveY"}}
+            }}}, {}]
+        }))?)?;
+        let rig = Rig::read(&doc, Default::default())?;
+        assert!(
+            Constraints::read(&doc, &rig).is_err_and(|error| error.to_string().contains("cycle"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn sphere_and_capsule_default_to_zero_radius() -> Result<()> {

@@ -26,8 +26,11 @@ const DESTRUCTIVE_COMMANDS: &[&str] = &[
     "remove-item -recurse -force c:/windows",
 ];
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, strum::Display, strum::EnumString,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
 pub enum Effect {
     Read,
     Write,
@@ -38,14 +41,15 @@ pub enum Effect {
     System,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+/// Ordered by precedence when several saved rules match.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleEffect {
-    #[default]
     Allow,
-    Deny,
-    Confirm,
     AskLlm,
+    Confirm,
+    #[default]
+    Deny,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -133,6 +137,17 @@ impl Action {
         );
         Ok(())
     }
+
+    pub fn matching_rules<'a>(
+        &'a self,
+        rules: &'a [Rule<'a>],
+    ) -> Result<impl Iterator<Item = &'a Rule<'a>>> {
+        let scope = self.rule_digest()?;
+        let exact = self.digest()?;
+        Ok(rules
+            .iter()
+            .filter(move |rule| rule.matches(self, &scope, &exact)))
+    }
 }
 
 /// Identifies an approved action or a durable request, independent of JSON key order.
@@ -141,105 +156,32 @@ pub fn fingerprint(value: &impl Serialize) -> Result<String> {
 }
 
 fn identity_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
-    fn needs_exact_numbers(value: &Value) -> bool {
-        match value {
-            Value::Number(n) => n
-                .as_f64()
-                .is_some_and(|n| n.abs() >= 9_007_199_254_740_992.0),
-            Value::Object(map) => map.values().any(needs_exact_numbers),
-            Value::Array(items) => items.iter().any(needs_exact_numbers),
-            _ => false,
-        }
-    }
     let mut value = serde_json::to_value(value)?;
-    if !needs_exact_numbers(&value) {
-        return Ok(serde_json_canonicalizer::to_vec(&value)?);
-    }
-    // JCS rounds integers outside the interoperable range to binary64. Keep
-    // their exact JSON representation and distinguish it from old receipts.
     value.sort_all_objects();
-    let mut bytes = b"\0ene-exact-json-v1\0".to_vec();
-    serde_json::to_writer(&mut bytes, &value)?;
-    Ok(bytes)
+    Ok(serde_json::to_vec(&value)?)
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Rule {
-    pub digest: String,
-    #[serde(default)]
-    pub operation: Option<String>,
-    /// Exact receiver the rule was saved for; empty matches every receiver.
-    #[serde(default)]
-    pub receiver: Option<String>,
-    /// Permission class the rule was saved for; `None` matches every effect.
-    #[serde(default)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Rule<'a> {
+    pub digest: &'a str,
+    pub operation: &'a str,
+    pub receiver: &'a str,
     pub effect: Option<Effect>,
-    /// Typed glob matched against the extracted path, command, URL or host.
-    #[serde(default)]
-    pub pattern: Option<String>,
-    /// What the rule decides when it matches.
-    #[serde(default)]
+    pub pattern: &'a str,
     pub mode: RuleEffect,
-    /// Legacy boolean form of [`Self::mode`], kept so saved rows stay readable.
-    pub allow: bool,
 }
 
-impl Rule {
-    /// The decision this rule renders once the legacy `allow` flag is folded in.
-    pub const fn effective_mode(&self) -> RuleEffect {
-        if self.allow {
-            self.mode
-        } else {
-            RuleEffect::Deny
-        }
-    }
-
+impl Rule<'_> {
     fn matches(&self, action: &Action, scope_digest: &str, exact_digest: &str) -> bool {
-        if self
-            .effect
-            .is_some_and(|effect| effect != action.target.effect)
-        {
-            return false;
-        }
-        let receiver = self.receiver.as_deref().map(str::trim);
-        if let Some(receiver) = receiver.filter(|receiver| !receiver.is_empty())
-            && receiver != action.target.receiver
-        {
-            return false;
-        }
-        let pattern = self.pattern.as_deref().map(str::trim);
-        if let Some(pattern) = pattern.filter(|pattern| !pattern.is_empty())
-            && !pattern_matches(pattern, action, self.effective_mode())
-        {
-            return false;
-        }
-        self.digest_matches(action, scope_digest, exact_digest)
-    }
-
-    fn digest_matches(&self, action: &Action, scope_digest: &str, exact_digest: &str) -> bool {
-        // A generated digest may carry `#` qualifiers after the addressable form.
-        let digest = self
-            .digest
-            .split_once('#')
-            .map_or(self.digest.as_str(), |(head, _)| head);
-        if digest == exact_digest || digest == scope_digest {
-            return true;
-        }
-        if let Some(rest) = digest.strip_prefix("op:") {
-            return match rest.split_once('@') {
-                Some((pattern, receiver)) => {
-                    action.target.receiver == receiver
-                        && operation_matches(pattern, &action.target.operation)
-                }
-                None => operation_matches(rest, &action.target.operation),
-            };
-        }
-        if digest.is_empty()
-            && let Some(pattern) = self.operation.as_deref()
-        {
-            return operation_matches(pattern, &action.target.operation);
-        }
-        false
+        operation_matches(self.operation, &action.target.operation)
+            && (self.receiver.is_empty() || self.receiver == action.target.receiver)
+            && self
+                .effect
+                .is_none_or(|effect| effect == action.target.effect)
+            && (self.digest.is_empty()
+                || self.digest == scope_digest
+                || self.digest == exact_digest)
+            && (self.pattern.is_empty() || pattern_matches(self.pattern, action, self.mode))
     }
 }
 
@@ -257,17 +199,9 @@ pub fn operation_matches(pattern: &str, operation: &str) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gate {
     Deny,
-    Card,
-    Assess,
+    Card { standing_allowed: bool },
+    Assess { standing_allowed: bool },
     Allow,
-}
-
-pub fn has_confirmation_rule(action: &Action, rules: &[Rule]) -> Result<bool> {
-    let scope = action.rule_digest()?;
-    let exact = action.digest()?;
-    Ok(rules.iter().any(|rule| {
-        rule.effective_mode() == RuleEffect::Confirm && rule.matches(action, &scope, &exact)
-    }))
 }
 
 pub fn gate(
@@ -276,42 +210,27 @@ pub fn gate(
     mode: Mode,
     require_confirmation: bool,
 ) -> Result<Gate> {
-    let scope_digest = action.rule_digest()?;
-    let exact_digest = action.digest()?;
-    let matching = || {
-        rules
-            .iter()
-            .filter(|rule| rule.matches(action, &scope_digest, &exact_digest))
-    };
-    if hard_denied(action) || matching().any(|rule| rule.effective_mode() == RuleEffect::Deny) {
+    if hard_denied(action) {
         return Ok(Gate::Deny);
     }
-    if mode == Mode::FullAccess {
-        return Ok(Gate::Allow);
-    }
-    if require_confirmation || matching().any(|rule| rule.effective_mode() == RuleEffect::Confirm) {
-        return Ok(Gate::Card);
-    }
-    let mut ask_llm = false;
-    let mut allowed = false;
-    for mode in matching().map(Rule::effective_mode) {
-        match mode {
-            RuleEffect::AskLlm => ask_llm = true,
-            RuleEffect::Allow => allowed = true,
-            RuleEffect::Deny | RuleEffect::Confirm => {}
+    let strongest = action.matching_rules(rules)?.map(|rule| rule.mode).max();
+    let standing_allowed = strongest.is_none();
+    Ok(match strongest {
+        Some(RuleEffect::Deny) => Gate::Deny,
+        _ if mode == Mode::FullAccess => Gate::Allow,
+        Some(RuleEffect::Confirm) => Gate::Card {
+            standing_allowed: false,
+        },
+        _ if require_confirmation => Gate::Card {
+            standing_allowed: false,
+        },
+        Some(RuleEffect::Allow) => Gate::Allow,
+        _ if matches!(action.target.effect, Effect::Delete | Effect::Execute) => {
+            Gate::Card { standing_allowed }
         }
-    }
-    if matches!(action.target.effect, Effect::Delete | Effect::Execute) && (!allowed || ask_llm) {
-        return Ok(Gate::Card);
-    }
-    if !ask_llm && (allowed || default_avatar_gesture(&action.target)) {
-        return Ok(Gate::Allow);
-    }
-    // A screen capture needs explicit consent unless a standing rule allows it.
-    Ok(if action.target.operation == "desktop.input" {
-        Gate::Card
-    } else {
-        Gate::Assess
+        None if default_avatar_gesture(&action.target) => Gate::Allow,
+        _ if action.target.operation == "desktop.input" => Gate::Card { standing_allowed },
+        _ => Gate::Assess { standing_allowed },
     })
 }
 
@@ -361,8 +280,8 @@ fn prohibited_argument(key: &str, value: &Value, effect: Effect) -> bool {
             .any(|value| prohibited_argument(key, value, effect)),
         Value::String(value) => {
             let key = key.to_ascii_lowercase();
-            if matches!(key.as_str(), "url" | "uri" | "endpoint")
-                && Url::parse(value).is_ok_and(|url| !safe_url(&url))
+            if URL_KEYS.contains(&key.as_str())
+                && Url::parse(value).is_ok_and(|url| !ene_domain::safe_http_url(&url))
             {
                 return true;
             }
@@ -414,31 +333,6 @@ pub fn denied_command(command: &str) -> Option<&'static str> {
     None
 }
 
-pub fn safe_url(url: &Url) -> bool {
-    matches!(url.scheme(), "https" | "http")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && match url.host() {
-            Some(url::Host::Domain(name)) => {
-                let name = name.trim_end_matches('.');
-                !matches!(name, "metadata.google.internal" | "metadata.azure.com")
-                    && !name.ends_with(".metadata.google.internal")
-            }
-            Some(url::Host::Ipv4(ip)) => {
-                !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
-            }
-            Some(url::Host::Ipv6(ip)) => {
-                !ip.is_unicast_link_local()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && ip.to_ipv4_mapped().is_none_or(|ip| {
-                        !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
-                    })
-            }
-            None => false,
-        }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assessment {
@@ -485,34 +379,24 @@ mod tests {
         )
     }
 
-    fn operation_rule(operation: &str, effect: Option<Effect>) -> Rule {
+    fn operation_rule(operation: &str, effect: Option<Effect>) -> Rule<'_> {
         Rule {
-            digest: format!("op:{operation}"),
-            operation: Some(operation.into()),
+            operation,
             effect,
-            allow: true,
+            mode: RuleEffect::Allow,
             ..Default::default()
         }
     }
 
     #[test]
-    fn numeric_identity_preserves_existing_receipts_and_exact_large_integers() -> Result<()> {
-        let ordinary = json!({"b": [42, 1.5], "a": null});
-        assert_eq!(
-            fingerprint(&ordinary)?,
-            hex::encode(Sha256::digest(serde_json_canonicalizer::to_vec(&ordinary)?))
-        );
+    fn identity_sorts_nested_keys_and_preserves_exact_integers() -> Result<()> {
         let large = 1_u64 << 53;
         let a = for_operation("lookup", Effect::Read, json!({"id": [large]}))?;
         let b = for_operation("lookup", Effect::Read, json!({"id": [large + 1]}))?;
         assert!(b.verify(&a.digest()?).is_err());
-        assert_ne!(
-            fingerprint(&large)?,
-            hex::encode(Sha256::digest(serde_json_canonicalizer::to_vec(&large)?))
-        );
         assert_eq!(
-            fingerprint(&json!({"id": large, "z": 1}))?,
-            fingerprint(&json!({"z": 1, "id": large}))?
+            fingerprint(&json!({"first": [{"id": large, "z": 1}], "last": 0}))?,
+            fingerprint(&json!({"last": 0, "first": [{"z": 1, "id": large}]}))?
         );
         Ok(())
     }
@@ -533,16 +417,24 @@ mod tests {
     #[test]
     fn rule_cannot_override_deny_or_required_card() -> Result<()> {
         let action = action(Effect::Send)?;
+        let digest = action.digest()?;
         let mut rules = vec![Rule {
-            digest: action.digest()?,
-            allow: true,
+            digest: &digest,
+            operation: "send_message",
+            mode: RuleEffect::Allow,
             ..Default::default()
         }];
-        assert_eq!(gate(&action, &rules, Mode::Standard, true)?, Gate::Card);
+        assert_eq!(
+            gate(&action, &rules, Mode::Standard, true)?,
+            Gate::Card {
+                standing_allowed: false
+            }
+        );
         assert_eq!(gate(&action, &rules, Mode::Standard, false)?, Gate::Allow);
         rules.push(Rule {
-            digest: action.digest()?,
-            allow: false,
+            digest: &digest,
+            operation: "send_message",
+            mode: RuleEffect::Deny,
             ..Default::default()
         });
         assert_eq!(gate(&action, &rules, Mode::FullAccess, false)?, Gate::Deny);
@@ -585,10 +477,11 @@ mod tests {
             },
             serde_json::from_value(json!({"path": "b.txt", "text": "world"}))?,
         )?;
+        let digest = first.rule_digest()?;
         let rules = vec![Rule {
-            digest: first.rule_digest()?,
-            operation: Some("work.write".into()),
-            allow: true,
+            digest: &digest,
+            operation: "work.write",
+            mode: RuleEffect::Allow,
             ..Default::default()
         }];
         // One-shot verification still rejects different arguments
@@ -598,7 +491,9 @@ mod tests {
         // Changing receiver revision invalidates the reusable rule
         assert_eq!(
             gate(&changed_rev, &rules, Mode::Standard, false)?,
-            Gate::Assess
+            Gate::Assess {
+                standing_allowed: true
+            }
         );
         Ok(())
     }
@@ -632,7 +527,7 @@ mod tests {
         let rules = vec![operation_rule("work.*", None)];
         assert_eq!(gate(&read_cmd, &rules, Mode::Standard, false)?, Gate::Allow);
         let deny_rules = vec![Rule {
-            allow: false,
+            mode: RuleEffect::Deny,
             ..operation_rule("work.read", None)
         }];
         assert_eq!(
@@ -653,7 +548,12 @@ mod tests {
             let action =
                 for_operation("work.shell", Effect::Execute, json!({"command": ordinary}))?;
             assert!(!hard_denied(&action), "{ordinary} must not be hard-denied");
-            assert_eq!(gate(&action, &[], Mode::Standard, false)?, Gate::Card);
+            assert_eq!(
+                gate(&action, &[], Mode::Standard, false)?,
+                Gate::Card {
+                    standing_allowed: true
+                }
+            );
         }
         for destructive in [
             "rm -rf /",
@@ -687,22 +587,52 @@ mod tests {
         assert_eq!(gate(&read, &read_only, Mode::Standard, false)?, Gate::Allow);
         assert_eq!(
             gate(&write, &read_only, Mode::Standard, false)?,
-            Gate::Assess
+            Gate::Assess {
+                standing_allowed: true
+            }
         );
         // A read-only rule cannot authorize an execution.
         let rule = &read_only[0];
         assert!(!rule.matches(&exec, &exec.rule_digest()?, &exec.digest()?));
-        assert_eq!(gate(&exec, &read_only, Mode::Standard, false)?, Gate::Card);
+        assert_eq!(
+            gate(&exec, &read_only, Mode::Standard, false)?,
+            Gate::Card {
+                standing_allowed: true
+            }
+        );
         // Without the effect restriction the same rule covers every effect.
         let open = vec![operation_rule("work.*", None)];
         assert_eq!(gate(&write, &open, Mode::Standard, false)?, Gate::Allow);
         assert!(open[0].matches(&exec, &exec.rule_digest()?, &exec.digest()?));
         // A rule saved for another receiver does not apply either.
         let scoped = vec![Rule {
-            receiver: Some("workspace/other".into()),
+            receiver: "workspace/other",
             ..operation_rule("work.*", None)
         }];
-        assert_eq!(gate(&write, &scoped, Mode::Standard, false)?, Gate::Assess);
+        assert_eq!(
+            gate(&write, &scoped, Mode::Standard, false)?,
+            Gate::Assess {
+                standing_allowed: true
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn operation_names_are_matched_literally_even_with_id_delimiters() -> Result<()> {
+        let rule = operation_rule("report#daily@work", None);
+        for (name, expected) in [
+            (
+                "report",
+                Gate::Assess {
+                    standing_allowed: true,
+                },
+            ),
+            ("report#daily@work", Gate::Allow),
+        ] {
+            let action = for_operation(name, Effect::Read, json!({}))?;
+            assert_eq!(gate(&action, &[rule], Mode::Standard, false)?, expected);
+        }
         Ok(())
     }
 
@@ -831,7 +761,7 @@ mod tests {
     #[test]
     fn typed_pattern_rules_match_extracted_targets() -> Result<()> {
         let path_rule = Rule {
-            pattern: Some("src/*.rs".into()),
+            pattern: "src/*.rs",
             ..operation_rule("work.write", None)
         };
         let inside = for_operation("work.write", Effect::Write, json!({"path": "src/main.rs"}))?;
@@ -847,11 +777,13 @@ mod tests {
         );
         assert_eq!(
             gate(&outside, &[path_rule], Mode::Standard, false)?,
-            Gate::Assess
+            Gate::Assess {
+                standing_allowed: true
+            }
         );
 
         let command_rule = Rule {
-            pattern: Some("git *".into()),
+            pattern: "git *",
             ..operation_rule("work.read", None)
         };
         let matching = for_operation("work.read", Effect::Read, json!({"command": "git status"}))?;
@@ -871,11 +803,13 @@ mod tests {
         );
         assert_eq!(
             gate(&other, &[command_rule], Mode::Standard, false)?,
-            Gate::Assess
+            Gate::Assess {
+                standing_allowed: true
+            }
         );
 
         let url_rule = Rule {
-            pattern: Some("*.example.com".into()),
+            pattern: "*.example.com",
             ..operation_rule("web_search", None)
         };
         let matching = for_operation(
@@ -899,12 +833,14 @@ mod tests {
         );
         assert_eq!(
             gate(&other, &[url_rule], Mode::Standard, false)?,
-            Gate::Assess
+            Gate::Assess {
+                standing_allowed: true
+            }
         );
 
         // A local workspace follows its own OS when interpreting path separators.
         let windows_rule = Rule {
-            pattern: Some("notes/*.txt".into()),
+            pattern: "notes/*.txt",
             ..operation_rule("work.write", None)
         };
         let windows = for_operation(
@@ -917,7 +853,9 @@ mod tests {
             if cfg!(windows) {
                 Gate::Allow
             } else {
-                Gate::Assess
+                Gate::Assess {
+                    standing_allowed: true,
+                }
             }
         );
         Ok(())
@@ -927,7 +865,7 @@ mod tests {
     fn wildcard_and_literal_scope_do_not_bypass_confirmation_or_denial() -> Result<()> {
         let no_target = for_operation("body.motion", Effect::Read, json!({"name": "wave"}))?;
         let wildcard = Rule {
-            pattern: Some("*".into()),
+            pattern: "*",
             ..operation_rule("body.motion", Some(Effect::Read))
         };
         assert_eq!(
@@ -935,7 +873,7 @@ mod tests {
             Gate::Allow
         );
         let rule = Rule {
-            pattern: Some("./notes/[draft]{1}?.txt".into()),
+            pattern: "./notes/[draft]{1}?.txt",
             ..operation_rule("work.delete", Some(Effect::Delete))
         };
         let exact = for_operation(
@@ -949,14 +887,21 @@ mod tests {
         );
         assert_eq!(
             gate(&exact, std::slice::from_ref(&rule), Mode::Standard, true)?,
-            Gate::Card
+            Gate::Card {
+                standing_allowed: false
+            }
         );
         let multiple = for_operation(
             "work.delete",
             Effect::Delete,
             json!({"path": ["notes/[draft]{1}?.txt", "other.txt"]}),
         )?;
-        assert_eq!(gate(&multiple, &[rule], Mode::Standard, false)?, Gate::Card);
+        assert_eq!(
+            gate(&multiple, &[rule], Mode::Standard, false)?,
+            Gate::Card {
+                standing_allowed: true
+            }
+        );
         let transfer = for_operation("crypto.transfer.send", Effect::Send, json!({}))?;
         assert_eq!(gate(&transfer, &[], Mode::FullAccess, false)?, Gate::Deny);
         Ok(())
@@ -974,10 +919,6 @@ mod tests {
             mode: RuleEffect::AskLlm,
             ..operation_rule("work.*", None)
         };
-        let legacy_deny = Rule {
-            allow: false,
-            ..operation_rule("work.*", None)
-        };
         let explicit_deny = Rule {
             mode: RuleEffect::Deny,
             ..operation_rule("work.*", None)
@@ -987,22 +928,21 @@ mod tests {
             Gate::Allow
         );
         assert_eq!(
-            gate(&action, &[allow.clone(), ask], Mode::Standard, false)?,
-            Gate::Assess
+            gate(&action, &[allow, ask], Mode::Standard, false)?,
+            Gate::Assess {
+                standing_allowed: false
+            }
+        );
+        assert_eq!(
+            gate(&action, &[allow, confirm], Mode::Standard, false)?,
+            Gate::Card {
+                standing_allowed: false
+            }
         );
         assert_eq!(
             gate(
                 &action,
-                &[allow.clone(), confirm.clone()],
-                Mode::Standard,
-                false
-            )?,
-            Gate::Card
-        );
-        assert_eq!(
-            gate(
-                &action,
-                &[allow, confirm, legacy_deny],
+                &[allow, confirm, explicit_deny],
                 Mode::Standard,
                 false
             )?,

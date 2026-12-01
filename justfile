@@ -29,5 +29,3 @@ run-host:
 
 run-client:
     cargo run --locked -p ene-client -- --connect-only
-
-run-desktop: run-client

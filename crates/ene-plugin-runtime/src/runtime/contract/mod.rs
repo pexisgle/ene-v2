@@ -1,7 +1,10 @@
 //! Checks extension semantics independently of the execution backend.
 mod harness;
 
-use crate::runtime::{Result, limits::MAX_STREAM_EVENTS};
+use crate::runtime::{
+    Result,
+    limits::{MAX_CHUNK, MAX_STREAM_EVENTS},
+};
 use ene_plugin::*;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,39 +51,29 @@ impl Events {
         if self.state != StreamState::Streaming
             || self.count >= MAX_STREAM_EVENTS
             || event.extension() != self.extension
-            || self.extension == Extension::Llm
-                && matches!(event, Event::Models { .. }) != self.models
+            || matches!(event, Event::Http { .. }) != self.raw
+            || matches!(event, Event::Models { .. }) != self.models
         {
             return Err(anyhow::anyhow!("invalid_plugin_contract"));
         }
-        if self.raw {
-            match event {
-                Event::Http { chunk } => {
-                    if chunk.handle.len() > 1024
-                        || chunk.headers.len() > MAX_HTTP_HEADER_FIELDS
-                        || chunk
-                            .headers
-                            .iter()
-                            .map(|(key, value)| key.len().saturating_add(value.len()))
-                            .sum::<usize>()
-                            > MAX_HTTP_HEADER_BYTES
-                        || chunk.data_base64.len() > crate::runtime::limits::MAX_CHUNK
-                    {
-                        return Err(anyhow::anyhow!("invalid_plugin_contract"));
-                    }
-                    if chunk.done {
-                        self.state = StreamState::Finished;
-                    }
-                    self.count += 1;
-                    return Ok(());
-                }
-                _ => return Err(anyhow::anyhow!("invalid_plugin_contract")),
-            }
-        }
-        if matches!(event, Event::Http { .. }) {
-            return Err(anyhow::anyhow!("invalid_plugin_contract"));
-        }
         match event {
+            Event::Http { chunk } => {
+                if chunk.handle.len() > 1024
+                    || chunk.headers.len() > MAX_HTTP_HEADER_FIELDS
+                    || chunk
+                        .headers
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
+                        > MAX_HTTP_HEADER_BYTES
+                    || chunk.data_base64.len() > MAX_CHUNK
+                {
+                    return Err(anyhow::anyhow!("invalid_plugin_contract"));
+                }
+                if chunk.done {
+                    self.state = StreamState::Finished;
+                }
+            }
             Event::Character { target, action } => self.accept_character(target, action)?,
             Event::Harness { event } => match harness::validate(event)? {
                 harness::Progress::Update => {}
@@ -100,7 +93,7 @@ impl Events {
                 sample_rate,
                 done,
             } => {
-                if data_base64.len() > crate::runtime::limits::MAX_CHUNK || *sample_rate > 192_000 {
+                if data_base64.len() > MAX_CHUNK || *sample_rate > 192_000 {
                     return Err(anyhow::anyhow!("invalid_plugin_contract"));
                 }
                 if *done {

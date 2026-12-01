@@ -11,8 +11,7 @@ mod companion;
 pub(crate) mod credential;
 mod storage;
 
-use storage::rule_identity;
-pub(crate) use storage::{identifier, save, staged};
+pub(crate) use storage::{identifier, rule_id, save, save_setting, staged};
 
 pub(crate) async fn policy_rules(
     db: &mut sqlx::SqliteConnection,
@@ -64,9 +63,7 @@ impl Actor {
             value.id = id();
         }
         identifier(&value.id)?;
-        value.revision = key.revision + 1;
-        let identifier = value.id.clone();
-        let saved = save(&self.db, "character", key, &identifier, &hash, value).await?;
+        let saved = save_setting(&self.db, key, &hash, value).await?;
         self.announce_snapshot().await?;
         Ok(saved)
     }
@@ -127,9 +124,7 @@ impl Actor {
             }
         }
         drop(db);
-        value.revision = key.revision + 1;
-        let identifier = value.id.clone();
-        let saved = save(&self.db, "companion", key, &identifier, &hash, value).await?;
+        let saved = save_setting(&self.db, key, &hash, value).await?;
         self.announce_snapshot().await?;
         Ok(saved)
     }
@@ -147,8 +142,7 @@ impl Actor {
         if value.id.is_empty() {
             value.id = id();
         }
-        let connection_id = ene_domain::ConnectionId::try_from(value.id.clone())
-            .map_err(|_| invalid("invalid connection identifier"))?;
+        identifier(&value.id)?;
         if value.name.trim().is_empty() {
             return Err(invalid("provider name required"));
         }
@@ -188,8 +182,7 @@ impl Actor {
         }
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
         crate::mcp::validate_fields(&value)?;
-        let old =
-            store::get::<w::Connection>(&mut db, "connection", connection_id.as_str()).await?;
+        let old = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
         let changed_receiver = old.as_ref().is_some_and(|old| {
             crate::model::receiver(old)
                 .ok()
@@ -219,14 +212,14 @@ impl Actor {
                 if other.id != value.id && other.enabled && other.kind == w::ProviderKind::Search {
                     let previous = other.revision;
                     other.enabled = false;
-                    store::put_connection(&mut tx, previous, &mut other).await?;
+                    store::put_setting(&mut tx, previous, &mut other).await?;
                 }
             }
         }
-        store::put_connection(&mut tx, key.revision, &mut value).await?;
+        store::put_setting(&mut tx, key.revision, &mut value).await?;
         store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
         tx.commit().await?;
-        self.models.mcp.evict(connection_id.as_str()).await;
+        self.models.mcp.evict(&value.id).await;
         Ok(value)
     }
 
@@ -282,28 +275,38 @@ impl Actor {
             return Err(invalid("rule pattern exceeds limit"));
         }
         value.effect = value.effect.trim().to_ascii_lowercase();
-        if !value.effect.is_empty() && crate::approval::parse_effect(&value.effect).is_none() {
-            return Err(invalid("valid rule effect required"));
-        }
+        crate::approval::parse_effect(&value.effect)?;
         value.receiver = value.receiver.trim().to_owned();
         if value.receiver.len() > 256 {
             return Err(invalid("rule receiver exceeds limit"));
         }
-        if value.digest.trim().is_empty() {
-            value.digest = rule_identity(&value);
+        value.digest.make_ascii_lowercase();
+        if !value.digest.is_empty()
+            && (value.digest.len() != 64 || !value.digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(invalid("invalid rule binding digest"));
         }
-        if value.digest.len() > 256 {
-            return Err(invalid("rule digest exceeds limit"));
+        if value
+            .effect_mode
+            .as_known()
+            .is_none_or(|mode| mode == w::RuleEffect::Unspecified)
+        {
+            return Err(invalid("rule decision required"));
         }
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
+        let rule_id = rule_id(&value)?;
+        if !value.id.is_empty() && value.id != rule_id {
+            return Err(invalid("rule scope differs from its ID"));
+        }
+        value.id = rule_id;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
             return Ok(saved);
         }
-        drop(db);
-        let rule_id = value.digest.clone();
-        let saved = save(&self.db, "rule", key, &rule_id, &hash, value).await?;
+        store::put_setting(&mut tx, key.revision, &mut value).await?;
+        store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
+        tx.commit().await?;
         self.authorization_changed().await?;
-        Ok(saved)
+        Ok(value)
     }
 
     pub(crate) async fn delete_record(

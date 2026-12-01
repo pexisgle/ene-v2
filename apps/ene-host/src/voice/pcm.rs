@@ -133,11 +133,17 @@ mod tests {
     #[test]
     fn wav_framing_declares_the_pcm_length() {
         let pcm = pcm_bytes(32);
-        let framed = wav(WIRE_RATE, &pcm).unwrap();
+        let mut framed = wav(WIRE_RATE, &pcm).unwrap();
         assert_eq!(&framed[0..4], b"RIFF");
         assert_eq!(&framed[8..12], b"WAVE");
         assert_eq!(framed.len(), 44 + pcm.len());
         assert_eq!(&framed[44..], &pcm[..]);
-        assert!(wav(0, &pcm).is_err());
+        assert!(crate::voicevox::decode_wav(&framed[..framed.len() - 1]).is_err());
+        framed.extend_from_slice(b"LIST");
+        assert_eq!(
+            crate::voicevox::decode_wav(&framed).unwrap(),
+            (pcm, WIRE_RATE)
+        );
+        assert!(wav(0, &[]).is_err());
     }
 }

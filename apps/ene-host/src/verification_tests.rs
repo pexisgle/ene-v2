@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use connectrpc::ErrorCode;
 use ene_core::policy::{Action, Effect, Target};
-use ene_rpc::{self as w, event::Payload};
+use ene_rpc::{self as w, event::Payload, model_selection::Role};
 
 async fn start(path: &std::path::Path) -> Result<(Host, tokio::task::JoinHandle<()>)> {
     std::fs::create_dir_all(path.join("conversations"))?;
@@ -274,11 +274,27 @@ async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result
 }
 
 #[tokio::test]
-async fn approval_cannot_be_consumed_with_a_different_digest() -> Result<()> {
+async fn assessed_approval_accepts_only_its_digest_and_a_one_time_choice() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, running) = start(root.path()).await?;
     let mut events = host
-        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+        .call(|actor| {
+            Box::pin(async {
+                actor
+                    .put_rule(w::RuleChange {
+                        mutation: mutation("assess-note", 0),
+                        rule: Some(w::Rule {
+                            operation: "write_note".into(),
+                            effect_mode: w::RuleEffect::AskLlm.into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                Ok(actor.events.subscribe())
+            })
+        })
         .await?;
     let target = Target {
         receiver: "fixture".into(),
@@ -314,6 +330,7 @@ async fn approval_cannot_be_consumed_with_a_different_digest() -> Result<()> {
     })
     .await??;
     assert_eq!(card.digest, digest);
+    assert!(!card.standing_allowed);
     let request = w::ApprovalAnswer {
         mutation: mutation("answer", 0),
         id: card.id,
@@ -341,9 +358,75 @@ async fn approval_cannot_be_consumed_with_a_different_digest() -> Result<()> {
         Some(ErrorCode::Aborted)
     );
     assert!(!confirmation.is_finished());
+    let standing = w::ApprovalAnswer {
+        choice: w::approval_answer::Choice::AlwaysAllow.into(),
+        ..request.clone()
+    };
+    let refused = host
+        .call(move |actor| Box::pin(crate::approval::answer(actor, standing)))
+        .await
+        .expect_err("a standing allow cannot override a saved assessment rule");
+    assert_eq!(
+        refused.downcast_ref::<ApiError>().map(|error| error.0),
+        Some(ErrorCode::PermissionDenied)
+    );
     host.call(move |actor| Box::pin(crate::approval::answer(actor, request)))
         .await?;
     assert_eq!(confirmation.await??.digest, digest);
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recreated_rule_rejects_the_previous_revision_for_updates_and_deletes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    host.call(|actor| {
+        Box::pin(async {
+            let change = |key, revision, mode: w::RuleEffect| w::RuleChange {
+                mutation: mutation(key, revision),
+                rule: Some(w::Rule {
+                    operation: "work.read".into(),
+                    effect_mode: mode.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            };
+            let old = actor
+                .put_rule(change("create", 0, w::RuleEffect::Allow))
+                .await?;
+            let delete = |key| w::DeleteRequest {
+                mutation: mutation(key, old.revision),
+                id: old.id.clone(),
+                ..Default::default()
+            };
+            actor.delete_record("rule", delete("delete")).await?;
+            let replacement = actor
+                .put_rule(change("recreate", 0, w::RuleEffect::Deny))
+                .await?;
+            assert_eq!(old.id, replacement.id);
+            assert_ne!(old.revision, replacement.revision);
+            let stale_update = actor
+                .put_rule(change("stale-update", old.revision, w::RuleEffect::Allow))
+                .await
+                .expect_err("stale update");
+            let stale_delete = actor
+                .delete_record("rule", delete("stale-delete"))
+                .await
+                .expect_err("stale delete");
+            for error in [stale_update, stale_delete] {
+                assert_eq!(
+                    error.downcast_ref::<ApiError>().map(|e| e.0),
+                    Some(ErrorCode::Aborted)
+                );
+            }
+            assert_eq!(actor.settings().await?.rules, [replacement]);
+            Ok(())
+        })
+    })
+    .await?;
     host.shutdown.cancel();
     running.await?;
     Ok(())
@@ -386,7 +469,7 @@ async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch(
         Box::pin(async move {
             let rule = actor
                 .put_rule(w::RuleChange {
-                    mutation: mutation("confirm-before-dispatch", 1),
+                    mutation: mutation("confirm-before-dispatch", rule.revision),
                     rule: Some(w::Rule {
                         effect_mode: w::RuleEffect::RULE_EFFECT_CONFIRM.into(),
                         ..rule
@@ -397,7 +480,9 @@ async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch(
                 .await?;
             assert_eq!(
                 crate::approval::evaluate(&action, &w::Policy::default(), &[rule])?,
-                ene_core::policy::Gate::Card
+                ene_core::policy::Gate::Card {
+                    standing_allowed: false
+                }
             );
             let error = crate::device::dispatch(actor, &operation, &action, &authorization)
                 .expect_err("the new rule requires a card");
@@ -492,9 +577,12 @@ fn streamed_reply_router(
     )
 }
 
-/// Points the companion's dialogue model at the streaming fixture and pins one
-/// memory that must reach the prompt but never the journal.
-async fn seed_streamed_dialogue(actor: &mut Actor, endpoint: String) -> Result<()> {
+async fn seed_models(
+    actor: &mut Actor,
+    endpoint: String,
+    roles: &[Role],
+    image_input: Option<bool>,
+) -> Result<w::Companion> {
     let connection = actor
         .put_connection(w::ConnectionChange {
             mutation: mutation("provider", 0),
@@ -510,19 +598,28 @@ async fn seed_streamed_dialogue(actor: &mut Actor, endpoint: String) -> Result<(
         })
         .await?;
     let mut companion = actor.companion("ene").await?;
-    companion.models.push(w::ModelSelection {
-        role: w::model_selection::Role::Dialogue.into(),
-        connection_id: connection.id,
-        model: "fixture".into(),
-        ..Default::default()
-    });
+    companion
+        .models
+        .extend(roles.iter().map(|&role| w::ModelSelection {
+            role: role.into(),
+            connection_id: connection.id.clone(),
+            model: "fixture".into(),
+            image_input,
+            ..Default::default()
+        }));
     actor
         .put_companion(w::CompanionChange {
             mutation: mutation("companion", companion.revision),
             companion: Some(companion).into(),
             ..Default::default()
         })
-        .await?;
+        .await
+}
+
+/// Points the companion's dialogue model at the streaming fixture and pins one
+/// memory that must reach the prompt but never the journal.
+async fn seed_streamed_dialogue(actor: &mut Actor, endpoint: String) -> Result<()> {
+    seed_models(actor, endpoint, &[Role::Dialogue], None).await?;
     crate::memory::change_memory(
         actor,
         w::MemoryChange {

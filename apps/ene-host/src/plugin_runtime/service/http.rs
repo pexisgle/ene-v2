@@ -651,8 +651,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn prompt_headers_do_not_leave_body_reads_unbounded() {
+    async fn stalled_response() -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -666,6 +665,12 @@ mod tests {
                 .unwrap();
             std::future::pending::<()>().await;
         });
+        (origin, server)
+    }
+
+    #[tokio::test]
+    async fn prompt_headers_do_not_leave_body_reads_unbounded() {
+        let (origin, server) = stalled_response().await;
         let broker = HttpBroker::new(Arc::new(Allow(origin.clone()))).unwrap();
         let result = tokio::time::timeout(
             HTTP_TIMEOUT + std::time::Duration::from_secs(2),
@@ -677,23 +682,9 @@ mod tests {
         assert!(broker.open.lock().is_empty());
     }
 
-    /// A caller that streams a long generation sets its own whole-exchange
-    /// budget; the bound stays, only its length changes.
     #[tokio::test]
     async fn revocation_ends_a_stream_waiting_for_the_upstream() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.unwrap();
-            let _read = connection.read(&mut [0; 1024]).await.unwrap();
-            connection
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
-                .await
-                .unwrap();
-            std::future::pending::<()>().await;
-        });
+        let (origin, server) = stalled_response().await;
         let lifetime = CancellationToken::new();
         let broker =
             HttpBroker::with_lifetime(Arc::new(Allow(origin.clone())), None, lifetime.clone())
@@ -714,19 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_caller_can_set_the_exchange_budget() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
-                .await
-                .unwrap();
-            std::future::pending::<()>().await;
-        });
+        let (origin, server) = stalled_response().await;
         let broker =
             HttpBroker::with_deadline(Arc::new(Allow(origin.clone())), Duration::from_millis(100))
                 .unwrap();

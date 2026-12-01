@@ -143,18 +143,10 @@ impl Actor {
         };
         let shutdown = host.shutdown.clone();
         let models = Models::new(db.clone(), state.clone())?;
-        // Embeddings the current model has not seen are filled in beside the
-        // actor, so recall never waits for a backfill and state transitions
-        // stay on the single actor.
-        let backfill = tokio::spawn(crate::memory::backfill(
-            models.clone(),
-            db.clone(),
-            shutdown.clone(),
-        ));
         let mut actor = Self {
             host: host.clone(),
-            db: db.clone(),
-            state: state.clone(),
+            db,
+            state,
             journals: HashMap::new(),
             models,
             jobs: JoinSet::new(),
@@ -195,6 +187,11 @@ impl Actor {
                 .collect(),
         };
         actor.restore().await?;
+        actor.jobs.spawn(crate::memory::backfill(
+            actor.models.clone(),
+            actor.db.clone(),
+            shutdown.clone(),
+        ));
         if !cfg!(test) {
             let models = actor.models.clone();
             let stop = shutdown.clone();
@@ -247,13 +244,11 @@ impl Actor {
             {
                 actor.jobs.shutdown().await;
             }
-            backfill.abort();
         });
         Ok((host, running))
     }
 
     async fn restore(&mut self) -> Result<()> {
-        crate::legacy_companions::restore(&self.db, &self.state).await?;
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         if companions.is_empty()
@@ -261,23 +256,21 @@ impl Actor {
                 .await?
                 .is_empty()
         {
-            let character = w::Character {
+            let mut character = w::Character {
                 id: "ene".into(),
-                revision: 1,
                 profile: Some(crate::character::default_profile()).into(),
                 avatar: "assets/ENE.vrm".into(),
                 ..Default::default()
             };
-            let companion = w::Companion {
+            let mut companion = w::Companion {
                 id: "ene".into(),
-                revision: 1,
                 character_id: character.id.clone(),
                 name: "エネ".into(),
                 ..Default::default()
             };
             let mut tx = self.db.begin().await?;
-            store::put(&mut tx, "character", &character.id, 0, &character).await?;
-            store::put(&mut tx, "companion", &companion.id, 0, &companion).await?;
+            store::put_setting(&mut tx, 0, &mut character).await?;
+            store::put_setting(&mut tx, 0, &mut companion).await?;
             tx.commit().await?;
         }
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;

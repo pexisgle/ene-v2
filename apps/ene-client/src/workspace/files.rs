@@ -1,15 +1,16 @@
 use super::Output;
 use super::{
-    FILE_LIMIT, IMAGE_LIMIT, MAX_RESULTS, OUTPUT_LIMIT, WorkToolError,
+    FILE_LIMIT, IMAGE_LIMIT, MAX_RESULTS, OUTPUT_LIMIT,
     helpers::{Edit, edit, glob, relative, text},
     search::{Browse, Search, max_results},
     shell,
 };
+use anyhow::{Context as _, Result, bail};
 use cap_std::{ambient_authority, fs::Dir};
 use cap_tempfile::TempFile;
 use ene_rpc as w;
 use parking_lot::Mutex;
-use schemars::{JsonSchema, generate::SchemaSettings};
+use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -97,7 +98,7 @@ enum FileChange<'a> {
 struct FileTool {
     name: &'static str,
     spec: fn(&Workspace) -> w::Capability,
-    run: fn(&Workspace, Value) -> Result<Output, WorkToolError>,
+    run: fn(&Workspace, Value) -> Result<Output>,
 }
 
 // Declare each tool's advertised schema and parser together.
@@ -172,19 +173,12 @@ impl Workspace {
 
     pub(crate) fn specs(&self) -> Vec<w::Capability> {
         let mut specs: Vec<_> = FILE_TOOLS.iter().map(|tool| (tool.spec)(self)).collect();
-        specs.extend(shell::shell_specs(self));
+        specs.push(shell::spec(self));
         specs
     }
 
     pub(super) fn spec<T: JsonSchema>(&self, name: &str, description: &str) -> w::Capability {
-        let mut schema = SchemaSettings::draft2020_12()
-            .with(|settings| {
-                settings.inline_subschemas = true;
-                settings.meta_schema = None;
-            })
-            .into_generator()
-            .into_root_schema_for::<Request<T>>()
-            .to_value();
+        let mut schema = crate::network::capability_schema::<Request<T>>();
         schema["properties"]["workspace"]["const"] = json!(self.binding);
         schema["additionalProperties"] = json!(false);
         w::Capability {
@@ -195,27 +189,27 @@ impl Workspace {
         }
     }
 
-    pub(crate) async fn execute(
-        self: Arc<Self>,
-        capability: &str,
-        input: Value,
-    ) -> Result<Output, WorkToolError> {
+    pub(crate) async fn run(self: Arc<Self>, capability: &str, input: Value) -> Result<Output> {
+        if shell::owns(capability) {
+            return shell::run_shell(&self, input).await.map(Into::into);
+        }
         let tool = FILE_TOOLS
             .iter()
             .find(|tool| tool.name == capability)
-            .ok_or(WorkToolError::UnknownTool)?;
+            .context("unknown workspace tool")?;
         tokio::task::spawn_blocking(move || (tool.run)(&self, input)).await?
     }
 
-    pub(super) fn arguments<T: DeserializeOwned>(&self, input: Value) -> Result<T, WorkToolError> {
-        let request: Request<T> = serde_json::from_value(input)?;
+    pub(super) fn arguments<T: DeserializeOwned>(&self, input: Value) -> Result<T> {
+        let request: Request<T> =
+            serde_json::from_value(input).context("invalid workspace tool arguments")?;
         if request.workspace != self.binding {
-            return Err(WorkToolError::WorkspaceChanged);
+            bail!("the workspace has changed");
         }
         Ok(request.tool)
     }
 
-    fn grep(&self, arguments: GrepArgs) -> Result<Value, WorkToolError> {
+    fn grep(&self, arguments: GrepArgs) -> Result<Value> {
         let GrepArgs {
             browse,
             pattern,
@@ -241,7 +235,7 @@ impl Workspace {
         )
     }
 
-    fn change(&self, path: &Path, change: FileChange<'_>) -> Result<Value, WorkToolError> {
+    fn change(&self, path: &Path, change: FileChange<'_>) -> Result<Value> {
         let _guard = self.edits.lock();
         let (content, create) = match change {
             FileChange::Write(content, None) => (Cow::Borrowed(content), true),
@@ -258,22 +252,22 @@ impl Workspace {
         Ok(json!({"path": path, "bytes": content.len()}))
     }
 
-    fn load_revision(&self, path: &Path, revision: &str) -> Result<Vec<u8>, WorkToolError> {
+    fn load_revision(&self, path: &Path, revision: &str) -> Result<Vec<u8>> {
         let bytes = self.load(path)?;
         if revision != hex::encode(Sha256::digest(&bytes)) {
-            return Err(WorkToolError::StaleFile);
+            bail!("file contents changed since the last read");
         }
         Ok(bytes)
     }
 
-    pub(super) fn load(&self, path: &Path) -> Result<Vec<u8>, WorkToolError> {
+    pub(super) fn load(&self, path: &Path) -> Result<Vec<u8>> {
         // Check before opening so named pipes and device files are not read.
         let metadata = self.dir.metadata(path)?;
         if !metadata.is_file() {
             return Err(io::Error::other("path must name a regular file").into());
         }
         if metadata.len() > FILE_LIMIT as u64 {
-            return Err(WorkToolError::FileTooLarge);
+            bail!("file exceeds the 4 MiB limit");
         }
         use cap_fs_ext::OpenOptionsSyncExt as _;
         // A replacement FIFO between metadata and open must not block before fstat.
@@ -287,21 +281,16 @@ impl Workspace {
         let mut bytes = Vec::new();
         file.take(FILE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > FILE_LIMIT {
-            return Err(WorkToolError::FileTooLarge);
+            bail!("file exceeds the 4 MiB limit");
         }
         Ok(bytes)
     }
 
-    fn read(
-        &self,
-        path: &Path,
-        offset: NonZeroUsize,
-        limit: usize,
-    ) -> Result<Output, WorkToolError> {
+    fn read(&self, path: &Path, offset: NonZeroUsize, limit: usize) -> Result<Output> {
         let bytes = self.load(path)?;
         if let Ok(format) = image::guess_format(&bytes) {
             if bytes.len() > IMAGE_LIMIT {
-                return Err(WorkToolError::ImageTooLarge);
+                bail!("image exceeds the 512 KiB limit");
             }
             let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
             let mut limits = image::Limits::default();
@@ -324,7 +313,9 @@ impl Workspace {
             let Some(&line) = lines.peek() else { break };
             if content.len() + line.len() > OUTPUT_LIMIT {
                 if content.is_empty() {
-                    return Err(WorkToolError::LineTooLong);
+                    bail!(
+                        "line exceeds the output limit. Use grep or a shell command to inspect part of it."
+                    );
                 }
                 break;
             }
@@ -337,14 +328,9 @@ impl Workspace {
         )
     }
 
-    pub(super) fn save(
-        &self,
-        path: &Path,
-        content: &str,
-        create: bool,
-    ) -> Result<(), WorkToolError> {
+    fn save(&self, path: &Path, content: &str, create: bool) -> Result<()> {
         if content.len() > FILE_LIMIT {
-            return Err(WorkToolError::FileTooLarge);
+            bail!("file exceeds the 4 MiB limit");
         }
         let name = path
             .file_name()
@@ -408,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_write_requires_the_revision_that_was_read() -> Result<(), WorkToolError> {
+    fn workspace_write_requires_the_revision_that_was_read() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = Workspace::open(directory.path())?;
         let path = Path::new("notes.md");
@@ -416,10 +402,13 @@ mod tests {
         let result = workspace.read(path, NonZeroUsize::MIN, 1)?;
         let revision = result.metadata["revision"].as_str().expect("file revision");
         std::fs::write(directory.path().join(path), "changed by user")?;
-        assert!(matches!(
-            workspace.change(path, FileChange::Write("overwrite", Some(revision))),
-            Err(WorkToolError::StaleFile)
-        ));
+        assert_eq!(
+            workspace
+                .change(path, FileChange::Write("overwrite", Some(revision)))
+                .unwrap_err()
+                .to_string(),
+            "file contents changed since the last read"
+        );
         assert!(
             workspace
                 .change(path, FileChange::Write("create", None))

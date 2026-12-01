@@ -1,10 +1,10 @@
 use crate::error::{conflict, invalid};
 use anyhow::{Result, ensure};
 pub(crate) use ene_core::policy::fingerprint;
-use ene_rpc::{AuditEntry, Connection, Mutation};
+use ene_rpc::{AuditEntry, Mutation};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
-    Executor, FromRow, Sqlite, SqliteConnection, SqlitePool,
+    FromRow, Sqlite, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
     types::Json,
 };
@@ -12,25 +12,21 @@ use std::{path::Path, time::Duration};
 
 pub(crate) async fn open(directory: &Path) -> Result<SqlitePool> {
     let pool = SqlitePool::connect_with(
-        write_options(&directory.join("ene-v2.sqlite"))
+        SqliteConnectOptions::new()
+            .filename(directory.join("ene-v2.sqlite"))
             .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal),
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .pragma("secure_delete", "ON")
+            .busy_timeout(Duration::from_secs(5)),
     )
     .await?;
     sqlx::migrate!().run(&pool).await?;
     Ok(pool)
 }
 
-pub(crate) fn write_options(path: &Path) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
-        .synchronous(SqliteSynchronous::Full)
-        .foreign_keys(true)
-        .pragma("secure_delete", "ON")
-        .busy_timeout(Duration::from_secs(5))
-}
-
-pub(crate) async fn flush_erasure<'c>(db: impl Executor<'c, Database = Sqlite>) -> Result<()> {
+pub(crate) async fn flush_erasure(db: &SqlitePool) -> Result<()> {
     let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
         .fetch_one(db)
         .await?;
@@ -78,17 +74,44 @@ pub(crate) async fn put<T: Serialize + Sync>(
     put_revision(db, kind, id, expected, expected + 1, value).await
 }
 
-pub(crate) async fn put_connection(
+pub(crate) trait Setting: Serialize + Sync {
+    const KIND: &'static str;
+    fn id(&self) -> &str;
+    fn set_revision(&mut self, revision: i64);
+}
+
+macro_rules! setting {
+    ($ty:ident, $kind:literal) => {
+        impl Setting for ene_rpc::$ty {
+            const KIND: &'static str = $kind;
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn set_revision(&mut self, revision: i64) {
+                self.revision = revision;
+            }
+        }
+    };
+}
+
+setting!(Character, "character");
+setting!(Companion, "companion");
+setting!(Connection, "connection");
+setting!(Plugin, "plugin");
+setting!(Rule, "rule");
+
+pub(crate) async fn put_setting<T: Setting>(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     expected: i64,
-    value: &mut Connection,
+    value: &mut T,
 ) -> Result<()> {
-    value.revision = sqlx::query_scalar(
-        "UPDATE connection_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
+    let revision = sqlx::query_scalar(
+        "UPDATE settings_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
     )
     .fetch_one(&mut **tx)
     .await?;
-    put_revision(tx, "connection", &value.id, expected, value.revision, value).await
+    value.set_revision(revision);
+    put_revision(tx, T::KIND, value.id(), expected, revision, value).await
 }
 
 async fn put_revision<T: Serialize + Sync>(

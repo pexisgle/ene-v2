@@ -105,15 +105,7 @@ pub(crate) async fn register_device(
         store::acknowledge(&mut db, &key.request_key, &hash, &device).await?;
     }
     drop(db);
-    grants::update(actor, client, &device);
-    actor.observations.retain(|companion, _| {
-        actor
-            .activations
-            .get(companion.as_str())
-            .is_none_or(|active| active.device_id != device.id)
-    });
-    actor.announce_snapshot().await?;
-    Ok(device)
+    grants::update(actor, client, device).await
 }
 
 pub(crate) async fn activate(
@@ -555,7 +547,7 @@ mod tests {
                             mutation: mutation("allow-read"),
                             rule: Some(w::Rule {
                                 operation: "work.read".into(),
-                                allow: true,
+                                effect_mode: w::RuleEffect::Allow.into(),
                                 ..Default::default()
                             })
                             .into(),

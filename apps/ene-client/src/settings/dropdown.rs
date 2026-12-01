@@ -1,4 +1,5 @@
 //! Model and speaker choices displayed by the settings forms.
+use gpui::base::StyledExt as _;
 use gpui::component::{
     IndexPath,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
@@ -45,8 +46,7 @@ impl SelectItem for Choice {
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
         div()
-            .flex()
-            .flex_col()
+            .v_flex()
             .child(self.title())
             .children(self.detail.clone().map(|text| div().text_xs().child(text)))
     }

@@ -19,10 +19,7 @@ pub async fn run(args: HostArgs) -> Result<()> {
         .try_init();
     let (state, runtime) = args.paths()?;
     let access = access::Access::acquire(&state, &runtime)?;
-    if args.reset_history {
-        history::request(&state)?;
-    }
-    history::reset_pending(&state).await?;
+    history::reset_pending(&state, args.reset_history).await?;
     if args.reset_history {
         return Ok(());
     }
@@ -49,20 +46,23 @@ pub async fn run(args: HostArgs) -> Result<()> {
         let shutdown = host.shutdown.clone();
         let exit_on_stdin_eof = args.exit_on_stdin_eof;
         let desktop_parent = args.desktop_parent;
-        axum::serve(listener, api::router(host.clone(), guard))
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    () = wait_for_shutdown(exit_on_stdin_eof, desktop_parent) => shutdown.cancel(),
-                    () = shutdown.cancelled() => {},
-                }
-            })
-            .await?;
+        axum::serve(
+            listener,
+            api::router(host.clone(), guard, access.receipt_key),
+        )
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                () = wait_for_shutdown(exit_on_stdin_eof, desktop_parent) => shutdown.cancel(),
+                () = shutdown.cancelled() => {},
+            }
+        })
+        .await?;
         Ok(())
     }
     .await;
     host.shutdown.cancel();
     actor.await?;
-    history::reset_pending(&state).await?;
+    history::reset_pending(&state, false).await?;
     result
 }
 

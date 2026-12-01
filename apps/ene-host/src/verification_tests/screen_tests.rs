@@ -41,35 +41,7 @@ fn screen_fixture_router() -> axum::Router {
 async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
     use serde_json::json;
 
-    let connection = actor
-        .put_connection(w::ConnectionChange {
-            mutation: mutation("provider", 0),
-            connection: Some(w::Connection {
-                name: "fixture".into(),
-                endpoint,
-                enabled: true,
-                kind: w::ProviderKind::OpenaiCompatible.into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        })
-        .await?;
-    let mut companion = actor.companion("ene").await?;
-    companion.models.push(w::ModelSelection {
-        role: w::model_selection::Role::Work.into(),
-        connection_id: connection.id,
-        model: "fixture".into(),
-        image_input: Some(true),
-        ..Default::default()
-    });
-    actor
-        .put_companion(w::CompanionChange {
-            mutation: mutation("companion", companion.revision),
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    seed_models(actor, endpoint, &[Role::Work], Some(true)).await?;
     crate::device::register_device(actor, w::DeviceChange {
             mutation: mutation("device", 0),
             device: Some(w::Device {

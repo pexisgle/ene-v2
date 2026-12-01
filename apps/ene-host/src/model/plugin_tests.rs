@@ -12,29 +12,27 @@ async fn fixture_models(
     endpoint: String,
 ) -> Result<(Models, Connection)> {
     let package = Package::load(path)?;
-    let plugin = Plugin {
+    let mut plugin = Plugin {
         id: package.manifest.id.clone(),
         path: path.to_string_lossy().into_owned(),
         enabled: true,
-        revision: 1,
         package_digest: package.revision.clone(),
         ..Default::default()
     };
-    let connection = Connection {
+    let mut connection = Connection {
         id: "fixture".into(),
         endpoint,
         plugin_id: plugin.id.clone(),
         entrypoint: entry.into(),
         enabled: true,
-        revision: 1,
         kind: ProviderKind::Plugin.into(),
         ..Default::default()
     };
     let db = store::open(root).await?;
-    let mut write = db.acquire().await?;
-    store::put(&mut write, "plugin", &plugin.id, 0, &plugin).await?;
-    store::put(&mut write, "connection", &connection.id, 0, &connection).await?;
-    drop(write);
+    let mut write = db.begin().await?;
+    store::put_setting(&mut write, 0, &mut plugin).await?;
+    store::put_setting(&mut write, 0, &mut connection).await?;
+    write.commit().await?;
     let models = Models::new(db, root.to_owned())?;
     Ok((models, connection))
 }

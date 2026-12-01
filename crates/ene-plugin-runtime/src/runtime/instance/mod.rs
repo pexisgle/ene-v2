@@ -42,8 +42,8 @@ impl std::fmt::Debug for Instance {
             .finish_non_exhaustive()
     }
 }
-fn extension_timeout(extension: Extension) -> Duration {
-    if extension == Extension::Harness {
+fn execution_timeout(harness: bool) -> Duration {
+    if harness {
         HARNESS_EXECUTION_TIMEOUT
     } else {
         EXECUTION_TIMEOUT
@@ -117,14 +117,7 @@ impl Instance {
         let file = entry.file.clone();
         // A harness entrypoint can run a whole task segment; other extensions
         // keep the short call deadline.
-        let timeout = extension_timeout(
-            entry
-                .provides
-                .iter()
-                .copied()
-                .find(|extension| *extension == Extension::Harness)
-                .unwrap_or(Extension::Llm),
-        );
+        let timeout = execution_timeout(entry.provides.contains(&Extension::Harness));
         let permit = SLOTS
             .clone()
             .try_acquire_owned()
@@ -247,7 +240,7 @@ impl Instance {
         if !entry.provides.contains(&operation.extension()) {
             return Err(anyhow::anyhow!("unsupported_capability"));
         }
-        let timeout = extension_timeout(operation.extension());
+        let timeout = execution_timeout(operation.extension() == Extension::Harness);
         tokio::select! { biased;
             _ = cancel.cancelled() => return Err(anyhow::anyhow!("cancelled")),
             _ = events.closed() => return Err(anyhow::anyhow!("cancelled")),

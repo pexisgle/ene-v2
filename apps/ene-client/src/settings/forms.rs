@@ -34,8 +34,7 @@ fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElem
         .collect();
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(extras(settings, form, cx))
         .children(fields)
@@ -56,7 +55,7 @@ pub(super) fn plain_field(settings: &Settings, index: usize) -> AnyElement {
 /// Whatever the form kind needs besides its plain fields.
 fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
-    let block = div().w_full().flex().flex_col().gap(px(8.));
+    let block = div().w_full().v_flex().gap(px(8.));
     match form {
         Form::Rule => {
             let on = settings.rule_allow;
@@ -64,9 +63,7 @@ fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
                 .child(
                     div()
                         .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .h_flex()
                         .justify_between()
                         .gap(px(8.))
                         .child(
@@ -140,8 +137,7 @@ fn export_scope(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     ];
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .child(
             div()
@@ -153,9 +149,7 @@ fn export_scope(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .children(items.map(|(label, on, id)| {
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(div().text_xs().text_color(theme.ink).child(label))

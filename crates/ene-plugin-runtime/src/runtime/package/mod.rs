@@ -3,9 +3,8 @@
 mod paths;
 mod read;
 
-pub use paths::identifier;
-use paths::{portable_name, relative};
-use read::{Stamp, open_root, read, unchanged};
+use paths::{identifier, portable_name, relative};
+use read::{Stamp, open_root, read};
 
 use crate::runtime::{Result, limits::MAX_CODE};
 use ene_plugin::*;
@@ -21,8 +20,7 @@ pub struct Package {
     pub root: PathBuf,
     pub manifest: Manifest,
     pub revision: String,
-    files: Arc<BTreeMap<String, Vec<u8>>>,
-    stamps: Arc<BTreeMap<String, Stamp>>,
+    files: Arc<BTreeMap<String, (Vec<u8>, Stamp)>>,
 }
 impl Package {
     pub fn load(root: &Path) -> Result<Self> {
@@ -109,11 +107,10 @@ impl Package {
                 return Err(anyhow::anyhow!("invalid_package"));
             }
         }
-        let mut files = BTreeMap::from([("manifest.json".to_string(), raw)]);
-        let mut stamps = BTreeMap::from([("manifest.json".to_string(), manifest_stamp)]);
+        let mut total = raw.len() as u64;
+        let mut files = BTreeMap::from([("manifest.json".to_owned(), (raw, manifest_stamp))]);
         let mut portable_names = BTreeMap::new();
         portable_name(&mut portable_names, "manifest.json")?;
-        let mut total = files["manifest.json"].len() as u64;
         for path in manifest
             .entrypoints
             .iter()
@@ -121,20 +118,13 @@ impl Package {
             .filter(|file| !file.is_empty())
             .collect::<BTreeSet<_>>()
         {
-            if files.contains_key(path) {
-                return Err(anyhow::anyhow!("invalid_package"));
-            }
             portable_name(&mut portable_names, path)?;
-            let (data, stamp) = read(&directory, path, MAX_CODE)?;
-            total += data.len() as u64;
-            if total > MAX_CODE {
-                return Err(anyhow::anyhow!("invalid_package"));
-            }
-            files.insert(path.clone(), data);
-            stamps.insert(path.clone(), stamp);
+            let (bytes, stamp) = read(&directory, path, MAX_CODE - total)?;
+            total += bytes.len() as u64;
+            files.insert(path.clone(), (bytes, stamp));
         }
         let mut hash = Sha256::new();
-        for (path, bytes) in &files {
+        for (path, (bytes, _)) in &files {
             hash.update((path.len() as u64).to_le_bytes());
             hash.update(path.as_bytes());
             hash.update((bytes.len() as u64).to_le_bytes());
@@ -145,18 +135,15 @@ impl Package {
             manifest,
             revision: hex::encode(hash.finalize()),
             files: Arc::new(files),
-            stamps: Arc::new(stamps),
         })
     }
-    /// Metadata-only check for listings; enforcement uses `verify`.
-    pub fn current(&self) -> bool {
+    #[cfg(unix)]
+    fn current(&self) -> bool {
         let Ok(root) = open_root(&self.root) else {
             return false;
         };
-        self.stamps.iter().all(|(path, stamp)| {
-            read::open_code(&root, path)
-                .and_then(|file| file.metadata().map_err(Into::into))
-                .is_ok_and(|metadata| unchanged(&metadata, stamp))
+        self.files.iter().all(|(path, (_, expected))| {
+            read::open_code(&root, path).is_ok_and(|(_, stamp)| stamp == *expected)
         })
     }
     pub fn verify(&self) -> Result<()> {
@@ -183,7 +170,7 @@ impl Package {
     pub fn code(&self, path: &str) -> Result<&[u8]> {
         self.files
             .get(path)
-            .map(Vec::as_slice)
+            .map(|(bytes, _)| bytes.as_slice())
             .ok_or(anyhow::anyhow!("invalid_package"))
     }
 }
@@ -193,12 +180,25 @@ mod tests {
     #[test]
     fn package_paths_cannot_name_devices_or_streams() {
         for path in [
-            "../x", "/x", "C:/x", "x:stream", "x\\y", "a/./b", "a//b", "NUL.txt", "com1", "a.",
+            "../x",
+            "/x",
+            "C:/x",
+            "x:stream",
+            "x\\y",
+            "a/./b",
+            "a//b",
+            "NUL.txt",
+            "com1",
+            "a.",
             "a ",
+            "lpt³.log",
+            "Com9 .txt",
         ] {
             assert!(!super::relative(path), "{path}");
         }
-        assert!(super::relative("日本語/main.wasm"));
+        for path in ["日本語/main.wasm", "com10.txt", "lpt0", "companion.wasm"] {
+            assert!(relative(path), "{path}");
+        }
     }
     use super::*;
     fn directory(path: &Path) {

@@ -6,39 +6,7 @@ async fn register_echo_tool(
     actor: &mut Actor,
     endpoint: String,
 ) -> Result<tokio::sync::broadcast::Receiver<w::Event>> {
-    let mut companion = actor.companion("ene").await?;
-    let model = actor
-        .put_connection(w::ConnectionChange {
-            mutation: mutation("model", 0),
-            connection: Some(w::Connection {
-                name: "fixture".into(),
-                enabled: true,
-                endpoint,
-                kind: w::ProviderKind::OpenaiCompatible.into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        })
-        .await?;
-    for role in [
-        w::model_selection::Role::Work,
-        w::model_selection::Role::Dialogue,
-    ] {
-        companion.models.push(w::ModelSelection {
-            role: role.into(),
-            connection_id: model.id.clone(),
-            model: "fixture".into(),
-            ..Default::default()
-        });
-    }
-    actor
-        .put_companion(w::CompanionChange {
-            mutation: mutation("companion", companion.revision),
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    seed_models(actor, endpoint, &[Role::Work, Role::Dialogue], None).await?;
     actor
         .put_connection(w::ConnectionChange {
             mutation: mutation("echo", 0),

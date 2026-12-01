@@ -30,8 +30,7 @@ impl Onboarding {
         let busy = self.busy;
         let voice_open = self.voice_open;
         div()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(6.))
             .pt(px(8.))
             .border_t_1()
@@ -48,7 +47,7 @@ impl Onboarding {
                         "onboard-voicevox",
                         "VOICEVOXを起動して使う",
                         ButtonStyle::new(Tone::Mint)
-                            .icon(Icon::Volume)
+                            .icon(Icon::Volume2)
                             .enabled(!busy),
                         theme,
                         move |_, cx| {
@@ -101,8 +100,7 @@ impl Onboarding {
         let query = value(&self.speaker_filter, cx).to_ascii_lowercase();
         let chosen = self.speaker.clone();
         div()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(4.))
             .child(Input::new(&self.speaker_filter))
             .child(

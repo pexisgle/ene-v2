@@ -5,50 +5,25 @@
 
 #![cfg(windows)]
 
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, RECT},
-    System::Threading::GetCurrentThreadId,
+    Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
-        EnumThreadWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
 };
-
-/// The title the pod window is created with.
-pub const POD_TITLE: &str = "ene-companion-pod";
 
 /// A found pod window. Holding one borrows nothing; the OS owns the window.
 #[derive(Clone, Copy, Debug)]
 pub struct PodWindow(HWND);
 
 impl PodWindow {
-    /// Finds the pod window on the calling thread, if it exists yet.
-    pub fn current() -> Option<Self> {
-        unsafe extern "system" fn find_pod(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-            let mut buf = [0u16; 64];
-            // SAFETY: `buf` is a valid, correctly sized UTF-16 buffer and
-            // `GetWindowTextW` writes at most `buf.len()` code units into it.
-            let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-            if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == POD_TITLE {
-                let slot = lparam.0 as *mut Option<HWND>;
-                // SAFETY: `lparam` carries a `*mut Option<HWND>` that outlives
-                // the enumeration; `current` holds it on its own stack frame.
-                unsafe { *slot = Some(hwnd) };
-                return false.into();
-            }
-            true.into()
+    pub fn for_window(window: &impl HasWindowHandle) -> Option<Self> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(raw) => Some(Self(HWND(raw.hwnd.get() as *mut _))),
+            _ => None,
         }
-        let mut found: Option<HWND> = None;
-        let lparam = LPARAM(&raw mut found as isize);
-        // SAFETY: `GetCurrentThreadId` takes no pointer and cannot fail.
-        let thread_id = unsafe { GetCurrentThreadId() };
-        // SAFETY: `find_pod` matches `WNDENUMPROC` and only writes through the
-        // `lparam` pointer described above.
-        unsafe {
-            let _discarded = EnumThreadWindows(thread_id, Some(find_pod), lparam);
-        }
-        found.map(Self)
     }
 
     /// The window's bottom edge, in virtual-screen pixels.

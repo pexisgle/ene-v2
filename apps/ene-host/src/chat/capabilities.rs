@@ -1,21 +1,6 @@
 use super::*;
-use crate::approval::Operation;
+use crate::{approval::Operation, device::grants::dialogue_tool};
 use serde_json::Map;
-
-fn exposed(capability: &w::Capability, trigger: Trigger) -> bool {
-    capability.name.starts_with("body.")
-        || (!matches!(trigger, Trigger::Event | Trigger::Schedule)
-            && capability.name.starts_with("eye.")
-            && !capability.tool_name.is_empty())
-}
-
-fn alias(capability: &w::Capability) -> String {
-    if capability.tool_name.is_empty() {
-        crate::device::grants::tool_name(&capability.name)
-    } else {
-        capability.tool_name.clone()
-    }
-}
 
 fn available<'a>(actor: &'a Actor, companion: &str) -> &'a [w::Capability] {
     actor
@@ -34,14 +19,12 @@ pub(super) async fn definitions(
     let capabilities = host
         .call(move |actor| Box::pin(async move { Ok(available(actor, &companion).to_vec()) }))
         .await?;
-    let mut names = std::collections::HashSet::new();
     capabilities
         .into_iter()
-        .filter(|cap| exposed(cap, trigger))
-        .filter_map(|cap| {
-            let name = alias(&cap);
-            names.insert(name.clone()).then_some((name, cap))
+        .filter(|cap| {
+            !cap.name.starts_with("eye.") || !matches!(trigger, Trigger::Event | Trigger::Schedule)
         })
+        .filter_map(|cap| Some((dialogue_tool(&cap)?.into_owned(), cap)))
         .map(|(name, cap)| {
             let mut description = cap.description;
             if !cap.presets.is_empty() {
@@ -76,12 +59,9 @@ pub(super) async fn invoke(
     let action = host
         .call(move |actor| {
             Box::pin(async move {
-                let mut eligible = available(actor, &companion)
+                let capability = available(actor, &companion)
                     .iter()
-                    .filter(|cap| exposed(cap, Trigger::User) && alias(cap) == name);
-                let capability = eligible
-                    .next()
-                    .filter(|_| eligible.next().is_none())
+                    .find(|cap| dialogue_tool(cap).as_deref() == Some(name.as_str()))
                     .ok_or_else(|| missing("device capability no longer available"))?;
                 let action =
                     crate::device::prepare_device(actor, &companion, &capability.name, input)?;

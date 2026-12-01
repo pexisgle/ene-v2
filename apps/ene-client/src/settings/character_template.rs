@@ -7,17 +7,24 @@ use crate::ui::widgets::ButtonStyle;
 pub(super) fn row(cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let chips = STARTERS.iter().map(|starter| {
-        let specs = starter.fields();
         widgets::action_button(
             format!("character-template-{}", starter.id),
             starter.name,
             ButtonStyle::new(Tone::Soft).icon(Icon::Sparkles),
             cx,
             move |window, gpui, cx| {
-                for (index, value) in &specs {
+                for (index, value) in [
+                    starter.name,
+                    starter.persona,
+                    starter.speech,
+                    starter.facets,
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     window
                         .editor()
-                        .set_field_value(*index, value.clone(), gpui, cx);
+                        .set_field_value(index, value.to_owned(), gpui, cx);
                 }
                 cx.notify();
             },
@@ -25,9 +32,7 @@ pub(super) fn row(cx: &Context<Window>) -> AnyElement {
     });
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .flex_wrap()
         .gap(px(6.))
         .child(
@@ -47,18 +52,6 @@ struct Starter {
     persona: &'static str,
     speech: &'static str,
     facets: &'static str,
-}
-
-impl Starter {
-    /// The field writes this template performs, in `(index, value)` pairs.
-    fn fields(&self) -> Vec<(usize, String)> {
-        vec![
-            (0, self.name.to_owned()),
-            (1, self.persona.to_owned()),
-            (2, self.speech.to_owned()),
-            (3, self.facets.to_owned()),
-        ]
-    }
 }
 
 const STARTERS: [Starter; 3] = [

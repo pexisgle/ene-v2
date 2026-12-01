@@ -395,9 +395,12 @@ message Rule {
   string operation = 2;
   string receiver = 3;
   string effect = 4;
-  bool allow = 5;
+  reserved 5;
+  reserved "allow";
   string pattern = 6;
   RuleEffect effect_mode = 7;
+  string id = 8;
+  int64 revision = 9;
 }
 enum RuleEffect {
   RULE_EFFECT_UNSPECIFIED = 0;

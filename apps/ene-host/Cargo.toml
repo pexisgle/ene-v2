@@ -12,6 +12,7 @@ agent-client-protocol = "5.6.1"
 async-stream.workspace = true
 axum = { workspace = true, features = ["http2"] }
 base64.workspace = true
+blake3 = "1"
 buffa.workspace = true
 bytes.workspace = true
 cap-fs-ext.workspace = true

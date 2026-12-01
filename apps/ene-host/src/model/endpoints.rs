@@ -14,18 +14,6 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
     } else {
         None
     };
-    let mut env: Vec<(&str, &str)> = connection
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    env.sort_unstable();
-    let mut headers: Vec<(&str, &str)> = connection
-        .headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    headers.sort_unstable();
     store::fingerprint(&(
         &connection.id,
         connection.kind,
@@ -38,8 +26,8 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
         &connection.cwd,
         &connection.secret_env_var,
         &connection.auth_header,
-        env,
-        headers,
+        &connection.env,
+        &connection.headers,
         effective_receiver,
     ))
 }
@@ -47,7 +35,7 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
 pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
     let url = url::Url::parse(endpoint)
         .ok()
-        .filter(ene_core::policy::safe_url)
+        .filter(ene_domain::safe_http_url)
         .ok_or_else(|| invalid("invalid provider endpoint"))?;
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -62,11 +50,7 @@ pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
 }
 
 pub(crate) fn native_provider(adapter: &str) -> Result<ProviderId> {
-    let canonical = match adapter {
-        "gemini" => "gcp.gemini",
-        other => other,
-    };
-    ProviderId::catalog(canonical)
+    ProviderId::catalog(adapter)
         .filter(|provider| provider.config("").is_some())
         .ok_or_else(|| invalid("unknown native provider"))
 }

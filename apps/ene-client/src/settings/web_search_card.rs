@@ -8,7 +8,9 @@ use super::*;
 use crate::ui::widgets::ButtonStyle;
 
 /// The engines the quick-switch row offers, in display order.
-const ENGINES: &[crate::provider_choices::Preset] = crate::provider_choices::SEARCH;
+const ENGINES: &[ene_rpc::provider_choices::Preset] = ene_rpc::provider_choices::SEARCH;
+const ENDPOINT: &str = "検索エンドポイント URL";
+const API_KEY: &str = "API キー（不要なエンジンは空欄）";
 
 pub(in crate::settings) struct SearchCard {
     endpoint: Entity<InputState>,
@@ -21,8 +23,8 @@ pub(in crate::settings) struct SearchCard {
 impl SearchCard {
     pub(in crate::settings) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
-            endpoint: endpoint_input(window, cx, ""),
-            secret: secret_input(window, cx),
+            endpoint: line_input(window, cx, ENDPOINT, "", false),
+            secret: line_input(window, cx, API_KEY, "", true),
             adapter: None,
             open: false,
         }
@@ -34,12 +36,10 @@ impl SearchCard {
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
-        let endpoint = self.endpoint.read(cx).value().to_string();
-        let secret = self.secret.read(cx).value().to_string();
-        self.endpoint = endpoint_input(window, cx, &endpoint);
-        self.secret = secret_input(window, cx);
-        self.secret
-            .update(cx, |input, cx| input.set_value(secret, window, cx));
+        let endpoint = self.endpoint.read(cx).value();
+        let secret = self.secret.read(cx).unmask_value();
+        self.endpoint = line_input(window, cx, ENDPOINT, endpoint, false);
+        self.secret = line_input(window, cx, API_KEY, secret, true);
     }
 
     /// Adopts the saved engine so the card opens on what the host will use.
@@ -113,16 +113,12 @@ impl SearchCard {
                     .w_full()
                     .px(px(16.))
                     .py(px(12.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .justify_between()
                     .gap(px(12.))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .h_flex()
                             .gap(px(8.))
                             .child(crate::ui::icons::icon(Icon::Search, 15., theme.accent))
                             .child(
@@ -138,7 +134,7 @@ impl SearchCard {
                         "search-edit",
                         if open { "閉じる" } else { "設定" },
                         ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost })
-                            .icon(Icon::Sliders),
+                            .icon(Icon::SlidersVertical),
                         cx,
                         |window, _, cx| {
                             let settings = window.editor();
@@ -178,9 +174,7 @@ impl SearchCard {
             .child(
                 div()
                     .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .justify_between()
                     .gap(px(8.))
                     .child(
@@ -242,27 +236,6 @@ impl SearchCard {
     }
 }
 
-fn endpoint_input(
-    window: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-    text: &str,
-) -> Entity<InputState> {
-    let text = text.to_owned();
-    cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("検索エンドポイント URL")
-            .default_value(text)
-    })
-}
-
-fn secret_input(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Entity<InputState> {
-    cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("API キー（不要なエンジンは空欄）")
-            .masked(true)
-    })
-}
-
 /// The saved connection the quick card follows.
 pub(in crate::settings) fn active(connections: &[w::Connection]) -> Option<&w::Connection> {
     connections
@@ -277,7 +250,7 @@ pub(in crate::settings) fn active(connections: &[w::Connection]) -> Option<&w::C
 
 /// The label a search adapter carries in the design vocabulary.
 pub(in crate::settings) fn engine_label(adapter: &str) -> String {
-    crate::provider_choices::search_preset(adapter)
+    ene_rpc::provider_choices::search_preset(adapter)
         .map_or_else(|| adapter.to_owned(), |preset| preset.label.to_owned())
 }
 

@@ -19,8 +19,7 @@ pub(super) fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) 
         .bg(theme.bg_surface)
         .shadow(theme.float_shadow())
         .p(px(10.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
             this.menu_open = false;
@@ -50,9 +49,9 @@ fn mode_row(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
                 "履歴を表示"
             },
             ButtonStyle::new(Tone::Primary).icon(if expanded {
-                Icon::ChatCollapse
+                Icon::Minimize2
             } else {
-                Icon::ChatExpand
+                Icon::Maximize2
             }),
             theme,
             move |window, cx| {
@@ -102,8 +101,7 @@ fn companion_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui:
             })
     });
     div()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .pt(px(4.))
         .border_t_1()
@@ -158,9 +156,9 @@ fn toggle_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Di
                 "音声 オフ"
             },
             ButtonStyle::new(if speaker { Tone::Mint } else { Tone::Ghost }).icon(if speaker {
-                Icon::Volume
+                Icon::Volume2
             } else {
-                Icon::VolumeOff
+                Icon::VolumeX
             }),
             theme,
             move |_, cx| {

@@ -60,15 +60,17 @@ fn commands_are_ordered_and_invalid_changes_are_atomic() {
     let mut h = Harness::new();
     let config = Config {
         playing: false,
-        ..Config::for_model("a.vrm")
+        ..Config::for_model("b.vrm")
     };
     let replies = h.batch(vec![
         add(),
-        Command::Set {
+        Command::Update {
+            placement: Default::default(),
             character: "a".into(),
             config: config.clone(),
         },
-        Command::Set {
+        Command::Update {
+            placement: Default::default(),
             character: "a".into(),
             config: Config::for_model("bad"),
         },
@@ -78,15 +80,15 @@ fn commands_are_ordered_and_invalid_changes_are_atomic() {
         [
             FrameOutput::Reply {
                 id: 1,
-                result: Ok(())
+                accepted: true
             },
             FrameOutput::Reply {
                 id: 2,
-                result: Ok(())
+                accepted: true
             },
             FrameOutput::Reply {
                 id: 3,
-                result: Err(_)
+                accepted: false
             },
             FrameOutput::Event(AvatarEvent::State {
                 status: AvatarStatus::Loading,
@@ -115,7 +117,10 @@ fn updating_size_keeps_the_last_renderer_placement() {
         },
         Command::Update {
             character: "a".into(),
-            config: Config::for_model("a.vrm").with_scale(120.),
+            config: Config {
+                size_percent: 120.,
+                ..Config::for_model("a.vrm")
+            },
             placement: Default::default(),
         },
     ]);

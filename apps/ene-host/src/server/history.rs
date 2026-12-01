@@ -1,6 +1,5 @@
 use crate::store;
 use anyhow::{Result, ensure};
-use sqlx::{Connection as _, SqliteConnection};
 use std::{fs, io, path::Path};
 
 const MARKER: &str = "reset-history";
@@ -17,9 +16,9 @@ pub(crate) fn request(state: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn reset_pending(state: &Path) -> Result<()> {
+pub(super) async fn reset_pending(state: &Path, requested: bool) -> Result<()> {
     let marker = state.join(MARKER);
-    if !marker.try_exists()? {
+    if !requested && !marker.try_exists()? {
         return Ok(());
     }
     let journals = state.join(JOURNALS);
@@ -30,11 +29,14 @@ pub(super) async fn reset_pending(state: &Path) -> Result<()> {
         !(active && staged),
         "both active and staged conversation logs exist"
     );
+    let db = store::open(state).await?;
+    if requested {
+        request(state)?;
+    }
     if active {
         fs::rename(&journals, &retired)?;
     }
 
-    let db = store::open(state).await?;
     let mut tx = db.begin().await?;
     sqlx::raw_sql(
         "DELETE FROM records WHERE kind IN ('work','mind','acp_session');
@@ -52,63 +54,10 @@ pub(super) async fn reset_pending(state: &Path) -> Result<()> {
     store::flush_erasure(&db).await?;
     db.close().await;
 
-    reset_legacy_history(state).await?;
     if active || staged {
         fs::remove_dir_all(retired)?;
     }
     fs::remove_file(marker)?;
-    Ok(())
-}
-
-async fn reset_legacy_history(state: &Path) -> Result<()> {
-    let database = state.join("host.sqlite3");
-    match fs::symlink_metadata(&database) {
-        Ok(metadata) => ensure!(metadata.is_file(), "expected a legacy database file"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return remove_legacy_journals(state);
-        }
-        Err(error) => return Err(error.into()),
-    }
-    let mut db = SqliteConnection::connect_with(&store::write_options(&database)).await?;
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::raw_sql(
-        "DELETE FROM memory_edges;
-         DELETE FROM memory_injections;
-         DELETE FROM mind_operations;
-         DELETE FROM memories;
-         INSERT INTO memories_fts(memories_fts) VALUES('rebuild');
-         DELETE FROM device_operations;
-         DELETE FROM approval_requests;
-         DELETE FROM work_runs;
-         DELETE FROM work_sessions;
-         DELETE FROM skills;",
-    )
-    .execute(&mut *tx)
-    .await?;
-    let empty_mind = serde_json::json!({
-        "emotion": {"schema": "ene.emotion.v1", "json": {}},
-        "relationships": {"schema": "ene.relationships.v1", "json": []},
-        "tendencies": {"schema": "ene.tendencies.v1", "json": []},
-        "concerns": {"schema": "ene.concerns.v1", "json": []}
-    });
-    sqlx::query("UPDATE companions SET state=?, state_revision=state_revision+1 WHERE state<>?")
-        .bind(sqlx::types::Json(&empty_mind))
-        .bind(sqlx::types::Json(&empty_mind))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    store::flush_erasure(&mut db).await?;
-    db.close().await?;
-    remove_legacy_journals(state)
-}
-
-fn remove_legacy_journals(state: &Path) -> Result<()> {
-    for name in ["rig", "rig-reset-pending"] {
-        let path = state.join(name);
-        if directory_exists(&path)? {
-            fs::remove_dir_all(path)?;
-        }
-    }
     Ok(())
 }
 
@@ -131,16 +80,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn an_incompatible_database_cannot_stage_a_reset() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let path = state.path();
+        let db = store::open(path).await?;
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00'")
+            .execute(&db)
+            .await?;
+        db.close().await;
+        fs::create_dir(path.join(JOURNALS))?;
+        assert!(reset_pending(path, true).await.is_err());
+        assert!(path.join(JOURNALS).is_dir());
+        assert!(!path.join(RETIRED).exists());
+        assert!(!path.join(MARKER).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn history_reset_removes_learned_data_and_leaves_settings() -> Result<()> {
         let state = tempfile::tempdir()?;
         let path = state.path();
         fs::create_dir(path.join(JOURNALS))?;
         fs::write(path.join(JOURNALS).join("ene.jsonl"), "old conversation")?;
-        let db = sqlx::SqlitePool::connect_with(
-            store::write_options(&path.join("ene-v2.sqlite")).create_if_missing(true),
-        )
-        .await?;
-        sqlx::migrate!().run_to(6, &db).await?;
+        let db = store::open(path).await?;
         sqlx::raw_sql(
             "INSERT INTO records VALUES('mind','ene',1,'{}');
              INSERT INTO records VALUES('acp_session','resume-key',1,'\"old-session\"');
@@ -150,7 +112,7 @@ mod tests {
              INSERT INTO receipts(key,fingerprint,response) VALUES('schedule-work:pending','hash','{\"memory\":{\"text\":\"private\"}}');
              INSERT INTO receipts(key,erased) VALUES('erased-memory',1);
              INSERT INTO schedules VALUES('keep','ene','queued work',NULL,'UTC',1),('future','ene','future schedule',NULL,'UTC',2);
-             INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at) VALUES('keep',1,'started',1),('future',2,'pending',2);
+             INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at,work_started) VALUES('keep',1,'started',1,1),('future',2,'pending',2,0);
              INSERT INTO records VALUES('work','w',1,'{\"companionId\":\"ene\",\"runs\":[{\"id\":\"r\"}]}');
              INSERT INTO receipts(key,fingerprint,response) VALUES('schedule-work:started','hash','{\"sessionId\":\"w\",\"id\":\"r\"}');",
         )
@@ -158,8 +120,8 @@ mod tests {
         .await?;
         db.close().await;
         request(path)?;
-        reset_pending(path).await?;
-        reset_pending(path).await?;
+        reset_pending(path, false).await?;
+        reset_pending(path, false).await?;
         assert!(!path.join(JOURNALS).exists());
         assert!(!path.join(RETIRED).exists());
 

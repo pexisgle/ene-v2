@@ -43,7 +43,7 @@ pub(super) fn open(
         .as_ref()
         .map_or_else(String::new, |selection| selection.model.clone());
     let dimensions = assigned.as_ref().map_or_else(
-        || crate::provider_choices::embedding_dimensions(&connection.adapter),
+        || ene_rpc::provider_choices::embedding_dimensions(&connection.adapter),
         |selection| selection.dimensions,
     );
     settings.role = role;
@@ -111,14 +111,12 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     });
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .gap(px(4.))
                 .child(
                     div()
@@ -153,8 +151,7 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
     let choices: Vec<Choice> = settings.models_for(&settings.connection.id);
     let mut block = div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .child(widgets::labeled_field("モデル ID", field, theme));
     if choices.is_empty() {
@@ -174,8 +171,10 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
         let editor = window.editor();
         editor.set_field_value(0, value.clone(), gpui, cx);
-        let width =
-            crate::provider_choices::embedding_model_dimensions(&editor.connection.adapter, value);
+        let width = ene_rpc::provider_choices::embedding_model_dimensions(
+            &editor.connection.adapter,
+            value,
+        );
         if editor.role == Role::Embedding && width > 0 {
             editor.set_field_value(1, dimensions_text(width), gpui, cx);
         }
@@ -199,12 +198,10 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
 fn connection_tools(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let id = settings.connection.id.clone();
     let enabled = !id.is_empty();
-    let hint = crate::provider_choices::embedding_dimensions(&settings.connection.adapter);
+    let hint = ene_rpc::provider_choices::embedding_dimensions(&settings.connection.adapter);
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(
@@ -223,7 +220,7 @@ fn connection_tools(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
             "role-fetch-models",
             "モデル一覧を取得",
             ButtonStyle::new(Tone::Ghost)
-                .icon(Icon::Refresh)
+                .icon(Icon::RefreshCw)
                 .enabled(enabled),
             cx,
             move |window, _, cx| {

@@ -1,10 +1,11 @@
 //! Bounded search through open workspace directory capabilities.
 
 use super::{
-    GREP_BYTES, MAX_RESULTS, OUTPUT_LIMIT, SCAN_LIMIT, WorkToolError,
+    GREP_BYTES, MAX_RESULTS, OUTPUT_LIMIT, SCAN_LIMIT,
     files::Workspace,
     helpers::{relative, text},
 };
+use anyhow::Result;
 use cap_fs_ext::DirExt as _;
 use cap_std::fs::{Dir, FileType};
 use schemars::JsonSchema;
@@ -40,11 +41,7 @@ pub(super) fn max_results() -> NonZeroUsize {
 }
 
 impl Workspace {
-    pub(super) fn search(
-        &self,
-        browse: &Browse,
-        search: Search<'_>,
-    ) -> Result<Value, WorkToolError> {
+    pub(super) fn search(&self, browse: &Browse, search: Search<'_>) -> Result<Value> {
         let path = relative(&browse.path)?;
         let limit = browse.limit.get().min(MAX_RESULTS);
         let mut entries = Vec::new();

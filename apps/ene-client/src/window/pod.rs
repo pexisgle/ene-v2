@@ -25,8 +25,7 @@ pub(super) fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyE
         .px(px(16.))
         .pt(px(12.))
         .pb(px(12.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(6.))
         .child(drag_strip(fill, &theme))
         .when(!window.notice.is_empty(), |this| {
@@ -41,8 +40,7 @@ pub(super) fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyE
         .w_full()
         .when(fill, |this| this.flex_1().min_h_0())
         .pt(px(14.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(bubble)
         .child(tail_dot(window.tail_left, &theme))
@@ -84,8 +82,7 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
         ("ホストへ接続しています", "ene-host の起動を待っています。")
     };
     div()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .child(
             div()
@@ -114,8 +111,7 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
 fn approval_list(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let cards = approvals::render_approval_cards(window, cx);
     div()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .flex_1()
         .min_h_0()
@@ -134,9 +130,7 @@ fn drag_strip(fill: bool, theme: &Theme) -> gpui::Div {
         div()
             .w_full()
             .h(if fill { px(18.) } else { px(10.) })
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .justify_end(),
         false,
     )
@@ -166,9 +160,7 @@ fn badge(window: &Window, status: layout::PodStatus, theme: &Theme) -> gpui::Div
             .text_color(theme.accent_fg)
             .text_xs()
             .font_weight(gpui::FontWeight::BOLD)
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .gap(px(5.))
             .child(icon(Icon::Sparkles, 12., theme.accent_fg))
             .child(div().size(px(6.)).rounded_full().bg(status.tint(theme)))
@@ -200,14 +192,6 @@ fn tail_dot(left: bool, theme: &Theme) -> gpui::Div {
                 .border_color(theme.border_float)
                 .shadow(theme.float_shadow()),
         )
-}
-
-/// Keeps the pod above other windows without stealing focus.
-pub(super) fn ensure_topmost() {
-    #[cfg(windows)]
-    if let Some(pod) = ene_platform_os::window::PodWindow::current() {
-        pod.keep_topmost();
-    }
 }
 
 /// The text of a send that has not reached the host, if any.

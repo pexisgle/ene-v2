@@ -128,13 +128,14 @@ impl Rig {
 
     /// Used during ordered constraints and spring chains, before full propagation.
     fn global(&self, local: &[Transform], node: usize) -> Mat4 {
-        let mut world = local[node].matrix();
-        let mut parent = self.parent[node];
-        while let Some(index) = parent {
-            world = local[index].matrix() * world;
-            parent = self.parent[index];
-        }
-        world
+        self.ancestors(node)
+            .fold(local[node].matrix(), |world, parent| {
+                local[parent].matrix() * world
+            })
+    }
+
+    fn ancestors(&self, node: usize) -> impl Iterator<Item = usize> {
+        std::iter::successors(self.parent[node], |&parent| self.parent[parent])
     }
 
     fn rest_parent(&self, node: usize) -> Mat4 {

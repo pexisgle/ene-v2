@@ -345,20 +345,32 @@ mod tests {
         app
     }
 
+    fn capture(app: &mut App, target: &Handle<Image>) -> Image {
+        use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+
+        let (send, receive) = std::sync::mpsc::channel();
+        app.world_mut()
+            .spawn(Screenshot::image(target.clone()))
+            .observe(move |event: On<ScreenshotCaptured>| {
+                send.send(event.image.clone()).unwrap();
+            });
+        (0..1000)
+            .find_map(|_| {
+                app.update();
+                receive.try_recv().ok()
+            })
+            .expect("GPU screenshot did not complete")
+    }
+
     #[test]
     #[ignore = "requires a GPU; runs in CI with lavapipe"]
     fn mtoon_diffuse_preserves_authored_color_under_unit_lighting() {
         use bevy::{
             camera::{Exposure, RenderTarget, ScalingMode},
             core_pipeline::tonemapping::Tonemapping,
-            render::view::screenshot::{Screenshot, ScreenshotCaptured},
         };
 
-        #[derive(Resource, Default)]
-        struct Capture(Option<Image>);
-
         let mut app = gpu_app(ClearColor(Color::NONE));
-        app.init_resource::<Capture>();
         let color = Color::linear_rgb(0.25, 0.5, 0.75);
         let toon = schema::Toon::compile(&json!({"specVersion":"1.0"})).unwrap();
         let material = app
@@ -419,23 +431,8 @@ mod tests {
             for _ in 0..30 {
                 app.update();
             }
-            app.world_mut()
-                .spawn(Screenshot::image(target.clone()))
-                .observe(
-                    |event: On<ScreenshotCaptured>, mut capture: ResMut<Capture>| {
-                        capture.0 = Some(event.image.clone());
-                    },
-                );
-            let image = (0..1000)
-                .find_map(|_| {
-                    app.update();
-                    app.world_mut().resource_mut::<Capture>().0.take()
-                })
-                .expect("GPU screenshot did not complete")
-                .try_into_dynamic()
-                .unwrap()
-                .to_rgba8();
-            let actual = image.get_pixel(16, 16).0;
+            let image = capture(&mut app, &target);
+            let actual = image.get_color_at(16, 16).unwrap().to_srgba().to_u8_array();
             let expected = color.to_srgba().to_u8_array();
             for channel in 0..4 {
                 assert!(
@@ -443,7 +440,11 @@ mod tests {
                     "direct={direct}: rendered {actual:?}, expected {expected:?}"
                 );
             }
-            assert_eq!(image.get_pixel(0, 0).0[3], 0, "transparent background");
+            assert_eq!(
+                image.get_color_at(0, 0).unwrap().alpha(),
+                0.,
+                "transparent background"
+            );
         }
     }
 
@@ -518,12 +519,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; runs in CI with lavapipe"]
     fn review_transformed_shading_shift_gradient_matches_reference_pixels() {
-        use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
-        #[derive(Resource, Default)]
-        struct Capture(Option<Image>);
-
         let mut app = gpu_app(ClearColor(Color::NONE));
-        app.init_resource::<Capture>();
         let (body, target, gradient) = setup_gradient_shift_scene(&mut app);
         for (scale, rotation, offset) in [
             ([-0.6f32, 0.4], std::f32::consts::FRAC_PI_3, [0.7f32, 0.1]),
@@ -559,32 +555,12 @@ mod tests {
                 app.update();
             }
             assert_specialized_pipelines_ok(&app, &[body]);
-            app.world_mut()
-                .spawn(Screenshot::image(target.clone()))
-                .observe(
-                    |event: On<ScreenshotCaptured>, mut capture: ResMut<Capture>| {
-                        capture.0 = Some(event.image.clone());
-                    },
-                );
-            let image = (0..1000)
-                .find_map(|_| {
-                    app.update();
-                    app.world_mut().resource_mut::<Capture>().0.take()
-                })
-                .expect("GPU screenshot did not complete")
-                .try_into_dynamic()
-                .unwrap()
-                .to_rgba8();
-            assert_gradient_pixels(|x, y| image.get_pixel(x, y).0, scale, rotation, offset);
+            let image = capture(&mut app, &target);
+            assert_gradient_pixels(&image, scale, rotation, offset);
         }
     }
 
-    fn assert_gradient_pixels(
-        pixel: impl Fn(u32, u32) -> [u8; 4],
-        scale: [f32; 2],
-        rotation: f32,
-        offset: [f32; 2],
-    ) {
+    fn assert_gradient_pixels(image: &Image, scale: [f32; 2], rotation: f32, offset: [f32; 2]) {
         for y in [6, 15, 24] {
             for x in [5, 14, 25] {
                 let uv = [(x as f32 + 0.5) / 32., (y as f32 + 0.5) / 32.];
@@ -596,10 +572,7 @@ mod tests {
                 let expected = Color::linear_rgb(linear, linear, linear)
                     .to_srgba()
                     .to_u8_array();
-                let actual = pixel(x, y);
-                eprintln!(
-                    "shift scale={scale:?} pixel=({x},{y}) u={u} actual={actual:?} expected={expected:?}"
-                );
+                let actual = image.get_color_at(x, y).unwrap().to_srgba().to_u8_array();
                 for channel in 0..4 {
                     assert!(
                         actual[channel].abs_diff(expected[channel]) <= 2,

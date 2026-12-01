@@ -52,7 +52,6 @@ pub(crate) async fn put_plugin(
         return Ok(saved);
     }
     let previous_path = previous.as_ref().map(|plugin| plugin.path.clone());
-    let revision = mutation.revision;
     crate::configuration::staged(
         move || {
             let path = std::path::PathBuf::from(&plugin.path);
@@ -63,7 +62,6 @@ pub(crate) async fn put_plugin(
             plugin.id = package.manifest.id.clone();
             plugin.label = package.manifest.name.clone();
             plugin.package_digest = package.revision.clone();
-            plugin.revision = revision + 1;
             plugin.destinations = package
                 .manifest
                 .entrypoints
@@ -99,7 +97,7 @@ pub(crate) async fn put_plugin(
                 installation::retire(&state, &path);
             }))
         },
-        async move |(plugin, copied), accept| {
+        async move |(mut plugin, copied), accept| {
             host.call(move |actor| {
                 Box::pin(async move {
                     let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -112,7 +110,7 @@ pub(crate) async fn put_plugin(
                     if current.as_ref().map(|item| &item.path) != previous_path.as_ref() {
                         return Err(conflict("plugin registration changed"));
                     }
-                    store::put(&mut tx, "plugin", &plugin.id, mutation.revision, &plugin).await?;
+                    store::put_setting(&mut tx, mutation.revision, &mut plugin).await?;
                     store::acknowledge(&mut tx, &mutation.request_key, &hash, &plugin).await?;
                     tx.commit().await?;
                     let _closed = accept.send(if copied { previous_path } else { None });

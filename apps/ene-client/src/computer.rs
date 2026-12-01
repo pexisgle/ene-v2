@@ -77,14 +77,7 @@ fn input_schema(portal: bool) -> Value {
     if portal {
         return json!({"type":"object","properties":{"action":{"const":"screenshot"}},"required":["action"],"additionalProperties":false});
     }
-    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
-        .with(|settings| {
-            settings.inline_subschemas = true;
-            settings.meta_schema = None;
-        })
-        .into_generator()
-        .into_root_schema_for::<Input>()
-        .to_value();
+    let mut schema = crate::network::capability_schema::<Input>();
     schema["type"] = json!("object");
     schema
 }
@@ -140,6 +133,30 @@ enum Click {
     Left,
     Right,
     Double,
+}
+
+impl Input {
+    fn parse(args: Value) -> Result<Self> {
+        let input = serde_json::from_value(args)?;
+        match &input {
+            Self::Scroll { steps, .. } => {
+                ensure!(
+                    *steps != 0 && (-12..=12).contains(steps),
+                    "invalid scroll distance"
+                );
+            }
+            Self::TypeText { text, .. } => {
+                ensure!(
+                    !text.is_empty()
+                        && text.encode_utf16().count() <= 512
+                        && !text.chars().any(char::is_control),
+                    "enter at most 512 units of plain text"
+                );
+            }
+            _ => {}
+        }
+        Ok(input)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +223,7 @@ pub(crate) async fn execute(
         available() && !run.is_empty(),
         "desktop capability unavailable"
     );
-    let input = serde_json::from_value(args)?;
+    let input = Input::parse(args)?;
     #[cfg(target_os = "linux")]
     if portal_session() {
         *frame = None;
@@ -408,22 +425,8 @@ fn send_native(
                 enigo.button(Button::Left, Direction::Click)?;
             }
         }
-        Input::Scroll { steps, .. } => {
-            ensure!(
-                *steps != 0 && (-12..=12).contains(steps),
-                "invalid scroll distance"
-            );
-            enigo.scroll(-steps, Axis::Vertical)?;
-        }
-        Input::TypeText { text, .. } => {
-            ensure!(
-                !text.is_empty()
-                    && text.encode_utf16().count() <= 512
-                    && !text.chars().any(char::is_control),
-                "enter at most 512 units of plain text"
-            );
-            enigo.text(text)?;
-        }
+        Input::Scroll { steps, .. } => enigo.scroll(-steps, Axis::Vertical)?,
+        Input::TypeText { text, .. } => enigo.text(text)?,
         Input::Key { key, .. } => enigo.key(
             match key.as_str() {
                 "Enter" => Key::Return,
@@ -473,6 +476,21 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_input_is_rejected_before_native_dispatch() {
+        for steps in [-13, 0, 13] {
+            assert!(
+                Input::parse(json!({"action":"scroll","frame_id":"f","x":0,"y":0,"steps":steps}))
+                    .is_err()
+            );
+        }
+        for text in [String::new(), "\n".into(), "😀".repeat(257)] {
+            assert!(
+                Input::parse(json!({"action":"type_text","frame_id":"f","text":text})).is_err()
+            );
+        }
+    }
 
     #[test]
     fn input_schema_preserves_desktop_and_portal_limits() {

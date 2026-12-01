@@ -167,7 +167,7 @@ pub(super) async fn setup_voice(
     companion_id: &str,
     style: String,
 ) -> Result<()> {
-    let preset = crate::provider_choices::VOICEVOX;
+    let preset = ene_rpc::provider_choices::VOICEVOX;
     let settings = clients
         .settings
         .get(w::Empty::default())

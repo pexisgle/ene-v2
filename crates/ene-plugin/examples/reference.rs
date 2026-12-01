@@ -3,7 +3,7 @@
 mod guest {
     use ene_plugin::*;
     use serde_json::{Value, json};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     #[plugin_fn]
     pub fn ene_initialize() -> FnResult<Json<Value>> {
@@ -13,7 +13,7 @@ mod guest {
     }
 
     thread_local! {
-        static STEP: RefCell<Step> = const { RefCell::new(Step::Idle) };
+        static STEP: Cell<Step> = const { Cell::new(Step::Idle) };
         static CWD: RefCell<String> = const { RefCell::new(String::new()) };
     }
     /// The harness session state a real guest derives from the turn inputs:
@@ -35,11 +35,10 @@ mod guest {
         prompt
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.clone()),
+                ContentBlock::Text(text) => Some(text.text.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("")
+            .collect()
     }
 
     fn harness(input: &HarnessInput) -> Result<HarnessEvent, extism_pdk::Error> {
@@ -47,8 +46,8 @@ mod guest {
             HarnessInput::Start { prompt, cwd } => {
                 // The host opens a session only when it holds none, so a
                 // second `Start` begins a fresh session rather than failing.
-                STEP.with(|step| *step.borrow_mut() = Step::AwaitingPermission);
-                CWD.with(|recorded| *recorded.borrow_mut() = cwd.clone());
+                STEP.set(Step::AwaitingPermission);
+                CWD.set(cwd.clone());
                 let instruction = text_of(prompt);
                 emit_update(SessionUpdate::Plan(Plan::new(vec![
                     PlanEntry::new(
@@ -87,14 +86,11 @@ mod guest {
                 }
             }
             HarnessInput::Prompt { prompt } => {
-                STEP.with(|step| {
-                    if *step.borrow() != Step::Live {
-                        return Err(extism_pdk::Error::msg("no harness session"));
-                    }
-                    Ok(())
-                })?;
+                if STEP.get() != Step::Live {
+                    return Err(extism_pdk::Error::msg("no harness session"));
+                }
                 let follow_up = text_of(prompt);
-                let cwd = CWD.with(|recorded| recorded.borrow().clone());
+                let cwd = CWD.with_borrow(Clone::clone);
                 let mut chunk = ContentChunk::new(text_block(format!(
                     "追加指示「{follow_up}」を受け付けました。作業ディレクトリは {cwd} です。"
                 )));
@@ -108,20 +104,17 @@ mod guest {
                 request_id,
                 outcome,
             } => {
-                STEP.with(|step| {
-                    if *step.borrow() != Step::AwaitingPermission {
-                        return Err(extism_pdk::Error::msg("no permission request"));
-                    }
-                    if request_id != PERMISSION {
-                        return Err(extism_pdk::Error::msg("wrong permission request"));
-                    }
-                    *step.borrow_mut() = Step::Live;
-                    Ok(())
-                })?;
+                if STEP.get() != Step::AwaitingPermission {
+                    return Err(extism_pdk::Error::msg("no permission request"));
+                }
+                if request_id != PERMISSION {
+                    return Err(extism_pdk::Error::msg("wrong permission request"));
+                }
+                STEP.set(Step::Live);
                 let allowed = matches!(
                     outcome,
                     RequestPermissionOutcome::Selected(selected)
-                        if selected.option_id.to_string() == "allow"
+                        if selected.option_id.0.as_ref() == "allow"
                 );
                 if allowed {
                     emit_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
@@ -150,12 +143,9 @@ mod guest {
             }
             HarnessInput::Cancel => {
                 // A cancelled turn leaves a live session, as ACP does.
-                STEP.with(|step| {
-                    let mut step = step.borrow_mut();
-                    if *step != Step::Idle {
-                        *step = Step::Live;
-                    }
-                });
+                if STEP.get() != Step::Idle {
+                    STEP.set(Step::Live);
+                }
                 HarnessEvent::Stop {
                     stop_reason: StopReason::Cancelled,
                 }

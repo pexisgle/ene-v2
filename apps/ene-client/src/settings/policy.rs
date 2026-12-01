@@ -29,8 +29,7 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
     let add_open = settings.creating(Form::Rule);
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(widgets::section_heading(
             "許可ルールとポリシー",
@@ -130,9 +129,17 @@ fn full_access_row(
 }
 
 fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let has_work_auto = settings.data.rules.iter().any(|rule| {
-        rule.digest == "op:work.*" && rule.effective_mode() == w::RuleEffect::RULE_EFFECT_ALLOW
+    let saved = settings.data.rules.iter().find(|rule| {
+        rule.operation == "work.*"
+            && rule.digest.is_empty()
+            && rule.receiver.is_empty()
+            && rule.effect.is_empty()
+            && rule.pattern.is_empty()
     });
+    let allowed = saved
+        .filter(|rule| rule.effect_mode == w::RuleEffect::Allow)
+        .map(|rule| (rule.id.clone(), rule.revision));
+    let enabled = saved.is_none() || allowed.is_some();
     widgets::row_frame(
         true,
         "作業フォルダーの確認を省略",
@@ -140,16 +147,37 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
             div()
                 .text_xs()
                 .text_color(theme.ink_muted)
-                .child("work.*（読み取り・検索・編集・コマンド実行）を自動許可")
+                .child(if enabled {
+                    "work.*（読み取り・検索・編集・コマンド実行）を自動許可"
+                } else {
+                    "同じ範囲のルールが設定されています。自動許可に切り替えるには下の一覧でそのルールを解除してください。"
+                })
                 .into_any_element(),
         ),
         crate::ui::widgets::toggle_switch(
             "toggle-work-auto",
-            has_work_auto,
-            true,
+            allowed.is_some(),
+            enabled,
             theme,
             widgets::deferred(cx, move |window, _, cx| {
-                window.toggle_work_rule(!has_work_auto, cx);
+                let action = match &allowed {
+                    Some((id, revision)) => Action::DeleteRule(w::DeleteRequest {
+                        mutation: mutation(*revision),
+                        id: id.clone(),
+                        ..Default::default()
+                    }),
+                    None => Action::PutRule(w::RuleChange {
+                        mutation: mutation(0),
+                        rule: Some(w::Rule {
+                            operation: "work.*".into(),
+                            effect_mode: w::RuleEffect::Allow.into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    }),
+                };
+                window.apply_settings(action, cx);
             }),
         ),
         theme,
@@ -163,9 +191,7 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
         .border_color(theme.border)
         .px(px(16.))
         .py(px(12.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(
@@ -210,46 +236,59 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
         .rules
         .iter()
         .map(|rule| {
-            let digest = rule.digest.clone();
+            let id = rule.id.clone();
+            let revision = rule.revision;
             let operation = rule.operation.clone();
+            let details = [
+                ("実行先", &rule.receiver),
+                ("権限", &rule.effect),
+                ("対象", &rule.pattern),
+                ("束縛", &rule.digest),
+            ]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(label, value)| format!("{label} {value}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
             div()
                 .w_full()
                 .border_t_1()
                 .border_color(theme.border)
                 .px(px(16.))
                 .py(px(11.))
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(10.))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .h_flex()
+                        .min_w_0()
                         .gap(px(8.))
                         .child(rule_badge(rule, theme))
-                        .child(div().text_xs().text_color(theme.ink).child(
-                            if rule.receiver.is_empty() {
-                                rule.operation.clone()
-                            } else {
-                                format!("{} ({})", rule.operation, rule.receiver)
-                            },
-                        )),
+                        .child(
+                            div()
+                                .v_flex()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.ink)
+                                .child(operation.clone())
+                                .when(!details.is_empty(), |row| {
+                                    row.child(div().truncate().child(details.clone()))
+                                }),
+                        ),
                 )
                 .child(widgets::action_button(
-                    format!("rule-{digest}"),
+                    format!("rule-{id}"),
                     "解除",
                     ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
                     cx,
                     move |window, gpui, cx| {
                         let title = format!("ルール「{operation}」を解除しますか？");
                         window.confirm_action(
-                            (&title, None, "解除"),
+                            (&title, Some(&details), "解除"),
                             Action::DeleteRule(w::DeleteRequest {
-                                mutation: mutation(1),
-                                id: digest.clone(),
+                                mutation: mutation(revision),
+                                id: id.clone(),
                                 ..Default::default()
                             }),
                             gpui,
@@ -299,9 +338,7 @@ pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
             .border_color(theme.border)
             .px(px(16.))
             .py(px(8.))
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .justify_between()
             .gap(px(8.))
             .text_xs()
@@ -320,15 +357,14 @@ pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
     });
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(widgets::section_heading(
             "判定履歴",
             Some(widgets::action_button(
                 "refresh-audit",
                 "更新",
-                ButtonStyle::new(Tone::Ghost).icon(Icon::Refresh),
+                ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
                 cx,
                 |window, _, cx| window.apply_settings(Action::Settings, cx),
             )),
@@ -352,10 +388,10 @@ pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
 }
 
 fn rule_badge(rule: &w::Rule, theme: &Theme) -> gpui::AnyElement {
-    let (label, bg, fg) = match rule.effective_mode() {
-        w::RuleEffect::RULE_EFFECT_ALLOW => ("許可", theme.mint_soft, theme.mint_fg),
-        w::RuleEffect::RULE_EFFECT_CONFIRM => ("毎回確認", theme.amber_soft, theme.amber_fg),
-        w::RuleEffect::RULE_EFFECT_ASK_LLM => ("モデル判定", theme.amber_soft, theme.amber_fg),
+    let (label, bg, fg) = match rule.effect_mode.as_known() {
+        Some(w::RuleEffect::Allow) => ("許可", theme.mint_soft, theme.mint_fg),
+        Some(w::RuleEffect::Confirm) => ("毎回確認", theme.amber_soft, theme.amber_fg),
+        Some(w::RuleEffect::AskLlm) => ("モデル判定", theme.amber_soft, theme.amber_fg),
         _ => ("拒否", theme.danger_soft, theme.danger_fg),
     };
     crate::ui::widgets::status_pill(label, None, bg, fg).into_any_element()

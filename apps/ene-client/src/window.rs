@@ -25,6 +25,7 @@ use crate::{
     },
 };
 use ene_rpc::{self as w, event::Payload};
+use gpui::base::StyledExt;
 use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -218,7 +219,7 @@ impl Window {
                 layout::apply_size(self, desired, window, cx);
                 cx.activate(true);
                 window.activate_window();
-                self.anchor_avatar(*position, cx);
+                self.anchor_avatar(*position, window, cx);
                 tracing::debug!(%monitor, "opened avatar menu");
             }
             Action::AvatarHead {
@@ -226,7 +227,7 @@ impl Window {
                 position,
             } => {
                 if self.companion == *character {
-                    self.anchor_avatar(*position, cx);
+                    self.anchor_avatar(*position, window, cx);
                 }
                 return;
             }
@@ -268,17 +269,17 @@ impl Window {
         cx.notify();
     }
 
-    fn anchor_avatar(&mut self, position: [i32; 2], cx: &mut Context<Self>) {
+    fn anchor_avatar(&mut self, position: [i32; 2], window: &GpuiWindow, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        if let Some(left) =
-            ene_platform_os::window::PodWindow::current().and_then(|pod| pod.anchor_near(position))
+        if let Some(left) = ene_platform_os::window::PodWindow::for_window(window)
+            .and_then(|pod| pod.anchor_near(position))
             && self.tail_left != left
         {
             self.tail_left = left;
             cx.notify();
         }
         #[cfg(not(windows))]
-        let _unused = (position, cx);
+        let _unused = (position, window, cx);
     }
 
     pub(crate) fn center_avatar(&self) {

@@ -207,21 +207,13 @@ fn read_mesh(
 
     let mut morphs = Vec::new();
     let mut morph_extent = Vec::new();
-    for (mut positions, mut normals, _) in read.read_morph_targets() {
+    for (positions, normals, _) in read.read_morph_targets() {
         let mut extent = Vec3::ZERO;
+        let mut positions = positions.into_iter().flatten();
+        let mut normals = normals.into_iter().flatten();
         morphs.extend((0..vertices.len()).map(|_| {
-            let position = Vec3::from_array(
-                positions
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .unwrap_or_default(),
-            );
-            let normal = Vec3::from_array(
-                normals
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .unwrap_or_default(),
-            );
+            let position = Vec3::from_array(positions.next().unwrap_or_default());
+            let normal = Vec3::from_array(normals.next().unwrap_or_default());
             extent = extent.max(position.abs());
             Morph {
                 position: position.extend(0.).to_array(),

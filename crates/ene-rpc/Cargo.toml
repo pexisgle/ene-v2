@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 client = ["connectrpc/client", "dep:http", "dep:url"]
-client-tls = ["client", "connectrpc/client-tls", "dep:rustls-native-certs"]
+client-tls = ["client", "connectrpc/client-tls", "dep:rustls-platform-verifier"]
 
 [dependencies]
 ene-domain.workspace = true
@@ -18,7 +18,7 @@ serde_json.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 connectrpc.workspace = true
 http = { workspace = true, optional = true }
-rustls-native-certs = { version = "0.8", optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
 url = { workspace = true, optional = true }
 
 [build-dependencies]

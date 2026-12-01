@@ -37,7 +37,7 @@ pub(super) fn failed_draft_banner(
         .child(pill_button(
             "retry-draft",
             "再送信",
-            ButtonStyle::new(Tone::Primary).icon(Icon::Refresh),
+            ButtonStyle::new(Tone::Primary).icon(Icon::RefreshCw),
             theme,
             move |_, cx| {
                 retry.update(cx, chat::retry_draft);
@@ -66,7 +66,7 @@ pub(super) fn stop_banner(
         .child(pill_button(
             "work-emergency-stop",
             "作業を停止",
-            ButtonStyle::new(Tone::Danger).icon(Icon::Stop),
+            ButtonStyle::new(Tone::Danger).icon(Icon::CircleStop),
             theme,
             move |_, cx| {
                 let work_id = work_id.clone();
@@ -92,9 +92,7 @@ fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> g
         .when(!danger, gpui::Styled::w_full)
         .px(px(10.))
         .py(px(6.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(

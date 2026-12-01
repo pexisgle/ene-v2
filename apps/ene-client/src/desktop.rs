@@ -12,11 +12,6 @@ use tokio::sync::mpsc;
 const POD_SIZE: (f32, f32) = (444., 232.);
 /// The smallest frame the pod will accept, set on the window itself.
 const POD_MIN: (f32, f32) = (360., 188.);
-/// The title the pod window is created with, matched by `PodWindow::current`.
-#[cfg(windows)]
-const POD_TITLE: &str = ene_platform_os::window::POD_TITLE;
-#[cfg(not(windows))]
-const POD_TITLE: &str = "ene-companion-pod";
 
 /// Bottom-right pod placement on the primary display.
 fn pod_bounds(cx: &gpui::App, pod: (f32, f32)) -> Bounds<gpui::Pixels> {
@@ -28,15 +23,6 @@ fn pod_bounds(cx: &gpui::App, pod: (f32, f32)) -> Bounds<gpui::Pixels> {
         Bounds::new(point(x, y), pod)
     } else {
         Bounds::centered(None, pod, cx)
-    }
-}
-
-/// Drops the DWM frame so the transparent pod has no system chrome.
-fn attach_pod_window() {
-    #[cfg(windows)]
-    if let Some(pod) = ene_platform_os::window::PodWindow::current() {
-        pod.suppress_dwm_frame();
-        pod.keep_topmost();
     }
 }
 
@@ -94,7 +80,12 @@ pub(crate) fn open(init: DesktopInit) {
                 },
                 cx,
                 move |win, cx| {
-                    win.set_window_title(POD_TITLE);
+                    win.set_window_title("ene-companion-pod");
+                    #[cfg(windows)]
+                    if let Some(pod) = ene_platform_os::window::PodWindow::for_window(win) {
+                        pod.suppress_dwm_frame();
+                        pod.keep_topmost();
+                    }
                     win.on_window_should_close(cx, |_, cx| {
                         cx.quit();
                         false
@@ -123,7 +114,6 @@ pub(crate) fn open(init: DesktopInit) {
                 cx.quit();
                 return;
             };
-            attach_pod_window();
             if open_settings {
                 content.update(cx, window::Window::open_settings);
             }

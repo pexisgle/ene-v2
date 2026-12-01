@@ -13,23 +13,24 @@ const SCREEN_SAMPLE: Duration = Duration::from_secs(20);
 const IDLE_THRESHOLD: u64 = 120;
 
 /// The `eye.watch` rule the host last registered, if any.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Watch {
+    /// A substring or regular expression matched against the window title or app id.
     target_pattern: String,
     match_kind: MatchKind,
     notify_on: NotifyOn,
     enabled: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum MatchKind {
     Title,
     AppId,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NotifyOn {
     Focus,
@@ -37,20 +38,10 @@ pub(crate) enum NotifyOn {
     TitleChange,
 }
 
-impl NotifyOn {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Focus => "focus",
-            Self::Blur => "blur",
-            Self::TitleChange => "title_change",
-        }
-    }
-}
-
 impl Watch {
     /// Parses the rule the host dispatched; a disabled rule clears the watch.
-    pub(crate) fn parse(args: &Value) -> Result<Option<Self>> {
-        let watch: Self = serde_json::from_value(args.clone())?;
+    pub(crate) fn parse(args: Value) -> Result<Option<Self>> {
+        let watch: Self = serde_json::from_value(args)?;
         Ok(watch.enabled.then_some(watch))
     }
 
@@ -85,9 +76,6 @@ impl Watch {
         previous: Option<&ene_platform_os::Window>,
         window: &ene_platform_os::Window,
     ) -> Option<NotifyOn> {
-        if !self.enabled {
-            return None;
-        }
         let matched = self.matches(window);
         let was_matched = previous.is_some_and(|last| self.matches(last));
         let fired = match self.notify_on {
@@ -132,21 +120,7 @@ pub(crate) fn watch_capability() -> w::Capability {
         description: "Watch for a window becoming active, losing focus, or changing title, and \
                       report it as soon as it matches."
             .into(),
-        schema_json: json!({
-            "type": "object",
-            "properties": {
-                "target_pattern": {
-                    "type": "string",
-                    "description": "A substring or regular expression matched against the window title or app id.",
-                },
-                "match_kind": {"type": "string", "enum": ["title", "app_id"]},
-                "notify_on": {"type": "string", "enum": ["focus", "blur", "title_change"]},
-                "enabled": {"type": "boolean"},
-            },
-            "required": ["target_pattern", "match_kind", "notify_on", "enabled"],
-            "additionalProperties": false,
-        })
-        .to_string(),
+        schema_json: capability_schema::<Watch>().to_string(),
         ..Default::default()
     }
 }
@@ -167,7 +141,7 @@ fn observation_text(sample: &Sample, trigger: Option<NotifyOn>) -> String {
         "idle": sample.idle,
     });
     if let Some(trigger) = trigger {
-        observation["watch"] = json!(trigger.name());
+        observation["watch"] = json!(trigger);
     }
     observation.to_string()
 }
@@ -582,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_disabled_watch_rule_clears_the_rule() {
-        let cleared = Watch::parse(&json!({
+        let cleared = Watch::parse(json!({
             "target_pattern": "ene",
             "match_kind": "title",
             "notify_on": "focus",
@@ -598,9 +572,14 @@ mod tests {
         assert_eq!(capability.name, "eye.watch");
         let schema: Value = serde_json::from_str(&capability.schema_json).expect("schema JSON");
         assert_eq!(schema["type"], json!("object"));
-        assert_eq!(
-            schema["required"],
-            json!(["target_pattern", "match_kind", "notify_on", "enabled"])
-        );
+        let validator = jsonschema::validator_for(&schema).expect("valid watch schema");
+        let rule =
+            json!({"target_pattern":"ene","match_kind":"title","notify_on":"focus","enabled":true});
+        assert!(validator.is_valid(&rule));
+        for field in ["target_pattern", "match_kind", "notify_on", "enabled"] {
+            let mut missing = rule.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(!validator.is_valid(&missing));
+        }
     }
 }

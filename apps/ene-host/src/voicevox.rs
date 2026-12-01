@@ -286,7 +286,7 @@ async fn bounded(response: reqwest::Response, max: usize) -> Result<bytes::Bytes
 }
 
 pub(crate) fn decode_wav(bytes: &[u8]) -> Result<(Vec<u8>, u32)> {
-    let mut reader = WavReader::new(bytes)?;
+    let reader = WavReader::new(bytes)?;
     let spec = reader.spec();
     ensure!(
         spec.sample_format == SampleFormat::Int
@@ -296,11 +296,12 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> Result<(Vec<u8>, u32)> {
             && (8_000..=192_000).contains(&spec.sample_rate),
         "invalid mono PCM WAV format"
     );
-    let mut out = Vec::with_capacity(bytes.len());
-    for sample in reader.samples::<i16>() {
-        out.extend_from_slice(&sample?.to_le_bytes());
-    }
-    Ok((out, spec.sample_rate))
+    let length = reader.len() as usize * ene_rpc::pcm::SAMPLE_BYTES;
+    let pcm = reader
+        .into_inner()
+        .get(..length)
+        .context("truncated WAV data")?;
+    Ok((pcm.to_vec(), spec.sample_rate))
 }
 
 fn engine_path(explicit: Option<PathBuf>) -> Option<PathBuf> {

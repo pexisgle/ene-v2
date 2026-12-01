@@ -23,7 +23,7 @@ python .agents/skills/verify-ene-host/scripts/host.py run smoke
 
 Use `python3` if that is your interpreter command, or prefix `python` with `uv run --offline`
 if uv manages an installed Python. The launcher runs `cargo build --locked -p ene-host`
-with a separate target directory. It starts the host with new state and runtime directories
+using the checkout’s build cache. It starts the host with new state and runtime directories
 and `--bind 127.0.0.1:0`. No model, credential, plugin, or workspace is seeded. The host
 initializes storage and creates the default character and companion with ID `ene`.
 A `READY ene-host` line confirms the authenticated snapshot is usable.

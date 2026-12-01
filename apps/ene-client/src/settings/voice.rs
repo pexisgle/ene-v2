@@ -8,6 +8,7 @@ use crate::sound::VoiceDiagnostics;
 use crate::ui::widgets::ButtonStyle;
 
 const DEFAULT_PHRASE: &str = "こんにちは。音声をテストしています。";
+const PHRASE_PLACEHOLDER: &str = "読み上げテストの文章を入力";
 
 pub(crate) struct VoiceTest {
     phrase: Entity<InputState>,
@@ -18,33 +19,20 @@ pub(crate) struct VoiceTest {
 impl VoiceTest {
     pub(super) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
-            phrase: Self::phrase_input(window, cx, DEFAULT_PHRASE),
+            phrase: line_input(window, cx, PHRASE_PLACEHOLDER, DEFAULT_PHRASE, false),
             recording: false,
             transcript: String::new(),
         }
     }
 
-    fn phrase_input(
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-        text: &str,
-    ) -> Entity<InputState> {
-        let text = text.to_owned();
-        cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("読み上げテストの文章を入力")
-                .default_value(text)
-        })
-    }
-
     pub(super) fn rebind(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
-        let current = self.phrase.read(cx).value().to_string();
+        let current = self.phrase.read(cx).value();
         let text = if current.is_empty() {
-            DEFAULT_PHRASE.to_owned()
+            DEFAULT_PHRASE.into()
         } else {
             current
         };
-        self.phrase = Self::phrase_input(window, cx, &text);
+        self.phrase = line_input(window, cx, PHRASE_PLACEHOLDER, text, false);
     }
 
     pub(super) fn render(
@@ -56,8 +44,7 @@ impl VoiceTest {
         let theme = Theme::strawberry_milk();
         div()
             .w_full()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(16.))
             .child(widgets::chapter_header(
                 "音声テスト",
@@ -88,8 +75,7 @@ impl VoiceTest {
         let history = voice.history.clone();
         let rows = div()
             .w_full()
-            .flex()
-            .flex_col()
+            .v_flex()
             .child(mic_stage(voice, theme, cx))
             .child(level_stage(voice, theme))
             .child(mode_stage(voice, self.recording, theme, cx))
@@ -115,9 +101,7 @@ impl VoiceTest {
             .child(
                 div()
                     .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .justify_end()
                     .gap(px(6.))
                     .child(widgets::action_button(
@@ -130,7 +114,7 @@ impl VoiceTest {
                     .child(widgets::action_button(
                         "test-voice",
                         "テスト文を読み上げ",
-                        ButtonStyle::new(Tone::Primary).icon(Icon::Volume),
+                        ButtonStyle::new(Tone::Primary).icon(Icon::Volume2),
                         cx,
                         move |window, _, cx| {
                             window.test_speech(value(&phrase, cx), cx);
@@ -160,9 +144,7 @@ fn mic_stage(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> A
     stage_row(
         "1. マイク",
         div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .gap(px(8.))
             .child(mic_pill(voice, theme))
             .when(voice.mic_error.is_some(), |row| {
@@ -198,8 +180,7 @@ fn level_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
         div()
             .flex_1()
             .min_w_0()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(4.))
             .child(meter(level, theme))
             .child(
@@ -225,9 +206,7 @@ fn mode_stage(
     stage_row(
         "3. 入力モード",
         div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .gap(px(6.))
             .child(widgets::action_button(
                 "voice-mode-vad",
@@ -404,9 +383,7 @@ fn stage_row(
         })
         .px(px(16.))
         .py(px(12.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(12.))
         .child(
@@ -427,9 +404,7 @@ fn recognized_header(history: &[String], theme: &Theme, cx: &Context<Window>) ->
         .border_color(theme.border)
         .px(px(16.))
         .py(px(10.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(

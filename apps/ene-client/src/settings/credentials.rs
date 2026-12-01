@@ -50,8 +50,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let bulk = settings.credential_bulk;
     let mut body = div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(
             div()
@@ -66,9 +65,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         body = body.child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(8.))
                 .child(

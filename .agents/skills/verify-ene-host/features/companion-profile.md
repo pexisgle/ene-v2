@@ -28,7 +28,6 @@ Start with the default companion `ene` on a fresh scratch host and a passing doc
   $before = Get-Content "$evidence/companion-before.json" -Raw | ConvertFrom-Json -AsHashtable
   $companion = $before.companions | Where-Object id -eq ene
   if (!$companion -or $companion.name -eq 'Verification Companion') { throw 'Expected the fresh seed companion' }
-  $expectedRevision = [long]$companion.revision + 1
   $companion.name = 'Verification Companion'
   @{
     mutation = @{ requestKey = 'verify-companion-rename'; revision = $companion.revision }
@@ -39,9 +38,11 @@ Start with the default companion `ene` on a fresh scratch host and a passing doc
     if ($LASTEXITCODE -ne 0) { throw "PutCompanion $step failed" }
     $result = Get-Content "$evidence/companion-$step.json" -Raw | ConvertFrom-Json
     if ($result.id -ne 'ene' -or $result.characterId -ne $companion.characterId -or
-        $result.name -ne $companion.name -or [long]$result.revision -ne $expectedRevision) {
+        $result.name -ne $companion.name -or [long]$result.revision -le [long]$companion.revision) {
       throw "Unexpected $step companion"
     }
+    if ($step -eq 'saved') { $expectedRevision = [long]$result.revision }
+    elseif ([long]$result.revision -ne $expectedRevision) { throw 'Replay changed the revision' }
   }
   ```
 
@@ -70,7 +71,7 @@ the companion's `編集` above `追加` from the character's `編集` below it.
 Set the `名前` field to `Verification Companion`, scroll the form down until `確定`
 is in the window, and choose it. Reopen `編集` and capture the saved value, then run
 `ene rpc ene.host.v2.HostService/GetSnapshot` and verify the new name for companion
-`ene` and a revision one greater than the baseline.
+`ene` and a revision greater than the baseline.
 
 ## Gotchas
 

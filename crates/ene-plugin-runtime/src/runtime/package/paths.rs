@@ -12,50 +12,30 @@ pub(super) fn relative(path: &str) -> bool {
             !part.is_empty()
                 && part != "."
                 && part != ".."
-                && !part.contains(':')
-                && !part.contains(['<', '>', '"', '|', '?', '*'])
+                && !part.contains([':', '<', '>', '"', '|', '?', '*'])
                 && !part.ends_with(['.', ' '])
-                && !matches!(
-                    part.split('.')
-                        .next()
-                        .unwrap_or_default()
-                        .trim_end_matches(' ')
-                        .to_ascii_uppercase()
-                        .as_str(),
-                    "CON"
-                        | "PRN"
-                        | "AUX"
-                        | "NUL"
-                        | "COM1"
-                        | "COM2"
-                        | "COM3"
-                        | "COM4"
-                        | "COM5"
-                        | "COM6"
-                        | "COM7"
-                        | "COM8"
-                        | "COM9"
-                        | "LPT1"
-                        | "LPT2"
-                        | "LPT3"
-                        | "LPT4"
-                        | "LPT5"
-                        | "LPT6"
-                        | "LPT7"
-                        | "LPT8"
-                        | "LPT9"
-                        | "CONIN$"
-                        | "CONOUT$"
-                        | "COM¹"
-                        | "COM²"
-                        | "COM³"
-                        | "LPT¹"
-                        | "LPT²"
-                        | "LPT³"
-                )
+                && !reserved_device(part)
         })
 }
-pub fn identifier(id: &str) -> bool {
+
+fn reserved_device(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+        })
+}
+pub(super) fn identifier(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
         && id

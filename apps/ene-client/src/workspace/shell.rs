@@ -3,7 +3,8 @@
 //! A command runs inside the workspace root, inside its own process group or
 //! job object, and is killed with that containment once the deadline passes.
 
-use super::{OUTPUT_LIMIT, PREFIX, WorkToolError, files::Workspace};
+use super::{OUTPUT_LIMIT, PREFIX, files::Workspace};
+use anyhow::{Context as _, Result, bail};
 use ene_rpc as w;
 use process_wrap::tokio::CommandWrap;
 use schemars::JsonSchema;
@@ -41,25 +42,21 @@ struct ShellArgs {
 
 /// Whether the shell module answers for `capability`.
 pub(super) fn owns(capability: &str) -> bool {
-    capability == format!("{PREFIX}{SHELL}")
+    capability.strip_prefix(PREFIX) == Some(SHELL)
 }
 
-pub(super) fn shell_specs(workspace: &Workspace) -> Vec<w::Capability> {
-    vec![workspace.spec::<ShellArgs>(SHELL, DESCRIPTION)]
+pub(super) fn spec(workspace: &Workspace) -> w::Capability {
+    workspace.spec::<ShellArgs>(SHELL, DESCRIPTION)
 }
 
-pub(super) async fn run_shell(workspace: &Workspace, input: Value) -> Result<Value, WorkToolError> {
+pub(super) async fn run_shell(workspace: &Workspace, input: Value) -> Result<Value> {
     let ShellArgs { command } = workspace.arguments(input)?;
     shell(workspace, &command, COMMAND_TIMEOUT).await
 }
 
-async fn shell(
-    workspace: &Workspace,
-    command: &str,
-    timeout: Duration,
-) -> Result<Value, WorkToolError> {
+async fn shell(workspace: &Workspace, command: &str, timeout: Duration) -> Result<Value> {
     if command.trim().is_empty() {
-        return Err(WorkToolError::EmptyCommand);
+        bail!("a command is required");
     }
     let mut process = CommandWrap::with_new(PROGRAM, |child| {
         child
@@ -72,9 +69,9 @@ async fn shell(
     ene_platform_os::process::contain(&mut process);
     let mut child = process
         .spawn()
-        .map_err(|_| WorkToolError::ShellUnavailable)?;
+        .context("the shell for this platform is unavailable")?;
     let (Some(stdout), Some(stderr)) = (child.stdout().take(), child.stderr().take()) else {
-        return Err(WorkToolError::ShellPipesUnavailable);
+        bail!("the shell pipes are unavailable");
     };
     let outcome = tokio::time::timeout(
         timeout,
@@ -88,7 +85,7 @@ async fn shell(
             // the bounded wait reaps it so the workspace leaves no zombie.
             let _killed = child.start_kill();
             let _reaped = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
-            return Err(WorkToolError::CommandTimedOut);
+            bail!("the command exceeded the 60 second limit");
         }
     };
     Ok(json!({
@@ -162,14 +159,17 @@ mod tests {
             json!({"workspace": "not-this-workspace", "command": "true"}),
         )
         .await;
-        assert!(matches!(refused, Err(WorkToolError::WorkspaceChanged)));
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the workspace has changed"
+        );
     }
 
     #[tokio::test]
     async fn an_empty_command_is_refused() {
         let (_directory, workspace) = workspace();
         let refused = shell(&workspace, "   ", COMMAND_TIMEOUT).await;
-        assert!(matches!(refused, Err(WorkToolError::EmptyCommand)));
+        assert_eq!(refused.unwrap_err().to_string(), "a command is required");
     }
 
     #[cfg(unix)]
@@ -190,7 +190,10 @@ mod tests {
     async fn bash_is_stopped_at_the_deadline() {
         let (_directory, workspace) = workspace();
         let stopped = shell(&workspace, "sleep 30", Duration::from_millis(300)).await;
-        assert!(matches!(stopped, Err(WorkToolError::CommandTimedOut)));
+        assert_eq!(
+            stopped.unwrap_err().to_string(),
+            "the command exceeded the 60 second limit"
+        );
     }
 
     #[cfg(windows)]
@@ -221,6 +224,9 @@ mod tests {
             Duration::from_secs(3),
         )
         .await;
-        assert!(matches!(stopped, Err(WorkToolError::CommandTimedOut)));
+        assert_eq!(
+            stopped.unwrap_err().to_string(),
+            "the command exceeded the 60 second limit"
+        );
     }
 }

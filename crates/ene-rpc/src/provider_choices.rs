@@ -38,18 +38,31 @@ impl Preset {
             dimensions: 0,
         }
     }
-
-    const fn options(self, options: &'static str) -> Self {
-        Self { options, ..self }
-    }
-
-    const fn dimensions(self, dimensions: u32) -> Self {
-        Self { dimensions, ..self }
-    }
 }
 
-/// The default vector width when a preset does not pin one.
-pub const NO_DIMENSIONS: u32 = 0;
+const OPENAI: Preset = Preset::new(
+    "OpenAI",
+    ProviderKind::OpenaiCompatible,
+    "",
+    "https://api.openai.com/v1",
+    "https://platform.openai.com/api-keys",
+);
+
+const GEMINI: Preset = Preset::new(
+    "Google Gemini",
+    ProviderKind::Native,
+    "gcp.gemini",
+    "https://generativelanguage.googleapis.com",
+    "https://aistudio.google.com/apikey",
+);
+
+const SAKURA: Preset = Preset::new(
+    "さくらのAI Engine",
+    ProviderKind::OpenaiCompatible,
+    "sakura",
+    "https://api.ai.sakura.ad.jp/v1",
+    "https://www.sakura.ad.jp/aipf/",
+);
 
 pub const CHAT: &[Preset] = &[
     Preset::new(
@@ -59,13 +72,7 @@ pub const CHAT: &[Preset] = &[
         "https://openrouter.ai/api/v1",
         "https://openrouter.ai/keys",
     ),
-    Preset::new(
-        "OpenAI",
-        ProviderKind::OpenaiCompatible,
-        "",
-        "https://api.openai.com/v1",
-        "https://platform.openai.com/api-keys",
-    ),
+    OPENAI,
     Preset::new(
         "Anthropic",
         ProviderKind::Native,
@@ -73,13 +80,7 @@ pub const CHAT: &[Preset] = &[
         "https://api.anthropic.com",
         "https://console.anthropic.com/settings/keys",
     ),
-    Preset::new(
-        "Google Gemini",
-        ProviderKind::Native,
-        "gcp.gemini",
-        "https://generativelanguage.googleapis.com",
-        "https://aistudio.google.com/apikey",
-    ),
+    GEMINI,
     Preset::new(
         "Google Agent Platform",
         ProviderKind::Native,
@@ -87,13 +88,7 @@ pub const CHAT: &[Preset] = &[
         ene_domain::agent_platform::ENDPOINT,
         "https://console.cloud.google.com/apis/credentials",
     ),
-    Preset::new(
-        "さくらのAI Engine",
-        ProviderKind::OpenaiCompatible,
-        "sakura",
-        "https://api.ai.sakura.ad.jp/v1",
-        "https://www.sakura.ad.jp/aipf/",
-    ),
+    SAKURA,
     Preset::new(
         "Ollama（ローカル）",
         ProviderKind::OpenaiCompatible,
@@ -116,81 +111,59 @@ pub const VOICEVOX: Preset = Preset::new(
 /// Speech synthesis engines, local and remote.
 pub const TTS: &[Preset] = &[
     VOICEVOX,
-    Preset::new(
-        "さくらのAI Engine TTS",
-        ProviderKind::OpenaiCompatible,
-        "sakura",
-        "https://api.ai.sakura.ad.jp/v1",
-        "https://www.sakura.ad.jp/aipf/",
-    )
-    .options(r#"{"protocol":"sakura"}"#),
-    Preset::new(
-        "OpenAI TTS",
-        ProviderKind::OpenaiCompatible,
-        "",
-        "https://api.openai.com/v1",
-        "https://platform.openai.com/api-keys",
-    ),
-    Preset::new(
-        "Google Gemini TTS",
-        ProviderKind::Native,
-        "gcp.gemini",
-        "https://generativelanguage.googleapis.com",
-        "https://aistudio.google.com/apikey",
-    ),
+    Preset {
+        label: "さくらのAI Engine TTS",
+        options: r#"{"protocol":"sakura"}"#,
+        ..SAKURA
+    },
+    Preset {
+        label: "OpenAI TTS",
+        ..OPENAI
+    },
+    Preset {
+        label: "Google Gemini TTS",
+        ..GEMINI
+    },
 ];
 
 /// Transcription engines, including a raw endpoint that answers plain text.
 pub const STT: &[Preset] = &[
-    Preset::new(
-        "さくらのAI Engine STT",
-        ProviderKind::OpenaiCompatible,
-        "sakura",
-        "https://api.ai.sakura.ad.jp/v1",
-        "https://www.sakura.ad.jp/aipf/",
-    ),
-    Preset::new(
-        "OpenAI Whisper",
-        ProviderKind::OpenaiCompatible,
-        "",
-        "https://api.openai.com/v1",
-        "https://platform.openai.com/api-keys",
-    ),
-    Preset::new(
-        "Google Gemini STT",
-        ProviderKind::Native,
-        "gcp.gemini",
-        "https://generativelanguage.googleapis.com",
-        "https://aistudio.google.com/apikey",
-    ),
-    Preset::new(
-        "ローカル Raw STT",
-        ProviderKind::OpenaiCompatible,
-        "raw",
-        "http://127.0.0.1:8080",
-        "",
-    )
-    .options(r#"{"protocol":"raw","path":"/asr"}"#),
+    Preset {
+        label: "さくらのAI Engine STT",
+        ..SAKURA
+    },
+    Preset {
+        label: "OpenAI Whisper",
+        ..OPENAI
+    },
+    Preset {
+        label: "Google Gemini STT",
+        ..GEMINI
+    },
+    Preset {
+        options: r#"{"protocol":"raw","path":"/asr"}"#,
+        ..Preset::new(
+            "ローカル Raw STT",
+            ProviderKind::OpenaiCompatible,
+            "raw",
+            "http://127.0.0.1:8080",
+            "",
+        )
+    },
 ];
 
 /// Embedding engines; the preset carries the vector width the engine defaults to.
 pub const EMBEDDING: &[Preset] = &[
-    Preset::new(
-        "さくらのAI Engine Embedding",
-        ProviderKind::OpenaiCompatible,
-        "sakura",
-        "https://api.ai.sakura.ad.jp/v1",
-        "https://www.sakura.ad.jp/aipf/",
-    )
-    .dimensions(1024),
-    Preset::new(
-        "OpenAI Embedding",
-        ProviderKind::OpenaiCompatible,
-        "",
-        "https://api.openai.com/v1",
-        "https://platform.openai.com/api-keys",
-    )
-    .dimensions(1536),
+    Preset {
+        label: "さくらのAI Engine Embedding",
+        dimensions: 1024,
+        ..SAKURA
+    },
+    Preset {
+        label: "OpenAI Embedding",
+        dimensions: 1536,
+        ..OPENAI
+    },
 ];
 
 pub const SEARCH: &[Preset] = &[
@@ -230,21 +203,21 @@ pub fn search_preset(adapter: &str) -> Option<Preset> {
     SEARCH
         .iter()
         .copied()
-        .find(|preset| !preset.adapter.is_empty() && preset.adapter == adapter)
+        .find(|preset| preset.adapter == adapter)
 }
 
-/// The embedding default for an adapter, or [`NO_DIMENSIONS`].
+/// The embedding default for an adapter, or zero if none is known.
 pub fn embedding_dimensions(adapter: &str) -> u32 {
     EMBEDDING
         .iter()
         .find(|preset| preset.adapter == adapter)
-        .map_or(NO_DIMENSIONS, |preset| preset.dimensions)
+        .map_or(0, |preset| preset.dimensions)
 }
 
 /// The fixed width of a named embedding model, if its provider publishes one.
 pub fn embedding_model_dimensions(adapter: &str, model: &str) -> u32 {
     if adapter != "sakura" {
-        return NO_DIMENSIONS;
+        return 0;
     }
     match model
         .rsplit('/')
@@ -255,7 +228,7 @@ pub fn embedding_model_dimensions(adapter: &str, model: &str) -> u32 {
     {
         "multilingual-e5-large" => 1024,
         "qwen3-embedding-4b" => 2560,
-        _ => NO_DIMENSIONS,
+        _ => 0,
     }
 }
 
@@ -267,7 +240,7 @@ mod tests {
     fn embedding_presets_carry_the_width_their_engine_defaults_to() {
         assert_eq!(embedding_dimensions("sakura"), 1024);
         assert_eq!(embedding_dimensions(""), 1536);
-        assert_eq!(embedding_dimensions("brave"), NO_DIMENSIONS);
+        assert_eq!(embedding_dimensions("brave"), 0);
     }
 
     #[test]

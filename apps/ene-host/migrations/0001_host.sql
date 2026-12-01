@@ -110,3 +110,58 @@ CREATE TABLE credentials (
     destination TEXT NOT NULL,
     slot TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE schedule_deliveries (
+    schedule_id TEXT NOT NULL,
+    due INTEGER NOT NULL,
+    turn_id TEXT NOT NULL UNIQUE,
+    ready_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    work_started INTEGER NOT NULL DEFAULT 0 CHECK (work_started IN (0, 1)),
+    PRIMARY KEY (schedule_id, due),
+    FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX schedule_deliveries_ready ON schedule_deliveries(ready_at);
+
+CREATE TABLE device_generation (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL CHECK (generation >= 0)
+) STRICT;
+
+INSERT INTO device_generation VALUES (1, 0);
+
+CREATE TABLE memory_embeddings (
+    space TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (space, memory_id, revision)
+) STRICT;
+
+CREATE INDEX idx_memory_embeddings_memory ON memory_embeddings(memory_id);
+
+-- Recreated settings must reject stale revisions.
+CREATE TABLE settings_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL
+) STRICT;
+INSERT INTO settings_revision VALUES (1, 0);
+
+-- The default width is learned only from requests which leave it unspecified.
+CREATE TABLE embedding_dimensions (
+    config TEXT PRIMARY KEY NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (dimensions BETWEEN 1 AND 8192)
+) STRICT;
+
+CREATE TRIGGER memory_embeddings_revision AFTER UPDATE OF revision ON memories
+WHEN new.revision <> old.revision BEGIN
+    DELETE FROM memory_embeddings WHERE memory_id=old.id AND revision<>new.revision;
+END;
+
+CREATE TRIGGER memory_embeddings_delete AFTER DELETE ON memories BEGIN
+    DELETE FROM memory_embeddings WHERE memory_id=old.id;
+END;
+
+CREATE INDEX work_by_companion ON records(json_extract(body,'$.companionId'),id DESC) WHERE kind='work';

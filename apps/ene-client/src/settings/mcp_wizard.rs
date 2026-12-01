@@ -65,12 +65,12 @@ impl McpWizard {
     pub(in crate::settings) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
             mode: Mode::Npx,
-            name: field_input(window, cx, NAME_PLACEHOLDER),
-            target: field_input(window, cx, Mode::Npx.target_label()),
-            args: multiline(window, cx, ARGS_PLACEHOLDER),
-            env: multiline(window, cx, ENV_PLACEHOLDER),
-            headers: multiline(window, cx, HEADERS_PLACEHOLDER),
-            cwd: field_input(window, cx, CWD_PLACEHOLDER),
+            name: line_input(window, cx, NAME_PLACEHOLDER, "", false),
+            target: line_input(window, cx, Mode::Npx.target_label(), "", false),
+            args: multiline_input(window, cx, ARGS_PLACEHOLDER, "", 3),
+            env: multiline_input(window, cx, ENV_PLACEHOLDER, "", 3),
+            headers: multiline_input(window, cx, HEADERS_PLACEHOLDER, "", 3),
+            cwd: line_input(window, cx, CWD_PLACEHOLDER, "", false),
             advanced: false,
             error: None,
         }
@@ -82,13 +82,22 @@ impl McpWizard {
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
-        let target_label = self.mode.target_label();
-        rebind_input(&mut self.name, NAME_PLACEHOLDER, window, cx);
-        rebind_input(&mut self.target, target_label, window, cx);
-        rebind_multiline(&mut self.args, ARGS_PLACEHOLDER, window, cx);
-        rebind_multiline(&mut self.env, ENV_PLACEHOLDER, window, cx);
-        rebind_multiline(&mut self.headers, HEADERS_PLACEHOLDER, window, cx);
-        rebind_input(&mut self.cwd, CWD_PLACEHOLDER, window, cx);
+        for (input, label) in [
+            (&mut self.name, NAME_PLACEHOLDER),
+            (&mut self.target, self.mode.target_label()),
+            (&mut self.cwd, CWD_PLACEHOLDER),
+        ] {
+            let text = input.read(cx).value();
+            *input = line_input(window, cx, label, text, false);
+        }
+        for (area, label) in [
+            (&mut self.args, ARGS_PLACEHOLDER),
+            (&mut self.env, ENV_PLACEHOLDER),
+            (&mut self.headers, HEADERS_PLACEHOLDER),
+        ] {
+            let text = area.read(cx).value();
+            *area = multiline_input(window, cx, label, text, 3);
+        }
     }
 
     /// Opens the wizard on a mode; the typed text survives a mode switch.
@@ -155,9 +164,7 @@ impl McpWizard {
                     .w_full()
                     .px(px(16.))
                     .py(px(12.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .justify_between()
                     .gap(px(12.))
                     .child(
@@ -210,9 +217,7 @@ impl McpWizard {
             .border_color(theme.border)
             .px(px(16.))
             .py(px(12.))
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .justify_between()
             .gap(px(8.))
             .child(
@@ -299,51 +304,4 @@ impl McpWizard {
         );
         Ok(connection)
     }
-}
-
-fn field_input(
-    window: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-    placeholder: &str,
-) -> Entity<InputState> {
-    let placeholder = placeholder.to_owned();
-    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-}
-
-fn rebind_input(
-    target: &mut Entity<InputState>,
-    placeholder: &str,
-    window: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-) {
-    let value = target.read(cx).value().to_string();
-    *target = field_input(window, cx, placeholder);
-    target.update(cx, |state, cx| state.set_value(value, window, cx));
-}
-
-fn multiline(
-    window: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-    placeholder: &'static str,
-) -> Entity<TextareaState> {
-    cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .rows(3)
-            .placeholder(placeholder)
-    })
-}
-
-fn rebind_multiline(
-    input: &mut Entity<TextareaState>,
-    placeholder: &'static str,
-    window: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-) {
-    let value = input.read(cx).value().to_string();
-    *input = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .rows(3)
-            .placeholder(placeholder)
-            .default_value(value)
-    });
 }

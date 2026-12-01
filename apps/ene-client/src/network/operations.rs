@@ -45,7 +45,7 @@ impl Executor {
                         .any(|cap| cap.name == "eye.watch"),
                     "this platform cannot watch windows"
                 );
-                *self.watch.lock() = super::observation::Watch::parse(&args)?;
+                *self.watch.lock() = super::observation::Watch::parse(args)?;
                 return Ok(None);
             }
             let renderer = self.renderer.as_ref().context("renderer unavailable")?;
@@ -85,10 +85,7 @@ impl Executor {
         let result = async {
             let workspace = self.workspace.clone().context("workspace not configured")?;
             let args = serde_json::from_str(&command.arguments_json)?;
-            workspace
-                .run(&command.capability, args)
-                .await
-                .map_err(anyhow::Error::from)
+            workspace.run(&command.capability, args).await
         }
         .await;
         match result {

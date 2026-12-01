@@ -32,8 +32,7 @@ pub(super) fn render(
         .collect();
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(16.))
         .child(header(settings, &theme, cx))
         .child(settings.search.render(settings, cx))
@@ -52,8 +51,7 @@ pub(super) fn render(
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .gap(px(10.))
                 .when(settings.data.connections.is_empty(), |list| {
                     list.child(
@@ -78,10 +76,7 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
     let wizard = settings.panels.add_mcp;
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
+        .v_flex()
         .gap(px(12.))
         .child(widgets::chapter_header(
             "接続",
@@ -90,9 +85,7 @@ fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElemen
         ))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(8.))
                 .child(widgets::action_button(
                     "new-mcp",
@@ -178,8 +171,7 @@ fn role_table(
     let editor = editing.then(|| role_editor::render(settings, cx));
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(widgets::section_heading(
             "用途ごとのモデル割り当て",
@@ -216,9 +208,7 @@ fn role_row(
     let summary = role_summary(settings, companion, role);
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(12.))
         .px(px(16.))
@@ -227,9 +217,7 @@ fn role_row(
         .border_color(theme.border)
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(8.))
                 .child(crate::ui::icons::icon(
                     role_icon(role),

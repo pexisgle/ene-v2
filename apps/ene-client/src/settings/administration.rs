@@ -27,8 +27,7 @@ pub(super) fn device_chapter(
     let active = studio.active(snapshot);
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(16.))
         .child(header)
         .child(hardware_card(snapshot, studio, active, &theme, cx))
@@ -284,15 +283,12 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
         .border_color(theme.border)
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(10.))
                 .child(
@@ -313,9 +309,7 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
         .child(
             div()
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .justify_between()
                 .gap(px(10.))
                 .child(
@@ -348,9 +342,7 @@ fn workspace_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> A
         .border_color(theme.border)
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(10.))
         .child(
@@ -428,8 +420,7 @@ fn capabilities_block(
         .border_color(theme.border)
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .child(
             div()

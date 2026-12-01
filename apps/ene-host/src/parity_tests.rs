@@ -196,7 +196,7 @@ async fn always_allow_matches_different_arguments_but_rejects_changed_revision()
                         operation: "fetch".into(),
                         receiver: "mcp/server-1".into(),
                         effect: "send".into(),
-                        allow: true,
+                        effect_mode: w::RuleEffect::Allow.into(),
                         ..Default::default()
                     })
                     .into(),
@@ -208,7 +208,12 @@ async fn always_allow_matches_different_arguments_but_rejects_changed_revision()
             let stage_b = crate::approval::evaluate(&action_b, &policy, &settings.rules)?;
             assert_eq!(stage_b, ene_core::policy::Gate::Allow);
             let stage_rev2 = crate::approval::evaluate(&action_rev2, &policy, &settings.rules)?;
-            assert_eq!(stage_rev2, ene_core::policy::Gate::Assess);
+            assert_eq!(
+                stage_rev2,
+                ene_core::policy::Gate::Assess {
+                    standing_allowed: true
+                }
+            );
             Ok(())
         })
     })
@@ -248,9 +253,8 @@ async fn put_rule_enforces_wildcard_allow_and_explicit_deny_precedence() -> Resu
                 .put_rule(w::RuleChange {
                     mutation: mutation("allow-work", 0),
                     rule: Some(w::Rule {
-                        digest: "op:work.*".into(),
                         operation: "work.*".into(),
-                        allow: true,
+                        effect_mode: w::RuleEffect::Allow.into(),
                         ..Default::default()
                     })
                     .into(),
@@ -271,9 +275,8 @@ async fn put_rule_enforces_wildcard_allow_and_explicit_deny_precedence() -> Resu
                 .put_rule(w::RuleChange {
                     mutation: mutation("deny-write", 0),
                     rule: Some(w::Rule {
-                        digest: "op:work.write".into(),
                         operation: "work.write".into(),
-                        allow: false,
+                        effect_mode: w::RuleEffect::Deny.into(),
                         ..Default::default()
                     })
                     .into(),
@@ -615,6 +618,7 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
         .await?;
     let err = crate::configuration::credential::set(
         host.clone(),
+        [1; 32],
         w::CredentialChange {
             mutation: mutation("cred-reject", stdio_no_var.revision),
             connection_id: stdio_no_var.id,

@@ -34,12 +34,6 @@ impl CharacterConfig {
             ..Self::default()
         }
     }
-
-    pub fn with_scale(&self, size_percent: f32) -> Self {
-        let mut next = self.clone();
-        next.size_percent = size_percent.clamp(50., 200.);
-        next
-    }
 }
 
 #[derive(Debug)]
@@ -60,12 +54,7 @@ pub enum Command {
         character: String,
         config: CharacterConfig,
     },
-    Set {
-        character: String,
-        config: CharacterConfig,
-    },
-    /// Updates the configuration, preserving local placement fields whose
-    /// bindings did not change. `Set` replaces the entire configuration.
+    /// Preserves local placement fields whose bindings did not change.
     Update {
         character: String,
         config: CharacterConfig,
@@ -176,16 +165,9 @@ pub enum TouchRegion {
     Body,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct Rejected(pub String);
-
 #[derive(Debug)]
 pub enum FrameOutput {
     Ready,
-    Reply {
-        id: u64,
-        result: Result<(), Rejected>,
-    },
+    Reply { id: u64, accepted: bool },
     Event(AvatarEvent),
 }

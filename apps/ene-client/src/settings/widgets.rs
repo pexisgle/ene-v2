@@ -12,6 +12,7 @@ use crate::ui::{
     },
 };
 use crate::window::Window as AppWindow;
+use gpui::base::StyledExt as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::{
     AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -29,8 +30,7 @@ pub(super) fn card(theme: &Theme) -> gpui::Div {
         .border_1()
         .border_color(theme.border)
         .rounded(px(14.))
-        .flex()
-        .flex_col()
+        .v_flex()
 }
 
 /// Chapter title and one-line explanation at the top of a chapter body.
@@ -41,8 +41,7 @@ pub(super) fn chapter_header(
 ) -> gpui::Div {
     div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(
             div()
@@ -62,9 +61,7 @@ pub(super) fn section_heading(
 ) -> gpui::Div {
     div()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(10.))
         .child(
@@ -86,8 +83,7 @@ pub(super) fn labeled_field(
     div()
         .w_full()
         .min_w_0()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(
             div()
@@ -115,16 +111,12 @@ pub(super) fn row_frame(
         })
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(12.))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(10.))
                 .child(
                     div()
@@ -180,8 +172,7 @@ pub(super) fn inset_section(theme: &Theme) -> gpui::Div {
         .border_color(theme.border)
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
 }
 
@@ -192,8 +183,7 @@ pub(super) fn expansion_fence(theme: &Theme, editor: AnyElement) -> AnyElement {
         .border_t_1()
         .border_color(theme.border)
         .p(px(16.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(12.))
         .child(editor)
         .into_any_element()
@@ -209,47 +199,34 @@ pub(super) fn titlebar(theme: &Theme) -> AnyElement {
         .border_b_1()
         .border_color(theme.border_title)
         .px(px(14.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(
-            window_drag_area(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.)),
-                true,
-            )
-            .child(icon(Icon::Sparkles, 14., theme.accent))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme.ink)
-                    .child("設定 — ene"),
-            ),
+            window_drag_area(div().flex_1().h_full().h_flex().gap(px(8.)), true)
+                .child(icon(Icon::Sparkles, 14., theme.accent))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme.ink)
+                        .child("設定 — ene"),
+                ),
         )
         .child(
             div()
                 .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(6.))
                 .child(circle_icon_button(
                     "studio-win-min",
-                    CircleButtonStyle::new(Icon::Minimize, 24., 12.),
+                    CircleButtonStyle::new(Icon::Minus, 24., 12.),
                     theme,
                     |window, _| window.minimize_window(),
                 ))
                 .child(circle_icon_button(
                     "studio-win-max",
-                    CircleButtonStyle::new(Icon::Maximize, 24., 12.),
+                    CircleButtonStyle::new(Icon::Square, 24., 12.),
                     theme,
                     |window, _| window.zoom_window(),
                 ))
@@ -278,9 +255,7 @@ pub(super) fn sidebar(
             .px(px(14.))
             .py(px(9.))
             .rounded_full()
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .gap(px(10.))
             .cursor_pointer()
             .bg(if selected {
@@ -322,8 +297,7 @@ pub(super) fn sidebar(
         .border_r_1()
         .border_color(theme.border_title)
         .p(px(12.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(4.))
         .child(
             div()

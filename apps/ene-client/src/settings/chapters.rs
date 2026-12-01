@@ -41,8 +41,8 @@ impl Chapter {
         match self {
             Self::Companions => Icon::Heart,
             Self::Connections => Icon::Plug,
-            Self::Voice => Icon::Volume,
-            Self::Device => Icon::Sliders,
+            Self::Voice => Icon::Volume2,
+            Self::Device => Icon::SlidersVertical,
         }
     }
 }

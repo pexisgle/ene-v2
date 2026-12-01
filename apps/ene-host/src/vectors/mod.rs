@@ -69,13 +69,8 @@ impl Space {
                 plugin.package_revision()
             ]);
         }
-        let fingerprint = store::fingerprint(&canonical)?;
         Ok(Self {
-            id: format!(
-                "{}@{}:{dimensions}:{PREP}",
-                model.selection.model.trim(),
-                fingerprint.get(..16).unwrap_or_default()
-            ),
+            id: store::fingerprint(&canonical)?,
             dimensions,
         })
     }
@@ -363,11 +358,10 @@ fn cosine(query: &[f64], vector: &[f64]) -> f64 {
 }
 
 fn encode_vector(values: &[f64]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for &value in values {
-        bytes.extend_from_slice(&(value as f32).to_le_bytes());
-    }
-    bytes
+    values
+        .iter()
+        .flat_map(|&value| (value as f32).to_le_bytes())
+        .collect()
 }
 
 fn decode_vector(bytes: &[u8], expected_dims: usize) -> Option<Vec<f64>> {
@@ -625,19 +619,20 @@ mod tests {
             let mut model = embedding_model(&db, state.path(), &url, 3).await?;
             model.connection.id = id.into();
             model.selection.connection_id = id.into();
-            let companion = ene_rpc::Companion {
+            let mut companion = ene_rpc::Companion {
                 id: id.into(),
                 models: vec![model.selection],
                 ..Default::default()
             };
-            let mut write = db.acquire().await?;
-            store::put(&mut write, "companion", id, 0, &companion).await?;
-            store::put(&mut write, "connection", id, 0, &model.connection).await?;
+            let mut write = db.begin().await?;
+            store::put_setting(&mut write, 0, &mut companion).await?;
+            store::put_setting(&mut write, 0, &mut model.connection).await?;
+            write.commit().await?;
             remember(&db, id, "tea").await?;
             sqlx::query("UPDATE memories SET companion_id=? WHERE id=?")
                 .bind(id)
                 .bind(id)
-                .execute(&mut *write)
+                .execute(&db)
                 .await?;
         }
         let cancel = CancellationToken::new();

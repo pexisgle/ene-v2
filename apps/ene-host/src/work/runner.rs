@@ -173,11 +173,14 @@ async fn reachable_tools(
 
 /// The effect an MCP tool declares in its connection options, falling back to
 /// the words in its name when the connection declares none.
-fn tool_effect(options: &Value, name: &str) -> Effect {
-    options["tool_effects"][name]
-        .as_str()
-        .and_then(crate::approval::parse_effect)
-        .unwrap_or_else(|| guessed_effect(name))
+fn tool_effect(options: &Value, name: &str) -> Result<Effect> {
+    match options["tool_effects"].get(name) {
+        None => Ok(guessed_effect(name)),
+        Some(declared) => declared
+            .as_str()
+            .and_then(|name| name.trim().parse().ok())
+            .ok_or_else(|| crate::error::invalid("invalid MCP tool effect")),
+    }
 }
 
 fn guessed_effect(name: &str) -> Effect {
@@ -226,7 +229,7 @@ async fn mcp_tools(
             if serde_json::to_vec(&schema)?.len() > 12_000 {
                 continue;
             }
-            let effect = tool_effect(&options, &spec.name);
+            let effect = tool_effect(&options, &spec.name)?;
             let revision = peer.receiver_revision(&spec)?;
             definitions.push(ToolDefinition::new(
                 ToolName::new(&name)?,
@@ -507,7 +510,8 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
 #[cfg(test)]
 #[test]
 fn declared_execute_uses_the_execution_approval_gate() -> Result<()> {
-    let effect = tool_effect(&json!({"tool_effects":{"build":"execute"}}), "build");
+    assert!(tool_effect(&json!({"tool_effects":{"build":"unknown"}}), "build").is_err());
+    let effect = tool_effect(&json!({"tool_effects":{"build":"Execute"}}), "build")?;
     let action = Action::new(
         Target {
             receiver: "mcp/local".into(),
@@ -520,7 +524,9 @@ fn declared_execute_uses_the_execution_approval_gate() -> Result<()> {
     )?;
     assert_eq!(
         crate::approval::evaluate(&action, &w::Policy::default(), &[])?,
-        ene_core::policy::Gate::Card
+        ene_core::policy::Gate::Card {
+            standing_allowed: true
+        }
     );
     Ok(())
 }

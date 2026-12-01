@@ -137,11 +137,8 @@ pub(crate) async fn import_character(
         }
         character.avatar = path.to_string_lossy().into_owned();
     }
-    character.revision = key.revision + 1;
     drop(db);
-    let id = character.id.clone();
-    let saved =
-        crate::configuration::save(&actor.db, "character", key, &id, &hash, character).await?;
+    let saved = crate::configuration::save_setting(&actor.db, key, &hash, character).await?;
     actor.announce_snapshot().await?;
     Ok(saved)
 }

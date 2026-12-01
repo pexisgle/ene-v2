@@ -9,22 +9,21 @@ use std::path::Path;
 #[cfg(test)]
 use tokio::sync::oneshot;
 
-pub(crate) async fn set(host: Host, request: w::CredentialChange) -> Result<w::Empty> {
-    set_with(host, request, crate::keyring::set_secret).await
+pub(crate) async fn set(
+    host: Host,
+    receipt_key: [u8; 32],
+    request: w::CredentialChange,
+) -> Result<w::Empty> {
+    set_with(host, receipt_key, request, crate::keyring::set_secret).await
 }
 
 async fn set_with(
     host: Host,
+    receipt_key: [u8; 32],
     request: w::CredentialChange,
     mut write: impl FnMut(&Path, &str, Option<&str>) -> Result<()> + Send + 'static,
 ) -> Result<w::Empty> {
     let key = store::key(request.mutation.as_option())?.clone();
-    let hash = store::fingerprint(&(
-        "set_credential",
-        &request.connection_id,
-        request.secret.is_some(),
-        key.revision,
-    ))?;
     if request
         .secret
         .as_ref()
@@ -32,6 +31,11 @@ async fn set_with(
     {
         return Err(invalid("invalid credential length"));
     }
+    let hash = blake3::keyed_hash(
+        &receipt_key,
+        &serde_json::to_vec(&("set_credential", &request))?,
+    )
+    .to_string();
     let connection_id = request.connection_id;
     let prepared = host
         .call({
@@ -110,7 +114,7 @@ async fn publish(
         return Ok(slot);
     }
     connection.credential_configured = slot.is_some();
-    store::put_connection(&mut tx, key.revision, &mut connection).await?;
+    store::put_setting(&mut tx, key.revision, &mut connection).await?;
     let retired = sqlx::query_scalar::<_, String>(
         "DELETE FROM credentials WHERE connection_id=? RETURNING slot",
     )
@@ -145,13 +149,13 @@ async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() ->
                     id: "provider".into(),
                     ..Default::default()
                 };
-                store::put_connection(&mut tx, 0, &mut connection).await?;
+                store::put_setting(&mut tx, 0, &mut connection).await?;
                 tx.commit().await?;
                 Ok(connection)
             })
         })
         .await?;
-    let request = w::CredentialChange {
+    let mut request = w::CredentialChange {
         mutation: Some(w::Mutation {
             request_key: "waiting-keychain".into(),
             revision: connection.revision,
@@ -167,7 +171,8 @@ async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() ->
     let mut pause = Some((started, release));
     let write = tokio::spawn(set_with(
         host.clone(),
-        request,
+        [1; 32],
+        request.clone(),
         move |state, account, secret| {
             let slot = state.join(account);
             if let Some(secret) = secret {
@@ -183,16 +188,16 @@ async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() ->
     ));
     let slot = slot.await?;
     assert!(slot.exists());
-    tokio::time::timeout(
+    let revision = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         host.call(move |actor| {
             Box::pin(async move {
                 let mut tx = actor.db.begin().await?;
                 let mut updated = connection;
                 updated.name = "updated during keychain access".into();
-                store::put_connection(&mut tx, updated.revision, &mut updated).await?;
+                store::put_setting(&mut tx, updated.revision, &mut updated).await?;
                 tx.commit().await?;
-                Ok(())
+                Ok(updated.revision)
             })
         }),
     )
@@ -200,6 +205,17 @@ async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() ->
     let _closed = resume.send(());
     assert!(write.await?.is_err());
     assert!(!slot.exists());
+
+    request.mutation.as_option_mut().unwrap().revision = revision;
+    set_with(host.clone(), [1; 32], request.clone(), |_, _, _| Ok(())).await?;
+    let never_write =
+        |_: &Path, _: &str, _: Option<&str>| anyhow::bail!("unexpected keychain write");
+    set_with(host.clone(), [1; 32], request.clone(), never_write).await?;
+    request.secret = Some("different".into());
+    let error = set_with(host.clone(), [1; 32], request, never_write)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "request key already used");
     host.shutdown.cancel();
     running.await?;
     Ok(())

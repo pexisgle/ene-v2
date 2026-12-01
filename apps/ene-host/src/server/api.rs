@@ -14,8 +14,8 @@ use std::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
-    let api = Arc::new(Api(host));
+pub(super) fn router(host: Host, guard: auth::Guard, receipt_key: [u8; 32]) -> axum::Router {
+    let api = Arc::new(Api(host, receipt_key));
     let router = w::HostServiceExt::register(api.clone(), connectrpc::Router::new());
     let router = w::ChatServiceExt::register(api.clone(), router);
     let router = w::SettingsServiceExt::register(api.clone(), router);
@@ -31,7 +31,7 @@ pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
         .layer(middleware::from_fn_with_state(guard, auth::authenticate))
 }
 
-struct Api(Host);
+struct Api(Host, [u8; 32]);
 
 impl Api {
     async fn run_job<T: Send + 'static>(
@@ -533,6 +533,7 @@ mod tests {
                     router(
                         host,
                         auth::Guard::with_allowed_hosts("test-token".into(), ""),
+                        [1; 32],
                     ),
                 )
                 .with_graceful_shutdown(shutdown.cancelled_owned())

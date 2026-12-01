@@ -90,8 +90,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .border_1()
         .border_color(border)
         .p(px(12.))
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(8.))
         .child(header(
             op_title,
@@ -134,18 +133,14 @@ fn header(
     theme: &Theme,
 ) -> gpui::Div {
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(8.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
+                .h_flex()
                 .gap(px(6.))
                 .child(icon(Icon::Shield, 14., badge_fg))
                 .child(
@@ -246,9 +241,7 @@ fn standing_answer(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> g
     let id = card.id.clone();
     let digest = card.digest.clone();
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .flex_wrap()
         .gap(px(8.))
         .pt(px(6.))

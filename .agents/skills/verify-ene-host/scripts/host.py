@@ -89,7 +89,7 @@ def run(root, directory):
     scratch.mkdir()
     print(f"Run directory: {directory}", flush=True)
     print(f"Evidence: {evidence}", flush=True)
-    build_dir = root / "build"
+    build_dir = REPO / "target"
     # Strip app overrides so a scratch run cannot inherit a workspace, device grant, or service.
     env = {key: value for key, value in os.environ.items() if not key.startswith("ENE_")}
     env.pop("RUST_LOG", None)

@@ -26,7 +26,6 @@ pub(crate) use avatar_models::AvatarModels;
 use connection::{Clients, LocalHost};
 pub(crate) use connection::{remote_endpoint, remote_path};
 use connectrpc::client::{ClientConfig, HttpClient};
-use ene_domain::SubscriptionId;
 pub(crate) use ene_rpc::HostTarget;
 use ene_rpc::{self as w, event::Payload};
 use observation::observe_enabled;
@@ -44,6 +43,17 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use voice::audio_worker;
+
+pub(crate) fn capability_schema<T: schemars::JsonSchema>() -> Value {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| {
+            settings.inline_subschemas = true;
+            settings.meta_schema = None;
+        })
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value()
+}
 
 /// Local opt-in. Each enablement gets a fresh token so an old operation cannot
 /// regain permission when the switch is turned off and on again.

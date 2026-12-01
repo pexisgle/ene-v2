@@ -75,8 +75,7 @@ pub(super) fn render(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
     );
     let mut block = div()
         .w_full()
-        .flex()
-        .flex_col()
+        .v_flex()
         .gap(px(10.))
         .child(
             div()

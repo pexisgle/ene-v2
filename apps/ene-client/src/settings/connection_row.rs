@@ -18,23 +18,18 @@ pub(super) fn row(
         .w_full()
         .px(px(16.))
         .py(px(12.))
-        .flex()
-        .flex_row()
-        .items_center()
+        .h_flex()
         .justify_between()
         .gap(px(12.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
+                .v_flex()
                 .gap(px(3.))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .h_flex()
                         .gap(px(6.))
                         .child(
                             div()
@@ -160,7 +155,7 @@ fn models_cell(id: &str, voice: bool, cx: &Context<Window>) -> AnyElement {
         } else {
             "モデル一覧"
         },
-        ButtonStyle::new(Tone::Ghost).icon(Icon::Refresh),
+        ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
         cx,
         move |window, _, cx| {
             window.apply_settings(Action::Models(target.clone()), cx);
@@ -242,7 +237,8 @@ fn edit_cell(connection: &w::Connection, editing: bool, cx: &Context<Window>) ->
     widgets::action_button(
         format!("{id}-edit"),
         if editing { "閉じる" } else { "編集" },
-        ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost }).icon(Icon::Sliders),
+        ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost })
+            .icon(Icon::SlidersVertical),
         cx,
         move |window, gpui, cx| {
             if window.editor().editing(Form::Provider, &id) {

@@ -188,13 +188,16 @@ pub(super) fn apply_size(
     }
     window.last_size = desired;
     #[cfg(windows)]
-    let anchor = ene_platform_os::window::PodWindow::current()
-        .and_then(|pod| pod.bottom().map(|bottom| (pod, bottom)));
+    let anchor =
+        ene_platform_os::window::PodWindow::for_window(gpui_window).and_then(|pod| pod.bottom());
     gpui_window.resize(desired);
     #[cfg(windows)]
-    if let Some((pod, bottom)) = anchor {
-        cx.spawn(async move |_, _| pod.anchor_bottom(bottom))
-            .detach();
+    if let Some(bottom) = anchor {
+        gpui_window.defer(cx, move |window, _| {
+            if let Some(pod) = ene_platform_os::window::PodWindow::for_window(window) {
+                pod.anchor_bottom(bottom);
+            }
+        });
     }
     #[cfg(not(windows))]
     let _discarded = cx;

@@ -17,6 +17,7 @@ use crate::{
     window::{Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
+use gpui::base::StyledExt;
 use gpui::component::input::{Input, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -36,12 +37,12 @@ pub(crate) struct Onboarding {
     voice_open: bool,
     connection_id: String,
     busy: bool,
-    preset: crate::provider_choices::Preset,
+    preset: ene_rpc::provider_choices::Preset,
 }
 
 impl Onboarding {
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
-        let preset = crate::provider_choices::CHAT[0];
+        let preset = ene_rpc::provider_choices::CHAT[0];
         Self {
             endpoint: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -72,7 +73,7 @@ impl Onboarding {
 
     pub(crate) fn select_preset(
         &mut self,
-        preset: crate::provider_choices::Preset,
+        preset: ene_rpc::provider_choices::Preset,
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
@@ -177,8 +178,7 @@ impl Onboarding {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(10.))
             .child(self.header(&theme, cx))
             .child(self.provider_step(selected.as_ref(), &theme, cx))
@@ -197,16 +197,12 @@ impl Onboarding {
     fn header(&self, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
         let pod = cx.entity();
         div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_flex()
             .justify_between()
             .gap(px(8.))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .gap(px(6.))
                     .child(icon(Icon::Sparkles, 16., theme.accent))
                     .child(
@@ -247,8 +243,7 @@ impl Onboarding {
         let busy = self.busy;
         let existing = selected.cloned();
         div()
-            .flex()
-            .flex_col()
+            .v_flex()
             .gap(px(6.))
             .pt(px(8.))
             .border_t_1()
@@ -256,7 +251,7 @@ impl Onboarding {
             .child(Self::step_title("1. プロバイダーを接続", theme))
             .when(existing.is_none(), |this| {
                 this.child(div().flex().flex_row().flex_wrap().gap(px(4.)).children(
-                    crate::provider_choices::CHAT.iter().copied().map(|item| {
+                    ene_rpc::provider_choices::CHAT.iter().copied().map(|item| {
                         let pod = pod.clone();
                         pill_button(
                             format!("onboard-preset-{}", item.label),
@@ -277,9 +272,7 @@ impl Onboarding {
             .child(Input::new(&self.endpoint))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .gap(px(4.))
                     .child(
                         div()
@@ -299,9 +292,7 @@ impl Onboarding {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .h_flex()
                     .gap(px(6.))
                     .child(pill_button(
                         "setup-connection",
