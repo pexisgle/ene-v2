@@ -7,10 +7,12 @@ If you use Nix, enter `nix develop` in each terminal.
 
 ## Connect and capture the initial state
 
-Set up the drive terminal. Run doctor before the first drive, after any unexpected
-failure, and after restart.
+Use a dedicated Bash shell for the drive. The shell exits if a command fails.
+Check the files in `evidence/` if a step fails. Run doctor before the first drive,
+after any unexpected failure, and after restart.
 
 ```bash
+set -e
 scripts=.agents/skills/verify-ene-host/scripts
 run=target/verify-ene-host/runs/smoke
 scratch="$run/scratch"
@@ -101,14 +103,23 @@ capture provider-assign rpc "$ns.HostService/PutCompanion" "@$evidence/provider-
 snapshot provider-assignment
 jq -e --argjson model "$selection" '.companions[] | select(.id == "ene") | .models | any(. == $model)' "$evidence/provider-assignment.json"
 
+jq '{after: .cursor}' "$evidence/provider-assignment.json" > "$evidence/chat-cursor.json"
 jq -n --arg text "$prompt" '{mutation:{requestKey:"verify-dialogue"},companionId:"ene",text:$text}' > "$evidence/chat-send-request.json"
 capture chat-receipt rpc "$ns.ChatService/Send" "@$evidence/chat-send-request.json"
 turn=$(jq -er '.id' "$evidence/chat-receipt.json")
 ```
 
-Run `history chat-before-restart` until you see the two messages for that turn.
+Read the five events from the cursor saved before the send. Check that the reply
+deltas for the received turn produce `apricot` and that the turn completed.
+Then read the saved messages for the same turn.
 
 ```bash
+capture chat-events stream "$ns.HostService/Subscribe" "@$evidence/chat-cursor.json" --count 5
+jq -es --arg turn "$turn" '
+    ([.[].delta | select(.companionId == "ene" and .turnId == $turn) | .text] | join("")) == "apricot" and
+    any(.[].turn; .companionId == "ene" and .turnId == $turn and .outcome == "OUTCOME_COMPLETED")
+' "$evidence/chat-events.json"
+history chat-before-restart
 jq -e --arg turn "$turn" --arg text "$prompt" '
     [.messages[] | select(.turnId == $turn)] |
     any(.role == "ROLE_USER" and .text == $text) and
