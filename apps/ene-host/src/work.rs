@@ -2,9 +2,12 @@ use crate::device::DeviceCommands as _;
 
 mod device_tool;
 mod runner;
+mod status;
 mod tools;
 
 use runner::run_work;
+pub(crate) use status::active_work;
+use status::session_status;
 
 use crate::{
     actor::{Actor, Host, Turn, id, now},
@@ -52,26 +55,6 @@ struct WorkContext {
     uncertain: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
-pub(crate) trait WorkCommands {
-    async fn restore_work(&mut self) -> Result<()>;
-    async fn send_work(&mut self, request: w::WorkInput) -> Result<w::Receipt>;
-    fn start_work<'a>(
-        &'a mut self,
-        session_id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<()>>;
-    async fn finish_work(
-        &mut self,
-        session_id: &str,
-        run_id: &str,
-        result: Result<String>,
-    ) -> Result<()>;
-    async fn stop_work(&mut self, request: w::StopRequest) -> Result<w::Empty>;
-    async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()>;
-    async fn close_work(&mut self, request: w::StopRequest) -> Result<w::Empty>;
-    async fn close_session(&mut self, session: &str) -> Result<()>;
-    fn tick_work(&mut self);
-}
-
 /// Records the device that owns a work session the first time it starts.
 fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&str>) {
     if !session.device_id.is_empty() {
@@ -87,7 +70,8 @@ async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<
     let Some(work) = actor.work.get_mut(session) else {
         return Ok(());
     };
-    if let Some(active) = work.active.take() {
+    let active = work.active.take();
+    if let Some(active) = &active {
         active.cancel.cancel();
         actor
             .approvals
@@ -105,7 +89,7 @@ async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<
     work.session.closed |= closed;
     let mut db = actor.db.acquire().await?;
     store::put(&mut db, "work", session, work.revision, &work.session).await?;
-    let stopped = work.session.clone();
+    let stopped = session_status(&work.session, active.as_ref().map(|run| run.id.as_str()));
     actor.work.remove(session);
     drop(db);
     actor.emit(Payload::Work(Box::new(stopped)));
@@ -113,8 +97,8 @@ async fn halt_session(actor: &mut Actor, session: &str, closed: bool) -> Result<
     Ok(())
 }
 
-impl WorkCommands for Actor {
-    async fn restore_work(&mut self) -> Result<()> {
+impl Actor {
+    pub(crate) async fn restore_work(&mut self) -> Result<()> {
         let mut db = self.db.acquire().await?;
         let rows = sqlx::query_as::<_, (String, i64, sqlx::types::Json<w::WorkSession>)>(
             "SELECT id,revision,body FROM records WHERE kind='work'",
@@ -162,7 +146,7 @@ impl WorkCommands for Actor {
         Ok(())
     }
 
-    async fn send_work(&mut self, request: w::WorkInput) -> Result<w::Receipt> {
+    pub(crate) async fn send_work(&mut self, request: w::WorkInput) -> Result<w::Receipt> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("work", &request))?;
         let mut tx = self.db.begin().await?;
@@ -299,11 +283,11 @@ impl WorkCommands for Actor {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let session = work.session.clone();
             let mut db = self.db.acquire().await?;
-            store::put(&mut db, "work", session_id, work.revision, &session).await?;
+            store::put(&mut db, "work", session_id, work.revision, &work.session).await?;
             work.revision += 1;
-            self.emit(Payload::Work(Box::new(session)));
+            let status = session_status(&work.session, Some(&operation.run));
+            self.emit(Payload::Work(Box::new(status)));
             let companion = self.companion(&operation.companion).await?;
             let binding = self.selection(&companion, Role::Work).await;
             drop(db);
@@ -377,17 +361,17 @@ impl WorkCommands for Actor {
         let mut db = self.db.acquire().await?;
         store::put(&mut db, "work", session_id, work.revision, &work.session).await?;
         work.revision += 1;
-        let session = work.session.clone();
+        let status = session_status(&work.session, Some(run_id));
         drop(db);
         self.approvals
             .retain(|_, pending| pending.card.run_id != run_id);
-        self.emit(Payload::Work(Box::new(session)));
+        self.emit(Payload::Work(Box::new(status)));
         self.report(companion, format!("[Work outcome] {report}"));
         self.start_work(session_id).await?;
         Ok(())
     }
 
-    async fn stop_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
+    pub(crate) async fn stop_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
         let mutation = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("stop_work", &request))?;
         let mut db = self.db.acquire().await?;
@@ -400,7 +384,7 @@ impl WorkCommands for Actor {
         Ok(reply)
     }
 
-    async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()> {
+    pub(crate) async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()> {
         let Some(work) = self.work.get(session) else {
             return Ok(());
         };
@@ -410,7 +394,7 @@ impl WorkCommands for Actor {
         halt_session(self, session, false).await
     }
 
-    async fn close_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
+    pub(crate) async fn close_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
         let mutation = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("close_work", &request))?;
         let mut db = self.db.acquire().await?;
@@ -444,12 +428,13 @@ impl WorkCommands for Actor {
         session_value.closed = true;
         store::put(&mut db, "work", session, revision, &session_value).await?;
         drop(db);
-        self.emit(Payload::Work(Box::new(session_value)));
+        let status = session_status(&session_value, None);
+        self.emit(Payload::Work(Box::new(status)));
         self.announce_snapshot().await?;
         Ok(())
     }
 
-    fn tick_work(&mut self) {
+    pub(crate) fn tick_work(&mut self) {
         let mut notices = Vec::new();
         for work in self.work.values_mut() {
             if work.active.is_some()
@@ -470,9 +455,7 @@ impl WorkCommands for Actor {
             self.notice(companion, message);
         }
     }
-}
 
-impl Actor {
     /// Marks a work run as active, which clears a pending stall warning.
     pub(crate) fn touch_work(&mut self, run: &str) -> bool {
         let Some(work) = self

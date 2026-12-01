@@ -173,7 +173,13 @@ fn apply_event(this: &mut Window, event: w::Event) {
         }
         Some(Payload::Work(work)) => {
             this.snapshot.work.retain(|previous| previous.id != work.id);
-            this.snapshot.work.push(*work);
+            if work
+                .runs
+                .iter()
+                .any(|run| run.outcome == w::Outcome::Running)
+            {
+                this.snapshot.work.push(*work);
+            }
         }
         Some(Payload::Approval(approval)) => {
             this.snapshot

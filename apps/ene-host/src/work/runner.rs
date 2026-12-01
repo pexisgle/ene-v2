@@ -411,24 +411,22 @@ async fn call_external(
     if context.uncertain.lock().contains(&digest) {
         return Err(unknown_effect());
     }
+    let expected = tool.peer.connection.clone();
+    let name = tool.spec.name.clone();
+    host.call(move |actor| {
+        Box::pin(async move { check_mcp_receiver(actor, &expected, &name).await })
+    })
+    .await?;
     host.observe_tool(operation, &tool.spec.name, None).await;
     let authorization = host.authorize(operation, action.clone()).await?;
-    let id = tool.peer.connection.id.clone();
-    let expected = tool.peer.connection.revision;
+    let expected = tool.peer.connection.clone();
     let name = tool.spec.name.clone();
     let candidate = action.clone();
     let scope = operation.clone();
     host.call(move |actor| {
         Box::pin(async move {
             authorization.verify(actor, &scope, &candidate)?;
-            let connection = actor.connection(&id).await?;
-            if connection.revision != expected
-                || !connection.enabled
-                || !crate::mcp::permits(&connection, &name)
-            {
-                return Err(conflict("tool receiver changed"));
-            }
-            Ok(())
+            check_mcp_receiver(actor, &expected, &name).await
         })
     })
     .await?;
@@ -459,4 +457,66 @@ fn unknown_effect() -> anyhow::Error {
         "外部操作の成否を確認できません。自動再送を停止しました。",
     )
     .into()
+}
+
+async fn check_mcp_receiver(actor: &Actor, expected: &w::Connection, name: &str) -> Result<()> {
+    let connection = actor.connection(&expected.id).await?;
+    if connection != *expected || !connection.enabled || !crate::mcp::permits(&connection, name) {
+        return Err(conflict("tool receiver changed"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let (host, running) = Actor::start(state.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let mut request = w::ConnectionChange {
+                mutation: crate::chat::mutation(),
+                connection: Some(w::Connection {
+                    id: "fixture".into(),
+                    name: "Fixture".into(),
+                    endpoint: "http://127.0.0.1:1234/mcp".into(),
+                    kind: w::ProviderKind::McpHttp.into(),
+                    enabled: true,
+                    mcp_tools: Some(w::McpToolScope {
+                        names: vec!["list".into()],
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            };
+            let previous = actor.put_connection(request.clone()).await?;
+            check_mcp_receiver(actor, &previous, "list").await?;
+            let mut mutation = crate::chat::mutation();
+            if let Some(mutation) = mutation.as_option_mut() {
+                mutation.revision = previous.revision;
+            }
+            actor
+                .delete_record(
+                    "connection",
+                    w::DeleteRequest {
+                        mutation,
+                        id: previous.id.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            request.mutation = crate::chat::mutation();
+            let current = actor.put_connection(request).await?;
+            assert!(current.revision > previous.revision);
+            assert!(check_mcp_receiver(actor, &previous, "list").await.is_err());
+            check_mcp_receiver(actor, &current, "list").await
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
 }

@@ -25,6 +25,7 @@ message Snapshot {
   repeated Approval approvals = 4;
   repeated Device devices = 5;
   repeated Activation activations = 6;
+  // Active work only. Use WorkService.List for the saved instructions and reports.
   repeated WorkSession work = 7;
   string host_version = 8;
   repeated ActiveTurn active_turns = 9;
@@ -39,6 +40,7 @@ message Event {
     Message message = 3;
     TextDelta delta = 4;
     TurnState turn = 5;
+    // The affected session and run status, without instructions or reports.
     WorkSession work = 6;
     Approval approval = 7;
     Activation activation = 8;

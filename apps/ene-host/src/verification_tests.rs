@@ -1,15 +1,13 @@
 use crate::approval::ApprovalCommands as _;
-use crate::configuration::ConfigurationCommands as _;
 use crate::device::{DeviceCommands as _, perception::PerceptionCommands as _};
 use crate::memory::MemoryCommands as _;
-use crate::work::WorkCommands as _;
 
 use crate::{
     actor::{Actor, Host},
     approval::Operation,
     error::ApiError,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use connectrpc::ErrorCode;
 use ene_core::policy::{Action, Effect, Target};
 use ene_rpc::{self as w, event::Payload};
@@ -775,17 +773,24 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
         Duration::from_secs(3),
         host.call(move |actor| {
             Box::pin(async move {
+                let active = actor.snapshot().await?.work;
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].runs[0].outcome, w::Outcome::Running);
+                assert_eq!(active[0].runs[0].instruction, "");
                 actor
                     .stop_work(w::StopRequest {
-                        id: receipt.session_id,
+                        id: receipt.session_id.clone(),
                         mutation: mutation("emergency-stop", 0),
                         ..Default::default()
                     })
                     .await?;
-                assert_eq!(
-                    actor.snapshot().await?.work[0].runs[0].outcome,
-                    w::Outcome::Stopped
-                );
+                assert_eq!(actor.snapshot().await?.work, []);
+                let mut db = actor.db.acquire().await?;
+                let saved: w::WorkSession = crate::store::get(&mut db, "work", &receipt.session_id)
+                    .await?
+                    .context("saved work missing")?;
+                assert_eq!(saved.runs[0].outcome, w::Outcome::Stopped);
+                assert_eq!(saved.runs[0].instruction, "summarize the notes");
                 Ok(())
             })
         }),

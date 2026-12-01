@@ -3,13 +3,9 @@
 use gpui::{BoxShadow, Hsla, hsla, point, px, rgb};
 
 /// Corner radii named by surface scale.
-#[allow(dead_code)]
 pub(crate) mod radius {
     use gpui::{Pixels, px};
 
-    pub(crate) fn small() -> Pixels {
-        px(8.)
-    }
     pub(crate) fn medium() -> Pixels {
         px(10.)
     }
@@ -18,9 +14,6 @@ pub(crate) mod radius {
     }
     pub(crate) fn surface() -> Pixels {
         px(14.)
-    }
-    pub(crate) fn bubble() -> Pixels {
-        px(24.)
     }
     pub(crate) fn orb() -> Pixels {
         px(18.)
@@ -95,17 +88,6 @@ impl Theme {
             border_float: rgb(0xf09bb8).into(),
             shadow_tint: hsla(340. / 360., 0.45, 0.14, 0.16),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn card_shadow(self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: self.shadow_tint,
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(8.),
-            spread_radius: px(0.),
-            inset: false,
-        }]
     }
 
     /// The single cutout lift reserved for floating pod islands.

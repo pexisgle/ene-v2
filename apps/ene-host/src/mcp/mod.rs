@@ -299,6 +299,8 @@ impl Mcp {
 
     pub(crate) fn receiver_revision(&self, tool: &rmcp::model::Tool) -> Result<String> {
         store::fingerprint(&(
+            "mcp-connection-revision",
+            crate::model::receiver(&self.connection)?,
             &self.connection.id,
             self.connection.revision,
             tool.name.as_ref(),

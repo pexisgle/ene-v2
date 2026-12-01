@@ -495,7 +495,6 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configuration::ConfigurationCommands as _;
     use serde_json::json;
 
     fn mutation(key: &str) -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mutation>> {

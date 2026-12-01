@@ -211,7 +211,7 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
         deliver_screen_frame(&host, command.id, generation).await?,
         "a second claim on the same operation must be rejected"
     );
-    let output = tokio::time::timeout(Duration::from_secs(5), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(Payload::Work(work)) = events.recv().await?.payload
                 && let Some(run) = work.runs.iter().find(|run| {
@@ -220,13 +220,25 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
                         && run.outcome != w::Outcome::Unspecified
                 })
             {
-                return Ok::<_, anyhow::Error>((run.outcome, run.report.clone()));
+                assert_eq!(run.instruction, "");
+                assert_eq!(run.report, "");
+                return Ok::<_, anyhow::Error>(run.outcome);
             }
         }
     })
     .await??;
-    assert_eq!(output.0, w::Outcome::Completed);
-    assert_eq!(output.1, "Verified the screen image.");
+    assert_eq!(outcome, w::Outcome::Completed);
+    host.call(move |actor| {
+        Box::pin(async move {
+            let mut db = actor.db.acquire().await?;
+            let session: w::WorkSession = crate::store::get(&mut db, "work", &receipt.session_id)
+                .await?
+                .context("saved work missing")?;
+            assert_eq!(session.runs[0].report, "Verified the screen image.");
+            Ok(())
+        })
+    })
+    .await?;
     let journal = root.path().join("conversations/ene.jsonl");
     if journal.exists() {
         assert!(!std::fs::read_to_string(journal)?.contains("/9j/2Q=="));

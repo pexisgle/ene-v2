@@ -157,6 +157,49 @@ impl Message {
     pub fn prompt_tokens(&self) -> usize {
         self.text.chars().count() + 16
     }
+
+    pub fn reflection_chars(&self) -> usize {
+        self.text.chars().count() + REFLECTION_MESSAGE_OVERHEAD
+    }
+}
+
+const REFLECTION_MESSAGE_OVERHEAD: usize = 128;
+
+/// Splits an oversized turn into excerpts while keeping every original message
+/// and its order. The caller advances the journal only after all excerpts succeed.
+pub fn reflection_batches(messages: Vec<Message>, budget: usize) -> Vec<Vec<Message>> {
+    let text_budget = budget.saturating_sub(REFLECTION_MESSAGE_OVERHEAD).max(1);
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut used = 0;
+    for mut message in messages {
+        let text = std::mem::take(&mut message.text);
+        let mut start = 0;
+        let ends = text
+            .char_indices()
+            .step_by(text_budget)
+            .skip(1)
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()));
+        for end in ends {
+            let text = text[start..end].to_owned();
+            let cost = text.chars().count() + REFLECTION_MESSAGE_OVERHEAD;
+            if used + cost > budget && !batch.is_empty() {
+                batches.push(std::mem::take(&mut batch));
+                used = 0;
+            }
+            batch.push(Message {
+                text,
+                ..message.clone()
+            });
+            used += cost;
+            start = end;
+        }
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 impl<'a> Prompt<'a> {
@@ -219,6 +262,14 @@ pub struct Reflection {
     pub mind: Option<MindPatch>,
     #[serde(default)]
     pub cited_memories: Vec<String>,
+}
+
+impl Reflection {
+    pub const MAX_FACTS: usize = 30;
+
+    pub fn has_valid_summary(&self) -> bool {
+        self.summary.len() <= 8_000 && !self.summary.trim().is_empty()
+    }
 }
 
 pub fn recall_rank<'a, K>(ranked: [impl IntoIterator<Item = &'a K>; 2]) -> HashMap<&'a K, f64>

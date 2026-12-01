@@ -1,6 +1,6 @@
 use crate::error::{conflict, invalid};
 use anyhow::Result;
-use ene_rpc::{AuditEntry, Mutation};
+use ene_rpc::{AuditEntry, Connection, Mutation};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -63,23 +63,47 @@ pub(crate) async fn put<T: Serialize + Sync>(
     expected: i64,
     value: &T,
 ) -> Result<()> {
+    put_revision(db, kind, id, expected, expected + 1, value).await
+}
+
+pub(crate) async fn put_connection(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    expected: i64,
+    value: &mut Connection,
+) -> Result<()> {
+    value.revision = sqlx::query_scalar(
+        "UPDATE connection_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    put_revision(tx, "connection", &value.id, expected, value.revision, value).await
+}
+
+async fn put_revision<T: Serialize + Sync>(
+    db: &mut SqliteConnection,
+    kind: &str,
+    id: &str,
+    expected: i64,
+    revision: i64,
+    value: &T,
+) -> Result<()> {
     let changes = if expected == 0 {
-        sqlx::query("INSERT OR IGNORE INTO records(kind,id,revision,body) VALUES(?,?,1,?)")
+        sqlx::query("INSERT OR IGNORE INTO records(kind,id,revision,body) VALUES(?,?,?,?)")
             .bind(kind)
             .bind(id)
+            .bind(revision)
             .bind(Json(value))
             .execute(db)
             .await?
     } else {
-        sqlx::query(
-            "UPDATE records SET body=?,revision=revision+1 WHERE kind=? AND id=? AND revision=?",
-        )
-        .bind(Json(value))
-        .bind(kind)
-        .bind(id)
-        .bind(expected)
-        .execute(db)
-        .await?
+        sqlx::query("UPDATE records SET body=?,revision=? WHERE kind=? AND id=? AND revision=?")
+            .bind(Json(value))
+            .bind(revision)
+            .bind(kind)
+            .bind(id)
+            .bind(expected)
+            .execute(db)
+            .await?
     };
     if changes.rows_affected() == 0 {
         return Err(conflict("record changed since it was read"));

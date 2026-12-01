@@ -29,7 +29,7 @@ pub(super) async fn commit(
     progress: ReflectionProgress,
 ) -> Result<()> {
     let reflection = progress.reflection;
-    if reflection.summary.trim().is_empty() || reflection.summary.len() > 8000 {
+    if !reflection.has_valid_summary() {
         return Err(invalid("invalid summary"));
     }
     let patch = reflection.mind.filter(|patch| !patch.is_empty());
@@ -38,7 +38,7 @@ pub(super) async fn commit(
         .await?
         .unwrap_or_default();
     let unchanged = current.revision == progress.mind_revision;
-    for fact in reflection.facts.into_iter().take(30) {
+    for fact in reflection.facts.into_iter().take(Reflection::MAX_FACTS) {
         add_reflected_fact(&mut tx, companion, fact, &progress.provenance).await?;
     }
     for key in reflection.cited_memories {

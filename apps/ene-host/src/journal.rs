@@ -165,14 +165,18 @@ impl Journal {
                 {
                     boundary = messages.len();
                 }
-                let Some(remaining) = budget
-                    .checked_sub(message.text.chars().count() + 128)
-                    .filter(|_| position < end)
-                else {
+                if position == end {
                     messages.truncate(boundary);
                     return Ok(messages);
-                };
-                budget = remaining;
+                }
+                match budget.checked_sub(message.reflection_chars()) {
+                    Some(remaining) => budget = remaining,
+                    None if boundary == 0 => budget = 0,
+                    None => {
+                        messages.truncate(boundary);
+                        return Ok(messages);
+                    }
+                }
                 messages.push(message.clone());
                 position += 1;
             }
@@ -490,6 +494,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["entry 0", "entry 1"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_first_turn_is_split_without_losing_text_or_advancing_the_journal()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = crate::store::open(root.path()).await?;
+        let mut journal = Journal::open(
+            root.path().join("ene.jsonl"),
+            "ene".into(),
+            db,
+            CancellationToken::new(),
+        )
+        .await?;
+        let text = "あいうえお".repeat(200);
+        let mut first = entry(0, None);
+        if let Record::Entry { message, .. } = &mut first {
+            message.text.clone_from(&text);
+        }
+        journal.append(first).await?;
+        for index in 1..6 {
+            journal.append(entry(index, None)).await?;
+        }
+        let budget = 400;
+        let messages = journal.reflection_messages(budget).await?;
+        assert_eq!(messages.len(), 1);
+        let batches = ene_core::mind::reflection_batches(messages, budget);
+        assert!(batches.len() > 1);
+        let excerpts: Vec<_> = batches.into_iter().flatten().collect();
+        assert!(
+            excerpts
+                .iter()
+                .all(|message| message.reflection_chars() <= budget)
+        );
+        assert_eq!(
+            excerpts
+                .into_iter()
+                .map(|message| message.text)
+                .collect::<String>(),
+            text
+        );
+        assert_eq!(journal.unsummarized_start(), 0);
         Ok(())
     }
 

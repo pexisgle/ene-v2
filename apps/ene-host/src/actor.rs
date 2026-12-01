@@ -1,7 +1,6 @@
 use crate::device::DeviceCommands as _;
 use crate::memory::MemoryCommands as _;
 use crate::schedule::ScheduleCommands as _;
-use crate::work::WorkCommands as _;
 
 use crate::{
     error::{ApiError, denied, missing},
@@ -428,7 +427,7 @@ impl Actor {
                 .collect(),
             devices: self.devices.values().cloned().collect(),
             activations: self.activations.values().cloned().collect(),
-            work: store::list(&mut db, "work").await?,
+            work: crate::work::active_work(self.work.values()),
             host_version: env!("CARGO_PKG_VERSION").into(),
             active_turns: self.active_turns(),
             ..Default::default()

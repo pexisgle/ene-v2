@@ -252,7 +252,6 @@ pub(crate) fn profile_prompt(profile: &w::Profile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configuration::ConfigurationCommands as _;
 
     #[tokio::test]
     async fn packages_preserve_voice_tuning_and_respect_the_export_scope() -> Result<()> {

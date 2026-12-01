@@ -331,4 +331,22 @@ mod tests {
             Err(gltf::Error::Validation(_)),
         ));
     }
+
+    #[test]
+    fn mtoon_rim_power_defaults_to_five_and_respects_an_explicit_value() -> Result<()> {
+        let gltf = gltf::Gltf::from_slice(
+            br#"{
+                "asset": {"version": "2.0"},
+                "materials": [
+                    {"extensions": {"VRMC_materials_mtoon": {"specVersion": "1.0"}}},
+                    {"extensions": {"VRMC_materials_mtoon": {
+                        "specVersion": "1.0", "parametricRimFresnelPowerFactor": 2.0
+                    }}}
+                ]
+            }"#,
+        )?;
+        let materials = material::read(&gltf.document)?;
+        assert_eq!([materials[0].rim_power, materials[1].rim_power], [5., 2.]);
+        Ok(())
+    }
 }

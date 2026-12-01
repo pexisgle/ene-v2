@@ -4,7 +4,6 @@ mod dialogue;
 use assessment::{assess, assessment_payload, rule_effect};
 pub(crate) use dialogue::policy_tool;
 
-use crate::configuration::ConfigurationCommands as _;
 use crate::device::DeviceCommands as _;
 
 use crate::{

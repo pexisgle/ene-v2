@@ -15,23 +15,8 @@ mod storage;
 use storage::rule_identity;
 pub(crate) use storage::{identifier, save};
 
-pub(crate) trait ConfigurationCommands {
-    async fn settings(&self) -> Result<w::Settings>;
-    async fn put_character(&mut self, request: w::CharacterChange) -> Result<w::Character>;
-    async fn put_companion(&mut self, request: w::CompanionChange) -> Result<w::Companion>;
-    async fn put_connection(&mut self, request: w::ConnectionChange) -> Result<w::Connection>;
-    async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy>;
-    async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule>;
-    async fn set_credential(&mut self, request: w::CredentialChange) -> Result<w::Empty>;
-    async fn delete_record(
-        &mut self,
-        kind: &'static str,
-        request: w::DeleteRequest,
-    ) -> Result<w::Empty>;
-}
-
-impl ConfigurationCommands for Actor {
-    async fn settings(&self) -> Result<w::Settings> {
+impl Actor {
+    pub(crate) async fn settings(&self) -> Result<w::Settings> {
         let mut db = self.db.acquire().await?;
         let connections: Vec<w::Connection> = store::list(&mut db, "connection").await?;
         let mut last_checks: Vec<w::ProbeResult> = store::list(&mut db, "probe").await?;
@@ -56,7 +41,10 @@ impl ConfigurationCommands for Actor {
         })
     }
 
-    async fn put_character(&mut self, request: w::CharacterChange) -> Result<w::Character> {
+    pub(crate) async fn put_character(
+        &mut self,
+        request: w::CharacterChange,
+    ) -> Result<w::Character> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("put_character", &request))?;
         let mut value = request
@@ -79,7 +67,10 @@ impl ConfigurationCommands for Actor {
         Ok(saved)
     }
 
-    async fn put_companion(&mut self, request: w::CompanionChange) -> Result<w::Companion> {
+    pub(crate) async fn put_companion(
+        &mut self,
+        request: w::CompanionChange,
+    ) -> Result<w::Companion> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("put_companion", &request))?;
         let mut value = request
@@ -139,7 +130,10 @@ impl ConfigurationCommands for Actor {
         Ok(saved)
     }
 
-    async fn put_connection(&mut self, request: w::ConnectionChange) -> Result<w::Connection> {
+    pub(crate) async fn put_connection(
+        &mut self,
+        request: w::ConnectionChange,
+    ) -> Result<w::Connection> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("put_connection", &request))?;
         let mut value = request
@@ -215,33 +209,24 @@ impl ConfigurationCommands for Actor {
             return Err(invalid("provider options must be a JSON object"));
         }
         drop(db);
-        value.revision = key.revision + 1;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         if value.kind == w::ProviderKind::Search && value.enabled {
             for mut other in store::list::<w::Connection>(&mut tx, "connection").await? {
                 if other.id != value.id && other.enabled && other.kind == w::ProviderKind::Search {
                     let previous = other.revision;
                     other.enabled = false;
-                    other.revision += 1;
-                    store::put(&mut tx, "connection", &other.id, previous, &other).await?;
+                    store::put_connection(&mut tx, previous, &mut other).await?;
                 }
             }
         }
-        store::put(
-            &mut tx,
-            "connection",
-            connection_id.as_str(),
-            key.revision,
-            &value,
-        )
-        .await?;
+        store::put_connection(&mut tx, key.revision, &mut value).await?;
         store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
         tx.commit().await?;
         self.models.mcp.evict(connection_id.as_str()).await;
         Ok(value)
     }
 
-    async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy> {
+    pub(crate) async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("put_policy", &request))?;
         let mut value = request
@@ -275,7 +260,7 @@ impl ConfigurationCommands for Actor {
         Ok(saved)
     }
 
-    async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule> {
+    pub(crate) async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&("put_rule", &request))?;
         let mut value = request
@@ -317,7 +302,10 @@ impl ConfigurationCommands for Actor {
         Ok(saved)
     }
 
-    async fn set_credential(&mut self, request: w::CredentialChange) -> Result<w::Empty> {
+    pub(crate) async fn set_credential(
+        &mut self,
+        request: w::CredentialChange,
+    ) -> Result<w::Empty> {
         let key = store::key(request.mutation.as_option())?;
         let hash = store::fingerprint(&(
             "set_credential",
@@ -368,15 +356,7 @@ impl ConfigurationCommands for Actor {
                 .execute(&mut *tx)
                 .await?;
         }
-        connection.revision += 1;
-        store::put(
-            &mut tx,
-            "connection",
-            &connection.id,
-            key.revision,
-            &connection,
-        )
-        .await?;
+        store::put_connection(&mut tx, key.revision, &mut connection).await?;
         let response = w::Empty::default();
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
@@ -392,7 +372,7 @@ impl ConfigurationCommands for Actor {
         Ok(response)
     }
 
-    async fn delete_record(
+    pub(crate) async fn delete_record(
         &mut self,
         kind: &'static str,
         request: w::DeleteRequest,

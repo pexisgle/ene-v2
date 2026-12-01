@@ -1,10 +1,8 @@
 use crate::character::CharacterPackages as _;
-use crate::configuration::ConfigurationCommands as _;
 use crate::device::{DeviceCommands as _, perception::PerceptionCommands as _};
 use crate::memory::MemoryCommands as _;
 use crate::voice::VoiceCapture as _;
 use crate::voice::VoiceCommands as _;
-use crate::work::WorkCommands as _;
 
 use super::auth;
 use crate::{actor::Host, error::rpc, mcp::Mcp, store};

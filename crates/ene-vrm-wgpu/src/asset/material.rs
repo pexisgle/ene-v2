@@ -245,9 +245,7 @@ fn apply_toon(doc: &Document, material: &mut Material, toon: Toon) -> Result<()>
         .map_or(material.outline, Vec3::from_array);
     material.shift = toon.shading_shift_factor.unwrap_or(material.shift);
     material.toony = toon.shading_toony_factor.unwrap_or(material.toony);
-    material.rim_power = toon
-        .parametric_rim_fresnel_power_factor
-        .unwrap_or(material.rim_power);
+    material.rim_power = toon.parametric_rim_fresnel_power_factor.unwrap_or(5.);
     material.rim_lift = toon.parametric_rim_lift_factor.unwrap_or(material.rim_lift);
     material.rim_mix = toon.rim_lighting_mix_factor.unwrap_or(material.rim_mix);
     material.outline_screen = toon.outline_width_mode.as_deref() == Some("screenCoordinates");
