@@ -33,7 +33,6 @@ pub use client::connect;
 pub use client::{connect_remote, validate_remote_endpoint};
 
 pub mod pcm;
-pub mod provider_choices;
 
 /// The JSON record for protected host discovery and remote settings.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]

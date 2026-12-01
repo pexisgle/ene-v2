@@ -305,7 +305,8 @@ fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
     if role != Role::Embedding {
         return 0;
     }
-    let fixed = ene_rpc::provider_choices::embedding_model_dimensions(
+    let fixed = super::role_editor::model_dimensions(
+        &drafts.settings.presets,
         &drafts.settings.connection.adapter,
         &drafts.text(0),
     );

@@ -43,7 +43,10 @@ pub(super) fn open(
         .as_ref()
         .map_or_else(String::new, |selection| selection.model.clone());
     let dimensions = assigned.as_ref().map_or_else(
-        || ene_rpc::provider_choices::embedding_dimensions(&connection.adapter),
+        || {
+            embedding_preset(&settings.presets, &connection.adapter)
+                .map_or(0, |p| p.embedding_dimensions)
+        },
         |selection| selection.dimensions,
     );
     settings.role = role;
@@ -54,6 +57,27 @@ pub(super) fn open(
         FieldSpec::line("次元数（埋め込みのみ）", dimensions_text(dimensions)),
     ];
     settings.open(Form::Role, companion.id.clone(), specs, gpui, cx);
+}
+
+fn embedding_preset<'a>(
+    presets: &'a [w::ProviderPreset],
+    adapter: &str,
+) -> Option<&'a w::ProviderPreset> {
+    presets
+        .iter()
+        .find(|p| p.adapter == adapter && p.roles.contains(&Role::Embedding.into()))
+}
+
+pub(super) fn model_dimensions(presets: &[w::ProviderPreset], adapter: &str, model: &str) -> u32 {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    embedding_preset(presets, adapter)
+        .and_then(|p| p.model_embedding_dimensions.get(&name))
+        .copied()
+        .unwrap_or_default()
 }
 
 fn dimensions_text(dimensions: u32) -> String {
@@ -171,10 +195,7 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
         let editor = window.editor();
         editor.set_field_value(0, value.clone(), gpui, cx);
-        let width = ene_rpc::provider_choices::embedding_model_dimensions(
-            &editor.connection.adapter,
-            value,
-        );
+        let width = model_dimensions(&editor.presets, &editor.connection.adapter, value);
         if editor.role == Role::Embedding && width > 0 {
             editor.set_field_value(1, dimensions_text(width), gpui, cx);
         }
@@ -198,7 +219,8 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
 fn connection_tools(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let id = settings.connection.id.clone();
     let enabled = !id.is_empty();
-    let hint = ene_rpc::provider_choices::embedding_dimensions(&settings.connection.adapter);
+    let hint = embedding_preset(&settings.presets, &settings.connection.adapter)
+        .map_or(0, |p| p.embedding_dimensions);
     div()
         .w_full()
         .h_flex()
@@ -231,4 +253,32 @@ fn connection_tools(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
             },
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedding_defaults_and_model_widths_come_from_the_selected_host_adapter() {
+        let presets = [w::ProviderPreset {
+            adapter: "host-adapter".into(),
+            roles: vec![Role::Embedding.into()],
+            embedding_dimensions: 128,
+            model_embedding_dimensions: [("model".into(), 384)].into_iter().collect(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            embedding_preset(&presets, "host-adapter")
+                .unwrap()
+                .embedding_dimensions,
+            128
+        );
+        assert_eq!(
+            model_dimensions(&presets, "host-adapter", "vendor/MODEL"),
+            384
+        );
+        assert_eq!(model_dimensions(&presets, "other", "vendor/MODEL"), 0);
+        assert_eq!(model_dimensions(&presets, "host-adapter", "unknown"), 0);
+    }
 }

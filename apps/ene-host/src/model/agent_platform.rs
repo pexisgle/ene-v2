@@ -1,7 +1,7 @@
 use crate::error::{invalid, missing};
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
-use ene_domain::agent_platform::{self, ENDPOINT, valid_model};
+use ene_domain::agent_platform::Options;
 use ene_rpc::Connection;
 use http::{HeaderValue, Method, Request, Response, Uri};
 use rig_core::{
@@ -14,6 +14,8 @@ use rig_core::{
     },
 };
 use std::{future::Future, time::Duration};
+
+pub(super) const ENDPOINT: &str = "https://aiplatform.googleapis.com";
 
 const CANDIDATES: &[&str] = &[
     "gemini-4-pro",
@@ -32,14 +34,54 @@ const CANDIDATES: &[&str] = &[
 ];
 
 pub(crate) fn publisher(connection: &Connection) -> Result<String> {
-    let options = agent_platform::Options::parse(&connection.options_json)
+    let options = Options::parse(&connection.options_json)
         .ok_or_else(|| invalid("invalid Google Agent Platform options"))?;
-    agent_platform::publisher(
-        &connection.endpoint,
-        options.project_id.trim(),
-        options.location.trim(),
-    )
-    .map_err(|_| invalid("invalid Google Agent Platform publisher"))
+    let project = options.project_id.trim();
+    let location = options.location.trim();
+    if connection.endpoint.trim_end_matches('/') != ENDPOINT {
+        return Err(invalid("invalid Google Agent Platform endpoint"));
+    }
+    if project.is_empty() {
+        return if location.is_empty() {
+            Ok(format!("{ENDPOINT}/v1/publishers/google/models"))
+        } else {
+            Err(invalid(
+                "Google project is required when specifying a location",
+            ))
+        };
+    }
+    let location = if location.is_empty() {
+        "global"
+    } else {
+        location
+    };
+    if !valid_resource(project) || !valid_resource(location) {
+        return Err(invalid("invalid Google Agent Platform project or location"));
+    }
+    let host = match location {
+        "global" => ENDPOINT.to_owned(),
+        "us" | "eu" => format!("https://aiplatform.{location}.rep.googleapis.com"),
+        _ => format!("https://{location}-aiplatform.googleapis.com"),
+    };
+    Ok(format!(
+        "{host}/v1/projects/{project}/locations/{location}/publishers/google/models"
+    ))
+}
+
+fn valid_resource(value: &str) -> bool {
+    (1..=63).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn valid_model(model: &str) -> bool {
+    model.starts_with("gemini-")
+        && model.len() > "gemini-".len()
+        && model.len() <= 100
+        && model.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
+        })
 }
 
 #[derive(Clone)]
@@ -217,10 +259,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn express_publisher_requires_the_google_endpoint_and_no_location() -> Result<()> {
+        let mut connection = Connection {
+            endpoint: ENDPOINT.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            publisher(&connection)?,
+            format!("{ENDPOINT}/v1/publishers/google/models")
+        );
+        connection.options_json = r#"{"location":"eu"}"#.into();
+        assert!(publisher(&connection).is_err());
+        connection.options_json.clear();
+        connection.endpoint = "https://other.example".into();
+        assert!(publisher(&connection).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn publisher_routes_only_generate_content_and_sets_a_sensitive_key() -> Result<()> {
         let publisher = PublisherHttp {
             http: rig_reqwest::ReqwestClient::from(reqwest::Client::new()),
-            publisher: agent_platform::publisher(ENDPOINT, "test-project", "asia-northeast1")?,
+            publisher: publisher(&Connection {
+                endpoint: ENDPOINT.into(),
+                options_json: r#"{"project_id":"test-project","location":"asia-northeast1"}"#
+                    .into(),
+                ..Default::default()
+            })?,
             key: {
                 let mut key = HeaderValue::from_static("fixture");
                 key.set_sensitive(true);

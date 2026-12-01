@@ -8,10 +8,17 @@ pub(super) fn apply_update(
 ) {
     match update {
         Update::WatchAvailable(available) => this.watch_available = available,
-        Update::Connection(value) => connection(this, value),
+        Update::Connection(value) => connection(this, value, window, cx),
         Update::Event(event) => apply_event(this, event),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
-        Update::Settings(settings) => this.settings.data = settings,
+        Update::Settings(settings) => {
+            this.settings.data = settings;
+            this.onboarding.sync_presets(&this.settings, window, cx);
+        }
+        Update::Providers(catalog) => {
+            this.settings.presets = catalog.presets;
+            this.onboarding.sync_presets(&this.settings, window, cx);
+        }
         Update::ClientPlugins(paths) => {
             this.local.plugins = paths;
             this.persist();
@@ -120,14 +127,23 @@ pub(super) fn apply_update(
     cx.notify();
 }
 
-fn connection(window: &mut Window, connected: bool) {
+fn connection(
+    window: &mut Window,
+    connected: bool,
+    gpui: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
+    let was_connected = window.connected;
     window.connected = connected;
     window.ever_connected |= connected;
     if connected {
         window.submit(Action::Settings);
         return;
     }
-    window.onboarding.idle();
+    if was_connected {
+        window.onboarding.disconnected(gpui, cx);
+        window.settings.disconnect(gpui, cx);
+    }
     window.settings.clear_editor_results();
     window.settings.models.clear();
     if let Some(draft) = &mut window.draft {

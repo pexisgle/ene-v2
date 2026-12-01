@@ -36,11 +36,11 @@ const KINDS: [(w::ProviderKind, &str); 7] = [
 ];
 
 /// The preset groups, each with the role it serves.
-const GROUPS: [(&str, &[ene_rpc::provider_choices::Preset]); 4] = [
-    ("対話・作業", ene_rpc::provider_choices::CHAT),
-    ("音声合成（TTS）", ene_rpc::provider_choices::TTS),
-    ("音声認識（STT）", ene_rpc::provider_choices::STT),
-    ("埋め込み", ene_rpc::provider_choices::EMBEDDING),
+const GROUPS: &[(&str, Role)] = &[
+    ("対話・作業", Role::Dialogue),
+    ("音声合成（TTS）", Role::Synthesis),
+    ("音声認識（STT）", Role::Transcription),
+    ("埋め込み", Role::Embedding),
 ];
 
 /// The provider editor's field specs, in the order `save` reads them.
@@ -213,60 +213,79 @@ fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
 /// The categorized preset pills, one labeled row per role.
 fn preset_groups(settings: &Settings, cx: &Context<Window>) -> Vec<AnyElement> {
     let theme = Theme::strawberry_milk();
-    let groups: &[(&str, &[ene_rpc::provider_choices::Preset])] =
-        if settings.provider == w::ProviderKind::Search {
-            &[("Web 検索", ene_rpc::provider_choices::SEARCH)]
-        } else {
-            &GROUPS
-        };
+    let search = settings.provider == w::ProviderKind::Search;
+    let groups = if search {
+        &[("Web 検索", Role::Unspecified)][..]
+    } else {
+        GROUPS
+    };
     groups
         .iter()
-        .map(|(heading, presets)| {
-            let buttons = presets.iter().map(|preset| preset_button(*preset, cx));
-            div()
-                .w_full()
-                .v_flex()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink_muted)
-                        .child(*heading),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(buttons),
-                )
-                .into_any_element()
+        .filter_map(|(heading, role)| {
+            let mut presets = settings
+                .presets
+                .iter()
+                .filter(|p| {
+                    p.kind.as_known().is_some()
+                        && if search {
+                            p.kind == w::ProviderKind::Search
+                        } else {
+                            p.roles.contains(&(*role).into())
+                        }
+                })
+                .peekable();
+            presets.peek()?;
+            let buttons = presets.map(|preset| preset_button(preset, cx));
+            Some(
+                div()
+                    .w_full()
+                    .v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme.ink_muted)
+                            .child(*heading),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children(buttons),
+                    )
+                    .into_any_element(),
+            )
         })
         .collect()
 }
 
-fn preset_button(preset: ene_rpc::provider_choices::Preset, cx: &Context<Window>) -> AnyElement {
+fn preset_button(preset: &w::ProviderPreset, cx: &Context<Window>) -> AnyElement {
+    let preset = preset.clone();
     widgets::action_button(
         format!("preset-{}", preset.label),
-        preset.label,
+        preset.label.clone(),
         ButtonStyle::new(Tone::Soft),
         cx,
         move |window, gpui, cx| {
             let settings = window.editor();
-            let google = schema_options::is_agent_platform(preset.adapter);
+            let google = schema_options::is_agent_platform(&preset.adapter);
             let keep_options = google && schema_options::is_agent_platform(&adapter(settings, cx));
-            settings.provider = preset.kind;
-            settings.set_field_value(NAME, preset.label.to_owned(), gpui, cx);
-            settings.set_field_value(ENDPOINT, preset.endpoint.to_owned(), gpui, cx);
-            settings.set_field_value(ADAPTER, preset.adapter.to_owned(), gpui, cx);
+            let Some(kind) = preset.kind.as_known() else {
+                return;
+            };
+            settings.provider = kind;
+            settings.set_field_value(NAME, preset.label.clone(), gpui, cx);
+            settings.set_field_value(ENDPOINT, preset.endpoint.clone(), gpui, cx);
+            settings.set_field_value(ADAPTER, preset.adapter.clone(), gpui, cx);
             if !keep_options {
-                settings.set_field_value(OPTIONS_JSON, preset.options.to_owned(), gpui, cx);
+                settings.set_field_value(OPTIONS_JSON, preset.options_json.clone(), gpui, cx);
                 if google {
                     let options =
-                        schema_options::Options::parse(preset.options).unwrap_or_default();
+                        schema_options::Options::parse(&preset.options_json).unwrap_or_default();
                     settings.set_field_value(SCHEMA_PROJECT, options.project_id, gpui, cx);
                     settings.set_field_value(SCHEMA_LOCATION, options.location, gpui, cx);
                 }

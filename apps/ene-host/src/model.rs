@@ -1,12 +1,12 @@
-mod agent_platform;
+pub(crate) mod agent_platform;
 pub(crate) mod catalog;
 mod endpoints;
 #[cfg(test)]
 mod plugin_tests;
+pub(crate) mod presets;
 mod response;
 pub(crate) use endpoints::{check_endpoint, is_sakura, native_provider, receiver};
 
-pub(crate) use agent_platform::publisher as google_publisher;
 pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
 
 use crate::{

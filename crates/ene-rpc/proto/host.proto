@@ -352,6 +352,10 @@ message ProviderPreset {
   string signup_url = 5;
   string options_json = 6;
   repeated ModelSelection.Role roles = 7;
+  // Default vector width for this preset. Zero means the width is unknown.
+  uint32 embedding_dimensions = 8;
+  // Fixed widths keyed by the ASCII-lowercase model name after the last slash.
+  map<string, uint32> model_embedding_dimensions = 9;
 }
 message ProbeResult {
   string connection_id = 1;

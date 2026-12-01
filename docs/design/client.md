@@ -56,20 +56,20 @@
 `ene-client` は GPUI をメインスレッドで動かし、アバター描画を同じプロセスの専用スレッドへ送ります。型付きチャネルで描画コマンドとイベントを受け渡します。
 3D オーバーレイと GPUI の操作ウィンドウを分け、テキスト入力と日本語 IME を OS がフォーカスできる GPUI ウィンドウで扱います。
 
-| 実行コンテキスト | 実装先 | 責務 |
+| 処理 | 実装先 | 責務 |
 | --- | --- | --- |
-| 共通処理（Tokio） | `ene-client-core` | Connect-RPC 接続、音声入出力と発話検出（VAD）、知覚情報の受け取り、配置計算、行動調停、端末能力の宣言 |
+| UI と描画の共通処理 | `ene-client-core` | 描画コマンドとイベントの型、音声・活動状態の共有、モーションの優先順位と描画頻度の判定 |
+| ホスト接続と端末入出力 | `ene-client` | Connect-RPC 接続、端末能力の宣言、音声入出力と発話検出（VAD）、知覚情報の収集と送信 |
 | 3D スレッド | `ene-overlay-shell`、`ene-vrm-wgpu` | モニターごとの透過ウィンドウ、ポインター入力とファイルドロップ、wgpu による VRM・VRMA の描画、頭部と全身の画面座標の算出 |
 | UI スレッド（メインスレッド） | `ene-client`、GPUI | 吹き出し型の対話ウィンドウ `CompanionPod`、承認カード、音声操作、クイックメニュー、設定画面 |
 
-OS 固有のウィンドウと入力の処理は `ene-overlay-shell` と `ene-platform-os` に置き、共通の状態管理と行動調停から切り離します。
-OS API を呼び出すための `unsafe` は上記の 2 クレートに限り、`ene-client` と `ene-client-core` には `#![forbid(unsafe_code)]` を適用します。
+Wayland 固有のオーバーレイ処理は `ene-overlay-shell` に置き、Windows のウィンドウ操作や入力で必要な `unsafe` は `ene-platform-os` に集約します。
 新しい描画経路は `ene-vrm-wgpu` で VRM 1.0 と VRMA 1.0 を扱い、既存の `ene-vrm` の実装を保持します。
 統合後も、常駐ホストとの Connect-RPC 契約は互換性を保ちます。
 
 ### 現在の実装
 
-`ene-vrm-wgpu` が VRM 1.0 と VRMA 1.0 を読み込み、リターゲット、表情、視線、制約、揺れ物を計算します。頂点のスキニングとモーフ、MToon の描画は wgpu で実行します。従来の Bevy ベースの `ene-vrm` はワークスペースで引き続き利用できます。行動調停と描画頻度の選択は `ene-client-core` に置き、ホスト接続と端末のデバイス配線は `ene-client` が担います。
+`ene-vrm-wgpu` が VRM 1.0 と VRMA 1.0 を読み込み、リターゲット、表情、視線、制約、揺れ物を計算します。頂点のスキニングとモーフ、MToon の描画は wgpu で実行します。従来の Bevy ベースの `ene-vrm` はワークスペースで引き続き利用できます。
 Wayland は layer-shell と、利用できない場合の通常ウィンドウを備えます。Windows の DirectComposition は既定で有効です。RenderDoc 用には `WGPU_DX12_PRESENTATION_SYSTEM=Hwnd` を指定します。
 ファイルドロップは UTF-8 のテキストに対応し、1 件 3 KiB 以下を 3 件まで入力欄に添付できます。送信時にファイル名と内容を既存の対話メッセージへ追加します。
 座標を指定して腰掛けられます。Windows で `body.perch` に `follow_window: true` を渡すと前面ウィンドウの上端に追従します。Wayland で位置情報を取得できない場合はモニター上の既定位置を使います。Wayland では、セッションが logind または ScreenSaver のロック状態を公開している場合に画面ロックを検知します。

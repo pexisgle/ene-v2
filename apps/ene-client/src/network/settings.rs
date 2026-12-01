@@ -166,8 +166,8 @@ pub(super) async fn setup_voice(
     clients: &Clients,
     companion_id: &str,
     style: String,
+    preset: w::ProviderPreset,
 ) -> Result<()> {
-    let preset = ene_rpc::provider_choices::VOICEVOX;
     let settings = clients
         .settings
         .get(w::Empty::default())
@@ -178,12 +178,14 @@ pub(super) async fn setup_voice(
         .into_iter()
         .find(|entry| {
             entry.kind == w::ProviderKind::Voicevox
-                && entry.endpoint.trim_end_matches('/') == preset.endpoint
+                && entry.endpoint.trim_end_matches('/') == preset.endpoint.trim_end_matches('/')
         })
         .unwrap_or_else(|| w::Connection {
-            name: preset.label.into(),
-            kind: preset.kind.into(),
-            endpoint: preset.endpoint.into(),
+            name: preset.label,
+            kind: preset.kind,
+            endpoint: preset.endpoint,
+            adapter: preset.adapter,
+            options_json: preset.options_json,
             send_data: vec!["読み上げる文章".into()],
             ..Default::default()
         });

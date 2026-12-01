@@ -32,6 +32,7 @@ mod widgets;
 pub(crate) use chapters::Chapter;
 use connections::is_mcp;
 use dropdown::{Choice, Picker};
+pub(crate) use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
@@ -102,6 +103,7 @@ impl Studio<'_> {
 
 pub(crate) struct Settings {
     pub(crate) data: w::Settings,
+    pub(crate) presets: Vec<w::ProviderPreset>,
     pub(crate) models: BTreeMap<String, Vec<String>>,
     pub(crate) mcp_tools: Vec<String>,
     pub(crate) preview_reply: String,
@@ -145,6 +147,7 @@ impl Settings {
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
             data: w::Settings::default(),
+            presets: Vec::new(),
             models: BTreeMap::new(),
             mcp_tools: Vec::new(),
             preview_reply: String::new(),
@@ -284,6 +287,15 @@ impl Settings {
         self.fields.clear();
         self.credential_bulk = false;
         self.schema_raw = false;
+    }
+
+    pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+        self.data = w::Settings::default();
+        self.presets.clear();
+        self.search.disconnected(window, cx);
+        if self.form == Some(Form::Credential) {
+            self.close_form();
+        }
     }
 
     pub(crate) fn clear_editor_results(&mut self) {

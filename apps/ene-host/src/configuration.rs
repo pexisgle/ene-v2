@@ -164,7 +164,7 @@ impl Actor {
             }
             Some(w::ProviderKind::Native) => {
                 if value.adapter == ene_domain::agent_platform::ADAPTER {
-                    crate::model::google_publisher(&value)?;
+                    crate::model::agent_platform::publisher(&value)?;
                 } else {
                     crate::model::native_provider(&value.adapter)?;
                     check_endpoint(&value.endpoint)?;

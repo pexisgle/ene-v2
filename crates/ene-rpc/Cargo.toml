@@ -7,16 +7,16 @@ publish.workspace = true
 
 [features]
 client = ["connectrpc/client", "dep:http", "dep:url"]
-client-tls = ["client", "connectrpc/client-tls", "dep:rustls-platform-verifier"]
+client-tls = ["client", "connectrpc/client-tls", "dep:ene-domain", "dep:rustls-platform-verifier"]
 
 [dependencies]
-ene-domain.workspace = true
 buffa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 connectrpc.workspace = true
+ene-domain = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 url = { workspace = true, optional = true }

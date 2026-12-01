@@ -79,7 +79,11 @@ pub(crate) fn embedding_dimensions(connection: &Connection, model: &str) -> u32 
     if connection.adapter != "sakura" && vendor(connection) != Some("sakura") {
         return 0;
     }
-    ene_rpc::provider_choices::embedding_model_dimensions("sakura", model)
+    let name = model.rsplit('/').next().unwrap_or_default();
+    super::presets::SAKURA_EMBEDDINGS
+        .iter()
+        .find(|(id, _)| name.eq_ignore_ascii_case(id))
+        .map_or(0, |(_, width)| *width)
 }
 
 async fn download(http: &reqwest::Client) -> anyhow::Result<Catalog> {

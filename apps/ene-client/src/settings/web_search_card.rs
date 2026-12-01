@@ -7,14 +7,11 @@
 use super::*;
 use crate::ui::widgets::ButtonStyle;
 
-/// The engines the quick-switch row offers, in display order.
-const ENGINES: &[ene_rpc::provider_choices::Preset] = ene_rpc::provider_choices::SEARCH;
 const ENDPOINT: &str = "検索エンドポイント URL";
 const API_KEY: &str = "API キー（不要なエンジンは空欄）";
 
 pub(in crate::settings) struct SearchCard {
-    endpoint: Entity<InputState>,
-    secret: Entity<InputState>,
+    inputs: ProviderInputs,
     /// The adapter the card is editing; `None` until the user picks one.
     adapter: Option<String>,
     open: bool,
@@ -23,8 +20,7 @@ pub(in crate::settings) struct SearchCard {
 impl SearchCard {
     pub(in crate::settings) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
-            endpoint: line_input(window, cx, ENDPOINT, "", false),
-            secret: line_input(window, cx, API_KEY, "", true),
+            inputs: ProviderInputs::new((ENDPOINT, ""), (API_KEY, ""), window, cx),
             adapter: None,
             open: false,
         }
@@ -36,10 +32,18 @@ impl SearchCard {
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
-        let endpoint = self.endpoint.read(cx).value();
-        let secret = self.secret.read(cx).unmask_value();
-        self.endpoint = line_input(window, cx, ENDPOINT, endpoint, false);
-        self.secret = line_input(window, cx, API_KEY, secret, true);
+        self.inputs = ProviderInputs::new(
+            (ENDPOINT, self.inputs.endpoint.read(cx).value()),
+            (API_KEY, self.inputs.secret.read(cx).unmask_value()),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn disconnected(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+        self.adapter = None;
+        self.open = false;
+        self.inputs.select("", true, window, cx);
     }
 
     /// Adopts the saved engine so the card opens on what the host will use.
@@ -49,11 +53,25 @@ impl SearchCard {
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
-        let Some(active) = active else { return };
-        self.adapter = Some(active.adapter.clone());
-        self.endpoint.update(cx, |input, cx| {
-            input.set_value(active.endpoint.clone(), window, cx)
-        });
+        if let Some(active) = active {
+            self.select(&active.adapter, &active.endpoint, window, cx);
+        }
+    }
+
+    fn select(
+        &mut self,
+        adapter: &str,
+        endpoint: &str,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Window>,
+    ) {
+        self.inputs.select(
+            endpoint,
+            self.adapter.as_deref() != Some(adapter),
+            window,
+            cx,
+        );
+        self.adapter = Some(adapter.to_owned());
     }
 
     /// The adapter the card is about to save.
@@ -74,7 +92,7 @@ impl SearchCard {
         let chosen = self.adapter(active);
         let pill = match active {
             Some(connection) => crate::ui::widgets::status_pill(
-                engine_label(&connection.adapter),
+                engine_label(&settings.presets, &connection.adapter),
                 Some(theme.mint),
                 theme.mint_soft,
                 theme.mint_fg,
@@ -86,26 +104,28 @@ impl SearchCard {
                 theme.ink_muted,
             ),
         };
-        let switches = ENGINES.iter().map(|preset| {
-            let selected = chosen.as_deref() == Some(preset.adapter);
-            let preset = *preset;
-            widgets::action_button(
-                format!("search-engine-{}", preset.adapter),
-                preset.label,
-                ButtonStyle::new(if selected { Tone::Primary } else { Tone::Ghost }),
-                cx,
-                move |window, gpui, cx| {
-                    let settings = window.editor();
-                    settings.search.adapter = Some(preset.adapter.to_owned());
-                    settings.search.open = true;
-                    settings
-                        .search
-                        .endpoint
-                        .update(cx, |input, cx| input.set_value(preset.endpoint, gpui, cx));
-                    cx.notify();
-                },
-            )
-        });
+        let switches = settings
+            .presets
+            .iter()
+            .filter(|p| p.kind == w::ProviderKind::Search)
+            .cloned()
+            .map(|preset| {
+                let selected = chosen.as_deref() == Some(preset.adapter.as_str());
+                widgets::action_button(
+                    format!("search-engine-{}", preset.adapter),
+                    preset.label,
+                    ButtonStyle::new(if selected { Tone::Primary } else { Tone::Ghost }),
+                    cx,
+                    move |window, gpui, cx| {
+                        let settings = window.editor();
+                        settings
+                            .search
+                            .select(&preset.adapter, &preset.endpoint, gpui, cx);
+                        settings.search.open = true;
+                        cx.notify();
+                    },
+                )
+            });
         let open = self.open;
         widgets::card(&theme)
             .child(
@@ -163,12 +183,12 @@ impl SearchCard {
         widgets::inset_section(theme)
             .child(widgets::labeled_field(
                 "検索エンドポイント",
-                Input::new(&self.endpoint),
+                Input::new(&self.inputs.endpoint),
                 theme,
             ))
             .child(widgets::labeled_field(
                 "API キー（保存済みの鍵は表示されません）",
-                Input::new(&self.secret).mask_toggle(),
+                Input::new(&self.inputs.secret).mask_toggle(),
                 theme,
             ))
             .child(
@@ -194,10 +214,7 @@ impl SearchCard {
                         cx,
                         |window, _, cx| {
                             let settings = window.editor();
-                            let action = {
-                                let connections = &settings.data.connections;
-                                settings.search.action(connections, cx)
-                            };
+                            let action = settings.search.action(settings, cx);
                             let Some(action) = action else { return };
                             window.editor().search.open = false;
                             window.apply_settings(action, cx);
@@ -208,9 +225,10 @@ impl SearchCard {
     }
 
     /// The connection the card saves: the saved engine updated, or a new one.
-    fn action(&self, connections: &[w::Connection], cx: &App) -> Option<Action> {
+    fn action(&self, settings: &Settings, cx: &App) -> Option<Action> {
+        let connections = &settings.data.connections;
         let adapter = self.adapter(active(connections))?;
-        let endpoint = self.endpoint.read(cx).value().trim().to_owned();
+        let endpoint = self.inputs.endpoint.read(cx).value().trim().to_owned();
         if endpoint.is_empty() {
             return None;
         }
@@ -223,14 +241,14 @@ impl SearchCard {
             .unwrap_or_else(|| w::Connection {
                 kind: w::ProviderKind::Search.into(),
                 adapter: adapter.clone(),
-                name: engine_label(&adapter),
+                name: engine_label(&settings.presets, &adapter),
                 ..Default::default()
             });
         connection.endpoint = endpoint;
         connection.enabled = true;
         Some(Action::SetupSearch {
             connection,
-            secret: Some(self.secret.read(cx).unmask_value().to_string())
+            secret: Some(self.inputs.secret.read(cx).unmask_value().to_string())
                 .filter(|value| !value.trim().is_empty()),
         })
     }
@@ -249,9 +267,11 @@ pub(in crate::settings) fn active(connections: &[w::Connection]) -> Option<&w::C
 }
 
 /// The label a search adapter carries in the design vocabulary.
-pub(in crate::settings) fn engine_label(adapter: &str) -> String {
-    ene_rpc::provider_choices::search_preset(adapter)
-        .map_or_else(|| adapter.to_owned(), |preset| preset.label.to_owned())
+fn engine_label(presets: &[w::ProviderPreset], adapter: &str) -> String {
+    presets
+        .iter()
+        .find(|p| p.kind == w::ProviderKind::Search && p.adapter == adapter)
+        .map_or_else(|| adapter.to_owned(), |preset| preset.label.clone())
 }
 
 #[cfg(test)]
@@ -277,8 +297,14 @@ mod tests {
 
     #[test]
     fn an_adapter_without_a_preset_keeps_its_own_label() {
-        assert_eq!(engine_label("brave"), "Brave Search");
-        assert_eq!(engine_label("custom"), "custom");
+        let presets = [w::ProviderPreset {
+            kind: w::ProviderKind::Search.into(),
+            adapter: "test".into(),
+            label: "Host search engine".into(),
+            ..Default::default()
+        }];
+        assert_eq!(engine_label(&presets, "test"), "Host search engine");
+        assert_eq!(engine_label(&presets, "custom"), "custom");
         assert!(active(&[]).is_none());
     }
 }

@@ -138,6 +138,7 @@ pub(crate) enum Action {
     SetupVoice {
         companion: String,
         style: String,
+        preset: w::ProviderPreset,
     },
     PutConnection(w::ConnectionChange),
     DeleteConnection(w::DeleteRequest),
@@ -180,6 +181,7 @@ pub(crate) enum Update {
     Event(w::Event),
     History(String, u64, w::History),
     Settings(w::Settings),
+    Providers(w::ProviderList),
     ClientPlugins(Vec<PathBuf>),
     Workspace(PathBuf),
     AvatarScale(f32),

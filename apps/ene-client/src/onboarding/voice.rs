@@ -23,7 +23,12 @@ const SPEAKERS: &[&str] = &[
 ];
 
 impl Onboarding {
-    pub(super) fn voice_step(&self, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+    pub(super) fn voice_step(
+        &self,
+        available: bool,
+        theme: &Theme,
+        cx: &Context<Window>,
+    ) -> gpui::Div {
         let launch = cx.entity();
         let skip = cx.entity();
         let open = cx.entity();
@@ -48,7 +53,7 @@ impl Onboarding {
                         "VOICEVOXを起動して使う",
                         ButtonStyle::new(Tone::Mint)
                             .icon(Icon::Volume2)
-                            .enabled(!busy),
+                            .enabled(!busy && available),
                         theme,
                         move |_, cx| {
                             launch.update(cx, |this, cx| {

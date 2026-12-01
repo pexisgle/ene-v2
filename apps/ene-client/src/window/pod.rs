@@ -59,12 +59,7 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
     if let Some(companion) = layout::onboarding_companion(window) {
         return window
             .onboarding
-            .render(
-                &window.settings.data,
-                &window.settings.models,
-                companion,
-                cx,
-            )
+            .render(&window.settings, companion, cx)
             .into_any_element();
     }
 

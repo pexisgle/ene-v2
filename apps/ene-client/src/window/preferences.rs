@@ -9,7 +9,7 @@ use super::*;
 impl Window {
     pub(crate) fn setup_preset(
         &mut self,
-        preset: ene_rpc::provider_choices::Preset,
+        preset: &w::ProviderPreset,
         window: &mut GpuiWindow,
         cx: &mut Context<Self>,
     ) {
@@ -26,11 +26,18 @@ impl Window {
     }
 
     pub(crate) fn start_voice_setup(&mut self, style: String, cx: &mut Context<Self>) {
-        if let Some(companion) = super::layout::onboarding_companion(self) {
+        if let Some(companion) = super::layout::onboarding_companion(self)
+            && let Some(preset) = self
+                .settings
+                .presets
+                .iter()
+                .find(|p| p.kind == w::ProviderKind::Voicevox)
+        {
             self.start_setup(
                 Action::SetupVoice {
                     companion: companion.id.clone(),
                     style,
+                    preset: preset.clone(),
                 },
                 cx,
             );

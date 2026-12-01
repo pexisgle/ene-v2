@@ -121,14 +121,7 @@ mod tests {
     #[test]
     fn express_and_raw_options_round_trip() {
         let options = Options::parse(&compose("", "")).unwrap();
-        assert!(
-            ene_domain::agent_platform::publisher(
-                ene_domain::agent_platform::ENDPOINT,
-                &options.project_id,
-                &options.location
-            )
-            .is_ok()
-        );
+        assert!(options.project_id.is_empty() && options.location.is_empty());
         let options = Options::parse(&compose("edited", "us")).unwrap();
         assert_eq!(
             (options.project_id.as_str(), options.location.as_str()),

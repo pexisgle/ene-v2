@@ -1,4 +1,4 @@
-use super::{Connection, ProviderId, ProviderKind, Result, google_publisher, invalid, store};
+use super::{Connection, ProviderId, ProviderKind, Result, agent_platform, invalid, store};
 
 pub(crate) fn is_sakura(connection: &Connection) -> bool {
     connection.kind == ProviderKind::OpenaiCompatible
@@ -10,7 +10,7 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
     let effective_receiver = if connection.kind == ProviderKind::Native
         && connection.adapter == ene_domain::agent_platform::ADAPTER
     {
-        Some(google_publisher(connection)?)
+        Some(agent_platform::publisher(connection)?)
     } else {
         None
     };

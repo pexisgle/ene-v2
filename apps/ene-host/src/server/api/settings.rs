@@ -66,7 +66,7 @@ impl w::SettingsService for Api {
     });
 
     unary!(list_providers, w::Empty, w::ProviderList, |_actor, _req| {
-        Ok(provider_catalog())
+        Ok(crate::model::presets::list())
     });
 
     async fn models(
@@ -260,44 +260,4 @@ async fn check(
         model.models().await.map_err(rpc)?;
     }
     Ok(0)
-}
-
-fn provider_catalog() -> w::ProviderList {
-    use ene_rpc::provider_choices::{CHAT, EMBEDDING, SEARCH, STT, TTS};
-    use w::model_selection::Role;
-    let groups: &[(&[ene_rpc::provider_choices::Preset], &[Role])] = &[
-        (
-            CHAT,
-            &[
-                Role::Dialogue,
-                Role::Work,
-                Role::Reflection,
-                Role::Perception,
-                Role::Policy,
-            ],
-        ),
-        (TTS, &[Role::Synthesis]),
-        (STT, &[Role::Transcription]),
-        (EMBEDDING, &[Role::Embedding]),
-        (SEARCH, &[]),
-    ];
-    let presets = groups
-        .iter()
-        .flat_map(|(presets, roles)| {
-            presets.iter().map(|preset| w::ProviderPreset {
-                kind: preset.kind.into(),
-                adapter: preset.adapter.into(),
-                label: preset.label.into(),
-                endpoint: preset.endpoint.into(),
-                signup_url: preset.signup_url.into(),
-                options_json: preset.options.into(),
-                roles: roles.iter().copied().map(Into::into).collect(),
-                ..Default::default()
-            })
-        })
-        .collect();
-    w::ProviderList {
-        presets,
-        ..Default::default()
-    }
 }

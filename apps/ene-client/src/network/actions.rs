@@ -27,11 +27,19 @@ pub(super) async fn call(
             Ok(())
         }
         Action::Settings => {
-            reload_audit(clients, updates).await?;
-            Ok(())
+            reload(clients, updates).await?;
+            let providers = clients.settings.list_providers(w::Empty::default()).await?;
+            updates
+                .send(Update::Providers(providers.into_owned()))
+                .await?;
+            return reload_audit(clients, updates).await;
         }
-        Action::SetupVoice { companion, style } => {
-            setup_voice(clients, &companion, style).await?;
+        Action::SetupVoice {
+            companion,
+            style,
+            preset,
+        } => {
+            setup_voice(clients, &companion, style, preset).await?;
             Ok(())
         }
         Action::SetupSearch { connection, secret } => {
