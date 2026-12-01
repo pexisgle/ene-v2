@@ -43,22 +43,12 @@ pub(super) fn edit(content: &str, edits: &[Edit]) -> Result<String> {
         new_text: new,
     } in edits
     {
-        let Some(first_char) = old.chars().next() else {
-            bail!("oldText must not be empty");
-        };
-        let Some(index) = content.find(old) else {
-            bail!("oldText did not match the file");
-        };
-        let end = index + old.len();
-        // Check overlapping occurrences as well.
-        let next = index + first_char.len_utf8();
-        if content[next..].contains(old) {
-            bail!("oldText matched more than once");
-        }
+        let range = ene_domain::workspace::unique_edit_range(&content, old)
+            .context("oldText must be nonempty and match exactly once")?;
         if content.len() - old.len() + new.len() > FILE_LIMIT {
             bail!("file exceeds the 4 MiB limit");
         }
-        content.replace_range(index..end, new);
+        content.replace_range(range, new);
     }
     Ok(content)
 }

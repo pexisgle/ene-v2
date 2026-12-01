@@ -1,6 +1,7 @@
-//! Identifiers and endpoint rules shared by the host and its clients.
+//! Rules and settings shared by the host and its clients.
 
 pub mod agent_platform;
+pub mod workspace;
 
 use std::borrow::Borrow;
 

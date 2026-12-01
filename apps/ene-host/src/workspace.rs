@@ -374,13 +374,11 @@ fn files(
             Ok(json!({"matches":matches}).to_string())
         }
         Request::Edit { path, old, new } => {
-            ensure!(!old.is_empty(), "edit requires an exact search string");
             let previous = previous.context("approved file version missing")?;
-            ensure!(
-                previous.match_indices(&old).take(2).count() == 1,
-                "edit must match exactly once"
-            );
-            let text = previous.replacen(&old, &new, 1);
+            let range = ene_domain::workspace::unique_edit_range(previous, &old)
+                .context("edit text must be nonempty and match exactly once")?;
+            let mut text = previous.to_owned();
+            text.replace_range(range, &new);
             save(dir, &path, &text, Some(previous), cancel)?;
             Ok(json!({"edited":path}).to_string())
         }
@@ -457,6 +455,7 @@ mod tests {
         let mut events = host
             .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
             .await?;
+        let manual_change = "three with manual changes...";
         for (index, (name, arguments, expected)) in [
             (
                 "write",
@@ -480,6 +479,7 @@ mod tests {
                 json!({"path":"notes.txt","old":"three","new":"four"}),
                 "",
             ),
+            ("edit", json!({"path":"notes.txt","old":"..","new":"!"}), ""),
         ]
         .into_iter()
         .enumerate()
@@ -517,7 +517,7 @@ mod tests {
                 assert!(card.arguments_json.contains("cat"));
             }
             if index == 5 {
-                std::fs::write(project.join("notes.txt"), "three with manual changes")?;
+                std::fs::write(project.join("notes.txt"), manual_change)?;
             }
             host.call(move |actor| {
                 Box::pin(crate::approval::answer(
@@ -545,7 +545,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(project.join("notes.txt"))?,
-            "three with manual changes"
+            manual_change
         );
         std::os::unix::fs::symlink("/etc/hosts", project.join("outside"))?;
         assert!(read(&workspace.dir, Path::new("outside")).is_err());
