@@ -1,7 +1,7 @@
 mod assessment;
 mod dialogue;
 
-use assessment::{assess, assessment_payload, rule_effect};
+use assessment::assess;
 pub(crate) use dialogue::policy_tool;
 
 use crate::{
@@ -12,11 +12,10 @@ use crate::{
     store,
 };
 use anyhow::Result;
-use ene_core::policy::{Action, Assessment, Effect, Gate, Mode, Rule, RuleEffect, gate};
+use ene_core::policy::{Action, Effect, Gate, Mode, Rule, RuleEffect, gate};
 use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
-use serde_json::{Map, Value, json};
-use std::time::Duration;
-use tokio::sync::{Semaphore, oneshot};
+use serde_json::{Map, Value};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Pending {
@@ -85,18 +84,11 @@ impl Host {
                 Box::pin(async move { gate_input(actor, &companion, &run, &candidate).await })
             })
             .await?;
-        let judged = if let Some((selection, connection)) = input.assessment
-            && let Some(data) =
-                assessment_payload(&action, &operation.brief, &input.policy, &input.rules)?
-        {
-            assess(&input.models, selection, connection, operation, &data).await?
-        } else {
-            false
-        };
+        let previous = input.revision;
+        let judged = assess(input, operation, &action).await?;
 
         let operation_for_stage = operation.clone();
         let candidate = action.clone();
-        let previous = input.revision;
         let (response, revision) = self
             .call(move |actor| {
                 Box::pin(async move {
@@ -171,7 +163,12 @@ fn map_rule(rule: &w::Rule) -> Result<Rule<'_>> {
         receiver: &rule.receiver,
         effect: parse_effect(&rule.effect)?,
         pattern: &rule.pattern,
-        mode: rule_effect(rule),
+        mode: match rule.effect_mode.as_known() {
+            Some(w::RuleEffect::Allow) => RuleEffect::Allow,
+            Some(w::RuleEffect::Confirm) => RuleEffect::Confirm,
+            Some(w::RuleEffect::AskLlm) => RuleEffect::AskLlm,
+            _ => RuleEffect::Deny,
+        },
     })
 }
 
@@ -407,6 +404,7 @@ pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -
 mod tests {
     use super::*;
     use ene_core::policy::Target;
+    use serde_json::json;
 
     fn action(operation: &str, effect: Effect, arguments: Value) -> Result<Action> {
         Action::new(
@@ -421,7 +419,7 @@ mod tests {
         )
     }
 
-    pub(super) fn saved_rule(
+    fn saved_rule(
         operation: &str,
         receiver: &str,
         effect: &str,

@@ -190,7 +190,7 @@ impl w::HostService for Api {
         let model = models.model(selection, connection).await.map_err(rpc)?;
         let system = format!(
             "Reply once using the following fictional character profile.\n{}",
-            crate::character::profile_prompt(&profile)
+            crate::character::persona(profile).prompt()
         );
         let text = model.text(&system, &request.input).await.map_err(rpc)?;
         Response::ok(w::Text {

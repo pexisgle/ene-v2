@@ -112,11 +112,8 @@ async fn conversation(
         .map_or("", |summary| summary.text.as_str());
     let history = journal.prompt_history(turn, history_budget).await?;
     Ok(Conversation {
-        system: format!(
-            "{SYSTEM}\nコンパニオン名: {}\n人格設定: {}",
-            companion.name,
-            crate::character::profile_prompt(&character.profile)
-        ),
+        system: crate::character::persona(character.profile.into_option().unwrap_or_default())
+            .dialogue_prompt(&companion.name),
         summary: summary.into(),
         history,
         state: mind,

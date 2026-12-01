@@ -233,17 +233,16 @@ pub(crate) fn default_profile() -> w::Profile {
     }
 }
 
-pub(crate) fn profile_prompt(profile: &w::Profile) -> String {
+pub(crate) fn persona(profile: w::Profile) -> ene_core::persona::Persona {
     ene_core::persona::Persona {
-        name: profile.name.clone(),
-        persona: profile.persona.clone(),
-        speech: profile.speech.clone(),
-        facets: profile.facets.clone(),
-        examples: profile.examples.clone(),
-        background: profile.background.clone(),
-        expressions: profile.expressions.clone(),
+        name: profile.name,
+        persona: profile.persona,
+        speech: profile.speech,
+        facets: profile.facets,
+        examples: profile.examples,
+        background: profile.background,
+        expressions: profile.expressions,
     }
-    .prompt()
 }
 
 #[cfg(test)]

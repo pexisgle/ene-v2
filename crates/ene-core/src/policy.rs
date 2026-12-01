@@ -1,3 +1,4 @@
+pub mod assessment;
 mod targets;
 
 use anyhow::{Result, ensure};
@@ -138,7 +139,7 @@ impl Action {
         Ok(())
     }
 
-    pub fn matching_rules<'a>(
+    fn matching_rules<'a>(
         &'a self,
         rules: &'a [Rule<'a>],
     ) -> Result<impl Iterator<Item = &'a Rule<'a>>> {
@@ -331,19 +332,6 @@ pub fn denied_command(command: &str) -> Option<&'static str> {
         return Some("dd of=/dev/");
     }
     None
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Assessment {
-    pub allow: bool,
-    pub confidence: f64,
-}
-
-impl Assessment {
-    pub fn permits(&self) -> bool {
-        self.allow && (0.9..=1.0).contains(&self.confidence)
-    }
 }
 
 #[cfg(test)]
