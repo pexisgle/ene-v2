@@ -224,6 +224,8 @@ pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
 }
 
 pub mod input;
+mod messages;
+pub use messages::MessagePump;
 
 /// Stops the overlay while the secure desktop is active or a fullscreen application covers it.
 pub fn avatar_obscured() -> bool {

@@ -219,7 +219,7 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
         "位置を戻す",
         ButtonStyle::new(Tone::Ghost),
         theme,
-        move |_, cx| pod.update(cx, |this, cx| this.center_avatar(cx)),
+        move |_, cx| pod.update(cx, |this, _| this.center_avatar()),
     )))
 }
 

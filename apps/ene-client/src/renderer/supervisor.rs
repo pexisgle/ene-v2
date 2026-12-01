@@ -35,6 +35,7 @@ impl Renderer {
         });
         Ok((
             Self {
+                runtime: tokio::runtime::Handle::current(),
                 requests,
                 next,
                 status,
@@ -114,6 +115,40 @@ mod tests {
     use super::*;
     #[cfg(any(windows, target_os = "linux"))]
     use ene_rpc as w;
+
+    #[test]
+    fn centering_from_the_ui_dispatches_on_the_renderer_runtime() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (requests, mut work) = mpsc::channel(1);
+        let (_, status) = watch::channel(Status {
+            generation: Some(1),
+            ..Default::default()
+        });
+        let (activity, _) = watch::channel((String::new(), Activity::Idle));
+        let renderer = Renderer {
+            runtime: runtime.handle().clone(),
+            requests,
+            next: Arc::new(AtomicU64::new(1)),
+            status,
+            activity,
+        };
+
+        renderer.center("companion".into());
+
+        runtime.block_on(async {
+            let request = tokio::time::timeout(Duration::from_secs(1), work.recv())
+                .await?
+                .context("missing renderer request")?;
+            assert!(matches!(
+                request.request.command,
+                Command::Center { character, monitor: None } if character == "companion"
+            ));
+            assert!(request.reply.send(true).is_ok());
+            Ok(())
+        })
+    }
 
     #[test]
     fn an_unclassified_avatar_click_reaches_the_host_and_selects_the_companion() {

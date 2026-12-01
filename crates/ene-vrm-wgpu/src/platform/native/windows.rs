@@ -60,6 +60,8 @@ impl Run {
     fn open_monitor(&mut self, event_loop: &ActiveEventLoop, monitor: MonitorHandle) -> Result<()> {
         let output = monitor_output(&monitor, self.next_key);
         self.next_key += 1;
+        let direct_composition = wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
+            == wgpu::Dx12SwapchainKind::DxgiFromVisual;
         let window = Arc::new(
             event_loop.create_window(
                 Window::default_attributes()
@@ -68,6 +70,8 @@ impl Run {
                     .with_position(physical_position(&output))
                     .with_active(false)
                     .with_transparent(true)
+                    // The composition visual supplies the pixels for this window.
+                    .with_no_redirection_bitmap(direct_composition)
                     .with_window_level(WindowLevel::AlwaysOnTop)
                     .with_decorations(false)
                     .with_skip_taskbar(true)

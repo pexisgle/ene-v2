@@ -126,6 +126,9 @@ fn hardware_card(
     }
     card.child(speaker_row(local, theme, cx))
         .child(pod_row(studio.pod_visible, theme, cx))
+        .when(studio.managed, |card| {
+            card.child(host_exit_row(local.stop_host_on_exit, theme, cx))
+        })
         .child(avatar_block(local, theme, cx))
         .child(workspace_row(local, theme, cx))
         .child(capabilities_block(snapshot, studio.local, theme, cx))
@@ -198,6 +201,27 @@ fn pod_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
             off_dot: true,
         },
         widgets::deferred(cx, |window, _, cx| window.toggle_pod(cx)),
+        theme,
+    )
+}
+
+fn host_exit_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    switch_row(
+        "dev-host-exit-toggle",
+        "自動起動したホストも一緒に終了",
+        Switch {
+            on,
+            enabled: true,
+            status: if on {
+                "一緒に終了"
+            } else {
+                "稼働を続ける"
+            },
+            off_dot: false,
+        },
+        widgets::deferred(cx, move |window, _, cx| {
+            window.set_stop_host_on_exit(!on, cx);
+        }),
         theme,
     )
 }
@@ -278,7 +302,7 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
                     "中央に戻す",
                     ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
                     cx,
-                    |window, _, cx| window.center_avatar(cx),
+                    |window, _, _| window.center_avatar(),
                 )),
         )
         .child(

@@ -1,7 +1,3 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use tokio::sync::mpsc;
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -52,19 +48,10 @@ const MAX_ATTEMPTS: u8 = 31;
 /// How long shutdown waits for the tray thread before the process exits.
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-pub(crate) type Resident = Arc<AtomicBool>;
 type Sender = mpsc::Sender<Action>;
 
 pub(crate) struct TrayHandle {
-    resident: Resident,
     thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl TrayHandle {
-    /// Whether the shell accepted the icon, which keeps the window resident.
-    pub(crate) fn resident(&self) -> Resident {
-        self.resident.clone()
-    }
 }
 
 impl Drop for TrayHandle {
@@ -81,18 +68,17 @@ impl Drop for TrayHandle {
                 let _joined = thread.join();
             }
         }
-        self.resident.store(false, Ordering::Release);
     }
 }
 
 pub(crate) fn start(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     stop: tokio_util::sync::CancellationToken,
     send: Sender,
 ) -> TrayHandle {
-    let resident = Arc::new(AtomicBool::new(false));
-    let thread = launch(runtime, resident.clone(), send, stop);
-    TrayHandle { resident, thread }
+    TrayHandle {
+        thread: launch(runtime, send, stop),
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -113,23 +99,17 @@ fn icon_rgba() -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 fn launch(
-    runtime: &tokio::runtime::Runtime,
-    resident: Resident,
+    runtime: &tokio::runtime::Handle,
     send: Sender,
     stop: tokio_util::sync::CancellationToken,
 ) -> Option<std::thread::JoinHandle<()>> {
     use ksni::TrayMethods as _;
     runtime.spawn(async move {
         while !stop.is_cancelled() {
-            let tray = Linux {
-                resident: resident.clone(),
-                send: send.clone(),
-            };
+            let tray = Linux { send: send.clone() };
             if let Ok(handle) = tray.spawn().await {
-                resident.store(true, Ordering::Release);
                 stop.cancelled().await;
                 handle.shutdown().await;
-                resident.store(false, Ordering::Release);
                 return;
             }
             tokio::select! {
@@ -143,7 +123,6 @@ fn launch(
 
 #[cfg(target_os = "linux")]
 struct Linux {
-    resident: Resident,
     send: Sender,
 }
 
@@ -187,34 +166,16 @@ impl ksni::Tray for Linux {
             })
             .collect()
     }
-
-    fn watcher_online(&self) {
-        self.resident.store(true, Ordering::Release);
-    }
-
-    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
-        self.resident.store(false, Ordering::Release);
-        true
-    }
 }
 
 #[cfg(windows)]
 mod windows_tray {
-    use super::{Action, MAX_ATTEMPTS, MENU, RETRY_INTERVAL, Resident, Sender, icon_rgba};
-    use std::{
-        sync::{Arc, atomic::Ordering},
-        time::Instant,
-    };
+    use super::{Action, MAX_ATTEMPTS, MENU, RETRY_INTERVAL, Sender, icon_rgba};
+    use ene_platform_os::windows::MessagePump;
+    use std::{sync::Arc, time::Instant};
     use tray_icon::{
         MouseButton, MouseButtonState, TrayIcon, TrayIconEvent,
         menu::{self, Menu, MenuItem},
-    };
-    use winit::{
-        application::ApplicationHandler,
-        event::{StartCause, WindowEvent},
-        event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-        platform::windows::EventLoopBuilderExtWindows as _,
-        window::WindowId,
     };
 
     /// Installs the icon and the click handlers. A shell that is not ready yet
@@ -259,108 +220,75 @@ mod windows_tray {
             .build()?)
     }
 
-    struct Worker {
-        resident: Resident,
-        send: Sender,
-        icon: Option<TrayIcon>,
-        attempts: u8,
-    }
-
-    impl Worker {
-        fn install(&mut self, event_loop: &ActiveEventLoop) {
-            self.attempts = self.attempts.saturating_add(1);
-            match install(&self.send) {
+    fn run_tray(
+        pump: &MessagePump,
+        send: &Sender,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        for attempt in 1..=MAX_ATTEMPTS {
+            if stop.is_cancelled() {
+                break;
+            }
+            match install(send) {
                 Ok(icon) => {
-                    self.icon = Some(icon);
-                    self.resident.store(true, Ordering::Release);
-                    event_loop.set_control_flow(ControlFlow::Wait);
+                    tracing::debug!(shell_icon = icon.rect().is_some(), "system tray registered");
+                    pump.run_until(None)?;
+                    drop(icon);
+                    break;
                 }
-                Err(error) if self.attempts < MAX_ATTEMPTS => {
-                    tracing::debug!(
-                        %error,
-                        attempt = self.attempts,
-                        "system tray registration will retry"
-                    );
-                    event_loop
-                        .set_control_flow(ControlFlow::WaitUntil(Instant::now() + RETRY_INTERVAL));
+                Err(error) if attempt < MAX_ATTEMPTS => {
+                    tracing::debug!(%error, attempt, "system tray registration will retry");
+                    if !pump.run_until(Some(Instant::now() + RETRY_INTERVAL))? {
+                        break;
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "system tray registration failed");
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                }
+                Err(error) => return Err(error),
             }
         }
-    }
-
-    impl ApplicationHandler<()> for Worker {
-        fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-            if matches!(
-                cause,
-                StartCause::Init | StartCause::ResumeTimeReached { .. }
-            ) && self.icon.is_none()
-            {
-                self.install(event_loop);
-            }
-        }
-
-        fn resumed(&mut self, _: &ActiveEventLoop) {}
-
-        fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
-            self.icon = None;
-            self.resident.store(false, Ordering::Release);
-            event_loop.exit();
-        }
-
-        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        Ok(())
     }
 
     pub(super) fn run(
         handle: &tokio::runtime::Handle,
-        resident: &Resident,
-        send: Sender,
-        stop: tokio_util::sync::CancellationToken,
+        send: &Sender,
+        stop: &tokio_util::sync::CancellationToken,
     ) {
-        let Ok(events) = EventLoop::<()>::with_user_event()
-            .with_any_thread(true)
-            .with_dpi_aware(false)
-            .build()
-        else {
-            tracing::warn!("system tray event loop unavailable");
-            return;
+        let pump = match MessagePump::new() {
+            Ok(pump) => Arc::new(pump),
+            Err(error) => {
+                tracing::warn!(%error, "system tray message pump unavailable");
+                return;
+            }
         };
-        let proxy = events.create_proxy();
-        handle.spawn(async move {
-            stop.cancelled().await;
-            let _closed = proxy.send_event(());
+        let wake = pump.clone();
+        let cancelled = stop.clone();
+        let watcher = handle.spawn(async move {
+            cancelled.cancelled().await;
+            let _signalled = wake.stop();
         });
-        let _closed = events.run_app(&mut Worker {
-            resident: resident.clone(),
-            send,
-            icon: None,
-            attempts: 0,
-        });
-        resident.store(false, Ordering::Release);
+        if let Err(error) = run_tray(&pump, send, stop) {
+            tracing::warn!(%error, "system tray stopped");
+        }
+        watcher.abort();
     }
 }
 
 #[cfg(windows)]
 fn launch(
-    runtime: &tokio::runtime::Runtime,
-    resident: Resident,
+    runtime: &tokio::runtime::Handle,
     send: Sender,
     stop: tokio_util::sync::CancellationToken,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let handle = runtime.handle().clone();
+    let handle = runtime.clone();
     std::thread::Builder::new()
         .name("ene-tray".into())
-        .spawn(move || windows_tray::run(&handle, &resident, send, stop))
+        .spawn(move || windows_tray::run(&handle, &send, &stop))
         .ok()
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 fn launch(
-    _: &tokio::runtime::Runtime,
-    _: Resident,
+    _: &tokio::runtime::Handle,
     _: Sender,
     _: tokio_util::sync::CancellationToken,
 ) -> Option<std::thread::JoinHandle<()>> {

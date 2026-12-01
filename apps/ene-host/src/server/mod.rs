@@ -48,10 +48,11 @@ pub async fn run(args: HostArgs) -> Result<()> {
         tracing::info!(%address, "host ready");
         let shutdown = host.shutdown.clone();
         let exit_on_stdin_eof = args.exit_on_stdin_eof;
+        let desktop_parent = args.desktop_parent;
         axum::serve(listener, api::router(host.clone(), guard))
             .with_graceful_shutdown(async move {
                 tokio::select! {
-                    () = wait_for_shutdown(exit_on_stdin_eof) => shutdown.cancel(),
+                    () = wait_for_shutdown(exit_on_stdin_eof, desktop_parent) => shutdown.cancel(),
                     () = shutdown.cancelled() => {},
                 }
             })
@@ -65,8 +66,8 @@ pub async fn run(args: HostArgs) -> Result<()> {
     result
 }
 
-async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
-    if !exit_on_stdin_eof {
+async fn wait_for_shutdown(exit_on_stdin_eof: bool, desktop_parent: bool) {
+    if !exit_on_stdin_eof && !desktop_parent {
         shutdown_signal().await;
         return;
     }
@@ -78,11 +79,8 @@ async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
     let spawned = std::thread::Builder::new()
         .name("ene-host-stdin-eof".into())
         .spawn(move || {
-            // Draining stdin blocks until the desktop closes the pipe; the byte
-            // count and any I/O error are both uninteresting.
-            let _drained = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            // The receiver stops listening once the host is already closing.
-            let _signalled = closed.send(());
+            let should_stop = stdin_requests_shutdown(std::io::stdin().lock(), desktop_parent);
+            let _signalled = closed.send(should_stop);
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "cannot watch stdin; falling back to signal shutdown");
@@ -90,9 +88,31 @@ async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
         return;
     }
     tokio::select! {
-        _ = wait => {}
+        () = async {
+            if !matches!(wait.await, Ok(true)) {
+                std::future::pending().await
+            }
+        } => {}
         () = shutdown_signal() => {}
     }
+}
+
+fn stdin_requests_shutdown(mut stdin: impl std::io::Read, desktop_parent: bool) -> bool {
+    const DETACH: &[u8] = b"detach\n";
+    let mut command = [0; DETACH.len()];
+    if desktop_parent && stdin.read_exact(&mut command).is_ok() && &command[..] == DETACH {
+        return false;
+    }
+    let _drained = std::io::copy(&mut stdin, &mut std::io::sink());
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_desktop_parent_can_detach_from_stdin_shutdown() {
+    assert!(!stdin_requests_shutdown(&b"detach\n"[..], true));
+    assert!(stdin_requests_shutdown(&b""[..], true));
+    assert!(stdin_requests_shutdown(&b"detach\n"[..], false));
 }
 
 async fn shutdown_signal() {

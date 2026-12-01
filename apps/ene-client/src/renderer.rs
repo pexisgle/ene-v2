@@ -21,6 +21,7 @@ pub(crate) use models::{AvatarSource, InstalledModels, ModelSources, avatar_sour
 
 #[derive(Clone)]
 pub(crate) struct Renderer {
+    runtime: tokio::runtime::Handle,
     requests: mpsc::Sender<PendingCommand>,
     next: Arc<AtomicU64>,
     status: watch::Receiver<Status>,
@@ -55,6 +56,18 @@ impl Renderer {
 
     pub(crate) fn available(&self) -> bool {
         self.status.borrow().available()
+    }
+
+    pub(crate) fn center(&self, character: String) {
+        let renderer = self.clone();
+        self.runtime.spawn(async move {
+            let _result = renderer
+                .command(Command::Center {
+                    character,
+                    monitor: None,
+                })
+                .await;
+        });
     }
 
     pub(crate) async fn command(&self, command: Command) -> Result<bool> {

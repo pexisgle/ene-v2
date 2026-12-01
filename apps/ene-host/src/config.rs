@@ -34,6 +34,8 @@ pub struct HostArgs {
         value_parser = OsStringValueParser::new().map(|value| !value.is_empty() && value != "0"),
     )]
     pub(crate) exit_on_stdin_eof: bool,
+    #[arg(long, hide = true)]
+    pub(crate) desktop_parent: bool,
 }
 
 impl HostArgs {

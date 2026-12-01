@@ -179,9 +179,26 @@ impl Network {
     /// host is restarted between attempts, so a host that crashes or is not up
     /// yet heals without the user doing anything.
     pub(crate) async fn run(
+        self,
+        requests: mpsc::Receiver<Action>,
+        updates: mpsc::Sender<Update>,
+        config: PathBuf,
+    ) {
+        let stop = self.stop.clone();
+        let mut local = LocalHost::default();
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {},
+            () = self.connect(requests, updates, &mut local) => {},
+        }
+        local.shutdown(&config).await;
+    }
+
+    async fn connect(
         mut self,
         requests: mpsc::Receiver<Action>,
         updates: mpsc::Sender<Update>,
+        local: &mut LocalHost,
     ) {
         let (activation, _) = watch::channel(Vec::<w::Activation>::new());
         let (connection, _) = watch::channel(None::<Clients>);
@@ -219,7 +236,6 @@ impl Network {
             activation,
             avatars,
         };
-        let mut local = LocalHost::default();
         loop {
             if self.stop.is_cancelled() {
                 break;
@@ -248,7 +264,6 @@ impl Network {
                 break;
             }
             tokio::select! {
-                () = self.stop.cancelled() => break,
                 () = tokio::time::sleep(retry) => {}
                 action = state.requests.recv() => match action {
                     Some(Action::RemoteHost(target)) => {

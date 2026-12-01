@@ -91,6 +91,16 @@ impl Window {
         cx.notify();
     }
 
+    pub(crate) fn set_stop_host_on_exit(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let previous = self.local.stop_host_on_exit;
+        self.local.stop_host_on_exit = enabled;
+        if self.local.save(&self.config).is_err() {
+            self.local.stop_host_on_exit = previous;
+            self.notice = "終了時のホスト設定を保存できませんでした。".into();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn toggle_mic_mute_with(&mut self, cx: &mut Context<Self>) {
         self.toggle_microphone_mute(cx);
     }

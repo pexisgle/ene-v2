@@ -35,6 +35,9 @@ use tokio_util::sync::CancellationToken;
 struct Args {
     #[arg(long, env = "ENE_HOST_CONNECTION")]
     connection: Option<PathBuf>,
+    /// Store desktop preferences and avatar layout in this directory.
+    #[arg(long, value_name = "DIRECTORY")]
+    config_dir: Option<PathBuf>,
     #[arg(long, env = "ENE_DESKTOP_ASSETS")]
     assets: Option<PathBuf>,
     /// Registered client ID, instead of the generated one.
@@ -67,6 +70,7 @@ struct Local {
     eyes: bool,
     input: bool,
     speaker: bool,
+    stop_host_on_exit: bool,
     plugins: Vec<PathBuf>,
     workspace: Option<PathBuf>,
     avatar_scale: f32,
@@ -79,6 +83,7 @@ impl Default for Local {
             eyes: false,
             input: false,
             speaker: true,
+            stop_host_on_exit: true,
             plugins: Vec::new(),
             workspace: None,
             avatar_scale: 100.0,
@@ -220,7 +225,11 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .try_init();
     let dirs = ProjectDirs::from("", "", "ene").context("cannot locate user directories")?;
-    let config = dirs.config_local_dir().join("desktop-v2.json");
+    let config = args
+        .config_dir
+        .as_deref()
+        .unwrap_or_else(|| dirs.config_local_dir())
+        .join("desktop-v2.json");
     std::fs::create_dir_all(config.parent().context("desktop config path missing")?)?;
     let mut local = local_settings(&args, &config)?;
     let paths = Paths::resolve(&args, &dirs)?;
@@ -297,8 +306,13 @@ fn main() -> Result<()> {
         perception: renderer.is_some().then_some(perception),
         watch: network::WatchState::default(),
     };
-    runtime.spawn(network.run(requests, updates));
-    let tray = tray::start(&runtime, stop.clone(), desktop_events);
+    let network_config = config.clone();
+    let (network_finished, network_joined) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        network.run(requests, updates, network_config).await;
+        let _signalled = network_finished.send(());
+    });
+    let tray = tray::start(runtime.handle(), stop.clone(), desktop_events);
     desktop::open(desktop::DesktopInit {
         actions,
         updates: incoming,
@@ -308,7 +322,6 @@ fn main() -> Result<()> {
         managed_host,
         events: voice_events,
         frame,
-        resident: tray.resident(),
         tray_actions,
         open_settings: args.open_settings,
     });
@@ -318,6 +331,7 @@ fn main() -> Result<()> {
     if let Some(joined) = overlay_joined {
         let _finished = joined.recv_timeout(std::time::Duration::from_secs(3));
     }
+    let _finished = network_joined.recv_timeout(std::time::Duration::from_secs(6));
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     Ok(())
 }
@@ -348,16 +362,23 @@ mod tests {
             "/opt/ene/ene-host",
             "--model",
             "/assets/ENE.vrm",
+            "--config-dir",
+            "scratch/desktop",
             "--open-settings",
         ])?;
         assert_eq!(args.client_id.as_deref(), Some("device-1"));
         assert_eq!(args.client_name, "Desk");
         assert!(args.local_host.is_some());
         assert!(args.model.is_some());
+        assert_eq!(
+            args.config_dir.as_deref(),
+            Some(Path::new("scratch/desktop"))
+        );
         assert!(args.open_settings);
         let default = Args::try_parse_from(["ene-client"])?;
         assert_eq!(default.client_name, "Desktop");
         assert!(!default.open_settings);
+        assert!(default.config_dir.is_none());
         assert!(default.local_host.is_none() && default.model.is_none());
         Ok(())
     }

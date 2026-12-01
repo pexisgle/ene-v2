@@ -1,4 +1,5 @@
 use super::*;
+use tokio::io::AsyncWriteExt as _;
 
 const REMOTE_FILE: &str = "remote.json";
 
@@ -83,7 +84,7 @@ impl Clients {
 
 #[derive(Default)]
 pub(super) struct LocalHost {
-    child: Option<std::process::Child>,
+    child: Option<tokio::process::Child>,
     attempted: Option<std::time::Instant>,
 }
 
@@ -100,24 +101,23 @@ impl LocalHost {
             return;
         }
         self.attempted = Some(std::time::Instant::now());
-        let mut command = std::process::Command::new(executable);
+        let mut command = tokio::process::Command::new(executable);
         command
+            .arg("--desktop-parent")
             .env_remove("ENE_HOST_EXIT_ON_STDIN_EOF")
             .env("ENE_HOST_LOCAL_DEVICE_ID", device)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null());
         if let Some(runtime) = discovery.parent() {
             command.env("ENE_HOST_RUNTIME_DIR", runtime);
         }
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt as _;
-            // Interrupting the desktop's terminal must not stop background work.
+            // Use the pipe for shutdown even when the desktop receives a terminal signal.
             command.process_group(0);
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt as _;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
@@ -126,20 +126,35 @@ impl LocalHost {
             Err(_) => tracing::warn!("local host could not be started"),
         }
     }
-}
 
-impl Drop for LocalHost {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            // The host remains available. If it exits while the UI is still open,
-            // reap it off the UI thread.
-            let _reaper = std::thread::Builder::new()
-                .name("ene-host-reaper".into())
-                .spawn(move || {
-                    let _status = child.wait();
-                });
+    pub(super) async fn shutdown(self, config: &Path) {
+        let Some(mut child) = self.child else { return };
+        // Use the last saved preference, including changes made after the host started.
+        if crate::Local::load(config).is_ok_and(|local| !local.stop_host_on_exit)
+            && detach(&mut child).await.is_ok()
+        {
+            return;
+        }
+        // Waiting closes the child's stdin, which requests graceful shutdown.
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok_and(|status| status.is_ok())
+        {
+            return;
+        }
+        tracing::warn!("local host did not shut down cleanly, stopping it");
+        if let Err(error) = child.kill().await {
+            tracing::warn!(%error, "local host could not be stopped");
         }
     }
+}
+
+async fn detach(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(b"detach\n").await?;
+        stdin.flush().await?;
+    }
+    Ok(())
 }
 
 /// Writes or removes the protected remote host target in the desktop configuration directory.

@@ -256,7 +256,7 @@ impl Window {
             Action::Hide => window.minimize_window(),
             Action::ToggleAutoMic => voice::toggle_auto_mic(self, cx),
             Action::Mute => voice::toggle_speaker(self),
-            Action::Center => self.center_avatar(cx),
+            Action::Center => self.center_avatar(),
             Action::Quit => cx.quit(),
         }
         cx.notify();
@@ -275,18 +275,9 @@ impl Window {
         let _unused = (position, cx);
     }
 
-    pub(crate) fn center_avatar(&self, cx: &mut Context<Self>) {
-        if let Some(renderer) = self.renderer.clone() {
-            let character = self.companion.clone();
-            cx.spawn(async move |_, _| {
-                let _result = renderer
-                    .command(ene_client_core::avatar::Command::Center {
-                        character,
-                        monitor: None,
-                    })
-                    .await;
-            })
-            .detach();
+    pub(crate) fn center_avatar(&self) {
+        if let Some(renderer) = &self.renderer {
+            renderer.center(self.companion.clone());
         }
     }
 

@@ -3974,7 +3974,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
- "winit",
  "x11rb 0.14.0",
  "xcap",
 ]

@@ -50,7 +50,6 @@ pub(crate) struct DesktopInit {
     pub(crate) managed_host: bool,
     pub(crate) events: mpsc::UnboundedSender<crate::sound::VoiceEvent>,
     pub(crate) frame: std::sync::Arc<ene_client_core::frame::AvatarFrameState>,
-    pub(crate) resident: tray::Resident,
     pub(crate) tray_actions: mpsc::Receiver<tray::Action>,
     pub(crate) open_settings: bool,
 }
@@ -65,7 +64,6 @@ pub(crate) fn open(init: DesktopInit) {
         managed_host,
         events,
         frame,
-        resident,
         mut tray_actions,
         open_settings,
     } = init;
@@ -95,12 +93,9 @@ pub(crate) fn open(init: DesktopInit) {
                 cx,
                 move |win, cx| {
                     win.set_window_title(POD_TITLE);
-                    win.on_window_should_close(cx, move |win, _| {
-                        if resident.load(std::sync::atomic::Ordering::Acquire) {
-                            win.minimize_window();
-                            return false;
-                        }
-                        true
+                    win.on_window_should_close(cx, |_, cx| {
+                        cx.quit();
+                        false
                     });
                     cx.new(|cx| {
                         window::Window::new(

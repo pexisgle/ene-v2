@@ -71,5 +71,4 @@ x11rb = { version = "0.14", features = ["screensaver"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.27", default-features = false }
-winit = { version = "0.30.13", default-features = false }
 xcap = { version = "0.9.10", default-features = false }
