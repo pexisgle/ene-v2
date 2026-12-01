@@ -43,4 +43,9 @@ Use the fresh running host and the [Drive setup](../SKILL.md#drive).
 
 - Each host restart may change the port and always replaces the Owner token. Pass the discovery path to the helper so each call reads the current target.
 - A subscription using the current cursor can stay idle until the next event. Use the empty request for the initial snapshot.
-- Remote HTTPS, managed desktop autostart, and desktop reconnect UI require their own entry-point checks.
+- The desktop opens a fresh subscription after reconnecting. The saved-cursor
+  recipe exercises Connect directly.
+- The `自動起動したホストも一緒に終了` preference requires a desktop-managed local host.
+  In the [Linux walkthrough](../references/linux.md#rename-from-the-linux-desktop),
+  doctor checks that the independently launched host stays up after the attached desktop exits.
+- Remote HTTPS and the desktop reconnect UI require their own entry-point checks.

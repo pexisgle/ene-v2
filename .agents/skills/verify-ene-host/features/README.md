@@ -1,8 +1,10 @@
 # ene-host verification map
 
-Start each recipe with a fresh [scratch host](../SKILL.md#launch) and a passing
+Start each run with a fresh [scratch host](../SKILL.md#launch) and a passing
 [doctor](../SKILL.md#doctor). The default character and companion both have ID `ene`.
-Recipes use the `ene` command and `$evidence` directory set up in [Drive](../SKILL.md#drive).
+On Linux, follow the [Bash walkthrough](../references/linux.md) to run all five
+features on one host. The PowerShell recipes use the `ene` command and `$evidence`
+directory set up in [Drive](../SKILL.md#drive).
 
 - [Connection and synchronization](connection.md) covers authenticated discovery, the event stream, and reconnecting after a restart.
 - [Companion profile](companion-profile.md) covers editing the display name, retrying a save, and persistence.

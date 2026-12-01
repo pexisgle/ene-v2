@@ -5,14 +5,14 @@ character. The name remains after the host restarts.
 
 ## Sub-features
 
-- `companion-rename` saves a display name using the current revision.
+- `companion-rename` saves a display name using the current revision. The desktop can also save an avatar size override in the same edit.
 - `companion-retry` replays an identical request without a second revision change.
 - `companion-persist` reads the renamed companion from a restarted host.
 
 ## How to get to it (user POV)
 
 - From the desktop tray, choose `設定を開く`, then `コンパニオン` and `編集` on the
-  companion row. Edit `名前` and choose `確定`.
+  companion row. Edit `名前` and choose `確定`. The same form has a `表示サイズ` field.
 - A Connect client edits the companion through `HostService.PutCompanion` and reads
   it back through `HostService.GetSnapshot`.
 
@@ -62,6 +62,7 @@ Start with the default companion `ene` on a fresh scratch host and a passing doc
 ### Driving it with Desktop
 
 Launch a fresh scratch host and the client with [the desktop command](../SKILL.md#launch).
+On Linux, follow the [desktop steps](../references/linux.md#rename-from-the-linux-desktop).
 Capture the baseline with `ene rpc ene.host.v2.HostService/GetSnapshot`.
 In Windows Computer Use, select the ene settings window. In `コンパニオン`, locate
 the default `エネ` row and choose `編集`. Use the accessibility tree to distinguish

@@ -13,17 +13,19 @@ assign that model to the companion's dialogue role.
 ## How to get to it (user POV)
 
 - In the desktop's `初期設定`, configure the provider and choose a dialogue model.
+  `接続を確認して対話を始める` probes the model and fills any missing work and policy assignments with it.
 - For an existing setup, use `設定を開く` → `接続` → `接続を追加`, then assign the
-  model under `接続` → `用途ごとのモデル割り当て`.
+  model under `接続` → `用途ごとのモデル割り当て`. The connection row's `確認`
+  checks catalog availability.
 - A Connect client uses `SettingsService.PutConnection`, `Models`, and `Probe`, followed
   by `HostService.PutCompanion`.
 
 ## Driving it with Connect
 
-Use a fresh scratch host. Set `ENE_VERIFY_MODEL_ENDPOINT` in the drive terminal to the
-base URL of a disposable loopback OpenAI-compatible provider and `ENE_VERIFY_MODEL_ID`
-to a model it serves. The provider must support both model listing and dialogue with no
-credential. Send only synthetic dialogue to it.
+Use a scratch host with no connection named `verify-provider`. Start
+[`model_fixture.py`](../SKILL.md#helpers) in a separate terminal. Set
+`ENE_VERIFY_MODEL_ENDPOINT` in the drive terminal to the URL it prints and set
+`ENE_VERIFY_MODEL_ID` to `fixture`. Send only synthetic dialogue to the fixture.
 
 - **Add and list.** Save the connection and require the model catalog to contain the
   chosen ID.

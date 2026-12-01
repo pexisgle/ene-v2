@@ -13,44 +13,51 @@ conversation after a client reconnect or host restart.
 ## How to get to it (user POV)
 
 - Left-click the desktop tray icon or choose `会話を開く` from its menu. Enter a message
-  in the conversation composer and send it. Reopen the conversation to see its history.
+  in the conversation composer and send it. Choose `履歴を表示` in the conversation
+  menu to open the full history. On Linux the tray requires a StatusNotifierItem host.
 - A Connect client sends through `ChatService.Send`, follows `HostService.Subscribe`,
   and reads stored messages through `ChatService.GetHistory`.
 
 ## Driving it with Connect
 
-For the reply journey, first complete [Provider and model setup](provider-setup.md).
-The no-model journey starts with a separate fresh host. Use the same synthetic message
-in either run.
+On a fresh host, run the no-model journey before
+[Provider and model setup](provider-setup.md). After setup, repeat the send with a new
+request key and a new cursor to verify the reply. Use the same synthetic message for both.
 
 - **Capture a cursor and send.**
 
   ```powershell
+  $requestKey = 'verify-no-model' # Use 'verify-dialogue' after provider setup.
+  $case = "$evidence/$requestKey"
   $snapshot = ene rpc ene.host.v2.HostService/GetSnapshot | ConvertFrom-Json
-  @{ after = $snapshot.cursor } | ConvertTo-Json | Set-Content -Encoding utf8 "$evidence/chat-cursor.json"
-  $request = '{"mutation":{"requestKey":"verify-dialogue-1"},"companionId":"ene","text":"Reply with the word apricot."}'
-  $request | Set-Content -Encoding utf8 "$evidence/chat-send.json"
-  ene rpc ene.host.v2.ChatService/Send "@$evidence/chat-send.json" > "$evidence/chat-receipt.json"
+  @{ after = $snapshot.cursor } | ConvertTo-Json | Set-Content -Encoding utf8 "$case-cursor.json"
+  $request = @{
+    mutation = @{ requestKey = $requestKey }
+    companionId = 'ene'
+    text = 'Reply with the word apricot.'
+  } | ConvertTo-Json
+  $request | Set-Content -Encoding utf8 "$case-send.json"
+  ene rpc ene.host.v2.ChatService/Send "@$case-send.json" > "$case-receipt.json"
   ```
 
-  Require a receipt with an ID. Use that ID as `turnId` in the event and history checks.
-
-- **Read the configured reply.** Run
-  `ene rpc ene.host.v2.ChatService/GetHistory '{"companionId":"ene","limit":10}'`
-  until the response includes the user's input and an assistant reply with the same
-  `turnId`. For a deterministic provider fixture, compare the saved reply to its expected text.
-  Enter `restart`, wait for doctor to pass, and capture another history response. Require
-  the same message IDs, text, roles, and turn ID.
+  Require a receipt with an ID. Match it to the `turnId` in message and turn records.
 
 - **Read the no-model failure.** On the host with no dialogue model, capture the events.
 
   ```powershell
-  ene stream ene.host.v2.HostService/Subscribe "@$evidence/chat-cursor.json" --count 3
-  ene rpc ene.host.v2.ChatService/GetHistory '{"companionId":"ene","limit":10}'
+  ene stream ene.host.v2.HostService/Subscribe "@$case-cursor.json" --count 3 > "$case-events.json"
+  ene rpc ene.host.v2.ChatService/GetHistory '{"companionId":"ene","limit":10}' > "$case-history.json"
   ```
 
   Expect the user message, the notice `対話モデルを設定してください。`, and
   `OUTCOME_FAILED` for the receipt's turn. History should contain the user message.
+
+- **Read the configured reply.** Run
+  `ene rpc ene.host.v2.ChatService/GetHistory '{"companionId":"ene","limit":10}'`
+  until the response includes the user's input and an assistant reply with the same
+  `turnId`. The fixture replies `apricot`.
+  Enter `restart`, wait for doctor to pass, and capture another history response. Require
+  the same message IDs, text, roles, and turn ID.
 
 ## Gotchas
 

@@ -13,8 +13,9 @@ records the desktop entry points and the corresponding Connect recipes. Use
 ## Launch
 
 From the checkout root, use the [repo build prerequisites](../../../README.md#ビルドと起動)
-and Python 3.9 or newer on Windows or Linux. Run this in a terminal you can keep open.
-Use a fresh ID in place of `smoke` for each run.
+and Python 3.9 or newer. Run this in a terminal you can keep open. Use a fresh ID in
+place of `smoke` for each run. On Linux, `nix develop` supplies Python and the build
+tools. Follow the [Linux walkthrough](references/linux.md) for the desktop and API drives.
 
 ```powershell
 python .agents/skills/verify-ene-host/scripts/host.py run smoke
@@ -64,8 +65,8 @@ the Owner token. On failure, check `evidence/host.log` in the run directory.
 
 ## Drive
 
-The [feature map](features/README.md) has copyable PowerShell 7 recipes. Set up the second
-terminal once per run.
+The [feature map](features/README.md) links to the Bash and PowerShell 7 recipes. For
+PowerShell, set up the second terminal once per run.
 
 ```powershell
 $python = 'python'
@@ -103,6 +104,10 @@ The build cache is reused across runs.
 
 - `python .agents/skills/verify-ene-host/scripts/host.py run smoke` builds and supervises the host.
 - `python .agents/skills/verify-ene-host/scripts/host.py doctor smoke` checks the running host.
+- `python .agents/skills/verify-ene-host/scripts/model_fixture.py` prints a disposable
+  loopback endpoint for [provider setup and chat](features/provider-setup.md#driving-it-with-connect).
+  It lists model `fixture` and replies `apricot` to ordinary and streaming completions.
+  Run it in a separate terminal and stop it with Ctrl+C after the last provider-backed drive.
 - `ene rpc ene.host.v2.HostService/GetSnapshot '{}'` makes a unary call.
 - `ene stream ene.host.v2.HostService/Subscribe '{}' --count 1 --timeout 10` reads one Connect data message.
   Exit 3 means the requested message count was unavailable before the stream ended or timed out.
