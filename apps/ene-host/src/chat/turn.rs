@@ -90,19 +90,17 @@ impl TurnRunner {
         };
         let retrieval = async {
             let model = self.models.model(selection, connection).await?;
-            self.models
-                .vectors
-                .recall(
-                    &self.db,
-                    &model,
-                    crate::vectors::Recall {
-                        companion: &dialogue.companion,
-                        question: &context.input,
-                        memories: &context.memories,
-                    },
-                    &dialogue.cancel,
-                )
-                .await
+            crate::vectors::recall(
+                &self.db,
+                &model,
+                crate::vectors::Recall {
+                    companion: &dialogue.companion,
+                    question: &context.input,
+                    memories: &context.memories,
+                },
+                &dialogue.cancel,
+            )
+            .await
         };
         let Ok(Ok(memories)) =
             tokio::time::timeout(std::time::Duration::from_secs(8), retrieval).await

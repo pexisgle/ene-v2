@@ -151,18 +151,15 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                             enabled,
                             true,
                             theme,
-                            widgets::deferred(cx, {
-                                let changed = changed.clone();
-                                move |window, _, cx| {
-                                    window.apply_settings(
-                                        Action::PutPlugin(w::PluginChange {
-                                            plugin: Some(changed.clone()).into(),
-                                            mutation: mutation(revision),
-                                            ..Default::default()
-                                        }),
-                                        cx,
-                                    );
-                                }
+                            widgets::deferred(cx, move |window, _, cx| {
+                                window.apply_settings(
+                                    Action::PutPlugin(w::PluginChange {
+                                        plugin: Some(changed.clone()).into(),
+                                        mutation: mutation(revision),
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
                             }),
                         ))
                         .child(widgets::action_button(
@@ -170,21 +167,18 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                             "削除",
                             ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
                             cx,
-                            {
-                                let label = label.clone();
-                                move |window, gpui, cx| {
-                                    let title = format!("プラグイン「{label}」を削除しますか？");
-                                    window.confirm_action(
-                                        (&title, None, "削除"),
-                                        Action::DeletePlugin(w::DeleteRequest {
-                                            id: id.clone(),
-                                            mutation: mutation(revision),
-                                            ..Default::default()
-                                        }),
-                                        gpui,
-                                        cx,
-                                    );
-                                }
+                            move |window, gpui, cx| {
+                                let title = format!("プラグイン「{label}」を削除しますか？");
+                                window.confirm_action(
+                                    (&title, None, "削除"),
+                                    Action::DeletePlugin(w::DeleteRequest {
+                                        id: id.clone(),
+                                        mutation: mutation(revision),
+                                        ..Default::default()
+                                    }),
+                                    gpui,
+                                    cx,
+                                );
                             },
                         )),
                 )
@@ -283,20 +277,17 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                     "削除",
                     ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
                     cx,
-                    {
-                        let display = display.clone();
-                        move |window, gpui, cx| {
-                            let title = format!("端末プラグイン「{display}」を削除しますか？");
-                            window.confirm_action(
-                                (&title, None, "削除"),
-                                Action::ClientPlugin {
-                                    path: path.clone(),
-                                    enabled: false,
-                                },
-                                gpui,
-                                cx,
-                            );
-                        }
+                    move |window, gpui, cx| {
+                        let title = format!("端末プラグイン「{display}」を削除しますか？");
+                        window.confirm_action(
+                            (&title, None, "削除"),
+                            Action::ClientPlugin {
+                                path: path.clone(),
+                                enabled: false,
+                            },
+                            gpui,
+                            cx,
+                        );
                     },
                 ))
                 .into_any_element()

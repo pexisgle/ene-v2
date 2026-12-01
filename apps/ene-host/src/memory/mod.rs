@@ -19,15 +19,15 @@ pub(crate) use reflection::{ReflectionProgress, memories as reflection_memories}
 
 #[derive(Clone, FromRow)]
 pub(crate) struct MemoryRow {
-    id: String,
+    pub(crate) id: String,
     companion_id: String,
-    revision: i64,
+    pub(crate) revision: i64,
     shared: bool,
-    text: String,
-    importance: u8,
+    pub(crate) text: String,
+    pub(crate) importance: u8,
     provenance: String,
     superseded_by: Option<String>,
-    last_used: i64,
+    pub(crate) last_used: i64,
 }
 
 impl From<MemoryRow> for w::Memory {
@@ -281,10 +281,7 @@ pub(crate) async fn search_memories(
                 lexical,
                 limit: usize::try_from(limit).unwrap_or(usize::MAX),
             };
-            models
-                .vectors
-                .search_hybrid(db, &model, hybrid, cancel)
-                .await
+            crate::vectors::search_hybrid(db, &model, hybrid, cancel).await
         }
         None => lexical.into_iter().map(|(memory, _)| memory).collect(),
     })
@@ -342,10 +339,7 @@ async fn backfill_cycle(
         let Some(model) = embedding_model(models, db, &companion.id).await else {
             continue;
         };
-        let stored = models
-            .vectors
-            .backfill_once(db, &model, &companion.id, shutdown)
-            .await?;
+        let stored = crate::vectors::backfill_once(db, &model, &companion.id, shutdown).await?;
         if stored > 0 {
             tracing::debug!(companion = %companion.id, stored, "embeddings stored");
         }

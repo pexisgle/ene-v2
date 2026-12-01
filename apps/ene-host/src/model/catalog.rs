@@ -83,20 +83,13 @@ pub(crate) fn embedding_dimensions(connection: &Connection, model: &str) -> u32 
 }
 
 async fn download(http: &reqwest::Client) -> anyhow::Result<Catalog> {
-    let mut response = http
+    let response = http
         .get("https://models.dev/api.json")
         .timeout(Duration::from_secs(5))
         .send()
         .await?
         .error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len() + chunk.len() <= 16 * 1024 * 1024,
-            "model catalog exceeds limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::model::bounded_body(response, 16 * 1024 * 1024).await?;
     let (catalog, _) = Catalog::from_models_dev(std::str::from_utf8(&bytes)?)?;
     anyhow::ensure!(catalog.iter().next().is_some(), "empty model catalog");
     Ok(catalog)

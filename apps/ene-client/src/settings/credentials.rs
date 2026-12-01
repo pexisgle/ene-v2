@@ -8,11 +8,14 @@ use super::*;
 
 /// Whether a connection speaks to the Sakura AI Engine.
 pub(super) fn is_sakura(connection: &w::Connection) -> bool {
-    connection.adapter == "sakura"
-        || connection
-            .endpoint
-            .to_ascii_lowercase()
-            .contains("api.ai.sakura.ad.jp")
+    connection.kind == w::ProviderKind::OpenaiCompatible
+        && url::Url::parse(&connection.endpoint).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("api.ai.sakura.ad.jp")
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
 }
 
 /// Every Sakura connection, so one key can be applied to all of them.
@@ -29,31 +32,20 @@ fn siblings(settings: &Settings) -> usize {
     if !is_sakura(&settings.connection) {
         return 0;
     }
-    sakura_connections(&settings.data.connections)
+    settings
+        .data
+        .connections
         .iter()
-        .filter(|connection| connection.id != settings.connection.id)
+        .filter(|connection| connection.id != settings.connection.id && is_sakura(connection))
         .count()
 }
 
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
-    let revealed = settings
-        .fields
-        .first()
-        .is_some_and(|(_, field)| !field.masked(cx));
-    let toggle = widgets::deferred(cx, move |window, gpui, cx| {
-        let settings = window.editor();
-        let masked = settings
-            .fields
-            .first()
-            .is_none_or(|(_, field)| field.masked(cx));
-        settings.set_credential_masked(!masked, gpui, cx);
-        cx.notify();
+    let field = settings.fields.first().and_then(|(_, field)| match field {
+        FieldInput::Line(input) => Some(Input::new(input).mask_toggle()),
+        FieldInput::Multi(_) => None,
     });
-    let field = settings
-        .fields
-        .first()
-        .map_or_else(|| div().into_any_element(), |(_, field)| field.render());
     let others = siblings(settings);
     let bulk = settings.credential_bulk;
     let mut body = div()
@@ -67,14 +59,9 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                 .text_color(theme.ink_muted)
                 .child("保存済みの鍵は表示されません。入力して確定すると置き換えます。"),
         )
-        .child(widgets::secret_field(
-            "credential-reveal",
-            "API キー",
-            field,
-            revealed,
-            &theme,
-            toggle,
-        ));
+        .when_some(field, |body, field| {
+            body.child(widgets::labeled_field("API キー", field, &theme))
+        });
     if others > 0 {
         body = body.child(
             div()
@@ -113,6 +100,7 @@ mod tests {
 
     fn connection(adapter: &str, endpoint: &str) -> w::Connection {
         w::Connection {
+            kind: w::ProviderKind::OpenaiCompatible.into(),
             adapter: adapter.into(),
             endpoint: endpoint.into(),
             ..Default::default()
@@ -120,8 +108,19 @@ mod tests {
     }
 
     #[test]
-    fn sakura_connections_are_recognized_by_adapter_or_endpoint() {
-        assert!(is_sakura(&connection("sakura", "")));
+    fn bulk_keys_require_the_official_https_origin() {
+        for url in [
+            "",
+            "http://api.ai.sakura.ad.jp/v1",
+            "https://api.ai.sakura.ad.jp:444/v1",
+            "https://elsewhere.example/api.ai.sakura.ad.jp",
+            "https://api.ai.sakura.ad.jp.example",
+        ] {
+            assert!(!is_sakura(&connection("sakura", url)));
+        }
+        let mut stdio = connection("sakura", "https://api.ai.sakura.ad.jp/v1");
+        stdio.kind = w::ProviderKind::McpStdio.into();
+        assert!(!is_sakura(&stdio));
         assert!(is_sakura(&connection("", "https://api.ai.sakura.ad.jp/v1")));
         assert!(!is_sakura(&connection("", "https://api.openai.com/v1")));
     }
@@ -129,7 +128,7 @@ mod tests {
     #[test]
     fn only_the_sakura_family_is_collected_for_a_bulk_key() {
         let connections = vec![
-            connection("sakura", ""),
+            connection("sakura", "https://api.ai.sakura.ad.jp:443/v1"),
             connection("", "https://api.ai.sakura.ad.jp/v1"),
             connection("", "https://api.openai.com/v1"),
         ];

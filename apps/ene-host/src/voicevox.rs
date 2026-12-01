@@ -109,7 +109,7 @@ impl Engine {
         &self,
         connection: &Connection,
         secret: Option<&str>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<bytes::Bytes> {
         let options = Options::parse(connection)?;
         let base = endpoint(connection)?;
         let sakura = connection.adapter == "sakura"
@@ -275,19 +275,11 @@ fn endpoint(connection: &Connection) -> Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-async fn bounded(response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    let mut response = response
+async fn bounded(response: reqwest::Response, max: usize) -> Result<bytes::Bytes> {
+    let response = response
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= max - bytes.len(),
-            "VOICEVOX reply exceeds limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    crate::model::bounded_body(response, max).await
 }
 
 pub(crate) fn decode_wav(bytes: &[u8]) -> Result<(Vec<u8>, u32)> {

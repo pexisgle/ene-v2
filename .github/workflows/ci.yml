@@ -87,6 +87,13 @@ jobs:
       - name: Tests
         run: cargo nextest run --profile ci --cargo-profile ci --workspace --locked
 
+      - name: Reference desktop plugin
+        env:
+          ENE_TEST_DESKTOP_PLUGIN: ${{ github.workspace }}/examples/plugins/reference
+        run: |
+          cp target/wasm32-unknown-unknown/release/examples/reference.wasm examples/plugins/reference/
+          cargo nextest run --profile ci --cargo-profile ci -p ene-client --locked --run-ignored only -E 'test(sandboxed_desktop_plugin_interprets)'
+
       - name: GPU tests
         if: runner.os == 'Linux'
         run: |

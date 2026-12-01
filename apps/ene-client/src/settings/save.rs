@@ -43,20 +43,24 @@ fn split_list(raw: &str, separator: char) -> Vec<String> {
 }
 
 /// Turns `KEY=VALUE` or `Name: Value` lines into the pairs a map field holds.
-pub(super) fn parse_kv_lines(raw: &str, separator: char) -> Vec<(String, String)> {
+pub(super) fn parse_kv_lines(
+    raw: &str,
+    separator: char,
+) -> Result<buffa::Map<String, String>, &'static str> {
+    let error = if separator == '=' {
+        "環境変数は KEY=VALUE の形式で入力してください。"
+    } else {
+        "ヘッダーは Name: Value の形式で入力してください。"
+    };
     raw.lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let (key, value) = trimmed.split_once(separator)?;
-            let key = key.trim();
-            if key.is_empty() {
-                None
-            } else {
-                Some((key.to_owned(), value.trim().to_owned()))
-            }
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (key, value) = line
+                .split_once(separator)
+                .filter(|(key, _)| !key.trim().is_empty())
+                .ok_or(error)?;
+            Ok((key.trim().to_owned(), value.trim().to_owned()))
         })
         .collect()
 }
@@ -78,16 +82,14 @@ pub(super) fn save_form(
 ) -> Option<Action> {
     let drafts = Drafts { settings, cx };
     let action = match form {
-        Form::Provider => Some(provider_action(&drafts)),
         Form::Credential => credential_action(&drafts),
         Form::Character => character_action(&drafts),
-        Form::Companion | Form::Role => match companion_action(&drafts, form) {
-            Ok(action) => Some(action),
-            Err(error) => {
-                settings.form_error = Some(error);
-                None
-            }
-        },
+        Form::Provider => provider_action(&drafts)
+            .map_err(|error| settings.form_error = Some(error))
+            .ok(),
+        Form::Companion | Form::Role => companion_action(&drafts, form)
+            .map_err(|error| settings.form_error = Some(error))
+            .ok(),
         Form::Policy => Some(policy_action(&drafts)),
         Form::Rule => rule_action(&drafts),
         Form::Plugin => Some(Action::PutPlugin(w::PluginChange {
@@ -119,7 +121,7 @@ fn client_plugin_action(drafts: &Drafts<'_>) -> Option<Action> {
     })
 }
 
-fn provider_action(drafts: &Drafts<'_>) -> Action {
+fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     let settings = drafts.settings;
     let mut connection = settings.connection.clone();
     connection.kind = settings.provider.into();
@@ -133,12 +135,10 @@ fn provider_action(drafts: &Drafts<'_>) -> Action {
     connection.adapter = drafts.text(ADAPTER);
     connection.options_json = options_json(drafts);
     connection.cwd = drafts.text(CWD);
-    connection.env = parse_kv_lines(&drafts.text(ENV), '=').into_iter().collect();
+    connection.env = parse_kv_lines(&drafts.text(ENV), '=')?;
     connection.secret_env_var = drafts.text(SECRET_ENV);
     connection.auth_header = drafts.text(AUTH_HEADER);
-    connection.headers = parse_kv_lines(&drafts.text(HEADERS), ':')
-        .into_iter()
-        .collect();
+    connection.headers = parse_kv_lines(&drafts.text(HEADERS), ':')?;
     connection.mcp_tools = is_mcp(Some(settings.provider))
         .then(|| w::McpToolScope {
             all: settings.all_mcp_tools,
@@ -155,11 +155,11 @@ fn provider_action(drafts: &Drafts<'_>) -> Action {
     } else {
         vec!["割り当てた用途の入力（会話・参照情報・音声など）".into()]
     };
-    Action::PutConnection(w::ConnectionChange {
+    Ok(Action::PutConnection(w::ConnectionChange {
         mutation: mutation(connection.revision),
         connection: Some(connection).into(),
         ..Default::default()
-    })
+    }))
 }
 
 /// The options block, either composed from the explicit inputs or raw.
@@ -181,7 +181,7 @@ fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
     if secret.is_empty() {
         return None;
     }
-    if settings.credential_bulk {
+    if settings.credential_bulk && credentials::is_sakura(&settings.connection) {
         let sakura = credentials::sakura_connections(&settings.data.connections);
         if sakura.len() > 1 {
             return Some(Action::CredentialBulk(sakura, secret));
@@ -383,4 +383,17 @@ pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Actio
         companion: Some(next).into(),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kv_lines;
+    #[test]
+    fn maps_keep_empty_values_and_reject_incomplete_lines() {
+        let vars = parse_kv_lines(" A = x=y \n\n B= ", '=').unwrap();
+        assert_eq!(vars["A"], "x=y");
+        assert_eq!(vars["B"], "");
+        assert!(parse_kv_lines("Valid: yes\nmissing separator", ':').is_err());
+        assert!(parse_kv_lines(" = secret", '=').is_err());
+    }
 }

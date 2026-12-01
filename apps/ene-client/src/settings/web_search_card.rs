@@ -56,16 +56,6 @@ impl SearchCard {
         });
     }
 
-    pub(in crate::settings) fn set_masked(
-        &self,
-        masked: bool,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        self.secret
-            .update(cx, |input, cx| input.set_masked(masked, window, cx));
-    }
-
     /// The adapter the card is about to save.
     fn adapter(&self, active: Option<&w::Connection>) -> Option<String> {
         self.adapter
@@ -173,32 +163,17 @@ impl SearchCard {
     }
 
     fn editor(&self, settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-        let revealed = !self.secret.read(cx).presentation().is_masked();
         let can_save = self.adapter(active(&settings.data.connections)).is_some();
-        let toggle = widgets::deferred(cx, move |window, gpui, cx| {
-            let masked = window
-                .editor()
-                .search
-                .secret
-                .read(cx)
-                .presentation()
-                .is_masked();
-            window.editor().search.set_masked(!masked, gpui, cx);
-            cx.notify();
-        });
         widgets::inset_section(theme)
             .child(widgets::labeled_field(
                 "検索エンドポイント",
                 Input::new(&self.endpoint),
                 theme,
             ))
-            .child(widgets::secret_field(
-                "search-secret-reveal",
+            .child(widgets::labeled_field(
                 "API キー（保存済みの鍵は表示されません）",
-                Input::new(&self.secret).into_any_element(),
-                revealed,
+                Input::new(&self.secret).mask_toggle(),
                 theme,
-                toggle,
             ))
             .child(
                 div()

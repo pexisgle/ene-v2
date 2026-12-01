@@ -29,25 +29,6 @@ impl FieldInput {
         }
     }
 
-    /// Whether the line input is currently rendered as dots.
-    pub(super) fn masked(&self, cx: &App) -> bool {
-        match self {
-            Self::Line(input) => input.read(cx).presentation().is_masked(),
-            Self::Multi(_) => false,
-        }
-    }
-
-    pub(super) fn set_masked(
-        &self,
-        masked: bool,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        if let Self::Line(input) = self {
-            input.update(cx, |input, cx| input.set_masked(masked, window, cx));
-        }
-    }
-
     pub(super) fn set(&self, text: String, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         match self {
             Self::Line(input) => input.update(cx, |input, cx| input.set_value(text, window, cx)),

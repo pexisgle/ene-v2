@@ -9,7 +9,7 @@ use cap_std::{
 };
 use std::{io::Read, path::Path};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Stamp {
     pub(super) len: u64,
     modified: Option<SystemTime>,
@@ -22,37 +22,22 @@ pub(super) struct Stamp {
     #[cfg(unix)]
     ctime_nsec: i64,
 }
-#[cfg(unix)]
 fn stamp(metadata: &Metadata) -> Stamp {
     Stamp {
         len: metadata.len(),
         modified: metadata.modified().ok(),
+        #[cfg(unix)]
         dev: metadata.dev(),
+        #[cfg(unix)]
         ino: metadata.ino(),
+        #[cfg(unix)]
         ctime: metadata.ctime(),
+        #[cfg(unix)]
         ctime_nsec: metadata.ctime_nsec(),
     }
 }
-#[cfg(not(unix))]
-fn stamp(metadata: &Metadata) -> Stamp {
-    Stamp {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-    }
-}
-#[cfg(unix)]
-pub(super) fn unchanged(metadata: &Metadata, stamp: &Stamp) -> bool {
-    metadata.is_file()
-        && metadata.len() == stamp.len
-        && metadata.modified().ok() == stamp.modified
-        && metadata.dev() == stamp.dev
-        && metadata.ino() == stamp.ino
-        && metadata.ctime() == stamp.ctime
-        && metadata.ctime_nsec() == stamp.ctime_nsec
-}
-#[cfg(not(unix))]
-pub(super) fn unchanged(metadata: &Metadata, stamp: &Stamp) -> bool {
-    metadata.is_file() && metadata.len() == stamp.len && metadata.modified().ok() == stamp.modified
+pub(super) fn unchanged(metadata: &Metadata, expected: &Stamp) -> bool {
+    metadata.is_file() && stamp(metadata) == *expected
 }
 
 #[cfg(windows)]

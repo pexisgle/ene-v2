@@ -2,8 +2,7 @@ mod agent_platform;
 pub(crate) mod catalog;
 mod endpoints;
 mod response;
-use endpoints::is_sakura;
-pub(crate) use endpoints::{check_endpoint, native_provider, receiver};
+pub(crate) use endpoints::{check_endpoint, is_sakura, native_provider, receiver};
 
 pub(crate) use agent_platform::publisher as google_publisher;
 pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
@@ -34,6 +33,24 @@ use rig_core::{
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) async fn bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<bytes::Bytes> {
+    use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+    let body = Limited::new(reqwest::Body::from(response), limit)
+        .collect()
+        .await
+        .map_err(|e| {
+            if e.is::<LengthLimitError>() {
+                anyhow::anyhow!("response body exceeds limit")
+            } else {
+                anyhow::anyhow!("response body could not be read")
+            }
+        })?;
+    Ok(body.to_bytes())
+}
+
 #[derive(Clone)]
 pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
@@ -41,7 +58,6 @@ pub(crate) struct Models {
     voicevox: crate::voicevox::Engine,
     db: sqlx::SqlitePool,
     state: std::path::PathBuf,
-    pub vectors: crate::vectors::Vectors,
     pub mcp: crate::mcp::Pool,
 }
 
@@ -81,7 +97,6 @@ impl Models {
             db,
             state,
             catalog: catalog::ModelCatalog::default(),
-            vectors: crate::vectors::Vectors::default(),
             mcp: crate::mcp::Pool::default(),
             voicevox: crate::voicevox::Engine::new(http.clone()),
             http,
@@ -473,5 +488,25 @@ impl Model {
             input
         };
         available.min(requested) as usize
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[tokio::test]
+    async fn streamed_bodies_may_reach_the_limit_but_never_exceed_it() -> Result<()> {
+        let response = || {
+            let chunks = ["ab", "cd"]
+                .map(|text| Ok::<_, std::io::Error>(Bytes::from_static(text.as_bytes())));
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
+                futures_util::stream::iter(chunks),
+            )))
+        };
+        assert_eq!(bounded_body(response(), 4).await?, "abcd");
+        assert!(bounded_body(response(), 3).await.is_err());
+        Ok(())
     }
 }

@@ -77,11 +77,22 @@ fn unfenced(text: &str) -> &str {
 pub(super) fn reflection_snippet(conversation: &[Message]) -> String {
     let mut snippet = String::new();
     for message in conversation.iter().rev() {
-        if snippet.len() + message.text.len() > 800 {
+        let text = message.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let separator = usize::from(!snippet.is_empty());
+        let end = text.floor_char_boundary(800usize.saturating_sub(snippet.len() + separator));
+        if end == 0 {
             break;
         }
-        snippet.push_str(&message.text);
-        snippet.push(' ');
+        if separator != 0 {
+            snippet.push(' ');
+        }
+        snippet.push_str(&text[..end]);
+        if end < text.len() {
+            break;
+        }
     }
     snippet
 }
@@ -127,5 +138,13 @@ mod tests {
         let snippet = reflection_snippet(&conversation);
         assert!(snippet.len() <= 800);
         assert!(snippet.starts_with("bbbb"));
+        assert_eq!(
+            reflection_snippet(&[message(&"a".repeat(800))]),
+            "a".repeat(800)
+        );
+        assert_eq!(
+            reflection_snippet(&[message(&"茶".repeat(300))]),
+            "茶".repeat(266)
+        );
     }
 }

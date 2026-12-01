@@ -193,7 +193,7 @@ async fn fetch(
     query: &str,
     limit: u8,
     key: Option<&str>,
-) -> Result<Vec<u8>> {
+) -> Result<bytes::Bytes> {
     let key = key.unwrap_or_default();
     let request = match adapter {
         Adapter::Mwmbl => {
@@ -216,7 +216,7 @@ async fn fetch(
         Adapter::Exa => client.post(url).header("x-api-key", key)
             .json(&json!({"query":query, "numResults":limit, "type":"auto", "contents":{"highlights":{"maxCharacters":500}}})),
     };
-    let mut response = request
+    let response = request
         .header(
             reqwest::header::USER_AGENT,
             concat!("ene/", env!("CARGO_PKG_VERSION")),
@@ -228,19 +228,7 @@ async fn fetch(
         .map_err(reqwest::Error::without_url)?
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        ensure!(
-            bytes.len() + chunk.len() <= 512 * 1024,
-            "search response too large"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    crate::model::bounded_body(response, 512 * 1024).await
 }
 
 fn parse_hits(adapter: Adapter, provider: &str, data: &Value, limit: u8) -> Value {

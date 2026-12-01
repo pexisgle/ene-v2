@@ -1,7 +1,9 @@
 use super::{Connection, ProviderId, ProviderKind, Result, google_publisher, invalid, store};
 
-pub(super) fn is_sakura(connection: &Connection) -> bool {
-    connection.adapter == "sakura" || crate::voicevox::is_sakura_endpoint(&connection.endpoint)
+pub(crate) fn is_sakura(connection: &Connection) -> bool {
+    connection.kind == ProviderKind::OpenaiCompatible
+        && (connection.adapter == "sakura"
+            || crate::voicevox::is_sakura_endpoint(&connection.endpoint))
 }
 
 pub(crate) fn receiver(connection: &Connection) -> Result<String> {

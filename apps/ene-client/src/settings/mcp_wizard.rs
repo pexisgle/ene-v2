@@ -58,6 +58,7 @@ pub(in crate::settings) struct McpWizard {
     headers: Entity<TextareaState>,
     cwd: Entity<InputState>,
     advanced: bool,
+    error: Option<&'static str>,
 }
 
 impl McpWizard {
@@ -71,6 +72,7 @@ impl McpWizard {
             headers: multiline(window, cx, HEADERS_PLACEHOLDER),
             cwd: field_input(window, cx, CWD_PLACEHOLDER),
             advanced: false,
+            error: None,
         }
     }
 
@@ -91,6 +93,7 @@ impl McpWizard {
 
     /// Opens the wizard on a mode; the typed text survives a mode switch.
     pub(in crate::settings) fn open(&mut self, mode: Mode) {
+        self.error = None;
         self.mode = mode;
         self.advanced = false;
     }
@@ -144,7 +147,8 @@ impl McpWizard {
                     theme,
                 ))
             })
-            .child(disclosure);
+            .child(disclosure)
+            .when_some(self.error, gpui::ParentElement::child);
         let mut card = widgets::card(theme)
             .child(
                 div()
@@ -229,8 +233,13 @@ impl McpWizard {
                 ButtonStyle::new(Tone::Primary).icon(Icon::Check),
                 cx,
                 |window, _, cx| {
-                    let Some(connection) = window.editor().mcp.action(cx) else {
-                        return;
+                    let connection = match window.editor().mcp.action(cx) {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            window.editor().mcp.error = Some(error);
+                            cx.notify();
+                            return;
+                        }
                     };
                     window.editor().panels.add_mcp = false;
                     window.apply_settings(
@@ -246,11 +255,11 @@ impl McpWizard {
             .into_any_element()
     }
 
-    /// The connection the wizard describes, `None` while the target is empty.
-    fn action(&self, cx: &App) -> Option<w::Connection> {
+    /// Validates the target and advanced fields before creating a connection.
+    fn action(&self, cx: &App) -> Result<w::Connection, &'static str> {
         let target = self.target.read(cx).value().trim().to_owned();
         if target.is_empty() {
-            return None;
+            return Err("パッケージ名、URL またはコマンドを入力してください。");
         }
         let name = self.name.read(cx).value().trim().to_owned();
         let mut connection = w::Connection {
@@ -266,12 +275,8 @@ impl McpWizard {
             },
             enabled: true,
             cwd: self.cwd.read(cx).value().trim().to_owned(),
-            env: parse_kv_lines(&self.env.read(cx).value(), '=')
-                .into_iter()
-                .collect(),
-            headers: parse_kv_lines(&self.headers.read(cx).value(), ':')
-                .into_iter()
-                .collect(),
+            env: parse_kv_lines(&self.env.read(cx).value(), '=')?,
+            headers: parse_kv_lines(&self.headers.read(cx).value(), ':')?,
             ..Default::default()
         };
         match self.mode {
@@ -292,7 +297,7 @@ impl McpWizard {
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned),
         );
-        Some(connection)
+        Ok(connection)
     }
 }
 

@@ -211,12 +211,7 @@ impl Mcp {
     ) -> Result<Self> {
         ensure!(connection.enabled, "MCP connection disabled");
         validate_fields(&connection)?;
-        let seconds = if Path::new(&connection.command)
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case("npx") || name.eq_ignore_ascii_case("npx.cmd")
-            }) {
+        let seconds = if npx::is_npx_command(&connection.command) {
             60
         } else {
             20

@@ -20,6 +20,9 @@ pub(crate) struct StreamingResampler {
     to: u32,
     inner: rubato::Fft<f32>,
     pending: Vec<f32>,
+    delay: usize,
+    input_frames: u64,
+    output_frames: u64,
     output: Vec<f32>,
 }
 
@@ -54,6 +57,9 @@ impl StreamingResampler {
         Ok(Self {
             from,
             to,
+            delay: inner.output_delay(),
+            input_frames: 0,
+            output_frames: 0,
             inner,
             pending: Vec::with_capacity(chunk * 2),
             output: vec![0.; chunk * 4],
@@ -63,11 +69,15 @@ impl StreamingResampler {
     /// Drops the filter history so the next utterance starts clean.
     pub(crate) fn reset(&mut self) {
         self.inner.reset();
+        self.delay = self.inner.output_delay();
+        self.input_frames = 0;
+        self.output_frames = 0;
         self.pending.clear();
     }
 
     /// Converts everything that completes a chunk and keeps the remainder.
     pub(crate) fn push(&mut self, input: &[f32]) -> Result<Vec<f32>> {
+        self.input_frames += input.len() as u64;
         self.pending.extend_from_slice(input);
         let mut converted = Vec::new();
         loop {
@@ -75,14 +85,13 @@ impl StreamingResampler {
             if self.pending.len() < want {
                 break;
             }
-            let (consumed, produced) = self.step(want)?;
-            converted.extend_from_slice(&self.output[..produced]);
-            self.pending.drain(..consumed);
+            self.step(want, &mut converted)?;
         }
+        self.output_frames += converted.len() as u64;
         Ok(converted)
     }
 
-    fn step(&mut self, want: usize) -> Result<(usize, usize)> {
+    fn step(&mut self, want: usize, converted: &mut Vec<f32>) -> Result<()> {
         let frames = self.inner.output_frames_max();
         if self.output.len() < frames {
             self.output.resize(frames, 0.);
@@ -91,31 +100,29 @@ impl StreamingResampler {
             InterleavedSlice::new(&self.pending[..want], 1, want).map_err(convert_error)?;
         let mut sink = InterleavedSlice::new_mut(&mut self.output[..frames], 1, frames)
             .map_err(convert_error)?;
-        self.inner
+        let (consumed, produced) = self
+            .inner
             .process_into_buffer(&source, &mut sink, None)
-            .map_err(convert_error)
+            .map_err(convert_error)?;
+        let skip = self.delay.min(produced);
+        self.delay -= skip;
+        converted.extend_from_slice(&self.output[skip..produced]);
+        self.pending.drain(..consumed);
+        Ok(())
     }
 
     /// Flushes the filter tail so the end of an utterance is not clipped.
     pub(crate) fn finish(&mut self) -> Result<Vec<f32>> {
-        if self.pending.is_empty() {
-            self.reset();
-            return Ok(Vec::new());
+        let total =
+            (u128::from(self.input_frames) * u128::from(self.to)).div_ceil(u128::from(self.from));
+        let remaining = usize::try_from(total.saturating_sub(u128::from(self.output_frames)))?;
+        let mut tail = Vec::new();
+        while tail.len() < remaining {
+            let want = self.inner.input_frames_next();
+            self.pending.resize(want, 0.);
+            self.step(want, &mut tail)?;
         }
-        let remainder = self.pending.len();
-        let want = self.inner.input_frames_next();
-        if !remainder.is_multiple_of(want) {
-            let pad = want - remainder % want;
-            self.pending.resize(remainder + pad, 0.);
-        }
-        let mut tail = self.push(&[])?;
-        let expected = ((remainder as f64) * f64::from(self.to) / f64::from(self.from)).ceil();
-        let expected = expected as usize;
-        if self.inner.output_delay() > 0 && tail.len() < expected {
-            let flush = vec![0.; want];
-            tail.extend(self.push(&flush)?);
-        }
-        tail.truncate(expected);
+        tail.truncate(remaining);
         self.reset();
         Ok(tail)
     }
@@ -133,6 +140,24 @@ mod tests {
                 phase.sin() as f32 * 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn the_last_samples_survive_aligned_and_partial_chunks() {
+        let mut filter = StreamingResampler::new(WIRE_RATE, 48_000).unwrap();
+        for n in [480, 517, 1] {
+            let mut input = vec![0.; n];
+            input[n.saturating_sub(40)..].fill(0.5);
+            let mut output = filter.push(&input).unwrap();
+            output.extend(filter.finish().unwrap());
+            assert_eq!(output.len(), n * 2);
+            assert!(
+                output[output.len().saturating_sub(80)..]
+                    .iter()
+                    .any(|v| v.abs() > 0.1)
+            );
+            assert_eq!(filter.finish().unwrap(), [] as [f32; 0]);
+        }
     }
 
     #[test]

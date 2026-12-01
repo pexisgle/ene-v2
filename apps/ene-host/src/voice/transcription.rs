@@ -102,7 +102,7 @@ async fn raw_stt(
     if let Some(secret) = secret {
         request = request.bearer_auth(secret);
     }
-    let mut response = tokio::select! {
+    let response = tokio::select! {
         () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
         result = request.timeout(Duration::from_secs(60)).send() => {
             result.map_err(reqwest::Error::without_url).context("the transcription endpoint is unreachable")?
@@ -113,19 +113,8 @@ async fn raw_stt(
         status.is_success(),
         "the transcription endpoint rejected the audio: {status}"
     );
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("the transcript was cut short")?
-    {
-        ensure!(
-            body.len() + chunk.len() <= MAX_TEXT_BYTES,
-            "the transcript reply exceeds limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    let text = String::from_utf8(body).context("the transcript is not UTF-8")?;
+    let body = crate::model::bounded_body(response, MAX_TEXT_BYTES).await?;
+    let text = std::str::from_utf8(&body).context("the transcript is not UTF-8")?;
     Ok(text.trim().to_owned())
 }
 

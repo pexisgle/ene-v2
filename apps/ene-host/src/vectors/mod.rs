@@ -2,25 +2,26 @@
 //! persisted beside the memories they describe, and the ranking explicit search
 //! and dialogue recall fuse with their lexical hits.
 mod backfill;
+pub(crate) use backfill::backfill_once;
 
 use crate::{
+    memory::MemoryRow,
     model::{Model, truncate},
     store,
 };
 use anyhow::{Result, ensure};
 use ene_core::mind::{recall_rank, recall_score};
 use ene_rpc::Memory;
-use sqlx::{FromRow, SqlitePool};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use sqlx::SqlitePool;
+use std::{collections::HashMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// The text preprocessing generation in a space id. It is bumped whenever the
 /// words handed to the model change, so older vectors never get compared.
 const PREP: &str = "text-v1";
 
-/// Vectors one call embeds to fill a cold cache, and the most the cache keeps.
+/// Maximum missing vectors computed during one search.
 const EMBED_PER_CALL: usize = 32;
-const CACHE_LIMIT: usize = 8192;
 
 /// The most semantic hits one fused ranking takes from the index.
 const SEMANTIC_HITS: usize = 64;
@@ -35,14 +36,9 @@ const MAX_DIMENSIONS: usize = 8192;
 /// hits stand alone.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 
-type Cache = HashMap<(String, String, i64), Arc<[f64]>>;
-
-#[derive(Clone, Default)]
-pub(crate) struct Vectors(Arc<parking_lot::Mutex<Cache>>);
-
 /// Where a vector belongs: the fingerprint of the configuration that produced
 /// it and the width of its space.
-pub(crate) struct Space {
+struct Space {
     id: String,
     dimensions: usize,
 }
@@ -81,38 +77,9 @@ impl Space {
     }
 }
 
-/// One stored memory the index may embed and rank.
-#[derive(Clone, FromRow)]
-struct Row {
-    id: String,
-    revision: i64,
-    text: String,
-    importance: u8,
-    last_used: i64,
-    companion_id: String,
-    shared: bool,
-    provenance: String,
-    superseded_by: Option<String>,
-}
-
-impl From<Row> for Memory {
-    fn from(row: Row) -> Self {
-        Self {
-            id: row.id,
-            revision: row.revision,
-            text: row.text,
-            importance: row.importance.into(),
-            companion_id: row.companion_id,
-            shared: row.shared,
-            provenance: row.provenance,
-            superseded_by: row.superseded_by.unwrap_or_default(),
-            ..Default::default()
-        }
-    }
-}
-
 /// The embedding space and query vector of `question`.
 async fn embedding_of(
+    db: &SqlitePool,
     model: &Model,
     question: &str,
     cancel: &CancellationToken,
@@ -125,307 +92,247 @@ async fn embedding_of(
         .filter(|vector| !vector.is_empty() && vector.len() <= MAX_DIMENSIONS)
         .ok_or_else(|| anyhow::anyhow!("invalid query embedding"))?;
     let space = Space::of(model, query.len())?;
+    if model.selection.dimensions == 0 {
+        record_dimensions(db, model, space.dimensions).await?;
+    }
     Ok((space, query))
 }
 
-/// What one semantic comparison scores: the query vector, the space it was
-/// embedded in, and the candidate rows to score it against.
-struct Comparison<'a> {
-    space: &'a Space,
-    query: &'a [f64],
-    rows: &'a [Row],
+async fn record_dimensions(db: &SqlitePool, model: &Model, dimensions: usize) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO embedding_dimensions(config,dimensions) VALUES(?,?)
+                 ON CONFLICT(config) DO UPDATE SET dimensions=excluded.dimensions
+                 WHERE dimensions<>excluded.dimensions",
+    )
+    .bind(Space::of(model, 0)?.id)
+    .bind(i64::try_from(dimensions)?)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
-impl Vectors {
-    pub(crate) fn evict(&self, id: &str) {
-        self.0.lock().retain(|(_, key, _), _| key != id);
-    }
-
-    /// The memories `companion` may recall, newest first.
-    async fn candidates(
-        db: &SqlitePool,
-        companion: &str,
-        minimum: u8,
-        include_superseded: bool,
-    ) -> Result<Vec<Row>> {
-        Ok(sqlx::query_as::<_, Row>(
+/// The memories `companion` may recall, newest first.
+async fn candidates(
+    db: &SqlitePool,
+    companion: &str,
+    minimum: u8,
+    include_superseded: bool,
+    missing_space: Option<&str>,
+    limit: i64,
+) -> Result<Vec<MemoryRow>> {
+    Ok(sqlx::query_as::<_, MemoryRow>(
             "SELECT id,revision,text,importance,last_used,companion_id,shared,provenance,superseded_by
              FROM memories WHERE (companion_id=? OR shared=1) AND importance>=? AND (superseded_by IS NULL OR ?)
+             AND NOT EXISTS (SELECT 1 FROM memory_embeddings e
+                 WHERE e.space=? AND e.memory_id=memories.id AND e.revision=memories.revision)
              ORDER BY max(last_used,updated_at) DESC,id LIMIT ?",
         )
         .bind(companion)
         .bind(minimum)
         .bind(include_superseded)
-        .bind(CANDIDATES)
+        .bind(missing_space)
+        .bind(limit)
         .fetch_all(db)
         .await?)
-    }
+}
 
-    /// Cosine similarity of `query` against `rows`, closest first. Vectors
-    /// missing from the cache are embedded and persisted, so a memory revision
-    /// costs at most one embedding.
-    async fn similarities(
-        &self,
-        db: &SqlitePool,
-        model: &Model,
-        comparison: Comparison<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<(usize, f64)>> {
-        let Comparison { space, query, rows } = comparison;
-        let keys: Vec<_> = rows
+/// Cosine similarity of `query` against `rows`, closest first. Vectors
+/// missing from storage are embedded up to the per-search limit.
+async fn similarities(
+    db: &SqlitePool,
+    model: &Model,
+    space: &Space,
+    query: &[f64],
+    rows: &[MemoryRow],
+    cancel: &CancellationToken,
+) -> Result<Vec<(usize, f64)>> {
+    let keys: Vec<_> = rows.iter().map(|row| (&row.id, row.revision)).collect();
+    let indexed = sqlx::query_as::<_, (i64, Option<Vec<u8>>)>(
+        "SELECT j.key, e.vector FROM json_each(?) j
+             LEFT JOIN memory_embeddings e ON e.space=? AND e.memory_id=json_extract(j.value,'$[0]')
+                 AND e.revision=json_extract(j.value,'$[1]')",
+    )
+    .bind(serde_json::to_string(&keys)?)
+    .bind(&space.id)
+    .fetch_all(db)
+    .await?;
+    let mut semantic = Vec::new();
+    let mut missing = Vec::new();
+    for (index, blob) in indexed {
+        let index = usize::try_from(index)?;
+        if let Some(vector) = blob.and_then(|bytes| decode_vector(&bytes, space.dimensions)) {
+            semantic.push((index, cosine(query, &vector)));
+        } else if missing.len() < EMBED_PER_CALL {
+            missing.push((index, &rows[index]));
+        }
+    }
+    if !missing.is_empty() {
+        let input = missing
             .iter()
-            .map(|row| (space.id.clone(), row.id.clone(), row.revision))
+            .map(|(_, row)| truncate(&row.text, 1500).to_owned())
             .collect();
-        // Hydrate the in-memory cache from the persisted vectors of this space.
-        let persisted = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
-            "SELECT memory_id, revision, vector FROM memory_embeddings WHERE space=?",
-        )
-        .bind(&space.id)
-        .fetch_all(db)
-        .await?;
-        {
-            let mut cache = self.0.lock();
-            for (memory_id, revision, blob) in persisted {
-                let key = (space.id.clone(), memory_id, revision);
-                if !cache.contains_key(&key)
-                    && let Some(vector) = decode_vector(&blob, space.dimensions)
-                {
-                    if cache.len() >= CACHE_LIMIT {
-                        cache.clear();
-                    }
-                    cache.insert(key, vector.into());
-                }
-            }
-        }
-        let miss = {
-            let cache = self.0.lock();
-            keys.iter()
-                .enumerate()
-                .filter(|(_, key)| !cache.contains_key(*key))
-                .map(|(index, _)| index)
-                .take(EMBED_PER_CALL)
-                .collect::<Vec<_>>()
-        };
-        if !miss.is_empty() {
-            let input = miss
-                .iter()
-                .map(|&index| truncate(&rows[index].text, 1500).to_owned())
-                .collect::<Vec<_>>();
-            let vectors = model.embed(input, cancel).await?;
-            ensure!(vectors.len() == miss.len(), "embedding batch size changed");
-            let pairs = miss
-                .into_iter()
-                .zip(vectors)
-                .map(|(index, vector)| (rows[index].clone(), vector))
-                .collect::<Vec<_>>();
-            self.persist(db, space, &pairs).await?;
-        }
-        let mut semantic = {
-            let cache = self.0.lock();
-            keys.iter()
-                .enumerate()
-                .filter_map(|(index, key)| {
-                    cache.get(key).map(|vector| (index, cosine(query, vector)))
-                })
-                .filter(|(_, score)| score.is_finite())
-                .collect::<Vec<_>>()
-        };
-        semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        Ok(semantic)
-    }
-
-    /// Writes `vectors` for `space` and fills the cache with them. A vector of
-    /// the wrong width or with a non-finite value is dropped rather than
-    /// persisted, so one bad answer cannot poison the space.
-    async fn persist(
-        &self,
-        db: &SqlitePool,
-        space: &Space,
-        vectors: &[(Row, Vec<f64>)],
-    ) -> Result<usize> {
-        let mut encoded = Vec::new();
-        {
-            let mut cache = self.0.lock();
-            if cache.len() >= CACHE_LIMIT {
-                cache.clear();
-            }
-            for (row, vector) in vectors {
-                if vector.len() != space.dimensions || !vector.iter().all(|value| value.is_finite())
-                {
-                    continue;
-                }
-                cache.insert(
-                    (space.id.clone(), row.id.clone(), row.revision),
-                    vector.as_slice().into(),
-                );
-                encoded.push((row.id.clone(), row.revision, encode_vector(vector)));
-            }
-        }
-        if encoded.is_empty() {
-            return Ok(0);
-        }
+        let vectors = model.embed(input, cancel).await?;
+        ensure!(
+            vectors.len() == missing.len(),
+            "embedding batch size changed"
+        );
         let mut tx = db.begin().await?;
-        for (memory_id, revision, blob) in &encoded {
-            sqlx::query(
-                "INSERT INTO memory_embeddings(space,memory_id,revision,vector,updated_at)
-                 VALUES(?,?,?,?,unixepoch())
-                 ON CONFLICT(space,memory_id,revision)
-                 DO UPDATE SET vector=excluded.vector,updated_at=excluded.updated_at",
-            )
-            .bind(&space.id)
-            .bind(memory_id)
-            .bind(revision)
-            .bind(blob.as_slice())
-            .execute(&mut *tx)
-            .await?;
+        for ((index, row), vector) in missing.into_iter().zip(vectors) {
+            if persist(&mut tx, space, row, &vector).await? {
+                semantic.push((index, cosine(query, &vector)));
+            }
         }
         tx.commit().await?;
-        Ok(encoded.len())
     }
+    semantic.retain(|(_, score)| score.is_finite());
+    semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    Ok(semantic)
+}
 
-    /// Recalls memories for a dialogue turn: pinned facts first, then the
-    /// lexical and semantic hits fused by [`recall_rank`].
-    pub(crate) async fn recall(
-        &self,
-        db: &SqlitePool,
-        model: &Model,
-        parameters: Recall<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Memory>> {
-        let Recall {
-            companion,
-            question,
-            memories,
-        } = parameters;
-        let (space, query) = embedding_of(model, question, cancel).await?;
-        let rows = Self::candidates(db, companion, 2, false).await?;
-        let semantic = self
-            .similarities(
-                db,
-                model,
-                Comparison {
-                    space: &space,
-                    query: &query,
-                    rows: &rows,
-                },
-                cancel,
-            )
-            .await?;
-        let lexical: Vec<_> = memories.iter().map(|memory| &memory.id).collect();
-        let semantic: Vec<_> = semantic
-            .iter()
-            .take(SEMANTIC_HITS)
-            .map(|(index, _)| &rows[*index].id)
-            .collect();
-        let ranks: HashMap<_, _> = recall_rank([lexical, semantic])
-            .into_iter()
-            .map(|(key, rank)| (key.clone(), rank))
-            .collect();
-        let now = crate::actor::now();
-        let mut candidates: Vec<_> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let relevance = *ranks.get(&row.id)?;
-                let score = recall_score(relevance, row.importance, row.last_used, now);
-                Some((Memory::from(row), score))
-            })
-            .collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
-        let mut output: Vec<_> = memories
-            .iter()
-            .take_while(|memory| memory.importance == 10)
-            .cloned()
-            .collect();
-        for (memory, _) in candidates {
-            if output.len() >= 12 {
-                break;
-            }
-            if !output.iter().any(|saved| saved.id == memory.id) {
-                output.push(memory);
-            }
-        }
-        Ok(output)
+/// A late embedding must never recreate data for an erased or edited memory.
+async fn persist(
+    db: &mut sqlx::SqliteConnection,
+    space: &Space,
+    row: &MemoryRow,
+    vector: &[f64],
+) -> Result<bool> {
+    if vector.len() != space.dimensions || !vector.iter().all(|value| (*value as f32).is_finite()) {
+        return Ok(false);
     }
+    Ok(sqlx::query(
+        "INSERT INTO memory_embeddings(space,memory_id,revision,vector,updated_at)
+             SELECT ?,id,revision,?,unixepoch() FROM memories WHERE id=? AND revision=?
+             ON CONFLICT(space,memory_id,revision)
+             DO UPDATE SET vector=excluded.vector,updated_at=excluded.updated_at",
+    )
+    .bind(&space.id)
+    .bind(encode_vector(vector))
+    .bind(&row.id)
+    .bind(row.revision)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
 
-    /// Fuses the lexical hits of an explicit search with the vector ranking of
-    /// the same query. Any failure on the vector side - no answer in time, a
-    /// provider error, a changed width - leaves the lexical result untouched,
-    /// so an unconfigured or failing provider only loses the semantic half.
-    pub(crate) async fn search_hybrid(
-        &self,
-        db: &SqlitePool,
-        model: &Model,
-        parameters: Hybrid<'_>,
-        cancel: &CancellationToken,
-    ) -> Vec<Memory> {
-        let Hybrid {
-            companion,
-            question,
-            lexical,
-            limit,
-        } = parameters;
-        let vector = async {
-            let (space, query) = embedding_of(model, question, cancel).await?;
-            let rows = Self::candidates(db, companion, 0, true).await?;
-            let ranked = self
-                .similarities(
-                    db,
-                    model,
-                    Comparison {
-                        space: &space,
-                        query: &query,
-                        rows: &rows,
-                    },
-                    cancel,
-                )
-                .await?;
-            Ok::<_, anyhow::Error>((rows, ranked))
-        };
-        let (rows, ranked) = match tokio::time::timeout(SEARCH_TIMEOUT, vector).await {
-            Ok(Ok(vector)) => vector,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "vector search unavailable; keeping lexical hits");
-                return lexical.into_iter().map(|(memory, _)| memory).collect();
-            }
-            Err(_) => {
-                tracing::debug!("vector search timed out; keeping lexical hits");
-                return lexical.into_iter().map(|(memory, _)| memory).collect();
-            }
-        };
-        let lexical_ids: Vec<&String> = lexical.iter().map(|(memory, _)| &memory.id).collect();
-        let ranked = ranked.into_iter().take(SEMANTIC_HITS).collect::<Vec<_>>();
-        let semantic_ids: Vec<&String> = ranked.iter().map(|(index, _)| &rows[*index].id).collect();
-        let ranks: HashMap<String, f64> = recall_rank([lexical_ids, semantic_ids])
-            .into_iter()
-            .map(|(id, rank)| (id.to_owned(), rank))
-            .collect();
-        let mut found: HashMap<String, (Memory, i64)> = lexical
-            .into_iter()
-            .map(|(memory, last_used)| (memory.id.clone(), (memory, last_used)))
-            .collect();
-        for (index, _) in &ranked {
-            let row = &rows[*index];
-            found
-                .entry(row.id.clone())
-                .or_insert_with(|| (Memory::from(row.clone()), row.last_used));
+/// Recalls memories for a dialogue turn: pinned facts first, then the
+/// lexical and semantic hits fused by [`recall_rank`].
+pub(crate) async fn recall(
+    db: &SqlitePool,
+    model: &Model,
+    parameters: Recall<'_>,
+    cancel: &CancellationToken,
+) -> Result<Vec<Memory>> {
+    let Recall {
+        companion,
+        question,
+        memories,
+    } = parameters;
+    let (space, query) = embedding_of(db, model, question, cancel).await?;
+    let rows = candidates(db, companion, 2, false, None, CANDIDATES).await?;
+    let semantic = similarities(db, model, &space, &query, &rows, cancel).await?;
+    let lexical: Vec<_> = memories.iter().map(|memory| &memory.id).collect();
+    let semantic: Vec<_> = semantic
+        .iter()
+        .take(SEMANTIC_HITS)
+        .map(|(index, _)| &rows[*index].id)
+        .collect();
+    let ranks: HashMap<_, _> = recall_rank([lexical, semantic])
+        .into_iter()
+        .map(|(key, rank)| (key.clone(), rank))
+        .collect();
+    let now = crate::actor::now();
+    let mut candidates: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let relevance = *ranks.get(&row.id)?;
+            let score = recall_score(relevance, row.importance, row.last_used, now);
+            Some((Memory::from(row), score))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+    let mut output: Vec<_> = memories
+        .iter()
+        .take_while(|memory| memory.importance == 10)
+        .cloned()
+        .collect();
+    for (memory, _) in candidates {
+        if output.len() >= 12 {
+            break;
         }
-        let now = crate::actor::now();
-        let mut scored: Vec<(Memory, f64)> = found
-            .into_values()
-            .filter_map(|(memory, last_used)| {
-                let relevance = *ranks.get(&memory.id)?;
-                let importance = u8::try_from(memory.importance).unwrap_or(u8::MAX);
-                Some((memory, recall_score(relevance, importance, last_used, now)))
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| b.0.importance.cmp(&a.0.importance))
-                .then_with(|| a.0.id.cmp(&b.0.id))
-        });
-        scored.truncate(limit);
-        scored.into_iter().map(|(memory, _)| memory).collect()
+        if !output.iter().any(|saved| saved.id == memory.id) {
+            output.push(memory);
+        }
     }
+    Ok(output)
+}
+
+/// Fuses the lexical hits of an explicit search with the vector ranking of
+/// the same query. Any failure on the vector side - no answer in time, a
+/// provider error, a changed width - leaves the lexical result untouched,
+/// so an unconfigured or failing provider only loses the semantic half.
+pub(crate) async fn search_hybrid(
+    db: &SqlitePool,
+    model: &Model,
+    parameters: Hybrid<'_>,
+    cancel: &CancellationToken,
+) -> Vec<Memory> {
+    let Hybrid {
+        companion,
+        question,
+        lexical,
+        limit,
+    } = parameters;
+    let vector = async {
+        let (space, query) = embedding_of(db, model, question, cancel).await?;
+        let rows = candidates(db, companion, 0, true, None, CANDIDATES).await?;
+        let ranked = similarities(db, model, &space, &query, &rows, cancel).await?;
+        Ok::<_, anyhow::Error>((rows, ranked))
+    };
+    let (rows, ranked) = match tokio::time::timeout(SEARCH_TIMEOUT, vector).await {
+        Ok(Ok(vector)) => vector,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "vector search unavailable; keeping lexical hits");
+            return lexical.into_iter().map(|(memory, _)| memory).collect();
+        }
+        Err(_) => {
+            tracing::debug!("vector search timed out; keeping lexical hits");
+            return lexical.into_iter().map(|(memory, _)| memory).collect();
+        }
+    };
+    let lexical_ids: Vec<&String> = lexical.iter().map(|(memory, _)| &memory.id).collect();
+    let ranked = ranked.into_iter().take(SEMANTIC_HITS).collect::<Vec<_>>();
+    let semantic_ids: Vec<&String> = ranked.iter().map(|(index, _)| &rows[*index].id).collect();
+    let ranks: HashMap<String, f64> = recall_rank([lexical_ids, semantic_ids])
+        .into_iter()
+        .map(|(id, rank)| (id.to_owned(), rank))
+        .collect();
+    let mut found: HashMap<String, (Memory, i64)> = lexical
+        .into_iter()
+        .map(|(memory, last_used)| (memory.id.clone(), (memory, last_used)))
+        .collect();
+    for (index, _) in &ranked {
+        let row = &rows[*index];
+        found
+            .entry(row.id.clone())
+            .or_insert_with(|| (Memory::from(row.clone()), row.last_used));
+    }
+    let now = crate::actor::now();
+    let mut scored: Vec<(Memory, f64)> = found
+        .into_values()
+        .filter_map(|(memory, last_used)| {
+            let relevance = *ranks.get(&memory.id)?;
+            let importance = u8::try_from(memory.importance).unwrap_or(u8::MAX);
+            Some((memory, recall_score(relevance, importance, last_used, now)))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.0.importance.cmp(&a.0.importance))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    scored.truncate(limit);
+    scored.into_iter().map(|(memory, _)| memory).collect()
 }
 
 /// What one dialogue turn recalls.
@@ -602,21 +509,19 @@ mod tests {
         let model = embedding_model(&db, state.path(), &endpoint, 3).await?;
         remember(&db, "tea", "紅茶が好き").await?;
         remember(&db, "drinks", "温かい飲み物が好み").await?;
-        let vectors = Vectors::default();
         let lexical = vec![(memory("tea"), now())];
-        let hits = vectors
-            .search_hybrid(
-                &db,
-                &model,
-                Hybrid {
-                    companion: "ene",
-                    question: "紅茶",
-                    lexical,
-                    limit: 10,
-                },
-                &CancellationToken::new(),
-            )
-            .await;
+        let hits = search_hybrid(
+            &db,
+            &model,
+            Hybrid {
+                companion: "ene",
+                question: "紅茶",
+                lexical,
+                limit: 10,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(
             hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
             ["tea", "drinks"],
@@ -625,21 +530,73 @@ mod tests {
         // A provider that cannot answer leaves the lexical hits standing.
         let offline = embedding_model(&db, state.path(), "http://127.0.0.1:1", 0).await?;
         let lexical = vec![(memory("tea"), now())];
-        let hits = vectors
-            .search_hybrid(
-                &db,
-                &offline,
-                Hybrid {
-                    companion: "ene",
-                    question: "紅茶",
-                    lexical,
-                    limit: 10,
-                },
-                &CancellationToken::new(),
-            )
-            .await;
+        let hits = search_hybrid(
+            &db,
+            &offline,
+            Hybrid {
+                companion: "ene",
+                question: "紅茶",
+                lexical,
+                limit: 10,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "tea");
+        fixture.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_late_embedding_cannot_restore_an_erased_or_edited_revision() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = store::open(state.path()).await?;
+        remember(&db, "edited", "original").await?;
+        remember(&db, "erased", "original").await?;
+        let pending = candidates(&db, "ene", 2, false, None, 10).await?;
+        assert_eq!(pending.len(), 2);
+        sqlx::query("UPDATE memories SET revision=2, text='corrected' WHERE id='edited'")
+            .execute(&db)
+            .await?;
+        sqlx::query("DELETE FROM memories WHERE id='erased'")
+            .execute(&db)
+            .await?;
+        let mut tx = db.begin().await?;
+        let space = Space {
+            id: "test".into(),
+            dimensions: 1,
+        };
+        for row in pending {
+            assert!(!persist(&mut tx, &space, &row, &[1.0]).await?);
+        }
+        tx.commit().await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_embeddings")
+                .fetch_one(&db)
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backfill_reaches_memories_older_than_the_search_window() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = store::open(state.path()).await?;
+        let (endpoint, fixture) = embeddings().await?;
+        let model = embedding_model(&db, state.path(), &endpoint, 3).await?;
+        remember(&db, "oldest", "tea").await?;
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+            INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used)
+            SELECT 'new-'||i,'ene',0,1,'tea',6,'test',unixepoch()+10,unixepoch()+10 FROM n")
+            .bind(CANDIDATES).execute(&db).await?;
+        sqlx::query("INSERT INTO memory_embeddings SELECT ?,id,revision,zeroblob(12),unixepoch() FROM memories WHERE id<>'oldest'")
+            .bind(Space::of(&model, 3)?.id).execute(&db).await?;
+        assert_eq!(
+            backfill_once(&db, &model, "ene", &CancellationToken::new()).await?,
+            1
+        );
         fixture.abort();
         Ok(())
     }
@@ -649,14 +606,24 @@ mod tests {
         let state = tempfile::tempdir()?;
         let db = store::open(state.path()).await?;
         let (endpoint, fixture) = embeddings().await?;
-        let model = embedding_model(&db, state.path(), &endpoint, 3).await?;
+        let model = embedding_model(&db, state.path(), &endpoint, 0).await?;
         remember(&db, "tea", "紅茶が好き").await?;
         remember(&db, "drinks", "温かい飲み物が好み").await?;
-        let vectors = Vectors::default();
         let cancel = CancellationToken::new();
-        assert_eq!(vectors.backfill_once(&db, &model, "ene", &cancel).await?, 2);
+        assert_eq!(backfill_once(&db, &model, "ene", &cancel).await?, 2);
+        // A pre-upgrade index has vectors but no remembered default width.
+        sqlx::query("DELETE FROM embedding_dimensions")
+            .execute(&db)
+            .await?;
         assert_eq!(
-            vectors.backfill_once(&db, &model, "ene", &cancel).await?,
+            backfill_once(&db, &model, "ene", &cancel).await?,
+            1,
+            "one observation of the default width reuses the rest of the old index"
+        );
+        fixture.abort();
+        assert!(fixture.await.is_err());
+        assert_eq!(
+            backfill_once(&db, &model, "ene", &cancel).await?,
             0,
             "a second cycle has nothing left to embed"
         );
@@ -664,7 +631,6 @@ mod tests {
             .fetch_one(&db)
             .await?;
         assert_eq!(stored, 2);
-        fixture.abort();
         Ok(())
     }
 }

@@ -272,12 +272,10 @@ impl Channel {
             };
         }
         if matches!(self.target, Target::Bone(..) | Target::Gaze) {
-            return Vec4::from_array(
-                Quat::from_vec4(start)
-                    .normalize()
-                    .slerp(Quat::from_vec4(end).normalize(), t)
-                    .to_array(),
-            );
+            return Quat::from_vec4(start)
+                .normalize()
+                .slerp(Quat::from_vec4(end).normalize(), t)
+                .into();
         }
         start.lerp(end, t)
     }

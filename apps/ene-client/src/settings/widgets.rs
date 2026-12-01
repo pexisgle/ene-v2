@@ -176,39 +176,6 @@ where
         .into_any_element()
 }
 
-/// A masked field with the eye toggle the design system pairs it with.
-///
-/// The button swaps between [`Icon::Eye`] and [`Icon::EyeOff`], so the state is
-/// readable without relying on the dots alone.
-pub(super) fn secret_field(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    control: AnyElement,
-    revealed: bool,
-    theme: &Theme,
-    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let eye = if revealed { Icon::EyeOff } else { Icon::Eye };
-    labeled_field(
-        label,
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .child(div().flex_1().min_w_0().child(control))
-            .child(circle_icon_button(
-                id,
-                CircleButtonStyle::new(eye, 28., 14.),
-                theme,
-                on_toggle,
-            )),
-        theme,
-    )
-}
-
 /// The inset strip that opens under a card header without adding a second
 /// bordered box.
 pub(super) fn inset_section(theme: &Theme) -> gpui::Div {

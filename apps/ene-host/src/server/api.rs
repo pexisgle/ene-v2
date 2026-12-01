@@ -497,8 +497,7 @@ mod tests {
         assert!(!interim.due(76_800, 0, start + Duration::from_secs(30)));
     }
 
-    #[tokio::test]
-    async fn authenticated_h2c_clients_receive_an_initial_snapshot() -> Result<()> {
+    async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
         let state = tempfile::tempdir()?;
         std::fs::create_dir(state.path().join("conversations"))?;
         let (host, actor) = Actor::start(state.path().to_owned()).await?;
@@ -520,6 +519,19 @@ mod tests {
                 .await
             }
         });
+        Ok((endpoint, async move {
+            host.shutdown.cancel();
+            shutdown.cancel();
+            server.await??;
+            actor.await?;
+            drop(state);
+            Ok(())
+        }))
+    }
+
+    #[tokio::test]
+    async fn authenticated_h2c_clients_receive_an_initial_snapshot() -> Result<()> {
+        let (endpoint, shutdown) = test_server().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let client = w::HostServiceClient::new(http, config);
         let mut stream = client.subscribe(w::SubscribeRequest::default()).await?;
@@ -537,36 +549,13 @@ mod tests {
             .expect_err("a wrong token must be rejected");
         assert_eq!(error.code, connectrpc::ErrorCode::Unauthenticated);
         drop(stream);
-        host.shutdown.cancel();
-        shutdown.cancel();
-        server.await??;
-        actor.await?;
+        shutdown.await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn switching_active_device_delivers_audio_stop_to_previous_subscriber() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        std::fs::create_dir(state.path().join("conversations"))?;
-        let (host, actor) = Actor::start(state.path().to_owned()).await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}/rpc", listener.local_addr()?);
-        let shutdown = CancellationToken::new();
-        let server = tokio::spawn({
-            let shutdown = shutdown.clone();
-            let host = host.clone();
-            async move {
-                axum::serve(
-                    listener,
-                    router(
-                        host,
-                        auth::Guard::with_allowed_hosts("test-token".into(), ""),
-                    ),
-                )
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
-            }
-        });
+        let (endpoint, shutdown) = test_server().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let clients = w::ClientServiceClient::new(http.clone(), config.clone());
         let voice = w::VoiceServiceClient::new(http, config);
@@ -631,10 +620,7 @@ mod tests {
         assert_eq!(received.companion_id, "ene");
         assert_eq!(received.generation, active_a.generation);
         drop(output_a);
-        host.shutdown.cancel();
-        shutdown.cancel();
-        server.await??;
-        actor.await?;
+        shutdown.await?;
         Ok(())
     }
 }

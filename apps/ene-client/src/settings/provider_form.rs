@@ -150,6 +150,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when(is_mcp(Some(settings.provider)), |this| {
             this.child(mcp_scope(settings, &theme, cx))
         })
+        .when_some(settings.form_error, gpui::ParentElement::child)
         .child(forms::footer(Form::Provider, cx))
         .into_any_element()
 }
@@ -328,11 +329,8 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                         .icon(Icon::Refresh)
                         .enabled(has_connection),
                     cx,
-                    {
-                        let id = id.clone();
-                        move |window, _, cx| {
-                            window.apply_settings(Action::McpTools(id.clone()), cx);
-                        }
+                    move |window, _, cx| {
+                        window.apply_settings(Action::McpTools(id.clone()), cx);
                     },
                 ))
                 .child(

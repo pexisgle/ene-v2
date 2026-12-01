@@ -4,7 +4,6 @@ use super::{Tuning, options::Options};
 use crate::model::Model;
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ene_rpc::ProviderKind;
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -104,7 +103,7 @@ async fn openai_speech(
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u32)> {
     let options = Options::parse(&model.connection)?;
-    let sakura = is_sakura(model) || options.is_sakura_voicevox();
+    let sakura = crate::model::is_sakura(&model.connection) || options.is_sakura_voicevox();
     let fallback = if sakura { "normal" } else { "alloy" };
     let voice = if voice.trim().is_empty() {
         fallback
@@ -137,17 +136,6 @@ async fn openai_speech(
     } else {
         Ok((response.audio, super::WIRE_RATE))
     }
-}
-
-/// A Sakura AI Engine connection, by adapter or by endpoint.
-fn is_sakura(model: &Model) -> bool {
-    model.connection.kind == ProviderKind::OpenaiCompatible
-        && (model.connection.adapter == "sakura"
-            || model
-                .connection
-                .endpoint
-                .to_ascii_lowercase()
-                .contains("api.ai.sakura.ad.jp"))
 }
 
 #[cfg(test)]

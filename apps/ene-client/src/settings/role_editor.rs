@@ -197,22 +197,6 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
         .fields
         .first()
         .map_or_else(String::new, |(_, field)| field.text(cx));
-    let query = settings.picker_query(cx);
-    let key = "role-model";
-    let spec = PickerSpec {
-        id: key.to_owned(),
-        selected: &selected,
-        placeholder: "モデルを選択",
-        empty_label: "モデルがありません",
-        choices: &choices,
-        query: &query,
-        open: settings.picker_open(key),
-        enabled: true,
-    };
-    let toggle = widgets::deferred(cx, move |window, gpui, cx| {
-        window.editor().toggle_picker(key, gpui, cx);
-        cx.notify();
-    });
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
         let editor = window.editor();
         editor.set_field_value(0, value.clone(), gpui, cx);
@@ -221,12 +205,17 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
         if editor.role == Role::Embedding && width > 0 {
             editor.set_field_value(1, dimensions_text(width), gpui, cx);
         }
-        window.editor().close_picker();
         cx.notify();
     });
     block = block.child(widgets::labeled_field(
         "取得済みの候補から選択",
-        dropdown::picker(&spec, Some(settings.picker_state()), theme, toggle, select),
+        Picker {
+            id: "role-model",
+            placeholder: "モデルを選択",
+            selected,
+            choices,
+            on_select: select,
+        },
         theme,
     ));
     block.into_any_element()

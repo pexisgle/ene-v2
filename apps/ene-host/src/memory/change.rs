@@ -61,7 +61,6 @@ pub(super) async fn apply(
         }
         value = change(&mut tx, operation, previous.into(), &value).await?;
     }
-    let memory_id = value.id.clone();
     let result = if operation == Operation::Erase {
         sqlx::query("INSERT INTO receipts(key,erased) VALUES(?,1)")
             .bind(&key.request_key)
@@ -78,7 +77,6 @@ pub(super) async fn apply(
         applied
     };
     tx.commit().await?;
-    actor.models.vectors.evict(&memory_id);
     if operation == Operation::Erase {
         checkpoint(&actor.db).await?;
     }

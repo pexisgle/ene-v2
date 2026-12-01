@@ -3,10 +3,7 @@
 //! New characters get starter templates (`ene`, `しずか`, `カイ`) and can be
 //! previewed through `HostService::Preview` before they are saved.
 
-use super::{
-    dropdown::{self, Choice, PickerSpec},
-    *,
-};
+use super::*;
 use crate::ui::widgets::ButtonStyle;
 
 /// Field labels for the character editor, in field-index order.
@@ -207,35 +204,28 @@ pub(super) fn voice_field(
     };
     let choices: Vec<Choice> = settings.speaker_choices();
     let selected = input.text(cx);
-    let query = settings.picker_query(cx);
-    let key = "character-voice";
-    let open = settings.picker_open(key);
-    let spec = PickerSpec {
-        id: key.to_owned(),
-        selected: &selected,
+    let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
+        window
+            .editor()
+            .set_field_value(index, value.clone(), gpui, cx);
+        cx.notify();
+    });
+    let empty = choices.is_empty();
+    let picker = Picker {
+        id: if inherit {
+            "companion-voice"
+        } else {
+            "character-voice"
+        },
         placeholder: if inherit {
             "キャラクター設定を使用"
         } else {
             "接続の既定を使用"
         },
-        empty_label: "有効な音声接続から話者を取得できませんでした",
-        choices: &choices,
-        query: &query,
-        open,
-        enabled: true,
+        selected,
+        choices,
+        on_select: select,
     };
-    let toggle = widgets::deferred(cx, move |window, gpui, cx| {
-        window.editor().toggle_picker(key, gpui, cx);
-        cx.notify();
-    });
-    let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
-        window
-            .editor()
-            .set_field_value(index, value.clone(), gpui, cx);
-        window.editor().close_picker();
-        cx.notify();
-    });
-    let picker = dropdown::picker(&spec, Some(settings.picker_state()), &theme, toggle, select);
     div()
         .w_full()
         .flex()
@@ -263,10 +253,8 @@ pub(super) fn voice_field(
                     |window, _, cx| window.request_speakers(cx),
                 )),
         )
-        .when(!choices.is_empty(), |this| this.child(picker))
-        .when(inherit || choices.is_empty(), |this| {
-            this.child(input.render())
-        })
+        .when(!empty, |this| this.child(picker))
+        .when(inherit || empty, |this| this.child(input.render()))
         .into_any_element()
 }
 

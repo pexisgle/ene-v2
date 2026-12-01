@@ -4,89 +4,84 @@
 //! a delay. This cycle embeds what nobody asked for yet, bounded per call so
 //! the provider is never saturated by one companion's backlog.
 
-use super::{MAX_DIMENSIONS, Row, Space, Vectors};
+use super::{MAX_DIMENSIONS, Space, candidates, embedding_of, persist, record_dimensions};
 use crate::model::{Model, truncate};
 use anyhow::{Result, ensure};
 use sqlx::SqlitePool;
-use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 /// Memories one background cycle embeds, in batches of this size.
-const BACKFILL_PER_CYCLE: usize = 256;
+const BACKFILL_PER_CYCLE: i64 = 256;
 const BACKFILL_BATCH: usize = 16;
 
-impl Vectors {
-    /// Embeds the memories of this space that have no vector yet, at most
-    /// [`BACKFILL_PER_CYCLE`] per call, and reports how many were stored.
-    pub(crate) async fn backfill_once(
-        &self,
-        db: &SqlitePool,
-        model: &Model,
-        companion: &str,
-        cancel: &CancellationToken,
-    ) -> Result<usize> {
-        let rows = Self::candidates(db, companion, 2, false).await?;
-        let Some(first) = rows.first() else {
+/// Embeds the memories of this space that have no vector yet, at most
+/// [`BACKFILL_PER_CYCLE`] per call, and reports how many were stored.
+pub(crate) async fn backfill_once(
+    db: &SqlitePool,
+    model: &Model,
+    companion: &str,
+    cancel: &CancellationToken,
+) -> Result<usize> {
+    let pinned = model.selection.dimensions as usize;
+    let mut stored = 0;
+    let mut space = if pinned != 0 {
+        Space::of(model, pinned)?
+    } else if let Some(width) =
+        sqlx::query_scalar::<_, u32>("SELECT dimensions FROM embedding_dimensions WHERE config=?")
+            .bind(Space::of(model, 0)?.id)
+            .fetch_optional(db)
+            .await?
+    {
+        Space::of(model, width as usize)?
+    } else {
+        // A pre-upgrade index can contain pinned widths that differ from the provider default.
+        // Learn that default once, then exclude every existing vector in that space.
+        let Some(first) = candidates(db, companion, 2, false, None, 1).await?.pop() else {
             return Ok(0);
         };
-        // A width the connection pins needs no probe. Otherwise the model's
-        // actual answer decides it, and that vector is kept rather than asked
-        // for twice.
-        let pinned = usize::try_from(model.selection.dimensions).unwrap_or(0);
-        let probe = if pinned == 0 {
-            let mut probe = model
-                .embed(vec![truncate(&first.text, 1500).to_owned()], cancel)
-                .await?;
-            probe.pop()
-        } else {
-            None
-        };
-        let dimensions = probe.as_ref().map_or(pinned, Vec::len).min(MAX_DIMENSIONS);
-        if dimensions == 0 {
-            return Ok(0);
+        let (space, vector) = embedding_of(db, model, &first.text, cancel).await?;
+        let mut conn = db.acquire().await?;
+        stored = usize::from(persist(&mut conn, &space, &first, &vector).await?);
+        space
+    };
+    let rows = candidates(
+        db,
+        companion,
+        2,
+        false,
+        Some(&space.id),
+        BACKFILL_PER_CYCLE - i64::try_from(stored)?,
+    )
+    .await?;
+    for batch in rows.chunks(BACKFILL_BATCH) {
+        if cancel.is_cancelled() {
+            break;
         }
-        let space = Space::of(model, dimensions)?;
-        let present: HashSet<(String, i64)> = sqlx::query_as::<_, (String, i64)>(
-            "SELECT memory_id, revision FROM memory_embeddings WHERE space=?",
-        )
-        .bind(&space.id)
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .collect();
-        let missing: Vec<&Row> = rows
+        let input = batch
             .iter()
-            .filter(|row| !present.contains(&(row.id.clone(), row.revision)))
-            .take(BACKFILL_PER_CYCLE)
+            .map(|row| truncate(&row.text, 1500).to_owned())
             .collect();
-        if missing.is_empty() {
-            return Ok(0);
+        let vectors = model.embed(input, cancel).await?;
+        ensure!(vectors.len() == batch.len(), "embedding batch size changed");
+        let dimensions = vectors[0].len();
+        ensure!(
+            (1..=MAX_DIMENSIONS).contains(&dimensions)
+                && vectors.iter().all(|v| v.len() == dimensions),
+            "invalid embedding dimensions"
+        );
+        ensure!(
+            pinned == 0 || pinned == dimensions,
+            "embedding dimensions changed"
+        );
+        if space.dimensions != dimensions {
+            record_dimensions(db, model, dimensions).await?;
+            space = Space::of(model, dimensions)?;
         }
-        let mut stored = 0;
-        let mut pending = missing.as_slice();
-        if let Some(vector) = probe
-            && pending.first().is_some_and(|row| row.id == first.id)
-        {
-            stored += self.persist(db, &space, &[(first.clone(), vector)]).await?;
-            pending = &pending[1..];
+        let mut tx = db.begin().await?;
+        for (row, vector) in batch.iter().zip(vectors) {
+            stored += usize::from(persist(&mut tx, &space, row, &vector).await?);
         }
-        for batch in pending.chunks(BACKFILL_BATCH) {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let input = batch
-                .iter()
-                .map(|row| truncate(&row.text, 1500).to_owned())
-                .collect::<Vec<_>>();
-            let vectors = model.embed(input, cancel).await?;
-            ensure!(vectors.len() == batch.len(), "embedding batch size changed");
-            let pairs = batch
-                .iter()
-                .zip(vectors)
-                .map(|(row, vector)| ((*row).clone(), vector))
-                .collect::<Vec<_>>();
-            stored += self.persist(db, &space, &pairs).await?;
-        }
-        Ok(stored)
+        tx.commit().await?;
     }
+    Ok(stored)
 }

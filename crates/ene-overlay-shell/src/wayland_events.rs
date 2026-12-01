@@ -153,6 +153,9 @@ fn file_paths(text: &str) -> Vec<PathBuf> {
     text.lines()
         .filter_map(|line| {
             let uri = url::Url::parse(line.trim()).ok()?;
+            if uri.scheme() != "file" {
+                return None;
+            }
             uri.to_file_path().ok()
         })
         .take(8)
@@ -247,7 +250,7 @@ mod tests {
     #[test]
     fn local_file_uris_are_decoded_and_other_schemes_ignored() {
         let files = file_paths(
-            "# list\r\nfile:///tmp/a%20b.txt\r\nhttps://example.com/a\r\nfile://host/remote.txt\r\n",
+            "# list\r\nfile:///tmp/a%20b.txt\r\nhttps://localhost/a\r\nfile://host/remote.txt\r\n",
         );
         assert_eq!(files, [PathBuf::from("/tmp/a b.txt")]);
     }

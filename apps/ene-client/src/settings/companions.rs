@@ -307,13 +307,10 @@ fn residency_switch(
             resident,
             true,
             theme,
-            widgets::deferred(cx, {
-                let target = target.clone();
-                move |window, _, cx| {
-                    window.apply_settings(save::resident_action(&target, !resident), cx);
-                    if !resident {
-                        window.apply_settings(Action::Activate(target.id.clone()), cx);
-                    }
+            widgets::deferred(cx, move |window, _, cx| {
+                window.apply_settings(save::resident_action(&target, !resident), cx);
+                if !resident {
+                    window.apply_settings(Action::Activate(target.id.clone()), cx);
                 }
             }),
         ))
@@ -330,8 +327,7 @@ fn edit_button(companion: &w::Companion, editing: bool, cx: &Context<Window>) ->
         ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost }),
         cx,
         {
-            let target = id.clone();
-            let draft = draft.clone();
+            let target = id;
             move |window, gpui, cx| {
                 if window.editor().editing(Form::Companion, &target) {
                     window.editor().close_form();
@@ -388,23 +384,20 @@ fn delete_button(companion: &w::Companion, armed: bool, cx: &Context<Window>) ->
         if armed { "削除を実行" } else { "削除" },
         ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
         cx,
-        {
-            let id = id.clone();
-            move |window, _, cx| {
-                if window.editor().delete_armed.as_deref() == Some(id.as_str()) {
-                    window.editor().delete_armed = None;
-                    window.apply_settings(
-                        Action::DeleteCompanion(w::DeleteRequest {
-                            id: id.clone(),
-                            mutation: mutation(revision),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                } else {
-                    window.editor().delete_armed = Some(id.clone());
-                    cx.notify();
-                }
+        move |window, _, cx| {
+            if window.editor().delete_armed.as_deref() == Some(id.as_str()) {
+                window.editor().delete_armed = None;
+                window.apply_settings(
+                    Action::DeleteCompanion(w::DeleteRequest {
+                        id: id.clone(),
+                        mutation: mutation(revision),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            } else {
+                window.editor().delete_armed = Some(id.clone());
+                cx.notify();
             }
         },
     )

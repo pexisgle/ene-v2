@@ -18,7 +18,9 @@ pub(super) async fn capture() -> Result<ScreenFrame> {
 
 fn decode(uri: &str) -> Result<ScreenFrame> {
     const MAX_FILE: u64 = 16 * 1024 * 1024;
-    let path = url::Url::parse(uri)?
+    let uri = url::Url::parse(uri)?;
+    ensure!(uri.scheme() == "file", "portal did not return a file URI");
+    let path = uri
         .to_file_path()
         .ok()
         .context("portal did not return a local image")?;
@@ -62,7 +64,12 @@ mod tests {
 
     #[test]
     fn rejects_nonlocal_portal_files() {
-        assert!(decode("https://example.com/private.png").is_err());
+        assert_eq!(
+            decode("https://localhost/private.png")
+                .unwrap_err()
+                .to_string(),
+            "portal did not return a file URI"
+        );
         assert!(decode("file://elsewhere/private.png").is_err());
     }
 }

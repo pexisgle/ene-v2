@@ -118,7 +118,7 @@ fn edit_button(character: &w::Character, editing: bool, cx: &Context<Window>) ->
         ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost }),
         cx,
         {
-            let target = id.clone();
+            let target = id;
             let character = character.clone();
             move |window, gpui, cx| {
                 if window.editor().editing(Form::Character, &target) {
@@ -221,22 +221,18 @@ fn delete_button(character: &w::Character, in_use: bool, cx: &Context<Window>) -
             .icon(Icon::Trash)
             .enabled(!in_use),
         cx,
-        {
-            let id = id.clone();
-            let name = name.clone();
-            move |window, gpui, cx| {
-                let title = format!("キャラクター「{name}」を削除しますか？");
-                window.confirm_action(
-                    (&title, None, "削除"),
-                    Action::DeleteCharacter(w::DeleteRequest {
-                        id: id.clone(),
-                        mutation: mutation(revision),
-                        ..Default::default()
-                    }),
-                    gpui,
-                    cx,
-                );
-            }
+        move |window, gpui, cx| {
+            let title = format!("キャラクター「{name}」を削除しますか？");
+            window.confirm_action(
+                (&title, None, "削除"),
+                Action::DeleteCharacter(w::DeleteRequest {
+                    id: id.clone(),
+                    mutation: mutation(revision),
+                    ..Default::default()
+                }),
+                gpui,
+                cx,
+            );
         },
     )
 }

@@ -31,7 +31,7 @@ mod widgets;
 
 pub(crate) use chapters::Chapter;
 use connections::is_mcp;
-use dropdown::{Choice, PickerSpec, PickerState};
+use dropdown::{Choice, Picker};
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 pub(in crate::settings) use roles::{ROLES, role_icon};
 
@@ -135,8 +135,6 @@ pub(crate) struct Settings {
     pub(super) remote_token: Entity<InputState>,
     pub(in crate::settings) mcp: mcp_wizard::McpWizard,
     pub(in crate::settings) search: web_search_card::SearchCard,
-    picker: PickerState,
-    picker_key: Option<String>,
 }
 
 impl Settings {
@@ -181,8 +179,6 @@ impl Settings {
             }),
             mcp: mcp_wizard::McpWizard::new(window, cx),
             search: web_search_card::SearchCard::new(window, cx),
-            picker: PickerState::new(window, cx, "絞り込み…"),
-            picker_key: None,
         }
     }
 
@@ -195,13 +191,11 @@ impl Settings {
         config: &Path,
     ) {
         self.voice.rebind(window, cx);
-        self.picker.rebind(window, cx);
         self.mcp.rebind(window, cx);
         self.search.rebind(window, cx);
         self.form = None;
         self.target.clear();
         self.fields.clear();
-        self.picker_key = None;
         self.remote_endpoint =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://ene.example.com/rpc"));
         self.remote_token = cx.new(|cx| {
@@ -231,18 +225,6 @@ impl Settings {
     ) {
         if let Some((_, input)) = self.fields.get(index) {
             input.set(text, window, cx);
-        }
-    }
-
-    /// Shows or hides the API key the open credential form carries.
-    pub(super) fn set_credential_masked(
-        &self,
-        masked: bool,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        if let Some((_, input)) = self.fields.first() {
-            input.set_masked(masked, window, cx);
         }
     }
 
@@ -313,7 +295,6 @@ impl Settings {
         self.form_error = None;
         self.target.clear();
         self.fields.clear();
-        self.picker_key = None;
         self.credential_bulk = false;
         self.schema_raw = false;
     }
@@ -326,40 +307,6 @@ impl Settings {
     /// True when the open form creates a new item of this kind.
     pub(super) fn creating(&self, form: Form) -> bool {
         self.form == Some(form) && self.target.is_empty()
-    }
-
-    pub(super) fn picker_open(&self, key: &str) -> bool {
-        self.picker_key.as_deref() == Some(key)
-    }
-
-    pub(super) fn toggle_picker(
-        &mut self,
-        key: &str,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        if self.picker_open(key) {
-            self.picker_key = None;
-        } else {
-            self.picker.clear(window, cx);
-            self.picker_key = Some(key.to_owned());
-        }
-    }
-
-    pub(super) fn picker_query(&self, cx: &App) -> String {
-        if self.picker_key.is_some() {
-            self.picker.query(cx)
-        } else {
-            String::new()
-        }
-    }
-
-    pub(in crate::settings) fn picker_state(&self) -> &PickerState {
-        &self.picker
-    }
-
-    pub(super) fn close_picker(&mut self) {
-        self.picker_key = None;
     }
 
     /// Speaker identifiers offered by the voice picker.
