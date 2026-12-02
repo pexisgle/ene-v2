@@ -297,10 +297,7 @@ mod tests {
     use std::borrow::Cow;
     use x11rb::{
         image::ScanlinePad,
-        protocol::{
-            Event,
-            xproto::{CreateWindowAux, EventMask, InputFocus, WindowClass},
-        },
+        protocol::xproto::{CreateWindowAux, EventMask, InputFocus, WindowClass},
     };
 
     fn image(data: &[u8], order: ImageOrder) -> Image<'_> {
@@ -350,9 +347,9 @@ mod tests {
         assert!(blanked(u8::from(screensaver::State::CYCLE)));
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "requires an X display; run under Xvfb"]
-    async fn captures_the_focused_window() -> Result<()> {
+    fn captures_the_focused_window() -> Result<()> {
         let display = x11rb::connect(None)?.0;
         let screen = &display.setup().roots[0];
         let window = display.generate_id()?;
@@ -386,7 +383,7 @@ mod tests {
         };
         let frame = physical(|| capture(region))?;
         assert_eq!(frame.get_pixel(0, 0).0, [255; 3]);
-        assert_eq!(display.poll_for_event()?, None::<Event>);
+        assert!(display.poll_for_event()?.is_none());
         Ok(())
     }
 }
