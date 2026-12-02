@@ -50,7 +50,7 @@ impl std::fmt::Debug for WaylandEvents {
 impl WaylandEvents {
     /// Binds the data device and the toplevel watcher from the registry the
     /// caller already read, so connecting never costs a second roundtrip.
-    pub(crate) fn open(connection: &Connection, globals: &GlobalList) -> anyhow::Result<Self> {
+    pub(crate) fn open(connection: &Connection, globals: &GlobalList) -> Self {
         let queue = connection.new_event_queue::<State>();
         let handle = queue.handle();
         // A compositor without an input seat still presents the overlay; only
@@ -63,13 +63,13 @@ impl WaylandEvents {
                 .map(|manager| manager.get_data_device(seat, &handle, ()))
         });
         let visibility = visibility::listen(globals, &handle);
-        Ok(Self {
+        Self {
             queue,
             state: State::default(),
             _seat: seat,
             _device: device,
             _visibility: visibility,
-        })
+        }
     }
 
     pub fn fullscreen(&self) -> bool {

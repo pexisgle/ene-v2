@@ -46,7 +46,7 @@ pub(crate) fn open() -> Result<Option<LayerShell>> {
     }) {
         return Ok(None);
     }
-    let events = wayland_events::WaylandEvents::open(&connection, &globals).ok();
+    let events = Some(wayland_events::WaylandEvents::open(&connection, &globals));
     let state = WindowState::new("ene-client-avatar")
         .with_connection(Some(connection.into()))
         .with_allscreens()
