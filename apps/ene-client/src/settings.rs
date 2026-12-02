@@ -13,7 +13,6 @@ mod companions;
 mod connection_row;
 mod connections;
 mod credentials;
-mod dropdown;
 mod fields;
 mod forms;
 mod mcp_wizard;
@@ -31,7 +30,6 @@ mod widgets;
 
 pub(crate) use chapters::Chapter;
 use connections::is_mcp;
-use dropdown::{Choice, Picker};
 pub(crate) use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
@@ -40,7 +38,12 @@ pub(in crate::settings) use roles::{ROLES, role_icon};
 
 use crate::{
     network::{Action, mutation},
-    ui::{icons::Icon, theme::Theme, widgets::Tone},
+    ui::{
+        dropdown::{Choice, Picker},
+        icons::Icon,
+        theme::Theme,
+        widgets::Tone,
+    },
     window::{Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};

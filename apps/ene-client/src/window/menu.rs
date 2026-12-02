@@ -2,15 +2,35 @@
 
 use super::*;
 use crate::ui::widgets::{ButtonStyle, pill_button};
-use gpui::{AnyElement, MouseDownEvent};
+use gpui::{Anchor, AnyElement, base::Popover};
 
-/// The floating menu above the composer orb.
-pub(super) fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+pub(super) fn popover(
+    window: &Window,
+    theme: &Theme,
+    cx: &Context<Window>,
+    trigger: AnyElement,
+) -> Popover {
+    let pod = cx.entity();
+    Popover::new("pod-controls")
+        .anchor(Anchor::BottomRight)
+        .offset(px(10.))
+        .open(window.menu_open)
+        .on_open_change(move |open, _, cx| {
+            pod.update(cx, |this, cx| {
+                this.menu_open = *open;
+                cx.notify();
+            });
+        })
+        .trigger_with(move |_, _, _| trigger)
+        .when(window.menu_open, |popover| {
+            let content = render_menu(window, theme, cx);
+            popover.content(move |_, _, _| content)
+        })
+}
+
+fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     div()
         .id("pod-menu-popover")
-        .absolute()
-        .bottom(px(68.))
-        .right(px(14.))
         .w(px(268.))
         .occlude()
         .rounded(crate::ui::theme::radius::orb())
@@ -21,10 +41,6 @@ pub(super) fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) 
         .p(px(10.))
         .v_flex()
         .gap(px(6.))
-        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-            this.menu_open = false;
-            cx.notify();
-        }))
         .child(mode_row(window, theme, cx))
         .child(companion_rows(window, theme, cx))
         .child(toggle_rows(window, theme, cx))
@@ -293,10 +309,9 @@ fn nav_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
             theme,
             move |window, cx| {
                 hide.update(cx, |this, cx| {
-                    this.menu_open = false;
+                    this.hide_pod(window);
                     cx.notify();
                 });
-                window.minimize_window();
             },
         ))
 }

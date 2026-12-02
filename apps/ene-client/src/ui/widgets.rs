@@ -136,17 +136,41 @@ where
     .into_any_element()
 }
 
-/// Detached circular orb used next to the floating capsule dock.
-pub(crate) fn floating_orb_button<F>(
+/// Progressive-disclosure line with an SVG chevron.
+pub(crate) fn disclosure_row<F>(
     id: impl Into<ElementId>,
-    kind: Icon,
-    active: bool,
+    label: impl Into<SharedString>,
+    open: bool,
     theme: &Theme,
-    on_press: F,
+    on_toggle: F,
 ) -> AnyElement
 where
     F: Fn(&mut Window, &mut App) + 'static,
 {
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let label = label.into();
+    Button::new(id)
+        .text()
+        .h_auto()
+        .px_0()
+        .py(px(6.))
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme.ink_muted)
+        .aria_expanded(open)
+        .accessibility_label(label.clone())
+        .on_click(move |_, window, cx| on_toggle(window, cx))
+        .child(icon(chevron, 14., theme.ink_muted))
+        .child(label)
+        .into_any_element()
+}
+
+/// Detached circular orb used next to the floating capsule dock.
+pub(crate) fn menu_orb(active: bool, theme: &Theme) -> AnyElement {
     let (bg, fg, border) = if active {
         (theme.accent, theme.accent_fg, theme.accent)
     } else {
@@ -158,12 +182,14 @@ where
         theme.bg_blush
     };
     ThemedButton {
-        button: Button::new(id)
+        button: Button::new("pod-menu")
             .size(px(40.))
             .rounded(px(20.))
             .p_0()
-            .child(icon(kind, 16., fg))
-            .on_click(move |_, window, cx| on_press(window, cx)),
+            .aria_expanded(active)
+            .accessibility_label("対話メニュー")
+            .tooltip("対話メニュー")
+            .child(icon(Icon::Ellipsis, 16., fg)),
         bg,
         fg,
         border: Some(border),
@@ -177,23 +203,37 @@ where
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CircleButtonStyle {
     icon: Icon,
+    label: &'static str,
     button_size: f32,
     icon_size: f32,
     tone: Tone,
+    enabled: bool,
 }
 
 impl CircleButtonStyle {
-    pub(crate) const fn new(icon: Icon, button_size: f32, icon_size: f32) -> Self {
+    pub(crate) const fn new(
+        icon: Icon,
+        label: &'static str,
+        button_size: f32,
+        icon_size: f32,
+    ) -> Self {
         Self {
             icon,
+            label,
             button_size,
             icon_size,
             tone: Tone::Ghost,
+            enabled: true,
         }
     }
 
     pub(crate) const fn tone(mut self, tone: Tone) -> Self {
         self.tone = tone;
+        self
+    }
+
+    pub(crate) const fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 }
@@ -208,10 +248,13 @@ pub(crate) fn circle_icon_button<F>(
 where
     F: Fn(&mut Window, &mut App) + 'static,
 {
-    let (bg, fg, border) = style.tone.colors(true, theme);
+    let (bg, fg, border) = style.tone.colors(style.enabled, theme);
     ThemedButton {
         button: Button::new(id)
             .size(px(style.button_size))
+            .accessibility_label(style.label)
+            .tooltip(style.label)
+            .disabled(!style.enabled)
             .rounded(px(style.button_size / 2.))
             .p_0()
             .child(icon(style.icon, style.icon_size, fg))
@@ -261,8 +304,6 @@ pub(crate) enum StatusTone {
     Neutral,
     /// Present but incomplete, e.g. no candidate to connect to.
     Warn,
-    /// Wanted but unavailable.
-    Danger,
 }
 
 impl StatusTone {
@@ -272,7 +313,6 @@ impl StatusTone {
             Self::Ok => (Some(theme.mint), theme.mint_soft, theme.mint_fg),
             Self::Neutral => (None, theme.bg_blush, theme.ink_muted),
             Self::Warn => (Some(theme.amber), theme.amber_soft, theme.amber_fg),
-            Self::Danger => (Some(theme.danger), theme.danger_soft, theme.danger_fg),
         }
     }
 

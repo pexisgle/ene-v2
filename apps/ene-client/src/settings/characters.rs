@@ -18,9 +18,8 @@ pub(super) fn row(
         .w_full()
         .px(px(16.))
         .py(px(12.))
-        .h_flex()
-        .justify_between()
-        .gap(px(12.))
+        .v_flex()
+        .gap(px(8.))
         .child(identity(character, theme))
         .child(actions(snapshot, character, editing, cx));
     let editor = settings
@@ -43,7 +42,7 @@ pub(super) fn row(
         .into_any_element()
 }
 
-/// The left column: the name over the persona and avatar summary.
+/// The name above the persona and avatar summary.
 fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
     let avatar = if character.avatar.is_empty() {
         "アバター未設定".to_owned()
@@ -57,7 +56,6 @@ fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
         format!("{persona} ・ {avatar}")
     };
     div()
-        .flex_1()
         .min_w_0()
         .v_flex()
         .gap(px(2.))
@@ -79,7 +77,7 @@ fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// The right column: edit, create a companion, export, preview and delete.
+/// Actions wrap below the identity even when the preview button is available.
 fn actions(
     snapshot: &w::Snapshot,
     character: &w::Character,

@@ -1,34 +1,28 @@
 //! First-run setup shown inside the floating pod bubble.
 //!
-//! Three steps, each skippable: connect a provider (with a directly editable
-//! endpoint URL and a mask toggle on the key), pick the dialogue model and
-//! companion name, then optionally start VOICEVOX and choose a speaker.
-//!
-//! Both pickers are `gpui-kit` dropdowns over the values the host already
-//! knows, so the steps show one search field and one trigger instead of a wall
-//! of pills and a second filter box.
+//! Connect a provider, pick the dialogue model and optionally set up a voice.
 
 use crate::{
     network::{Action, id},
     ui::{
+        dropdown::{Choice, Picker},
         icons::{Icon, icon},
         theme::Theme,
-        widgets::{ButtonStyle, StatusTone, Tone, deferred, pill_button, take_secret},
+        widgets::{
+            ButtonStyle, StatusTone, Tone, deferred, disclosure_row, pill_button, take_secret,
+        },
     },
     window::{Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
 use gpui::base::StyledExt;
-use gpui::component::IndexPath;
 use gpui::component::input::{Input, InputState};
-use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, StatefulInteractiveElement as _, Styled as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window as GpuiWindow, div, px,
 };
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 /// Common VOICEVOX styles, offered before a speaker list is fetched.
 const SPEAKERS: &[&str] = &[
@@ -52,9 +46,12 @@ const SPEAKERS: &[&str] = &[
 
 pub(crate) struct Onboarding {
     inputs: crate::settings::ProviderInputs,
+    provider_open: bool,
     saved: Option<(String, i64)>,
     model: Entity<InputState>,
+    _model_observation: Subscription,
     name: Entity<InputState>,
+    name_for: String,
     speaker: Option<String>,
     voice_open: bool,
     connection_id: String,
@@ -64,6 +61,9 @@ pub(crate) struct Onboarding {
 
 impl Onboarding {
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
+        let model =
+            cx.new(|cx| InputState::new(window, cx).placeholder("モデル ID を入力または選択"));
+        let model_observation = cx.observe(&model, |_, _, cx| cx.notify());
         Self {
             inputs: crate::settings::ProviderInputs::new(
                 ("https://api.example.org/v1", ""),
@@ -72,15 +72,13 @@ impl Onboarding {
                 cx,
             ),
             saved: None,
-            model: cx
-                .new(|cx| InputState::new(window, cx).placeholder("モデル ID を入力または選択")),
-            name: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("コンパニオン名")
-                    .default_value("ene")
-            }),
+            provider_open: false,
+            model,
+            _model_observation: model_observation,
+            name: cx.new(|cx| InputState::new(window, cx)),
+            name_for: String::new(),
             speaker: None,
-            voice_open: true,
+            voice_open: false,
             connection_id: id(),
             busy: false,
             preset: None,
@@ -98,6 +96,7 @@ impl Onboarding {
             let saved = (connection.id.clone(), connection.revision);
             if self.saved.as_ref() != Some(&saved) {
                 self.inputs.select(&connection.endpoint, true, window, cx);
+                self.provider_open = false;
                 self.saved = Some(saved);
             }
             self.preset = presets
@@ -152,8 +151,22 @@ impl Onboarding {
 
     pub(crate) fn disconnected(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         self.saved = None;
+        self.name_for.clear();
         self.inputs.clear_key(window, cx);
         self.idle();
+    }
+
+    pub(crate) fn bind_name(
+        &mut self,
+        companion_id: &str,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Window>,
+    ) {
+        if self.name_for != companion_id {
+            self.name_for = companion_id.to_owned();
+            self.name =
+                cx.new(|cx| InputState::new(window, cx).placeholder("変更する場合のみ入力"));
+        }
     }
 
     pub(crate) fn idle(&mut self) {
@@ -162,24 +175,6 @@ impl Onboarding {
 
     pub(crate) fn started(&mut self) {
         self.busy = true;
-    }
-
-    /// The VOICEVOX style the user picked, if any.
-    pub(crate) fn selected_speaker(&self) -> Option<&str> {
-        self.speaker.as_deref()
-    }
-
-    pub(crate) fn select_speaker(&mut self, speaker: &str) {
-        self.speaker = Some(speaker.to_owned());
-    }
-
-    pub(crate) fn skip_voice(&mut self) {
-        self.voice_open = false;
-        self.speaker = None;
-    }
-
-    pub(crate) fn open_voice(&mut self) {
-        self.voice_open = true;
     }
 
     pub(crate) fn secret_handle(&self) -> Entity<InputState> {
@@ -248,18 +243,13 @@ impl Onboarding {
             .child(self.header(&theme, cx))
             .child(self.provider_step(&settings.presets, selected.as_ref(), &theme, cx))
             .when_some(selected, |this, connection| {
-                this.child(
-                    self.model_step(
-                        settings
-                            .models
-                            .get(&connection.id)
-                            .map_or(&[], Vec::as_slice),
-                        &connection,
-                        companion,
-                        &theme,
-                        cx,
-                    ),
-                )
+                this.child(self.model_step(
+                    settings.models.get(&connection.id).map(Vec::as_slice),
+                    &connection,
+                    companion,
+                    &theme,
+                    cx,
+                ))
             })
             .child(
                 self.voice_step(
@@ -267,6 +257,7 @@ impl Onboarding {
                         .presets
                         .iter()
                         .any(|p| p.kind == w::ProviderKind::Voicevox),
+                    companion.models.iter().any(|m| m.role == Role::Synthesis),
                     &theme,
                     cx,
                 ),
@@ -285,7 +276,7 @@ impl Onboarding {
                     .child(icon(Icon::Sparkles, 16., theme.accent))
                     .child(
                         div()
-                            .text_sm()
+                            .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.ink)
                             .child("初回セットアップ"),
@@ -293,16 +284,19 @@ impl Onboarding {
             )
             .child(pill_button(
                 "onboard-open-settings",
-                "詳細設定",
+                "接続設定",
                 ButtonStyle::new(Tone::Ghost).icon(Icon::Settings),
                 theme,
-                deferred(cx, |pod, _, cx| pod.open_settings(cx)),
+                deferred(cx, |pod, _, cx| {
+                    pod.switch_chapter(crate::settings::Chapter::Connections);
+                    pod.open_settings(cx);
+                }),
             ))
     }
 
     fn step_title(label: &'static str, theme: &Theme) -> gpui::Div {
         div()
-            .text_xs()
+            .text_sm()
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(theme.accent_soft_fg)
             .child(label)
@@ -337,7 +331,7 @@ impl Onboarding {
             .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
         let busy = self.busy;
         let existing = selected.cloned();
-        let section = div()
+        let mut section = div()
             .v_flex()
             .gap(px(6.))
             .pt(px(8.))
@@ -349,36 +343,55 @@ impl Onboarding {
                 connection_label(existing.is_some(), preset.is_some()),
                 theme,
             ));
+        if let Some(connection) = selected {
+            section = section.child(div().h_flex().child(disclosure_row(
+                "onboard-edit-provider",
+                format!("{} の接続情報", connection.name),
+                self.provider_open,
+                theme,
+                deferred(cx, |pod, _, cx| {
+                    pod.onboarding.provider_open = !pod.onboarding.provider_open;
+                    cx.notify();
+                }),
+            )));
+            if !self.provider_open {
+                return section;
+            }
+        }
         if existing.is_none() && preset.is_none() {
-            return section.child("ホストの接続先候補が必要です。詳細設定から再読み込みできます。");
+            return section
+                .child("接続先の候補がありません。「接続設定」で再読み込みしてください。");
         }
         section
             .when(existing.is_none(), |this| {
-                this.child(
-                    div().flex().flex_row().flex_wrap().gap(px(4.)).children(
-                        presets
-                            .iter()
-                            .filter(|p| p.roles.contains(&Role::Dialogue.into()))
-                            .cloned()
-                            .map(|item| {
-                                pill_button(
-                                    format!("onboard-preset-{}", item.label),
-                                    item.label.clone(),
-                                    ButtonStyle::new(if preset == Some(&item) {
-                                        Tone::Soft
-                                    } else {
-                                        Tone::Ghost
-                                    }),
-                                    theme,
-                                    deferred(cx, move |pod, window, cx| {
-                                        pod.setup_preset(&item, window, cx);
-                                    }),
-                                )
-                            }),
-                    ),
-                )
+                let pod = cx.entity();
+                this.child(Picker {
+                    id: "onboard-providers",
+                    selected: preset.map_or_else(String::new, |p| p.label.clone()),
+                    placeholder: "プロバイダーを選択",
+                    choices: presets
+                        .iter()
+                        .filter(|p| p.roles.contains(&Role::Dialogue.into()))
+                        .map(|p| Choice::plain(p.label.clone()))
+                        .collect(),
+                    on_select: move |label, window, cx| {
+                        pod.update(cx, |pod, cx| pod.setup_preset(&label, window, cx));
+                    },
+                })
             })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child("接続先 URL"),
+            )
             .child(Input::new(&self.inputs.endpoint))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child("API キー"),
+            )
             .child(
                 div()
                     .h_flex()
@@ -401,46 +414,41 @@ impl Onboarding {
             )
             .child(
                 div()
-                    .h_flex()
-                    .gap(px(6.))
-                    .child(pill_button(
-                        "setup-connection",
-                        if busy {
-                            "処理中…"
-                        } else if existing.is_some() {
-                            "認証情報を更新"
-                        } else {
-                            "接続を保存してモデルを取得"
-                        },
-                        ButtonStyle::new(Tone::Primary)
-                            .icon(Icon::Plug)
-                            .enabled(!busy),
-                        theme,
-                        deferred(cx, move |pod, window, cx| {
-                            let Some(connection) =
-                                pod.onboarding.pending_connection(existing.as_ref(), cx)
-                            else {
-                                return;
-                            };
-                            let secret = pod.onboarding.secret_handle();
-                            let credential = take_secret(&secret, window, cx);
-                            pod.start_setup(Action::SetupProvider(connection, credential), cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(11.))
-                            .text_color(theme.ink_placeholder)
-                            .child("対話・作業・安全判定の文脈が、登録した接続先に送信されます。"),
-                    ),
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child("対話・作業・安全判定の文脈が、この接続先に送信されます。"),
+            )
+            .child(
+                div().h_flex().child(pill_button(
+                    "setup-connection",
+                    if busy {
+                        "処理中…"
+                    } else if existing.is_some() {
+                        "接続を更新してモデルを取得"
+                    } else {
+                        "接続を保存してモデルを取得"
+                    },
+                    ButtonStyle::new(Tone::Primary)
+                        .icon(Icon::Plug)
+                        .enabled(!busy && !self.inputs.endpoint.read(cx).value().trim().is_empty()),
+                    theme,
+                    deferred(cx, move |pod, window, cx| {
+                        let Some(connection) =
+                            pod.onboarding.pending_connection(existing.as_ref(), cx)
+                        else {
+                            return;
+                        };
+                        let secret = pod.onboarding.secret_handle();
+                        let credential = take_secret(&secret, window, cx);
+                        pod.start_setup(Action::SetupProvider(connection, credential), cx);
+                    }),
+                )),
             )
     }
 
     fn model_step(
         &self,
-        models: &[String],
+        models: Option<&[String]>,
         connection: &w::Connection,
         companion: &w::Companion,
         theme: &Theme,
@@ -450,20 +458,24 @@ impl Onboarding {
         let companion = companion.clone();
         let busy = self.busy;
         let selected_model = value(&self.model, cx);
-        let picker = (!models.is_empty()).then(|| {
+        let choices = models.unwrap_or_default();
+        let picker = (!choices.is_empty()).then(|| {
             let model = self.model.clone();
-            Dropdown {
+            Picker {
                 id: "onboard-models",
                 selected: selected_model.clone(),
                 placeholder: "取得済みの候補から選択",
-                choices: models.to_vec(),
-                on_select: Box::new(
-                    move |value: String, window: &mut GpuiWindow, cx: &mut App| {
-                        model.update(cx, |input, cx| input.set_value(value, window, cx));
-                    },
-                ),
+                choices: choices.iter().cloned().map(Choice::plain).collect(),
+                on_select: move |value: String, window: &mut GpuiWindow, cx: &mut App| {
+                    model.update(cx, |input, cx| input.set_value(value, window, cx));
+                },
             }
         });
+        let (tone, label) = match models {
+            None => (StatusTone::Neutral, "候補は未取得"),
+            Some([]) => (StatusTone::Neutral, "手入力"),
+            Some(_) => (StatusTone::Ok, "候補を取得済み"),
+        };
         div()
             .v_flex()
             .gap(px(6.))
@@ -472,16 +484,8 @@ impl Onboarding {
             .border_color(theme.border)
             .child(Self::step_header(
                 "2. モデルとコンパニオン名",
-                if models.is_empty() {
-                    StatusTone::Warn
-                } else {
-                    StatusTone::Ok
-                },
-                if models.is_empty() {
-                    "候補なし"
-                } else {
-                    "取得済み"
-                },
+                tone,
+                label,
                 theme,
             ))
             .child(
@@ -491,8 +495,20 @@ impl Onboarding {
                     .truncate()
                     .child(format!("{} · {}", connection.name, connection.endpoint)),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child("モデル ID"),
+            )
             .children(picker)
             .child(Input::new(&self.model))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child(format!("コンパニオン名（現在：{}）", companion.name)),
+            )
             .child(Input::new(&self.name))
             .child(
                 div()
@@ -503,7 +519,7 @@ impl Onboarding {
                         "接続を確認して対話を始める",
                         ButtonStyle::new(Tone::Primary)
                             .icon(Icon::Check)
-                            .enabled(!busy),
+                            .enabled(!busy && !selected_model.is_empty()),
                         theme,
                         deferred(cx, move |pod, _, cx| {
                             let Some((model, name)) = pod.onboarding.pending_selection(cx) else {
@@ -538,13 +554,20 @@ impl Onboarding {
             )
     }
 
-    fn voice_step(&self, available: bool, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+    fn voice_step(
+        &self,
+        available: bool,
+        configured: bool,
+        theme: &Theme,
+        cx: &Context<Window>,
+    ) -> gpui::Div {
         let busy = self.busy;
-        let voice_open = self.voice_open;
-        let (status, status_label) = if available {
-            (StatusTone::Ok, "利用可能")
+        let (status, status_label) = if configured {
+            (StatusTone::Ok, "設定済み")
+        } else if available {
+            (StatusTone::Neutral, "未設定")
         } else {
-            (StatusTone::Danger, "未検出")
+            (StatusTone::Neutral, "候補なし")
         };
         div()
             .v_flex()
@@ -553,81 +576,72 @@ impl Onboarding {
             .border_t_1()
             .border_color(theme.border)
             .child(Self::step_header(
-                "3. 声（任意）",
+                "読み上げ（任意）",
                 status,
                 status_label,
                 theme,
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(pill_button(
+            .when(available, |this| {
+                this.child(div().h_flex().child(disclosure_row(
+                    "onboard-voice-options",
+                    "VOICEVOX の設定",
+                    self.voice_open,
+                    theme,
+                    deferred(cx, |pod, _, cx| {
+                        pod.onboarding.voice_open = !pod.onboarding.voice_open;
+                        cx.notify();
+                    }),
+                )))
+            })
+            .when(available && self.voice_open, |this| {
+                this.child(self.speaker_picker(cx)).child(
+                    div().h_flex().child(pill_button(
                         "onboard-voicevox",
                         "VOICEVOXを起動して使う",
                         ButtonStyle::new(Tone::Mint)
                             .icon(Icon::Volume2)
-                            .enabled(!busy && available),
+                            .enabled(!busy),
                         theme,
                         deferred(cx, |pod, _, cx| {
                             let style = pod
                                 .onboarding
-                                .selected_speaker()
+                                .speaker
+                                .as_deref()
                                 .unwrap_or(SPEAKERS[1])
                                 .to_owned();
                             pod.start_voice_setup(style, cx);
                         }),
-                    ))
-                    .when(voice_open, |this| {
-                        this.child(pill_button(
-                            "onboard-voice-skip",
-                            "スキップ",
-                            ButtonStyle::new(Tone::Ghost),
-                            theme,
-                            deferred(cx, |pod, _, cx| {
-                                pod.onboarding.skip_voice();
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .when(!voice_open, |this| {
-                        this.child(pill_button(
-                            "onboard-voice-open",
-                            "話者を選ぶ",
-                            ButtonStyle::new(Tone::Ghost),
-                            theme,
-                            deferred(cx, |pod, _, cx| {
-                                pod.onboarding.open_voice();
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            )
-            .when(voice_open, |this| this.child(self.speaker_picker(cx)))
+                    )),
+                )
+            })
     }
 
     fn speaker_picker(&self, cx: &Context<Window>) -> impl IntoElement {
         let pod = cx.entity();
-        Dropdown {
+        Picker {
             id: "onboard-speakers",
-            selected: self.speaker.clone().unwrap_or_default(),
+            selected: self.speaker.as_deref().unwrap_or(SPEAKERS[1]).to_owned(),
             placeholder: "話者を選択",
             choices: SPEAKERS
                 .iter()
-                .map(|speaker| speaker.split_once(':').map_or(*speaker, |(_, label)| label))
-                .map(str::to_owned)
+                .map(|speaker| speaker_choice(speaker))
                 .collect(),
-            on_select: Box::new(move |value: String, _: &mut GpuiWindow, cx: &mut App| {
+            on_select: move |value: String, _: &mut GpuiWindow, cx: &mut App| {
                 pod.update(cx, |pod, cx| {
-                    pod.onboarding.select_speaker(&value);
-                    pod.update_onboarding_style();
+                    pod.onboarding.speaker = Some(value);
                     cx.notify();
                 });
-            }),
+            },
         }
+    }
+}
+
+fn speaker_choice(speaker: &str) -> Choice {
+    let label = speaker.split_once(':').map_or(speaker, |(_, label)| label);
+    Choice {
+        value: speaker.to_owned(),
+        label: label.to_owned(),
+        detail: None,
     }
 }
 
@@ -645,70 +659,11 @@ fn connection_tone(saved: bool, preset: bool) -> StatusTone {
 /// The label that matches [`connection_tone`].
 fn connection_label(saved: bool, preset: bool) -> &'static str {
     if saved {
-        "接続済み"
+        "保存済み"
     } else if preset {
         "未保存"
     } else {
         "候補なし"
-    }
-}
-
-/// A `gpui-kit` dropdown over a fixed list of string choices.
-///
-/// It keeps the state keyed by the choices themselves, so a refreshed model
-/// list rebuilds the dropdown while an unchanged one keeps its scroll position.
-type SelectCallback = Box<dyn Fn(String, &mut GpuiWindow, &mut App) + 'static>;
-
-#[derive(IntoElement)]
-struct Dropdown {
-    id: &'static str,
-    selected: String,
-    placeholder: &'static str,
-    choices: Vec<String>,
-    on_select: SelectCallback,
-}
-
-impl RenderOnce for Dropdown {
-    fn render(self, window: &mut GpuiWindow, cx: &mut App) -> impl IntoElement {
-        let mut hash = DefaultHasher::new();
-        self.choices.hash(&mut hash);
-        let key = format!("{}-{:x}", self.id, hash.finish());
-        let index = self
-            .choices
-            .iter()
-            .position(|item| item == &self.selected)
-            .map(IndexPath::new);
-        let searchable = self.choices.len() > 8;
-        let state = window.use_keyed_state(key, cx, |window, cx| {
-            SelectState::new(SearchableVec::new(self.choices), index, window, cx)
-                .searchable(searchable)
-        });
-        let selected = state.read(cx).selected_value();
-        if selected.map(String::as_str) != index.map(|_| self.selected.as_str()) {
-            state.update(cx, |state, cx| {
-                state.set_selected_value(&self.selected, window, cx)
-            });
-        }
-        window.use_keyed_state(("onboard-confirm", state.entity_id()), cx, |window, cx| {
-            window.subscribe(&state, cx, move |_, event, window, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    (self.on_select)(value.clone(), window, cx);
-                }
-            })
-        });
-        Select::new(&state)
-            .id(self.id)
-            .w_full()
-            .menu_max_h(px(220.))
-            .accessibility_label(self.placeholder)
-            .placeholder(if self.selected.is_empty() {
-                self.placeholder.into()
-            } else {
-                self.selected
-            })
-            .highlight_matches(false)
-            .search_placeholder("絞り込み…")
-            .empty(|_, _| div().p(px(8.)).text_xs().child("該当する候補がありません"))
     }
 }
 
@@ -743,6 +698,18 @@ fn connection_for_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_options_keep_the_voicevox_style_id_when_selected() {
+        use gpui::component::select::SelectItem;
+        for &style in SPEAKERS {
+            let choice = speaker_choice(style);
+            let (id, label) = style.split_once(':').unwrap();
+            assert!(id.parse::<u64>().is_ok());
+            assert_eq!(choice.title().as_str(), label);
+            assert_eq!(choice.value(), style);
+        }
+    }
 
     #[test]
     fn setup_uses_the_saved_receiver_until_the_user_edits_its_endpoint() {

@@ -37,8 +37,15 @@ pub(super) fn root_frame(window: &Window, cx: &Context<Window>) -> AnyElement {
             root.children(chat::chips(window, &theme, cx))
                 .child(composer::render_capsule_dock(window, cx))
         })
-        .when(window.menu_open, |root| {
-            root.child(menu::render_menu(window, &theme, cx))
+        .when(onboarding && window.menu_open, |root| {
+            // The avatar's context menu also opens before the composer is visible.
+            root.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.))
+                    .right(px(14.))
+                    .child(menu::popover(window, &theme, cx, div().into_any_element())),
+            )
         })
         .into_any_element()
 }
@@ -46,9 +53,9 @@ pub(super) fn root_frame(window: &Window, cx: &Context<Window>) -> AnyElement {
 /// The asymmetric bubble, its overlapping badge and the `12px` tail dot.
 fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
-    let fill = window.expanded
-        || layout::onboarding_companion(window).is_some()
-        || layout::approvals_pending(window);
+    let setup = layout::onboarding_companion(window).is_some();
+    let approvals = layout::approvals_pending(window);
+    let fill = window.expanded || setup || approvals;
     let status = layout::pod_status(window);
     let bubble = div()
         .w_full()
@@ -66,7 +73,10 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .pb(px(12.))
         .v_flex()
         .gap(px(6.))
-        .child(drag_strip(fill, &theme))
+        .child(drag_strip(
+            window.connected && window.expanded && !setup && !approvals,
+            &theme,
+        ))
         .when(!window.notice.is_empty(), |this| {
             this.child(notice_strip(window, &theme, cx))
         })
@@ -153,16 +163,16 @@ fn approval_list(window: &Window, cx: &Context<Window>) -> AnyElement {
 }
 
 /// The top drag strip: `18px` tall once the bubble holds history.
-fn drag_strip(fill: bool, theme: &Theme) -> gpui::Div {
+fn drag_strip(show_history: bool, theme: &Theme) -> gpui::Div {
     window_drag_area(
         div()
             .w_full()
-            .h(if fill { px(18.) } else { px(10.) })
+            .h(if show_history { px(18.) } else { px(10.) })
             .h_flex()
             .justify_end(),
         false,
     )
-    .when(fill, |this| {
+    .when(show_history, |this| {
         this.child(
             div()
                 .text_size(px(11.))
@@ -237,7 +247,7 @@ fn notice_strip(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
     banner(window.notice.clone(), false, theme)
         .child(circle_icon_button(
             "pod-notice-dismiss",
-            CircleButtonStyle::new(Icon::Close, 20., 10.),
+            CircleButtonStyle::new(Icon::Close, "通知を閉じる", 20., 10.),
             theme,
             move |_, cx| {
                 dismiss.update(cx, |this, cx| {

@@ -97,6 +97,8 @@ pub(crate) struct Window {
     voice: VoiceDiagnostics,
     events: mpsc::UnboundedSender<VoiceEvent>,
     last_size: gpui::Size<gpui::Pixels>,
+    #[cfg(windows)]
+    resize_anchor: Option<(i32, gpui::Size<gpui::Pixels>)>,
     tail_left: bool,
 }
 
@@ -154,6 +156,18 @@ impl Window {
             },
         );
         let input_observation = cx.observe(&input, |_, _, cx| cx.notify());
+        #[cfg(windows)]
+        cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            this.pod_visible = visibility.is_visible();
+            // Windows restores the last normal frame after activate_window returns.
+            // Reconcile against that frame before asking for the current mode's size.
+            if this.pod_visible {
+                this.last_size = window.bounds().size;
+            }
+            this.resize_anchor = None;
+            cx.notify();
+        })
+        .detach();
         let settings = Settings::new(window, cx);
         let onboarding = crate::onboarding::Onboarding::new(window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -205,6 +219,8 @@ impl Window {
             events,
             tail_left: false,
             last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
+            #[cfg(windows)]
+            resize_anchor: None,
         }
     }
 
@@ -246,10 +262,7 @@ impl Window {
             }
             Action::AvatarFiles { character, paths } => {
                 chat::add_attachment(self, character.clone(), paths.clone(), cx);
-                self.pod_visible = true;
-                cx.activate(true);
-                window.activate_window();
-                raise_pod(window);
+                self.show_chat(window, cx);
             }
             Action::AvatarUnavailable(character) => {
                 if self.companion == *character {
@@ -271,21 +284,26 @@ impl Window {
                 {
                     self.select_companion(companion.clone(), cx);
                 }
-                self.pod_visible = true;
-                cx.activate(true);
-                window.activate_window();
-                raise_pod(window);
+                self.show_chat(window, cx);
             }
-            Action::Hide => {
-                self.pod_visible = false;
-                window.minimize_window();
-            }
+            Action::Hide => self.hide_pod(window),
             Action::ToggleAutoMic => voice::toggle_auto_mic(self, cx),
             Action::Mute => voice::toggle_speaker(self),
             Action::Center => self.center_avatar(),
             Action::Quit => cx.quit(),
         }
         cx.notify();
+    }
+
+    fn show_chat(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.pod_visible = true;
+        cx.activate(true);
+        window.activate_window();
+        raise_pod(window);
+        if layout::onboarding_companion(self).is_none() {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     fn anchor_avatar(&mut self, position: [i32; 2], window: &GpuiWindow, cx: &mut Context<Self>) {
@@ -364,12 +382,16 @@ impl Window {
 impl Window {
     pub(crate) fn setup_preset(
         &mut self,
-        preset: &w::ProviderPreset,
+        label: &str,
         window: &mut GpuiWindow,
         cx: &mut Context<Self>,
     ) {
-        self.onboarding.select_preset(preset, window, cx);
-        cx.notify();
+        if let Some(preset) = self.settings.presets.iter().find(|p| {
+            p.label == label && p.roles.contains(&w::model_selection::Role::Dialogue.into())
+        }) {
+            self.onboarding.select_preset(preset, window, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn start_setup(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -397,10 +419,6 @@ impl Window {
                 cx,
             );
         }
-    }
-
-    pub(crate) fn update_onboarding_style(&mut self) {
-        voice::apply_voice_speaker(self);
     }
 
     pub(crate) fn preview_character(
@@ -466,7 +484,7 @@ impl Window {
             if show {
                 window.activate_window();
             } else {
-                window.minimize_window();
+                self.hide_pod(window);
             }
         });
         if applied.is_ok() {
@@ -477,6 +495,12 @@ impl Window {
             self.pod_visible = false;
         }
         cx.notify();
+    }
+
+    fn hide_pod(&mut self, window: &mut GpuiWindow) {
+        self.menu_open = false;
+        self.pod_visible = false;
+        window.minimize_window();
     }
 
     /// Flips the speech output and keeps the persisted flag in step.
@@ -658,6 +682,7 @@ impl Window {
     }
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
         if self.settings_opening {
             return;
         }
@@ -763,6 +788,9 @@ fn confirm(
 
 impl Render for Window {
     fn render(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.connected {
+            self.onboarding.bind_name(&self.companion, window, cx);
+        }
         if let Some(renderer) = &self.renderer {
             renderer.activity(&self.companion, activity_of(layout::pod_status(self)));
         }
@@ -795,6 +823,7 @@ struct SettingsWindow {
 
 impl SettingsWindow {
     fn new(owner: Entity<Window>, window: &mut GpuiWindow, cx: &mut Context<Self>) -> Self {
+        window.set_window_title("設定 — ene");
         let inputs = owner.update(cx, |owner, cx| {
             let config = owner.config.clone();
             owner.settings.bind_window(window, cx, &config);

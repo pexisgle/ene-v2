@@ -4,6 +4,7 @@
 //! 196px milk sidebar with berry pills, cards with a single hairline border,
 //! and inline expansion fences so a row's editor never floats away from it.
 
+pub(super) use crate::ui::widgets::disclosure_row;
 use crate::ui::{
     icons::{Icon, icon},
     theme::Theme,
@@ -13,11 +14,9 @@ use crate::ui::{
 };
 use crate::window::Window as AppWindow;
 use gpui::base::StyledExt as _;
-use gpui::component::button::ButtonVariants as _;
 use gpui::{
     AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::Chapter;
@@ -131,38 +130,6 @@ pub(super) fn row_frame(
         .into_any_element()
 }
 
-/// Progressive-disclosure line with an SVG chevron.
-pub(super) fn disclosure_row<F>(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    open: bool,
-    theme: &Theme,
-    on_toggle: F,
-) -> AnyElement
-where
-    F: Fn(&mut Window, &mut App) + 'static,
-{
-    let chevron = if open {
-        Icon::ChevronDown
-    } else {
-        Icon::ChevronRight
-    };
-    let label = label.into();
-    gpui::component::button::Button::new(id)
-        .text()
-        .h_auto()
-        .px_0()
-        .py(px(6.))
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.ink_muted)
-        .accessibility_label(label.clone())
-        .on_click(move |_, window, cx| on_toggle(window, cx))
-        .child(icon(chevron, 14., theme.ink_muted))
-        .child(label)
-        .into_any_element()
-}
-
 /// The inset strip that opens under a card header without adding a second
 /// bordered box.
 pub(super) fn inset_section(theme: &Theme) -> gpui::Div {
@@ -220,19 +187,20 @@ pub(super) fn titlebar(theme: &Theme) -> AnyElement {
                 .gap(px(6.))
                 .child(circle_icon_button(
                     "studio-win-min",
-                    CircleButtonStyle::new(Icon::Minus, 24., 12.),
+                    CircleButtonStyle::new(Icon::Minus, "最小化", 24., 12.),
                     theme,
                     |window, _| window.minimize_window(),
                 ))
                 .child(circle_icon_button(
                     "studio-win-max",
-                    CircleButtonStyle::new(Icon::Square, 24., 12.),
+                    CircleButtonStyle::new(Icon::Square, "最大化／元に戻す", 24., 12.),
                     theme,
                     |window, _| window.zoom_window(),
                 ))
                 .child(circle_icon_button(
                     "studio-win-close",
-                    CircleButtonStyle::new(Icon::Close, 24., 12.).tone(Tone::Danger),
+                    CircleButtonStyle::new(Icon::Close, "設定を閉じる", 24., 12.)
+                        .tone(Tone::Danger),
                     theme,
                     |window, _| window.remove_window(),
                 )),
@@ -249,24 +217,29 @@ pub(super) fn sidebar(
     let pills = Chapter::ALL.into_iter().map(|chapter| {
         let selected = chapter == active;
         let press = on_pick(chapter);
-        div()
-            .id(SharedString::from(format!("chapter-{}", chapter.key())))
+        gpui::base::Button::new(SharedString::from(format!("chapter-{}", chapter.key())))
+            .accessibility_label(chapter.label())
+            .selected(selected)
             .w_full()
             .px(px(14.))
             .py(px(9.))
             .rounded_full()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|style| style.border_color(theme.ink))
             .h_flex()
+            .justify_start()
             .gap(px(10.))
-            .cursor_pointer()
             .bg(if selected {
                 theme.accent
             } else {
                 gpui::transparent_black()
             })
             .when(!selected, |this| {
-                this.hover(|this| this.bg(theme.bg_surface))
+                this.cursor_pointer()
+                    .hover(|this| this.bg(theme.bg_surface))
+                    .on_click(move |_, window, cx| press(window, cx))
             })
-            .on_click(move |_, window, cx| press(window, cx))
             .child(icon(
                 chapter.icon(),
                 15.,
@@ -299,16 +272,6 @@ pub(super) fn sidebar(
         .p(px(12.))
         .v_flex()
         .gap(px(4.))
-        .child(
-            div()
-                .px(px(12.))
-                .pt(px(4.))
-                .pb(px(10.))
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.accent_soft_fg)
-                .child("ene 設定"),
-        )
         .children(pills)
         .into_any_element()
 }

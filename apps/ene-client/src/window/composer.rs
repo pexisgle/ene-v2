@@ -1,7 +1,7 @@
 //! The capsule composer row: pill input, send orb, push-to-talk and menu orb.
 
 use super::*;
-use crate::ui::widgets::{CircleButtonStyle, circle_icon_button, floating_orb_button};
+use crate::ui::widgets::{CircleButtonStyle, circle_icon_button, menu_orb};
 use gpui::component::input::Input;
 use gpui::{AnyElement, MouseButton, MouseDownEvent, MouseUpEvent};
 
@@ -20,7 +20,12 @@ pub(super) fn render_capsule_dock(window: &Window, cx: &Context<Window>) -> AnyE
         .h_flex()
         .gap(px(8.))
         .child(capsule(window, &theme, cx))
-        .child(menu_orb(window, &theme, cx))
+        .child(menu::popover(
+            window,
+            &theme,
+            cx,
+            menu_orb(window.menu_open, &theme),
+        ))
         .into_any_element()
 }
 
@@ -49,7 +54,8 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
         .when(voice::holding_ptt(window), |this| {
             this.child(circle_icon_button(
                 "pod-ptt-cancel",
-                CircleButtonStyle::new(Icon::Close, 22., 11.).tone(Tone::Danger),
+                CircleButtonStyle::new(Icon::Close, "音声入力を取り消す", 22., 11.)
+                    .tone(Tone::Danger),
                 theme,
                 {
                     let pod = cx.entity();
@@ -65,7 +71,8 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
                 let pod = cx.entity();
                 this.child(circle_icon_button(
                     "pod-stop-response",
-                    CircleButtonStyle::new(Icon::Close, INNER_ORB, 14.).tone(Tone::Danger),
+                    CircleButtonStyle::new(Icon::Close, "応答を停止", INNER_ORB, 14.)
+                        .tone(Tone::Danger),
                     theme,
                     move |_, cx| {
                         pod.update(cx, |window, cx| {
@@ -86,35 +93,14 @@ fn send_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoEl
         && (!window.input.read(cx).value().trim().is_empty()
             || !chat::for_companion(window).is_empty());
     let pod = cx.entity();
-    div()
-        .id("pod-send")
-        .flex_none()
-        .size(px(INNER_ORB))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(if can_send {
-            theme.accent
-        } else {
-            theme.bg_blush
-        })
-        .when(can_send, |this| {
-            this.cursor_pointer()
-                .hover(|this| this.bg(theme.accent_hover))
-                .on_click(move |_, _, cx| {
-                    pod.update(cx, chat::send_text);
-                })
-        })
-        .child(icon(
-            Icon::Send,
-            14.,
-            if can_send {
-                theme.accent_fg
-            } else {
-                theme.ink_placeholder
-            },
-        ))
+    circle_icon_button(
+        "pod-send",
+        CircleButtonStyle::new(Icon::Send, "メッセージを送信", INNER_ORB, 14.)
+            .tone(Tone::Primary)
+            .enabled(can_send),
+        theme,
+        move |_, cx| pod.update(cx, chat::send_text),
+    )
 }
 
 /// The hold-to-talk orb: pressed while the button is held down.
@@ -131,6 +117,11 @@ fn hold_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoEl
     let pod = cx.entity();
     div()
         .id("pod-hold-mic")
+        .aria_label("押している間だけ話す")
+        .tooltip(|_, cx| {
+            cx.new(|_| gpui::component::tooltip::Tooltip::new("押している間だけ話す"))
+                .into()
+        })
         .flex_none()
         .size(px(INNER_ORB))
         .rounded_full()
@@ -151,16 +142,4 @@ fn hold_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoEl
         .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
             pod.update(cx, |this, cx| voice::holding(this, false, cx));
         })
-}
-
-/// The detached orb that opens the controls popover.
-fn menu_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let pod = cx.entity();
-    let open = window.menu_open;
-    floating_orb_button("pod-menu", Icon::Ellipsis, open, theme, move |_, cx| {
-        pod.update(cx, |this, cx| {
-            this.menu_open = !open;
-            cx.notify();
-        });
-    })
 }

@@ -237,24 +237,40 @@ pub(super) fn apply_size(
     gpui_window: &mut GpuiWindow,
     cx: &mut Context<Window>,
 ) {
+    // A minimized window restores its previous frame. Apply pending size
+    // changes when it is visible again so the cached size matches that frame.
+    if !window.pod_visible || (cfg!(windows) && !gpui_window.is_visible()) {
+        return;
+    }
     if window.last_size == desired {
+        // GPUI resizes asynchronously on Windows. The resize event redraws us
+        // with the actual viewport, which may be a frame later than the request.
+        #[cfg(windows)]
+        if let Some((bottom, requested)) = window.resize_anchor
+            && gpui_window
+                .viewport_size()
+                .to_device_pixels(gpui_window.scale_factor())
+                == requested.to_device_pixels(gpui_window.scale_factor())
+            && let Some(pod) = ene_platform_os::window::PodWindow::for_window(gpui_window)
+        {
+            window.resize_anchor = None;
+            pod.anchor_bottom(bottom);
+        }
         return;
     }
     window.last_size = desired;
+    let requested = gpui_window.display(cx).map_or(desired, |display| {
+        desired.min(&display.visible_bounds().size)
+    });
     #[cfg(windows)]
-    let anchor =
-        ene_platform_os::window::PodWindow::for_window(gpui_window).and_then(|pod| pod.bottom());
-    gpui_window.resize(desired);
-    #[cfg(windows)]
-    if let Some(bottom) = anchor {
-        gpui_window.defer(cx, move |window, _| {
-            if let Some(pod) = ene_platform_os::window::PodWindow::for_window(window) {
-                pod.anchor_bottom(bottom);
-            }
-        });
+    if let Some(pod) = ene_platform_os::window::PodWindow::for_window(gpui_window) {
+        let bottom = window
+            .resize_anchor
+            .map(|(bottom, _)| bottom)
+            .or_else(|| pod.bottom());
+        window.resize_anchor = bottom.map(|bottom| (bottom, requested));
     }
-    #[cfg(not(windows))]
-    let _discarded = cx;
+    gpui_window.resize(requested);
 }
 
 #[cfg(test)]

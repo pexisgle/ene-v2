@@ -20,8 +20,8 @@ use windows::Win32::{
         },
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -37,9 +37,12 @@ impl PodWindow {
         }
     }
 
-    /// The window's visible frame, without the resize border DWM draws around it.
+    /// The outer rectangle in the same coordinates that SetWindowPos accepts.
     fn frame(&self) -> Option<RECT> {
-        crate::windows::frame_bounds(self.0)
+        let mut rect = RECT::default();
+        // SAFETY: Windows validates the handle and writes to the live rectangle.
+        unsafe { GetWindowRect(self.0, &mut rect) }.ok()?;
+        Some(rect)
     }
 
     /// The work area, in physical pixels, of the monitor that holds `frame`.
@@ -87,18 +90,14 @@ impl PodWindow {
         let Some(rect) = self.frame() else {
             return;
         };
-        let height = rect.bottom.saturating_sub(rect.top);
-        let desired = target_bottom - height;
-        let top = Self::work_area(&rect).map_or(desired, |area| {
-            desired.clamp(area.top, (area.bottom - height).max(area.top))
-        });
+        let (left, top) = anchored_origin(rect, target_bottom, Self::work_area(&rect));
         // SAFETY: `self.0` came from a live window, so it stays a valid handle
         // for as long as the pod exists, and only its position changes.
         let _moved = unsafe {
             SetWindowPos(
                 self.0,
                 Some(HWND_TOPMOST),
-                rect.left,
+                left,
                 top,
                 0,
                 0,
@@ -178,5 +177,42 @@ impl PodWindow {
         }
         .ok()?;
         Some(x <= left + width / 2)
+    }
+}
+
+fn anchored_origin(frame: RECT, bottom: i32, area: Option<RECT>) -> (i32, i32) {
+    let width = frame.right - frame.left;
+    let height = frame.bottom - frame.top;
+    let top = bottom - height;
+    area.map_or((frame.left, top), |area| {
+        (
+            frame
+                .left
+                .clamp(area.left, (area.right - width).max(area.left)),
+            top.clamp(area.top, (area.bottom - height).max(area.top)),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growing_pod_keeps_its_bottom_and_fits_the_work_area() {
+        let frame = RECT {
+            left: -470,
+            top: 780,
+            right: -10,
+            bottom: 1356,
+        };
+        let area = RECT {
+            left: -1920,
+            top: 0,
+            right: -30,
+            bottom: 1040,
+        };
+        assert_eq!(anchored_origin(frame, 1016, Some(area)), (-490, 440));
+        assert_eq!(anchored_origin(frame, 350, Some(area)), (-490, 0));
     }
 }

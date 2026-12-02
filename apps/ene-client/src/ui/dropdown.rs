@@ -1,4 +1,4 @@
-//! Model and speaker choices displayed by the settings forms.
+//! Searchable choices for setup and settings.
 use gpui::base::StyledExt as _;
 use gpui::component::{
     IndexPath,
@@ -10,14 +10,14 @@ use gpui::{
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 #[derive(Clone, Hash)]
-pub(super) struct Choice {
-    pub(super) value: String,
-    pub(super) label: String,
-    pub(super) detail: Option<String>,
+pub(crate) struct Choice {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    pub(crate) detail: Option<String>,
 }
 
 impl Choice {
-    pub(super) fn plain(value: String) -> Self {
+    pub(crate) fn plain(value: String) -> Self {
         Self {
             label: value.clone(),
             value,
@@ -53,12 +53,12 @@ impl SelectItem for Choice {
 }
 
 #[derive(IntoElement)]
-pub(super) struct Picker<F: Fn(String, &mut Window, &mut App) + 'static> {
-    pub(super) id: &'static str,
-    pub(super) selected: String,
-    pub(super) placeholder: &'static str,
-    pub(super) choices: Vec<Choice>,
-    pub(super) on_select: F,
+pub(crate) struct Picker<F: Fn(String, &mut Window, &mut App) + 'static> {
+    pub(crate) id: &'static str,
+    pub(crate) selected: String,
+    pub(crate) placeholder: &'static str,
+    pub(crate) choices: Vec<Choice>,
+    pub(crate) on_select: F,
 }
 
 impl<F: Fn(String, &mut Window, &mut App) + 'static> RenderOnce for Picker<F> {
