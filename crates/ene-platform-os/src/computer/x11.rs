@@ -197,8 +197,7 @@ fn rgb_fast_path(image: &Image<'_>, masks: [u32; 3]) -> Option<RgbImage> {
     }
     let mut pixels = Vec::with_capacity(width * height * 3);
     for row in image.data().chunks_exact(stride).take(height) {
-        for pixel in row.get(..width * 4)?.chunks_exact(4) {
-            let [first, second, third, fourth] = pixel.try_into().ok()?;
+        for &[first, second, third, fourth] in row.get(..width * 4)?.as_chunks::<4>().0 {
             let rgb = match image.byte_order() {
                 ImageOrder::LsbFirst => [third, second, first],
                 ImageOrder::MsbFirst => [second, third, fourth],
