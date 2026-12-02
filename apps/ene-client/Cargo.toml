@@ -7,35 +7,34 @@ publish.workspace = true
 
 [dependencies]
 url.workspace = true
-anyhow = "1"
+anyhow.workspace = true
 buffa.workspace = true
 base64.workspace = true
-cap-std.workspace = true
-cap-fs-ext.workspace = true
-cap-tempfile = "4.0.3"
-globset.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 regex = "1"
-rubato.workspace = true
-schemars = "1"
-thiserror = "2"
+schemars.workspace = true
 clap.workspace = true
 connectrpc.workspace = true
 cpal = "0.18"
 directories = "6"
 earshot = "1.2.2"
 private-fs = "0.2.1"
-ene-client-core.workspace = true
+dunce = "1"
+ene-core.workspace = true
 ene-vrm-wgpu = { path = "../../crates/ene-vrm-wgpu" }
-ene-domain.workspace = true
 ene-platform-os.workspace = true
 ene-plugin.workspace = true
 ene-plugin-runtime.workspace = true
-ene-rpc = { workspace = true, features = ["client-tls"] }
+ene-rpc = { workspace = true, features = ["audio", "client-tls"] }
+ene-workspace = { workspace = true, features = ["image"] }
+flume.workspace = true
+glam = "0.33"
 gpui.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-process-wrap.workspace = true
+raw-window-handle = "0.6"
+rtrb.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -58,15 +57,12 @@ futures-util.workspace = true
 embed-resource = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-enigo = "0.6"
-ashpd = { version = "0.13.13", default-features = false, features = ["screenshot", "async-io"] }
-ksni = "0.3.8"
+exwlshellev = "0.20.1"
 rustix.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.14", features = ["screensaver", "image"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]
-tray-icon = { version = "0.27", default-features = false }
-xcap = { version = "0.9.10", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

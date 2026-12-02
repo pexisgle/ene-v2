@@ -119,7 +119,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .when(expanded, |this| this.child(arguments_block(card, &theme)))
         .child(answers(card, window, &theme, cx))
         .when(card.standing_allowed, |this| {
-            this.child(standing_answer(card, &theme, cx))
+            this.child(standing_answer(card, window, &theme, cx))
         })
         .into_any_element()
 }
@@ -236,10 +236,17 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         )
 }
 
-fn standing_answer(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
+/// The standing permission, which also clears the screen for a local capture.
+fn standing_answer(
+    card: &w::Approval,
+    window: &Window,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> gpui::AnyElement {
     let pod = cx.entity();
     let id = card.id.clone();
     let digest = card.digest.clone();
+    let minimize = local_screen(card, window) && !crate::computer::portal_session();
     div()
         .h_flex()
         .flex_wrap()
@@ -252,14 +259,18 @@ fn standing_answer(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> g
             "次回から常に承認",
             ButtonStyle::new(Tone::Ghost),
             theme,
-            move |_, cx| {
-                pod.update(cx, |this, _| {
+            move |window, cx| {
+                if minimize {
+                    window.minimize_window();
+                }
+                pod.update(cx, |this, cx| {
                     answer(
                         this,
                         &id,
                         digest.clone(),
                         w::approval_answer::Choice::AlwaysAllow,
                     );
+                    cx.notify();
                 });
             },
         ))
@@ -295,7 +306,10 @@ fn answer_button(
             if minimize {
                 window.minimize_window();
             }
-            pod.update(cx, |this, _| answer(this, &id, digest.clone(), choice));
+            pod.update(cx, |this, cx| {
+                answer(this, &id, digest.clone(), choice);
+                cx.notify();
+            });
         },
     )
 }

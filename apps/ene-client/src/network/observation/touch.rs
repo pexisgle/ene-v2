@@ -4,7 +4,7 @@ pub(super) async fn report_touch(
     clients: &DeviceClient,
     device: &str,
     sources: &Sources,
-    touch: crate::renderer::AvatarTouch,
+    touch: crate::overlay::renderer::AvatarTouch,
     last: &mut HashMap<String, tokio::time::Instant>,
 ) {
     if sources.stale() {
@@ -24,7 +24,7 @@ pub(super) async fn report_touch(
     }
     let mut report = json!({"interaction":"click", "character":touch.character});
     if let Some(region) = touch.region {
-        use ene_client_core::avatar::TouchRegion;
+        use crate::overlay::core::avatar::TouchRegion;
         report["target"] = match region {
             TouchRegion::Head => "head",
             TouchRegion::Body => "body",
@@ -49,7 +49,7 @@ mod tests {
 
     #[tokio::test]
     async fn touching_the_avatar_only_crosses_the_network_with_both_grants() -> Result<()> {
-        use crate::renderer::AvatarTouch;
+        use crate::overlay::renderer::AvatarTouch;
         use connectrpc::{Response, Router, Server, handler_fn};
 
         let (received, mut reports) = mpsc::unbounded_channel();
@@ -93,7 +93,7 @@ mod tests {
         };
         let touch = AvatarTouch {
             character: "ene".into(),
-            region: Some(ene_client_core::avatar::TouchRegion::Body),
+            region: Some(crate::overlay::core::avatar::TouchRegion::Body),
         };
         for (local, grant) in [(false, true), (true, false), (true, true)] {
             ui.send_modify(|access| access.set(local, false));

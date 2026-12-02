@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
-use clap::{
-    Parser,
-    builder::{OsStringValueParser, TypedValueParser as _},
-};
+use clap::{Parser, builder::BoolishValueParser};
 use directories::ProjectDirs;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Serve the authenticated ene API")]
@@ -31,7 +31,7 @@ pub struct HostArgs {
         num_args = 0..=1,
         default_value = "0",
         default_missing_value = "1",
-        value_parser = OsStringValueParser::new().map(|value| !value.is_empty() && value != "0"),
+        value_parser = BoolishValueParser::new(),
     )]
     pub(crate) exit_on_stdin_eof: bool,
     #[arg(long, hide = true)]
@@ -68,6 +68,23 @@ impl HostArgs {
     }
 }
 
+/// The address a client is told to dial.
+///
+/// A wildcard bind is advertised as loopback: `connection.json` carries the
+/// owner token, so it never names an interface the operator did not choose to
+/// hand out.
+pub(crate) fn advertise(address: SocketAddr) -> SocketAddr {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), address.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), address.port())
+        }
+        _ => address,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +111,18 @@ mod tests {
         let v6 = HostArgs::try_parse_from(["ene-host", "--bind", "[::]:8080"])
             .expect("a non-loopback bind parses");
         assert_eq!(v6.bind.to_string(), "[::]:8080");
+    }
+
+    #[test]
+    fn the_published_endpoint_is_loopback_even_for_a_wildcard_bind() {
+        for (bound, published) in [
+            ("0.0.0.0:8080", "127.0.0.1:8080"),
+            ("[::]:8080", "[::1]:8080"),
+            ("127.0.0.1:8080", "127.0.0.1:8080"),
+            ("192.168.1.5:8080", "192.168.1.5:8080"),
+        ] {
+            let bound: SocketAddr = bound.parse().expect("a socket address");
+            assert_eq!(advertise(bound).to_string(), published, "{bound}");
+        }
     }
 }

@@ -81,13 +81,8 @@ impl w::SettingsService for Api {
             .await
             .map_err(rpc)?;
         let ids = model.models().await.map_err(rpc)?;
-        let metadata = ids
-            .iter()
-            .map(|id| models.catalog.metadata(&model.connection, id))
-            .collect();
         Response::ok(w::ModelList {
             ids,
-            metadata,
             ..Default::default()
         })
     }
@@ -155,7 +150,6 @@ impl w::SettingsService for Api {
         let answer = w::ProbeResult {
             connection_id,
             connection_revision,
-            checked_at: crate::actor::now(),
             status: status.into(),
             message,
             embedding_dimensions: dimensions,

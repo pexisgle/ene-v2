@@ -3,24 +3,34 @@ use anyhow::{Context, Result};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
 };
 
-pub(super) type Load<T> = flume::Receiver<Result<T>>;
+pub(super) type Load<T> = mpsc::Receiver<Result<T>>;
 type Job = Box<dyn FnOnce() + Send>;
 
-pub(crate) struct Loader(flume::Sender<Job>);
+#[derive(Debug)]
+pub struct Loader(mpsc::SyncSender<Job>);
 
 impl Loader {
     pub fn new() -> std::io::Result<Self> {
-        let (jobs, queue) = flume::bounded::<Job>(64);
+        // The receiver cannot be shared without a lock, so the two workers
+        // take turns waiting for the next job and drop the guard before they
+        // decode one.
+        let (jobs, queue) = mpsc::sync_channel::<Job>(64);
+        let queue = Arc::new(Mutex::new(queue));
         for _ in 0..2 {
-            let queue = queue.clone();
+            let queue = Arc::clone(&queue);
             thread::Builder::new()
                 .name("avatar-assets".into())
                 .spawn(move || {
-                    while let Ok(job) = queue.recv() {
+                    loop {
+                        let job = {
+                            let queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            queue.recv()
+                        };
+                        let Ok(job) = job else { break };
                         job();
                     }
                 })?;
@@ -40,15 +50,14 @@ impl Loader {
         &self,
         load: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<Load<T>> {
-        let (result, loaded) = flume::bounded(1);
+        let (result, loaded) = mpsc::sync_channel(1);
         self.0
             .try_send(Box::new(move || {
-                if !result.is_disconnected() {
-                    let loaded = catch_unwind(AssertUnwindSafe(load)).unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!("avatar asset could not be decoded"))
-                    });
-                    let _closed = result.send(loaded);
-                }
+                let loaded = catch_unwind(AssertUnwindSafe(load))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("avatar asset could not be decoded")));
+                // A dropped receiver means the character is gone, and the
+                // decoded asset is no longer wanted.
+                let _closed = result.send(loaded);
             }))
             .map_err(|_| anyhow::anyhow!("avatar asset loader is busy or unavailable"))?;
         Ok(loaded)
@@ -58,8 +67,8 @@ impl Loader {
 pub(super) fn poll<T>(receiver: &Load<T>) -> Option<Result<T>> {
     match receiver.try_recv() {
         Ok(result) => Some(result),
-        Err(flume::TryRecvError::Empty) => None,
-        Err(flume::TryRecvError::Disconnected) => {
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => {
             Some(Err(anyhow::anyhow!("avatar asset loader stopped")))
         }
     }

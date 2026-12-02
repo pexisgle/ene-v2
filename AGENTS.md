@@ -4,5 +4,5 @@ Read README.md and the relevant specifications under docs/ before changing behav
 - Keep host state transitions on the single actor. Perform model, plugin, and external IO in cancellable jobs with identity-checked completions.
 - Use anyhow for internal errors. Translate failures into Connect statuses at the boundary and keep credentials and private context out of diagnostics.
 - Never publish a tool call before its approval is bound to the exact receiver, normalized arguments and applicable run or device. Test changes to these invariants.
-- Preserve the ene-vrm implementation. Keep platform-specific window and input code at the edge of the desktop and avatar apps.
+- Keep platform-specific window, tray, observation, and input code in ene-platform-os and at the edge of ene-client.
 - Run cargo fmt --all -- --check, cargo clippy --workspace and cargo nextest run --workspace.

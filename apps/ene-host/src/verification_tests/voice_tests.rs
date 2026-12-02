@@ -214,7 +214,8 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
                     .ok_or_else(|| anyhow::anyhow!("no speech queue for the first companion"))?;
                 assert_eq!(
                     actor
-                        .speech_floor
+                        .speech
+                        .floor
                         .as_ref()
                         .map(|(companion, _)| companion.as_str()),
                     Some("ene")
@@ -231,8 +232,8 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
                     .ok_or_else(|| anyhow::anyhow!("no speech queue for the second companion"))?;
                 Ok((
                     queue,
-                    actor.speech_floor.clone(),
-                    actor.speech.contains_key("ene"),
+                    actor.speech.floor.clone(),
+                    actor.speech.speaking.contains_key("ene"),
                 ))
             })
         })
@@ -255,7 +256,7 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
     assert_eq!(completed.companion_id, "ken");
     assert_eq!(completed.utterance_id, utterance);
     let floor = host
-        .call(|actor| Box::pin(async move { Ok(actor.speech_floor.clone()) }))
+        .call(|actor| Box::pin(async move { Ok(actor.speech.floor.clone()) }))
         .await?;
     assert!(floor.is_none(), "a finished utterance releases the floor");
     host.shutdown.cancel();

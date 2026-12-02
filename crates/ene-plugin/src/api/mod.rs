@@ -7,7 +7,6 @@ mod embedding;
 mod harness;
 mod hook;
 mod http;
-mod llm;
 mod tool;
 mod wire;
 
@@ -17,6 +16,5 @@ pub use embedding::*;
 pub use harness::*;
 pub use hook::*;
 pub use http::*;
-pub use llm::*;
 pub use tool::*;
 pub use wire::*;

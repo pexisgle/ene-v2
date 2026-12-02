@@ -1,6 +1,7 @@
 //! Strawberry Milk Capsule palette, typography stacks, and GPUI Kit theme initialization.
 
 use gpui::{BoxShadow, Hsla, hsla, point, px, rgb};
+use std::sync::LazyLock;
 
 /// Corner radii named by surface scale.
 pub(crate) mod radius {
@@ -57,7 +58,18 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// The Strawberry Milk palette.
+    ///
+    /// The table never changes, so it is built once per process and copied from
+    /// the cache; every render that asks for the theme pays one `Hsla` copy
+    /// instead of rebuilding twenty-five colors.
     pub(crate) fn strawberry_milk() -> Self {
+        static THEME: LazyLock<Theme> = LazyLock::new(Theme::palette);
+        *THEME
+    }
+
+    /// The colors the cache holds; callers go through [`Theme::strawberry_milk`].
+    fn palette() -> Self {
         Self {
             bg_surface: rgb(0xfffdfd).into(),
             bg_milk: rgb(0xfadce6).into(),

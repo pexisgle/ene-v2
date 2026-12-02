@@ -137,7 +137,12 @@ async fn render(
     let pcm = if rate == WIRE_RATE {
         pcm
     } else {
-        resample_pcm16_mono(&pcm, rate, WIRE_RATE).ok()?
+        // Resampling one sentence is pure CPU work; it runs off the runtime so
+        // the queued sentences and the transcription stream keep flowing.
+        tokio::task::spawn_blocking(move || resample_pcm16_mono(&pcm, rate, WIRE_RATE))
+            .await
+            .ok()?
+            .ok()?
     };
     if pcm.len() > 12 * 1024 * 1024 || !pcm.len().is_multiple_of(2) {
         return None;

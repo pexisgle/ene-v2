@@ -64,8 +64,6 @@ pub enum Service {
     State,
     /// Perform HTTP exchanges through the broker.
     Http,
-    /// Call a model assigned to the task.
-    Models,
     /// Call the host's own tools.
     Tools,
 }
@@ -119,14 +117,9 @@ pub struct EntryPoint {
 pub struct ProviderConfiguration {
     /// Provider id, unique within the plugin.
     pub id: String,
-    /// Base URL of the provider.
-    pub endpoint: String,
     /// Adapter-specific options.
     #[serde(default = "object")]
     pub options: Value,
-    /// Configuration fields the host renders for this provider.
-    #[serde(default)]
-    pub settings: Vec<crate::provider::SettingField>,
     /// How the host attaches the credential.
     pub auth: crate::provider::AuthProfile,
     /// Routing the host enforces.
@@ -135,22 +128,15 @@ pub struct ProviderConfiguration {
     /// Extra headers added to every request.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Environment variable the host reads the credential from.
-    #[serde(default)]
-    pub environment_variable: Option<String>,
     /// Destinations the provider may reach.
     pub destinations: Vec<String>,
-    /// Models this provider serves.
-    #[serde(default)]
-    pub models: Vec<crate::provider::Model>,
     /// Which extensions this one provider serves. A provider that answers for
     /// several modalities (an OpenAI-compatible endpoint serving chat,
-    /// embeddings and speech) names all of them, so a host can tell which
-    /// `settings` and `models` apply to which request. Empty means the
-    /// entrypoint's `provides`.
+    /// embeddings and speech) names all of them. Empty means the entrypoint's
+    /// `provides`; a named extension the entrypoint does not provide is refused.
     #[serde(default)]
     pub extensions: Vec<Extension>,
 }
 fn object() -> Value {
-    serde_json::json!({})
+    Value::Object(Default::default())
 }

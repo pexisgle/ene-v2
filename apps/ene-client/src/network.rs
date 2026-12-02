@@ -19,7 +19,7 @@ mod voice;
 // The submodules reach this block through `use super::*`, so it carries the
 // names they share: the wire types, the RPC clients and the result alias. A
 // name that only one submodule uses belongs in that submodule instead.
-use crate::renderer::Renderer;
+use crate::overlay::renderer::Renderer;
 use actions::call;
 use anyhow::{Context, Result, ensure};
 pub(crate) use avatar_models::AvatarModels;
@@ -115,7 +115,7 @@ pub(crate) struct Network {
     pub workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
     pub voice: Option<mpsc::UnboundedReceiver<crate::sound::VoiceEvent>>,
     /// Avatar interactions the renderer saw, such as a click.
-    pub perception: tokio::sync::broadcast::Sender<crate::renderer::AvatarTouch>,
+    pub perception: tokio::sync::broadcast::Sender<crate::overlay::renderer::AvatarTouch>,
     /// The `eye.watch` rule the host registered.
     pub watch: WatchState,
 }

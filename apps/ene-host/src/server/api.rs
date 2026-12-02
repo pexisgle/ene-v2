@@ -65,6 +65,18 @@ impl Api {
     }
 }
 
+/// Awaits a long-running job, or the host shutdown when it comes first: a model,
+/// plugin or device call would otherwise outlive the graceful shutdown.
+async fn guarded<T: Send>(
+    host: &Host,
+    job: impl Future<Output = Result<T>> + Send,
+) -> Result<T, ConnectError> {
+    tokio::select! {
+        () = host.shutdown.cancelled() => Err(ConnectError::unavailable("host is stopped")),
+        value = job => value.map_err(rpc),
+    }
+}
+
 macro_rules! unary {
     ($method:ident, $input:ty, $output:ty, |$actor:ident, $request:ident| $body:expr) => {
         async fn $method(
@@ -129,10 +141,7 @@ impl w::HostService for Api {
             })
             .await
             .map_err(rpc)?;
-        tokio::select! {
-            () = self.0.shutdown.cancelled() => Err(ConnectError::unavailable("host is stopped")),
-            package = export.finish() => Response::ok(package),
-        }
+        Response::ok(guarded(&self.0, async move { Ok(export.finish().await) }).await?)
     }
     unary!(
         import_character,
@@ -154,11 +163,11 @@ impl w::HostService for Api {
     ) -> ServiceResult<w::Memories> {
         let cancel = self.0.shutdown.child_token();
         let _cancel = cancel.clone().drop_guard();
-        let memories = self
-            .0
-            .search_memories(request.to_owned_message(), &cancel)
-            .await
-            .map_err(rpc)?;
+        let memories = guarded(
+            &self.0,
+            self.0.search_memories(request.to_owned_message(), &cancel),
+        )
+        .await?;
         Response::ok(memories)
     }
     unary!(
@@ -187,12 +196,12 @@ impl w::HostService for Api {
             .into_option()
             .ok_or_else(|| ConnectError::invalid_argument("model required"))?;
         let (models, connection) = self.connection(selection.connection_id.clone()).await?;
-        let model = models.model(selection, connection).await.map_err(rpc)?;
+        let model = guarded(&self.0, models.model(selection, connection)).await?;
         let system = format!(
             "Reply once using the following fictional character profile.\n{}",
             crate::character::persona(profile).prompt()
         );
-        let text = model.text(&system, &request.input).await.map_err(rpc)?;
+        let text = guarded(&self.0, model.text(&system, &request.input)).await?;
         Response::ok(w::Text {
             text,
             ..Default::default()
@@ -289,12 +298,6 @@ impl w::ClientService for Api {
         w::Activation,
         |actor, req| crate::device::activate(actor, req).await
     );
-    unary!(
-        get_perception_frame,
-        w::PerceptionFrameRequest,
-        w::ScreenFrame,
-        |actor, req| crate::device::perception::perception_frame(actor, &req)
-    );
     unary!(report_perception, w::Perception, w::Empty, |actor, req| {
         crate::device::perception::perception(actor, req).await
     });
@@ -387,7 +390,7 @@ impl w::VoiceService for Api {
                         device, generation, rate, pcm: buffer.clone(),
                         request_key: chunk.request_key.clone(), diagnostic, finalize: false,
                     };
-                    match crate::voice::transcribe_capture(&host, capture).await {
+                    match guarded(&host, crate::voice::transcribe_capture(&host, capture)).await {
                         Ok(transcription) => yield transcription,
                         Err(error) => tracing::debug!(%error, "the interim transcript was skipped"),
                     }
@@ -397,10 +400,11 @@ impl w::VoiceService for Api {
                         Err(ConnectError::aborted("audio commit does not match its source"))?;
                     }
                     interim = Interim::default();
-                    yield crate::voice::transcribe_capture(&host, crate::voice::AudioCapture {
+                    let capture = crate::voice::AudioCapture {
                         device, generation, rate, pcm: std::mem::take(&mut buffer),
                         request_key: chunk.request_key, diagnostic, finalize: true,
-                    }).await.map_err(rpc)?;
+                    };
+                    yield guarded(&host, crate::voice::transcribe_capture(&host, capture)).await?;
                 }
             }
         });
@@ -519,7 +523,6 @@ mod tests {
 
     async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
         let state = tempfile::tempdir()?;
-        std::fs::create_dir(state.path().join("conversations"))?;
         let (host, actor) = Actor::start(state.path().to_owned()).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}/rpc", listener.local_addr()?);

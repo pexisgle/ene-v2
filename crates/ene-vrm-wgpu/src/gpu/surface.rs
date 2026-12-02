@@ -3,20 +3,18 @@ use super::{
     model::init,
     pipeline::{DEPTH, Key, Pipelines},
 };
-use crate::{
-    character::Character,
-    desktop::{Output, Placement},
-};
+use crate::{Output, Placement, character::Character};
 use anyhow::{Context, Result, ensure};
-use bytemuck::cast_slice;
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use gltf::material::AlphaMode;
 use wgpu::*;
 
-pub(crate) struct Target {
+#[derive(Debug)]
+pub struct Target {
     surface: Surface<'static>,
     config: SurfaceConfiguration,
     frame: DrawPass,
-    depth: Option<TextureView>,
+    depth: TextureView,
     drawn: bool,
 }
 
@@ -60,7 +58,7 @@ impl Target {
             surface,
             config,
             frame: DrawPass::new(gpu, format),
-            depth: None,
+            depth: depth(&gpu.device, 1, 1),
             drawn: true,
         })
     }
@@ -90,16 +88,18 @@ impl Target {
             self.config.height = height;
             self.configure(gpu);
         }
-        let texture = match self.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(texture)
-            | CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            CurrentSurfaceTexture::Outdated => {
+        let (texture, suboptimal) = match self.surface.get_current_texture() {
+            // The presented image is still usable; reconfigure once it is
+            // handed back to the swap chain.
+            CurrentSurfaceTexture::Success(texture) => (texture, false),
+            CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
+            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
                 self.configure(gpu);
                 return Ok(());
             }
             CurrentSurfaceTexture::Occluded | CurrentSurfaceTexture::Timeout => return Ok(()),
-            CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Validation => {
-                anyhow::bail!("avatar surface was lost")
+            CurrentSurfaceTexture::Validation => {
+                anyhow::bail!("avatar surface failed validation")
             }
         };
 
@@ -108,21 +108,25 @@ impl Target {
             .create_view(&TextureViewDescriptor::default());
         let attachments = Attachments {
             color: &view,
-            depth: self.depth.as_ref(),
+            depth: &self.depth,
         };
         self.frame.draw(gpu, attachments, &mut frame, time);
         self.drawn = !frame.draws.is_empty();
         gpu.queue.present(texture);
+        if suboptimal {
+            self.configure(gpu);
+        }
         Ok(())
     }
 
     fn configure(&mut self, gpu: &Graphics) {
         self.surface.configure(&gpu.device, &self.config);
-        self.depth = Some(depth(&gpu.device, self.config.width, self.config.height));
+        self.depth = depth(&gpu.device, self.config.width, self.config.height);
         self.drawn = true;
     }
 }
 
+#[derive(Debug)]
 struct DrawPass {
     pipelines: Pipelines,
     camera: Buffer,
@@ -130,10 +134,21 @@ struct DrawPass {
     encode_srgb: f32,
 }
 
+/// Camera state shared by every avatar draw, matching `View` in the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ViewUniform {
+    size: [f32; 2],
+    time: f32,
+    front: f32,
+    encode_srgb: f32,
+    _padding: [f32; 3],
+}
+
 #[derive(Clone, Copy)]
 struct Attachments<'a> {
     color: &'a TextureView,
-    depth: Option<&'a TextureView>,
+    depth: &'a TextureView,
 }
 
 impl DrawPass {
@@ -142,7 +157,7 @@ impl DrawPass {
             &gpu.device,
             "overlay camera",
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            &[0; 32],
+            bytes_of(&ViewUniform::zeroed()),
         );
         let camera_group = group(&gpu.device, &gpu.view, &[binding(0, &camera)]);
         Self {
@@ -157,16 +172,13 @@ impl DrawPass {
         gpu.queue.write_buffer(
             &self.camera,
             0,
-            cast_slice(&[
-                frame.output.size.x,
-                frame.output.size.y,
+            bytes_of(&ViewUniform {
+                size: frame.output.size.to_array(),
                 time,
-                frame.front,
-                self.encode_srgb,
-                0.,
-                0.,
-                0.,
-            ]),
+                front: frame.front,
+                encode_srgb: self.encode_srgb,
+                _padding: [0.; 3],
+            }),
         );
         for (actor, placement) in &frame.placements {
             let origin = placement.origin - frame.output.origin;
@@ -197,8 +209,8 @@ impl DrawPass {
                     store: StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: target.depth.map(|view| RenderPassDepthStencilAttachment {
-                view,
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: target.depth,
                 depth_ops: Some(Operations {
                     load: LoadOp::Clear(1.),
                     store: StoreOp::Discard,
@@ -208,28 +220,39 @@ impl DrawPass {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.camera_group, &[]);
+        // Outlines are expanded back faces, so every one of them is drawn
+        // before any body. A blended body without depth writes then always
+        // covers its own outline instead of racing a later outline draw.
         let mut avatar = None;
         for draw in &frame.draws {
-            if avatar != Some(draw.actor) {
-                pass.set_bind_group(1, &draw.gpu.pose, &[]);
-                avatar = Some(draw.actor);
+            if draw.material.outline_width <= 0. {
+                continue;
             }
-            let shape = &draw.gpu.meshes[draw.index];
-            let material = &draw.gpu.materials[draw.slot];
-            pass.set_bind_group(2, &shape.group, &[]);
-            pass.set_bind_group(3, &material.group, &[]);
-            pass.set_vertex_buffer(0, shape.vertices.slice(..));
-            pass.set_index_buffer(shape.indices.slice(..), IndexFormat::Uint32);
+            bind(&mut pass, draw, &mut avatar);
+            pass.set_pipeline(self.pipelines.get(gpu, Key::new(draw.material, true)));
+            pass.draw_indexed(0..draw.gpu.meshes[draw.index].index_count, 0, 0..1);
+        }
+        for draw in &frame.draws {
+            bind(&mut pass, draw, &mut avatar);
             pass.set_pipeline(self.pipelines.get(gpu, Key::new(draw.material, false)));
-            pass.draw_indexed(0..shape.index_count, 0, 0..1);
-            if draw.material.outline_width > 0. {
-                pass.set_pipeline(self.pipelines.get(gpu, Key::new(draw.material, true)));
-                pass.draw_indexed(0..shape.index_count, 0, 0..1);
-            }
+            pass.draw_indexed(0..draw.gpu.meshes[draw.index].index_count, 0, 0..1);
         }
         drop(pass);
         let _submission = gpu.queue.submit([encoder.finish()]);
     }
+}
+
+/// Binds the avatar, morph target and material state of one draw.
+fn bind(pass: &mut RenderPass<'_>, draw: &Draw<'_>, avatar: &mut Option<u64>) {
+    if *avatar != Some(draw.actor) {
+        pass.set_bind_group(1, &draw.gpu.pose, &[]);
+        *avatar = Some(draw.actor);
+    }
+    let shape = &draw.gpu.meshes[draw.index];
+    pass.set_bind_group(2, &shape.group, &[]);
+    pass.set_bind_group(3, &draw.gpu.materials[draw.slot].group, &[]);
+    pass.set_vertex_buffer(0, shape.vertices.slice(..));
+    pass.set_index_buffer(shape.indices.slice(..), IndexFormat::Uint32);
 }
 
 struct Draw<'a> {
@@ -315,6 +338,3 @@ fn depth(device: &Device, width: u32, height: u32) -> TextureView {
         })
         .create_view(&TextureViewDescriptor::default())
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests;

@@ -5,6 +5,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::{fmt, str::FromStr};
 use targets::pattern_matches;
 use url::Url;
 
@@ -13,9 +14,8 @@ const COMMAND_KEYS: &[&str] = &["command", "cmd", "script"];
 const URL_KEYS: &[&str] = &["url", "uri", "endpoint"];
 
 /// Destructive shell patterns the host blocks outright, before saved rules.
+/// `rm` on the filesystem root is tokenized separately in `denies_root_removal`.
 const DESTRUCTIVE_COMMANDS: &[&str] = &[
-    "rm -rf /",
-    "rm -fr /",
     "mkfs.",
     ":(){ :|:& };:",
     "format c:",
@@ -27,11 +27,8 @@ const DESTRUCTIVE_COMMANDS: &[&str] = &[
     "remove-item -recurse -force c:/windows",
 ];
 
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, strum::Display, strum::EnumString,
-)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
 pub enum Effect {
     Read,
     Write,
@@ -40,6 +37,58 @@ pub enum Effect {
     Delete,
     Payment,
     System,
+}
+
+impl Effect {
+    const ALL: [Self; 7] = [
+        Self::Read,
+        Self::Write,
+        Self::Execute,
+        Self::Send,
+        Self::Delete,
+        Self::Payment,
+        Self::System,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Execute => "execute",
+            Self::Send => "send",
+            Self::Delete => "delete",
+            Self::Payment => "payment",
+            Self::System => "system",
+        }
+    }
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Debug)]
+pub struct UnknownEffect;
+
+impl fmt::Display for UnknownEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown effect")
+    }
+}
+
+impl std::error::Error for UnknownEffect {}
+
+impl FromStr for Effect {
+    type Err = UnknownEffect;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|effect| effect.name().eq_ignore_ascii_case(text))
+            .ok_or(UnknownEffect)
+    }
 }
 
 /// Ordered by precedence when several saved rules match.
@@ -156,6 +205,30 @@ pub fn fingerprint(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(identity_bytes(value)?)))
 }
 
+/// Keys a request fingerprint under a secret the client never receives.
+///
+/// RFC 2104 HMAC-SHA256, so a hostile client cannot reproduce the receipt hash
+/// from the request alone and replay another client's mutation. `sha2` is
+/// already the only hash dependency, so this costs no extra crate.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut padded = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        padded[..32].copy_from_slice(Sha256::digest(key).as_slice());
+    } else {
+        padded[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(padded.map(|byte| byte ^ 0x36));
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(padded.map(|byte| byte ^ 0x5c));
+    outer.update(inner.finalize());
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(outer.finalize().as_slice());
+    digest
+}
+
 fn identity_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut value = serde_json::to_value(value)?;
     value.sort_all_objects();
@@ -186,7 +259,7 @@ impl Rule<'_> {
     }
 }
 
-pub fn operation_matches(pattern: &str, operation: &str) -> bool {
+fn operation_matches(pattern: &str, operation: &str) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return false;
@@ -203,6 +276,56 @@ pub enum Gate {
     Card { standing_allowed: bool },
     Assess { standing_allowed: bool },
     Allow,
+}
+
+/// What a direct user message asks an approval card to do. Dialogue may only
+/// answer a card the user actually typed an answer for, so the wording rule is
+/// pure and lives beside the gate that produced the card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DialogueApproval {
+    Allow,
+    Deny,
+    /// The answer named a card, but not the one the request is about.
+    TargetMismatch,
+    /// The message is not an explicit approval or refusal.
+    Unclear,
+}
+
+/// Reads a direct user message as an approval answer.
+///
+/// A bare word approves or refuses whichever card the turn is about, while
+/// `approve <id>` and `承認 <id>` may only answer the card they name. Anything
+/// else is not an approval, which is what keeps an ambiguous sentence from
+/// standing in for a permission decision.
+pub fn parse_dialogue_approval(direct: &str, target: &str) -> DialogueApproval {
+    let normalized = direct
+        .trim()
+        .trim_end_matches(['。', '!', '！', '.'])
+        .to_lowercase();
+    match normalized.as_str() {
+        "承認" | "いいよ" | "いいよ、進めて" | "進めて" | "approve" | "yes" | "go ahead" =>
+        {
+            return DialogueApproval::Allow;
+        }
+        "拒否" | "やめて" | "deny" | "no" => return DialogueApproval::Deny,
+        _ => {}
+    }
+    let Some((prefix, named)) = normalized.split_once(' ') else {
+        return DialogueApproval::Unclear;
+    };
+    let allow = match prefix {
+        "approve" | "承認" => true,
+        "deny" | "拒否" => false,
+        _ => return DialogueApproval::Unclear,
+    };
+    if named.trim() != target {
+        return DialogueApproval::TargetMismatch;
+    }
+    if allow {
+        DialogueApproval::Allow
+    } else {
+        DialogueApproval::Deny
+    }
 }
 
 pub fn gate(
@@ -243,16 +366,13 @@ fn default_avatar_gesture(target: &Target) -> bool {
         )
 }
 
-pub fn hard_denied(action: &Action) -> bool {
+fn hard_denied(action: &Action) -> bool {
     let effect = action.target.effect;
     if matches!(effect, Effect::Payment | Effect::System) {
         return true;
     }
-    let name = action
-        .target
-        .operation
-        .to_ascii_lowercase()
-        .replace(['.', '-', '/'], "_");
+    let mut name = action.target.operation.replace(['.', '-', '/'], "_");
+    name.make_ascii_lowercase();
     if [
         "payment",
         "banking",
@@ -271,6 +391,10 @@ pub fn hard_denied(action: &Action) -> bool {
         .any(|(key, value)| prohibited_argument(key, value, effect))
 }
 
+fn is_key(keys: &[&str], key: &str) -> bool {
+    keys.iter().any(|known| known.eq_ignore_ascii_case(key))
+}
+
 fn prohibited_argument(key: &str, value: &Value, effect: Effect) -> bool {
     match value {
         Value::Object(entries) => entries
@@ -280,64 +404,179 @@ fn prohibited_argument(key: &str, value: &Value, effect: Effect) -> bool {
             .iter()
             .any(|value| prohibited_argument(key, value, effect)),
         Value::String(value) => {
-            let key = key.to_ascii_lowercase();
-            if URL_KEYS.contains(&key.as_str())
-                && Url::parse(value).is_ok_and(|url| !ene_domain::safe_http_url(&url))
+            if is_key(URL_KEYS, key)
+                && Url::parse(value).is_ok_and(|url| !crate::net::safe_http_url(&url))
             {
                 return true;
             }
-            if effect != Effect::Read && PATH_KEYS.contains(&key.as_str()) {
-                let path = value.replace('\\', "/").to_ascii_lowercase();
-                return path.split('/').any(|part| part == "..")
-                    || ["/etc", "/boot", "/dev", "/system", "c:/windows"]
-                        .iter()
-                        .any(|base| {
-                            path == *base
-                                || path
-                                    .strip_prefix(base)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        });
+            if effect != Effect::Read && is_key(PATH_KEYS, key) {
+                return protected_path(value);
             }
             // Only destructive shell arguments are hard-blocked; everything else
             // stays subject to the normal effect gating and approval.
-            COMMAND_KEYS.contains(&key.as_str()) && denied_command(value).is_some()
+            is_key(COMMAND_KEYS, key) && denied_command(value)
         }
         _ => false,
     }
 }
 
-/// The destructive pattern a shell command matches, case- and
-/// whitespace-insensitively, when the host blocks it outright.
-pub fn denied_command(command: &str) -> Option<&'static str> {
-    let collapsed = command
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    for pattern in DESTRUCTIVE_COMMANDS {
-        let hit = if matches!(*pattern, "rm -rf /" | "rm -fr /") {
-            collapsed == *pattern
-                || collapsed.starts_with(&format!("{pattern} "))
-                || collapsed.starts_with(&format!("{pattern}*"))
-                || collapsed.contains(&format!("; {pattern}"))
-                || collapsed.contains(&format!("&& {pattern}"))
-        } else {
-            collapsed.contains(pattern)
-        };
-        if hit {
-            return Some(pattern);
+/// Whether a path escapes upward or names a protected system location, after
+/// the aliases Windows and POSIX accept for it (`//?/`, `//`, `/./`) are folded.
+fn protected_path(value: &str) -> bool {
+    const POSIX: [&str; 4] = ["etc", "boot", "dev", "system"];
+    let value = value.replace('\\', "/");
+    let mut rest = value.as_str();
+    let mut rooted = rest.starts_with('/');
+    for prefix in ["//?/unc/", "//./unc/", "//?/", "//./"] {
+        if rest
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            rest = &rest[prefix.len()..];
+            rooted = true;
+            break;
         }
     }
-    if collapsed.contains("dd ") && collapsed.contains(" of=/dev/") {
-        return Some("dd of=/dev/");
+    let mut segments = rest.split('/').filter(|part| !matches!(*part, "" | "."));
+    let first = segments.next();
+    if first == Some("..") || segments.clone().any(|part| part == "..") {
+        return true;
     }
-    None
+    first.is_some_and(|first| {
+        (rooted && POSIX.iter().any(|base| base.eq_ignore_ascii_case(first)))
+            || (first.eq_ignore_ascii_case("c:")
+                && segments
+                    .next()
+                    .is_some_and(|next| next.eq_ignore_ascii_case("windows")))
+    })
+}
+
+/// Whether the host blocks a shell command outright, case- and
+/// whitespace-insensitively.
+fn denied_command(command: &str) -> bool {
+    let mut collapsed = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.make_ascii_lowercase();
+    DESTRUCTIVE_COMMANDS
+        .iter()
+        .any(|pattern| collapsed.contains(pattern))
+        || (collapsed.contains("dd ") && collapsed.contains(" of=/dev/"))
+        || command
+            .to_ascii_lowercase()
+            .split([';', '&', '|', '\n'])
+            .any(denies_root_removal)
+}
+
+/// `rm` with recursive and force flags (possibly split or long-form) aimed at
+/// `/` or `/*`, behind any `sudo`, `env` or `doas` prefix.
+fn denies_root_removal(segment: &str) -> bool {
+    let mut tokens = segment.split_whitespace().skip_while(|token| {
+        matches!(*token, "sudo" | "env" | "doas")
+            || (token.contains('=') && !token.starts_with('-'))
+    });
+    if tokens
+        .next()
+        .is_none_or(|program| program.rsplit('/').next() != Some("rm"))
+    {
+        return false;
+    }
+    let (mut recursive, mut force, mut root) = (false, false, false);
+    for token in tokens {
+        match token {
+            "--recursive" => recursive = true,
+            "--force" => force = true,
+            "/" => root = true,
+            _ if token.starts_with("/*") => root = true,
+            _ if token.starts_with('-') && !token.starts_with("--") => {
+                recursive |= token.contains('r');
+                force |= token.contains('f');
+            }
+            _ => {}
+        }
+    }
+    recursive && force && root
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hmac_sha256_matches_the_rfc_4231_vectors() {
+        assert_eq!(
+            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hex::encode(hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_separates_the_key_from_the_message() {
+        assert_ne!(hmac_sha256(b"a", b"b"), hmac_sha256(b"b", b"a"));
+        assert_eq!(hmac_sha256(b"key", b"text"), hmac_sha256(b"key", b"text"));
+    }
+
+    #[test]
+    fn a_bare_answer_approves_the_card_the_turn_is_about() {
+        for direct in [
+            "承認",
+            "いいよ",
+            "進めて",
+            "approve",
+            "Yes。",
+            " go ahead. ",
+        ] {
+            assert_eq!(
+                parse_dialogue_approval(direct, "card-1"),
+                DialogueApproval::Allow,
+                "{direct}"
+            );
+        }
+        for direct in ["拒否", "やめて", "deny", "no"] {
+            assert_eq!(
+                parse_dialogue_approval(direct, "card-1"),
+                DialogueApproval::Deny,
+                "{direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_answer_only_answers_the_card_it_names() {
+        assert_eq!(
+            parse_dialogue_approval("approve card-1", "card-1"),
+            DialogueApproval::Allow
+        );
+        assert_eq!(
+            parse_dialogue_approval("deny card-1", "card-1"),
+            DialogueApproval::Deny
+        );
+        assert_eq!(
+            parse_dialogue_approval("approve card-2", "card-1"),
+            DialogueApproval::TargetMismatch
+        );
+        assert_eq!(
+            parse_dialogue_approval("approve card-1 please", "card-1"),
+            DialogueApproval::TargetMismatch
+        );
+    }
+
+    #[test]
+    fn anything_else_is_not_an_approval() {
+        for direct in ["", "maybe", "could you approve this?", "card-1"] {
+            assert_eq!(
+                parse_dialogue_approval(direct, "card-1"),
+                DialogueApproval::Unclear,
+                "{direct}"
+            );
+        }
+    }
 
     fn action(effect: Effect) -> Result<Action> {
         Action::new(
@@ -892,6 +1131,77 @@ mod tests {
         );
         let transfer = for_operation("crypto.transfer.send", Effect::Send, json!({}))?;
         assert_eq!(gate(&transfer, &[], Mode::FullAccess, false)?, Gate::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn path_aliases_of_protected_locations_are_hard_denied() -> Result<()> {
+        for path in [
+            "//etc/passwd",
+            "/./etc/shadow",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            "c://windows/system32",
+            "//?/unc/etc/passwd",
+            "src/../secret",
+        ] {
+            let action = for_operation("work.write", Effect::Write, json!({"path": path}))?;
+            assert!(hard_denied(&action), "{path} must be hard-denied");
+        }
+        for path in ["src/main.rs", "/home/user/etc/passwd", "./notes/a.txt"] {
+            let action = for_operation("work.write", Effect::Write, json!({"path": path}))?;
+            assert!(!hard_denied(&action), "{path} must pass");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn destructive_commands_are_found_behind_wrappers_and_separators() {
+        for command in [
+            "sudo rm -rf /",
+            "a;rm -rf /",
+            "a&&rm -rf /",
+            "a || rm -rf /",
+            "rm -r -f /",
+            "rm --recursive --force /",
+            "env FOO=1 rm -fr /*",
+            "echo hi\nrm -rf /",
+        ] {
+            assert!(denied_command(command), "{command}");
+        }
+        for command in [
+            "cd build && rm -rf /tmp/build",
+            "rm -rf build",
+            "rm -r /",
+            "echo rm -rf /",
+        ] {
+            assert!(!denied_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn effects_round_trip_through_text() {
+        for effect in Effect::ALL {
+            assert_eq!(effect.to_string().parse::<Effect>().ok(), Some(effect));
+        }
+        assert_eq!("EXECUTE".parse::<Effect>().ok(), Some(Effect::Execute));
+        assert!("other".parse::<Effect>().is_err());
+    }
+
+    #[test]
+    fn allow_patterns_normalize_paths_and_do_not_cross_directories() -> Result<()> {
+        let matches = |pattern: &str, path: &str, mode: RuleEffect| -> Result<bool> {
+            let action = for_operation("work.write", Effect::Write, json!({"path": path}))?;
+            Ok(pattern_matches(pattern, &action, mode))
+        };
+        assert!(matches("src/*.rs", "src//main.rs", RuleEffect::Allow)?);
+        assert!(!matches(
+            "src/*.rs",
+            "src/nested/main.rs",
+            RuleEffect::Allow
+        )?);
+        assert!(!matches("src/**", "src/../secret.txt", RuleEffect::Allow)?);
+        assert!(matches("src/**", "src/../secret.txt", RuleEffect::Deny)?);
+        assert!(matches("src/**", "src/a/b.rs", RuleEffect::Allow)?);
         Ok(())
     }
 

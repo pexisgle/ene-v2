@@ -148,7 +148,6 @@ mod tests {
     #[tokio::test]
     async fn character_reactions_cannot_outlive_a_stop_or_device_switch() -> Result<()> {
         let state = tempfile::tempdir()?;
-        std::fs::create_dir(state.path().join("conversations"))?;
         let (host, running) = Actor::start(state.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {
@@ -159,7 +158,7 @@ mod tests {
                 let (before_switch, _) = admit_character_event(actor, &companion);
                 assert!(!accept_character_completion(actor, &stopped).await?);
                 actor.activations.insert(
-                    ene_domain::CompanionId::try_from("ene".to_owned())?,
+                    ene_core::id::CompanionId::try_from("ene".to_owned())?,
                     w::Activation {
                         device_id: "next-device".into(),
                         generation: 1,

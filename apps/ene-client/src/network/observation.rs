@@ -1,4 +1,5 @@
-mod touch;
+//! Foreground-window observation: the `eye.watch` rule, the periodic sample
+//! and the avatar interactions the renderer reports.
 
 use super::*;
 use std::sync::Arc;
@@ -11,11 +12,16 @@ const SAMPLE: Duration = Duration::from_secs(5);
 const SCREEN_SAMPLE: Duration = Duration::from_secs(20);
 /// Idle past this many seconds counts as away from the machine.
 const IDLE_THRESHOLD: u64 = 120;
+/// How long a lock probe may take before the screen counts as unreadable.
+#[cfg(target_os = "linux")]
+const LOCK_PROBE: Duration = Duration::from_secs(2);
+/// Interactions of one companion closer together than this are one report.
+const TOUCH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The `eye.watch` rule the host last registered, if any.
-#[derive(Clone, Debug, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+/// The `eye.watch` rule exactly as the host dispatches it.
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Watch {
+struct Rule {
     /// A substring or regular expression matched against the window title or app id.
     target_pattern: String,
     match_kind: MatchKind,
@@ -38,33 +44,60 @@ pub(crate) enum NotifyOn {
     TitleChange,
 }
 
+/// A rule's target, compiled once when the host registers the rule.
+///
+/// The schema documents `target_pattern` as a substring or regular expression,
+/// so it is compiled case-insensitively and kept as a substring when it is not
+/// valid regex. A pattern that matches nothing is the model's mistake, not a
+/// reason to fail the operation.
+enum Target {
+    Pattern(regex::Regex),
+    Text(String),
+}
+
+impl Target {
+    fn new(pattern: &str) -> Self {
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .map_or_else(|_| Self::Text(pattern.to_lowercase()), Self::Pattern)
+    }
+
+    fn is_match(&self, subject: &str) -> bool {
+        match self {
+            Self::Pattern(pattern) => pattern.is_match(subject),
+            Self::Text(text) => subject.to_lowercase().contains(text),
+        }
+    }
+}
+
+/// The rule the host last registered.
+pub(crate) struct Watch {
+    match_kind: MatchKind,
+    notify_on: NotifyOn,
+    target: Target,
+}
+
 impl Watch {
     /// Parses the rule the host dispatched; a disabled rule clears the watch.
     pub(crate) fn parse(args: Value) -> Result<Option<Self>> {
-        let watch: Self = serde_json::from_value(args)?;
-        Ok(watch.enabled.then_some(watch))
+        let rule: Rule = serde_json::from_value(args)?;
+        if !rule.enabled {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            match_kind: rule.match_kind,
+            notify_on: rule.notify_on,
+            target: Target::new(&rule.target_pattern),
+        }))
     }
 
     /// Whether the observed window matches this rule's target.
-    ///
-    /// The schema documents `target_pattern` as a substring or regular
-    /// expression, so it is compiled case-insensitively and falls back to a
-    /// substring when it is not valid regex. A pattern that matches nothing is
-    /// the model's mistake, not a reason to fail the operation.
     fn matches(&self, window: &ene_platform_os::Window) -> bool {
-        let subject = match self.match_kind {
+        self.target.is_match(match self.match_kind {
             MatchKind::Title => &window.title,
             MatchKind::AppId => &window.app_id,
-        };
-        match regex::RegexBuilder::new(&self.target_pattern)
-            .case_insensitive(true)
-            .build()
-        {
-            Ok(pattern) => pattern.is_match(subject),
-            Err(_) => subject
-                .to_lowercase()
-                .contains(&self.target_pattern.to_lowercase()),
-        }
+        })
     }
 
     /// The transition this sample represents, if the rule fired.
@@ -105,7 +138,7 @@ pub(crate) fn supported() -> bool {
     {
         // Opening an observer is the probe: a compositor without the
         // toplevel protocol is reported as unsupported.
-        crate::observe_linux::Observer::open().is_some()
+        ene_platform_os::observe_linux::Observer::open().is_some()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -120,7 +153,7 @@ pub(crate) fn watch_capability() -> w::Capability {
         description: "Watch for a window becoming active, losing focus, or changing title, and \
                       report it as soon as it matches."
             .into(),
-        schema_json: capability_schema::<Watch>().to_string(),
+        schema_json: capability_schema::<Rule>().to_string(),
         ..Default::default()
     }
 }
@@ -152,7 +185,7 @@ pub(super) struct Sources {
     pub(super) active: watch::Receiver<Vec<w::Activation>>,
     pub(super) enabled: watch::Receiver<bool>,
     pub(super) access: watch::Receiver<DeviceAccess>,
-    pub(super) touches: tokio::sync::broadcast::Receiver<crate::renderer::AvatarTouch>,
+    pub(super) touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
     pub(super) plugins: watch::Receiver<Arc<[crate::plugins::ClientPlugin]>>,
     pub(super) watch: WatchState,
 }
@@ -193,53 +226,27 @@ impl Sources {
     }
 }
 
-/// What the previous round saw, so an unchanged screen is not reported twice.
+/// The screen handles one session keeps open.
+///
+/// The sample and the interaction path both read the foreground window through
+/// this value, so a compositor lock is watched once instead of once per check.
 #[derive(Default)]
-struct Progress {
-    sample: Option<Sample>,
-    window: Option<ene_platform_os::Window>,
-    reported: Option<tokio::time::Instant>,
+struct Screen {
     #[cfg(target_os = "linux")]
-    observer: Option<crate::observe_linux::Observer>,
+    observer: Option<ene_platform_os::observe_linux::Observer>,
     #[cfg(target_os = "linux")]
     lock: Option<ene_platform_os::screen_lock::ScreenLock>,
 }
 
-impl Progress {
-    /// Forgets the last report so the next round is sent in full.
-    fn forget(&mut self) {
-        self.sample = None;
-        self.window = None;
-        self.reported = None;
-    }
-
-    async fn darkened(
-        &mut self,
-        sources: &Sources,
-        clients: &DeviceClient,
-        device: &str,
-        targets: &[u64],
-    ) {
-        if self.sample.is_some() {
-            report_observation(sources, clients, device, targets, ("", ""), None).await;
-        }
-        self.restart();
-    }
-
-    /// Forgets the last report and drops the observer with it.
-    fn restart(&mut self) {
-        self.forget();
-        #[cfg(target_os = "linux")]
-        {
-            self.observer = None;
-        }
-    }
-
-    /// A Wayland lock surface can leave the last toplevel marked as active.
+impl Screen {
+    /// Whether the desktop is showing this session rather than a lock surface.
+    ///
+    /// A Wayland lock surface can leave the last toplevel marked as active, so
+    /// a portal session is asked about the lock before the observer is trusted.
     async fn unlocked(&mut self) -> bool {
         #[cfg(target_os = "linux")]
         if crate::computer::portal_session() {
-            return tokio::time::timeout(Duration::from_secs(2), async {
+            return tokio::time::timeout(LOCK_PROBE, async {
                 if self.lock.is_none() {
                     self.lock = ene_platform_os::screen_lock::ScreenLock::open().await;
                 }
@@ -260,10 +267,7 @@ impl Progress {
     /// Reads the foreground window through the channel this platform allows.
     fn observation(&mut self, unlocked: bool) -> ene_platform_os::Observation {
         if !unlocked {
-            #[cfg(target_os = "linux")]
-            {
-                self.observer = None;
-            }
+            self.forget();
             return ene_platform_os::Observation::default();
         }
         #[cfg(target_os = "linux")]
@@ -273,11 +277,11 @@ impl Progress {
             // instead of quietly falling back to XWayland, and the
             // screenshot portal is never bypassed.
             if self.observer.is_none() {
-                self.observer = crate::observe_linux::Observer::open();
+                self.observer = ene_platform_os::observe_linux::Observer::open();
             }
             self.observer
                 .as_mut()
-                .map_or_default(crate::observe_linux::Observer::observe)
+                .map_or_default(ene_platform_os::observe_linux::Observer::observe)
         }
         #[cfg(windows)]
         {
@@ -287,6 +291,47 @@ impl Progress {
         {
             ene_platform_os::Observation::default()
         }
+    }
+
+    /// Drops the observer, so the next round re-reads the toplevel list.
+    fn forget(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.observer = None;
+        }
+    }
+}
+
+/// What the previous round saw, so an unchanged screen is not reported twice.
+#[derive(Default)]
+struct Progress {
+    sample: Option<Sample>,
+    window: Option<ene_platform_os::Window>,
+    reported: Option<tokio::time::Instant>,
+}
+
+impl Progress {
+    /// Forgets the last report so the next round is sent in full.
+    fn forget(&mut self) {
+        self.sample = None;
+        self.window = None;
+        self.reported = None;
+    }
+
+    /// Tells the host once that the screen went dark, then starts over.
+    async fn darkened(
+        &mut self,
+        screen: &mut Screen,
+        sources: &Sources,
+        clients: &DeviceClient,
+        device: &str,
+        targets: &[u64],
+    ) {
+        if self.sample.is_some() {
+            report_observation(sources, clients, device, targets, ("", ""), None).await;
+        }
+        self.forget();
+        screen.forget();
     }
 }
 
@@ -309,6 +354,7 @@ pub(super) async fn observe_enabled(
     mut sources: Sources,
     stop: CancellationToken,
 ) {
+    let mut screen = Screen::default();
     let mut progress = Progress::default();
     let mut last_touch = HashMap::new();
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + SAMPLE, SAMPLE);
@@ -319,12 +365,14 @@ pub(super) async fn observe_enabled(
             changed = sources.access.changed() => {
                 if changed.is_err() { break; }
                 sources.touches = sources.touches.resubscribe();
-                progress.restart();
+                progress.forget();
+                screen.forget();
             }
             changed = sources.enabled.changed() => {
                 if changed.is_err() { break; }
                 sources.touches = sources.touches.resubscribe();
-                progress.restart();
+                progress.forget();
+                screen.forget();
             }
             changed = sources.active.changed() => {
                 if changed.is_err() { break; }
@@ -336,12 +384,12 @@ pub(super) async fn observe_enabled(
                 progress.forget();
             }
             report = sources.touches.recv() => {
-                if let Ok(touch) = report && !sources.stale() && progress.unlocked().await {
-                    touch::report_touch(&clients, &device, &sources, touch, &mut last_touch).await;
+                if let Ok(touch) = report && !sources.stale() && screen.unlocked().await {
+                    report_touch(&clients, &device, &sources, touch, &mut last_touch).await;
                 }
             }
             _ = samples.tick() => {
-                if !sample_once(&clients, &device, &mut sources, &mut progress, &stop).await {
+                if !sample_once(&clients, &device, &mut sources, &mut screen, &mut progress, &stop).await {
                     break;
                 }
             }
@@ -354,6 +402,7 @@ async fn sample_once(
     clients: &DeviceClient,
     device: &str,
     sources: &mut Sources,
+    screen: &mut Screen,
     progress: &mut Progress,
     stop: &CancellationToken,
 ) -> bool {
@@ -361,12 +410,16 @@ async fn sample_once(
     if targets.is_empty() {
         return true;
     }
-    let unlocked = progress.unlocked().await;
-    let observation = progress.observation(unlocked);
+    // One screen read per round: the lock state, the window and the optional
+    // frame all come from the same unlocked moment.
+    let unlocked = screen.unlocked().await;
+    let observation = screen.observation(unlocked);
     let ene_platform_os::ObservedWindow::Window(window) = observation.window else {
         // A locked or unreadable desktop stops the periodic reports; the host
         // is told once that the screen went dark.
-        progress.darkened(sources, clients, device, &targets).await;
+        progress
+            .darkened(screen, sources, clients, device, &targets)
+            .await;
         return true;
     };
     let sample = Sample {
@@ -377,7 +430,7 @@ async fn sample_once(
     let trigger = sources.trigger(progress.window.as_ref(), &window);
     let periodic = progress
         .reported
-        .is_none_or(|at: tokio::time::Instant| at.elapsed() >= SCREEN_SAMPLE);
+        .is_none_or(|at| at.elapsed() >= SCREEN_SAMPLE);
     if progress.sample.as_ref() == Some(&sample) && trigger.is_none() && !periodic {
         return true;
     }
@@ -399,10 +452,6 @@ async fn sample_once(
     } else {
         None
     };
-    if !progress.unlocked().await {
-        progress.darkened(sources, clients, device, &targets).await;
-        return true;
-    }
     report_observation(
         sources,
         clients,
@@ -467,10 +516,55 @@ async fn report_observation(
     }
 }
 
+/// Reports one avatar interaction the renderer saw, at most once per interval.
+async fn report_touch(
+    clients: &DeviceClient,
+    device: &str,
+    sources: &Sources,
+    touch: crate::overlay::renderer::AvatarTouch,
+    last: &mut HashMap<String, tokio::time::Instant>,
+) {
+    if sources.stale() {
+        return;
+    }
+    let generation = sources
+        .active
+        .borrow()
+        .iter()
+        .find(|entry| entry.device_id == device && entry.companion_id == touch.character)
+        .map(|entry| entry.generation);
+    let Some(generation) = generation else {
+        return;
+    };
+    let now = tokio::time::Instant::now();
+    last.retain(|_, previous| now.duration_since(*previous) < TOUCH_INTERVAL);
+    if last.contains_key(&touch.character) {
+        return;
+    }
+    let mut report = json!({"interaction":"click", "character":touch.character});
+    if let Some(region) = touch.region {
+        use crate::overlay::core::avatar::TouchRegion;
+        report["target"] = match region {
+            TouchRegion::Head => "head",
+            TouchRegion::Body => "body",
+        }
+        .into();
+    }
+    last.insert(touch.character, now);
+    report_observation(
+        sources,
+        clients,
+        device,
+        &[generation],
+        (&report.to_string(), ""),
+        None,
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
 
     fn window(title: &str) -> ene_platform_os::Window {
         ene_platform_os::Window {
@@ -479,18 +573,22 @@ mod tests {
         }
     }
 
-    fn watch(notify_on: &str) -> Watch {
-        serde_json::from_str(&format!(
-            r#"{{"target_pattern":"ene","match_kind":"title","notify_on":"{notify_on}","enabled":true}}"#
-        ))
+    fn rule(notify_on: &str) -> Watch {
+        Watch::parse(json!({
+            "target_pattern": "ene",
+            "match_kind": "title",
+            "notify_on": notify_on,
+            "enabled": true,
+        }))
         .expect("a parsed watch rule")
+        .expect("an enabled rule")
     }
 
     #[test]
     fn a_locked_screen_produces_no_foreground_window() {
-        let mut progress = Progress::default();
+        let mut screen = Screen::default();
         assert!(!matches!(
-            progress.observation(false).window,
+            screen.observation(false).window,
             ene_platform_os::ObservedWindow::Window(_)
         ));
     }
@@ -524,7 +622,7 @@ mod tests {
 
     #[test]
     fn a_watch_rule_fires_only_on_the_watched_transition() {
-        let focus = watch("focus");
+        let focus = rule("focus");
         assert_eq!(
             focus.fires(None, &window("ene — main")),
             Some(NotifyOn::Focus)
@@ -537,13 +635,13 @@ mod tests {
             focus.fires(Some(&window("other")), &window("ene")),
             Some(NotifyOn::Focus)
         );
-        let blur = watch("blur");
+        let blur = rule("blur");
         assert_eq!(
             blur.fires(Some(&window("ene")), &window("other")),
             Some(NotifyOn::Blur)
         );
         assert_eq!(blur.fires(Some(&window("other")), &window("ene")), None);
-        let title = watch("title_change");
+        let title = rule("title_change");
         assert_eq!(
             title.fires(Some(&window("ene — a")), &window("ene — b")),
             Some(NotifyOn::TitleChange)
@@ -552,6 +650,35 @@ mod tests {
             title.fires(Some(&window("ene — a")), &window("ene — a")),
             None
         );
+    }
+
+    #[test]
+    fn a_pattern_that_is_not_regex_is_matched_as_a_substring() {
+        let substring = Watch::parse(json!({
+            "target_pattern": "(unclosed",
+            "match_kind": "title",
+            "notify_on": "focus",
+            "enabled": true,
+        }))
+        .expect("a parsed rule")
+        .expect("an enabled rule");
+        assert_eq!(
+            substring.fires(None, &window("Code — (UNCLOSED group")),
+            Some(NotifyOn::Focus)
+        );
+        let anchored = Watch::parse(json!({
+            "target_pattern": "^ene\\b",
+            "match_kind": "title",
+            "notify_on": "focus",
+            "enabled": true,
+        }))
+        .expect("a parsed rule")
+        .expect("an enabled rule");
+        assert_eq!(
+            anchored.fires(None, &window("ENE — main")),
+            Some(NotifyOn::Focus)
+        );
+        assert_eq!(anchored.fires(None, &window("the ene app")), None);
     }
 
     #[test]
@@ -573,13 +700,89 @@ mod tests {
         let schema: Value = serde_json::from_str(&capability.schema_json).expect("schema JSON");
         assert_eq!(schema["type"], json!("object"));
         let validator = jsonschema::validator_for(&schema).expect("valid watch schema");
-        let rule =
+        let sample =
             json!({"target_pattern":"ene","match_kind":"title","notify_on":"focus","enabled":true});
-        assert!(validator.is_valid(&rule));
+        assert!(validator.is_valid(&sample));
         for field in ["target_pattern", "match_kind", "notify_on", "enabled"] {
-            let mut missing = rule.clone();
+            let mut missing = sample.clone();
             missing.as_object_mut().unwrap().remove(field);
             assert!(!validator.is_valid(&missing));
         }
+    }
+
+    #[tokio::test]
+    async fn touching_the_avatar_only_crosses_the_network_with_both_grants() -> Result<()> {
+        use crate::overlay::renderer::AvatarTouch;
+        use connectrpc::{Response, Router, Server, handler_fn};
+
+        let (received, mut reports) = mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "ene.host.v2.ClientService",
+            "ReportPerception",
+            handler_fn(move |_, req: w::Perception| {
+                let received = received.clone();
+                async move {
+                    let _closed = received.send(req);
+                    Response::ok(w::Empty::default())
+                }
+            }),
+        );
+        let server = Server::bind("127.0.0.1:0")
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        let uri = format!("http://{}", server.local_addr()?).parse()?;
+        let server = tokio::spawn(server.serve(router));
+        let client = DeviceClient::new(
+            HttpClient::plaintext_http2_only(),
+            ClientConfig::new(uri).with_default_timeout(Duration::from_secs(2)),
+        );
+        let (_active, active) = watch::channel(vec![w::Activation {
+            device_id: "local".into(),
+            companion_id: "ene".into(),
+            generation: 3,
+            ..Default::default()
+        }]);
+        let (ui, access) = watch::channel(DeviceAccess::new(false, false));
+        let (host, enabled) = watch::channel(true);
+        let (_events, touches) = tokio::sync::broadcast::channel(1);
+        let (_plugins, plugins) = watch::channel(Arc::from([]));
+        let mut sources = Sources {
+            active,
+            access,
+            enabled,
+            touches,
+            plugins,
+            watch: Default::default(),
+        };
+        let touch = AvatarTouch {
+            character: "ene".into(),
+            region: Some(crate::overlay::core::avatar::TouchRegion::Body),
+        };
+        for (local, grant) in [(false, true), (true, false), (true, true)] {
+            ui.send_modify(|access| access.set(local, false));
+            host.send_replace(grant);
+            sources.access.borrow_and_update();
+            sources.enabled.borrow_and_update();
+            report_touch(
+                &client,
+                "local",
+                &sources,
+                touch.clone(),
+                &mut HashMap::new(),
+            )
+            .await;
+            if local && grant {
+                let request = reports.try_recv()?;
+                assert_eq!(request.generation, 3);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&request.observation)?,
+                    json!({"character":"ene","interaction":"click","target":"body"})
+                );
+            } else {
+                assert!(reports.try_recv().is_err());
+            }
+        }
+        server.abort();
+        Ok(())
     }
 }

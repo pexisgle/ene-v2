@@ -77,13 +77,3 @@ pub struct TranscriptionResult {
     /// The recognised text.
     pub text: String,
 }
-
-/// What a speech provider supports beyond the base contract.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpeechCapabilities {
-    /// Whether the provider accepts a speed multiplier.
-    pub speed: bool,
-    /// Whether it accepts a language hint.
-    pub language: bool,
-}

@@ -1,11 +1,50 @@
-//! The floating speech bubble: asymmetric shell, berry badge and tail dot.
+//! The floating speech bubble: its shell, berry badge, tail dot and the status
+//! strips that sit inside it, plus the root frame the pod window renders.
 
 use super::*;
-use crate::ui::widgets::{ButtonStyle, pill_button, window_drag_area};
+use crate::ui::widgets::{
+    ButtonStyle, CircleButtonStyle, circle_icon_button, pill_button, window_drag_area,
+};
 use gpui::AnyElement;
 
+/// The pod's frame for the current state.
+pub(super) fn root_frame(window: &Window, cx: &Context<Window>) -> AnyElement {
+    let theme = Theme::strawberry_milk();
+    let onboarding = layout::onboarding_companion(window).is_some();
+    div()
+        .id("companion-pod")
+        .key_context(POD_KEY_CONTEXT)
+        .relative()
+        .size_full()
+        .bg(gpui::transparent_black())
+        .font_family(resolve_ui_font_family(cx))
+        .text_color(theme.ink)
+        .p(px(14.))
+        .v_flex()
+        .justify_end()
+        .gap(px(10.))
+        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+            this.open_settings(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleAutoMic, _, cx| {
+            voice::toggle_auto_mic(this, cx);
+        }))
+        .on_action(cx.listener(|this, _: &StopOrCancel, _, cx| {
+            voice::stop_or_cancel(this, cx);
+        }))
+        .child(render_bubble_stage(window, cx))
+        .when(!onboarding, |root| {
+            root.children(chat::chips(window, &theme, cx))
+                .child(composer::render_capsule_dock(window, cx))
+        })
+        .when(window.menu_open, |root| {
+            root.child(menu::render_menu(window, &theme, cx))
+        })
+        .into_any_element()
+}
+
 /// The asymmetric bubble, its overlapping badge and the `12px` tail dot.
-pub(super) fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
+fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let fill = window.expanded
         || layout::onboarding_companion(window).is_some()
@@ -29,10 +68,10 @@ pub(super) fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyE
         .gap(px(6.))
         .child(drag_strip(fill, &theme))
         .when(!window.notice.is_empty(), |this| {
-            this.child(controls::notice_strip(window, &theme, cx))
+            this.child(notice_strip(window, &theme, cx))
         })
         .when_some(failed_draft(window), |this, text| {
-            this.child(controls::failed_draft_banner(&text, &theme, cx))
+            this.child(failed_draft_banner(&text, &theme, cx))
         })
         .child(bubble_body(window, &theme, cx));
     div()
@@ -54,7 +93,7 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
         return offline_body(window, theme, cx);
     }
     if layout::approvals_pending(window) {
-        return approval_list(window, theme, cx);
+        return approval_list(window, cx);
     }
     if let Some(companion) = layout::onboarding_companion(window) {
         return window
@@ -87,9 +126,6 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
                 .child(title),
         )
         .child(div().text_xs().text_color(theme.ink_muted).child(detail))
-        .when_some(failed_draft(window), |this, text| {
-            this.child(controls::failed_draft_banner(&text, theme, cx))
-        })
         .child(div().flex().flex_row().pt(px(2.)).child(pill_button(
             "pod-offline-settings",
             "接続を確認",
@@ -103,7 +139,7 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
 }
 
 /// The scrollable approval area, which never shares space with the composer.
-fn approval_list(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn approval_list(window: &Window, cx: &Context<Window>) -> AnyElement {
     let cards = approvals::render_approval_cards(window, cx);
     div()
         .v_flex()
@@ -112,9 +148,6 @@ fn approval_list(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEle
         .min_h_0()
         .id("approval-list")
         .overflow_y_scroll()
-        .when_some(failed_draft(window), |this, text| {
-            this.child(controls::failed_draft_banner(&text, theme, cx))
-        })
         .children(cards)
         .into_any_element()
 }
@@ -190,10 +223,110 @@ fn tail_dot(left: bool, theme: &Theme) -> gpui::Div {
 }
 
 /// The text of a send that has not reached the host, if any.
-pub(super) fn failed_draft(window: &Window) -> Option<String> {
+fn failed_draft(window: &Window) -> Option<String> {
     window
         .draft
         .as_ref()
         .filter(|draft| !draft.sending)
         .map(|draft| draft.input.clone())
+}
+
+/// The current notice as a dismissible strip inside the bubble.
+fn notice_strip(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let dismiss = cx.entity();
+    banner(window.notice.clone(), false, theme)
+        .child(circle_icon_button(
+            "pod-notice-dismiss",
+            CircleButtonStyle::new(Icon::Close, 20., 10.),
+            theme,
+            move |_, cx| {
+                dismiss.update(cx, |this, cx| {
+                    this.clear_notice();
+                    cx.notify();
+                });
+            },
+        ))
+        .into_any_element()
+}
+
+/// A failed send, with retry and dismiss, above the composer.
+fn failed_draft_banner(text: &str, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let retry = cx.entity();
+    let discard = cx.entity();
+    banner(format!("未送信: {text}"), true, theme)
+        .child(pill_button(
+            "retry-draft",
+            "再送信",
+            ButtonStyle::new(Tone::Primary).icon(Icon::RefreshCw),
+            theme,
+            move |_, cx| {
+                retry.update(cx, chat::retry_draft);
+            },
+        ))
+        .child(pill_button(
+            "dismiss-draft",
+            "破棄",
+            ButtonStyle::new(Tone::Ghost),
+            theme,
+            move |_, cx| {
+                discard.update(cx, chat::dismiss_draft);
+            },
+        ))
+        .into_any_element()
+}
+
+/// The emergency stop for background work, kept compact inside the bubble.
+pub(super) fn stop_banner(work_id: String, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let pod = cx.entity();
+    banner("バックグラウンド作業を実行中です", true, theme)
+        .child(pill_button(
+            "work-emergency-stop",
+            "作業を停止",
+            ButtonStyle::new(Tone::Danger).icon(Icon::CircleStop),
+            theme,
+            move |_, cx| {
+                let work_id = work_id.clone();
+                pod.update(cx, |this, _| stop_work(this, &work_id));
+            },
+        ))
+        .into_any_element()
+}
+
+fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> gpui::Div {
+    let (bg, fg) = if danger {
+        (theme.danger_soft, theme.danger_fg)
+    } else {
+        (theme.amber_soft, theme.amber_fg)
+    };
+    div()
+        .flex_shrink_0()
+        .rounded(crate::ui::theme::radius::large())
+        .bg(bg)
+        .when(danger, |row| {
+            row.border_1().border_color(theme.danger.alpha(0.35))
+        })
+        .when(!danger, gpui::Styled::w_full)
+        .px(px(10.))
+        .py(px(6.))
+        .h_flex()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(fg)
+                .truncate()
+                .child(text.into()),
+        )
+}
+
+/// Asks the host to stop one background work session.
+fn stop_work(window: &mut Window, work_id: &str) {
+    window.submit(Action::StopWork(w::StopRequest {
+        mutation: mutation(0),
+        id: work_id.to_owned(),
+        ..Default::default()
+    }));
 }

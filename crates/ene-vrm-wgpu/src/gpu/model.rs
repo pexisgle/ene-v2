@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use glam::{Mat3, Mat4, Vec3};
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
+use std::sync::PoisonError;
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt, TextureDataOrder},
     *,
@@ -276,8 +277,7 @@ impl GpuMaterial {
             });
             (
                 view,
-                sampler(
-                    device,
+                gpu.sampler(
                     slot.texture
                         .map_or_else(Sampler::default, |texture| texture.sampler),
                 ),
@@ -396,7 +396,39 @@ pub(super) fn texture(
     )
 }
 
-fn sampler(device: &Device, sampler: Sampler) -> wgpu::Sampler {
+/// Hashable form of the immutable sampler state a glTF texture asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SamplerKey {
+    mag: u32,
+    min: u32,
+    u: u32,
+    v: u32,
+}
+
+impl SamplerKey {
+    fn new(sampler: Sampler) -> Self {
+        Self {
+            mag: sampler.mag as u32,
+            min: sampler.min as u32,
+            u: sampler.u as u32,
+            v: sampler.v as u32,
+        }
+    }
+}
+
+impl Graphics {
+    /// Returns the cached sampler for `sampler`, creating it on first use.
+    pub(super) fn sampler(&self, sampler: Sampler) -> wgpu::Sampler {
+        let mut samplers = self.samplers.lock().unwrap_or_else(PoisonError::into_inner);
+        let device = &self.device;
+        samplers
+            .entry(SamplerKey::new(sampler))
+            .or_insert_with(|| create_sampler(device, sampler))
+            .clone()
+    }
+}
+
+fn create_sampler(device: &Device, sampler: Sampler) -> wgpu::Sampler {
     let address = |mode| match mode {
         WrappingMode::ClampToEdge => AddressMode::ClampToEdge,
         WrappingMode::MirroredRepeat => AddressMode::MirrorRepeat,

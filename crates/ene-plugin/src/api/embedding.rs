@@ -25,11 +25,3 @@ pub struct EmbeddingResult {
     /// One vector per input, in the same order and of the same length.
     pub vectors: Vec<Vec<f32>>,
 }
-
-/// What an embedding provider supports beyond the base contract.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EmbeddingCapabilities {
-    /// Whether one request may carry several inputs.
-    pub batch: bool,
-}

@@ -1,5 +1,32 @@
 use super::*;
 
+fn initial_request(
+    prompt: &Prompt<'_>,
+    tools: Vec<ToolDefinition>,
+    max_tokens: Option<u64>,
+) -> CompletionRequest {
+    let mut request = CompletionRequest::new(format!(
+        "[Current context]\n{}\n[Latest input]\n{}",
+        prompt.dynamic, prompt.input
+    ));
+    request.chat_history.splice(
+        0..0,
+        std::iter::once(Message::system(prompt.system))
+            .chain((!prompt.summary.is_empty()).then(|| {
+                Message::system(format!("Previous conversation summary: {}", prompt.summary))
+            }))
+            .chain(prompt.history.iter().map(|message| match message.role {
+                Role::User => Message::user(&message.text),
+                Role::Assistant => Message::assistant(&message.text),
+                Role::Trigger => Message::user(format!("[Host event] {}", message.text)),
+            }))
+            .map(Arc::new),
+    );
+    request.tools = tools.into_iter().map(Arc::new).collect();
+    request.max_tokens = max_tokens;
+    request
+}
+
 impl Model {
     pub(crate) async fn respond<F, O, T>(
         &self,
@@ -14,40 +41,29 @@ impl Model {
         O: Future<Output = Result<T>>,
         T: Into<ToolOutput>,
     {
-        let tool_tokens = serde_json::to_string(&tools)?.chars().count();
+        // The context budget counts bytes, so tool definitions are weighed in
+        // the same unit before they are converted for the usage report.
+        let tool_bytes = serde_json::to_vec(&tools)?.len();
         let budget = self.budget();
         let history_len = prompt.history.len();
-        let prompt = prompt.fit(budget.saturating_sub(tool_tokens + 512))?;
-        let estimated = prompt.estimated_tokens().saturating_add(tool_tokens);
+        let prompt = prompt.fit(budget.saturating_sub(tool_bytes + 512))?;
+        let estimated = prompt
+            .estimated_tokens()
+            .saturating_add(estimated_tokens(tool_bytes));
         let mut usage = TurnUsage {
             budget,
+            // A trimmed history was charged the whole budget, which the usage
+            // report states in tokens like the provider figures it mixes with.
             tokens: if prompt.history.len() < history_len {
-                budget
+                estimated_tokens(budget)
             } else {
                 0
             },
         };
-        let mut request = CompletionRequest::new(format!(
-            "[Current context]\n{}\n[Latest input]\n{}",
-            prompt.dynamic, prompt.input
-        ));
-        request.chat_history.splice(
-            0..0,
-            std::iter::once(Message::system(prompt.system))
-                .chain((!prompt.summary.is_empty()).then(|| {
-                    Message::system(format!("Previous conversation summary: {}", prompt.summary))
-                }))
-                .chain(prompt.history.iter().map(|message| match message.role {
-                    Role::User => Message::user(&message.text),
-                    Role::Assistant => Message::assistant(&message.text),
-                    Role::Trigger => Message::user(format!("[Host event] {}", message.text)),
-                }))
-                .map(Arc::new),
-        );
-        request.tools = tools.into_iter().map(Arc::new).collect();
-        request.max_tokens = self.output_limit();
+        let mut request = initial_request(&prompt, tools, self.output_limit());
         let mut tool_context = 0;
         let mut image_message: Option<usize> = None;
+        let mut rounds = 0;
         loop {
             let response = tokio::select! {
                 () = cancel.cancelled() => anyhow::bail!("turn cancelled"),
@@ -68,6 +84,8 @@ impl Model {
                     });
                 }
                 StopReason::ToolUse => {
+                    rounds += 1;
+                    ensure!(rounds <= MAX_TOOL_ROUNDS, "tool round limit reached");
                     if let Some(progress) = &progress {
                         let _closed = progress.send(None).await;
                     }
@@ -88,7 +106,7 @@ impl Model {
                         } else {
                             String::from("Tool unavailable for this turn.").into()
                         };
-                        let text = truncate(&output.text, 12_000);
+                        let text = truncate_bytes(&output.text, TOOL_OUTPUT_BYTES);
                         tool_context += text.len() + 128;
                         let mut content = vec![ToolResultContent::text(text)];
                         if let Some(frame) = output.frame {
@@ -117,7 +135,10 @@ impl Model {
                             .chat_history
                             .push(Arc::new(Message::tool_results(vec![call.result(content)])));
                     }
-                    let image_cost = usize::from(image_message.is_some()) * SCREEN_TOKEN_RESERVE;
+                    let image_cost = usize::from(image_message.is_some()) * SCREEN_FRAME_BYTES;
+                    if rounds == MAX_TOOL_ROUNDS {
+                        request.tools.clear();
+                    }
                     if tool_context + image_cost > self.budget() / 2 {
                         tool_context = shed_older_tool_outputs(&mut request.chat_history, round)?;
                     }
@@ -169,7 +190,10 @@ pub(crate) struct ModelReply {
 
 #[derive(Clone, Copy)]
 pub(crate) struct TurnUsage {
+    /// The context budget in bytes, as `Model::budget` reports it.
     pub(crate) budget: usize,
+    /// The estimated tokens the turn consumed, whichever unit the provider
+    /// reports usage in.
     pub(crate) tokens: usize,
 }
 
@@ -191,12 +215,38 @@ pub(crate) fn truncate(text: &str, limit: usize) -> &str {
     }
 }
 
-/// Budget for one resized screen frame. Only the latest frame is retained.
-const SCREEN_TOKEN_RESERVE: usize = 2048;
+/// Truncates to a byte count on a character boundary, so text that is charged
+/// to the budget by length stays inside the limit it was charged against.
+pub(crate) fn truncate_bytes(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
-/// A tool output longer than this yields its place in the context before the
-/// turn fails, so a long session keeps working instead of stalling.
-const OMIT_TOOL_OUTPUT_ABOVE: usize = 2000;
+/// The budget is counted in bytes and usage is reported in tokens; a token is
+/// estimated at four bytes so both units agree on one measurement.
+fn estimated_tokens(bytes: usize) -> usize {
+    bytes.div_ceil(4)
+}
+
+/// The most tool calls a single turn may take before it must answer.
+const MAX_TOOL_ROUNDS: usize = 8;
+
+/// The most one tool output may contribute to the context, in bytes.
+const TOOL_OUTPUT_BYTES: usize = 12_000;
+
+/// The context reserved for one resized screen frame, in bytes. Only the latest
+/// frame is kept, and it is charged to the budget that counts bytes.
+const SCREEN_FRAME_BYTES: usize = 2048;
+
+/// A tool output longer than this many bytes yields its place in the context
+/// before the turn fails, so a long session keeps working instead of stalling.
+const OMIT_TOOL_OUTPUT_ABOVE_BYTES: usize = 2000;
 
 const OMITTED_TOOL_OUTPUT: &str = "[Previous tool output omitted to preserve context]";
 
@@ -217,7 +267,7 @@ fn shed_older_tool_outputs(history: &mut [Arc<Message>], keep_from: usize) -> Re
             }
             for item in &mut result.content {
                 if let ToolResultContent::Text(text) = item
-                    && text.text.chars().count() > OMIT_TOOL_OUTPUT_ABOVE
+                    && text.text.len() > OMIT_TOOL_OUTPUT_ABOVE_BYTES
                 {
                     text.text = OMITTED_TOOL_OUTPUT.to_owned();
                 }
@@ -339,6 +389,16 @@ mod tests {
         assert_eq!(truncate("あいうえお", 0), "");
         assert_eq!(truncate("あいうえお", 99), "あいうえお");
         assert_eq!(truncate("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn byte_truncation_stops_on_a_character_boundary() {
+        assert_eq!(truncate_bytes("abcdef", 3), "abc");
+        assert_eq!(truncate_bytes("abcdef", 99), "abcdef");
+        // Each character is three bytes, so four bytes keep one of them.
+        assert_eq!(truncate_bytes("あいうえお", 4), "あ");
+        assert_eq!(truncate_bytes("あいうえお", 0), "");
+        assert_eq!(truncate_bytes("あいうえお", 9), "あいう");
     }
 
     #[test]

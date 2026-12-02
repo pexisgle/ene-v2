@@ -10,11 +10,11 @@ use super::*;
 pub(super) const PROJECT: usize = provider_form::SCHEMA_PROJECT;
 /// Field index of the `location` input.
 pub(super) const LOCATION: usize = provider_form::SCHEMA_LOCATION;
-pub(super) use ene_domain::agent_platform::Options;
+pub(super) use ene_core::agent_platform::Options;
 
 /// Whether an adapter names the Google Agent Platform.
 pub(super) fn is_agent_platform(adapter: &str) -> bool {
-    adapter.trim() == ene_domain::agent_platform::ADAPTER
+    adapter.trim() == ene_core::agent_platform::ADAPTER
 }
 
 pub(super) fn compose(project: &str, location: &str) -> String {

@@ -1,7 +1,7 @@
 use crate::error::{invalid, missing};
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
-use ene_domain::agent_platform::Options;
+use ene_core::agent_platform::Options;
 use ene_rpc::Connection;
 use http::{HeaderValue, Method, Request, Response, Uri};
 use rig_core::{

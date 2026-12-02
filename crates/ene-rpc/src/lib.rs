@@ -1,5 +1,5 @@
-//! The shared contract generated from `host.proto`. Wasm builds expose the
-//! Protobuf messages, and native builds also expose Connect services.
+//! The shared contract generated from `host.proto`, plus the PCM helpers the
+//! host and the desktop share.
 
 /// The generated v2 contract.
 // Suppresses style and size lints inside generated `_connectrpc.rs`; remove when
@@ -19,17 +19,17 @@
     clippy::inefficient_to_string,
     clippy::manual_let_else
 )]
-pub mod wire {
+mod wire {
     include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"));
     pub use ene::host::v2::*;
 }
 pub use wire::*;
 
-#[cfg(all(not(target_family = "wasm"), feature = "client"))]
+#[cfg(feature = "client")]
 mod client;
-#[cfg(all(not(target_family = "wasm"), feature = "client"))]
+#[cfg(feature = "client")]
 pub use client::connect;
-#[cfg(all(not(target_family = "wasm"), feature = "client-tls"))]
+#[cfg(feature = "client-tls")]
 pub use client::{connect_remote, validate_remote_endpoint};
 
 pub mod pcm;

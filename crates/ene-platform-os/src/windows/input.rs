@@ -17,38 +17,26 @@ pub enum Button {
     Double,
 }
 
-macro_rules! keys {
-    ($($key:ident => $vk:ident),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug)]
-        pub enum Key { $($key),+ }
+/// The key list is shared with the other desktop adapters.
+pub use crate::Key;
 
-        impl Key {
-            pub fn parse(name: &str) -> Option<Self> {
-                match name { $(stringify!($key) => Some(Self::$key),)+ _ => None }
-            }
-
-            fn virtual_key(self) -> input::VIRTUAL_KEY {
-                match self { $(Self::$key => input::$vk),+ }
-            }
-        }
-    };
-}
-
-keys! {
-    Enter => VK_RETURN,
-    Tab => VK_TAB,
-    Escape => VK_ESCAPE,
-    Backspace => VK_BACK,
-    Delete => VK_DELETE,
-    Home => VK_HOME,
-    End => VK_END,
-    PageUp => VK_PRIOR,
-    PageDown => VK_NEXT,
-    ArrowUp => VK_UP,
-    ArrowDown => VK_DOWN,
-    ArrowLeft => VK_LEFT,
-    ArrowRight => VK_RIGHT,
-    Space => VK_SPACE,
+fn virtual_key(key: Key) -> input::VIRTUAL_KEY {
+    match key {
+        Key::Enter => input::VK_RETURN,
+        Key::Tab => input::VK_TAB,
+        Key::Escape => input::VK_ESCAPE,
+        Key::Backspace => input::VK_BACK,
+        Key::Delete => input::VK_DELETE,
+        Key::Home => input::VK_HOME,
+        Key::End => input::VK_END,
+        Key::PageUp => input::VK_PRIOR,
+        Key::PageDown => input::VK_NEXT,
+        Key::ArrowUp => input::VK_UP,
+        Key::ArrowDown => input::VK_DOWN,
+        Key::ArrowLeft => input::VK_LEFT,
+        Key::ArrowRight => input::VK_RIGHT,
+        Key::Space => input::VK_SPACE,
+    }
 }
 
 /// Input to apply after observing the current desktop.
@@ -117,7 +105,7 @@ pub fn apply_input(
             None
         }
         Input::Key(key) => {
-            let key = key.virtual_key();
+            let key = virtual_key(key);
             let flags = match key {
                 input::VK_LEFT
                 | input::VK_RIGHT

@@ -1,6 +1,7 @@
-use super::{Action, COMMAND_KEYS, PATH_KEYS, RuleEffect, URL_KEYS};
+use super::{Action, COMMAND_KEYS, PATH_KEYS, RuleEffect, URL_KEYS, is_key};
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
+use std::cell::OnceCell;
 use url::{Host, Url};
 
 /// The kind of typed target a pattern is compared against.
@@ -12,12 +13,12 @@ enum TargetKind {
 }
 
 fn target_kind(key: &str) -> Option<TargetKind> {
-    let key = key.trim().to_ascii_lowercase();
-    if PATH_KEYS.contains(&key.as_str()) {
+    let key = key.trim();
+    if is_key(PATH_KEYS, key) {
         Some(TargetKind::Path)
-    } else if COMMAND_KEYS.contains(&key.as_str()) {
+    } else if is_key(COMMAND_KEYS, key) {
         Some(TargetKind::Command)
-    } else if URL_KEYS.contains(&key.as_str()) {
+    } else if is_key(URL_KEYS, key) {
         Some(TargetKind::Url)
     } else {
         None
@@ -50,13 +51,20 @@ fn collect_targets<'a>(key: Option<&str>, value: &'a Value, out: &mut Vec<(Targe
     }
 }
 
+/// Collapses repeated separators and `.` segments so aliases of one path compare equal.
 fn normalize_path(value: &str) -> String {
-    value
-        .replace(std::path::MAIN_SEPARATOR, "/")
-        .split('/')
-        .filter(|part| *part != ".")
-        .collect::<Vec<_>>()
-        .join("/")
+    let value = value.replace(std::path::MAIN_SEPARATOR, "/");
+    let mut out = String::with_capacity(value.len());
+    if value.starts_with('/') {
+        out.push('/');
+    }
+    for part in value.split('/').filter(|part| !matches!(*part, "" | ".")) {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 // A command or URL component is text, including on Windows where a filesystem
@@ -177,6 +185,7 @@ fn path_glob(pattern: &str) -> Option<GlobMatcher> {
         .collect();
     GlobBuilder::new(&pattern)
         .backslash_escape(true)
+        .literal_separator(true)
         .build()
         .ok()
         .map(|glob| glob.compile_matcher())
@@ -196,11 +205,16 @@ pub(super) fn pattern_matches(pattern: &str, action: &Action, mode: RuleEffect) 
         return false;
     }
     let workspace = action.target.receiver.starts_with("workspace/");
-    let path = path_glob(&normalize_path(pattern));
+    let path = OnceCell::new();
     let matches = |&(kind, value): &(TargetKind, &str)| match kind {
-        TargetKind::Path if workspace => path
-            .as_ref()
-            .is_some_and(|g| g.is_match(normalize_path(value))),
+        TargetKind::Path if workspace => {
+            let value = normalize_path(value);
+            (mode != RuleEffect::Allow || !value.split('/').any(|part| part == ".."))
+                && path
+                    .get_or_init(|| path_glob(&normalize_path(pattern)))
+                    .as_ref()
+                    .is_some_and(|glob| glob.is_match(&value))
+        }
         TargetKind::Path | TargetKind::Command => text_matches(pattern, value),
         TargetKind::Url => matches_url(pattern, value, mode),
     };

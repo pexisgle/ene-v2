@@ -99,10 +99,10 @@ impl TurnRunner {
                 .clone()
                 .context("embedding role unavailable")?;
             let model = self.models.model(selection, connection).await?;
-            crate::vectors::recall(
+            crate::memory::vectors::recall(
                 &self.db,
                 &model,
-                crate::vectors::Recall {
+                crate::memory::vectors::Recall {
                     companion: &dialogue.companion,
                     question: &context.input,
                     memories: &context.memories,
@@ -164,6 +164,7 @@ async fn observe_reply(
             .call(move |actor| {
                 Box::pin(async move {
                     if !actor
+                        .conversations
                         .turns
                         .get(&dialogue.companion)
                         .is_some_and(|turn| turn.id == dialogue.turn)

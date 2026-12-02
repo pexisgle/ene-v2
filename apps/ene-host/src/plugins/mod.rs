@@ -1,5 +1,8 @@
 mod installation;
+pub(crate) mod provider;
+pub mod runtime;
 mod services;
+pub(crate) mod tools;
 
 pub(crate) use installation::retire;
 
@@ -7,7 +10,7 @@ pub(crate) use services::PluginServices;
 
 use crate::{
     error::{conflict, invalid},
-    plugin_runtime::Package,
+    plugins::runtime::Package,
     store,
 };
 use anyhow::Result;
@@ -166,7 +169,7 @@ pub(crate) async fn hooks(
             };
             let services = PluginServices::new(plugin.id, db.clone());
             for entry in host_entrypoints(&package, Extension::Hook) {
-                let reply = crate::plugin_tools::invoke(
+                let reply = crate::plugins::tools::invoke(
                     &package,
                     &entry.id,
                     ene_plugin::Operation::Hook {
@@ -213,7 +216,7 @@ pub(crate) async fn character(
             };
             let services = PluginServices::new(plugin.id.clone(), db.clone());
             for entry in host_entrypoints(&package, Extension::Character) {
-                let reply = crate::plugin_tools::invoke(
+                let reply = crate::plugins::tools::invoke(
                     &package,
                     &entry.id,
                     ene_plugin::Operation::Character {

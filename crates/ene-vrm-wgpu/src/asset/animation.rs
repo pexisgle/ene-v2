@@ -1,4 +1,7 @@
-use super::{Gltf, Humanoid, NodeRef, Rig, Transform, extension, version};
+use super::{
+    Gltf, Humanoid, MOTION_FILE_BYTES, NodeRef, Rig, Transform, ensure_extension, extension,
+    version,
+};
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3, Vec4};
 use gltf::animation::{Interpolation, Property, util::ReadOutputs};
@@ -102,7 +105,8 @@ pub(crate) struct Clip {
 
 impl Clip {
     pub fn load(path: &Path) -> Result<Self> {
-        let gltf = Gltf::load(path)?;
+        ensure_extension(path, "vrma")?;
+        let gltf = Gltf::load(path, MOTION_FILE_BYTES)?;
         let motion: Motion = extension(
             gltf.doc.extension_value("VRMC_vrm_animation"),
             "VRMC_vrm_animation",
@@ -173,11 +177,18 @@ impl Clip {
         for channel in &self.channels {
             let value = channel.sample(time);
             match &channel.target {
-                Target::Bone(name, local, global) => {
+                Target::Bone(name, source_rest, source_global) => {
                     let rotation = Quat::from_vec4(value).normalize();
+                    // Retarget the source bone's motion as a rotation delta
+                    // against its own rest pose, then express it in world space
+                    // with the source rest frame that `Pose::local` undoes.
                     pose.rotations.insert(
                         name.clone(),
-                        (*global * local.inverse() * rotation * global.inverse()).normalize(),
+                        (*source_global
+                            * rotation
+                            * source_rest.inverse()
+                            * source_global.inverse())
+                        .normalize(),
                     );
                 }
                 Target::Hips(local, parent, height) => {

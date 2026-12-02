@@ -11,9 +11,14 @@ use windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
-        WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
+        WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        },
     },
 };
+
+/// The longest executable path Windows documents for an image name.
+const MAX_IMAGE_PATH: usize = 0x8000;
 
 pub fn observe() -> Observation {
     if crate::windows::unlocked().is_err() {
@@ -34,11 +39,7 @@ fn foreground() -> ObservedWindow {
     if hwnd == HWND::default() {
         return ObservedWindow::Empty;
     }
-    let mut buffer = [0u16; MAX_PATH as usize];
-    // SAFETY: `buffer` is a live, correctly sized UTF-16 buffer that the call
-    // fills and returns the written length for.
-    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-    let title = String::from_utf16_lossy(&buffer[..length.max(0) as usize]);
+    let title = window_title(hwnd);
     let mut pid = 0u32;
     // SAFETY: writes the owning process id into a live local; the window came
     // from the query above.
@@ -50,6 +51,26 @@ fn foreground() -> ObservedWindow {
     ObservedWindow::Window(Window { title, app_id })
 }
 
+/// A window's title, read at the length the window reports.
+///
+/// A fixed `MAX_PATH` buffer would drop the distinguishing tail of a long
+/// title, so the buffer is sized from the window itself.
+fn window_title(window: HWND) -> String {
+    // SAFETY: reports the title length of a HWND that the caller got from Windows.
+    let length = unsafe { GetWindowTextLengthW(window) };
+    if length <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    // SAFETY: `buffer` is a live buffer with room for the title and its terminator.
+    let written = unsafe { GetWindowTextW(window, &mut buffer) };
+    let end = match usize::try_from(written) {
+        Ok(written) => written.min(buffer.len()),
+        Err(_) => 0,
+    };
+    String::from_utf16_lossy(&buffer[..end])
+}
+
 /// The executable's file name, which is the app id a rule matches on.
 pub(crate) fn process_name(pid: u32) -> Option<String> {
     // SAFETY: opens a query-only handle to the given pid; no memory is
@@ -57,21 +78,29 @@ pub(crate) fn process_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
     // SAFETY: the successful OpenProcess call transferred ownership.
     let handle = unsafe { windows::core::Owned::new(handle) };
-    let mut buffer = [0u16; MAX_PATH as usize];
-    let mut size = buffer.len() as u32;
-    // SAFETY: `buffer` is live and its capacity is passed in `size`, which the
-    // call updates to what it wrote.
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            *handle,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buffer.as_mut_ptr()),
-            &mut size,
-        )
-    };
-    result.ok()?;
-    let path = String::from_utf16_lossy(&buffer[..size as usize]);
-    path.rsplit(['\\', '/']).next().map(ToOwned::to_owned)
+    let mut buffer = vec![0u16; MAX_PATH as usize];
+    loop {
+        let mut size = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `buffer` is live and its capacity is passed in `size`, which
+        // the call updates to what it wrote.
+        let query = unsafe {
+            QueryFullProcessImageNameW(
+                *handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            )
+        };
+        if query.is_ok() {
+            let path = String::from_utf16_lossy(&buffer[..size as usize]);
+            return path.rsplit(['\\', '/']).next().map(ToOwned::to_owned);
+        }
+        if buffer.len() >= MAX_IMAGE_PATH {
+            return None;
+        }
+        let needed = usize::try_from(size).ok()?.max(buffer.len() * 2);
+        buffer.resize(needed.min(MAX_IMAGE_PATH), 0);
+    }
 }
 
 pub(crate) fn last_input_tick() -> Option<u32> {

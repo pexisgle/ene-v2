@@ -3,7 +3,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::SqlitePool;
 
 pub(crate) fn identifier(value: &str) -> Result<&str> {
-    ene_domain::validate_id(value).map_err(|_| invalid("invalid identifier"))?;
+    ene_core::id::validate_id(value).map_err(|_| invalid("invalid identifier"))?;
     Ok(value)
 }
 
@@ -106,7 +106,7 @@ pub(super) async fn validate_delete(
         return Err(conflict("character is used by a companion"));
     }
     if kind == "companion"
-        && (actor.turns.contains_key(id)
+        && (actor.conversations.turns.contains_key(id)
             || actor
                 .work
                 .values()

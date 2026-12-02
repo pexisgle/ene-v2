@@ -1,5 +1,5 @@
+use crate::overlay::core::avatar::Command;
 use anyhow::{Result, ensure};
-use ene_client_core::avatar::Command;
 use ene_plugin::{
     CharacterAction, CharacterEvent, CharacterTarget, Event, Extension, Operation, Target,
 };

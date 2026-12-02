@@ -7,26 +7,22 @@ publish.workspace = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-anyhow = "1"
+anyhow.workspace = true
 agent-client-protocol = "5.6.1"
 async-stream.workspace = true
 axum = { workspace = true, features = ["http2"] }
 base64.workspace = true
-blake3 = "1"
 buffa.workspace = true
 bytes.workspace = true
-cap-fs-ext.workspace = true
-cap-std.workspace = true
 clap.workspace = true
 connectrpc = { workspace = true, features = ["axum"] }
 croner.workspace = true
 directories = "6"
 ene-core.workspace = true
-ene-domain.workspace = true
-ene-platform-os.workspace = true
 ene-plugin.workspace = true
 ene-plugin-runtime.workspace = true
-ene-rpc.workspace = true
+ene-rpc = { workspace = true, features = ["audio"] }
+ene-workspace.workspace = true
 futures-util.workspace = true
 getrandom = "0.4"
 hex.workspace = true
@@ -44,7 +40,6 @@ reqwest.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
 rmcp.workspace = true
-rubato.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -55,8 +50,8 @@ tokio-util = { workspace = true, features = ["compat"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url.workspace = true
-wav-codec = "0.1.0"
 uuid.workspace = true
+which = "8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
@@ -65,15 +60,13 @@ zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
 
 [dev-dependencies]
 regex = "1"
-syn = { version = "2", features = ["full"] }
-proc-macro2 = { version = "1", features = ["span-locations"] }
 tokio = { workspace = true, features = ["test-util"] }
 ene-rpc = { workspace = true, features = ["client"] }
 tempfile = "3"

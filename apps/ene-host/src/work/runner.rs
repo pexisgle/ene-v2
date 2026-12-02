@@ -12,7 +12,7 @@ pub(super) async fn run_work(
     let (selection, connection) = binding?;
     if connection.kind == w::ProviderKind::Plugin
         && let Some(report) =
-            crate::harness::try_run(host, operation, &connection, history, session_id).await?
+            crate::work::harness::try_run(host, operation, &connection, history, session_id).await?
     {
         return Ok(report);
     }
@@ -62,7 +62,7 @@ pub(super) async fn run_work(
     ));
     definitions.extend(mind_tools()?);
     let mut plugin_tools = BTreeMap::new();
-    for tool in crate::plugin_tools::list_tools(host, &operation.cancel)
+    for tool in crate::plugins::tools::list_tools(host, &operation.cancel)
         .await?
         .into_iter()
         .take(48)

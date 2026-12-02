@@ -145,13 +145,7 @@ pub(crate) async fn import_character(
 
 async fn export_avatar(package: &mut w::CharacterPackage, path: &Path) {
     match read_avatar(path).await {
-        Ok(bytes) if can_redistribute(&bytes) => {
-            package.avatar = bytes;
-            package.avatar_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned);
-        }
+        Ok(bytes) if can_redistribute(&bytes) => package.avatar = bytes,
         _ => package
             .warnings
             .push("再配布許可を確認できないため、モデルを除外しました。".into()),
@@ -166,7 +160,7 @@ async fn read_avatar(path: &Path) -> Result<Vec<u8>> {
     options.read(true);
     // A file replaced while opening must never block before the type check.
     #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     let file = options.open(path).await?;
     let metadata = file.metadata().await?;
     if !metadata.is_file() || metadata.len() > MAX_AVATAR_BYTES as u64 {
@@ -252,7 +246,6 @@ mod tests {
     #[tokio::test]
     async fn packages_preserve_voice_tuning_and_respect_the_export_scope() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::create_dir(dir.path().join("conversations"))?;
         let (host, running) = Actor::start(dir.path().to_owned()).await?;
         let character = host
             .call(|actor| {

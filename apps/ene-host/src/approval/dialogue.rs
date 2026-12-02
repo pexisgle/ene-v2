@@ -8,6 +8,7 @@ pub(crate) async fn policy_tool(
     let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
     let cards: Vec<_> = actor
         .approvals
+        .pending
         .values()
         .filter(|pending| pending.card.companion_id == dialogue.companion)
         .collect();

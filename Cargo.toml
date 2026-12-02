@@ -2,16 +2,13 @@
 members = [
     "apps/ene-client",
     "apps/ene-host",
-    "crates/ene-client-core",
     "crates/ene-core",
-    "crates/ene-domain",
     "crates/ene-plugin",
     "crates/ene-plugin-runtime",
-    "crates/ene-overlay-shell",
     "crates/ene-platform-os",
     "crates/ene-rpc",
-    "crates/ene-vrm",
     "crates/ene-vrm-wgpu",
+    "crates/ene-workspace",
     "examples/plugins/openrouter-wasm",
 ]
 resolver = "3"
@@ -60,24 +57,25 @@ needless_pass_by_value = "warn"
 
 [workspace.dependencies]
 agent-client-protocol-schema = { version = "1.22.0", default-features = false }
+anyhow = "1"
 async-stream = "0.3"
 axum = "0.8"
 base64 = "0.23"
-bevy = { version = "0.20.1", default-features = false }
 buffa = { version = "0.9", features = ["json"] }
 bytes = "1"
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
+cap-tempfile = "4.0.3"
 clap = { version = "4.6", features = ["derive", "env"] }
 connectrpc = { version = "0.9", default-features = false, features = ["json"] }
 croner = { version = "5", default-features = false, features = ["jiff"] }
-ene-client-core = { path = "crates/ene-client-core" }
+data-url = "0.3"
 ene-core = { path = "crates/ene-core" }
-ene-domain = { path = "crates/ene-domain" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-plugin = { path = "crates/ene-plugin" }
 ene-plugin-runtime = { path = "crates/ene-plugin-runtime" }
 ene-rpc = { path = "crates/ene-rpc" }
+ene-workspace = { path = "crates/ene-workspace" }
 flume = { version = "0.12", default-features = false, features = ["async"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 globset = "0.4"
@@ -88,13 +86,16 @@ http-body-util = "0.1"
 jiff = "1"
 jsonschema = { version = "0.63", default-features = false, features = ["idna"] }
 parking_lot = "0.13"
+pollster = "1"
 process-wrap = { version = "10.0.2", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "multipart", "query"] }
 rig-core = { version = "0.47.1", default-features = false }
 rig-reqwest = { version = "0.47.1", features = ["rustls"] }
 rubato = "5.1"
 rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "which-command"] }
+rtrb = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

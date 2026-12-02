@@ -13,6 +13,8 @@ pub(super) fn apply_update(
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
             this.settings.data = settings;
+            // The reload landed, so the stale revision the offer retried is gone.
+            this.settings_conflict = false;
             this.onboarding.sync_presets(&this.settings, window, cx);
         }
         Update::Providers(catalog) => {

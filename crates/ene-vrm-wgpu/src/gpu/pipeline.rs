@@ -4,7 +4,7 @@ use gltf::material::AlphaMode;
 use std::collections::HashMap;
 use wgpu::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     outline: bool,
     blend: bool,
@@ -23,6 +23,7 @@ impl Key {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct Pipelines {
     format: TextureFormat,
     pipelines: HashMap<Key, RenderPipeline>,

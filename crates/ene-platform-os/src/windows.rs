@@ -1,6 +1,9 @@
 use ::windows::Win32::{
-    Foundation::{HANDLE, HWND, POINT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
+    Foundation::{HANDLE, HWND, POINT, RECT},
+    Graphics::{
+        Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
+    },
     System::StationsAndDesktops::{
         DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop,
         UOI_NAME,
@@ -14,10 +17,14 @@ use ::windows::Win32::{
             GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
             VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
         },
+        Shell::{
+            QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+            QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        },
         WindowsAndMessaging::{
             GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow,
-            GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
-            WS_EX_NOACTIVATE, WindowFromPoint,
+            GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+            IsWindowVisible, SetWindowLongPtrW, WS_EX_NOACTIVATE, WindowFromPoint,
         },
     },
 };
@@ -80,6 +87,31 @@ pub(crate) fn unlocked() -> Result<()> {
     Ok(())
 }
 
+/// The visible frame of a window in physical desktop coordinates.
+///
+/// `GetWindowRect` includes the invisible resize border DWM draws around a
+/// window, which puts a maximized window a few pixels outside its monitor. The
+/// extended frame bounds are what the user sees, so coverage tests use them.
+pub(crate) fn frame_bounds(window: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a live `RECT` whose size is passed as the buffer length.
+    let queried = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if queried.is_ok() && rect.left < rect.right && rect.top < rect.bottom {
+        return Some(rect);
+    }
+    let mut fallback = RECT::default();
+    // SAFETY: Windows validates the HWND and writes only to the live rectangle.
+    unsafe { GetWindowRect(window, &mut fallback) }.ok()?;
+    (fallback.left < fallback.right && fallback.top < fallback.bottom).then_some(fallback)
+}
+
 fn ensure_not_self_window(hwnd: HWND) -> Result<()> {
     if hwnd.is_invalid() {
         return Ok(());
@@ -88,12 +120,6 @@ fn ensure_not_self_window(hwnd: HWND) -> Result<()> {
     // SAFETY: Windows validates HWND values and writes to the live pid output buffer.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     ensure!(pid != std::process::id(), "cannot automate Ene itself");
-    if let Some(process) = crate::sensor::process_name(pid) {
-        ensure!(
-            !process.eq_ignore_ascii_case("ene-avatar.exe"),
-            "cannot automate Ene itself"
-        );
-    }
     Ok(())
 }
 
@@ -115,11 +141,9 @@ pub fn foreground_monitor() -> Result<ForegroundMonitor> {
     let mut pid = 0;
     // SAFETY: `window` is a valid HWND and `pid` is a live output buffer.
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    let process = crate::sensor::process_name(pid).context("focused application is unavailable")?;
-    ensure!(
-        pid != std::process::id() && !process.eq_ignore_ascii_case("ene-avatar.exe"),
-        "cannot automate Ene itself"
-    );
+    let _process =
+        crate::sensor::process_name(pid).context("focused application is unavailable")?;
+    ensure!(pid != std::process::id(), "cannot automate Ene itself");
     Ok(ForegroundMonitor {
         focus: window.0 as usize as u64,
         x: info.rcMonitor.left,
@@ -227,16 +251,24 @@ pub mod input;
 mod messages;
 pub use messages::MessagePump;
 
-/// Stops the overlay while the secure desktop is active or a fullscreen application covers it.
+/// Stops the overlay while the shell reports a quiet desktop, or a visible
+/// application covers the whole monitor.
 pub fn avatar_obscured() -> bool {
-    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
-
     if unlocked().is_err() {
+        return true;
+    }
+    // SAFETY: reads the shell's current notification state; the call borrows nothing.
+    let state = unsafe { SHQueryUserNotificationState() };
+    if state.is_ok_and(quiet) {
         return true;
     }
     // SAFETY: queries the foreground HWND from Windows.
     let window = unsafe { GetForegroundWindow() };
     if window.is_invalid() || ensure_not_self_window(window).is_err() {
+        return false;
+    }
+    // SAFETY: reports the visibility bit of a HWND returned by Windows.
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
         return false;
     }
     // SAFETY: requests the monitor for the foreground HWND returned by Windows.
@@ -249,14 +281,19 @@ pub fn avatar_obscured() -> bool {
     if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return false;
     }
-    let mut rect = RECT::default();
-    // SAFETY: Windows validates the HWND and writes only the live RECT.
-    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
-        return false;
-    }
     let area = info.rcMonitor;
-    rect.left <= area.left
-        && rect.top <= area.top
-        && rect.right >= area.right
-        && rect.bottom >= area.bottom
+    frame_bounds(window).is_some_and(|frame| {
+        frame.left <= area.left
+            && frame.top <= area.top
+            && frame.right >= area.right
+            && frame.bottom >= area.bottom
+    })
+}
+
+/// Whether the shell is in a state where nothing should be drawn on top.
+fn quiet(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    state == QUNS_NOT_PRESENT
+        || state == QUNS_BUSY
+        || state == QUNS_RUNNING_D3D_FULL_SCREEN
+        || state == QUNS_PRESENTATION_MODE
 }

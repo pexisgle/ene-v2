@@ -9,33 +9,26 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-futures-util.workspace = true
-async-channel = "2.5"
-base64.workspace = true
-cap-std.workspace = true
+anyhow.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
+cap-std.workspace = true
+data-url.workspace = true
 glam = "0.33"
 gltf = { version = "1.4", default-features = false, features = ["utils", "extensions", "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 percent-encoding = "2"
 petgraph = { version = "0.8.3", default-features = false, features = ["graphmap", "std"] }
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
-ene-client-core.workspace = true
-flume.workspace = true
-tracing.workspace = true
+pollster.workspace = true
 serde.workspace = true
-serde_json = "1"
+serde_json.workspace = true
+tracing.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[dev-dependencies]
 tempfile.workspace = true
-anyhow = "1"
-raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-ene-platform-os.workspace = true
 wgpu = { version = "30", default-features = false, features = ["dx12", "static-dxc"] }
-winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-csd-adwaita"] }
-ene-overlay-shell = { path = "../ene-overlay-shell" }
-exwlshellev = "0.20.1"
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }

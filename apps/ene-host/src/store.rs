@@ -1,5 +1,5 @@
 use crate::error::{conflict, invalid};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result};
 pub(crate) use ene_core::policy::fingerprint;
 use ene_rpc::{AuditEntry, Mutation};
 use serde::{Serialize, de::DeserializeOwned};
@@ -9,6 +9,13 @@ use sqlx::{
     types::Json,
 };
 use std::{path::Path, time::Duration};
+
+/// How long an acknowledged request may be replayed. The receipt is what makes
+/// a retried mutation idempotent, so it outlives any plausible client retry.
+const RECEIPT_TTL_SECONDS: i64 = 90 * 24 * 3600;
+
+/// How often an erasure checkpoint is retried before the host reports it.
+const ERASURE_ATTEMPTS: u32 = 5;
 
 pub(crate) async fn open(directory: &Path) -> Result<SqlitePool> {
     let pool = SqlitePool::connect_with(
@@ -26,12 +33,36 @@ pub(crate) async fn open(directory: &Path) -> Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Starts the only write transaction the host opens.
+///
+/// `BEGIN IMMEDIATE` reserves the writer before the first read, so two writers
+/// queue instead of one failing on a lock upgrade after it already decided
+/// what to write. Every write path in the host goes through here.
+pub(crate) async fn write_tx(db: &SqlitePool) -> Result<sqlx::Transaction<'static, Sqlite>> {
+    Ok(db.begin_with("BEGIN IMMEDIATE").await?)
+}
+
+/// Truncates the WAL so erased rows leave the filesystem too.
+///
+/// A checkpoint can fail while another connection still holds a read frame, so
+/// the erasure is retried rather than dropped: a silent failure would leave the
+/// erased text on disk indefinitely.
 pub(crate) async fn flush_erasure(db: &SqlitePool) -> Result<()> {
-    let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
-        .fetch_one(db)
-        .await?;
-    ensure!(busy == 0, "could not flush erased data");
-    Ok(())
+    let mut last = None;
+    for attempt in 0..ERASURE_ATTEMPTS {
+        match sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(db)
+            .await
+        {
+            Ok(0) => return Ok(()),
+            Ok(busy) => last = Some(anyhow::anyhow!("checkpoint still busy ({busy})")),
+            Err(error) => last = Some(error.into()),
+        }
+        tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+    }
+    let error = last.context("could not flush erased data")?;
+    tracing::warn!(%error, "erased data is still in the write-ahead log");
+    Err(error.context("could not flush erased data"))
 }
 
 pub(crate) async fn get<T: DeserializeOwned + Send + Unpin + 'static>(
@@ -200,12 +231,23 @@ pub(crate) async fn acknowledge(
     fingerprint: &str,
     response: &(impl Serialize + Sync),
 ) -> Result<()> {
-    sqlx::query("INSERT INTO receipts(key,fingerprint,response) VALUES(?,?,?)")
-        .bind(key)
-        .bind(fingerprint)
-        .bind(Json(response))
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO receipts(key,fingerprint,response,created) VALUES(?,?,?,unixepoch())
+         ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint,
+          response=excluded.response,created=excluded.created",
+    )
+    .bind(key)
+    .bind(fingerprint)
+    .bind(Json(response))
+    .execute(&mut *db)
+    .await?;
+    // Acknowledged requests expire, but an erased key keeps refusing a replay.
+    sqlx::query(
+        "DELETE FROM receipts WHERE erased=0 AND created IS NOT NULL AND created < unixepoch()-?",
+    )
+    .bind(RECEIPT_TTL_SECONDS)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

@@ -5,17 +5,20 @@ mod pipeline;
 mod surface;
 
 pub(crate) use model::GpuModel;
-pub(crate) use surface::Target;
+pub use surface::Target;
 
 use anyhow::{Context, Result};
-use futures_util::FutureExt as _;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use wgpu::*;
 
-pub(crate) struct Graphics {
+#[derive(Debug)]
+pub struct Graphics {
     pub device: Device,
     pub queue: Queue,
     pub adapter: Adapter,
@@ -26,10 +29,13 @@ pub(crate) struct Graphics {
     shader: ShaderModule,
     pipeline_layout: PipelineLayout,
     white: Texture,
+    /// Samplers are immutable GPU objects, so one per distinct glTF sampler
+    /// description is enough for every material in the scene.
+    samplers: Mutex<HashMap<model::SamplerKey, Sampler>>,
     lost: Arc<AtomicBool>,
 }
 
-pub(crate) fn instance() -> Instance {
+pub fn instance() -> Instance {
     let mut desc = InstanceDescriptor::new_without_display_handle();
     #[cfg(windows)]
     {
@@ -147,6 +153,7 @@ impl Graphics {
             shader,
             pipeline_layout,
             white,
+            samplers: Mutex::new(HashMap::new()),
             lost,
         })
     }
@@ -200,9 +207,7 @@ fn binding(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
 }
 
 /// Vulkan and DX12 resolve wgpu's initialization and error scopes during the
-/// native call. Keep that assumption explicit without waiting in the event loop.
-fn native_result<T>(future: impl Future<Output = T>) -> Result<T> {
-    future
-        .now_or_never()
-        .context("wgpu native operation did not complete synchronously")
+/// native call, so blocking on the future returns an already-settled result.
+fn native_result<T>(future: impl std::future::Future<Output = T>) -> Result<T> {
+    Ok(pollster::block_on(future))
 }

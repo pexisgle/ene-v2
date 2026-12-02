@@ -12,13 +12,12 @@ pub struct Mind {
     pub observed_at: i64,
 }
 
-impl Mind {
-    pub fn at(&self, now: i64) -> Self {
-        let mut state = self.clone();
-        if now.saturating_sub(self.observed_at) >= 6 * 3600 {
-            state.emotion.clear();
-        }
-        state
+pub const EMOTION_TTL: i64 = 6 * 3600;
+
+/// Clears an emotion that was last observed at least [`EMOTION_TTL`] ago.
+pub fn expire_emotion(emotion: &mut String, observed_at: i64, now: i64) {
+    if now.saturating_sub(observed_at) >= EMOTION_TTL {
+        emotion.clear();
     }
 }
 
@@ -55,6 +54,14 @@ impl MindPatch {
             current.interests.clone_from(interests);
         }
     }
+
+    /// Folds a later patch into this one; the later patch wins per field.
+    pub fn merge(&mut self, later: Self) {
+        self.emotion = later.emotion.or(self.emotion.take());
+        self.relationship = later.relationship.or(self.relationship.take());
+        self.tendencies = later.tendencies.or(self.tendencies.take());
+        self.interests = later.interests.or(self.interests.take());
+    }
 }
 
 /// Whether two memory texts describe the same recollection. `記憶の整理` may
@@ -72,7 +79,7 @@ pub fn resembles_memory(left: &str, right: &str) -> bool {
     if shortest >= 4 && (left.contains(&right) || right.contains(&left)) {
         return true;
     }
-    memory_overlap(&left, &right) >= 0.8
+    memory_overlap(&left, &right) >= MEMORY_DICE_THRESHOLD
 }
 
 /// Drops spacing and punctuation so `苺ミルク が 好き` and `苺ミルクが好き` are
@@ -84,17 +91,113 @@ fn normalized_memory(text: &str) -> String {
         .collect()
 }
 
+/// Sørensen–Dice similarity over character bigrams. Texts with fewer than
+/// three distinct bigrams are too short for overlap to mean anything.
 fn memory_overlap(left: &str, right: &str) -> f64 {
     fn bigrams(text: &str) -> HashSet<(char, char)> {
         text.chars().zip(text.chars().skip(1)).collect()
     }
     let left = bigrams(left);
     let right = bigrams(right);
-    let shortest = left.len().min(right.len());
-    if shortest == 0 {
+    if left.len().min(right.len()) < 3 {
         return 0.0;
     }
-    left.intersection(&right).count() as f64 / shortest as f64
+    2.0 * left.intersection(&right).count() as f64 / (left.len() + right.len()) as f64
+}
+
+const MEMORY_DICE_THRESHOLD: f64 = 0.65;
+
+/// Returns the JSON body of a reply, dropping an optional Markdown fence and
+/// language tag whether or not the fence spans several lines or is closed.
+pub(crate) fn strip_fence(text: &str) -> &str {
+    let text = text.trim();
+    let Some(body) = text.strip_prefix("```") else {
+        return text;
+    };
+    let body = body
+        .trim_start_matches(|character: char| character.is_ascii_alphabetic())
+        .trim();
+    body.strip_suffix("```").map_or(body, str::trim)
+}
+
+/// Characters that end a token. They are all ASCII or full-width punctuation,
+/// so no word boundary is lost when a query mixes Japanese and Latin text.
+const SEPARATORS: [char; 28] = [
+    ',', '.', '、', '。', '!', '?', '！', '？', ':', ';', '「', '」', '(', ')', '（', '）', '[',
+    ']', '【', '】', '・', '…', '/', '\\', '"', '\'', '“', '”',
+];
+
+/// How many terms one query may hand to the full-text index.
+const TERM_LIMIT: usize = 16;
+
+fn wide(character: char) -> bool {
+    let code = u32::from(character);
+    (0x3000..=0x30FF).contains(&code)
+        || (0x3400..=0x4DBF).contains(&code)
+        || (0x4E00..=0x9FFF).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFF00..=0xFFEF).contains(&code)
+}
+
+fn quoted(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+/// Terms for a `trigram` FTS5 index. ASCII words stay whole, while CJK runs
+/// become overlapping three-character windows: a spaced query such as
+/// `苺ミルクは好き` then still matches a stored `苺ミルクが好き` through `ミルク`,
+/// where a single phrase would fail on the differing particle.
+///
+/// The function is pure so the wording rule is tested beside the index it
+/// feeds rather than through the database.
+pub fn fts_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for token in
+        query.split(|character: char| character.is_whitespace() || SEPARATORS.contains(&character))
+    {
+        if terms.len() >= TERM_LIMIT {
+            break;
+        }
+        if token.chars().nth(2).is_none() {
+            continue;
+        }
+        if token.chars().any(wide) {
+            let characters: Vec<char> = token.chars().take(TERM_LIMIT - terms.len() + 2).collect();
+            for window in characters.windows(3) {
+                terms.push(quoted(&window.iter().collect::<String>()));
+            }
+        } else {
+            terms.push(quoted(token));
+        }
+    }
+    terms
+}
+
+/// Cosine similarity between a query vector and a stored little-endian `f32`
+/// vector.
+///
+/// The stored vector is decoded four bytes at a time without an intermediate
+/// `Vec`, so ranking a recall allocates nothing per candidate. A width
+/// mismatch, a non-finite component or a zero-length vector yields `None`
+/// instead of a meaningless score.
+pub fn cosine_le_f32(query: &[f32], vector: &[u8]) -> Option<f32> {
+    let (components, remainder) = vector.as_chunks::<4>();
+    if !remainder.is_empty() || components.len() != query.len() {
+        return None;
+    }
+    let (dot, left, right) = query.iter().zip(components).fold(
+        (0.0f32, 0.0f32, 0.0f32),
+        |(dot, left, right), (query, component)| {
+            let stored = f32::from_le_bytes(*component);
+            (
+                dot + query * stored,
+                left + query * query,
+                right + stored * stored,
+            )
+        },
+    );
+    let score = dot / (left * right).sqrt();
+    score.is_finite().then_some(score)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -267,20 +370,11 @@ impl Reflection {
     /// Accepts the JSON body inside an optional Markdown fence, which models keep
     /// adding even when the prompt asks for JSON only.
     pub fn parse_reply(text: &str) -> serde_json::Result<Self> {
-        let text = text.trim();
-        let Some(body) = text.strip_prefix("```") else {
-            return serde_json::from_str(text);
-        };
-        let body = body
-            .strip_prefix("json")
-            .or_else(|| body.strip_prefix("JSON"))
-            .unwrap_or(body)
-            .trim();
-        serde_json::from_str(body.strip_suffix("```").map_or(body, str::trim))
+        serde_json::from_str(strip_fence(text))
     }
 
     pub fn has_valid_summary(&self) -> bool {
-        self.summary.len() <= 8_000 && !self.summary.trim().is_empty()
+        self.summary.chars().count() <= 8_000 && !self.summary.trim().is_empty()
     }
 }
 
@@ -464,6 +558,104 @@ mod tests {
         assert!(mind.emotion.is_none());
         assert_eq!(mind.interests, Some(vec!["tea".to_owned()]));
         Ok(())
+    }
+
+    #[test]
+    fn emotion_expires_at_the_ttl_boundary() {
+        let mut fresh = "calm".to_owned();
+        expire_emotion(&mut fresh, 100, 100 + EMOTION_TTL - 1);
+        assert_eq!(fresh, "calm");
+        expire_emotion(&mut fresh, 100, 100 + EMOTION_TTL);
+        assert_eq!(fresh, "");
+    }
+
+    #[test]
+    fn a_later_patch_wins_per_field_when_merged() {
+        let mut combined = MindPatch {
+            emotion: Some("calm".into()),
+            interests: Some(vec!["tea".into()]),
+            ..Default::default()
+        };
+        combined.merge(MindPatch {
+            emotion: Some("happy".into()),
+            relationship: Some("friend".into()),
+            ..Default::default()
+        });
+        assert_eq!(combined.emotion.as_deref(), Some("happy"));
+        assert_eq!(combined.relationship.as_deref(), Some("friend"));
+        assert_eq!(combined.interests, Some(vec!["tea".to_owned()]));
+        assert!(combined.tendencies.is_none());
+    }
+
+    #[test]
+    fn summary_limit_counts_characters_not_bytes() {
+        let summary = |text: String| Reflection {
+            summary: text,
+            facts: Vec::new(),
+            mind: None,
+            cited_memories: Vec::new(),
+        };
+        assert!(summary("\u{3042}".repeat(8_000)).has_valid_summary());
+        assert!(!summary("\u{3042}".repeat(8_001)).has_valid_summary());
+        assert!(!summary("  ".into()).has_valid_summary());
+    }
+
+    #[test]
+    fn a_latin_word_stays_whole_while_a_cjk_run_becomes_three_character_windows() {
+        assert_eq!(fts_terms("hedgehog"), ["\"hedgehog\""]);
+        assert_eq!(
+            fts_terms("苺ミルクは好き"),
+            [
+                "\"苺ミル\"",
+                "\"ミルク\"",
+                "\"ルクは\"",
+                "\"クは好\"",
+                "\"は好き\""
+            ]
+        );
+        // Short tokens cannot index a trigram and are dropped.
+        assert_eq!(fts_terms("a, no"), Vec::<String>::new());
+        // Punctuation and spacing split the query without losing either half.
+        assert_eq!(fts_terms("tea, 紅茶葉。"), ["\"tea\"", "\"紅茶葉\""]);
+    }
+
+    #[test]
+    fn a_query_never_exceeds_the_term_limit() {
+        let query = "苺".repeat(40);
+        assert_eq!(fts_terms(&query).len(), TERM_LIMIT);
+    }
+
+    #[test]
+    fn cosine_reads_a_stored_vector_without_allocating() {
+        let stored: Vec<u8> = [1.0f32, 0.0, 0.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(cosine_le_f32(&[2.0, 0.0, 0.0], &stored), Some(1.0));
+        assert_eq!(cosine_le_f32(&[0.0, 1.0, 0.0], &stored), Some(0.0));
+        assert_eq!(cosine_le_f32(&[-3.0, 0.0, 0.0], &stored), Some(-1.0));
+        // A different width, a partial component and a zero vector are unusable.
+        assert_eq!(cosine_le_f32(&[1.0, 0.0], &stored), None);
+        assert_eq!(cosine_le_f32(&[1.0, 0.0, 0.0], &stored[..11]), None);
+        assert_eq!(cosine_le_f32(&[0.0, 0.0, 0.0], &stored), None);
+        let mut broken = stored.clone();
+        broken[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(cosine_le_f32(&[1.0, 0.0, 0.0], &broken), None);
+    }
+
+    #[test]
+    fn short_memories_need_an_exact_or_containing_match_to_resemble() {
+        assert!(!resembles_memory("abc", "xabc"));
+        assert!(!resembles_memory("abc", "abd"));
+        assert!(resembles_memory("likes tea", "likes tea a lot"));
+    }
+
+    #[test]
+    fn single_line_fences_are_unwrapped() {
+        assert_eq!(strip_fence("```{\"a\":1}```"), "{\"a\":1}");
+        assert_eq!(strip_fence("```json{\"a\":1}```"), "{\"a\":1}");
+        assert_eq!(strip_fence("```JSON\r\n{\"a\":1}\r\n```"), "{\"a\":1}");
+        assert_eq!(strip_fence(" {\"a\":1} "), "{\"a\":1}");
     }
 
     #[test]

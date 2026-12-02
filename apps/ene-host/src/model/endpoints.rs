@@ -3,12 +3,12 @@ use super::{Connection, ProviderId, ProviderKind, Result, agent_platform, invali
 pub(crate) fn is_sakura(connection: &Connection) -> bool {
     connection.kind == ProviderKind::OpenaiCompatible
         && (connection.adapter == "sakura"
-            || crate::voicevox::is_sakura_endpoint(&connection.endpoint))
+            || crate::voice::voicevox::is_sakura_endpoint(&connection.endpoint))
 }
 
 pub(crate) fn receiver(connection: &Connection) -> Result<String> {
     let effective_receiver = if connection.kind == ProviderKind::Native
-        && connection.adapter == ene_domain::agent_platform::ADAPTER
+        && connection.adapter == ene_core::agent_platform::ADAPTER
     {
         Some(agent_platform::publisher(connection)?)
     } else {
@@ -35,7 +35,7 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
 pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
     let url = url::Url::parse(endpoint)
         .ok()
-        .filter(ene_domain::safe_http_url)
+        .filter(ene_core::net::safe_http_url)
         .ok_or_else(|| invalid("invalid provider endpoint"))?;
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

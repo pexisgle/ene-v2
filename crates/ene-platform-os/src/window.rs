@@ -7,10 +7,21 @@
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
+    Graphics::{
+        Dwm::{
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
+            DwmSetWindowAttribute,
+        },
+        Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            MonitorFromRect,
+        },
+    },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -26,48 +37,81 @@ impl PodWindow {
         }
     }
 
+    /// The window's visible frame, without the resize border DWM draws around it.
+    fn frame(&self) -> Option<RECT> {
+        crate::windows::frame_bounds(self.0)
+    }
+
+    /// The work area, in physical pixels, of the monitor that holds `frame`.
+    fn work_area(frame: &RECT) -> Option<RECT> {
+        // SAFETY: `frame` is a live rectangle and the nearest monitor is requested.
+        let monitor = unsafe { MonitorFromRect(frame, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the monitor came from Windows and `info` is initialized with its size.
+        if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return None;
+        }
+        Some(info.rcWork)
+    }
+
+    /// Writes one DWM attribute whose value lives in `value`.
+    fn set_attribute<T>(self, attribute: DWMWINDOWATTRIBUTE, value: &T) {
+        // SAFETY: `value` is a live local, so the pointer and the size passed
+        // describe one readable value of the declared length.
+        let _applied = unsafe {
+            DwmSetWindowAttribute(
+                self.0,
+                attribute,
+                std::ptr::from_ref(value).cast(),
+                size_of::<T>() as u32,
+            )
+        };
+    }
+
     /// The window's bottom edge, in virtual-screen pixels.
     pub fn bottom(&self) -> Option<i32> {
-        let mut rect = RECT::default();
-        // SAFETY: `rect` is a valid, properly aligned `RECT` that
-        // `GetWindowRect` only writes to.
-        unsafe { GetWindowRect(self.0, &mut rect) }.ok()?;
-        Some(rect.bottom)
+        self.frame().map(|rect| rect.bottom)
     }
 
     /// Moves the window so its bottom edge sits at `target_bottom`.
     ///
     /// The pod grows upward from a fixed bottom-right anchor, so a resize must
-    /// restore the bottom edge instead of letting the window grow downward.
+    /// restore the bottom edge instead of letting the window grow downward. The
+    /// top is clamped to the pod's own monitor work area rather than to a fixed
+    /// margin, so a monitor left of or above the primary one keeps its negative
+    /// origin.
     pub fn anchor_bottom(self, target_bottom: i32) {
-        let mut rect = RECT::default();
-        // SAFETY: `rect` is a valid, properly aligned `RECT` that
-        // `GetWindowRect` only writes to.
-        if unsafe { GetWindowRect(self.0, &mut rect) }.is_err() {
+        let Some(rect) = self.frame() else {
             return;
-        }
+        };
         let height = rect.bottom.saturating_sub(rect.top);
-        let new_top = (target_bottom - height).max(16);
-        // SAFETY: `self.0` came from a live enumeration, so it stays a valid
-        // window handle for as long as the pod exists.
-        unsafe {
-            let _discarded = SetWindowPos(
+        let desired = target_bottom - height;
+        let top = Self::work_area(&rect).map_or(desired, |area| {
+            desired.clamp(area.top, (area.bottom - height).max(area.top))
+        });
+        // SAFETY: `self.0` came from a live window, so it stays a valid handle
+        // for as long as the pod exists, and only its position changes.
+        let _moved = unsafe {
+            SetWindowPos(
                 self.0,
                 Some(HWND_TOPMOST),
                 rect.left,
-                new_top,
+                top,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+            )
+        };
     }
 
     /// Keeps the pod above other windows without activating it.
     pub fn keep_topmost(self) {
-        // SAFETY: `self.0` is a live window handle (see `current`).
-        unsafe {
-            let _discarded = SetWindowPos(
+        // SAFETY: `self.0` is a live window handle (see `for_window`).
+        let _moved = unsafe {
+            SetWindowPos(
                 self.0,
                 Some(HWND_TOPMOST),
                 0,
@@ -75,8 +119,8 @@ impl PodWindow {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+            )
+        };
     }
 
     /// Drops the DWM frame, rounding and border so the pod looks frameless.
@@ -85,78 +129,28 @@ impl PodWindow {
         // plain integer and nothing is dereferenced.
         let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) };
         // SAFETY: writes the adjusted bits back to the same live window.
-        unsafe {
+        let _styled = unsafe {
             SetWindowLongPtrW(
                 self.0,
                 GWL_EXSTYLE,
                 (style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize,
-            );
-        }
-        let ncrp: u32 = 1; // DWMNCRP_DISABLED
-        let corner: u32 = 1; // DWMWCP_DONOTROUND
-        let color: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
-        // SAFETY: `ncrp` is a live local `u32` and the size passed matches it.
-        unsafe {
-            let _discarded = DwmSetWindowAttribute(
-                self.0.0,
-                DWMWA_NCRENDERING_POLICY,
-                (&raw const ncrp).cast(),
-                4,
-            );
-        }
-        // SAFETY: `corner` is a live local `u32` and the size passed matches it.
-        unsafe {
-            let _discarded = DwmSetWindowAttribute(
-                self.0.0,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner).cast(),
-                4,
-            );
-        }
-        // SAFETY: `color` is a live local `u32` and the size passed matches it.
-        unsafe {
-            let _discarded =
-                DwmSetWindowAttribute(self.0.0, DWMWA_BORDER_COLOR, (&raw const color).cast(), 4);
-        }
+            )
+        };
+        self.set_attribute(DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED);
+        self.set_attribute(DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
+        self.set_attribute(DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
     }
-}
 
-const DWMWA_NCRENDERING_POLICY: u32 = 2;
-const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-const DWMWA_BORDER_COLOR: u32 = 34;
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmSetWindowAttribute(
-        hwnd: *mut std::ffi::c_void,
-        dw_attribute: u32,
-        pv_attribute: *const std::ffi::c_void,
-        cb_attribute: u32,
-    ) -> i32;
-}
-
-impl PodWindow {
     /// Positions the bubble beside the avatar head within the monitor work area.
     pub fn anchor_near(self, [x, y]: [i32; 2]) -> Option<bool> {
-        use windows::Win32::{
-            Foundation::POINT,
-            Graphics::Gdi::{
-                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-            },
-        };
-
-        let mut rect = RECT::default();
-        // SAFETY: Windows validates the HWND and writes only the live RECT.
-        if unsafe { GetWindowRect(self.0, &mut rect) }.is_err() {
-            return None;
-        }
+        let rect = self.frame()?;
         // SAFETY: the desktop point is passed by value.
         let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: the monitor comes from Windows and the MONITORINFO buffer is initialized.
+        // SAFETY: the monitor came from Windows and the MONITORINFO buffer is initialized.
         if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
             return None;
         }

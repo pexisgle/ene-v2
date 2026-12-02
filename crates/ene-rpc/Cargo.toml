@@ -7,26 +7,27 @@ publish.workspace = true
 
 [features]
 client = ["connectrpc/client", "dep:http", "dep:url"]
-client-tls = ["client", "connectrpc/client-tls", "dep:ene-domain", "dep:rustls-platform-verifier"]
+client-tls = ["client", "connectrpc/client-tls", "dep:ene-core", "dep:rustls-platform-verifier"]
+audio = ["dep:anyhow", "dep:rubato", "dep:wav-codec"]
 
 [dependencies]
 buffa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
 connectrpc.workspace = true
-ene-domain = { workspace = true, optional = true }
+anyhow = { version = "1", optional = true }
+ene-core = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
+rubato = { workspace = true, optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 url = { workspace = true, optional = true }
+wav-codec = { version = "0.1.0", optional = true }
 
 [build-dependencies]
-buffa-build = "0.9"
 connectrpc-build = "0.9"
 
 [package.metadata.cargo-machete]
-ignored = ["buffa", "serde", "serde_json", "buffa-build", "connectrpc-build"]
+ignored = ["buffa", "serde", "serde_json", "connectrpc-build"]
 
 [lints]
 workspace = true

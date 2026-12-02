@@ -1,5 +1,5 @@
 use super::*;
-use crate::{plugin_runtime::Package, store};
+use crate::{plugins::runtime::Package, store};
 use axum::{Json, Router, routing::post};
 use ene_rpc::Plugin;
 use serde_json::{Value, json};
@@ -69,7 +69,6 @@ async fn openrouter_guest_streams_split_arguments_and_propagates_errors() -> Res
         "../../../../examples/plugins/openrouter-wasm/manifest.json"
     ))?;
     let provider = &mut manifest["entrypoints"][0]["provider"];
-    provider["endpoint"] = json!(endpoint);
     provider["destinations"] = json!([endpoint]);
     provider["routing"] = json!({"type":"direct"});
     fs::write(path.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
@@ -117,7 +116,7 @@ async fn openrouter_guest_streams_split_arguments_and_propagates_errors() -> Res
 #[tokio::test]
 #[ignore = "requires the built reference Wasm guest"]
 async fn reference_guest_handles_host_transcription_and_hooks() -> Result<()> {
-    use crate::plugin_runtime::instance::{DenyServices, Instance};
+    use crate::plugins::runtime::instance::{DenyServices, Instance};
     use ene_plugin::{HookDecision, HookEvent, Operation, TranscriptionRequest};
     let package = Package::load(&PathBuf::from(std::env::var("ENE_TEST_DESKTOP_PLUGIN")?))?;
     let cancel = CancellationToken::new();
@@ -171,7 +170,7 @@ async fn speech_guest_reads_audio_events_and_caller_owned_handles() -> Result<()
         serde_json::to_vec(&json!({
             "contract_version":ene_plugin::CONTRACT_VERSION,"id":"speech-fixture","name":"Speech fixture","version":"1",
             "entrypoints":[{"id":"tts","target":"host","file":"guest.wasm","provides":["tts"],"uses":["http"],
-            "provider":{"id":"fixture","endpoint":endpoint,"destinations":[endpoint],"auth":{"type":"none"}}}]
+            "provider":{"id":"fixture","destinations":[endpoint],"auth":{"type":"none"}}}]
         }))?,
     )?;
     fs::copy(

@@ -186,7 +186,6 @@ pub(super) async fn setup_voice(
             endpoint: preset.endpoint,
             adapter: preset.adapter,
             options_json: preset.options_json,
-            send_data: vec!["読み上げる文章".into()],
             ..Default::default()
         });
     if !saved.enabled {

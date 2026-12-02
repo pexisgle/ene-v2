@@ -214,14 +214,20 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
                 .await?
                 .context("saved work missing")?;
             assert_eq!(session.runs[0].report, "Verified the screen image.");
+            let leaked: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM conversation_messages WHERE text LIKE '%/9j/2Q==%') \
+                 + (SELECT count(*) FROM conversation_summaries WHERE text LIKE '%/9j/2Q==%')",
+            )
+            .fetch_one(&mut *db)
+            .await?;
+            assert_eq!(
+                leaked, 0,
+                "screen JPEG data must not be persisted in conversation history"
+            );
             Ok(())
         })
     })
     .await?;
-    let journal = root.path().join("conversations/ene.jsonl");
-    if journal.exists() {
-        assert!(!std::fs::read_to_string(journal)?.contains("/9j/2Q=="));
-    }
     host.shutdown.cancel();
     actor.await?;
     fixture.abort();

@@ -160,40 +160,113 @@ fn apply_auth(
     Ok(config)
 }
 
-type PoolEntries = HashMap<String, (i64, Arc<Mcp>)>;
+type PoolGates = HashMap<String, Arc<Mutex<()>>>;
+
+#[derive(Default)]
+struct Sessions {
+    peers: HashMap<String, (i64, Arc<Mcp>)>,
+    /// Bumped whenever a connection's session is dropped. Opening a server takes
+    /// seconds, so a session that finished starting after its connection was
+    /// evicted must be closed instead of cached.
+    drops: HashMap<String, u64>,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Pool {
-    entries: Arc<Mutex<PoolEntries>>,
+    sessions: Arc<Mutex<Sessions>>,
+    /// One gate per connection, so opening the same connection twice in
+    /// parallel starts one server instead of two.
+    gates: Arc<Mutex<PoolGates>>,
 }
 
 impl Pool {
+    /// The cached peer for exactly this revision: a re-created connection must
+    /// never keep talking to the previous server.
+    async fn cached(&self, id: &str, revision: i64) -> Option<Arc<Mcp>> {
+        match self.sessions.lock().await.peers.get(id) {
+            Some((cached, peer)) if *cached == revision => Some(peer.clone()),
+            _ => None,
+        }
+    }
+
+    /// How many times this connection's session has been dropped so far.
+    async fn drops(&self, id: &str) -> u64 {
+        self.sessions
+            .lock()
+            .await
+            .drops
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    async fn gate(&self, id: &str) -> Arc<Mutex<()>> {
+        self.gates
+            .lock()
+            .await
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
     pub(crate) async fn get_or_open(
         &self,
         connection: Connection,
         models: &Models,
         lifetime: &CancellationToken,
     ) -> Result<Arc<Mcp>> {
-        {
-            let guard = self.entries.lock().await;
-            if let Some((revision, peer)) = guard.get(&connection.id)
-                && *revision == connection.revision
-            {
-                return Ok(peer.clone());
-            }
+        if let Some(peer) = self.cached(&connection.id, connection.revision).await {
+            return Ok(peer);
         }
+        let gate = self.gate(&connection.id).await;
+        let _opening = gate.lock().await;
+        // A peer may have been opened while this caller waited for the gate.
+        if let Some(peer) = self.cached(&connection.id, connection.revision).await {
+            return Ok(peer);
+        }
+        let drops = self.drops(&connection.id).await;
         let opened = Arc::new(Mcp::open(connection.clone(), models, lifetime).await?);
-        let mut guard = self.entries.lock().await;
-        guard.insert(connection.id, (connection.revision, opened.clone()));
+        let mut sessions = self.sessions.lock().await;
+        let removed = sessions
+            .drops
+            .get(&connection.id)
+            .copied()
+            .unwrap_or_default()
+            != drops;
+        let replaced = if removed {
+            None
+        } else {
+            sessions
+                .peers
+                .insert(connection.id.clone(), (connection.revision, opened.clone()))
+        };
+        drop(sessions);
+        if removed {
+            anyhow::bail!("the connection was removed while its MCP server started");
+        }
+        if replaced.is_some() {
+            tracing::debug!(connection = %connection.id, "replaced a previous MCP session");
+        }
         Ok(opened)
     }
 
     pub(crate) async fn evict(&self, id: &str) {
-        self.entries.lock().await.remove(id);
+        self.drop_session(id).await;
     }
 
     pub(crate) async fn clear(&self) {
-        self.entries.lock().await.clear();
+        let ids: Vec<String> = self.sessions.lock().await.peers.keys().cloned().collect();
+        for id in ids {
+            self.drop_session(&id).await;
+        }
+    }
+
+    /// Drops the cached peer and records the drop, so an open that started
+    /// before it is not cached afterwards.
+    async fn drop_session(&self, id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        *sessions.drops.entry(id.to_owned()).or_default() += 1;
+        let _previous = sessions.peers.remove(id);
     }
 }
 

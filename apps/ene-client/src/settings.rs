@@ -48,7 +48,7 @@ use gpui::component::input::{Input, InputState, TextareaState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window as GpuiWindow, div, px,
 };
 use std::{
     collections::BTreeMap,
@@ -71,6 +71,44 @@ pub(super) enum Form {
     Plugin,
     ClientPlugin,
     Package,
+}
+
+/// The editor that owns the studio, together with the row it was opened for.
+///
+/// Keeping the two together is what lets a caller ask "is this the key form for
+/// *this* connection?" without comparing a form tag and a target string that
+/// could drift apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ActiveEditor {
+    /// A row the host does not have yet, so there is nothing to name.
+    Creating(Form),
+    /// The saved row `target`.
+    Editing { form: Form, target: String },
+}
+
+impl ActiveEditor {
+    fn new(form: Form, target: String) -> Self {
+        if target.is_empty() {
+            Self::Creating(form)
+        } else {
+            Self::Editing { form, target }
+        }
+    }
+
+    /// The kind of row this editor writes.
+    fn form(&self) -> Form {
+        match self {
+            Self::Creating(form) | Self::Editing { form, .. } => *form,
+        }
+    }
+
+    /// The saved row this editor writes, empty while it is still creating one.
+    fn target(&self) -> &str {
+        match self {
+            Self::Creating(_) => "",
+            Self::Editing { target, .. } => target,
+        }
+    }
 }
 
 /// Collapsible panels that are not full editor forms.
@@ -114,10 +152,14 @@ pub(crate) struct Settings {
     pub(crate) voice: voice::VoiceTest,
     pub(super) panels: Panels,
     pub(super) chapter: Chapter,
-    pub(super) form: Option<Form>,
+    pub(super) editor: Option<ActiveEditor>,
     pub(super) form_error: Option<&'static str>,
-    pub(super) target: String,
     pub(in crate::settings) fields: Vec<(&'static str, FieldInput)>,
+    /// Watchers that redraw the studio when a form input changes.
+    ///
+    /// The inputs are entities of their own, so without these the open body
+    /// would keep whatever it derived from their values when the form opened.
+    _field_watchers: Vec<Subscription>,
     pub(super) delete_armed: Option<String>,
     /// The connection whose stored key is armed for deletion.
     pub(super) credential_armed: Option<String>,
@@ -157,10 +199,10 @@ impl Settings {
             voice: voice::VoiceTest::new(window, cx),
             panels: Panels::default(),
             chapter: Chapter::default(),
-            form: None,
+            editor: None,
             form_error: None,
-            target: String::new(),
             fields: Vec::new(),
+            _field_watchers: Vec::new(),
             delete_armed: None,
             credential_armed: None,
             credential_bulk: false,
@@ -197,6 +239,13 @@ impl Settings {
         self.search.rebind(window, cx);
         self.close_form();
         self.remote_current = crate::network::remote_endpoint(config);
+        self.rebind_remote(window, cx);
+        let active = web_search_card::active(&self.data.connections).cloned();
+        self.search.sync(active.as_ref(), window, cx);
+    }
+
+    /// Rebuilds the two remote-host inputs for the window that will draw them.
+    fn rebind_remote(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         self.remote_endpoint = line_input(
             window,
             cx,
@@ -205,8 +254,6 @@ impl Settings {
             false,
         );
         self.remote_token = line_input(window, cx, REMOTE_TOKEN, "", true);
-        let active = web_search_card::active(&self.data.connections).cloned();
-        self.search.sync(active.as_ref(), window, cx);
     }
 
     pub(crate) fn remote_inputs(&self) -> [Entity<InputState>; 2] {
@@ -261,9 +308,8 @@ impl Settings {
         cx: &mut Context<Window>,
     ) {
         self.clear_editor_results();
-        self.form = Some(form);
+        self.editor = Some(ActiveEditor::new(form, target));
         self.form_error = None;
-        self.target = target;
         self.fields = specs
             .into_iter()
             .map(|spec| {
@@ -277,14 +323,15 @@ impl Settings {
                 (spec.label, input)
             })
             .collect();
+        self._field_watchers = fields::watch(&self.fields, cx);
     }
 
     pub(super) fn close_form(&mut self) {
         self.clear_editor_results();
-        self.form = None;
+        self.editor = None;
         self.form_error = None;
-        self.target.clear();
         self.fields.clear();
+        self._field_watchers.clear();
         self.credential_bulk = false;
         self.schema_raw = false;
     }
@@ -293,7 +340,7 @@ impl Settings {
         self.data = w::Settings::default();
         self.presets.clear();
         self.search.disconnected(window, cx);
-        if self.form == Some(Form::Credential) {
+        if self.open_form() == Some(Form::Credential) {
             self.close_form();
         }
     }
@@ -305,14 +352,23 @@ impl Settings {
         self.preview_pending = None;
     }
 
+    /// The kind of editor the studio is showing, if any.
+    pub(super) fn open_form(&self) -> Option<Form> {
+        self.editor.as_ref().map(ActiveEditor::form)
+    }
+
     /// True when the open form edits the row `target` of the given kind.
     pub(super) fn editing(&self, form: Form, target: &str) -> bool {
-        self.form == Some(form) && self.target == target
+        self.editor
+            .as_ref()
+            .is_some_and(|active| active.form() == form && active.target() == target)
     }
 
     /// True when the open form creates a new item of this kind.
     pub(super) fn creating(&self, form: Form) -> bool {
-        self.form == Some(form) && self.target.is_empty()
+        self.editor
+            .as_ref()
+            .is_some_and(|active| active.form() == form && active.target().is_empty())
     }
 
     /// Speaker identifiers offered by the voice picker.

@@ -74,7 +74,7 @@ fn chat() -> Vec<ProviderPreset> {
         preset(
             "Google Agent Platform",
             ProviderKind::Native,
-            ene_domain::agent_platform::ADAPTER,
+            ene_core::agent_platform::ADAPTER,
             super::agent_platform::ENDPOINT,
             "https://console.cloud.google.com/apis/credentials",
         ),

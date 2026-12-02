@@ -46,12 +46,7 @@ pub fn permits(reply: &str) -> Result<bool> {
         confidence: f64,
     }
 
-    let mut text = reply.trim();
-    if let Some(rest) = text.strip_prefix("```") {
-        text = rest.split_once('\n').map_or("", |(_, body)| body);
-        text = text.rsplit_once("```").map_or(text, |(body, _)| body);
-    }
-    let ruling: Ruling = serde_json::from_str(text.trim())?;
+    let ruling: Ruling = serde_json::from_str(crate::mind::strip_fence(reply))?;
     Ok(ruling.allow && (0.9..=1.0).contains(&ruling.confidence))
 }
 
@@ -157,6 +152,7 @@ mod tests {
         assert!(!permits(r#"{"allow":true,"confidence":1.01}"#)?);
         assert!(permits(r#"{"allow":true,"confidence":1,"unexpected":true}"#).is_err());
         assert!(permits("```json\nnot json\n```").is_err());
+        assert!(permits("```{\"allow\":true,\"confidence\":0.95}```")?);
         Ok(())
     }
 }

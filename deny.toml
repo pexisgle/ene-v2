@@ -2,25 +2,7 @@
 all-features = true
 
 [advisories]
-ignore = [
-    # Only keep RUSTSEC-2026-0587 here if `cargo update -p wasmtime -p wasmtime-wasi` cannot resolve it within ^49.
-
-    # `unmaintained` advisories for crates reached only through a dependency
-    # tree this workspace does not control: gpui's text stack, the desktop's
-    # zbus path, extism's wasm host and rig's HTTP stack. None is a security
-    # advisory; each needs an upstream release to clear. Ignoring them is what
-    # lets `cargo deny check` keep gating the yanked and vulnerable cases that
-    # do matter. Remove an entry once its crate leaves the tree.
-    "RUSTSEC-2024-0384",  # instant
-    "RUSTSEC-2024-0436",  # paste
-    "RUSTSEC-2025-0134",  # rustls-pemfile
-    "RUSTSEC-2026-0192",  # rustybuzz
-    "RUSTSEC-2026-0206",  # zvariant
-    "RUSTSEC-2026-0370",  # zbus_names
-    "RUSTSEC-2026-0371",  # zvariant_derive
-    "RUSTSEC-2026-0372",  # pin-utils
-    "RUSTSEC-2026-0543",  # ttf-parser, second path
-]
+ignore = []
 
 [licenses]
 allow = [
@@ -36,7 +18,6 @@ allow = [
     "MIT",
     "MIT-0",
     "MPL-2.0",
-    "NCSA",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",

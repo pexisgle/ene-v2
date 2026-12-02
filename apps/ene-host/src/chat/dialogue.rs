@@ -42,7 +42,7 @@ pub(super) async fn start_dialogue(
         .ok();
     let db = actor.db.clone();
     let cancel = actor.host.shutdown.child_token();
-    actor.turns.insert(
+    actor.conversations.turns.insert(
         companion.id.clone(),
         Turn {
             id: turn.clone(),
@@ -95,15 +95,13 @@ async fn conversation(
             .ok_or_else(|| missing("character not found"))?
     };
     let mut mind = crate::memory::mind(actor, &companion.id).await?;
-    if now().saturating_sub(mind.observed_at) >= 21600 {
-        mind.emotion.clear();
-    }
+    ene_core::mind::expire_emotion(&mut mind.emotion, mind.observed_at, now());
     let memories = crate::memory::recall(actor, &companion.id, &input).await?;
     let observation = actor
         .observations
         .get(&companion.id)
         .and_then(|current| current.value.clone());
-    let notices = actor.notices.remove(&companion.id).unwrap_or_default();
+    let notices = actor.conversations.take_notices(&companion.id);
     let journal = actor.journal(&companion.id).await?;
     journal.restore_summary().await?;
     let summary = journal
@@ -132,6 +130,7 @@ async fn finish_dialogue(
 ) -> Result<()> {
     if dialogue.cancel.is_cancelled()
         || !actor
+            .conversations
             .turns
             .get(&dialogue.companion)
             .is_some_and(|turn| turn.id == dialogue.turn)
@@ -161,7 +160,7 @@ async fn finish_dialogue(
             w::Outcome::Failed
         }
     };
-    actor.turns.remove(&dialogue.companion);
+    actor.conversations.turns.remove(&dialogue.companion);
     actor.clean_group(&dialogue.turn);
     actor.turn_state(dialogue.companion.clone(), dialogue.turn.clone(), outcome);
     if outcome == w::Outcome::Completed

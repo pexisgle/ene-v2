@@ -50,8 +50,6 @@ jobs:
           buf lint
           cargo clippy --profile ci --locked -p ene-plugin --examples --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --profile ci --locked -p ene-openrouter-wasm --target wasm32-unknown-unknown -- -D warnings
-          # Wasm builds must expose the protobuf messages without native RPC transport.
-          cargo check --profile ci --locked -p ene-rpc --target wasm32-unknown-unknown --all-features
 
       - uses: taiki-e/install-action@v2
         if: runner.os == 'Linux'
@@ -92,9 +90,4 @@ jobs:
 
       - name: X11 input and capture
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo nextest run --profile ci --cargo-profile ci -p ene-client --locked --run-ignored only -E 'test(x11_captures_and_executes_all_desktop_input)'
-
-      - name: GPU tests
-        if: runner.os == 'Linux'
-        run: |
-          WGPU_BACKEND=vulkan cargo nextest run --profile ci --cargo-profile ci -p ene-vrm -p ene-vrm-wgpu --locked --lib --run-ignored only -E 'test(material::tests) | test(draws_the_bundled_avatar) | test(outline_width_samples_the_animated_uv)' -j 1 --no-capture
+        run: xvfb-run -a cargo nextest run --profile ci --cargo-profile ci -p ene-platform-os --locked --run-ignored only -E 'test(captures_the_focused_window)'

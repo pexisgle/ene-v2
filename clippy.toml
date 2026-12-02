@@ -3,3 +3,8 @@ allow-expect-in-tests = true
 too-many-lines-threshold = 120
 cognitive-complexity-threshold = 20
 too-many-arguments-threshold = 6
+disallowed-methods = [
+    { path = "tokio::runtime::Handle::block_on", reason = "blocking an async executor thread stalls the actor and every job on it" },
+    { path = "tokio::task::block_in_place", allow-invalid = true, reason = "blocking an async executor thread stalls the actor and every job on it" },
+]
+

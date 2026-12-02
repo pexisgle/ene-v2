@@ -86,6 +86,15 @@ impl Playback {
     }
 
     pub fn pose(&self) -> Pose {
+        // A single active clip has weight one against itself, so mixing would
+        // only copy the sample into a second pose.
+        if self.outgoing.is_empty() {
+            return self
+                .current
+                .as_ref()
+                .filter(|clip| clip.weight > 0.)
+                .map_or_else(Pose::default, |clip| clip.clip.sample(clip.time));
+        }
         let mut pose = Pose::default();
         let mut total = 0.;
         for clip in self
@@ -145,5 +154,25 @@ mod tests {
         assert_eq!(playback.times().len(), 1);
         assert_eq!(playback.advance(clip.duration, false), Some(Some(3)));
         assert_eq!(playback.advance(clip.duration, false), None);
+    }
+
+    #[test]
+    fn a_single_active_clip_poses_exactly_like_its_sample() {
+        let clip = Arc::new(
+            Clip::load(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/vrma/idle-breath.vrma"),
+            )
+            .unwrap(),
+        );
+        let mut playback = Playback::default();
+        playback.change(Some(clip.clone()), true, Some(1), false);
+        assert!(playback.advance(0.2, true).is_none());
+        let time = playback.times()[0];
+        let expected = clip.sample(time);
+        let pose = playback.pose();
+        assert_eq!(pose.rotations, expected.rotations);
+        assert_eq!(pose.expressions, expected.expressions);
+        assert_eq!(pose.hips, expected.hips);
+        assert_eq!(pose.gaze, expected.gaze);
     }
 }

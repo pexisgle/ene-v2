@@ -1,15 +1,14 @@
 //! Voice-activity gating: `earshot` scoring, tone rejection and utterance framing.
 
 use super::Segment;
-use super::pcm::{StreamingResampler, VAD_RATE};
 use anyhow::Result;
-use ene_rpc::pcm::{WIRE_RATE, encode};
+use ene_rpc::pcm::{StreamingResampler, VOICE_RATE, WIRE_RATE, encode};
 use std::collections::VecDeque;
 
 /// One detector frame: 16 ms of 24 kHz audio, converted to 256 samples of 16 kHz.
 const FRAME_SAMPLES: usize = WIRE_RATE as usize * 16 / 1_000;
 /// The sample count `earshot` requires.
-const VAD_FRAME_SAMPLES: usize = VAD_RATE as usize * 16 / 1_000;
+const VAD_FRAME_SAMPLES: usize = VOICE_RATE as usize * 16 / 1_000;
 /// Frames above the start threshold before a segment opens.
 const START_FRAMES: u16 = 3;
 /// 608 ms of grace after speech stops before the segment closes.
@@ -62,7 +61,7 @@ impl VoiceGate {
     pub(crate) fn new(diagnostic: bool) -> Result<Self> {
         Ok(Self {
             detector: earshot::Detector::default_boxed(),
-            filter: StreamingResampler::with_chunk(WIRE_RATE, VAD_RATE, FRAME_SAMPLES)?,
+            filter: StreamingResampler::with_chunk(WIRE_RATE, VOICE_RATE, FRAME_SAMPLES)?,
             active: false,
             forced: false,
             diagnostic,
@@ -281,7 +280,7 @@ mod tests {
     /// Converts a signal and cuts one whole detector frame out of its middle, so
     /// the comparison sees noise and speech exactly as `earshot` would.
     fn window(rate: u32, signal: &[f32]) -> [f32; VAD_FRAME_SAMPLES] {
-        let mut filter = StreamingResampler::new(rate, VAD_RATE).unwrap();
+        let mut filter = StreamingResampler::new(rate, VOICE_RATE).unwrap();
         let mut converted = filter.push(signal).unwrap();
         converted.extend(filter.finish().unwrap());
         let middle = converted.len() / 2;

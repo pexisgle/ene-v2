@@ -1,13 +1,10 @@
 //! Transcription: capture resampled to 16 kHz, then one engine call.
 
-use super::{
-    TRANSCRIPTION_RATE,
-    options::Options,
-    pcm::{resample_pcm16_mono, wav},
-};
+use super::{TRANSCRIPTION_RATE, options::Options};
 use crate::model::{Model, Models};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ene_rpc::pcm::{encode_wav, resample_pcm16_mono};
 use rig_core::transcription::TranscriptionRequestBuilder;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -26,11 +23,16 @@ pub(crate) async fn transcribe(
     let pcm = if rate == TRANSCRIPTION_RATE {
         pcm
     } else {
-        resample_pcm16_mono(&pcm, rate, TRANSCRIPTION_RATE)?
+        tokio::task::spawn_blocking(move || resample_pcm16_mono(&pcm, rate, TRANSCRIPTION_RATE))
+            .await
+            .context("audio resampling task failed")??
     };
     let options = Options::parse(&model.connection)?;
     let language = options.language();
     if let Some(plugin) = model.plugin() {
+        let pcm_base64 = tokio::task::spawn_blocking(move || STANDARD.encode(&pcm))
+            .await
+            .context("audio encoding task failed")?;
         let (reply, events, _) = plugin
             .invoke(
                 ene_plugin::Operation::Transcribe {
@@ -38,7 +40,7 @@ pub(crate) async fn transcribe(
                         endpoint: model.connection.endpoint.clone(),
                         options: plugin.options.clone(),
                         model: model.selection.model.clone(),
-                        pcm_base64: STANDARD.encode(&pcm),
+                        pcm_base64,
                         sample_rate: TRANSCRIPTION_RATE,
                         language,
                     },
@@ -61,7 +63,7 @@ pub(crate) async fn transcribe(
     if is_raw(model, &options) {
         return raw_stt(models, model, &pcm, &options, cancel).await;
     }
-    let mut request = TranscriptionRequestBuilder::new(wav(TRANSCRIPTION_RATE, &pcm)?)
+    let mut request = TranscriptionRequestBuilder::new(encode_wav_16k(pcm).await?)
         .filename(Some("input.wav".into()));
     if let Some(language) = language {
         request = request.language(language);
@@ -93,12 +95,13 @@ async fn raw_stt(
     let base = model.connection.endpoint.trim_end_matches('/');
     let url = format!("{base}{}", options.path(DEFAULT_STT_PATH));
     let secret = models.credential(&model.connection).await?;
+    let wav = encode_wav_16k(pcm.to_vec()).await?;
     let mut request = models
         .http
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .header(reqwest::header::ACCEPT, "text/plain")
-        .body(wav(TRANSCRIPTION_RATE, pcm)?);
+        .body(wav);
     if let Some(secret) = secret {
         request = request.bearer_auth(secret);
     }
@@ -116,6 +119,15 @@ async fn raw_stt(
     let body = crate::model::bounded_body(response, MAX_TEXT_BYTES).await?;
     let text = std::str::from_utf8(&body).context("the transcript is not UTF-8")?;
     Ok(text.trim().to_owned())
+}
+
+/// Encodes PCM as a WAV at the transcription rate off the async runtime: an
+/// interim pass runs this while the speaker is still talking, so it must not
+/// hold a worker thread hostage.
+async fn encode_wav_16k(pcm: Vec<u8>) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || encode_wav(TRANSCRIPTION_RATE, &pcm))
+        .await
+        .context("audio encoding task failed")?
 }
 
 fn is_raw(model: &Model, options: &Options) -> bool {

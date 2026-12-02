@@ -26,7 +26,9 @@ impl Drafts<'_> {
         self.settings
             .fields
             .get(index)
-            .map_or_else(String::new, |(_, field)| field.unmask(self.cx))
+            .and_then(|(_, field)| field.secret(self.cx))
+            .filter(|secret| !secret.is_empty())
+            .map_or_else(String::new, super::fields::Secret::into_inner)
     }
 
     fn lines(&self, index: usize) -> Vec<String> {
@@ -150,11 +152,6 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
             ..Default::default()
         })
         .into();
-    connection.send_data = if is_mcp(Some(settings.provider)) {
-        vec!["承認済みの操作引数".into()]
-    } else {
-        vec!["割り当てた用途の入力（会話・参照情報・音声など）".into()]
-    };
     Ok(Action::PutConnection(w::ConnectionChange {
         mutation: mutation(connection.revision),
         connection: Some(connection).into(),

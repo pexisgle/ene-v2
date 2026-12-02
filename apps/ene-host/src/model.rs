@@ -11,7 +11,7 @@ pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
 
 use crate::{
     error::{ApiError, invalid},
-    plugin_provider::PluginProvider,
+    plugins::provider::PluginProvider,
     store,
 };
 use anyhow::{Context, Result, ensure};
@@ -57,7 +57,7 @@ pub(crate) async fn bounded_body(
 pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
     pub(crate) catalog: catalog::ModelCatalog,
-    voicevox: crate::voicevox::Engine,
+    voicevox: crate::voice::voicevox::Engine,
     db: sqlx::SqlitePool,
     state: std::path::PathBuf,
     pub mcp: crate::mcp::Pool,
@@ -68,7 +68,7 @@ pub(crate) struct Model {
     pub selection: ModelSelection,
     pub connection: Connection,
     adapter: Adapter,
-    pub(crate) metadata: ene_rpc::ModelMetadata,
+    pub(crate) metadata: catalog::ModelMetadata,
     input_limit: Option<u32>,
     http: reqwest::Client,
 }
@@ -82,7 +82,7 @@ enum Adapter {
         provider: Box<PluginProvider>,
     },
     Voicevox {
-        engine: crate::voicevox::Engine,
+        engine: crate::voice::voicevox::Engine,
         secret: Option<String>,
     },
     Google(agent_platform::AgentPlatform),
@@ -100,7 +100,7 @@ impl Models {
             state,
             catalog: catalog::ModelCatalog::default(),
             mcp: crate::mcp::Pool::default(),
-            voicevox: crate::voicevox::Engine::new(http.clone()),
+            voicevox: crate::voice::voicevox::Engine::new(http.clone()),
             http,
         })
     }
@@ -211,7 +211,7 @@ impl Models {
                 }
             }
             Some(ProviderKind::Native)
-                if connection.adapter == ene_domain::agent_platform::ADAPTER =>
+                if connection.adapter == ene_core::agent_platform::ADAPTER =>
             {
                 let secret = self.credential(&connection).await?;
                 Adapter::Google(agent_platform::AgentPlatform::new(
@@ -261,7 +261,8 @@ impl Models {
             ErrorCode::Unauthenticated,
             "OpenRouter API key is missing",
         ))?;
-        let base = connection.endpoint.trim_end_matches('/');
+        let base = check_endpoint(&connection.endpoint)?;
+        let base = base.as_str().trim_end_matches('/');
         let response = self
             .http
             .get(format!("{base}/key"))
@@ -323,7 +324,7 @@ impl Model {
         }
     }
 
-    pub(crate) fn voicevox(&self) -> Option<(&crate::voicevox::Engine, Option<&str>)> {
+    pub(crate) fn voicevox(&self) -> Option<(&crate::voice::voicevox::Engine, Option<&str>)> {
         match &self.adapter {
             Adapter::Voicevox { engine, secret } => Some((engine, secret.as_deref())),
             _ => None,

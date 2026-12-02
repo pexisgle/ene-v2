@@ -1,4 +1,4 @@
-//! Wasm プラグインのマニフェスト、操作契約、Extism ゲスト SDK。
+//! Wasm プラグインのマニフェスト、操作契約、Core ABI ゲスト SDK。
 //! [参照プラグイン](../../../examples/plugins/reference/) にビルドと登録の手順があります。
 
 #![warn(missing_docs)]
@@ -13,7 +13,7 @@ pub use failure::Failure;
 pub use manifest::{
     CONTRACT_VERSION, EntryPoint, Extension, Manifest, ProviderConfiguration, Service, Target,
 };
-pub use provider::{FieldSource, LlmProviderCapabilities, Model, ModelMetadata, SettingField};
+pub use provider::{LlmCapabilities, Model};
 #[cfg(target_family = "wasm")]
 mod sdk;
 #[cfg(target_family = "wasm")]

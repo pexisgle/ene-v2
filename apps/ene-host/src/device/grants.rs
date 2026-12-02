@@ -4,7 +4,7 @@ use crate::{
     store,
 };
 use anyhow::Result;
-use ene_domain::ClientId;
+use ene_core::id::ClientId;
 use ene_rpc as w;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashSet};
@@ -104,6 +104,7 @@ pub(super) async fn update(
             .retain(|_, pending| pending.operation.device_id != device.id);
         actor
             .approvals
+            .pending
             .retain(|_, pending| pending.card.device_id != device.id);
     }
     actor.observations.retain(|companion, _| {

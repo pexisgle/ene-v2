@@ -199,6 +199,9 @@ pub enum ServiceRequest {
         handle: String,
     },
     /// The next chunk of a synthesis answer, read back like an HTTP reply.
+    ///
+    /// Synthesised audio opens a broker response like any other exchange, so a
+    /// provider that serves audio over HTTP reads it with this request.
     AudioRead {
         /// Handle the synthesis answer was opened with.
         handle: String,

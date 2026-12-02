@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use petgraph::{algo::toposort, graphmap::DiGraphMap};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 pub(crate) struct Constraints(Vec<Constraint>);
 
@@ -138,14 +138,7 @@ impl Constraints {
                 Rule::Roll(axis) => {
                     let in_target =
                         rest.inverse() * source_rest * delta * source_rest.inverse() * rest;
-                    let projection = axis * axis.dot(in_target.xyz());
-                    let twist =
-                        Quat::from_xyzw(projection.x, projection.y, projection.z, in_target.w);
-                    rest * if twist.length_squared() > f32::EPSILON {
-                        twist.normalize()
-                    } else {
-                        Quat::IDENTITY
-                    }
+                    rest * twist_about(in_target, axis)
                 }
                 Rule::Aim(axis) => {
                     let from = rig.global(local, target).w_axis.truncate();
@@ -162,6 +155,23 @@ impl Constraints {
             };
             local[target].rotation = rest.slerp(rotation.normalize(), weight);
         }
+    }
+}
+
+/// Extracts the rotation about `axis`. A degenerate or non-finite axis, or an
+/// input that leaves nothing to twist about, yields the identity rotation
+/// rather than a NaN quaternion.
+fn twist_about(rotation: Quat, axis: Vec3) -> Quat {
+    let Some(axis) = axis.try_normalize() else {
+        return Quat::IDENTITY;
+    };
+    let projection = axis * axis.dot(rotation.xyz());
+    let twist = Quat::from_xyzw(projection.x, projection.y, projection.z, rotation.w);
+    let length_squared = twist.length_squared();
+    if length_squared.is_finite() && length_squared > f32::EPSILON {
+        twist.normalize()
+    } else {
+        Quat::IDENTITY
     }
 }
 
@@ -269,13 +279,15 @@ struct Chain {
     center: Option<usize>,
     colliders: Vec<usize>,
     joints: Vec<Swing>,
+    // Collider positions for the step in progress, reused across steps.
+    bounds: Vec<(Vec3, Vec3, f32)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Springs {
     colliders: Vec<Bound>,
     chains: Vec<Chain>,
-    remaining: f32,
+    remaining: Duration,
 }
 
 impl Springs {
@@ -347,7 +359,25 @@ impl Springs {
                 .all(|joint| joint.node < rig.local.len()),
             "VRM spring joint is out of range"
         );
-        let mut iter = chain.joints.into_iter().peekable();
+        for joint in &chain.joints {
+            ensure!(
+                joint.stiffness.is_finite()
+                    && joint.stiffness >= 0.
+                    && joint.drag_force.is_finite()
+                    && (0. ..=1.).contains(&joint.drag_force)
+                    && joint.gravity_power.is_finite()
+                    && joint.gravity_power >= 0.
+                    && joint.gravity_dir.iter().all(|value| value.is_finite())
+                    && joint.hit_radius.is_finite()
+                    && joint.hit_radius >= 0.,
+                "invalid VRM spring joint"
+            );
+        }
+        // The solver has to walk a parent before its children, whatever order
+        // the file happens to list the joints in.
+        let mut definition = chain.joints;
+        definition.sort_by_key(|joint| rig.ancestors(joint.node).count());
+        let mut iter = definition.into_iter().peekable();
         let mut joints = Vec::new();
         while let Some(props) = iter.next() {
             let Some(next) = iter.peek() else {
@@ -371,15 +401,21 @@ impl Springs {
             center: chain.center,
             colliders,
             joints,
+            bounds: Vec::new(),
         });
         Ok(())
     }
 
     pub fn apply(&mut self, rig: &Rig, local: &mut [Transform], dt: f32) {
-        const STEP: f32 = 1. / 60.;
-        self.remaining += dt.min(STEP * 15.);
-        let steps = (self.remaining / STEP) as usize;
-        self.remaining -= steps as f32 * STEP;
+        // A fixed step keeps the integration independent of the frame time.
+        const STEP: Duration = Duration::from_nanos(16_666_667);
+        const MAX_STEPS: u32 = 15;
+        let step = STEP.as_secs_f32();
+        // A negative, non-finite or absurd frame time contributes no time.
+        let dt = Duration::try_from_secs_f32(dt).unwrap_or_default();
+        self.remaining = (self.remaining + dt).min(STEP.saturating_mul(MAX_STEPS));
+        let steps = (self.remaining.as_nanos() / STEP.as_nanos()) as u32;
+        self.remaining -= STEP * steps;
         if steps == 0 {
             for joint in self.chains.iter().flat_map(|chain| &chain.joints) {
                 if let Some(rotation) = joint.applied {
@@ -389,7 +425,7 @@ impl Springs {
         }
         for _ in 0..steps {
             for chain in &mut self.chains {
-                chain.step(rig, local, &self.colliders, STEP);
+                chain.step(rig, local, &self.colliders, step);
             }
         }
     }
@@ -401,21 +437,24 @@ impl Chain {
             .center
             .map_or(Mat4::IDENTITY, |node| rig.global(local, node));
         let inverse_center = center.inverse();
-        let bounds: Vec<_> = self
-            .colliders
-            .iter()
-            .map(|&index| {
-                let bound = &colliders[index];
-                let world = rig.global(local, bound.node);
-                let radius =
-                    bound.radius * world.to_scale_rotation_translation().0.abs().max_element();
-                (
-                    world.transform_point3(bound.head),
-                    world.transform_point3(bound.tail),
-                    radius,
-                )
-            })
-            .collect();
+        self.bounds.clear();
+        for &index in &self.colliders {
+            let Some(bound) = colliders.get(index) else {
+                continue;
+            };
+            let world = rig.global(local, bound.node);
+            let scale = world.to_scale_rotation_translation().0.abs().max_element();
+            let radius = bound.radius * scale;
+            self.bounds.push((
+                world.transform_point3(bound.head),
+                world.transform_point3(bound.tail),
+                if radius.is_finite() && radius >= 0. {
+                    radius
+                } else {
+                    0.
+                },
+            ));
+        }
         for swing in &mut self.joints {
             let props = &swing.props;
             let parent =
@@ -429,29 +468,35 @@ impl Chain {
             if length <= f32::EPSILON || !length.is_finite() {
                 continue;
             }
+            // The authored spring constants and hit radius are proportions of
+            // the model, so the frame's own scale carries them into world space
+            // and scaling the root leaves the motion unchanged.
+            let scale = posed.to_scale_rotation_translation().0.abs().max_element();
+            let scale = if scale.is_finite() { scale } else { 1. };
+            let along = axis / length;
             let [current, previous] = swing.motion.map_or([tail; 2], |state| {
                 state.map(|point| center.transform_point3(point))
             });
-            let restoring = axis / length * (props.stiffness * dt);
-            let gravity = Vec3::from_array(props.gravity_dir) * (props.gravity_power * dt);
+            let restoring = along * (props.stiffness * dt * scale);
+            let gravity = Vec3::from_array(props.gravity_dir) * (props.gravity_power * dt * scale);
             let proposed = current
                 + (current - previous) * (1. - props.drag_force.clamp(0., 1.))
                 + restoring
                 + gravity;
-            let mut next = on_sphere(proposed, head, length, axis / length);
-            for &(from, to, radius) in &bounds {
+            let mut next = on_sphere(proposed, head, length, along);
+            for &(from, to, radius) in &self.bounds {
                 let segment = to - from;
                 let t = ((next - from).dot(segment) / segment.length_squared().max(f32::EPSILON))
                     .clamp(0., 1.);
                 let nearest = from + segment * t;
                 let away = next - nearest;
-                let clearance = radius + props.hit_radius.max(0.);
+                let clearance = radius + props.hit_radius * scale;
                 if away.length_squared() < clearance * clearance {
                     let direction = away
                         .try_normalize()
                         .or_else(|| (head - nearest).try_normalize())
                         .unwrap_or(Vec3::Y);
-                    next = on_sphere(nearest + direction * clearance, head, length, axis / length);
+                    next = on_sphere(nearest + direction * clearance, head, length, along);
                 }
             }
             let source = swing.tail.try_normalize();
@@ -460,7 +505,8 @@ impl Chain {
                 .transform_vector3(next - head)
                 .try_normalize();
             if let (Some(source), Some(direction)) = (source, direction) {
-                let rotation = rest.rotation * Quat::from_rotation_arc(source, direction);
+                let rotation =
+                    (rest.rotation * Quat::from_rotation_arc(source, direction)).normalize();
                 local[props.node].rotation = rotation;
                 swing.applied = Some(rotation);
                 swing.motion =

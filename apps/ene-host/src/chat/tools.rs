@@ -113,6 +113,7 @@ pub(super) async fn execute_tool(
 pub(super) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {
     if dialogue.cancel.is_cancelled()
         || !actor
+            .conversations
             .turns
             .get(&dialogue.companion)
             .is_some_and(|turn| turn.id == dialogue.turn)
@@ -298,7 +299,7 @@ mod tests {
         let (host, running) = Actor::start(state.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {
-                actor.groups.insert("group".into(), None);
+                actor.conversations.groups.insert("group".into(), None);
                 let dialogue = |name: &str| Dialogue {
                     companion: name.into(),
                     turn: "group".into(),
@@ -311,7 +312,7 @@ mod tests {
                 let first = dialogue("first");
                 let second = dialogue("second");
                 for candidate in [&first, &second] {
-                    actor.turns.insert(
+                    actor.conversations.turns.insert(
                         candidate.companion.clone(),
                         crate::actor::Turn {
                             id: candidate.turn.clone(),
@@ -361,7 +362,6 @@ mod tests {
     #[tokio::test]
     async fn skill_saved_with_tool_fields_is_listed_and_fetched() -> Result<()> {
         let state = tempfile::tempdir()?;
-        std::fs::create_dir_all(state.path().join("conversations"))?;
         let (host, running) = Actor::start(state.path().to_owned()).await?;
         let saved = host
             .call(|actor| {

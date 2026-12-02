@@ -11,34 +11,52 @@ CREATE TABLE receipts (
     fingerprint TEXT,
     response TEXT,
     erased INTEGER NOT NULL DEFAULT 0,
+    created INTEGER,
     CHECK (
         (erased = 0 AND fingerprint IS NOT NULL AND response IS NOT NULL AND json_valid(response))
         OR (erased = 1 AND fingerprint IS NULL AND response IS NULL)
     )
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE journal_state (
-    companion_id TEXT PRIMARY KEY,
-    indexed_bytes INTEGER NOT NULL,
-    message_count INTEGER NOT NULL,
-    summary_through INTEGER NOT NULL,
-    summary_offset INTEGER
-) STRICT, WITHOUT ROWID;
+-- Acknowledged requests expire; an erased key stays so a replay is still
+-- refused. The partial index covers only the rows the sweep can remove.
+CREATE INDEX receipts_expiry ON receipts(created) WHERE erased = 0 AND created IS NOT NULL;
 
-CREATE TABLE journal_records (
+-- Conversation history lives here rather than in staged JSONL files: one row
+-- per message, one row per reflection summary and one row per injection.
+CREATE TABLE conversation_messages (
     companion_id TEXT NOT NULL,
-    byte_offset INTEGER NOT NULL,
-    position INTEGER,
+    position INTEGER NOT NULL,
+    id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
     role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    time INTEGER NOT NULL,
     request_key TEXT,
     fingerprint TEXT,
-    message_id TEXT,
-    PRIMARY KEY (companion_id, byte_offset)
+    PRIMARY KEY (companion_id, position)
 ) STRICT, WITHOUT ROWID;
-CREATE UNIQUE INDEX journal_position ON journal_records(companion_id, position) WHERE position IS NOT NULL;
-CREATE INDEX journal_turn ON journal_records(companion_id, turn_id, role);
-CREATE UNIQUE INDEX journal_request_key ON journal_records(request_key) WHERE request_key IS NOT NULL;
+
+CREATE UNIQUE INDEX conversation_message_ids ON conversation_messages(companion_id, id);
+CREATE UNIQUE INDEX conversation_message_request ON conversation_messages(request_key) WHERE request_key IS NOT NULL;
+CREATE INDEX conversation_message_turns ON conversation_messages(companion_id, turn_id, role);
+
+CREATE TABLE conversation_summaries (
+    companion_id TEXT NOT NULL,
+    through INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (companion_id, through)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE conversation_injections (
+    companion_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (companion_id, turn_id, memory_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX conversation_injection_turns ON conversation_injections(companion_id, turn_id);
 
 CREATE TABLE audit (
     position INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -47,6 +65,8 @@ CREATE TABLE audit (
     decision TEXT NOT NULL,
     source TEXT NOT NULL
 ) STRICT;
+
+CREATE INDEX audit_time ON audit(time);
 
 CREATE TABLE memories (
     rowid INTEGER PRIMARY KEY,
@@ -63,7 +83,8 @@ CREATE TABLE memories (
 ) STRICT;
 
 CREATE INDEX memories_scope ON memories(companion_id, importance, last_used);
-CREATE INDEX memories_text ON memories(companion_id, text);
+-- Recall and search also read the facts shared with every companion.
+CREATE INDEX memories_shared ON memories(shared, importance, last_used);
 
 CREATE VIRTUAL TABLE memory_fts USING fts5(text, content='memories', content_rowid='rowid', tokenize='trigram');
 

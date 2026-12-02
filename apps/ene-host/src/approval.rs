@@ -47,7 +47,7 @@ impl Authorization {
         operation: &Operation,
         action: &Action,
     ) -> Result<()> {
-        if self.revision != actor.authorization_revision {
+        if self.revision != actor.approvals.revision {
             return Err(conflict("policy changed before execution"));
         }
         if operation.cancel.is_cancelled()
@@ -152,7 +152,7 @@ async fn gate_input(
         policy,
         rules,
         assessment,
-        revision: actor.authorization_revision,
+        revision: actor.approvals.revision,
     })
 }
 
@@ -203,7 +203,7 @@ pub(crate) async fn approval_stage(
     let mut db = actor.db.acquire().await?;
     let (policy, rules) = crate::configuration::policy_rules(&mut db).await?;
     let stage = evaluate(&action, &policy, &rules)?;
-    let revision = actor.authorization_revision;
+    let revision = actor.approvals.revision;
     let name = &action.target().operation;
     match stage {
         Gate::Deny => {
@@ -239,7 +239,7 @@ pub(crate) async fn approval_stage(
             };
             store::audit(&mut db, name, "pending", "card").await?;
             let (response, receive) = oneshot::channel();
-            actor.approvals.insert(
+            actor.approvals.pending.insert(
                 card.id.clone(),
                 Pending {
                     card: card.clone(),
@@ -275,6 +275,7 @@ async fn answer_from(
     }
     let pending = actor
         .approvals
+        .pending
         .get(&request.id)
         .ok_or_else(|| missing("approval no longer pending"))?;
     if pending.card_only_for(source) {
@@ -292,7 +293,7 @@ async fn answer_from(
         .map_err(|_| conflict("approval digest changed"))?;
     let (policy, rules) = crate::configuration::policy_rules(&mut tx).await?;
     let stage = evaluate(&pending.action, &policy, &rules)?;
-    if actor.authorization_revision != pending.revision || stage == Gate::Deny {
+    if actor.approvals.revision != pending.revision || stage == Gate::Deny {
         return Err(conflict("policy changed while approval was pending"));
     }
     let choice = request
@@ -336,15 +337,15 @@ async fn answer_from(
     store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
     tx.commit().await?;
     if rule_added {
-        actor.authorization_revision += 1;
+        actor.approvals.revision += 1;
     }
-    if let Some(pending) = actor.approvals.remove(&request.id) {
+    if let Some(pending) = actor.approvals.pending.remove(&request.id) {
         let _closed = pending
             .response
-            .send(allow.then_some(actor.authorization_revision));
+            .send(allow.then_some(actor.approvals.revision));
     }
     if rule_added {
-        actor.approvals.clear();
+        actor.approvals.retire_all();
     }
     actor.announce_snapshot().await?;
     Ok(response)
@@ -355,6 +356,7 @@ fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -
         && (action.target().operation.starts_with("body.")
             || action.target().operation.starts_with("eye."))
         && actor
+            .conversations
             .turns
             .get(companion)
             .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());

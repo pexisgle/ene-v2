@@ -1,18 +1,10 @@
-#[cfg(target_os = "linux")]
-mod portal;
-#[cfg(target_os = "linux")]
-mod x11;
-#[cfg(target_os = "linux")]
-use x11 as native;
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows as native;
+pub(crate) use ene_platform_os::computer::{
+    UncertainInput, automatic_capture_available, available, portal_session,
+};
 
 use anyhow::{Context, Result, ensure};
+use ene_platform_os::computer::{self as native, Bounds, Desktop};
 use ene_rpc as w;
-#[cfg(not(windows))]
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,33 +29,6 @@ const KEYS: &[&str] = &[
     "ArrowRight",
     "Space",
 ];
-
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Only part of the input was submitted. Capture a screenshot and verify the actual result before taking further action."
-)]
-pub(crate) struct UncertainInput;
-
-pub(crate) fn available() -> bool {
-    #[cfg(windows)]
-    return true;
-    #[cfg(target_os = "linux")]
-    return if portal_session() {
-        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
-    } else {
-        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-    };
-    #[cfg(not(any(target_os = "linux", windows)))]
-    false
-}
-
-pub(crate) fn automatic_capture_available() -> bool {
-    available() && !portal_session()
-}
-
-pub(crate) fn portal_session() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-}
 
 pub(crate) fn capability() -> w::Capability {
     w::Capability {
@@ -159,36 +124,51 @@ impl Input {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Bounds {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-#[derive(Clone, Copy)]
-struct Desktop {
-    focus: u64,
-    region: Bounds,
-    activity: Option<Instant>,
-    tick: Option<u32>,
-}
-
-impl Desktop {
-    fn matches(self, other: Self) -> bool {
-        self.focus == other.focus
-            && self.region == other.region
-            && self.tick == other.tick
-            && match (self.activity, other.activity) {
-                (None, None) => true,
-                (Some(old), Some(new)) => {
-                    old.saturating_duration_since(new)
-                        .max(new.saturating_duration_since(old))
-                        <= Duration::from_millis(100)
-                }
-                _ => false,
-            }
+/// Hands the validated action to the platform backend that submits it.
+impl From<&Input> for native::Input {
+    fn from(input: &Input) -> Self {
+        match input {
+            Input::Screenshot => Self::Screenshot,
+            Input::Move { frame_id, x, y } => Self::Move {
+                frame_id: frame_id.clone(),
+                x: *x,
+                y: *y,
+            },
+            Input::Click {
+                frame_id,
+                x,
+                y,
+                button,
+            } => Self::Click {
+                frame_id: frame_id.clone(),
+                x: *x,
+                y: *y,
+                button: match button {
+                    Click::Left => native::Click::Left,
+                    Click::Right => native::Click::Right,
+                    Click::Double => native::Click::Double,
+                },
+            },
+            Input::Scroll {
+                frame_id,
+                x,
+                y,
+                steps,
+            } => Self::Scroll {
+                frame_id: frame_id.clone(),
+                x: *x,
+                y: *y,
+                steps: *steps,
+            },
+            Input::TypeText { frame_id, text } => Self::TypeText {
+                frame_id: frame_id.clone(),
+                text: text.clone(),
+            },
+            Input::Key { frame_id, key } => Self::Key {
+                frame_id: frame_id.clone(),
+                key: key.clone(),
+            },
+        }
     }
 }
 
@@ -231,7 +211,7 @@ pub(crate) async fn execute(
             matches!(input, Input::Screenshot),
             "portal captures support screenshot only"
         );
-        return Ok(Some(portal::capture().await?));
+        return Ok(Some(encode(native::portal_capture().await?)?));
     }
     if matches!(input, Input::Screenshot) {
         *frame = None;
@@ -385,92 +365,7 @@ fn apply(frame: &Frame, run: &str, input: &Input, permitted: &impl Fn() -> bool)
         current.matches(native::desktop()?),
         "desktop changed during verification"
     );
-    #[cfg(windows)]
-    return native::send(input, coordinates, current, permitted);
-    #[cfg(not(windows))]
-    send_native(input, coordinates, frame.desktop.focus, permitted)
-}
-
-#[cfg(not(windows))]
-fn send_native(
-    input: &Input,
-    coordinates: Option<(i32, i32)>,
-    focus: u64,
-    permitted: &impl Fn() -> bool,
-) -> Result<()> {
-    native::check_target(coordinates, focus)?;
-    let mut enigo = Enigo::new(&Settings::default())?;
-    ensure!(permitted(), "desktop input permission expired");
-    if let Some((x, y)) = coordinates {
-        enigo.move_mouse(x, y, Coordinate::Abs)?;
-        if !permitted() {
-            return Err(UncertainInput.into());
-        }
-    }
-    match input {
-        Input::Move { .. } => {}
-        Input::Click { button, .. } => {
-            enigo.button(
-                if matches!(button, Click::Right) {
-                    Button::Right
-                } else {
-                    Button::Left
-                },
-                Direction::Click,
-            )?;
-            if matches!(button, Click::Double) {
-                if !permitted() {
-                    return Err(UncertainInput.into());
-                }
-                enigo.button(Button::Left, Direction::Click)?;
-            }
-        }
-        Input::Scroll { steps, .. } => enigo.scroll(-steps, Axis::Vertical)?,
-        Input::TypeText { text, .. } => enigo.text(text)?,
-        Input::Key { key, .. } => enigo.key(
-            match key.as_str() {
-                "Enter" => Key::Return,
-                "Tab" => Key::Tab,
-                "Escape" => Key::Escape,
-                "Backspace" => Key::Backspace,
-                "Delete" => Key::Delete,
-                "Home" => Key::Home,
-                "End" => Key::End,
-                "PageUp" => Key::PageUp,
-                "PageDown" => Key::PageDown,
-                "ArrowUp" => Key::UpArrow,
-                "ArrowDown" => Key::DownArrow,
-                "ArrowLeft" => Key::LeftArrow,
-                "ArrowRight" => Key::RightArrow,
-                "Space" => Key::Space,
-                _ => anyhow::bail!("unsupported key"),
-            },
-            Direction::Click,
-        )?,
-        Input::Screenshot => unreachable!(),
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-mod native {
-    use super::*;
-
-    pub(super) fn physical<T>(_: impl FnOnce() -> Result<T>) -> Result<T> {
-        anyhow::bail!("desktop capability unavailable")
-    }
-
-    pub(super) fn desktop() -> Result<Desktop> {
-        anyhow::bail!("desktop capability unavailable")
-    }
-
-    pub(super) fn capture(_: Bounds) -> Result<RgbImage> {
-        anyhow::bail!("desktop capability unavailable")
-    }
-
-    pub(super) fn check_target(_: Option<(i32, i32)>, _: u64) -> Result<()> {
-        anyhow::bail!("desktop capability unavailable")
-    }
+    native::send(&native::Input::from(input), coordinates, current, permitted)
 }
 
 #[cfg(test)]

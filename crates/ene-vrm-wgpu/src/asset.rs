@@ -13,14 +13,31 @@ pub(crate) use material::{Material, SLOTS, Sampler};
 pub(crate) use physics::{Constraints, Springs};
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_std::{ambient_authority, fs::Dir};
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
-use std::{borrow::Cow, collections::BTreeMap, io::Cursor, path::Path};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    io::{Cursor, Read},
+    path::Path,
+};
 
 // The bundled ENE.vrm contains 939 MiB of decoded RGBA8 textures.
 const MODEL_TEXTURE_BYTES: u64 = 1024 * 1024 * 1024;
+// The bundled ENE.vrm is 22 MiB; motion clips are well under 1 MiB.
+const MODEL_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MOTION_FILE_BYTES: u64 = 32 * 1024 * 1024;
+// A single glTF buffer, whether it arrives as the binary chunk, an embedded
+// data URI or a sibling file.
+const BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+// One encoded texture image, before it is decoded to RGBA8.
+const TEXTURE_BYTES: u64 = 64 * 1024 * 1024;
+const TEXTURE_DIMENSION: u32 = 8192;
+// Mirrors `gpu::model::SkinMatrix`: a `mat4x4<f32>` position and a `mat3x3<f32>`
+// normal matrix. The joint buffer is uploaded as one storage binding.
+const SKIN_MATRIX_BYTES: u64 = (16 + 12) * std::mem::size_of::<f32>() as u64;
+const JOINT_MATRIX_BYTES: u64 = 64 * 1024 * 1024;
 
 type Bones = BTreeMap<String, NodeRef>;
 
@@ -126,11 +143,13 @@ impl Rig {
         }
     }
 
-    /// Used during ordered constraints and spring chains, before full propagation.
+    /// Used during ordered constraints and spring chains, before full
+    /// propagation. The solvers invert the result, so a zero-scaled node must
+    /// not make the frame singular.
     fn global(&self, local: &[Transform], node: usize) -> Mat4 {
         self.ancestors(node)
-            .fold(local[node].matrix(), |world, parent| {
-                local[parent].matrix() * world
+            .fold(frame(local[node]), |world, parent| {
+                frame(local[parent]) * world
             })
     }
 
@@ -138,9 +157,33 @@ impl Rig {
         std::iter::successors(self.parent[node], |&parent| self.parent[parent])
     }
 
+    /// Pose retargeting inverts this frame, so a zero-scaled parent must not
+    /// make it singular.
     fn rest_parent(&self, node: usize) -> Mat4 {
-        self.parent[node].map_or(Mat4::IDENTITY, |p| self.rest[p])
+        self.parent[node]
+            .map(|parent| self.rest[parent])
+            .filter(|&matrix| invertible(matrix))
+            .unwrap_or(Mat4::IDENTITY)
     }
+}
+
+/// Builds a node frame, substituting unit scale when the authored scale is
+/// zero or non-finite so the frame stays invertible.
+fn frame(transform: Transform) -> Mat4 {
+    let scale = transform.scale.abs().min_element();
+    Mat4::from_scale_rotation_translation(
+        if scale > 0. {
+            transform.scale
+        } else {
+            Vec3::ONE
+        },
+        transform.rotation,
+        transform.translation,
+    )
+}
+
+fn invertible(matrix: Mat4) -> bool {
+    matrix.to_cols_array().iter().all(|value| value.is_finite()) && matrix.determinant().abs() > 0.
 }
 
 pub(crate) struct Model {
@@ -166,7 +209,8 @@ struct Vrm {
 
 impl Model {
     pub fn load(path: &Path) -> Result<Self> {
-        let gltf = Gltf::load(path)?;
+        ensure_extension(path, "vrm")?;
+        let gltf = Gltf::load(path, MODEL_FILE_BYTES)?;
         let vrm: Vrm = extension(gltf.doc.extension_value("VRMC_vrm"), "VRMC_vrm")?;
         version(&vrm.spec_version, "VRMC_vrm")?;
         let rig = Rig::read(&gltf.doc, vrm.humanoid.human_bones)?;
@@ -201,17 +245,25 @@ struct Gltf {
 }
 
 impl Gltf {
-    fn load(path: &Path) -> Result<Self> {
+    fn load(path: &Path, max_bytes: u64) -> Result<Self> {
         let directory = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let directory = Dir::open_ambient_dir(directory, ambient_authority())?;
         let read = || -> gltf::Result<_> {
-            let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+            let file = std::fs::File::open(path)?;
+            let reader = std::io::BufReader::new(file);
             let gltf::Gltf { document, blob } = gltf::Gltf::from_reader_without_validation(reader)?;
             Ok((validate_document(document)?, blob))
         };
+        ensure!(
+            std::fs::metadata(path)
+                .with_context(|| format!("could not inspect {}", path.display()))?
+                .len()
+                <= max_bytes,
+            "VRM file exceeds the size limit"
+        );
         let (document, mut blob) =
             read().with_context(|| format!("could not load {}", path.display()))?;
         let buffers = document
@@ -221,8 +273,12 @@ impl Gltf {
                     gltf::buffer::Source::Bin => {
                         blob.take().context("missing glTF binary buffer")?
                     }
-                    gltf::buffer::Source::Uri(uri) => local_data(&directory, uri)?,
+                    gltf::buffer::Source::Uri(uri) => local_data(&directory, uri, BUFFER_BYTES)?,
                 };
+                ensure!(
+                    data.len() as u64 <= BUFFER_BYTES,
+                    "glTF buffer exceeds the size limit"
+                );
                 ensure!(data.len() >= buffer.length(), "glTF buffer is truncated");
                 Ok(data)
             })
@@ -240,10 +296,10 @@ impl Gltf {
 
     fn images(&self, max_bytes: u64) -> Result<Vec<image::RgbaImage>> {
         let mut budget = image::Limits::default();
-        budget.max_image_width = Some(8192);
-        budget.max_image_height = Some(8192);
+        budget.max_image_width = Some(TEXTURE_DIMENSION);
+        budget.max_image_height = Some(TEXTURE_DIMENSION);
         budget.max_alloc = Some(max_bytes);
-        let mut encoded = Vec::new();
+        let mut images = Vec::new();
         for image in self.doc.images() {
             let bytes: Cow<'_, [u8]> = match image.source() {
                 gltf::image::Source::View { view, .. } => self
@@ -253,20 +309,38 @@ impl Gltf {
                     })
                     .context("glTF image buffer is out of range")?
                     .into(),
-                gltf::image::Source::Uri { uri, .. } => local_data(&self.directory, uri)?.into(),
+                gltf::image::Source::Uri { uri, .. } => {
+                    local_data(&self.directory, uri, TEXTURE_BYTES)?.into()
+                }
             };
+            ensure!(
+                !bytes.is_empty() && bytes.len() as u64 <= TEXTURE_BYTES,
+                "VRM texture exceeds the size limit"
+            );
             let format = image::guess_format(&bytes)?;
-            let (width, height) =
-                image::ImageReader::with_format(Cursor::new(&*bytes), format).into_dimensions()?;
+            let read = || image::ImageReader::with_format(Cursor::new(&*bytes), format);
+            let mut probe = read();
+            probe.limits(budget.clone());
+            let (width, height) = probe
+                .into_dimensions()
+                .context("VRM texture has an unreadable image header")?;
             budget
                 .reserve_buffer(width, height, image::ColorType::Rgba8)
                 .context("VRM images exceed texture memory or dimension limits")?;
-            encoded.push((bytes, format));
+            // The decoder accounts for its own output again, so hand back the
+            // bytes this image already reserved.
+            let mut limits = budget.clone();
+            limits.free(u64::from(width).saturating_mul(u64::from(height)) * 4);
+            let mut decoder = read();
+            decoder.limits(limits);
+            images.push(
+                decoder
+                    .decode()
+                    .context("VRM texture exceeds the decode limits")?
+                    .into_rgba8(),
+            );
         }
-        encoded
-            .into_iter()
-            .map(|(bytes, format)| Ok(image::load(Cursor::new(bytes), format)?.into_rgba8()))
-            .collect()
+        Ok(images)
     }
 }
 
@@ -287,11 +361,21 @@ fn validate_document(document: gltf::Document) -> gltf::Result<gltf::Document> {
     gltf::Document::from_json(json)
 }
 
-fn local_data(directory: &Dir, uri: &str) -> Result<Vec<u8>> {
-    if let Some(data) = uri.strip_prefix("data:") {
-        let (media, encoded) = data.split_once(',').context("invalid data URI")?;
-        ensure!(media.ends_with(";base64"), "glTF data URI must use base64");
-        return Ok(STANDARD.decode(encoded)?);
+fn local_data(directory: &Dir, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    if uri.starts_with("data:") {
+        // The body of a data URI is at most a third larger than what it
+        // decodes to, so bounding the URI bounds the allocation below it.
+        ensure!(
+            uri.len() as u64 <= max_bytes.saturating_mul(4) / 3 + 4,
+            "glTF data URI exceeds the size limit"
+        );
+        let url = data_url::DataUrl::process(uri).context("invalid data URI")?;
+        let (decoded, _fragment) = url.decode_to_vec()?;
+        ensure!(
+            decoded.len() as u64 <= max_bytes,
+            "glTF data URI exceeds the size limit"
+        );
+        return Ok(decoded);
     }
     let decoded = percent_encoding::percent_decode_str(uri).decode_utf8()?;
     let path = Path::new(decoded.as_ref());
@@ -303,7 +387,26 @@ fn local_data(directory: &Dir, uri: &str) -> Result<Vec<u8>> {
             )),
         "glTF dependency must be a relative path inside the model directory"
     );
-    Ok(directory.read(path)?)
+    let mut file = directory.open(path)?;
+    let length = file.metadata()?.len();
+    ensure!(
+        length <= max_bytes,
+        "glTF dependency exceeds the size limit"
+    );
+    let mut data = Vec::with_capacity(length as usize);
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// `.vrm` and `.vrma` names are user supplied, so their extension is matched
+/// without regard to case.
+fn ensure_extension(path: &Path, extension: &str) -> Result<()> {
+    ensure!(
+        path.extension()
+            .is_some_and(|value| value.eq_ignore_ascii_case(extension)),
+        "expected a .{extension} path"
+    );
+    Ok(())
 }
 
 fn extension<T: serde::de::DeserializeOwned>(
@@ -376,7 +479,7 @@ mod tests {
             &model,
             br#"{"asset":{"version":"2.0"},"images":[{"uri":"mask.png"},{"uri":"mask.png"}]}"#,
         )?;
-        let gltf = Gltf::load(&model)?;
+        let gltf = Gltf::load(&model, BUFFER_BYTES)?;
         assert_eq!(gltf.images(128)?.len(), 2);
         assert!(
             gltf.images(127)
@@ -385,6 +488,28 @@ mod tests {
                 .contains("texture memory")
         );
         Ok(())
+    }
+
+    #[test]
+    fn texture_transform_uses_the_authored_rotation_angle() -> Result<()> {
+        let transform = material::uv_matrix([1., 1.], std::f32::consts::FRAC_PI_2, [0., 0.])?;
+        assert!(
+            transform
+                .transform_point2(glam::Vec2::X)
+                .abs_diff_eq(glam::Vec2::Y, 1e-6)
+        );
+        assert!(material::uv_matrix([1., 1.], f32::NAN, [0., 0.]).is_err());
+        assert!(material::uv_matrix([f32::INFINITY, 1.], 0., [0., 0.]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn model_and_motion_extensions_are_case_insensitive() {
+        assert!(ensure_extension(Path::new("ENE.vrm"), "vrm").is_ok());
+        assert!(ensure_extension(Path::new("ENE.VRM"), "vrm").is_ok());
+        assert!(ensure_extension(Path::new("idle.VrMa"), "vrma").is_ok());
+        assert!(ensure_extension(Path::new("ENE.glb"), "vrm").is_err());
+        assert!(ensure_extension(Path::new("vrma"), "vrma").is_err());
     }
 
     #[test]

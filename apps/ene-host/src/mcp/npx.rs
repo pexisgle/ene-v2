@@ -68,27 +68,23 @@ async fn resolve(
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<(String, Vec<String>)> {
-    let path_dirs: Vec<PathBuf> = effective_env(extra_env, "PATH")
-        .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect());
-    let appdata = effective_env(extra_env, "APPDATA");
-    let (program, mut launch_args) =
-        match resolve_launch(command, &path_dirs, appdata.as_deref()).await? {
-            NpxLaunch::NodeCli {
-                node_exe,
-                npx_cli_js,
-            } => (
-                node_exe.to_string_lossy().into_owned(),
-                vec![
-                    "-e".to_owned(),
-                    NPX_DIRECT_BOOTSTRAP_JS.to_owned(),
-                    "--".to_owned(),
-                    npx_cli_js.to_string_lossy().into_owned(),
-                ],
-            ),
-            NpxLaunch::DirectExecutable(program) => {
-                (program.to_string_lossy().into_owned(), Vec::new())
-            }
-        };
+    let (program, mut launch_args) = match resolve_launch(command, extra_env).await? {
+        NpxLaunch::NodeCli {
+            node_exe,
+            npx_cli_js,
+        } => (
+            node_exe.to_string_lossy().into_owned(),
+            vec![
+                "-e".to_owned(),
+                NPX_DIRECT_BOOTSTRAP_JS.to_owned(),
+                "--".to_owned(),
+                npx_cli_js.to_string_lossy().into_owned(),
+            ],
+        ),
+        NpxLaunch::DirectExecutable(program) => {
+            (program.to_string_lossy().into_owned(), Vec::new())
+        }
+    };
     launch_args.extend(args.iter().cloned());
     Ok((program, launch_args))
 }
@@ -104,12 +100,28 @@ fn effective_env(overrides: &[(String, String)], name: &str) -> Option<std::ffi:
     std::env::var_os(name)
 }
 
+/// The directories on the connection's effective `PATH`, in search order.
 #[cfg(windows)]
-async fn resolve_launch(
-    raw_command: &str,
-    path_dirs: &[PathBuf],
-    appdata: Option<&OsStr>,
-) -> Result<NpxLaunch> {
+fn search_dirs(overrides: &[(String, String)]) -> Vec<PathBuf> {
+    effective_env(overrides, "PATH")
+        .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect())
+}
+
+/// Every match for `name` in exactly these directories, in the order a shell
+/// would try them: `PATHEXT` decides between `npx.exe` and `npx.cmd`.
+#[cfg(windows)]
+fn which_all(dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(paths) = std::env::join_paths(dirs) else {
+        return Vec::new();
+    };
+    which::which_in_all(name, Some(paths), ".").map_or_else(|_| Vec::new(), Iterator::collect)
+}
+
+#[cfg(windows)]
+async fn resolve_launch(raw_command: &str, extra_env: &[(String, String)]) -> Result<NpxLaunch> {
     let trimmed = raw_command.trim();
     let explicit_path = Path::new(trimmed);
     let explicit_dir = explicit_path
@@ -125,29 +137,22 @@ async fn resolve_launch(
         return Ok(NpxLaunch::DirectExecutable(explicit_path.to_owned()));
     }
 
-    let npx_dirs: Vec<_> = explicit_dir
-        .into_iter()
-        .map(Path::to_owned)
-        .chain(
-            path_dirs
-                .iter()
-                .filter(|dir| {
-                    ["npx.cmd", "npx.ps1", "npx.exe", "npx"]
-                        .iter()
-                        .any(|name| dir.join(name).is_file())
-                })
-                .cloned(),
-        )
-        .collect();
-    if let Some(mut node) = find_file_in_dirs(&npx_dirs, "node.exe")
-        .or_else(|| find_file_in_dirs(path_dirs, "node.exe"))
-    {
-        let mut candidate_dirs: Vec<_> = explicit_dir
-            .into_iter()
-            .chain(node.parent())
-            .map(Path::to_owned)
-            .chain(npx_dirs)
-            .collect();
+    // `node.exe`, `npx.cmd` and the bare `npx` script share a directory, so the
+    // shims the search path reaches name the installations worth searching.
+    let path_dirs = search_dirs(extra_env);
+    let shims = which_all(&path_dirs, "npx");
+    let mut install_dirs: Vec<PathBuf> = explicit_dir.map(Path::to_owned).into_iter().collect();
+    install_dirs.extend(
+        shims
+            .iter()
+            .filter_map(|shim| shim.parent())
+            .map(Path::to_owned),
+    );
+    let mut node_dirs = install_dirs.clone();
+    node_dirs.extend(path_dirs.iter().cloned());
+    if let Some(mut node) = which_all(&node_dirs, "node.exe").into_iter().next() {
+        let mut candidate_dirs = install_dirs;
+        candidate_dirs.extend(node.parent().map(Path::to_owned));
         if find_file_in_dirs(&candidate_dirs, NPX_CLI).is_none()
             && let Some(real_node) =
                 run_node_probe(&node, &[OsStr::new("-p"), OsStr::new("process.execPath")]).await
@@ -168,8 +173,8 @@ async fn resolve_launch(
         if let Some(npx_cli_js) = cli
             .or_else(|| find_file_in_dirs(&candidate_dirs, NPX_CLI))
             .or_else(|| {
-                appdata
-                    .map(|dir| Path::new(dir).join("npm").join(NPX_CLI))
+                effective_env(extra_env, "APPDATA")
+                    .map(|dir| Path::new(&dir).join("npm").join(NPX_CLI))
                     .filter(|path| path.is_file())
             })
         {
@@ -188,11 +193,8 @@ async fn resolve_launch(
     {
         return Ok(NpxLaunch::DirectExecutable(explicit_path.to_owned()));
     }
-    if let Some(path) = ["npx.exe", "npx.cmd"]
-        .into_iter()
-        .find_map(|name| find_file_in_dirs(path_dirs, name))
-    {
-        return Ok(NpxLaunch::DirectExecutable(path));
+    if let Some(shim) = shims.into_iter().next() {
+        return Ok(NpxLaunch::DirectExecutable(shim));
     }
     bail!("`{raw_command}` needs npx-cli.js next to node.exe, or an npx.exe on PATH")
 }
@@ -261,7 +263,7 @@ mod tests {
         std::fs::create_dir_all(cli_js.parent().unwrap_or(&node_dir))?;
         std::fs::write(&node_exe, b"")?;
         std::fs::write(&cli_js, b"")?;
-        let launch = resolve_launch("npx", std::slice::from_ref(&node_dir), None).await?;
+        let launch = resolve_launch("npx", &path_env(&[&node_dir])).await?;
         assert_eq!(
             launch,
             NpxLaunch::NodeCli {
@@ -278,12 +280,31 @@ mod tests {
         let root = tempfile::tempdir()?;
         let empty = root.path().join("empty");
         std::fs::create_dir_all(&empty)?;
-        let error = resolve_launch("npx", &[empty], None)
+        let mut env = path_env(&[&empty]);
+        env.push((
+            "APPDATA".to_owned(),
+            root.path()
+                .join("no-appdata")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let error = resolve_launch("npx", &env)
             .await
             .err()
             .map_or_else(String::new, |error| error.to_string());
         assert!(error.contains("npx-cli.js"), "{error}");
         Ok(())
+    }
+
+    /// A connection environment that searches only these directories, so a real
+    /// npm installation on the machine cannot change the outcome.
+    #[cfg(windows)]
+    fn path_env(dirs: &[&std::path::Path]) -> Vec<(String, String)> {
+        let paths = std::env::join_paths(dirs.iter().map(|dir| dir.to_path_buf()))
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        vec![("PATH".to_owned(), paths)]
     }
 
     #[cfg(not(windows))]

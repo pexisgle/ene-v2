@@ -175,7 +175,7 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
         || !window
             .renderer
             .as_ref()
-            .is_some_and(crate::renderer::Renderer::available)
+            .is_some_and(crate::overlay::renderer::Renderer::available)
     {
         return None;
     }

@@ -1,4 +1,4 @@
-use crate::plugin_runtime::Package;
+use crate::plugins::runtime::Package;
 use anyhow::{Result, ensure};
 use private_fs::PrivateDir;
 use std::path::Path;
@@ -10,8 +10,11 @@ pub(super) fn install(state: &Path, package: &Package) -> Result<String> {
     let path = directory
         .to_str()
         .ok_or_else(|| crate::error::invalid("invalid installation path"))?;
+    // The package directory and every file in it are created through the
+    // private capability, so the plugin's code is never readable by another
+    // account, not even while it is being written.
     let copy = (|| {
-        PrivateDir::ensure(&directory)?;
+        let installed = PrivateDir::ensure(&directory)?;
         for name in std::iter::once("manifest.json").chain(
             package
                 .manifest
@@ -20,11 +23,21 @@ pub(super) fn install(state: &Path, package: &Package) -> Result<String> {
                 .map(|entry| entry.file.as_str())
                 .filter(|name| !name.is_empty()),
         ) {
-            let file = directory.join(name);
-            let parent = file.parent().unwrap_or(&directory);
-            std::fs::create_dir_all(parent)?;
-            std::fs::write(file, package.code(name)?)?;
+            let file = Path::new(name);
+            let body = package.code(name)?;
+            match file.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    let leaf = file
+                        .file_name()
+                        .ok_or_else(|| crate::error::invalid("invalid plugin entry path"))?;
+                    installed
+                        .ensure_dir_all(parent)?
+                        .write_atomic_durable(leaf, body)?;
+                }
+                _ => installed.write_atomic_durable(file, body)?,
+            }
         }
+        drop(installed);
         ensure!(
             Package::load(&directory)?.revision == package.revision,
             "installed plugin digest differs"

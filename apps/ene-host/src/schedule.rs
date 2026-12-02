@@ -100,11 +100,17 @@ pub(crate) async fn tick_schedule(actor: &mut Actor) -> Result<()> {
              ORDER BY d.ready_at, d.due LIMIT 32",
         )
         .bind(now())
-        .bind(serde_json::to_string(&actor.turns.keys().collect::<Vec<_>>())?)
+        .bind(serde_json::to_string(
+            &actor.conversations.turns.keys().collect::<Vec<_>>(),
+        )?)
         .fetch_all(&actor.db)
         .await?;
     for delivery in rows {
-        if actor.turns.contains_key(&delivery.companion_id) {
+        if actor
+            .conversations
+            .turns
+            .contains_key(&delivery.companion_id)
+        {
             continue;
         }
         if deliver_schedule(actor, delivery).await.is_err() {

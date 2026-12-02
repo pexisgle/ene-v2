@@ -127,10 +127,10 @@ components:
 Complexity is strictly hidden behind progressive disclosure and clear standard Japanese labels: nested bordered cards, uppercase eyebrow kickers, Unicode glyph icons, raw diagnostic dumps, memory tables, and childish copy are explicitly rejected in favor of crisp vector SVG icons (`apps/ene-client/src/ui/icons.rs`), `>= 4.5:1` cocoa-and-plum contrast on pure milk surfaces, and single-line hairline rows in `SettingsStudio`.
 
 **Key Characteristics:**
-- Dual-window separation: frameless transparent `CompanionPod` (`444x218` mini / `444x540` expanded) for live dialogue and `SettingsStudio` (`780x580`) for infrequent configuration.
+- Dual-window separation: frameless transparent `CompanionPod` (`444x232..400` dynamic mini / `444x540` expanded) for live dialogue and `SettingsStudio` (`780x580`) for infrequent configuration.
 - Zero nested bordered cards: structured containers use a single `1px` petal border (`#f3c4d5`) with hairline dividers or flat blush strips (`#fff4f8`) inside.
 - Progressive disclosure by default: 3-step inline onboarding disappears once configured, at most one row expands at a time, and 7-role model slot overrides stay collapsed under `詳細設定`.
-- Tactile capsule silhouette paired with crisp stroke SVG iconography (`Icon::ALL`) across every control and window chrome button.
+- Tactile capsule silhouette paired with crisp stroke SVG iconography (`Icon` / `ExtraIcons`) across every control and window chrome button.
 
 ## Colors
 
@@ -183,7 +183,7 @@ The palette pairs pure warm milk whites (`#fffdfd`) and strawberry-milk washes (
 ## Layout
 
 Two purpose-built GPUI windows separate high-frequency companionship from low-frequency configuration:
-- **`CompanionPod`** (`444x218` `MiniVoice`, expanding to `444x540` `ExpandedChat`) uses a transparent bottom-right window, an asymmetric speech bubble with a `12px` tail dot, and a bottom row with a `44px` composer for typing and sending. A detached `40px` menu button opens companion switching, microphone, speaker, history, settings, and close controls above the row.
+- **`CompanionPod`** (`444x232..400` dynamic `MiniVoice`, expanding to `444x540` `ExpandedChat`) uses a transparent bottom-right window, an asymmetric speech bubble with a `12px` tail dot, and a bottom row with a `44px` composer for typing and sending. A detached `40px` menu button opens companion switching, microphone, speaker, history, settings, and close controls above the row.
 - **`SettingsStudio`** (`780x580`, minimum `680x480`): Bounded window with a `38px` Strawberry-Milk custom titlebar (`設定 — ene` + SVG minimize/maximize/close), a `196px` left chapter sidebar (`コンパニオン`, `接続`, `この端末`), and a scrollable `#fffdfd` content pane (`28px` horizontal / `22px` vertical padding, `16px` vertical section stack, `62px` list rows with `10px` vertical gaps and at most one expanded row per section).
 
 ## Elevation & Depth
@@ -224,7 +224,7 @@ Every surface balances soft circularity against anchored structure:
 - **Internal Padding:** `62px` fixed-height single-line headers (`16px` horizontal padding); expanded panels add `16px` padding below a `1px` top border.
 
 ### Inputs / Fields
-- **Style:** Standard form `Draft` inputs use `#fffdfd` fill, `2px` `#f3c4d5` border (`#cf2e68` on focus), `10px` radius; the pod's capsule composer embeds `Draft` in `borderless: true` pill mode inside the `44px` capsule shell.
+- **Style:** Standard form `Input` / `InputState` (`FieldInput`) controls use `#fffdfd` fill, `2px` `#f3c4d5` border (`#cf2e68` on focus), `10px` radius; the pod's capsule composer embeds a borderless pill `Input` inside the `Draft` wrapper in the `44px` capsule shell.
 - **Focus:** `2px` `#cf2e68` border shift (standard inputs) and `#cf2e68` text caret + `20%` alpha berry selection highlight.
 - **Masked / Password:** Toggleable mask state (`•`) paired with adjacent `Icon::Eye` / `Icon::EyeOff` circular toggle button.
 
@@ -232,14 +232,14 @@ Every surface balances soft circularity against anchored structure:
 - **Style:** `196px` fixed `#fadce6` sidebar with three full-width pill items (`コンパニオン`, `接続`, `この端末`), active item filled `#cf2e68` with `#ffffff` bold text and SVG icon; inactive items transparent with `#3b232c` ink and hover tint.
 
 ### Floating Speech Pod
-- The speech bubble pairs the draggable `#cf2e68` name badge with asymmetric `24/24/8/24px` corners and a `12px` circular tail. The bottom composer pairs a borderless `Draft` with send, and the menu button sits immediately to its right.
+- The speech bubble pairs the draggable `#cf2e68` name badge with asymmetric `24/24/8/24px` corners and a `12px` circular tail. The bottom composer pairs a borderless `Input` (`Draft`) with send, and the menu button sits immediately to its right.
 
 ## Do's and Don'ts
 
 ### Do:
 - **Do** use only embedded vector SVG icons from `apps/ene-client/src/ui/icons.rs` (`Icon`) for every icon slot.
 - **Do** pair every color-coded badge or state indicator with an explicit standard Japanese state word (`接続中`, `未確認`, `接続エラー`, `許可`, `常に許可`, `拒否`).
-- **Do** isolate at most one expanded list row (`expanded_companion_id` / `expanded_connection_id`) at a time and separate details via a single `1px` `#f3c4d5` top hairline.
+- **Do** isolate at most one expanded list row (`Settings::editor: Option<ActiveEditor>`) at a time and separate details via a single `1px` `#f3c4d5` top hairline.
 - **Do** keep `float-cutout` shadow strictly on `CompanionPod` floating islands over the transparent `PopUp` window.
 
 ### Don't:

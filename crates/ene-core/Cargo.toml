@@ -7,13 +7,11 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
-ene-domain.workspace = true
 globset.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-strum = { version = "0.28", features = ["derive"] }
 url.workspace = true
 
 [lints]

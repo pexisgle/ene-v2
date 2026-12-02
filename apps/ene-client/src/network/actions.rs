@@ -10,100 +10,83 @@ pub(super) async fn call(
     action: Action,
     path: &Path,
 ) -> Result<()> {
-    // Settings writes share the final reload. Other actions return their own result.
     match action {
-        Action::PutConnection(query) => clients.settings.put_connection(query).await.map(drop),
+        Action::PutConnection(_)
+        | Action::DeleteConnection(_)
+        | Action::Credential(_)
+        | Action::Policy(_)
+        | Action::PutRule(_)
+        | Action::DeleteRule(_)
+        | Action::PutPlugin(_)
+        | Action::DeletePlugin(_) => call_write(clients, updates, action).await,
+        Action::Stop(_)
+        | Action::StopWork(_)
+        | Action::Answer(_)
+        | Action::DeviceCapabilities(_)
+        | Action::PutCharacter(_)
+        | Action::DeleteCharacter(_)
+        | Action::PutCompanion(_)
+        | Action::DeleteCompanion(_) => call_plain(clients, action).await,
+        _ => call_custom(clients, updates, action, path).await,
+    }
+}
+
+async fn call_write(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    action: Action,
+) -> Result<()> {
+    match action {
+        Action::PutConnection(query) => clients.settings.put_connection(query).await.map(drop)?,
         Action::DeleteConnection(query) => {
-            clients.settings.delete_connection(query).await.map(drop)
+            clients.settings.delete_connection(query).await.map(drop)?;
         }
-        Action::Credential(query) => clients.settings.set_credential(query).await.map(drop),
-        Action::Policy(query) => clients.settings.put_policy(query).await.map(drop),
-        Action::PutRule(query) => clients.settings.put_rule(query).await.map(drop),
-        Action::DeleteRule(query) => clients.settings.delete_rule(query).await.map(drop),
-        Action::PutPlugin(query) => clients.settings.put_plugin(query).await.map(drop),
-        Action::DeletePlugin(query) => clients.settings.delete_plugin(query).await.map(drop),
-        Action::CredentialBulk(connections, secret) => {
-            save_credentials(clients, connections, &secret).await?;
-            Ok(())
-        }
-        Action::Settings => {
-            reload(clients, updates).await?;
-            let providers = clients.settings.list_providers(w::Empty::default()).await?;
-            updates
-                .send(Update::Providers(providers.into_owned()))
-                .await?;
-            return reload_audit(clients, updates).await;
-        }
-        Action::SetupVoice {
-            companion,
-            style,
-            preset,
-        } => {
-            setup_voice(clients, &companion, style, preset).await?;
-            Ok(())
-        }
-        Action::SetupSearch { connection, secret } => {
-            setup_search(clients, connection, secret).await?;
-            Ok(())
-        }
-        Action::SetupProvider(connection, secret) => {
-            return setup_provider(clients, updates, connection, secret).await;
-        }
-        Action::SetupModel(companion, model) => {
-            return setup_model(clients, companion, model).await;
-        }
-        Action::Probe(query) => return probe(clients, updates, query).await,
-        Action::Models(id) => {
-            let models = clients
-                .settings
-                .models(w::Id {
-                    id: id.clone(),
-                    ..Default::default()
-                })
-                .await?
-                .into_owned();
-            updates
-                .send(Update::Models {
-                    connection: id,
-                    ids: models.ids,
-                })
-                .await?;
-            return Ok(());
-        }
-        Action::McpTools(id) => {
-            let tools = clients
-                .settings
-                .mcp_tools(w::Id {
-                    id: id.clone(),
-                    ..Default::default()
-                })
-                .await?
-                .into_owned();
-            updates.send(Update::McpTools(id, tools.ids)).await?;
-            return Ok(());
-        }
-        Action::History(companion, before) => {
-            return history(clients, updates, companion, before).await;
-        }
-        Action::Send(query) => return send_message(clients, updates, query).await,
-        Action::Stop(query) => return Ok(clients.chat.stop(query).await.map(drop)?),
-        Action::StopWork(query) => return Ok(clients.work.stop(query).await.map(drop)?),
-        Action::Answer(query) => return Ok(clients.settings.answer(query).await.map(drop)?),
+        Action::Credential(query) => clients.settings.set_credential(query).await.map(drop)?,
+        Action::Policy(query) => clients.settings.put_policy(query).await.map(drop)?,
+        Action::PutRule(query) => clients.settings.put_rule(query).await.map(drop)?,
+        Action::DeleteRule(query) => clients.settings.delete_rule(query).await.map(drop)?,
+        Action::PutPlugin(query) => clients.settings.put_plugin(query).await.map(drop)?,
+        Action::DeletePlugin(query) => clients.settings.delete_plugin(query).await.map(drop)?,
+        _ => return Ok(()),
+    }
+    reload(clients, updates).await
+}
+
+async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
+    match action {
+        Action::Stop(query) => clients.chat.stop(query).await.map(drop)?,
+        Action::StopWork(query) => clients.work.stop(query).await.map(drop)?,
+        Action::Answer(query) => clients.settings.answer(query).await.map(drop)?,
         Action::DeviceCapabilities(query) => {
-            return Ok(clients.device.set_capabilities(query).await.map(drop)?);
+            clients.device.set_capabilities(query).await.map(drop)?;
         }
-        Action::PutCharacter(query) => {
-            return Ok(clients.state.put_character(query).await.map(drop)?);
-        }
-        Action::DeleteCharacter(query) => {
-            return Ok(clients.state.delete_character(query).await.map(drop)?);
-        }
-        Action::PutCompanion(query) => {
-            return Ok(clients.state.put_companion(query).await.map(drop)?);
-        }
-        Action::DeleteCompanion(query) => {
-            return Ok(clients.state.delete_companion(query).await.map(drop)?);
-        }
+        Action::PutCharacter(query) => clients.state.put_character(query).await.map(drop)?,
+        Action::DeleteCharacter(query) => clients.state.delete_character(query).await.map(drop)?,
+        Action::PutCompanion(query) => clients.state.put_companion(query).await.map(drop)?,
+        Action::DeleteCompanion(query) => clients.state.delete_companion(query).await.map(drop)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn call_custom(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    action: Action,
+    path: &Path,
+) -> Result<()> {
+    match action {
+        Action::CredentialBulk(..)
+        | Action::Settings
+        | Action::SetupVoice { .. }
+        | Action::SetupSearch { .. }
+        | Action::SetupProvider(..)
+        | Action::SetupModel(..) => call_setup(clients, updates, action).await,
+        Action::Probe(query) => probe(clients, updates, query).await,
+        Action::Models(id) => fetch_models(clients, updates, id).await,
+        Action::McpTools(id) => fetch_mcp_tools(clients, updates, id).await,
+        Action::History(companion, before) => history(clients, updates, companion, before).await,
+        Action::Send(query) => send_message(clients, updates, query).await,
         Action::Preview(id, query) => {
             let preview = clients
                 .state
@@ -111,24 +94,91 @@ pub(super) async fn call(
                 .await
                 .map(|reply| reply.into_owned().text);
             updates.send(Update::PreviewReply(id, preview)).await?;
-            return Ok(());
+            Ok(())
         }
-        Action::Import(path) => return import(clients, path).await,
-        Action::Export(request, path) => return export(clients, updates, request, path).await,
-        Action::TestSpeech(companion, text) => return speak(clients, companion, text).await,
+        Action::Import(path) => import(clients, path).await,
+        Action::Export(request, path) => export(clients, updates, request, path).await,
+        Action::TestSpeech(companion, text) => speak(clients, companion, text).await,
         Action::RemoteHost(target) => {
             let saved = save_remote_host(path, target).await?;
             updates.send(Update::RemoteHost(saved)).await?;
-            return Ok(());
+            Ok(())
         }
-        Action::Activate(_)
-        | Action::AvatarScale(_)
-        | Action::ResetHistory
-        | Action::Workspace(_)
-        | Action::Speaker(_)
-        | Action::ClientPlugin { .. } => anyhow::bail!("connection action routed to an RPC worker"),
-    }?;
-    reload(clients, updates).await
+        _ => anyhow::bail!("connection action routed to an RPC worker"),
+    }
+}
+
+async fn call_setup(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    action: Action,
+) -> Result<()> {
+    match action {
+        Action::CredentialBulk(connections, secret) => {
+            save_credentials(clients, connections, &secret).await?;
+            reload(clients, updates).await
+        }
+        Action::Settings => {
+            reload(clients, updates).await?;
+            let providers = clients.settings.list_providers(w::Empty::default()).await?;
+            updates
+                .send(Update::Providers(providers.into_owned()))
+                .await?;
+            reload_audit(clients, updates).await
+        }
+        Action::SetupVoice {
+            companion,
+            style,
+            preset,
+        } => {
+            setup_voice(clients, &companion, style, preset).await?;
+            reload(clients, updates).await
+        }
+        Action::SetupSearch { connection, secret } => {
+            setup_search(clients, connection, secret).await?;
+            reload(clients, updates).await
+        }
+        Action::SetupProvider(connection, secret) => {
+            setup_provider(clients, updates, connection, secret).await
+        }
+        Action::SetupModel(companion, model) => setup_model(clients, companion, model).await,
+        _ => Ok(()),
+    }
+}
+
+async fn fetch_models(clients: &Clients, updates: &mpsc::Sender<Update>, id: String) -> Result<()> {
+    let models = clients
+        .settings
+        .models(w::Id {
+            id: id.clone(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    updates
+        .send(Update::Models {
+            connection: id,
+            ids: models.ids,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn fetch_mcp_tools(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    id: String,
+) -> Result<()> {
+    let tools = clients
+        .settings
+        .mcp_tools(w::Id {
+            id: id.clone(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    updates.send(Update::McpTools(id, tools.ids)).await?;
+    Ok(())
 }
 
 async fn speak(clients: &Clients, companion_id: String, text: String) -> Result<()> {

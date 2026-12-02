@@ -41,11 +41,7 @@ pub(super) async fn reflect(
         );
         combined.cited_memories.append(&mut result.cited_memories);
         if let Some(patch) = result.mind {
-            let combined = combined.mind.get_or_insert_with(Default::default);
-            combined.emotion = patch.emotion.or(combined.emotion.take());
-            combined.relationship = patch.relationship.or(combined.relationship.take());
-            combined.tendencies = patch.tendencies.or(combined.tendencies.take());
-            combined.interests = patch.interests.or(combined.interests.take());
+            combined.mind.get_or_insert_default().merge(patch);
         }
     }
     Ok(combined)

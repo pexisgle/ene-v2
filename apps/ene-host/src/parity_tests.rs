@@ -17,7 +17,10 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
         .call(|actor| {
             Box::pin(async move {
                 crate::schedule::tick_schedule(actor).await?;
-                assert!(actor.turns.is_empty(), "there is no dialogue model");
+                assert!(
+                    actor.conversations.turns.is_empty(),
+                    "there is no dialogue model"
+                );
                 let turn =
                     sqlx::query_scalar::<_, String>("SELECT turn_id FROM schedule_deliveries")
                         .fetch_one(&actor.db)
@@ -445,7 +448,7 @@ async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, running) = start(root.path()).await?;
     host.call(|actor| Box::pin(async {
-        actor.turns.insert("busy".into(), crate::actor::Turn {
+        actor.conversations.turns.insert("busy".into(), crate::actor::Turn {
             id: "dialogue".into(),
             cancel: actor.host.shutdown.child_token(),
             partial_text: String::new(),
@@ -532,7 +535,7 @@ async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> R
     let (host, running) = start(root.path()).await?;
     host.call(|actor| Box::pin(async {
         let (_, mut first) = actor.subscribe_since(None).await?;
-        actor.turns.insert("ene".into(), crate::actor::Turn {
+        actor.conversations.turns.insert("ene".into(), crate::actor::Turn {
             id: "reply".into(), cancel: actor.host.shutdown.child_token(), partial_text: String::new(),
         });
         let delta = |turn_id: &str, text: &str, reset| w::TextDelta {

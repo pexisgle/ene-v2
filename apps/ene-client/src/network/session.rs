@@ -19,6 +19,7 @@ pub(super) struct Session<'a> {
     portal_slot: std::sync::Arc<tokio::sync::Semaphore>,
     pub(super) workers: tokio::task::JoinSet<()>,
     operation_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    device_sync: watch::Sender<Option<w::Device>>,
 }
 
 impl Network {
@@ -62,7 +63,7 @@ impl Network {
                 () = live.scope.cancelled() => return Ok(()),
                 changed = self.access.changed() => {
                     if changed.is_err() { return Ok(()); }
-                    self.update_access(&mut live, watch_available).await?;
+                    self.update_access(&mut live, watch_available);
                 }
                 req = live.state.requests.recv() => {
                     let Some(req) = req else { return Ok(()) };
@@ -74,11 +75,11 @@ impl Network {
                 }
                 operation = operations.message::<w::DeviceOperation>() => {
                     let operation = operation?.context("device stream closed")?.to_owned_message();
-                    self.operate(operation, &mut live).await?;
+                    self.operate(operation, &mut live);
                 }
                 () = renderer_changed(&mut avatar_status) => {
                     if self.refresh_body_capabilities() {
-                        live.clients.register_device(self.device.clone()).await?;
+                        live.publish_device(&self.device);
                     }
                 }
                 _ = live.workers.join_next(), if !live.workers.is_empty() => {}
@@ -109,15 +110,14 @@ impl Network {
         }
     }
 
-    async fn update_access(&mut self, live: &mut Session<'_>, watch_available: bool) -> Result<()> {
+    /// Applies a local access change without waiting for the host round-trip.
+    fn update_access(&mut self, live: &mut Session<'_>, watch_available: bool) {
         self.declare_access(watch_available);
         if !self.device.eyes_enabled {
             live.eye_enabled.send_replace(false);
         }
         live.frames.clear();
-        let device = live.clients.register_device(self.device.clone()).await?;
-        live.eye_enabled.send_replace(device_can_watch(&device));
-        Ok(())
+        live.publish_device(&self.device);
     }
 
     async fn attach<'s>(
@@ -142,7 +142,13 @@ impl Network {
         let (speaking, _) = watch::channel(self.speaker);
         let (eye_enabled, eye_state) = watch::channel(eyes_granted(snapshot, &device));
         let (plugins_changed, plugins) = watch::channel(self.plugins.clone());
+        let (device_sync, pending_device) = watch::channel(None::<w::Device>);
         let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(register_devices(
+            clients.clone(),
+            pending_device,
+            eye_enabled.clone(),
+        ));
         workers.spawn(audio_worker(
             clients.clone(),
             device.clone(),
@@ -176,34 +182,20 @@ impl Network {
             portal_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             workers,
             operation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
+            device_sync,
         })
     }
 
     /// Claims one device operation and answers it on behalf of this device.
-    async fn operate(
-        &mut self,
-        operation: w::DeviceOperation,
-        live: &mut Session<'_>,
-    ) -> Result<()> {
+    ///
+    /// The claim, the work and the completion all run in a worker, so the
+    /// connection loop keeps reading the host's streams meanwhile.
+    fn operate(&mut self, operation: w::DeviceOperation, live: &mut Session<'_>) {
         let generation = operation.generation;
-        let claimed = live
-            .clients
-            .device
-            .claim(w::DeviceClaim {
-                device_id: live.device.clone(),
-                generation,
-                operation_id: operation.id,
-                ..Default::default()
-            })
-            .await;
-        let Ok(claimed) = claimed else {
-            return Ok(());
-        };
-        let command = claimed.into_owned();
         let Some(subscription) = NonZeroU64::new(generation) else {
-            return Ok(());
+            return;
         };
-        let is_input = command.capability == "desktop.input";
+        let is_input = operation.capability == "desktop.input";
         let frame = is_input.then(|| live.frames.entry(subscription).or_default().clone());
         let slots = if is_input && crate::computer::portal_session() {
             &live.portal_slot
@@ -222,6 +214,19 @@ impl Network {
         let clients = live.clients.clone();
         let executor = operations::Executor::from(&*self);
         live.workers.spawn(async move {
+            let claimed = clients
+                .device
+                .claim(w::DeviceClaim {
+                    device_id: device.clone(),
+                    generation,
+                    operation_id: operation.id,
+                    ..Default::default()
+                })
+                .await;
+            let Ok(claimed) = claimed else {
+                return;
+            };
+            let command = claimed.into_owned();
             let result = if let Ok(_slot) = slot {
                 let run = async {
                     let Some(frame) = frame else {
@@ -253,7 +258,6 @@ impl Network {
             };
             let _stale = clients.device.complete(result).await;
         });
-        Ok(())
     }
 
     fn refresh_body_capabilities(&mut self) -> bool {
@@ -301,6 +305,11 @@ fn input_permit(
 }
 
 impl Session<'_> {
+    /// Hands the newest device snapshot to the registration worker.
+    fn publish_device(&self, device: &w::Device) {
+        self.device_sync.send_replace(Some(device.clone()));
+    }
+
     fn sync_avatar(&self, snapshot: &w::Snapshot) {
         if let Some(avatars) = &self.state.avatars {
             avatars.snapshot(snapshot, (!self.local).then_some(&self.clients.state));
@@ -355,7 +364,7 @@ pub(super) fn device_can_watch(device: &w::Device) -> bool {
             .any(|cap| cap.name == "eye.watch")
 }
 
-async fn renderer_changed(status: &mut Option<watch::Receiver<crate::renderer::Status>>) {
+async fn renderer_changed(status: &mut Option<watch::Receiver<crate::overlay::renderer::Status>>) {
     match status {
         Some(watcher) => {
             if watcher.changed().await.is_err() {
@@ -363,6 +372,28 @@ async fn renderer_changed(status: &mut Option<watch::Receiver<crate::renderer::S
             }
         }
         None => std::future::pending().await,
+    }
+}
+
+/// Re-registers the device off the connection loop.
+///
+/// Registrations are serial and coalesced, so a burst of access and capability
+/// changes leaves the host with the newest snapshot instead of racing.
+async fn register_devices(
+    clients: Clients,
+    mut pending: watch::Receiver<Option<w::Device>>,
+    eye_enabled: watch::Sender<bool>,
+) {
+    while pending.changed().await.is_ok() {
+        let Some(device) = pending.borrow_and_update().clone() else {
+            continue;
+        };
+        match clients.register_device(device).await {
+            Ok(device) => {
+                let _previous = eye_enabled.send_replace(device_can_watch(&device));
+            }
+            Err(error) => tracing::debug!(%error, "the device registration failed"),
+        }
     }
 }
 

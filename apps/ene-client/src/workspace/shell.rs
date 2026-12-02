@@ -1,22 +1,20 @@
 //! The shell tool the workspace hands to the model.
 //!
-//! A command runs inside the workspace root, inside its own process group or
-//! job object, and is killed with that containment once the deadline passes.
+//! The environment allowlist, the process group or job object and the bounded
+//! output all come from `ene_workspace::process`, so a command runs and is
+//! killed exactly as the host runs one.
 
-use super::{OUTPUT_LIMIT, PREFIX, files::Workspace};
-use anyhow::{Context as _, Result, bail};
+use super::{PREFIX, files::Workspace};
+use anyhow::{Result, bail};
 use ene_rpc as w;
-use process_wrap::tokio::CommandWrap;
+use ene_workspace::process;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io, process::Stdio, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use std::time::Duration;
 
 /// A hung command must not hold the device loop, so every call is bounded.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-/// A killed process is given this long to be reaped before it is abandoned.
-const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 const SHELL: &str = "powershell";
@@ -49,52 +47,36 @@ pub(super) fn spec(workspace: &Workspace) -> w::Capability {
     workspace.spec::<ShellArgs>(SHELL, DESCRIPTION)
 }
 
-pub(super) async fn run_shell(workspace: &Workspace, input: Value) -> Result<Value> {
+pub(super) async fn run_shell(workspace: &Workspace, input: Value) -> Result<super::Output> {
     let ShellArgs { command } = workspace.arguments(input)?;
     shell(workspace, &command, COMMAND_TIMEOUT).await
 }
 
-async fn shell(workspace: &Workspace, command: &str, timeout: Duration) -> Result<Value> {
+async fn shell(workspace: &Workspace, command: &str, timeout: Duration) -> Result<super::Output> {
     if command.trim().is_empty() {
         bail!("a command is required");
     }
-    let mut process = CommandWrap::with_new(PROGRAM, |child| {
-        child
-            .current_dir(workspace.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        arguments(child, command);
-    });
-    ene_platform_os::process::contain(&mut process);
-    let mut child = process
-        .spawn()
-        .context("the shell for this platform is unavailable")?;
-    let (Some(stdout), Some(stderr)) = (child.stdout().take(), child.stderr().take()) else {
-        bail!("the shell pipes are unavailable");
-    };
-    let outcome = tokio::time::timeout(
+    let mut prepared = process::prepare(PROGRAM, Some(workspace.path()), &[]);
+    arguments(&mut prepared, command);
+    // `output_bounded` owns a `KillOnDrop` child, so a dropped run takes the
+    // whole group or job down and reaps it.
+    let output = match tokio::time::timeout(
         timeout,
-        Box::pin(async { tokio::try_join!(child.wait(), capture(stdout), capture(stderr)) }),
+        process::output_bounded(prepared, ene_workspace::OUTPUT_LIMIT),
     )
-    .await;
-    let (status, (stdout, stdout_cut), (stderr, stderr_cut)) = match outcome {
+    .await
+    {
         Ok(result) => result?,
-        Err(_) => {
-            // `KillOnDrop` takes the whole group or job down with the child;
-            // the bounded wait reaps it so the workspace leaves no zombie.
-            let _killed = child.start_kill();
-            let _reaped = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
-            bail!("the command exceeded the 60 second limit");
-        }
+        Err(_) => bail!("the command exceeded the 60 second limit"),
     };
     Ok(json!({
-        "success": status.success(),
-        "exit_code": status.code(),
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": stdout_cut || stderr_cut,
-    }))
+        "success": output.status.success(),
+        "exit_code": output.status.code(),
+        "stdout": output.stdout_text(),
+        "stderr": output.stderr_text(),
+        "truncated": output.truncated,
+    })
+    .into())
 }
 
 #[cfg(windows)]
@@ -116,21 +98,6 @@ fn arguments(child: &mut tokio::process::Command, command: &str) {
 #[cfg(not(windows))]
 fn arguments(child: &mut tokio::process::Command, command: &str) {
     child.args(["--noprofile", "--norc", "-c", command]);
-}
-
-async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(String, bool)> {
-    let mut output = Vec::new();
-    (&mut stream)
-        .take(OUTPUT_LIMIT as u64 + 1)
-        .read_to_end(&mut output)
-        .await?;
-    let truncated = output.len() > OUTPUT_LIMIT;
-    if truncated {
-        output.truncate(OUTPUT_LIMIT);
-        // Drain the rest so the child is never blocked on a full pipe.
-        tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-    }
-    Ok((String::from_utf8_lossy(&output).into_owned(), truncated))
 }
 
 #[cfg(test)]
@@ -180,9 +147,9 @@ mod tests {
         let output = shell(&workspace, "cat marker.txt", COMMAND_TIMEOUT)
             .await
             .expect("the command runs");
-        assert_eq!(output["stdout"], "inside");
-        assert_eq!(output["exit_code"], 0);
-        assert_eq!(output["success"], true);
+        assert_eq!(output.metadata["stdout"], "inside");
+        assert_eq!(output.metadata["exit_code"], 0);
+        assert_eq!(output.metadata["success"], true);
     }
 
     #[cfg(unix)]
@@ -205,13 +172,14 @@ mod tests {
             .await
             .expect("the command runs");
         assert!(
-            output["stdout"]
+            output.metadata["stdout"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("inside"),
-            "{output}"
+            "{}",
+            output.metadata
         );
-        assert_eq!(output["exit_code"], 0);
+        assert_eq!(output.metadata["exit_code"], 0);
     }
 
     #[cfg(windows)]

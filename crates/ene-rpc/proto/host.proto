@@ -128,11 +128,10 @@ message Text {
 message CharacterPackage {
   uint32 version = 1;
   optional Profile profile = 2;
-  optional string avatar_name = 3;
-  bytes avatar = 4;
-  optional string voice = 5;
-  repeated string warnings = 6;
-  VoiceTuning voice_tuning = 7;
+  bytes avatar = 3;
+  optional string voice = 4;
+  repeated string warnings = 5;
+  VoiceTuning voice_tuning = 6;
 }
 message ExportRequest {
   string id = 1;
@@ -278,17 +277,16 @@ message Connection {
   string plugin_id = 8;
   string entrypoint = 9;
   bool credential_configured = 10;
-  repeated string send_data = 11;
-  bool enabled = 12;
-  optional string credential_env = 13;
-  string options_json = 14;
-  McpToolScope mcp_tools = 15;
-  string adapter = 16;
-  string cwd = 17;
-  map<string, string> env = 18;
-  string secret_env_var = 19;
-  map<string, string> headers = 20;
-  string auth_header = 21;
+  bool enabled = 11;
+  optional string credential_env = 12;
+  string options_json = 13;
+  McpToolScope mcp_tools = 14;
+  string adapter = 15;
+  string cwd = 16;
+  map<string, string> env = 17;
+  string secret_env_var = 18;
+  map<string, string> headers = 19;
+  string auth_header = 20;
 }
 message McpToolScope {
   bool all = 1;
@@ -331,15 +329,6 @@ message CredentialChange {
 }
 message ModelList {
   repeated string ids = 1;
-  repeated ModelMetadata metadata = 2;
-}
-message ModelMetadata {
-  string id = 1;
-  string label = 2;
-  uint32 context_window = 3;
-  uint32 max_output_tokens = 4;
-  bool image_input = 5;
-  uint32 embedding_dimensions = 6;
 }
 message ProviderList {
   repeated ProviderPreset presets = 1;
@@ -360,7 +349,6 @@ message ProviderPreset {
 message ProbeResult {
   string connection_id = 1;
   int64 connection_revision = 2;
-  int64 checked_at = 3;
   enum Status {
     STATUS_UNSPECIFIED = 0;
     STATUS_OK = 1;
@@ -370,9 +358,9 @@ message ProbeResult {
     STATUS_UNREACHABLE = 5;
     STATUS_CONFIGURATION = 6;
   }
-  Status status = 4;
-  string message = 5;
-  uint32 embedding_dimensions = 6;
+  Status status = 3;
+  string message = 4;
+  uint32 embedding_dimensions = 5;
 }
 message ProbeRequest {
   string connection_id = 1;
@@ -399,12 +387,10 @@ message Rule {
   string operation = 2;
   string receiver = 3;
   string effect = 4;
-  reserved 5;
-  reserved "allow";
-  string pattern = 6;
-  RuleEffect effect_mode = 7;
-  string id = 8;
-  int64 revision = 9;
+  string pattern = 5;
+  RuleEffect effect_mode = 6;
+  string id = 7;
+  int64 revision = 8;
 }
 enum RuleEffect {
   RULE_EFFECT_UNSPECIFIED = 0;
@@ -580,11 +566,6 @@ message Perception {
   string interpretation = 4;
   ScreenFrame frame = 5;
 }
-message PerceptionFrameRequest {
-  string device_id = 1;
-  uint64 generation = 2;
-  string frame_id = 3;
-}
 message DeviceOperation {
   string id = 1;
   string device_id = 7;
@@ -673,7 +654,6 @@ service ClientService {
   rpc SetCapabilities(DeviceCapabilityChange) returns (Device);
   rpc Activate(ActivationRequest) returns (Activation);
   rpc ReportPerception(Perception) returns (Empty);
-  rpc GetPerceptionFrame(PerceptionFrameRequest) returns (ScreenFrame);
   rpc Operations(AudioSubscription) returns (stream DeviceOperation);
   rpc Claim(DeviceClaim) returns (DeviceOperation);
   rpc Complete(DeviceResult) returns (Empty);

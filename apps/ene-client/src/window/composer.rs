@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::ui::widgets::{CircleButtonStyle, circle_icon_button, floating_orb_button};
-use gpui::{AnyElement, MouseDownEvent, MouseUpEvent};
+use gpui::component::input::Input;
+use gpui::{AnyElement, MouseButton, MouseDownEvent, MouseUpEvent};
 
 /// Height of the capsule shell that holds the input and its orbs.
 const CAPSULE_HEIGHT: f32 = 44.;
@@ -83,7 +84,7 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
 fn send_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoElement {
     let can_send = chat::can_send(window)
         && (!window.input.read(cx).value().trim().is_empty()
-            || !attachments::for_companion(window).is_empty());
+            || !chat::for_companion(window).is_empty());
     let pod = cx.entity();
     div()
         .id("pod-send")

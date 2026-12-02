@@ -60,9 +60,27 @@ pub(crate) async fn synthesize(
             () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
             result = provider.audio_generation(&model.selection.model).call(request) => result.map_err(crate::model::provider_error)?,
         };
-        return crate::voicevox::decode_wav(&response.audio);
+        return decode_wav_async(response.audio).await;
     }
     openai_speech(model, text, voice, tuning, cancel).await
+}
+
+/// Decodes engine WAV audio off the async runtime; a long clip would otherwise
+/// stall every other speech and transcription task on the worker.
+async fn decode_wav_async(data: Vec<u8>) -> Result<(Vec<u8>, u32)> {
+    tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&data))
+        .await
+        .map_err(|_| anyhow::anyhow!("audio decoding task failed"))?
+}
+
+/// Decodes a base64 audio chunk off the async runtime; a plugin clip can reach
+/// twelve megabytes, and that work would otherwise stall every other speech and
+/// transcription task on the worker.
+async fn decode_base64(data: impl AsRef<[u8]> + Send + 'static) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || STANDARD.decode(&data))
+        .await
+        .map_err(|_| anyhow::anyhow!("audio decoding task failed"))?
+        .map_err(Into::into)
 }
 
 const MAX_PLUGIN_AUDIO: usize = 12 * 1024 * 1024;
@@ -70,7 +88,7 @@ const MAX_PLUGIN_AUDIO: usize = 12 * 1024 * 1024;
 async fn plugin_audio(
     reply: serde_json::Value,
     events: Vec<ene_plugin::Event>,
-    services: &crate::plugin_provider::ProviderServices,
+    services: &crate::plugins::provider::ProviderServices,
 ) -> Result<(Vec<u8>, u32)> {
     if events.is_empty() {
         let audio: ene_plugin::SynthesisResult = serde_json::from_value(reply)?;
@@ -85,7 +103,7 @@ async fn plugin_audio(
                 (200..300).contains(&chunk.status),
                 "plugin audio request failed"
             );
-            data.extend(STANDARD.decode(chunk.data_base64)?);
+            data.extend(decode_base64(chunk.data_base64).await?);
             ensure!(
                 data.len() as u64 <= audio.bytes,
                 "plugin exceeded declared audio size"
@@ -96,7 +114,7 @@ async fn plugin_audio(
         }
         ensure!(data.len() as u64 == audio.bytes, "incomplete plugin audio");
         if audio.format == ene_plugin::AudioFormat::Wav {
-            return crate::voicevox::decode_wav(&data);
+            return decode_wav_async(data).await;
         }
         ensure!(data.len().is_multiple_of(2), "invalid PCM audio length");
         return Ok((data, audio.sample_rate));
@@ -118,7 +136,7 @@ async fn plugin_audio(
             if sample_rate > 0 {
                 rate = sample_rate;
             }
-            pcm.extend(STANDARD.decode(data_base64)?);
+            pcm.extend(decode_base64(data_base64).await?);
             ensure!(
                 pcm.len() <= MAX_PLUGIN_AUDIO,
                 "plugin returned too much audio"
@@ -171,7 +189,7 @@ async fn openai_speech(
         result = provider.audio_generation(name).call(request.build()) => result.map_err(crate::model::provider_error)?,
     };
     if response.audio.starts_with(b"RIFF") {
-        crate::voicevox::decode_wav(&response.audio)
+        decode_wav_async(response.audio).await
     } else {
         Ok((response.audio, super::WIRE_RATE))
     }

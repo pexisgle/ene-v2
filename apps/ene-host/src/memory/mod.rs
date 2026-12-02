@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 mod change;
 mod reflection;
+pub(crate) mod vectors;
 
 pub(crate) use change::change_memory;
 pub(crate) use reflection::{
@@ -263,13 +264,13 @@ pub(crate) async fn search_memories(
     .collect::<Vec<_>>();
     Ok(match embedding_model(models, db, companion).await {
         Some(model) => {
-            let hybrid = crate::vectors::Hybrid {
+            let hybrid = crate::memory::vectors::Hybrid {
                 companion,
                 question: query,
                 lexical,
                 limit: usize::try_from(limit).unwrap_or(usize::MAX),
             };
-            crate::vectors::search_hybrid(db, &model, hybrid, cancel).await
+            crate::memory::vectors::search_hybrid(db, &model, hybrid, cancel).await
         }
         None => lexical.into_iter().map(|(memory, _)| memory).collect(),
     })
@@ -327,7 +328,8 @@ pub(crate) async fn backfill_cycle(
         let Some(model) = embedding_model(models, db, &companion.id).await else {
             continue;
         };
-        let result = crate::vectors::backfill_once(db, &model, &companion.id, shutdown).await;
+        let result =
+            crate::memory::vectors::backfill_once(db, &model, &companion.id, shutdown).await;
         if !matches!(result, Ok(0)) {
             tracing::debug!(companion = %companion.id, failed = result.is_err(), stored = result.ok(), "embedding backfill finished");
         }

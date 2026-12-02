@@ -21,7 +21,7 @@ just run
 | --- | --- |
 | `ENE_HOST_STATE_DIR` / `ENE_HOST_RUNTIME_DIR` | ホストの状態と、所有者限定の接続情報の保存先 |
 | `ENE_HOST_HEADLESS_CREDENTIALS` / `ENE_HOST_CREDENTIAL_FILE` / `ENE_HOST_SESSION_CREDENTIALS` | OS キーチェーンがないヘッドレス環境向けの所有者限定ファイル保管・メモリ保管 |
-| `ENE_HOST_BIND` | ループバックの待ち受けアドレス |
+| `ENE_HOST_BIND` | 待ち受けアドレス（既定 `127.0.0.1:0`。非ループバック指定時も Bearer 認証と Host/Origin 検証を維持） |
 | `ENE_HOST_ALLOWED_HOSTS` | 外部認証を備えたリバースプロキシで許可するホスト名 |
 | `ENE_HOST_CONNECTION` | デスクトップが読む保護された接続ファイル |
 | `ENE_DESKTOP_WORKSPACE` | デスクトップの既定の作業フォルダー |
@@ -29,7 +29,7 @@ just run
 | `ENE_HOST_DEVICE_CAPABILITIES` | ホスト側で許可する端末能力。カンマ区切り |
 | `ENE_DESKTOP_ASSETS` / `ENE_DESKTOP_MODEL` | アバターのアセットディレクトリと VRM の上書き |
 
-遠隔接続は、[接続保護の設計](docs/design/work.md#ホスト接続とアクセス保護境界)の認証済み HTTPS 経路を用意し、接続情報の `endpoint` にその `/rpc` URL を指定します。履歴と SQLite のバックアップは、ホストを停止して状態ディレクトリごと取得します。
+遠隔接続は、[接続保護の設計](docs/design/work.md#ホスト接続とアクセス保護境界)の認証済み HTTPS 経路を用意し、接続情報の `endpoint` にその `/rpc` URL を指定します。SQLite データベースを含む状態ディレクトリのバックアップは、ホストを停止してディレクトリごと取得します。
 
 拡張には MCP（stdio / Streamable HTTP）と [プラグイン SDK](crates/ene-plugin/) を使います。Windows でインストーラーを作るには `just installer-windows` を実行します。公開配布前に同梱 VRM の再配布条件を確認してください。
 

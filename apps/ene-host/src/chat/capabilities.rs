@@ -99,9 +99,10 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
             move |actor| {
                 Box::pin(async move {
                     actor
+                        .conversations
                         .groups
                         .insert(dialogue.turn.clone(), Some("other".into()));
-                    actor.turns.insert(
+                    actor.conversations.turns.insert(
                         dialogue.companion.clone(),
                         crate::actor::Turn {
                             id: dialogue.turn.clone(),

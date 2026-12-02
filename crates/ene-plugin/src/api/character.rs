@@ -9,26 +9,10 @@ use serde_json::Value;
 pub enum CharacterEvent {
     /// The character became the active one.
     Activated,
-    /// The character is no longer active.
-    Deactivated,
-    /// The person started talking to the character.
-    ConversationStarted,
     /// The conversation ended.
     ConversationFinished {
         /// The closing exchange, as the host summarised it.
         text: String,
-    },
-    /// The character's current task changed.
-    TaskChanged {
-        /// The task the character is now on.
-        task_id: String,
-        /// The task's state, in the host's own spelling.
-        state: String,
-    },
-    /// A timer the character set has fired.
-    Timer {
-        /// Id of the timer that fired.
-        id: String,
     },
     /// An event defined by the plugin itself.
     Custom {

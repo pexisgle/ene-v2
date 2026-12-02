@@ -1,226 +1,280 @@
-//! In-process VRM overlay rendered directly with wgpu.
+//! Headless VRM rendering with wgpu.
+//!
+//! The crate owns glTF/VRM loading, skinning, constraints, springs and the
+//! wgpu pipelines that draw a prepared frame. Presenting that frame to a
+//! window, and every desktop concern that comes with it, belongs to the
+//! caller.
+//!
+//! The types in this module are the interface a host shares with the
+//! renderer: [`CharacterConfig`] says what to draw, [`Output`] describes the
+//! region it is drawn into, and [`Placement`] projects the animated mesh
+//! through that region. [`FrameOutput`] carries what the renderer reports
+//! back about a character.
 
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![forbid(unsafe_code)]
 
-use ene_client_core::{
-    avatar::{FrameOutput, Request},
-    frame::AvatarFrameState,
-};
-use std::{
-    io,
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
-    sync::{Arc, mpsc},
-    thread,
-};
+pub mod asset;
+pub mod character;
+pub mod gpu;
 
-pub struct Overlay {
-    pub commands: CommandSender,
-    pub events: flume::Receiver<FrameOutput>,
+use crate::asset::Bounds;
+use glam::{Vec2, Vec3};
+
+/// A logical-pixel rectangle, used for the pixels a character occupies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub min: Vec2,
+    pub max: Vec2,
 }
 
-/// A new scene can use the same native event loop after the previous scene exits.
-#[derive(Debug)]
-pub struct OverlayThread(mpsc::Sender<Scene>);
-
-#[derive(Debug)]
-pub struct Worker(flume::Receiver<()>);
-
-impl Worker {
-    pub async fn finished(self) -> bool {
-        self.0.recv_async().await.is_ok()
+impl Rect {
+    pub fn contains(self, point: Vec2) -> bool {
+        point.cmpge(self.min).all() && point.cmple(self.max).all()
     }
 }
 
-struct Scene {
-    requests: flume::Receiver<Request>,
-    output: flume::Sender<FrameOutput>,
-    #[cfg(target_os = "linux")]
-    wake: exwlshellev::calloop::channel::Channel<()>,
-    finished: flume::Sender<()>,
-    #[cfg(any(windows, target_os = "linux"))]
-    native_wake: Arc<NativeWake>,
+/// The region of the desktop one character frame is drawn into.
+///
+/// Positions are world units along the x axis and pixels along the y axis,
+/// which is why the conversion to logical pixels goes through
+/// [`Output::units_per_logical_pixel`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub key: u64,
+    pub name: String,
+    pub origin: Vec2,
+    pub size: Vec2,
+    pub units_per_logical_pixel: f32,
+    pub buffer_scale: f32,
 }
 
-pub struct CommandSender {
-    input: Option<flume::Sender<Request>>,
-    #[cfg(any(windows, target_os = "linux"))]
-    native_wake: Arc<NativeWake>,
-    #[cfg(target_os = "linux")]
-    wake: exwlshellev::calloop::channel::Sender<()>,
+impl Output {
+    pub fn bounds(&self) -> Rect {
+        Rect {
+            min: self.origin,
+            max: self.origin + self.size,
+        }
+    }
+
+    pub fn desktop_position(&self, local: Vec2) -> Vec2 {
+        self.origin + local * self.units_per_logical_pixel
+    }
+
+    pub fn logical_position(&self, desktop: Vec2) -> Vec2 {
+        (desktop - self.origin) / self.units_per_logical_pixel
+    }
+
+    pub fn buffer_size(&self) -> Option<[u32; 2]> {
+        let size = (self.size * self.buffer_scale).round();
+        size.cmpgt(Vec2::ZERO)
+            .all()
+            .then_some([size.x as u32, size.y as u32])
+    }
 }
 
-impl CommandSender {
-    pub async fn send(&self, request: Request) -> std::io::Result<()> {
-        // `input` can only be taken by Drop, which requires exclusive access.
-        let Some(input) = self.input.as_ref() else {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
+/// Where and how large one character is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub origin: Vec2,
+    pub scale: f32,
+    pub depth: f32,
+}
+
+impl Placement {
+    pub fn new(config: &CharacterConfig, outputs: &[Output], depth: f32) -> Option<Self> {
+        let output = pick_output(config, outputs)?;
+        let origin = output.desktop_position(resolved_position(config, Some(output))?);
+        Some(Self {
+            origin,
+            scale: 3.2 * config.size_percent * output.units_per_logical_pixel,
+            depth,
+        })
+    }
+
+    pub fn project(self, point: Vec3) -> Vec2 {
+        self.origin + Vec2::new(point.x, -point.y) * self.scale
+    }
+
+    pub(crate) fn region(self, output: &Output, bounds: Bounds) -> Option<Rect> {
+        let padding = Vec2::splat(2.);
+        let min =
+            (output.logical_position(self.project(Vec3::new(bounds.min.x, bounds.max.y, 0.)))
+                - padding)
+                .max(Vec2::ZERO);
+        let max =
+            (output.logical_position(self.project(Vec3::new(bounds.max.x, bounds.min.y, 0.)))
+                + padding)
+                .min(output.size / output.units_per_logical_pixel);
+        (min.is_finite() && max.is_finite() && min.cmplt(max).all()).then_some(Rect { min, max })
+    }
+}
+
+fn pick_output<'a>(config: &CharacterConfig, outputs: &'a [Output]) -> Option<&'a Output> {
+    outputs
+        .iter()
+        .find(|output| config.monitor.as_deref() == Some(output.name.as_str()))
+        .or(outputs.first())
+}
+
+fn resolved_position(config: &CharacterConfig, output: Option<&Output>) -> Option<Vec2> {
+    config.position.map(Vec2::from_array).or_else(|| {
+        output.map(|output| output.size / output.units_per_logical_pixel * Vec2::new(0.5, 0.8))
+    })
+}
+
+/// What a character should load and how it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterConfig {
+    pub model: String,
+    pub motion: Option<String>,
+    pub playing: bool,
+    pub looping: bool,
+    pub monitor: Option<String>,
+    /// Foot position in logical pixels from the monitor's top-left corner.
+    pub position: Option<[f32; 2]>,
+    /// 100 draws 1 m as 320 logical pixels.
+    pub size_percent: f32,
+}
+
+impl Default for CharacterConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            motion: None,
+            playing: true,
+            looping: true,
+            monitor: None,
+            position: None,
+            size_percent: 100.,
+        }
+    }
+}
+
+impl CharacterConfig {
+    pub fn for_model(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvatarStatus {
+    Loading,
+    Ready,
+    Suspended,
+    Error,
+}
+
+/// The part of a character a click can land on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchRegion {
+    Head,
+    Body,
+}
+
+/// What the renderer reports about one character.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AvatarEvent {
+    State {
+        character: String,
+        status: AvatarStatus,
+        error: Option<String>,
+        expressions: Vec<String>,
+    },
+    Finished {
+        character: String,
+        /// The motion request that began this playback, when there was one.
+        request_id: Option<u64>,
+    },
+    Head {
+        character: String,
+        position: [i32; 2],
+    },
+}
+
+impl AvatarEvent {
+    pub fn character(&self) -> &str {
+        match self {
+            Self::State { character, .. }
+            | Self::Finished { character, .. }
+            | Self::Head { character, .. } => character,
+        }
+    }
+}
+
+/// One entry of the output a character frame produced.
+#[derive(Debug)]
+pub enum FrameOutput {
+    Ready,
+    Reply { id: u64, accepted: bool },
+    Event(AvatarEvent),
+}
+
+/// Preset motions that rest in place instead of gesturing.
+const RESTING_MOTIONS: &[&str] = &[
+    "idle-breath",
+    "idle-sway",
+    "idle-hands-behind",
+    "music-groove",
+    "perch-idle",
+    "perch-kick",
+];
+
+/// Whether a motion keeps the character resting rather than gesturing.
+pub fn is_resting_motion(path: &str) -> bool {
+    std::path::Path::new(path).file_stem().is_some_and(|stem| {
+        let stem = stem
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        RESTING_MOTIONS.contains(&stem.as_str()) || stem == "sleepy-nod"
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resting_motions_are_recognized_by_their_normalized_stem() {
+        assert!(is_resting_motion("vrma/Perch_Idle.vrma"));
+        assert!(is_resting_motion("sleepy-nod.vrma"));
+        assert!(!is_resting_motion("drag-held.vrma"));
+        assert!(!is_resting_motion("gesture.vrma"));
+    }
+
+    #[test]
+    fn a_placement_projects_world_space_onto_the_output() {
+        let output = Output {
+            key: 0,
+            name: "primary".into(),
+            origin: Vec2::new(0., 0.),
+            size: Vec2::new(1920., 1080.),
+            units_per_logical_pixel: 1.,
+            buffer_scale: 2.,
         };
-        input
-            .send_async(request)
-            .await
-            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
-        self.wake();
-        Ok(())
-    }
-
-    fn wake(&self) {
-        #[cfg(target_os = "linux")]
-        if !self.native_wake.notify() {
-            let _disconnected = self.wake.send(());
-        }
-        #[cfg(windows)]
-        let _notified = self.native_wake.notify();
-    }
-}
-
-impl Drop for CommandSender {
-    fn drop(&mut self) {
-        drop(self.input.take());
-        self.wake();
-    }
-}
-
-impl OverlayThread {
-    pub fn new(layout: PathBuf, frame: Arc<AvatarFrameState>) -> io::Result<Self> {
-        let (sender, scenes) = mpsc::channel::<Scene>();
-        thread::Builder::new()
-            .name("ene-overlay".into())
-            .spawn(move || {
-                #[cfg(any(windows, target_os = "linux"))]
-                let mut native_loop = None;
-                for scene in scenes {
-                    let finished = scene.finished.clone();
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        #[cfg(any(windows, target_os = "linux"))]
-                        let exit = scene.run(layout.clone(), frame.clone(), &mut native_loop);
-                        #[cfg(not(any(windows, target_os = "linux")))]
-                        let exit = scene.run(layout.clone(), frame.clone());
-                        exit
-                    }));
-                    report_exit(result);
-                    let _closed = finished.send(());
-                }
-            })?;
-        Ok(Self(sender))
-    }
-
-    pub fn start(&self) -> io::Result<(Overlay, Worker)> {
-        let (input, requests) = flume::bounded(64);
-        let (output, events) = flume::bounded(128);
-        let (finished, stopped) = flume::bounded(1);
-        #[cfg(target_os = "linux")]
-        let (wake, wake_rx) = exwlshellev::calloop::channel::channel();
-        #[cfg(any(windows, target_os = "linux"))]
-        let native_wake = Arc::new(NativeWake::default());
-        self.0
-            .send(Scene {
-                #[cfg(any(windows, target_os = "linux"))]
-                native_wake: native_wake.clone(),
-                requests,
-                output,
-                #[cfg(target_os = "linux")]
-                wake: wake_rx,
-                finished,
+        let config = CharacterConfig {
+            monitor: Some("primary".into()),
+            position: Some([100., 200.]),
+            ..CharacterConfig::for_model("avatar.vrm")
+        };
+        let placement = Placement::new(&config, std::slice::from_ref(&output), 0.5);
+        assert_eq!(
+            placement,
+            Some(Placement {
+                origin: Vec2::new(100., 200.),
+                scale: 320.,
+                depth: 0.5,
             })
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        Ok((
-            Overlay {
-                commands: CommandSender {
-                    input: Some(input),
-                    #[cfg(any(windows, target_os = "linux"))]
-                    native_wake,
-                    #[cfg(target_os = "linux")]
-                    wake,
-                },
-                events,
-            },
-            Worker(stopped),
-        ))
-    }
-}
-
-fn report_exit(result: std::thread::Result<anyhow::Result<()>>) {
-    let reason = match result {
-        Ok(Ok(())) => return,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "avatar overlay scene panicked".into(),
-    };
-    tracing::warn!(%reason, "avatar overlay unavailable");
-}
-
-impl Scene {
-    fn run(
-        self,
-        layout: PathBuf,
-        frame: Arc<AvatarFrameState>,
-        #[cfg(any(windows, target_os = "linux"))] native_loop: &mut Option<
-            winit::event_loop::EventLoop<()>,
-        >,
-    ) -> anyhow::Result<()> {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let scene = control::Control::new(
-                self.requests,
-                self.output,
-                frame,
-                desktop::Layout::open(layout),
-            )?;
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(shell) = ene_overlay_shell::wayland::open()? {
-                    return platform::wayland::run(scene, shell, self.wake);
-                }
-                drop(self.wake);
-            }
-            platform::native::run(scene, native_loop, &self.native_wake)
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            drop((self, layout, frame));
-            anyhow::bail!("avatar overlay is unavailable on this platform")
-        }
-    }
-}
-
-impl std::fmt::Debug for CommandSender {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CommandSender").finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for Overlay {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Overlay").finish_non_exhaustive()
-    }
-}
-
-#[cfg(any(windows, target_os = "linux", test))]
-mod asset;
-#[cfg(any(windows, target_os = "linux", test))]
-mod character;
-#[cfg(any(windows, target_os = "linux", test))]
-mod control;
-#[cfg(any(windows, target_os = "linux", test))]
-mod desktop;
-#[cfg(any(windows, target_os = "linux", test))]
-mod gpu;
-mod platform;
-
-#[cfg(any(windows, target_os = "linux"))]
-#[derive(Default)]
-pub(crate) struct NativeWake(std::sync::OnceLock<winit::event_loop::EventLoopProxy<()>>);
-
-#[cfg(any(windows, target_os = "linux"))]
-impl NativeWake {
-    fn notify(&self) -> bool {
-        self.0
-            .get()
-            .is_some_and(|proxy| proxy.send_event(()).is_ok())
-    }
-
-    fn set(&self, proxy: winit::event_loop::EventLoopProxy<()>) {
-        let _already_set = self.0.set(proxy);
+        );
+        // The mesh is y-up and the desktop is y-down.
+        assert_eq!(
+            placement.map(|placement| placement.project(Vec3::new(1., 1., 0.))),
+            Some(Vec2::new(420., -120.))
+        );
+        assert_eq!(output.buffer_size(), Some([3840, 2160]));
     }
 }

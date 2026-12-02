@@ -1,8 +1,10 @@
 //! Device capabilities derived from the installed motions and loaded avatars.
 
-use crate::renderer::{Status, normalize_path};
+use crate::overlay::{
+    core::{avatar::Command, behavior::preset_loops},
+    renderer::{Status, motion_path},
+};
 use anyhow::{Context as _, Result, ensure};
-use ene_client_core::avatar::Command;
 use ene_rpc as w;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
@@ -10,14 +12,27 @@ use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
 const YAW: RangeInclusive<f64> = -90.0..=90.0;
 const PITCH: RangeInclusive<f64> = -60.0..=60.0;
 const PERCH_POSTURES: &[&str] = &["sit_idle", "sit_swing_legs", "idle"];
+/// The host advertises a capability only while its schema stays under this size.
+const SCHEMA_LIMIT: usize = 8_000;
+/// The most presets one capability may name.
+const PRESET_LIMIT: usize = 128;
+
+/// Builds one capability from the JSON schema object it advertises.
+fn capability(name: &str, description: &str, schema: &Value) -> w::Capability {
+    w::Capability {
+        name: name.into(),
+        description: description.into(),
+        schema_json: schema.to_string(),
+        ..Default::default()
+    }
+}
 
 /// The gaze capability, declared only when a renderer can honour it.
 fn look_at_capability() -> w::Capability {
-    w::Capability {
-        name: "body.look_at".into(),
-        description: "Direct the avatar's eye gaze using yaw/pitch degrees, or reset to neutral."
-            .into(),
-        schema_json: serde_json::json!({
+    capability(
+        "body.look_at",
+        "Direct the avatar's eye gaze using yaw/pitch degrees, or reset to neutral.",
+        &json!({
             "type": "object",
             "properties": {
                 "yaw_deg": {
@@ -38,10 +53,8 @@ fn look_at_capability() -> w::Capability {
                 {"required": ["reset"], "properties": {"reset": {"const": true}}},
             ],
             "additionalProperties": false,
-        })
-        .to_string(),
-        ..Default::default()
-    }
+        }),
+    )
 }
 
 /// The perch capability: a logical screen position with an optional posture.
@@ -53,12 +66,11 @@ fn perch_capability(assets: &Path) -> w::Capability {
         .map(Some)
         .chain([None])
         .collect();
-    w::Capability {
-        name: "body.perch".into(),
-        description: "Move the avatar to logical screen coordinates (e.g. a window edge) and \
-                      optionally sit."
-            .into(),
-        schema_json: serde_json::json!({
+    capability(
+        "body.perch",
+        "Move the avatar to logical screen coordinates (e.g. a window edge) and \
+         optionally sit.",
+        &json!({
             "type": "object",
             "properties": {
                 "x": {"type": "number", "description": "Logical X coordinate on the monitor."},
@@ -73,10 +85,8 @@ fn perch_capability(assets: &Path) -> w::Capability {
             },
             "required": ["x", "y"],
             "additionalProperties": false,
-        })
-        .to_string(),
-        ..Default::default()
-    }
+        }),
+    )
 }
 
 /// Resolves a preset to its asset and default loop setting.
@@ -111,9 +121,8 @@ fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
         "invalid motion name"
     );
-    let path = normalize_path(&assets.join("vrma").join(format!("{file}.vrma")))
-        .context("motion asset not found")?;
-    Ok((path, ene_client_core::behavior::preset_loops(file)))
+    let path = motion_path(assets, &format!("{file}.vrma")).context("motion asset not found")?;
+    Ok((path, preset_loops(file)))
 }
 
 /// Resolves built-in operations completely before the renderer receives a command.
@@ -267,12 +276,12 @@ fn expressions(status: &Status) -> Vec<String> {
         .schema_json
         .len();
     for name in available.into_iter().filter(|name| !LEGACY.contains(name)) {
-        if supported.len() == 128 {
+        if supported.len() == PRESET_LIMIT {
             break;
         }
         // One separator follows the existing entries, including `neutral`.
         let size = json!(name).to_string().len() + 1;
-        if schema_size + size <= 8_000 {
+        if schema_size + size <= SCHEMA_LIMIT {
             schema_size += size;
             supported.push(name.to_owned());
         }
@@ -281,20 +290,17 @@ fn expressions(status: &Status) -> Vec<String> {
     supported
 }
 
+/// Builds a capability that takes one named preset.
 fn preset(name: &str, description: &str, presets: Vec<String>) -> w::Capability {
     let schema = json!({
         "type":"object",
-        "properties":{"name":{"type":"string","enum":presets}},
+        "properties":{"name":{"type":"string","enum":presets.clone()}},
         "required":["name"],
         "additionalProperties":false
     });
-    w::Capability {
-        name: name.into(),
-        description: description.into(),
-        schema_json: schema.to_string(),
-        presets,
-        ..Default::default()
-    }
+    let mut capability = capability(name, description, &schema);
+    capability.presets = presets;
+    capability
 }
 
 #[cfg(test)]
@@ -302,13 +308,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_geometry_capabilities_use_object_schemas() {
-        for capability in [look_at_capability(), perch_capability(Path::new(""))] {
-            let schema: serde_json::Value =
-                serde_json::from_str(&capability.schema_json).expect("schema JSON");
+    fn every_advertised_schema_is_a_valid_object_schema() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let motions = root.path().join("vrma");
+        std::fs::create_dir(&motions)?;
+        std::fs::write(motions.join("idle-breath.vrma"), [])?;
+        std::fs::write(motions.join("perch-idle.vrma"), [])?;
+        let mut status = Status::default();
+        status
+            .expressions
+            .insert("ene".into(), vec!["happy".into()]);
+        let capabilities = capabilities(root.path(), &status);
+        assert!(
+            capabilities
+                .iter()
+                .any(|capability| capability.name == "body.motion")
+        );
+        for capability in capabilities {
+            let schema: Value =
+                serde_json::from_str(&capability.schema_json).context("schema JSON")?;
             assert_eq!(schema["type"], "object", "{}", capability.name);
             assert_eq!(schema["additionalProperties"], false, "{}", capability.name);
+            jsonschema::validator_for(&schema).expect("valid schema");
         }
+        Ok(())
     }
 
     #[test]

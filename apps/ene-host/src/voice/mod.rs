@@ -5,13 +5,16 @@
 //! resamples to 16 kHz before a WAV reaches the transcription engine.
 
 pub(crate) mod options;
-mod pcm;
 mod speech;
 mod synthesis;
 mod transcription;
+pub(crate) mod voicevox;
 
-pub(crate) use ene_rpc::pcm::WIRE_RATE;
-pub(crate) use pcm::{TRANSCRIPTION_RATE, resample_pcm16_mono};
+pub(crate) use ene_rpc::pcm::{WIRE_RATE, resample_pcm16_mono};
+
+/// The rate transcription engines expect, which the desktop capture path also
+/// uses for voice-activity detection.
+pub(crate) const TRANSCRIPTION_RATE: u32 = ene_rpc::pcm::VOICE_RATE;
 use speech::{Utterance, speak_sentences};
 pub(crate) use synthesis::synthesize;
 pub(crate) use transcription::transcribe;
@@ -133,15 +136,16 @@ fn speech_settings(
 }
 
 pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
-    if let Some(previous) = actor.speech.remove(companion) {
+    if let Some(previous) = actor.speech.speaking.remove(companion) {
         previous.cancel();
     }
     if actor
-        .speech_floor
+        .speech
+        .floor
         .as_ref()
         .is_some_and(|(floor, _)| floor == companion)
     {
-        actor.speech_floor = None;
+        actor.speech.floor = None;
     }
     if let Some(active) = actor.activations.get(companion) {
         let _no_receivers = actor.audio.send(AudioPacket {
@@ -160,14 +164,15 @@ pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
 /// utterance as finished so clients can leave their speaking state.
 pub(crate) fn finish_speech(actor: &mut Actor, companion: &str, utterance_id: &str) {
     if actor
-        .speech_floor
+        .speech
+        .floor
         .as_ref()
         .is_none_or(|(floor, utterance)| floor != companion || utterance != utterance_id)
     {
         return;
     }
-    actor.speech_floor = None;
-    actor.speech.remove(companion);
+    actor.speech.floor = None;
+    actor.speech.speaking.remove(companion);
     actor.emit(Payload::SpeechCompleted(Box::new(w::SpeechCompleted {
         companion_id: companion.into(),
         utterance_id: utterance_id.into(),
@@ -198,16 +203,19 @@ pub(crate) async fn speech_queue(
     let (voice, tuning) = speech_settings(character, &companion.voice_override);
     // A companion only speaks while it holds the global floor, so taking it
     // from the previous speaker also stops that companion's playback.
-    if let Some((other, _)) = actor.speech_floor.clone()
+    if let Some((other, _)) = actor.speech.floor.clone()
         && other != companion_id
     {
         stop_speech(actor, &other);
     }
     stop_speech(actor, companion_id);
     let cancel = actor.host.shutdown.child_token();
-    actor.speech.insert(companion_id.into(), cancel.clone());
+    actor
+        .speech
+        .speaking
+        .insert(companion_id.into(), cancel.clone());
     let utterance_id = id();
-    actor.speech_floor = Some((companion_id.to_owned(), utterance_id.clone()));
+    actor.speech.floor = Some((companion_id.to_owned(), utterance_id.clone()));
     let (out, queue) = tokio::sync::mpsc::channel::<String>(8);
     let utterance = Utterance {
         host: actor.host.clone(),
@@ -269,6 +277,9 @@ pub(crate) struct AudioCapture {
     pub request_key: String,
     pub diagnostic: bool,
     /// Interim passes answer text without taking the turn; the commit is final.
+    /// An interim pass does no final-only work, and the resampling and encoding
+    /// it shares with the commit both run off the async runtime, so a pass while
+    /// the speaker is still talking never holds a worker.
     pub finalize: bool,
 }
 

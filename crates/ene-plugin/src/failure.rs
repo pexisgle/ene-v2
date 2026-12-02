@@ -17,6 +17,15 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+impl From<serde_json::Error> for Failure {
+    fn from(error: serde_json::Error) -> Self {
+        Self {
+            code: "invalid_json".into(),
+            message: error.to_string(),
+        }
+    }
+}
+
 impl Failure {
     /// Creates a failure whose message is the code, for a code that speaks for itself.
     pub fn new(code: &str) -> Self {

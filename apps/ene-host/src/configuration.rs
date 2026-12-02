@@ -163,7 +163,7 @@ impl Actor {
                 check_endpoint(&value.endpoint)?;
             }
             Some(w::ProviderKind::Native) => {
-                if value.adapter == ene_domain::agent_platform::ADAPTER {
+                if value.adapter == ene_core::agent_platform::ADAPTER {
                     crate::model::agent_platform::publisher(&value)?;
                 } else {
                     crate::model::native_provider(&value.adapter)?;

@@ -9,7 +9,6 @@ use ene_core::policy::{Action, Effect, Target};
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
 
 async fn start(path: &std::path::Path) -> Result<(Host, tokio::task::JoinHandle<()>)> {
-    std::fs::create_dir_all(path.join("conversations"))?;
     Actor::start(path.to_owned()).await
 }
 
@@ -18,7 +17,7 @@ pub(crate) fn body_operation_stream(
 ) -> Result<tokio::sync::broadcast::Receiver<w::DeviceOperation>> {
     let id = "desktop".to_owned();
     actor.devices.insert(
-        ene_domain::ClientId::try_from(id.clone())?,
+        ene_core::id::ClientId::try_from(id.clone())?,
         w::Device {
             id: id.clone(),
             capabilities: vec![w::Capability {
@@ -30,7 +29,7 @@ pub(crate) fn body_operation_stream(
         },
     );
     actor.activations.insert(
-        ene_domain::CompanionId::try_from("ene".to_owned())?,
+        ene_core::id::CompanionId::try_from("ene".to_owned())?,
         w::Activation {
             companion_id: "ene".into(),
             device_id: id.clone(),
@@ -507,7 +506,7 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
     host.call(|actor| Box::pin(async {
         let generation = seed_dialogue_activation(actor).await?;
         let cancel = actor.host.shutdown.child_token();
-        actor.turns.insert("ene".into(), crate::actor::Turn {
+        actor.conversations.turns.insert("ene".into(), crate::actor::Turn {
             id: "dialogue".into(),
             cancel: cancel.clone(),
             partial_text: String::new(),
@@ -533,7 +532,7 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
             ..Default::default()
         }).await?;
         assert!(cancel.is_cancelled());
-        assert!(actor.approvals.is_empty());
+        assert!(actor.approvals.pending.is_empty());
         assert!(matches!(
             pending.expect("approval receiver").try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
@@ -778,7 +777,19 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
     assert!(actual.contains("[Current context]"));
     assert!(actual.contains("foreground fixture only"));
     assert!(actual.contains("fixture interpretation"));
-    let journal = std::fs::read_to_string(root.path().join("conversations/ene.jsonl"))?;
+    let journal = host
+        .call(|actor| {
+            let db = actor.db.clone();
+            Box::pin(async move {
+                let texts: Vec<String> = sqlx::query_scalar(
+                    "SELECT text FROM conversation_messages WHERE companion_id = 'ene'",
+                )
+                .fetch_all(&db)
+                .await?;
+                Ok(texts.join("\n"))
+            })
+        })
+        .await?;
     assert!(!journal.contains("pinned memory for this prompt only"));
     assert!(!journal.contains("[Current context]"));
     assert!(!journal.contains("foreground fixture only"));

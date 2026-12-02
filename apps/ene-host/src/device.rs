@@ -9,8 +9,8 @@ use crate::{
     store,
 };
 use anyhow::{Context, Result};
+use ene_core::id::{ClientId, CompanionId};
 use ene_core::policy::{Action, Target};
-use ene_domain::{ClientId, CompanionId};
 use ene_rpc::{self as w, event::Payload};
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -43,6 +43,15 @@ pub(crate) fn subscribe_operations(
     broadcast::Receiver<w::DeviceOperation>,
 )> {
     require_device(actor, &device, generation)?;
+    // An interactive operation is claimed and answered on the subscription that
+    // received it, so after a reconnect the unclaimed one is unreachable. It
+    // would keep blocking every later screen operation until its deadline, so it
+    // is dropped here together with the reply the waiting run holds.
+    actor.device_ops.retain(|_, dispatch| {
+        dispatch.claimed
+            || dispatch.operation.capability != "desktop.input"
+            || dispatch.operation.device_id != device
+    });
     let pending = actor
         .device_ops
         .values()
@@ -51,7 +60,7 @@ pub(crate) fn subscribe_operations(
             operation.device_id == device
                 && (generation == 0 || operation.generation == generation)
                 && operation.capability != "desktop.input"
-                && dispatch.authorization_revision == actor.authorization_revision
+                && dispatch.authorization_revision == actor.approvals.revision
                 && !dispatch.claimed
                 && !dispatch.cancel.is_cancelled()
                 && dispatch.deadline > Instant::now()
@@ -161,7 +170,7 @@ pub(crate) async fn activate(
         actor
             .device_ops
             .retain(|_, pending| pending.operation.companion_id != *companion);
-        actor.approvals.retain(|_, pending| {
+        actor.approvals.pending.retain(|_, pending| {
             pending.card.companion_id != *companion || pending.card.device_id.is_empty()
         });
         actor.observations.remove(companion);
@@ -325,7 +334,7 @@ pub(crate) fn claim_device(
         return Err(denied("operation belongs to a different activation"));
     }
     if dispatch.claimed
-        || dispatch.authorization_revision != actor.authorization_revision
+        || dispatch.authorization_revision != actor.approvals.revision
         || dispatch.deadline <= Instant::now()
         || dispatch.reply.is_closed()
         || dispatch.cancel.is_cancelled()
@@ -402,11 +411,29 @@ pub(crate) fn expire_dispatches(actor: &mut Actor) {
     actor
         .device_frames
         .retain(|_, frame| frame.expires > Instant::now());
+    let operations = &actor.operations;
+    // A claimed operation is answered through its own RPC, so it outlives the
+    // subscription. An unclaimed one has no receiver left to deliver to.
+    let deliverable = |operation: &w::DeviceOperation| {
+        [
+            (operation.device_id.clone(), operation.generation),
+            (operation.device_id.clone(), 0),
+        ]
+        .iter()
+        .any(|key| {
+            operations
+                .get(key)
+                .is_some_and(|sender| sender.receiver_count() != 0)
+        })
+    };
     actor.device_ops.retain(|_, dispatch| {
         dispatch.deadline > Instant::now()
-            && (dispatch.claimed || dispatch.authorization_revision == actor.authorization_revision)
+            && (dispatch.claimed || dispatch.authorization_revision == actor.approvals.revision)
             && !dispatch.reply.is_closed()
             && !dispatch.cancel.is_cancelled()
+            && (dispatch.claimed
+                || dispatch.operation.capability != "desktop.input"
+                || deliverable(&dispatch.operation))
     });
 }
 
@@ -498,7 +525,6 @@ mod tests {
     #[tokio::test]
     async fn a_work_read_dispatch_waits_for_the_reconnecting_device() -> Result<()> {
         let root = tempfile::tempdir()?;
-        std::fs::create_dir_all(root.path().join("conversations"))?;
         let (host, running) = Actor::start(root.path().to_owned()).await?;
         let (generation, operation, action) = host
             .call(|actor| {

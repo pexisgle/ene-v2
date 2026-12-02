@@ -101,6 +101,12 @@ fn has_texture(slot: u32) -> bool {
     return (material.flags.x & (1u << slot)) != 0u;
 }
 
+/// Guards `normalize` against degenerate input, which would otherwise produce
+/// NaNs that poison every downstream light calculation.
+fn safe_normalize(value: vec3f) -> vec3f {
+    return value * inverseSqrt(max(dot(value, value), 1e-16));
+}
+
 fn uv_at(uv: vec4f, slot: u32) -> vec2f {
     let input = select(uv.xy, uv.zw, (material.flags.y & (1u << slot)) != 0u);
     let matrix = material.uv[slot];
@@ -108,7 +114,12 @@ fn uv_at(uv: vec4f, slot: u32) -> vec2f {
 }
 
 fn animated(uv: vec4f) -> vec4f {
-    let mask = select(1.0, textureSampleLevel(mask_tex, mask_sampler, uv_at(uv, 5u), 0.0).b, has_texture(5u));
+    // The material flags live in a uniform, so this branch is uniform across the
+    // draw and the sample only happens for materials that own the mask.
+    var mask = 1.0;
+    if has_texture(5u) {
+        mask = textureSampleLevel(mask_tex, mask_sampler, uv_at(uv, 5u), 0.0).b;
+    }
     let t = mask * view.time;
     let angle = t * material.scroll.z;
     let c = cos(angle);
@@ -137,7 +148,7 @@ fn transformed(vertex: Vertex, outline: bool) -> Fragment {
         let normals = mat3x3f(joint.normal_x.xyz, joint.normal_y.xyz, joint.normal_z.xyz);
         direction += normals * normal * vertex.weights[i];
     }
-    let n = normalize(direction);
+    let n = safe_normalize(direction);
     let uv = vec4f(vertex.uv0, vertex.uv1);
     var xy = position.xy * avatar.scale;
     if outline {
@@ -150,7 +161,14 @@ fn transformed(vertex: Vertex, outline: bool) -> Fragment {
     }
     let local = vec2f(xy.x, -xy.y) + avatar.origin;
     let clip = (local / view.size * 2.0 - 1.0) * vec2f(1.0, -1.0);
-    let depth = (view.front + 50000.0 - avatar.depth - position.z * avatar.scale) / (view.front + 100000.0);
+    // Placements are stacked in thousand-unit slots, so the front-most depth
+    // gives the number of avatars on screen. Every avatar owns one band of the
+    // depth range and only its own geometry varies inside that band, which keeps
+    // stacked avatars from interleaving however many are shown.
+    let band = 1.0 / (max(view.front, 0.0) + 1.0);
+    let slot = max(view.front - avatar.depth, 0.0);
+    let within = clamp(0.5 - position.z * 2.0, 0.0, 1.0);
+    let depth = (slot + within) * band;
     return Fragment(vec4f(clip, depth, 1.0), n, uv, vertex.color, position);
 }
 
@@ -158,19 +176,30 @@ fn transformed(vertex: Vertex, outline: bool) -> Fragment {
 @vertex fn vertex_outline(input: Vertex) -> Fragment { return transformed(input, true); }
 
 fn normal_at(input: Fragment, front: bool, uv: vec4f) -> vec3f {
-    let normal = normalize(input.normal) * select(-1.0, 1.0, front);
+    let normal = safe_normalize(input.normal) * select(-1.0, 1.0, front);
+    if !has_texture(9u) {
+        return normal;
+    }
     let coordinates = uv_at(uv, 9u);
+    // wgpu measures `dpdy` downwards in the framebuffer while the model space is
+    // y-up, so both screen derivatives are flipped before building the
+    // cotangent frame; otherwise the tangent and bitangent point backwards.
     let dx = dpdx(input.world);
-    let dy = dpdy(input.world);
-    let u = dpdx(coordinates);
-    let v = dpdy(coordinates);
-    let t = cross(dy, normal) * u.x + cross(normal, dx) * v.x;
-    let b = cross(dy, normal) * u.y + cross(normal, dx) * v.y;
-    let length_squared = max(dot(t,t), dot(b,b));
-    let inv = inverseSqrt(max(length_squared, 1e-16));
+    let dy = -dpdy(input.world);
+    let du = dpdx(coordinates);
+    let dv = -dpdy(coordinates);
+    let dy_perp = cross(dy, normal);
+    let dx_perp = cross(normal, dx);
+    let t = dy_perp * du.x + dx_perp * dv.x;
+    let b = dy_perp * du.y + dx_perp * dv.y;
+    let length_squared = max(dot(t, t), dot(b, b));
+    if length_squared <= 1e-16 {
+        return normal;
+    }
+    let inv = inverseSqrt(length_squared);
     let mapped = textureSample(normal_tex, normal_sampler, coordinates).xyz * 2.0 - 1.0;
-    let adjusted = mat3x3f(t * inv, b * inv, normal) * (mapped * vec3f(material.pbr.zz, 1.0));
-    return select(normal, normalize(adjusted), has_texture(9u) && length_squared > 1e-16);
+    let scale = vec3f(material.pbr.z, material.pbr.z, 1.0);
+    return safe_normalize(mat3x3f(t * inv, b * inv, normal) * (mapped * scale));
 }
 
 const light = vec3f(-0.29552, 0.37203, 0.87992);
@@ -178,15 +207,26 @@ const ambient = 0.2;
 const direct = 0.8;
 
 fn toon(normal: vec3f, base: vec3f, uv: vec4f, occlusion: f32) -> vec3f {
-    let shade = material.shade.rgb * textureSample(shade_tex, shade_sampler, uv_at(uv, 1u)).rgb;
-    let shift = material.shading.x + select(0.0, textureSample(shift_tex, shift_sampler, uv_at(uv, 2u)).r * material.scroll.w, has_texture(2u));
+    var shade = material.shade.rgb;
+    if has_texture(1u) {
+        shade *= textureSample(shade_tex, shade_sampler, uv_at(uv, 1u)).rgb;
+    }
+    var shift = material.shading.x;
+    if has_texture(2u) {
+        shift += textureSample(shift_tex, shift_sampler, uv_at(uv, 2u)).r * material.scroll.w;
+    }
     let feather = max(1.0 - material.shading.y, 0.00001);
     let ramp = saturate((dot(normal, light) + shift + feather) / (2.0 * feather));
     let fresnel = pow(saturate(1.0 - normal.z + material.shading.w), max(material.shading.z, 0.0001));
-    let matcap_uv = normal.xy * vec2f(0.495, -0.495) + 0.5;
-    let cap = textureSample(matcap_tex, matcap_sampler, matcap_uv).rgb * material.matcap.rgb;
-    let rim = (fresnel * material.rim.rgb + select(vec3f(0.0), cap, has_texture(4u))) *
-        textureSample(rim_tex, rim_sampler, uv_at(uv, 3u)).rgb;
+    var cap = vec3f(0.0);
+    if has_texture(4u) {
+        let matcap_uv = normal.xy * vec2f(0.495, -0.495) + 0.5;
+        cap = textureSample(matcap_tex, matcap_sampler, matcap_uv).rgb * material.matcap.rgb;
+    }
+    var rim = fresnel * material.rim.rgb + cap;
+    if has_texture(3u) {
+        rim *= textureSample(rim_tex, rim_sampler, uv_at(uv, 3u)).rgb;
+    }
     return mix(shade, base, ramp) * direct + base * ambient * occlusion +
         rim * mix(1.0, direct * ramp + ambient, material.details.x);
 }
@@ -217,19 +257,33 @@ fn srgb(color: vec3f) -> vec3f {
 
 fn shade(input: Fragment, front: bool, outline: bool) -> vec4f {
     let uv = animated(input.uv);
-    let albedo = material.base * input.color * textureSample(base_tex, base_sampler, uv_at(uv, 0u));
+    let toon_material = (material.flags.z & 1u) != 0u;
+    let unlit = (material.flags.z & 2u) != 0u;
+    var albedo = material.base * textureSample(base_tex, base_sampler, uv_at(uv, 0u));
+    // MToon defines its base color as factor * texture and ignores COLOR_0; only
+    // the glTF core materials, which require it, multiply the vertex color in.
+    if !toon_material {
+        albedo *= input.color;
+    }
     let alpha_mode = material.flags.w;
     let alpha = select(1.0, saturate(albedo.a), alpha_mode == 2u);
     let normal = normal_at(input, front || outline, uv);
-    let occlusion = mix(1.0, textureSample(occlusion_tex, occlusion_sampler, uv_at(uv, 10u)).r, material.pbr.w);
+    var occlusion = 1.0;
+    if has_texture(10u) {
+        occlusion = mix(1.0, textureSample(occlusion_tex, occlusion_sampler, uv_at(uv, 10u)).r, material.pbr.w);
+    }
     var color = albedo.rgb;
-    if (material.flags.z & 1u) != 0u {
+    if toon_material {
         color = toon(normal, albedo.rgb, uv, occlusion);
-    } else if (material.flags.z & 2u) == 0u {
+    } else if !unlit {
         color = standard(normal, albedo.rgb, uv, occlusion);
     }
-    if (material.flags.z & 1u) != 0u || (material.flags.z & 2u) == 0u {
-        color += material.emission.rgb * textureSample(emission_tex, emission_sampler, uv_at(uv, 7u)).rgb;
+    if toon_material || !unlit {
+        var emission = material.emission.rgb;
+        if has_texture(7u) {
+            emission *= textureSample(emission_tex, emission_sampler, uv_at(uv, 7u)).rgb;
+        }
+        color += emission;
     }
     if outline {
         color = material.outline.rgb * mix(vec3f(1.0), color, material.details.z);

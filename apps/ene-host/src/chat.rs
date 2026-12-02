@@ -115,7 +115,7 @@ impl Actor {
         };
         store::acknowledge(&mut db, key, &hash, &response).await?;
         drop(db);
-        self.groups.insert(group.clone(), None);
+        self.conversations.groups.insert(group.clone(), None);
         for companion in companions {
             if Self::validate_input(&text).is_err() {
                 continue;
@@ -139,7 +139,7 @@ impl Actor {
         if !dialogue.grouped {
             return true;
         }
-        let Some(winner) = self.groups.get_mut(&dialogue.turn) else {
+        let Some(winner) = self.conversations.groups.get_mut(&dialogue.turn) else {
             return false;
         };
         if let Some(owner) = winner {
@@ -147,6 +147,7 @@ impl Actor {
         }
         *winner = Some(dialogue.companion.clone());
         let others: Vec<_> = self
+            .conversations
             .turns
             .iter()
             .filter(|(companion, turn)| {
@@ -161,9 +162,7 @@ impl Actor {
     }
 
     fn clean_group(&mut self, turn: &str) {
-        if !self.turns.values().any(|active| active.id == turn) {
-            self.groups.remove(turn);
-        }
+        self.conversations.clean_group(turn);
     }
 
     pub(crate) async fn schedule_event(
@@ -193,15 +192,12 @@ impl Actor {
 
     pub(crate) async fn cancel_turn(&mut self, companion: &str) {
         crate::character::reactions::cancel_character_event(self, companion);
-        if let Some(turn) = self.turns.remove(companion) {
+        if let Some(turn) = self.conversations.turns.remove(companion) {
             turn.cancel.cancel();
             self.clean_group(&turn.id);
-            let pending = self.approvals.len();
-            self.approvals.retain(|_, approval| {
-                approval.card.companion_id != companion || approval.card.run_id != turn.id
-            });
+            let revoked = self.approvals.revoke(companion, &turn.id);
             self.turn_state(companion.to_owned(), turn.id, w::Outcome::Stopped);
-            if self.approvals.len() != pending && self.announce_snapshot().await.is_err() {
+            if revoked != 0 && self.announce_snapshot().await.is_err() {
                 tracing::warn!("could not publish the updated approval list");
             }
         }
@@ -217,7 +213,7 @@ impl Actor {
     }
 
     pub(crate) fn emit_delta(&mut self, delta: w::TextDelta) {
-        let Some(turn) = self.turns.get_mut(&delta.companion_id) else {
+        let Some(turn) = self.conversations.turns.get_mut(&delta.companion_id) else {
             return;
         };
         if turn.id != delta.turn_id {
@@ -232,7 +228,8 @@ impl Actor {
     }
 
     pub(crate) fn active_turns(&self) -> Vec<w::ActiveTurn> {
-        self.turns
+        self.conversations
+            .turns
             .iter()
             .filter(|(_, turn)| !turn.cancel.is_cancelled())
             .map(|(companion_id, turn)| w::ActiveTurn {
@@ -287,7 +284,7 @@ impl Actor {
         companion_id: &str,
         usage: crate::model::TurnUsage,
     ) -> Result<()> {
-        if self.reflecting.contains_key(companion_id)
+        if self.conversations.reflecting.contains_key(companion_id)
             || usage.tokens < usage.budget.saturating_mul(2) / 3
         {
             return Ok(());
@@ -346,7 +343,9 @@ impl Actor {
         let models = self.models.clone();
         let host = self.host.clone();
         let companion = companion_id.to_owned();
-        self.reflecting.insert(companion.clone(), through);
+        self.conversations
+            .reflecting
+            .insert(companion.clone(), through);
         self.jobs.spawn(async move {
             let result = tokio::select! {
                 () = host.shutdown.cancelled() => return,
@@ -355,7 +354,7 @@ impl Actor {
             let _closed = host
                 .call(move |actor| {
                     Box::pin(async move {
-                        if actor.reflecting.remove(&companion) == Some(through)
+                        if actor.conversations.reflecting.remove(&companion) == Some(through)
                             && let Ok(reflection) = result
                         {
                             crate::memory::commit_reflection(actor, &companion,

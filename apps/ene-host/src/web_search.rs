@@ -236,7 +236,7 @@ fn parse_hits(adapter: Adapter, provider: &str, data: &Value, limit: u8) -> Valu
     };
     let hits: Vec<_> = items.into_iter().flatten().filter_map(|hit| {
         let url = url::Url::parse(hit["url"].as_str()?).ok()?;
-        if !ene_domain::safe_http_url(&url) || url.as_str().len() > 2048 {
+        if !ene_core::net::safe_http_url(&url) || url.as_str().len() > 2048 {
             return None;
         }
         let title = hit["title"].as_str().filter(|value| !value.trim().is_empty()).unwrap_or(url.as_str());

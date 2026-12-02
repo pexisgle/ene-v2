@@ -1,17 +1,21 @@
-//! Microphone capture: mixing down, wire-rate conversion and VAD framing.
+//! Microphone capture: the real-time callback, its worker and VAD framing.
 
-use super::pcm::StreamingResampler;
 use super::vad::VoiceGate;
-use super::{Amplitude, Meter, Segment, Signal, VoiceEvent};
+use super::{Amplitude, LIP_GAIN, Meter, Segment, Signal, VoiceEvent};
 use anyhow::{Context, Result};
 use cpal::{
     FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use ene_rpc::pcm::WIRE_RATE;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use ene_rpc::pcm::{StreamingResampler, WIRE_RATE};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -23,19 +27,28 @@ const BARGE_FACTOR: f32 = 1.8;
 const BARGE_RMS: f32 = 0.06;
 /// Keeps the reported meter in the 0..100 range.
 const LEVEL_SCALE: f32 = 100.0;
-/// The lip driver's gain, mirrored so far-end energy is compared on one scale.
-const LIP_GAIN: f32 = 5.0;
 /// A level move smaller than this is not worth a UI repaint.
 const LEVEL_STEP: u32 = 2;
+/// About a second of 48 kHz stereo audio the callback may queue for the worker.
+const RING_SAMPLES: usize = 1 << 17;
+/// How many interleaved samples the worker takes out of the ring at a time.
+const DRAIN_SAMPLES: usize = 8192;
+/// How long the worker idles while the callback has nothing queued.
+const IDLE: Duration = Duration::from_millis(2);
 
-/// The microphone, its control flags and the event channel to the network task.
+/// The microphone, its control flags and the worker that frames utterances.
+///
+/// The cpal callback only converts samples and pushes them into a lock-free
+/// ring buffer; mixing, rate conversion and the detector run on the worker.
 pub(crate) struct Capture {
-    _stream: cpal::Stream,
+    stream: Option<cpal::Stream>,
+    worker: Option<JoinHandle<()>>,
     pub held: Signal,
     pub automatic: Signal,
     pub diagnostic: Signal,
     pub muted: Signal,
     cancelled: Signal,
+    stopping: Signal,
     events: mpsc::UnboundedSender<VoiceEvent>,
 }
 
@@ -44,6 +57,16 @@ impl Drop for Capture {
         self.held.store(false, Ordering::Relaxed);
         self.automatic.store(false, Ordering::Relaxed);
         self.diagnostic.store(false, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.stopping.store(true, Ordering::Relaxed);
+        // The callback owns the ring's producer, so the stream stops first and
+        // the worker then drains what is left before it is joined.
+        drop(self.stream.take());
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            tracing::warn!("the microphone worker panicked");
+        }
         let _closed = self.events.send(VoiceEvent::State(Meter::default()));
     }
 }
@@ -56,7 +79,6 @@ impl Capture {
         let reporter = events.clone();
         let format = device.default_input_config()?;
         let config = format.config();
-        let gate = VoiceGate::new(false)?;
         let signals = Signals {
             held: Arc::new(AtomicBool::new(false)),
             automatic: Arc::new(AtomicBool::new(false)),
@@ -66,21 +88,36 @@ impl Capture {
             far,
             events,
         };
-        let stream = match format.sample_format() {
-            SampleFormat::F32 => input::<f32>(&device, &config, signals.clone(), gate),
-            SampleFormat::I16 => input::<i16>(&device, &config, signals.clone(), gate),
-            SampleFormat::U16 => input::<u16>(&device, &config, signals.clone(), gate),
-            _ => anyhow::bail!("the microphone format is unsupported"),
-        }?;
+        let stopping: Signal = Arc::new(AtomicBool::new(false));
+        let wire = Wire::new(
+            signals.clone(),
+            VoiceGate::new(false)?,
+            usize::from(config.channels).max(1),
+            config.sample_rate,
+            Arc::clone(&stopping),
+        )?;
+        let (producer, consumer) = RingBuffer::new(RING_SAMPLES);
+        let stream = build(
+            &device,
+            &config,
+            format.sample_format(),
+            producer,
+            signals.events.clone(),
+        )?;
+        let worker = thread::Builder::new()
+            .name("ene-capture".into())
+            .spawn(move || wire.run(consumer))?;
         stream.play()?;
         let _closed = reporter.send(VoiceEvent::Ready);
         Ok(Self {
-            _stream: stream,
+            stream: Some(stream),
+            worker: Some(worker),
             held: signals.held,
             automatic: signals.automatic,
             diagnostic: signals.diagnostic,
             muted: signals.muted,
             cancelled: signals.cancelled,
+            stopping,
             events: reporter,
         })
     }
@@ -102,53 +139,76 @@ struct Signals {
     events: mpsc::UnboundedSender<VoiceEvent>,
 }
 
-/// The per-buffer state the audio callback carries.
+/// The processing the worker runs over everything the callback queued.
 struct Wire {
     signals: Signals,
     gate: VoiceGate,
     filter: Option<StreamingResampler>,
+    channels: usize,
+    stopping: Signal,
     last: Meter,
-}
-
-fn input<T>(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    signals: Signals,
-    gate: VoiceGate,
-) -> Result<cpal::Stream>
-where
-    T: SizedSample,
-    f32: FromSample<T>,
-{
-    let channels = usize::from(config.channels).max(1);
-    let rate = config.sample_rate;
-    let filter = (rate != WIRE_RATE)
-        .then(|| StreamingResampler::new(rate, WIRE_RATE))
-        .transpose()?;
-    let errors = signals.events.clone();
-    let mut wire = Wire {
-        signals,
-        gate,
-        filter,
-        last: Meter::default(),
-    };
-    Ok(device.build_input_stream(
-        *config,
-        move |buffer: &[T], _| wire.push(buffer, channels),
-        move |error| {
-            tracing::warn!(%error, "the microphone stream failed");
-            let _closed = errors.send(VoiceEvent::Failed(error.to_string()));
-        },
-        None,
-    )?)
+    interleaved: Vec<f32>,
 }
 
 impl Wire {
-    fn push<T>(&mut self, buffer: &[T], channels: usize)
-    where
-        T: SizedSample,
-        f32: FromSample<T>,
-    {
+    fn new(
+        signals: Signals,
+        gate: VoiceGate,
+        channels: usize,
+        rate: u32,
+        stopping: Signal,
+    ) -> Result<Self> {
+        let filter = (rate != WIRE_RATE)
+            .then(|| StreamingResampler::new(rate, WIRE_RATE))
+            .transpose()?;
+        Ok(Self {
+            signals,
+            gate,
+            filter,
+            channels,
+            stopping,
+            last: Meter::default(),
+            interleaved: Vec::with_capacity(DRAIN_SAMPLES),
+        })
+    }
+
+    /// Drains the callback's ring buffer until the capture is dropped.
+    fn run(mut self, mut consumer: Consumer<f32>) {
+        loop {
+            let stopping = self.stopping.load(Ordering::Relaxed);
+            let mut drained = 0;
+            while drained < DRAIN_SAMPLES {
+                let Ok(sample) = consumer.pop() else { break };
+                self.interleaved.push(sample);
+                drained += 1;
+            }
+            if !self.interleaved.is_empty() {
+                self.frames();
+            }
+            if stopping {
+                break;
+            }
+            if drained == 0 {
+                thread::sleep(IDLE);
+            }
+        }
+    }
+
+    /// Processes whole channel frames, keeping a split frame for the next drain.
+    fn frames(&mut self) {
+        let whole = self.interleaved.len() / self.channels * self.channels;
+        if whole == 0 {
+            return;
+        }
+        let mut interleaved = std::mem::take(&mut self.interleaved);
+        self.push(&interleaved[..whole]);
+        let rest = interleaved.len() - whole;
+        interleaved.copy_within(whole.., 0);
+        interleaved.truncate(rest);
+        self.interleaved = interleaved;
+    }
+
+    fn push(&mut self, buffer: &[f32]) {
         let hold = self.signals.held.load(Ordering::Relaxed);
         let automatic = self.signals.automatic.load(Ordering::Relaxed);
         let diagnostic = self.signals.diagnostic.load(Ordering::Relaxed);
@@ -171,7 +231,7 @@ impl Wire {
             self.gate.discard();
             self.reset();
         } else {
-            level = self.listen(buffer, channels, hold, automatic, &mut segments);
+            level = self.listen(buffer, hold, automatic, &mut segments);
         }
         self.report(Meter {
             level,
@@ -186,20 +246,15 @@ impl Wire {
         }
     }
 
-    /// Converts one buffer and feeds the gate; returns the meter level.
-    fn listen<T>(
+    /// Converts one block and feeds the gate; returns the meter level.
+    fn listen(
         &mut self,
-        buffer: &[T],
-        channels: usize,
+        buffer: &[f32],
         hold: bool,
         automatic: bool,
         segments: &mut Vec<Segment>,
-    ) -> u32
-    where
-        T: SizedSample,
-        f32: FromSample<T>,
-    {
-        let mono = mixdown(buffer, channels);
+    ) -> u32 {
+        let mono = mixdown(buffer, self.channels);
         let rms = energy(&mono).sqrt();
         let far = self.far_rms();
         let barge = rms > BARGE_RMS.max(far * BARGE_FACTOR);
@@ -248,6 +303,58 @@ impl Wire {
     }
 }
 
+/// Starts a stream whose callback only converts samples and fills the ring.
+fn build(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    format: SampleFormat,
+    producer: Producer<f32>,
+    events: mpsc::UnboundedSender<VoiceEvent>,
+) -> Result<cpal::Stream> {
+    match format {
+        SampleFormat::F32 => input::<f32>(device, config, producer, events),
+        SampleFormat::I16 => input::<i16>(device, config, producer, events),
+        SampleFormat::I32 => input::<i32>(device, config, producer, events),
+        SampleFormat::F64 => input::<f64>(device, config, producer, events),
+        SampleFormat::U16 => input::<u16>(device, config, producer, events),
+        _ => anyhow::bail!("the microphone format is unsupported"),
+    }
+}
+
+fn input<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    mut producer: Producer<f32>,
+    events: mpsc::UnboundedSender<VoiceEvent>,
+) -> Result<cpal::Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = usize::from(config.channels).max(1);
+    Ok(device.build_input_stream(
+        *config,
+        move |buffer: &[T], _| {
+            for frame in buffer.chunks(channels) {
+                // A half-pushed frame would shift the channel alignment for good.
+                if producer.slots() < frame.len() {
+                    return;
+                }
+                for sample in frame {
+                    if producer.push((*sample).to_sample::<f32>()).is_err() {
+                        return;
+                    }
+                }
+            }
+        },
+        move |error| {
+            tracing::warn!(%error, "the microphone stream failed");
+            let _closed = events.send(VoiceEvent::Failed(error.to_string()));
+        },
+        None,
+    )?)
+}
+
 fn meter_changed(previous: Meter, next: Meter) -> bool {
     (Meter {
         level: previous.level,
@@ -256,17 +363,10 @@ fn meter_changed(previous: Meter, next: Meter) -> bool {
         || next.level.abs_diff(previous.level) >= LEVEL_STEP
 }
 
-fn mixdown<T>(buffer: &[T], channels: usize) -> Vec<f32>
-where
-    T: SizedSample,
-    f32: FromSample<T>,
-{
+fn mixdown(buffer: &[f32], channels: usize) -> Vec<f32> {
     let mut mono = Vec::with_capacity(buffer.len() / channels + 1);
     for frame in buffer.chunks(channels) {
-        let sum: f32 = frame
-            .iter()
-            .map(|sample| (*sample).to_sample::<f32>())
-            .sum();
+        let sum: f32 = frame.iter().sum();
         let value = sum / frame.len().max(1) as f32;
         mono.push(if value.is_finite() { value } else { 0. });
     }
@@ -320,5 +420,33 @@ mod tests {
         assert_eq!(meter(0.1), 10);
         assert_eq!(meter(1.0), 100);
         assert_eq!(meter(4.0), 100);
+    }
+
+    #[test]
+    fn the_worker_keeps_a_split_channel_frame_for_the_next_drain() {
+        let (events, _reported) = mpsc::unbounded_channel();
+        let signals = Signals {
+            held: Arc::new(AtomicBool::new(false)),
+            automatic: Arc::new(AtomicBool::new(false)),
+            diagnostic: Arc::new(AtomicBool::new(false)),
+            muted: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            far: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            events,
+        };
+        let mut wire = Wire::new(
+            signals,
+            VoiceGate::new(false).unwrap(),
+            2,
+            WIRE_RATE,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        wire.interleaved.extend_from_slice(&[0.1, 0.2, 0.3]);
+        wire.frames();
+        assert_eq!(wire.interleaved, vec![0.3]);
+        wire.interleaved.extend_from_slice(&[0.4, 0.5]);
+        wire.frames();
+        assert_eq!(wire.interleaved, vec![0.5]);
     }
 }

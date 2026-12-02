@@ -1,35 +1,26 @@
-use crate::{
-    actor::{Host, id},
-    approval::Operation,
-    error::{conflict, denied},
-    model::truncate,
-};
+use crate::{actor::Host, approval::Operation, error::denied, model::truncate};
 use anyhow::{Context, Result, ensure};
-use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
 use ene_core::policy::{Action, Effect, Target};
+use ene_workspace::{Edit, EditArgs, ReadArgs, Workspace as Files, WriteArgs};
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
-    io::{Read as _, Write as _},
-    path::{Component, Path, PathBuf},
+    io::Read as _,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
-const MAX_FILE: u64 = 1024 * 1024;
 const TOOLS: &[&str] = &["read", "search", "edit", "write", "shell"];
 
 pub(crate) struct Workspace {
-    root: PathBuf,
-    dir: Dir,
+    files: Arc<Files>,
     tasks: BTreeMap<String, Vec<String>>,
     revision: String,
-    writes: std::sync::Arc<parking_lot::Mutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -87,8 +78,7 @@ impl Workspace {
     }
 
     fn new(root: &Path, tasks: BTreeMap<String, Vec<String>>) -> Result<Self> {
-        let root = root.canonicalize()?;
-        let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
+        let files = Files::open(root)?;
         if tasks.len() > 32
             || tasks.iter().any(|(name, argv)| {
                 name.is_empty()
@@ -103,13 +93,11 @@ impl Workspace {
         {
             anyhow::bail!("invalid workspace task configuration");
         }
-        let revision = crate::store::fingerprint(&(&root, &tasks))?;
+        let revision = crate::store::fingerprint(&(files.path(), &tasks))?;
         Ok(Self {
-            root,
-            dir,
+            files: Arc::new(files),
             tasks,
             revision,
-            writes: Default::default(),
         })
     }
 
@@ -191,9 +179,9 @@ impl Workspace {
             argv = Some(recipe);
         }
         let previous = if let Request::Edit { path, .. } = &request {
-            let dir = self.dir.try_clone()?;
             let path = path.clone();
-            let current = tokio::task::spawn_blocking(move || read(&dir, &path)).await??;
+            // The approval is bound to the version the companion is editing.
+            let current = blocking(&self.files, move |files| text(files, &path)).await?;
             let hash = crate::store::fingerprint(&current)?;
             arguments.insert("previous_sha256".into(), json!(hash));
             Some(current)
@@ -202,7 +190,7 @@ impl Workspace {
         };
         let action = Action::new(
             Target {
-                receiver: format!("workspace/{}", self.root.display()),
+                receiver: format!("workspace/{}", self.files.path().display()),
                 revision: self.revision.clone(),
                 operation: format!("work.{name}"),
                 effect,
@@ -221,19 +209,15 @@ impl Workspace {
                 let (program, args) = argv.split_first().context("workspace task is empty")?;
                 return tokio::select! {
                     () = cancel.cancelled() => Err(denied("work stopped")),
-                    result = tokio::time::timeout(Duration::from_secs(60), crate::process::run_task(program, args, &self.root)) => result?,
+                    result = tokio::time::timeout(Duration::from_secs(60), crate::process::run_task(program, args, self.files.path())) => result?,
                 };
             }
-            let dir = self.dir.try_clone()?;
-            let root = self.root.clone();
             let cancel = cancel.clone();
-            let writes = self.writes.clone();
-            tokio::task::spawn_blocking(move || {
-                let _write = matches!(effect, Effect::Write).then(|| writes.lock());
+            blocking(&self.files, move |files| {
                 ensure!(!cancel.is_cancelled(), "work stopped");
-                files(&dir, &root, request, previous.as_deref(), &cancel)
+                dispatch(files, request, previous.as_deref(), &cancel)
             })
-            .await?
+            .await
         }
         .await;
         crate::plugins::observe_tool(host, operation, &tool, Some(result.is_err())).await;
@@ -241,76 +225,27 @@ impl Workspace {
     }
 }
 
-fn safe_path(dir: &Dir, path: &Path, missing_last: bool) -> Result<()> {
-    ensure!(!path.as_os_str().is_empty(), "path missing");
-    let mut parts = path.components().peekable();
-    let mut walked = PathBuf::new();
-    while let Some(component) = parts.next() {
-        let Component::Normal(name) = component else {
-            return Err(denied("use a workspace relative path"));
-        };
-        let name_text = name.to_string_lossy().to_ascii_lowercase();
-        ensure!(
-            name_text != ".git"
-                && !name_text.starts_with(".env")
-                && !name_text.starts_with(".ene-")
-                && !name_text.ends_with(".pem")
-                && !name_text.ends_with(".key"),
-            "protected project path"
-        );
-        walked.push(name);
-        match dir.symlink_metadata(&walked) {
-            Ok(meta) => ensure!(!meta.is_symlink(), "workspace symlinks are unavailable"),
-            Err(error)
-                if missing_last
-                    && parts.peek().is_none()
-                    && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+/// Runs one blocking workspace operation against the shared capability.
+async fn blocking<T, F>(files: &Arc<Files>, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Files) -> Result<T> + Send + 'static,
+{
+    let files = files.clone();
+    tokio::task::spawn_blocking(move || work(&files)).await?
 }
 
-fn read(dir: &Dir, path: &Path) -> Result<String> {
-    safe_path(dir, path, false)?;
-    ensure!(dir.metadata(path)?.is_file(), "regular text file required");
-    let (dir, name) = open_parent(dir, path)?;
-    let mut data = String::new();
-    let mut options = OpenOptions::new();
-    let file = dir.open_with(
-        &name,
-        options.read(true).follow(FollowSymlinks::No).nonblock(true),
-    )?;
-    ensure!(file.metadata()?.is_file(), "regular text file required");
-    file.take(MAX_FILE + 1).read_to_string(&mut data)?;
-    ensure!(
-        data.len() as u64 <= MAX_FILE,
-        "workspace file exceeds the read limit"
-    );
-    Ok(data)
+/// Reads a workspace file as UTF-8 text through the shared capability.
+fn text(files: &Files, path: &Path) -> Result<String> {
+    let bytes = files.load(path)?;
+    String::from_utf8(bytes).context("workspace file is not UTF-8")
 }
 
-fn open_parent(dir: &Dir, path: &Path) -> Result<(Dir, std::ffi::OsString)> {
-    let mut cursor = dir.try_clone()?;
-    if let Some(parent) = path.parent() {
-        for component in parent.components() {
-            cursor = cursor.open_dir_nofollow(component.as_os_str())?;
-        }
-    }
-    Ok((
-        cursor,
-        path.file_name()
-            .context("workspace file name missing")?
-            .to_owned(),
-    ))
-}
-
-fn files(
-    dir: &Dir,
-    root: &Path,
+fn dispatch(
+    files: &Files,
     request: Request,
     previous: Option<&str>,
-    cancel: &tokio_util::sync::CancellationToken,
+    cancel: &CancellationToken,
 ) -> Result<String> {
     match request {
         Request::Read {
@@ -318,23 +253,23 @@ fn files(
             start_line,
             lines,
         } => {
-            let start = start_line.unwrap_or(1);
-            let lines = lines.unwrap_or(120);
-            ensure!(
-                start > 0 && (1..=200).contains(&lines),
-                "invalid line range"
-            );
-            let text = read(dir, &path)?;
-            let mut selected = Vec::new();
-            let mut size = 0;
-            for (index, line) in text.lines().enumerate().skip(start - 1).take(lines) {
-                let line = format!("{}: {}", index + 1, truncate(line, 1000));
-                size += serde_json::to_vec(&line)?.len() + 1;
-                if size > 9_000 {
-                    break;
-                }
-                selected.push(line);
-            }
+            let offset = start_line.unwrap_or(1);
+            let limit = lines.unwrap_or(120);
+            ensure!((1..=200).contains(&limit), "invalid line range");
+            let offset = NonZeroUsize::new(offset).context("invalid line range")?;
+            let limit = NonZeroUsize::new(limit).context("invalid line range")?;
+            let output = files.read(&ReadArgs {
+                path: path.clone(),
+                offset,
+                limit,
+            })?;
+            let first = offset.get();
+            let selected = output
+                .text
+                .lines()
+                .enumerate()
+                .map(|(index, line)| format!("{}: {}", first + index, truncate(line, 1000)))
+                .collect::<Vec<_>>();
             Ok(json!({"path":path,"lines":selected}).to_string())
         }
         Request::Search { query, path } => {
@@ -343,13 +278,14 @@ fn files(
                 "invalid search query"
             );
             if let Some(path) = &path {
-                safe_path(dir, path, false)?;
+                ene_workspace::safe_path(path)?;
             }
+            let root = files.path();
             let base = path.map_or_else(|| root.to_owned(), |path| root.join(path));
             let mut matches = Vec::new();
             for entry in ignore::WalkBuilder::new(base)
                 .follow_links(false)
-                .max_filesize(Some(MAX_FILE))
+                .max_filesize(Some(ene_workspace::FILE_LIMIT as u64))
                 .build()
                 .take(10_000)
             {
@@ -359,8 +295,10 @@ fn files(
                     continue;
                 }
                 let path = entry.path().strip_prefix(root)?;
-                let Ok(text) = read(dir, path) else { continue };
-                for (line, text) in text
+                let Ok(contents) = text(files, path) else {
+                    continue;
+                };
+                for (line, text) in contents
                     .lines()
                     .enumerate()
                     .filter(|(_, text)| text.contains(&query))
@@ -375,183 +313,24 @@ fn files(
         }
         Request::Edit { path, old, new } => {
             let previous = previous.context("approved file version missing")?;
-            let range = ene_domain::workspace::unique_edit_range(previous, &old)
-                .context("edit text must be nonempty and match exactly once")?;
-            let mut text = previous.to_owned();
-            text.replace_range(range, &new);
-            save(dir, &path, &text, Some(previous), cancel)?;
-            Ok(json!({"edited":path}).to_string())
+            let written = files.edit(&EditArgs {
+                path,
+                edits: vec![Edit {
+                    old_text: old,
+                    new_text: new,
+                }],
+                revision: ene_workspace::revision(previous.as_bytes()),
+            })?;
+            Ok(json!({"edited":written.path}).to_string())
         }
         Request::Write { path, text } => {
-            safe_path(dir, &path, true)?;
-            save(dir, &path, &text, None, cancel)?;
-            Ok(json!({"created":path}).to_string())
+            let written = files.write(&WriteArgs {
+                path,
+                content: text,
+                revision: None,
+            })?;
+            Ok(json!({"created":written.path}).to_string())
         }
         Request::Shell { .. } => anyhow::bail!("task execution uses the process runner"),
-    }
-}
-
-fn save(
-    dir: &Dir,
-    destination: &Path,
-    text: &str,
-    previous: Option<&str>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    ensure!(
-        text.len() as u64 <= MAX_FILE,
-        "workspace file exceeds the write limit"
-    );
-    let (dir, destination) = open_parent(dir, destination)?;
-    let destination = Path::new(&destination);
-    let temp = PathBuf::from(format!(".ene-{}", id()));
-    let mut options = OpenOptions::new();
-    let mut file = dir.open_with(&temp, options.write(true).create_new(true))?;
-    let outcome = (|| {
-        file.write_all(text.as_bytes())?;
-        if previous.is_some() {
-            file.set_permissions(dir.metadata(destination)?.permissions())?;
-        }
-        file.sync_all()?;
-        drop(file);
-        ensure!(!cancel.is_cancelled(), "work stopped");
-        if let Some(previous) = previous {
-            if read(&dir, destination)? != previous {
-                return Err(conflict("workspace file changed"));
-            }
-            dir.rename(&temp, &dir, destination)?;
-        } else {
-            dir.hard_link(&temp, &dir, destination)?;
-        }
-        Ok(())
-    })();
-    match dir.remove_file(&temp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(%error, "workspace temporary file could not be removed"),
-    }
-    outcome
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    use ene_rpc::{self as w, event::Payload};
-
-    #[tokio::test]
-    async fn workspace_invocations_follow_the_card_and_approved_file_version() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let project = home.path().join("project");
-        let state = home.path().join("state");
-        std::fs::create_dir(&project)?;
-        std::fs::create_dir_all(state.join("conversations"))?;
-        let workspace = std::sync::Arc::new(Workspace::new(
-            &project,
-            BTreeMap::from([("file-check".into(), vec!["cat".into(), "notes.txt".into()])]),
-        )?);
-        assert_eq!(workspace.definitions()?.len(), TOOLS.len());
-        let (host, actor) = crate::actor::Actor::start(state).await?;
-        let mut events = host
-            .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
-            .await?;
-        let manual_change = "three with manual changes...";
-        for (index, (name, arguments, expected)) in [
-            (
-                "write",
-                json!({"path":"notes.txt","text":"one\ntwo\n"}),
-                "created",
-            ),
-            (
-                "read",
-                json!({"path":"notes.txt","start_line":2,"lines":1}),
-                "2: two",
-            ),
-            ("search", json!({"query":"two"}), "notes.txt"),
-            (
-                "edit",
-                json!({"path":"notes.txt","old":"two","new":"three"}),
-                "edited",
-            ),
-            ("shell", json!({"task":"file-check"}), "three"),
-            (
-                "edit",
-                json!({"path":"notes.txt","old":"three","new":"four"}),
-                "",
-            ),
-            ("edit", json!({"path":"notes.txt","old":"..","new":"!"}), ""),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let task = tokio::spawn({
-                let workspace = workspace.clone();
-                let host = host.clone();
-                async move {
-                    let operation = Operation {
-                        companion: "ene".into(),
-                        run: String::new(),
-                        brief: "Test project tools".into(),
-                        cancel: host.shutdown.child_token(),
-                    };
-                    workspace
-                        .invoke(&host, &operation, name, serde_json::from_value(arguments)?)
-                        .await
-                }
-            });
-            let card = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    if let Some(Payload::Approval(card)) = events.recv().await?.payload {
-                        return Ok::<_, anyhow::Error>(card);
-                    }
-                }
-            })
-            .await??;
-            assert_eq!(card.operation, format!("work.{name}"));
-            assert_eq!(
-                card.arguments_json.contains("previous_sha256"),
-                name == "edit"
-            );
-            if name == "shell" {
-                assert!(card.card_only);
-                assert!(card.arguments_json.contains("cat"));
-            }
-            if index == 5 {
-                std::fs::write(project.join("notes.txt"), manual_change)?;
-            }
-            host.call(move |actor| {
-                Box::pin(crate::approval::answer(
-                    actor,
-                    w::ApprovalAnswer {
-                        mutation: Some(w::Mutation {
-                            request_key: id(),
-                            ..Default::default()
-                        })
-                        .into(),
-                        id: card.id,
-                        digest: card.digest,
-                        choice: w::approval_answer::Choice::Allow.into(),
-                        ..Default::default()
-                    },
-                ))
-            })
-            .await?;
-            let result = task.await?;
-            if expected.is_empty() {
-                assert!(result.is_err());
-            } else {
-                assert!(result?.contains(expected));
-            }
-        }
-        assert_eq!(
-            std::fs::read_to_string(project.join("notes.txt"))?,
-            manual_change
-        );
-        std::os::unix::fs::symlink("/etc/hosts", project.join("outside"))?;
-        assert!(read(&workspace.dir, Path::new("outside")).is_err());
-        assert!(read(&workspace.dir, Path::new("../state/ene.sqlite3")).is_err());
-        host.shutdown.cancel();
-        actor.await?;
-        Ok(())
     }
 }

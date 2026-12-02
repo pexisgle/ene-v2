@@ -1,77 +1,34 @@
-use anyhow::{Context, Result};
-use process_wrap::tokio::{ChildWrapper, CommandWrap};
-use std::process::{Output, Stdio};
+use anyhow::Result;
+use std::{path::Path, process::Output};
 use tokio::process::{ChildStdin, ChildStdout};
 
-pub(crate) struct Child(Option<Box<dyn ChildWrapper>>);
-
-impl Drop for Child {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _already_exited = child.start_kill();
-            tokio::spawn(async move {
-                let _reaped = child.wait().await;
-            });
-        }
-    }
-}
+pub(crate) use ene_workspace::process::Child;
 
 #[cfg(test)]
 pub(crate) fn spawn(executable: &str, args: &[String]) -> Result<(Child, ChildStdin, ChildStdout)> {
     spawn_with(executable, args, None, &[])
 }
 
+/// Spawn a contained child with piped stdin and stdout for a long-lived client.
 pub(crate) fn spawn_with(
     executable: &str,
     args: &[String],
-    cwd: Option<&std::path::Path>,
+    cwd: Option<&Path>,
     extra_env: &[(String, String)],
 ) -> Result<(Child, ChildStdin, ChildStdout)> {
     let mut command = rmcp::transport::which_command(executable)?;
-    command
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(args);
+    ene_workspace::process::isolate_environment(&mut command);
     if let Some(dir) = cwd {
         command.current_dir(dir);
-    }
-    let mut child = launch(command, extra_env)?;
-    let inner = child.0.as_mut().context("child missing")?.inner_mut();
-    let input = inner.stdin().take().context("child stdin missing")?;
-    let output = inner.stdout().take().context("child stdout missing")?;
-    Ok((child, input, output))
-}
-
-fn launch(mut command: tokio::process::Command, extra_env: &[(String, String)]) -> Result<Child> {
-    command.env_clear();
-    for name in [
-        "PATH",
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "SystemRoot",
-        "TEMP",
-        "TMPDIR",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
     }
     for (name, value) in extra_env {
         command.env(name, value);
     }
-    let mut command = CommandWrap::from(command);
-    ene_platform_os::process::contain(&mut command);
-    Ok(Child(Some(command.spawn()?)))
+    ene_workspace::process::spawn(command)
 }
 
-pub(crate) async fn run_task(
-    executable: &str,
-    args: &[String],
-    root: &std::path::Path,
-) -> Result<String> {
+pub(crate) async fn run_task(executable: &str, args: &[String], root: &Path) -> Result<String> {
     let mut command = rmcp::transport::which_command(executable)?;
     command.args(args).current_dir(root);
     let Output {
@@ -87,44 +44,23 @@ pub(crate) async fn run_task(
     .to_string())
 }
 
+/// Run a command to completion under the same containment, keeping at most
+/// 16 KiB of each stream.
 pub(crate) async fn output(mut command: tokio::process::Command) -> Result<Output> {
-    use tokio::io::AsyncReadExt as _;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = launch(command, &[])?;
-    let inner = child.0.as_mut().context("child missing")?;
-    let stdout = inner
-        .inner_mut()
-        .stdout()
-        .take()
-        .context("child stdout missing")?;
-    let stderr = inner
-        .inner_mut()
-        .stderr()
-        .take()
-        .context("child stderr missing")?;
-    async fn read(reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let mut reader = reader.take(16_385);
-        reader.read_to_end(&mut bytes).await?;
-        if bytes.len() > 16_384 {
-            return Err(std::io::Error::other("task output exceeds limit"));
-        }
-        Ok(bytes)
-    }
-    let (status, stdout, stderr) = tokio::try_join!(inner.wait(), read(stdout), read(stderr))?;
+    ene_workspace::process::isolate_environment(&mut command);
+    let bounded = ene_workspace::process::output_bounded(command, 16_384).await?;
+    anyhow::ensure!(!bounded.truncated, "task output exceeds limit");
     Ok(Output {
-        status,
-        stdout,
-        stderr,
+        status: bounded.status,
+        stdout: bounded.stdout,
+        stderr: bounded.stderr,
     })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     #[tokio::test]
@@ -159,7 +95,8 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use std::{io::Write as _, time::Duration};
+    use anyhow::Context as _;
+    use std::{io::Write as _, process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     const FIXTURE: &str = "process::windows_tests::job_fixture";

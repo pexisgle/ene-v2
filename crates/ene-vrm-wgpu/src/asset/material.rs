@@ -181,9 +181,9 @@ fn read_material(doc: &Document, gltf: &gltf::Material<'_>) -> Result<Material> 
         roughness: pbr.roughness_factor(),
         ..Material::default()
     };
-    material.slots[0] = slot(pbr.base_color_texture());
-    material.slots[7] = slot(gltf.emissive_texture());
-    material.slots[8] = slot(pbr.metallic_roughness_texture());
+    material.slots[0] = slot(pbr.base_color_texture())?;
+    material.slots[7] = slot(gltf.emissive_texture())?;
+    material.slots[8] = slot(pbr.metallic_roughness_texture())?;
     if let Some(normal) = gltf.normal_texture() {
         material.normal_scale = normal.scale();
         material.slots[9] = transformed_slot(
@@ -283,13 +283,13 @@ fn transformed_slot(
     uv: u32,
     transform: Option<TextureTransform>,
 ) -> Result<Slot> {
-    let (uv, transform) = transform.map_or((uv, Mat3::IDENTITY), |transform| {
-        (
+    let (uv, transform) = match transform {
+        Some(transform) => (
             transform.tex_coord.unwrap_or(uv),
-            uv_matrix(transform.scale.0, transform.rotation.0, transform.offset.0),
-        )
-    });
-    ensure!(transform.is_finite(), "invalid texture UV transform");
+            uv_matrix(transform.scale.0, transform.rotation.0, transform.offset.0)?,
+        ),
+        None => (uv, Mat3::IDENTITY),
+    };
     Ok(Slot {
         texture: Some(texture(source)),
         uv,
@@ -297,25 +297,37 @@ fn transformed_slot(
     })
 }
 
-fn slot(info: Option<gltf::texture::Info<'_>>) -> Slot {
-    info.map_or_else(Slot::default, |info| {
-        let mut uv = info.tex_coord();
-        let transform = info
-            .texture_transform()
-            .map_or(Mat3::IDENTITY, |transform| {
-                uv = transform.tex_coord().unwrap_or(uv);
-                uv_matrix(transform.scale(), transform.rotation(), transform.offset())
-            });
-        Slot {
-            texture: Some(texture(&info.texture())),
-            uv,
-            transform,
+fn slot(info: Option<gltf::texture::Info<'_>>) -> Result<Slot> {
+    let Some(info) = info else {
+        return Ok(Slot::default());
+    };
+    let mut uv = info.tex_coord();
+    let transform = match info.texture_transform() {
+        Some(transform) => {
+            uv = transform.tex_coord().unwrap_or(uv);
+            uv_matrix(transform.scale(), transform.rotation(), transform.offset())?
         }
+        None => Mat3::IDENTITY,
+    };
+    Ok(Slot {
+        texture: Some(texture(&info.texture())),
+        uv,
+        transform,
     })
 }
 
-fn uv_matrix(scale: [f32; 2], rotation: f32, offset: [f32; 2]) -> Mat3 {
-    Mat3::from_scale_angle_translation(Vec2::from_array(scale), rotation, Vec2::from_array(offset))
+/// `KHR_texture_transform` composes `T * R * S` around a counter-clockwise
+/// rotation, which is what `from_scale_angle_translation` builds, so the
+/// authored angle is applied unchanged. Non-finite inputs make the matrix
+/// unusable, and overflow or `NaN` shows up in the result.
+pub(super) fn uv_matrix(scale: [f32; 2], rotation: f32, offset: [f32; 2]) -> Result<Mat3> {
+    let matrix = Mat3::from_scale_angle_translation(
+        Vec2::from_array(scale),
+        rotation,
+        Vec2::from_array(offset),
+    );
+    ensure!(matrix.is_finite(), "invalid texture UV transform");
+    Ok(matrix)
 }
 
 fn texture(texture: &gltf::Texture<'_>) -> Texture {

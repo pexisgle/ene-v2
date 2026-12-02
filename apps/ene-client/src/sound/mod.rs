@@ -1,22 +1,27 @@
 //! Microphone capture, voice-activity detection and speaker playback.
 
 mod capture;
-mod pcm;
 mod playback;
 mod vad;
 
 pub(crate) use capture::Capture;
 pub(crate) use playback::Playback;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32},
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32},
+    },
 };
 
 /// A flag shared between the UI thread and an audio callback.
 pub(crate) type Signal = Arc<AtomicBool>;
 /// Packed `f32` bits of the far-end or near-end energy, shared with the UI.
 pub(crate) type Amplitude = Arc<AtomicU32>;
+
+/// The lip driver's gain, shared so near-end and far-end energy compare on one scale.
+pub(crate) const LIP_GAIN: f32 = 5.0;
 
 /// How many transcribed phrases the diagnostic panel keeps.
 const HISTORY_LIMIT: usize = 12;
@@ -79,17 +84,18 @@ pub(crate) struct VoiceDiagnostics {
 }
 
 impl VoiceDiagnostics {
-    pub(crate) fn mic_status(&self) -> String {
+    /// The one-line microphone state, borrowed unless it carries a device error.
+    pub(crate) fn mic_status(&self) -> Cow<'static, str> {
         if let Some(error) = &self.mic_error {
-            return error.clone();
+            return Cow::Owned(error.clone());
         }
         if self.muted {
-            return "ミュート中".into();
+            return Cow::Borrowed("ミュート中");
         }
         if self.mic_ready {
-            "マイク準備完了".into()
+            Cow::Borrowed("マイク準備完了")
         } else {
-            "マイク未接続".into()
+            Cow::Borrowed("マイク未接続")
         }
     }
 
@@ -120,10 +126,51 @@ impl VoiceDiagnostics {
 
     /// True when only the level moved, so an idle meter stays out of the UI thread.
     pub(crate) fn differs_only_in_level(&self, other: &Self) -> bool {
-        let mut left = self.clone();
-        let mut right = other.clone();
-        left.input_level = 0;
-        right.input_level = 0;
-        left == right
+        self.mic_ready == other.mic_ready
+            && self.mic_error == other.mic_error
+            && self.muted == other.muted
+            && self.auto_vad == other.auto_vad
+            && self.gate_open == other.gate_open
+            && self.bytes_sent == other.bytes_sent
+            && self.stt_status == other.stt_status
+            && self.interim_text == other.interim_text
+            && self.history == other.history
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_level_is_ignored_by_the_diff() {
+        let before = VoiceDiagnostics::default();
+        let louder = VoiceDiagnostics {
+            input_level: 42,
+            ..before.clone()
+        };
+        assert!(before.differs_only_in_level(&louder));
+        let ready = VoiceDiagnostics {
+            mic_ready: true,
+            ..louder.clone()
+        };
+        assert!(!ready.differs_only_in_level(&louder));
+    }
+
+    #[test]
+    fn a_known_microphone_state_is_borrowed() {
+        let idle = VoiceDiagnostics {
+            mic_ready: true,
+            ..VoiceDiagnostics::default()
+        };
+        assert!(matches!(idle.mic_status(), Cow::Borrowed("マイク準備完了")));
+        let broken = VoiceDiagnostics {
+            mic_error: Some("no device".into()),
+            ..VoiceDiagnostics::default()
+        };
+        assert_eq!(
+            broken.mic_status(),
+            Cow::<str>::Owned("no device".to_owned())
+        );
     }
 }

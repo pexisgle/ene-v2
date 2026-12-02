@@ -1,12 +1,12 @@
 use crate::{
     error::{ApiError, denied, missing},
-    journal::Journal,
     model::Models,
+    state::{Approvals, Conversations, Speech},
     store,
 };
 use anyhow::{Context, Result};
 use connectrpc::ErrorCode;
-use ene_domain::{ClientId, CompanionId};
+use ene_core::id::{ClientId, CompanionId};
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
 use futures_util::future::BoxFuture;
 use sqlx::SqlitePool;
@@ -21,10 +21,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, ()> + Send>;
+pub(crate) use crate::state::Turn;
 
-/// Upper bound on queued non-forced notices per companion.
-const PENDING_NOTICES: usize = 4;
+pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, ()> + Send>;
 
 #[derive(Clone)]
 pub(crate) struct Host {
@@ -89,39 +88,26 @@ impl Host {
     }
 }
 
-pub(crate) struct Turn {
-    pub id: String,
-    pub cancel: CancellationToken,
-    pub partial_text: String,
-}
-
 pub(crate) struct Actor {
     pub host: Host,
     pub db: SqlitePool,
     pub state: PathBuf,
-    pub journals: HashMap<String, Journal>,
     pub models: Models,
     pub jobs: JoinSet<()>,
-    pub turns: HashMap<String, Turn>,
+    /// Journals, turns, group claims and the reports and notices waiting for a
+    /// turn.
+    pub conversations: Conversations,
     pub(crate) character_reactions: HashMap<String, crate::character::reactions::Pending>,
-    pub groups: HashMap<String, Option<String>>,
     pub work: HashMap<String, crate::work::Work>,
-    pub approvals: BTreeMap<String, crate::approval::Pending>,
-    pub authorization_revision: u64,
-    pub reflecting: HashMap<String, u64>,
-    pub reports: VecDeque<(String, String)>,
-    /// Notices a client must see but that must not force a dialogue turn. They
-    /// wait here until the next turn drains them into its dynamic context.
-    pub notices: HashMap<String, Vec<String>>,
+    /// The approval cards a client may answer and the revision they belong to.
+    pub approvals: Approvals,
     pub cursor: w::Cursor,
     pub events: broadcast::Sender<w::Event>,
     pub replay: VecDeque<w::Event>,
     pub activations: BTreeMap<CompanionId, w::Activation>,
     pub audio: broadcast::Sender<crate::voice::AudioPacket>,
-    pub speech: HashMap<String, CancellationToken>,
-    /// The `(companion_id, utterance_id)` currently allowed to play, so two
-    /// companions never speak over each other.
-    pub speech_floor: Option<(String, String)>,
+    /// Who may speak and over what.
+    pub speech: Speech,
     pub devices: HashMap<ClientId, w::Device>,
     pub device_ops: HashMap<String, crate::device::Dispatch>,
     pub operations: HashMap<(String, u64), broadcast::Sender<w::DeviceOperation>>,
@@ -147,18 +133,12 @@ impl Actor {
             host: host.clone(),
             db,
             state,
-            journals: HashMap::new(),
             models,
             jobs: JoinSet::new(),
-            turns: HashMap::new(),
+            conversations: Conversations::default(),
             character_reactions: HashMap::new(),
-            groups: HashMap::new(),
             work: HashMap::new(),
-            approvals: BTreeMap::new(),
-            authorization_revision: 0,
-            reflecting: HashMap::new(),
-            reports: VecDeque::new(),
-            notices: HashMap::new(),
+            approvals: Approvals::default(),
             cursor: w::Cursor {
                 epoch: id(),
                 ..Default::default()
@@ -167,8 +147,7 @@ impl Actor {
             replay: VecDeque::with_capacity(256),
             activations: BTreeMap::new(),
             audio: broadcast::channel(64).0,
-            speech: HashMap::new(),
-            speech_floor: None,
+            speech: Speech::default(),
             devices: HashMap::new(),
             device_ops: HashMap::new(),
             device_frames: HashMap::new(),
@@ -201,7 +180,7 @@ impl Actor {
         }
         // A character plugin learns which companions the host restored before
         // the first turn, so its own state is ready when the dialogue starts.
-        for companion in actor.journals.keys().cloned().collect::<Vec<_>>() {
+        for companion in actor.conversations.companions() {
             if let Err(error) =
                 crate::character::reactions::activate_character_plugins(&mut actor, &companion)
                     .await
@@ -233,7 +212,7 @@ impl Actor {
             }
             receive.close();
             drop(receive);
-            actor.approvals.clear();
+            actor.approvals.retire_all();
             actor.device_ops.clear();
             actor.models.mcp.clear().await;
             if tokio::time::timeout(Duration::from_secs(5), async {
@@ -285,22 +264,13 @@ impl Actor {
         self.restore_work().await
     }
 
-    pub(crate) async fn journal(&mut self, companion: &str) -> Result<&mut Journal> {
-        if !self.journals.contains_key(companion) {
-            let journal = Journal::open(
-                self.state
-                    .join("conversations")
-                    .join(format!("{companion}.jsonl")),
-                companion.to_owned(),
-                self.db.clone(),
-                self.host.shutdown.clone(),
-            )
-            .await?;
-            self.journals.insert(companion.to_owned(), journal);
-        }
-        self.journals
-            .get_mut(companion)
-            .context("conversation journal not loaded")
+    pub(crate) async fn journal(
+        &mut self,
+        companion: &str,
+    ) -> Result<&mut crate::journal::Journal> {
+        self.conversations
+            .journal(companion, &self.db, self.host.shutdown.clone())
+            .await
     }
 
     pub(crate) async fn companion(&self, id: &str) -> Result<w::Companion> {
@@ -405,6 +375,7 @@ impl Actor {
             companions: store::list(&mut db, "companion").await?,
             approvals: self
                 .approvals
+                .pending
                 .values()
                 .filter(|pending| {
                     pending.card.device_id.is_empty()
@@ -425,9 +396,9 @@ impl Actor {
     }
 
     pub(crate) async fn authorization_changed(&mut self) -> Result<()> {
-        self.authorization_revision += 1;
-        if !self.approvals.is_empty() {
-            self.approvals.clear();
+        self.approvals.revision += 1;
+        if !self.approvals.pending.is_empty() {
+            self.approvals.retire_all();
             self.announce_snapshot().await?;
         }
         Ok(())
@@ -443,19 +414,12 @@ impl Actor {
     }
 
     pub(crate) fn report(&mut self, companion: String, message: String) {
-        if self.reports.len() == 128 {
-            self.reports.pop_front();
-        }
-        self.reports.push_back((companion, message));
+        self.conversations.report(companion, message);
     }
 
     /// Tells the client something without asking the companion to answer it.
     pub(crate) fn notice(&mut self, companion_id: String, text: String) {
-        let pending = self.notices.entry(companion_id.clone()).or_default();
-        if pending.len() == PENDING_NOTICES {
-            pending.remove(0);
-        }
-        pending.push(text.clone());
+        self.conversations.queue_notice(&companion_id, text.clone());
         self.emit(Payload::Notice(Box::new(w::Notice {
             companion_id,
             text,
@@ -465,12 +429,7 @@ impl Actor {
 
     async fn tick(&mut self) -> Result<()> {
         self.tick_work().await;
-        if let Some(index) = self
-            .reports
-            .iter()
-            .position(|(companion, _)| !self.turns.contains_key(companion))
-            && let Some((companion, text)) = self.reports.remove(index)
-        {
+        if let Some((companion, text)) = self.conversations.next_report() {
             self.trigger(&companion, text).await?;
         }
         crate::schedule::tick_schedule(self).await?;

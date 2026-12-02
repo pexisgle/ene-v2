@@ -1,5 +1,7 @@
 use super::*;
-use crate::renderer::{AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled};
+use crate::overlay::renderer::{
+    AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled,
+};
 use connectrpc::ErrorCode;
 use sha2::{Digest as _, Sha256};
 use std::{collections::HashSet, sync::Arc};
@@ -17,9 +19,40 @@ struct Desired {
     scale: f32,
 }
 
+/// Only the avatar fields of a host snapshot.
+///
+/// Unrelated changes — a profile edit, a voice tune, a model swap — keep these
+/// vectors equal, so they never invalidate [`Appearance`] and never re-run the
+/// avatar download.
 struct Appearance {
     snapshot: w::Snapshot,
     remote: Option<Host>,
+}
+
+/// The fields model resolution reads, taken out of a full host snapshot.
+fn avatar_fields(snapshot: &w::Snapshot) -> (Vec<w::Character>, Vec<w::Companion>) {
+    let mut characters: Vec<_> = snapshot
+        .characters
+        .iter()
+        .map(|character| w::Character {
+            id: character.id.clone(),
+            avatar: character.avatar.clone(),
+            ..Default::default()
+        })
+        .collect();
+    characters.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut companions: Vec<_> = snapshot
+        .companions
+        .iter()
+        .map(|companion| w::Companion {
+            id: companion.id.clone(),
+            character_id: companion.character_id.clone(),
+            avatar_override: companion.avatar_override.clone(),
+            ..Default::default()
+        })
+        .collect();
+    companions.sort_by(|left, right| left.id.cmp(&right.id));
+    (characters, companions)
 }
 
 impl AvatarModels {
@@ -40,17 +73,18 @@ impl AvatarModels {
     }
 
     pub(crate) fn snapshot(&self, snapshot: &w::Snapshot, remote: Option<&Host>) {
+        let (characters, companions) = avatar_fields(snapshot);
         self.desired.send_if_modified(|desired| {
             if desired.appearance.as_ref().is_some_and(|previous| {
-                previous.snapshot.characters == snapshot.characters
-                    && previous.snapshot.companions == snapshot.companions
+                previous.snapshot.characters == characters
+                    && previous.snapshot.companions == companions
             }) {
                 return false;
             }
             desired.appearance = Some(Arc::new(Appearance {
                 snapshot: w::Snapshot {
-                    characters: snapshot.characters.clone(),
-                    companions: snapshot.companions.clone(),
+                    characters,
+                    companions,
                     ..Default::default()
                 },
                 remote: remote.cloned(),
@@ -305,6 +339,54 @@ mod tests {
             .clone()
             .context("reconnected appearance")?;
         assert!(!Arc::ptr_eq(&first, &reconnected));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_avatar_fields_invalidate_downloads() -> Result<()> {
+        let (desired, mut published) = watch::channel(Desired {
+            appearance: None,
+            scale: 100.0,
+        });
+        let avatars = AvatarModels {
+            desired,
+            worker: tokio::spawn(std::future::pending()),
+        };
+        let mut snapshot = w::Snapshot {
+            characters: vec![w::Character {
+                id: "ene".into(),
+                avatar: "assets/ENE.vrm".into(),
+                ..Default::default()
+            }],
+            companions: vec![w::Companion {
+                id: "companion".into(),
+                character_id: "ene".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        avatars.snapshot(&snapshot, None);
+        let first = published
+            .borrow_and_update()
+            .appearance
+            .clone()
+            .context("initial appearance")?;
+
+        snapshot.characters[0].revision = 7;
+        snapshot.companions[0].revision = 9;
+        snapshot.companions[0].name = "renamed".into();
+        snapshot.host_version = "changed".into();
+        avatars.snapshot(&snapshot, None);
+        assert!(!published.has_changed()?);
+
+        snapshot.characters[0].avatar = "custom.vrm".into();
+        avatars.snapshot(&snapshot, None);
+        let changed = published
+            .borrow_and_update()
+            .appearance
+            .clone()
+            .context("changed appearance")?;
+        assert!(!Arc::ptr_eq(&first, &changed));
         Ok(())
     }
 }

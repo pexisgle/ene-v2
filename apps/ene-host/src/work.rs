@@ -1,4 +1,5 @@
 mod device_tool;
+pub(crate) mod harness;
 mod runner;
 mod status;
 mod tools;
@@ -49,7 +50,7 @@ struct WorkContext {
     search: Option<w::Connection>,
     operation: Operation,
     tools: BTreeMap<String, Tool>,
-    plugin_tools: BTreeMap<String, crate::plugin_tools::PluginTool>,
+    plugin_tools: BTreeMap<String, crate::plugins::tools::PluginTool>,
     uncertain: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -365,6 +366,7 @@ impl Actor {
         }
         drop(db);
         self.approvals
+            .pending
             .retain(|_, pending| pending.card.run_id != run_id);
         self.emit(Payload::Work(Box::new(status)));
         self.report(companion, format!("[Work outcome] {report}"));
@@ -492,7 +494,7 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ene_domain::CompanionId;
+    use ene_core::id::CompanionId;
 
     #[test]
     fn the_work_agent_reaches_memories_and_mind_read_only() -> Result<()> {
@@ -521,7 +523,6 @@ mod tests {
     #[tokio::test]
     async fn a_started_work_session_records_the_active_device() -> Result<()> {
         let root = tempfile::tempdir()?;
-        std::fs::create_dir_all(root.path().join("conversations"))?;
         let (host, running) = Actor::start(root.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {
@@ -636,7 +637,6 @@ mod tests {
     #[tokio::test]
     async fn a_failed_stop_cancels_immediately_and_can_be_retried() -> Result<()> {
         let root = tempfile::tempdir()?;
-        std::fs::create_dir_all(root.path().join("conversations"))?;
         let (host, running) = Actor::start(root.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {

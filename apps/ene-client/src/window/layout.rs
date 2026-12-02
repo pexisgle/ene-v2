@@ -17,6 +17,59 @@ pub(super) const EXPANDED_HEIGHT: f32 = 540.;
 /// First-run setup, which is the tallest the bubble gets.
 pub(super) const ONBOARDING_HEIGHT: f32 = 560.;
 
+/// The one state the badge is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PodState {
+    Connecting,
+    Offline,
+    Approval,
+    Onboarding,
+    Working,
+    Speaking,
+    Sending,
+    Streaming,
+    Listening,
+    Idle,
+}
+
+/// Every badge state in resolution order, so the word and the tint stay tied
+/// to the state instead of to a string compared at each site.
+const STATE_WORDS: [(PodState, &str); 10] = [
+    (PodState::Connecting, "接続中"),
+    (PodState::Offline, "未接続"),
+    (PodState::Approval, "確認待ち"),
+    (PodState::Onboarding, "初期設定"),
+    (PodState::Working, "作業中"),
+    (PodState::Speaking, "発話中"),
+    (PodState::Sending, "送信中"),
+    (PodState::Streaming, "返答を考え中"),
+    (PodState::Listening, "音声入力中"),
+    (PodState::Idle, "待機中"),
+];
+
+impl PodState {
+    /// The status word this state shows on the badge.
+    fn word(self) -> &'static str {
+        STATE_WORDS
+            .iter()
+            .find(|(state, _)| *state == self)
+            .map_or("待機中", |(_, word)| word)
+    }
+
+    /// The status dot tint paired with the word.
+    fn tint(self, theme: &Theme) -> gpui::Hsla {
+        match self {
+            PodState::Approval | PodState::Offline => theme.danger,
+            PodState::Connecting | PodState::Sending | PodState::Streaming => theme.amber,
+            PodState::Onboarding
+            | PodState::Working
+            | PodState::Speaking
+            | PodState::Listening
+            | PodState::Idle => theme.mint,
+        }
+    }
+}
+
 /// Everything the badge's status word depends on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PodStatus {
@@ -32,46 +85,47 @@ pub(super) struct PodStatus {
 }
 
 impl PodStatus {
-    /// The granular state word, most urgent state first.
-    pub(super) fn label(self) -> &'static str {
+    /// The most urgent state this status resolves to.
+    pub(super) fn state(self) -> PodState {
         if !self.connected {
             return if self.ever_connected {
-                "未接続"
+                PodState::Offline
             } else {
-                "接続中"
+                PodState::Connecting
             };
         }
         if self.approvals {
-            return "確認待ち";
+            return PodState::Approval;
         }
         if self.onboarding {
-            return "初期設定";
+            return PodState::Onboarding;
         }
         if self.working {
-            return "作業中";
+            return PodState::Working;
         }
         if self.speaking {
-            return "発話中";
+            return PodState::Speaking;
         }
         if self.sending {
-            return "送信中";
+            return PodState::Sending;
         }
         if self.streaming {
-            return "返答を考え中";
+            return PodState::Streaming;
         }
         if self.listening {
-            return "音声入力中";
+            return PodState::Listening;
         }
-        "待機中"
+        PodState::Idle
+    }
+
+    /// The granular state word, most urgent state first.
+    pub(super) fn label(self) -> &'static str {
+        self.state().word()
     }
 
     /// The status dot tint paired with the word.
     pub(super) fn tint(self, theme: &Theme) -> gpui::Hsla {
-        match self.label() {
-            "確認待ち" | "未接続" => theme.danger,
-            "接続中" | "返答を考え中" | "送信中" => theme.amber,
-            _ => theme.mint,
-        }
+        self.state().tint(theme)
     }
 }
 
@@ -149,7 +203,7 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
     if window.menu_open {
         height = height.max(POPOVER_HEIGHT);
     }
-    if !attachments::for_companion(window).is_empty() {
+    if !chat::for_companion(window).is_empty() {
         height += 28.;
     }
     gpui::size(px(POD_WIDTH), px(height))
@@ -207,61 +261,55 @@ pub(super) fn apply_size(
 mod tests {
     use super::*;
 
-    fn status(label: &str) -> PodStatus {
-        let connected = !matches!(label, "接続中" | "未接続");
+    /// The status that resolves to exactly `state` and nothing more urgent.
+    fn status_of(state: PodState) -> PodStatus {
         PodStatus {
-            connected,
-            ever_connected: connected || label == "未接続",
-            approvals: label == "確認待ち",
-            onboarding: label == "初期設定",
-            working: label == "作業中",
-            speaking: label == "発話中",
-            sending: label == "送信中",
-            streaming: label == "返答を考え中",
-            listening: label == "音声入力中",
+            connected: !matches!(state, PodState::Connecting | PodState::Offline),
+            ever_connected: state == PodState::Offline,
+            approvals: state == PodState::Approval,
+            onboarding: state == PodState::Onboarding,
+            working: state == PodState::Working,
+            speaking: state == PodState::Speaking,
+            sending: state == PodState::Sending,
+            streaming: state == PodState::Streaming,
+            listening: state == PodState::Listening,
         }
     }
 
-    /// The badge must be able to say all ten states, in priority order.
+    /// The badge must be able to say all ten states, each with its own word.
     #[test]
     fn every_pod_state_has_its_own_status_word() {
-        let words = [
-            "接続中",
-            "未接続",
-            "確認待ち",
-            "初期設定",
-            "作業中",
-            "発話中",
-            "送信中",
-            "返答を考え中",
-            "音声入力中",
-            "待機中",
-        ];
-        for word in words {
-            assert_eq!(status(word).label(), word);
+        let mut words: Vec<&str> = STATE_WORDS.iter().map(|(_, word)| *word).collect();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(words.len(), STATE_WORDS.len());
+        for (state, word) in STATE_WORDS {
+            assert_eq!(status_of(state).state(), state);
+            assert_eq!(status_of(state).label(), word);
         }
-        let idle = PodStatus {
-            connected: true,
-            ..PodStatus::default()
-        };
-        assert_eq!(idle.label(), "待機中");
-        assert_eq!(PodStatus::default().label(), "接続中");
     }
 
-    /// Pending approvals outrank every other live state.
+    /// A state keeps the badge while every state below it is also true.
     #[test]
-    fn approvals_outrank_the_running_states() {
-        let busy = PodStatus {
-            connected: true,
-            ever_connected: true,
-            approvals: true,
-            working: true,
-            speaking: true,
-            sending: true,
-            streaming: true,
-            listening: true,
-            onboarding: true,
-        };
-        assert_eq!(busy.label(), "確認待ち");
+    fn a_state_outranks_every_state_below_it() {
+        for (index, (state, _)) in STATE_WORDS.iter().enumerate() {
+            let mut status = status_of(*state);
+            for (lower, _) in STATE_WORDS.iter().skip(index + 1) {
+                status = with_live_flag(status, *lower);
+            }
+            assert_eq!(status.state(), *state);
+        }
+    }
+
+    /// Adds one live flag without touching the connection flags.
+    fn with_live_flag(mut status: PodStatus, state: PodState) -> PodStatus {
+        status.approvals |= state == PodState::Approval;
+        status.onboarding |= state == PodState::Onboarding;
+        status.working |= state == PodState::Working;
+        status.speaking |= state == PodState::Speaking;
+        status.sending |= state == PodState::Sending;
+        status.streaming |= state == PodState::Streaming;
+        status.listening |= state == PodState::Listening;
+        status
     }
 }

@@ -6,10 +6,20 @@
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
+use gpui::component::alert::Alert;
+
+/// Field index of the companion editor's avatar override.
+///
+/// Companions render most of their fields plainly, so only the two that carry a
+/// custom control are named; both follow the order `companions::companion_fields`
+/// emits.
+const COMPANION_AVATAR: usize = 1;
+/// Field index of the companion editor's voice override.
+const COMPANION_SPEAKER: usize = 6;
 
 /// Draws the open form's body, whatever kind it is.
 pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement {
-    match settings.form {
+    match settings.open_form() {
         Some(Form::Provider) => provider_form::render(settings, cx),
         Some(Form::Role) => role_editor::render(settings, cx),
         Some(Form::Credential) => credentials::render(settings, cx),
@@ -27,8 +37,12 @@ pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement
 fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
     let fields: Vec<AnyElement> = (0..settings.fields.len())
         .map(|index| match (form, index) {
-            (Form::Companion, 1) => character_form::avatar_field(settings, index, "", cx),
-            (Form::Companion, 6) => character_form::voice_field(settings, index, true, cx),
+            (Form::Companion, COMPANION_AVATAR) => {
+                character_form::avatar_field(settings, index, "", cx)
+            }
+            (Form::Companion, COMPANION_SPEAKER) => {
+                character_form::voice_field(settings, index, true, cx)
+            }
             _ => plain_field(settings, index),
         })
         .collect();
@@ -38,7 +52,9 @@ fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElem
         .gap(px(10.))
         .child(extras(settings, form, cx))
         .children(fields)
-        .when_some(settings.form_error, gpui::ParentElement::child)
+        .when_some(settings.form_error, |body, error| {
+            body.child(Alert::error("form-error", error))
+        })
         .child(footer(form, cx))
         .into_any_element()
 }
@@ -60,29 +76,22 @@ fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
         Form::Rule => {
             let on = settings.rule_allow;
             block
-                .child(
-                    div()
-                        .w_full()
-                        .h_flex()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.ink_muted)
-                                .child("許可（Allow）"),
-                        )
-                        .child(crate::ui::widgets::toggle_switch(
-                            "rule-allow",
-                            on,
-                            true,
-                            &theme,
-                            widgets::deferred(cx, move |window, _, cx| {
-                                window.editor().rule_allow = !on;
-                                cx.notify();
-                            }),
-                        )),
-                )
+                .child(widgets::row_frame(
+                    true,
+                    "許可（Allow）",
+                    None,
+                    crate::ui::widgets::toggle_switch(
+                        "rule-allow",
+                        on,
+                        true,
+                        &theme,
+                        widgets::deferred(cx, move |window, _, cx| {
+                            window.editor().rule_allow = !on;
+                            cx.notify();
+                        }),
+                    ),
+                    &theme,
+                ))
                 .into_any_element()
         }
         Form::Package if !settings.character.id.is_empty() => export_scope(settings, cx),

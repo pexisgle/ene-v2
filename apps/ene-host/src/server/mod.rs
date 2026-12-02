@@ -23,9 +23,7 @@ pub async fn run(args: HostArgs) -> Result<()> {
     if args.reset_history {
         return Ok(());
     }
-    for name in ["conversations", "avatars"] {
-        std::fs::create_dir_all(state.join(name))?;
-    }
+    std::fs::create_dir_all(state.join("avatars"))?;
     let (host, actor) = Actor::start(state.clone()).await?;
     let result = async {
         let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -40,7 +38,7 @@ pub async fn run(args: HostArgs) -> Result<()> {
                  checks stay mandatory, so put your own access control in front of this port"
             );
         }
-        let token = access.publish(&format!("http://{address}/rpc"))?;
+        let token = access.publish(&format!("http://{}/rpc", crate::config::advertise(address)))?;
         let guard = auth::Guard::with_allowed_hosts(token, &args.allowed_hosts);
         tracing::info!(%address, "host ready");
         let shutdown = host.shutdown.clone();

@@ -72,7 +72,7 @@ pub fn validate_remote_endpoint(endpoint: &str) -> Result<Url, ConnectError> {
     let parsed = Url::parse(endpoint)
         .map_err(|_| ConnectError::invalid_argument("invalid remote API endpoint"))?;
     if parsed.scheme() != "https"
-        || !ene_domain::safe_http_url(&parsed)
+        || !ene_core::net::safe_http_url(&parsed)
         || parsed.path() != "/rpc"
         || parsed.query().is_some()
         || parsed.fragment().is_some()

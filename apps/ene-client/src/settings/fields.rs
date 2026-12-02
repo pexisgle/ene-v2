@@ -1,12 +1,15 @@
 //! The one text control a settings form binds: single-line or multi-line.
 //!
 //! Forms are a flat list of [`FieldInput`]s in the order their specs were given,
-//! so `save` reads them back by index.
+//! so `save` reads them back by index. The list is watched (see [`watch`]) so a
+//! keystroke can redraw whatever the form derived from it, and a masked field
+//! hands its text out only as a [`Secret`].
 
 use crate::window::Window;
 use gpui::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, SharedString, Window as GpuiWindow,
+    App, AppContext as _, Context, Entity, IntoElement, SharedString, Subscription,
+    Window as GpuiWindow,
 };
 
 pub(super) fn line_input(
@@ -120,11 +123,14 @@ impl FieldInput {
         }
     }
 
-    /// The unmasked value, for the one field that carries an API key.
-    pub(super) fn unmask(&self, cx: &App) -> String {
+    /// The unmasked value, only for the single-line field a key is typed in.
+    ///
+    /// A multi-line field never carries a credential, so it has no secret to
+    /// hand out and [`Secret`] can stay the only way out of a masked field.
+    pub(super) fn secret(&self, cx: &App) -> Option<Secret> {
         match self {
-            Self::Line(input) => input.read(cx).unmask_value().to_string(),
-            Self::Multi(area) => area.read(cx).value().to_string(),
+            Self::Line(input) => Some(Secret(input.read(cx).unmask_value().to_string())),
+            Self::Multi(_) => None,
         }
     }
 
@@ -173,5 +179,43 @@ impl FieldSpec {
             rows,
             ..Self::line(label, value)
         }
+    }
+}
+
+/// Watches every input of the open form so a keystroke re-renders the studio.
+///
+/// The bodies that derive something from a field's text — the provider kind
+/// block, the schema preview, the tool chips — read it again on every render.
+/// Without a watcher the input repaints itself and leaves that derivation
+/// showing the value the form opened with.
+pub(super) fn watch(
+    fields: &[(&'static str, FieldInput)],
+    cx: &mut Context<Window>,
+) -> Vec<Subscription> {
+    fields
+        .iter()
+        .map(|(_, field)| match field {
+            FieldInput::Line(input) => cx.observe(input, |_, _, cx| cx.notify()),
+            FieldInput::Multi(area) => cx.observe(area, |_, _, cx| cx.notify()),
+        })
+        .collect()
+}
+
+/// An unsaved credential, read out of a masked field only.
+///
+/// The value is opaque on purpose: it has no `Debug`, `Display` or `Clone`, so a
+/// secret cannot reach a log line, a label or a second owner by accident. The
+/// input it came from is dropped when the form saves or closes.
+pub(super) struct Secret(String);
+
+impl Secret {
+    /// True when nothing but whitespace was typed.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+
+    /// Takes the credential for the one mutation that stores it.
+    pub(super) fn into_inner(self) -> String {
+        self.0
     }
 }

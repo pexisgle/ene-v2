@@ -1,6 +1,7 @@
 //! Opening the frameless transparent `CompanionPod` window and its tray wiring.
 
-use crate::{Local, network, renderer::Renderer, tray, ui, window};
+use crate::{Local, network, overlay::renderer::Renderer, ui, window};
+use ene_platform_os::tray;
 use gpui::{
     AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowKind, WindowOptions, point, px, size,
@@ -36,7 +37,7 @@ pub(crate) struct DesktopInit {
     pub(crate) local: Local,
     pub(crate) managed_host: bool,
     pub(crate) events: mpsc::UnboundedSender<crate::sound::VoiceEvent>,
-    pub(crate) frame: std::sync::Arc<ene_client_core::frame::AvatarFrameState>,
+    pub(crate) frame: std::sync::Arc<crate::overlay::core::frame::AvatarFrameState>,
     pub(crate) tray_actions: mpsc::Receiver<tray::Action>,
     pub(crate) open_settings: bool,
 }

@@ -99,6 +99,19 @@ pub(super) fn holding(window: &mut Window, value: bool, cx: &mut Context<Window>
     cx.notify();
 }
 
+/// Ends the diagnostic recording, e.g. when the studio leaves the voice chapter.
+pub(crate) fn stop_voice_test(window: &mut Window) {
+    if !window.settings.voice.recording {
+        return;
+    }
+    window.settings.voice.recording = false;
+    if let Some(capture) = &window.capture {
+        capture.diagnostic.store(false, Ordering::Relaxed);
+        capture.held.store(false, Ordering::Relaxed);
+    }
+    window.playback.interrupt();
+}
+
 /// Asks the host to stop the running turn for the active companion.
 pub(super) fn stop_response(window: &mut Window) {
     if !window.companion.is_empty() {

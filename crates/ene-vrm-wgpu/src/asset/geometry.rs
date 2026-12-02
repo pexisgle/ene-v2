@@ -1,8 +1,13 @@
-use super::Gltf;
+use super::{Gltf, JOINT_MATRIX_BYTES, SKIN_MATRIX_BYTES};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 use gltf::mesh::util::{ReadColors, ReadJoints, ReadTexCoords, ReadWeights};
+
+// Every morph target expands to every vertex, so both the target count and the
+// expanded size need a ceiling.
+const MORPH_TARGETS: usize = 64;
+const MORPH_BYTES: u64 = 256 * 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -88,18 +93,15 @@ pub(super) fn read(gltf: &Gltf) -> Result<Geometry> {
         let Some(mesh) = node.mesh() else { continue };
         let (first, count) = if let Some(skin) = node.skin() {
             let index = skin.index();
-            *skins.entry(index).or_insert_with(|| {
+            if let Some(&range) = skins.get(&index) {
+                range
+            } else {
                 let first = joints.len();
-                let reader = skin.reader(|buffer| gltf.buffer(&buffer));
-                let mut matrices = reader.read_inverse_bind_matrices().into_iter().flatten();
-                joints.extend(skin.joints().map(|node| {
-                    let inverse = matrices
-                        .next()
-                        .map_or(Mat4::IDENTITY, |matrix| Mat4::from_cols_array_2d(&matrix));
-                    (node.index(), inverse)
-                }));
-                (first, joints.len() - first)
-            })
+                joints.extend(read_skin(gltf, &skin)?);
+                let range = (first, joints.len() - first);
+                skins.insert(index, range);
+                range
+            }
         } else {
             let first = joints.len();
             joints.push((node.index(), Mat4::IDENTITY));
@@ -126,7 +128,36 @@ pub(super) fn read(gltf: &Gltf) -> Result<Geometry> {
         }
     }
     ensure!(!meshes.is_empty(), "VRM has no drawable triangles");
+    ensure!(
+        joints.len() as u64 * SKIN_MATRIX_BYTES <= JOINT_MATRIX_BYTES,
+        "VRM skin exceeds the joint matrix limit"
+    );
     Ok((meshes, joints))
+}
+
+fn read_skin(gltf: &Gltf, skin: &gltf::Skin<'_>) -> Result<Vec<(usize, Mat4)>> {
+    let joints: Vec<_> = skin.joints().collect();
+    ensure!(!joints.is_empty(), "VRM skin has no joints");
+    let reader = skin.reader(|buffer| gltf.buffer(&buffer));
+    let inverse: Vec<_> = reader
+        .read_inverse_bind_matrices()
+        .into_iter()
+        .flatten()
+        .collect();
+    ensure!(
+        inverse.is_empty() || inverse.len() == joints.len(),
+        "VRM skin inverse bind matrices do not match its joints"
+    );
+    Ok(joints
+        .into_iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let matrix = inverse
+                .get(index)
+                .map_or(Mat4::IDENTITY, Mat4::from_cols_array_2d);
+            (node.index(), matrix)
+        })
+        .collect())
 }
 
 fn read_mesh(
@@ -207,6 +238,14 @@ fn read_mesh(
 
     let mut morphs = Vec::new();
     let mut morph_extent = Vec::new();
+    let targets = primitive.morph_targets().count();
+    ensure!(
+        targets <= MORPH_TARGETS
+            && (targets.saturating_mul(vertices.len()) as u64)
+                .saturating_mul(std::mem::size_of::<Morph>() as u64)
+                <= MORPH_BYTES,
+        "VRM morph targets exceed the size limit"
+    );
     for (positions, normals, _) in read.read_morph_targets() {
         let mut extent = Vec3::ZERO;
         let mut positions = positions.into_iter().flatten();

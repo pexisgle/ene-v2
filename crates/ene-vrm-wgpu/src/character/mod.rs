@@ -2,21 +2,30 @@ mod loader;
 mod motion;
 
 use crate::{
+    AvatarEvent, AvatarStatus, FrameOutput, Placement,
     asset::{Bounds, Clip, Face, Model, Transform},
-    desktop::Placement,
     gpu::{GpuModel, Graphics},
+    is_resting_motion,
 };
 use anyhow::Result;
-use ene_client_core::avatar::{AvatarEvent, AvatarStatus, FrameOutput};
 use glam::{Mat4, Vec2, Vec3};
 use loader::{Load, asset_path, poll};
 use motion::Playback;
-use std::sync::Arc;
+use std::{
+    fmt::{self, Debug, Formatter},
+    sync::Arc,
+};
 
-pub(crate) use ene_client_core::avatar::CharacterConfig as Config;
-pub(crate) use loader::Loader;
+pub use crate::CharacterConfig as Config;
+pub use loader::Loader;
 
-pub(crate) struct Character {
+/// One animated character, driven by commands and polled for the frame it
+/// should draw next.
+///
+/// Every field is public so a host can inspect and drive the character
+/// without a second state machine of its own. The bookkeeping that only the
+/// renderer needs stays private.
+pub struct Character {
     pub key: u64,
     pub id: String,
     pub config: Config,
@@ -28,13 +37,22 @@ pub(crate) struct Character {
     pub lip: f32,
     pub lip_level: f32,
     pub gaze: Option<(f32, f32)>,
-    #[cfg(windows)]
-    pub perch: Option<crate::control::perch::Perched>,
     last_head: Option<glam::IVec2>,
     fade_expression: Option<String>,
     loading: Option<Loading>,
     pending: Option<Motion>,
     playback: Playback,
+}
+
+impl Debug for Character {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Character")
+            .field("key", &self.key)
+            .field("id", &self.id)
+            .field("state", &self.state)
+            .field("placement", &self.placement)
+            .finish_non_exhaustive()
+    }
 }
 
 struct Loading {
@@ -50,18 +68,31 @@ struct Motion {
     initial: bool,
 }
 
-pub(crate) struct Avatar {
-    pub model: Model,
-    pub gpu: Option<GpuModel>,
-    pub bounds: Vec<Bounds>,
-    pub face: Face,
+/// A loaded avatar and the state the renderer keeps for it.
+///
+/// The fields the renderer reads are crate visible; which GPU buffers exist is
+/// not part of the interface a host shares.
+pub struct Avatar {
+    pub(crate) model: Model,
+    pub(crate) gpu: Option<GpuModel>,
+    pub(crate) bounds: Vec<Bounds>,
+    pub(crate) face: Face,
     local: Vec<Transform>,
     world: Vec<Mat4>,
     joints: Vec<Mat4>,
 }
 
+impl Debug for Avatar {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Avatar")
+            .field("bounds", &self.bounds.len())
+            .field("uploaded", &self.gpu.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum AvatarState {
+pub enum AvatarState {
     #[default]
     Loading,
     Ready,
@@ -80,7 +111,7 @@ impl AvatarState {
     }
 }
 
-pub(crate) fn validate_config(config: &Config) -> Result<()> {
+pub fn validate_config(config: &Config) -> Result<()> {
     for path in std::iter::once(&config.model).chain(config.motion.iter()) {
         asset_path(path)?;
     }
@@ -92,14 +123,19 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
         "invalid size or position"
     );
     anyhow::ensure!(
-        config.model.ends_with(".vrm")
+        has_extension(&config.model, "vrm")
             && config
                 .motion
                 .as_ref()
-                .is_none_or(|path| path.ends_with(".vrma")),
+                .is_none_or(|path| has_extension(path, "vrma")),
         "expected .vrm or .vrma path"
     );
     Ok(())
+}
+
+fn has_extension(path: &str, extension: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(stem, suffix)| !stem.is_empty() && suffix.eq_ignore_ascii_case(extension))
 }
 
 impl Character {
@@ -120,8 +156,6 @@ impl Character {
             fade_expression: None,
             loading: None,
             pending: None,
-            #[cfg(windows)]
-            perch: None,
             playback: Playback::default(),
         }
     }
@@ -138,7 +172,7 @@ impl Character {
                 .config
                 .motion
                 .as_deref()
-                .is_some_and(|path| !ene_client_core::behavior::is_resting_motion(path))
+                .is_some_and(|path| !is_resting_motion(path))
     }
 
     #[cfg(all(test, target_os = "linux"))]

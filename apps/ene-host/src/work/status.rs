@@ -41,6 +41,7 @@ pub(super) async fn halt_session(actor: &mut Actor, session: &str, closed: bool)
         active.cancel.cancel();
         actor
             .approvals
+            .pending
             .retain(|_, pending| pending.card.run_id != active.id);
     }
     for run in &mut work.session.runs {

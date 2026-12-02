@@ -1,10 +1,19 @@
-use ene_rpc::{Connection, ModelMetadata};
+use ene_rpc::Connection;
 use rig_core::{
     catalog::{Catalog, ModelSpec},
     providers::registry::ProviderId,
 };
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+/// What the host knows about one model before it calls it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModelMetadata {
+    pub(crate) context_window: u32,
+    pub(crate) max_output_tokens: u32,
+    pub(crate) image_input: bool,
+    pub(crate) embedding_dimensions: u32,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ModelCatalog(Arc<parking_lot::RwLock<Option<Catalog>>>);
@@ -47,13 +56,10 @@ impl ModelCatalog {
 
     pub(crate) fn metadata(&self, connection: &Connection, model: &str) -> ModelMetadata {
         let mut result = ModelMetadata {
-            id: model.to_owned(),
-            label: model.to_owned(),
             embedding_dimensions: embedding_dimensions(connection, model),
             ..Default::default()
         };
         if let Some(spec) = self.spec(connection, model) {
-            result.label.clone_from(&spec.display_name);
             result.context_window = spec.context_window.unwrap_or_default();
             result.max_output_tokens = spec.max_output_tokens.unwrap_or_default();
             result.image_input = spec.input.image;

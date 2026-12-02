@@ -1,32 +1,24 @@
-use super::Output;
-use super::{
-    FILE_LIMIT, IMAGE_LIMIT, MAX_RESULTS, OUTPUT_LIMIT,
-    helpers::{Edit, edit, glob, relative, text},
-    search::{Browse, Search, max_results},
-    shell,
-};
+//! The file tools the desktop hands to the model.
+//!
+//! Every path check, bounded read, atomic save and search runs inside
+//! `ene_workspace`. This module only adapts the JSON arguments to its types and
+//! turns an image read into a JPEG frame for the host.
+
+use super::{Output, shell};
 use anyhow::{Context as _, Result, bail};
-use cap_std::{ambient_authority, fs::Dir};
-use cap_tempfile::TempFile;
 use ene_rpc as w;
-use parking_lot::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     borrow::Cow,
-    io::{self, Read, Write},
-    num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 pub(crate) struct Workspace {
-    root: PathBuf,
+    inner: ene_workspace::Workspace,
     binding: String,
-    pub(super) dir: Dir,
-    edits: Mutex<()>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -35,64 +27,6 @@ struct Request<T> {
     workspace: String,
     #[serde(flatten)]
     tool: T,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct ReadArgs {
-    /// Path relative to the workspace, using / between components.
-    path: String,
-    #[serde(default = "first_line")]
-    offset: NonZeroUsize,
-    #[serde(default = "max_results")]
-    #[schemars(range(max = MAX_RESULTS))]
-    limit: NonZeroUsize,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct WriteArgs {
-    /// Path relative to the workspace, using / between components.
-    path: String,
-    content: String,
-    /// Content revision from read. Omit to create a new file.
-    revision: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct EditArgs {
-    /// Path relative to the workspace, using / between components.
-    path: String,
-    #[schemars(length(min = 1))]
-    edits: Vec<Edit>,
-    /// Content revision from read.
-    revision: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct GrepArgs {
-    #[serde(flatten)]
-    browse: Browse,
-    pattern: String,
-    #[serde(default, rename = "ignoreCase")]
-    ignore_case: bool,
-    #[serde(default)]
-    literal: bool,
-    #[serde(default)]
-    #[schemars(with = "String")]
-    glob: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct FindArgs {
-    #[serde(flatten)]
-    browse: Browse,
-    pattern: String,
-}
-
-/// A pending write or edit; every field is a borrow, so the value is cheap to pass on.
-#[derive(Clone, Copy)]
-enum FileChange<'a> {
-    Write(&'a str, Option<&'a str>),
-    Edit(&'a [Edit], &'a str),
 }
 
 struct FileTool {
@@ -108,38 +42,27 @@ macro_rules! file_tools {
         const FILE_TOOLS: &[FileTool] = &[$(FileTool {
             name: concat!($prefix, $name),
             spec: |workspace| workspace.spec::<$args>($name, $description),
-            run: |workspace, input| ($run)(workspace, workspace.arguments::<$args>(input)?).map(Into::into),
+            run: |workspace, input| ($run)(workspace, &workspace.arguments::<$args>(input)?),
         }),+];
     };
 }
 
 file_tools! {
     "work.";
-    "read": ReadArgs, "Read text by line or a PNG, JPEG, GIF or WebP image.",
-        |workspace: &Workspace, ReadArgs { path, offset, limit }| {
-            workspace.read(relative(&path)?, offset, limit.get().min(MAX_RESULTS))
-        };
-    "write": WriteArgs, "Create or replace a UTF-8 text file. Creates missing parent folders.",
-        |workspace: &Workspace, WriteArgs { path, content, revision }| {
-            workspace.change(relative(&path)?, FileChange::Write(&content, revision.as_deref()))
-        };
-    "edit": EditArgs, "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.",
-        |workspace: &Workspace, EditArgs { path, edits, revision }| {
-            workspace.change(relative(&path)?, FileChange::Edit(&edits, &revision))
-        };
-    "grep": GrepArgs, "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
+    "read": ene_workspace::ReadArgs, "Read text by line or a PNG, JPEG, GIF or WebP image.",
+        Workspace::read;
+    "write": ene_workspace::WriteArgs, "Create a UTF-8 file in an existing folder, or replace one whose revision was read.",
+        Workspace::write;
+    "edit": ene_workspace::EditArgs, "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.",
+        Workspace::edit;
+    "grep": ene_workspace::GrepArgs, "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
         Workspace::grep;
-    "find": FindArgs, "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
-        |workspace: &Workspace, FindArgs { browse, pattern }| {
-            workspace.search(&browse, Search::Find(&glob(&pattern)?))
-        };
-    "ls": Browse, "List a directory. Path defaults to the workspace.",
-        |workspace: &Workspace, browse| workspace.search(&browse, Search::List);
+    "find": ene_workspace::FindArgs, "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
+        Workspace::find;
+    "ls": ene_workspace::Browse, "List a directory. Path defaults to the workspace.",
+        Workspace::list;
 }
 
-fn first_line() -> NonZeroUsize {
-    NonZeroUsize::MIN
-}
 impl Workspace {
     pub(crate) fn probe(configured: Option<&Path>) -> Option<Self> {
         let root = match configured {
@@ -152,23 +75,14 @@ impl Workspace {
         Self::open(&root).ok()
     }
 
-    pub(crate) fn open(root: &Path) -> io::Result<Self> {
-        if root.as_os_str().is_empty() {
-            return Err(io::Error::other("workspace path is empty"));
-        }
-        let root = root.canonicalize()?;
-        let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
-        let binding = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
-        Ok(Self {
-            root,
-            binding,
-            dir,
-            edits: Mutex::new(()),
-        })
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        let inner = ene_workspace::Workspace::open(root)?;
+        let binding = hex::encode(Sha256::digest(inner.path().as_os_str().as_encoded_bytes()));
+        Ok(Self { inner, binding })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.root
+        self.inner.path()
     }
 
     pub(crate) fn specs(&self) -> Vec<w::Capability> {
@@ -189,9 +103,13 @@ impl Workspace {
         }
     }
 
-    pub(crate) async fn run(self: Arc<Self>, capability: &str, input: Value) -> Result<Output> {
+    pub(crate) async fn run(
+        self: std::sync::Arc<Self>,
+        capability: &str,
+        input: Value,
+    ) -> Result<Output> {
         if shell::owns(capability) {
-            return shell::run_shell(&self, input).await.map(Into::into);
+            return shell::run_shell(&self, input).await;
         }
         let tool = FILE_TOOLS
             .iter()
@@ -209,175 +127,90 @@ impl Workspace {
         Ok(request.tool)
     }
 
-    fn grep(&self, arguments: GrepArgs) -> Result<Value> {
-        let GrepArgs {
-            browse,
-            pattern,
-            ignore_case,
-            literal,
-            glob: filter,
-        } = arguments;
-        let pattern = if literal {
-            regex::escape(&pattern)
+    /// Reads text by line, or decodes an image into a JPEG frame.
+    fn read(&self, args: &ene_workspace::ReadArgs) -> Result<Output> {
+        // Only the bytes say whether the file is text or an image, so the read
+        // is bounded once more for the text path.
+        let bytes = self.inner.load(&args.path)?;
+        if image::guess_format(&bytes).is_ok_and(|format| format.can_read()) {
+            let image = ene_workspace::decode_bounded_image(&bytes)?.into_rgb8();
+            return Ok(Output {
+                metadata: json!({"path": args.path}),
+                frame: Some(crate::computer::encode(image)?),
+            });
+        }
+        Ok(serde_json::to_value(self.inner.read(args)?)?.into())
+    }
+
+    fn write(&self, args: &ene_workspace::WriteArgs) -> Result<Output> {
+        Ok(serde_json::to_value(self.inner.write(args)?)?.into())
+    }
+
+    fn edit(&self, args: &ene_workspace::EditArgs) -> Result<Output> {
+        Ok(serde_json::to_value(self.inner.edit(args)?)?.into())
+    }
+
+    fn grep(&self, arguments: &ene_workspace::GrepArgs) -> Result<Output> {
+        let pattern = if arguments.literal {
+            Cow::Owned(regex::escape(&arguments.pattern))
         } else {
-            pattern
+            Cow::Borrowed(&arguments.pattern)
         };
         let regex = regex::RegexBuilder::new(&pattern)
-            .case_insensitive(ignore_case)
+            .case_insensitive(arguments.ignore_case)
             .build()?;
-        let filter = filter.as_deref().map(glob).transpose()?;
+        let filter = arguments
+            .glob
+            .as_deref()
+            .map(ene_workspace::glob)
+            .transpose()?;
         self.search(
-            &browse,
-            Search::Grep {
+            &arguments.browse,
+            ene_workspace::Search::Grep {
                 regex: &regex,
                 glob: filter.as_ref(),
             },
         )
     }
 
-    fn change(&self, path: &Path, change: FileChange<'_>) -> Result<Value> {
-        let _guard = self.edits.lock();
-        let (content, create) = match change {
-            FileChange::Write(content, None) => (Cow::Borrowed(content), true),
-            FileChange::Write(content, Some(revision)) => {
-                self.load_revision(path, revision)?;
-                (Cow::Borrowed(content), false)
-            }
-            FileChange::Edit(edits, revision) => {
-                let previous = self.load_revision(path, revision)?;
-                (Cow::Owned(edit(text(&previous)?, edits)?), false)
-            }
-        };
-        self.save(path, &content, create)?;
-        Ok(json!({"path": path, "bytes": content.len()}))
+    fn find(&self, arguments: &ene_workspace::FindArgs) -> Result<Output> {
+        let pattern = ene_workspace::glob(&arguments.pattern)?;
+        self.search(&arguments.browse, ene_workspace::Search::Find(&pattern))
     }
 
-    fn load_revision(&self, path: &Path, revision: &str) -> Result<Vec<u8>> {
-        let bytes = self.load(path)?;
-        if revision != hex::encode(Sha256::digest(&bytes)) {
-            bail!("file contents changed since the last read");
-        }
-        Ok(bytes)
+    fn list(&self, browse: &ene_workspace::Browse) -> Result<Output> {
+        self.search(browse, ene_workspace::Search::List)
     }
 
-    pub(super) fn load(&self, path: &Path) -> Result<Vec<u8>> {
-        // Check before opening so named pipes and device files are not read.
-        let metadata = self.dir.metadata(path)?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("path must name a regular file").into());
-        }
-        if metadata.len() > FILE_LIMIT as u64 {
-            bail!("file exceeds the 4 MiB limit");
-        }
-        use cap_fs_ext::OpenOptionsSyncExt as _;
-        // A replacement FIFO between metadata and open must not block before fstat.
-        let file = self.dir.open_with(
-            path,
-            cap_std::fs::OpenOptions::new().read(true).nonblock(true),
-        )?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("path must name a regular file").into());
-        }
-        let mut bytes = Vec::new();
-        file.take(FILE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > FILE_LIMIT {
-            bail!("file exceeds the 4 MiB limit");
-        }
-        Ok(bytes)
-    }
-
-    fn read(&self, path: &Path, offset: NonZeroUsize, limit: usize) -> Result<Output> {
-        let bytes = self.load(path)?;
-        if let Ok(format) = image::guess_format(&bytes) {
-            if bytes.len() > IMAGE_LIMIT {
-                bail!("image exceeds the 512 KiB limit");
-            }
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(8192);
-            limits.max_image_height = Some(8192);
-            reader.limits(limits);
-            return Ok(Output {
-                metadata: json!({"path": path}),
-                frame: Some(crate::computer::encode(reader.decode()?.into_rgb8())?),
-            });
-        }
-        let offset = offset.get();
-        let mut lines = text(&bytes)?
-            .split_inclusive('\n')
-            .skip(offset - 1)
-            .peekable();
-        let mut content = String::new();
-        let mut next_line = offset;
-        for _ in 0..limit {
-            let Some(&line) = lines.peek() else { break };
-            if content.len() + line.len() > OUTPUT_LIMIT {
-                if content.is_empty() {
-                    bail!(
-                        "line exceeds the output limit. Use grep or a shell command to inspect part of it."
-                    );
-                }
-                break;
-            }
-            content.push_str(line);
-            lines.next();
-            next_line += 1;
-        }
-        Ok(
-            json!({"path": path, "text": content, "revision": hex::encode(Sha256::digest(&bytes)), "next_offset": lines.peek().map(|_| next_line)}).into(),
-        )
-    }
-
-    fn save(&self, path: &Path, content: &str, create: bool) -> Result<()> {
-        if content.len() > FILE_LIMIT {
-            bail!("file exceeds the 4 MiB limit");
-        }
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("file name is required"))?;
-        let folder = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if create {
-            self.dir.create_dir_all(folder)?;
-        }
-        let folder = self.dir.open_dir(folder)?;
-        let permissions = match folder.symlink_metadata(name) {
-            Ok(meta) if meta.is_file() && !create => Some(meta.permissions()),
-            Ok(_) => return Err(io::Error::other("refusing to replace a directory or link").into()),
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        if create {
-            let mut created = folder.open_with(
-                name,
-                cap_std::fs::OpenOptions::new().write(true).create_new(true),
-            )?;
-            if let Err(error) = created
-                .write_all(content.as_bytes())
-                .and_then(|()| created.sync_all())
-            {
-                drop(created);
-                let _removed = folder.remove_file(name);
-                return Err(error.into());
-            }
-            return Ok(());
-        }
-        let mut temp = TempFile::new(&folder)?;
-        let file = temp.as_file_mut();
-        file.write_all(content.as_bytes())?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.sync_all()?;
-        Ok(temp.replace(name)?)
+    fn search(
+        &self,
+        browse: &ene_workspace::Browse,
+        search: ene_workspace::Search<'_>,
+    ) -> Result<Output> {
+        Ok(serde_json::to_value(self.inner.search(browse, search)?)?.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    fn read_args(path: &str) -> ene_workspace::ReadArgs {
+        ene_workspace::ReadArgs {
+            path: PathBuf::from(path),
+            offset: NonZeroUsize::MIN,
+            limit: NonZeroUsize::MAX,
+        }
+    }
+
+    fn write_args(path: &str, content: &str, revision: Option<&str>) -> ene_workspace::WriteArgs {
+        ene_workspace::WriteArgs {
+            path: PathBuf::from(path),
+            content: content.into(),
+            revision: revision.map(str::to_owned),
+        }
+    }
 
     #[tokio::test]
     async fn workspace_image_is_returned_as_a_frame() -> anyhow::Result<()> {
@@ -397,24 +230,26 @@ mod tests {
     fn workspace_write_requires_the_revision_that_was_read() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = Workspace::open(directory.path())?;
-        let path = Path::new("notes.md");
-        workspace.change(path, FileChange::Write("before", None))?;
-        let result = workspace.read(path, NonZeroUsize::MIN, 1)?;
-        let revision = result.metadata["revision"].as_str().expect("file revision");
-        std::fs::write(directory.path().join(path), "changed by user")?;
+        workspace.write(&write_args("notes.md", "before", None))?;
+        let read = workspace.read(&read_args("notes.md"))?;
+        let revision = read.metadata["revision"].as_str().expect("file revision");
+        std::fs::write(directory.path().join("notes.md"), "changed by user")?;
         assert_eq!(
             workspace
-                .change(path, FileChange::Write("overwrite", Some(revision)))
+                .write(&write_args("notes.md", "overwrite", Some(revision)))
                 .unwrap_err()
                 .to_string(),
             "file contents changed since the last read"
         );
         assert!(
             workspace
-                .change(path, FileChange::Write("create", None))
+                .write(&write_args("notes.md", "create", None))
                 .is_err()
         );
-        assert_eq!(workspace.load(path)?, b"changed by user");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("notes.md"))?,
+            "changed by user"
+        );
         Ok(())
     }
 }

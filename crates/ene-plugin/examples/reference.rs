@@ -5,11 +5,10 @@ mod guest {
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
 
-    #[plugin_fn]
-    pub fn ene_initialize() -> FnResult<Json<Value>> {
-        Ok(Json(
-            json!({"events":true,"state":true,"consultation":true,"cancellation":true,"formats":["pcm_s16le"]}),
-        ))
+    ene_plugin::export! {
+        pub fn ene_initialize() -> Result<Value, Failure> {
+            Ok(json!({"events":true,"state":true,"consultation":true,"cancellation":true,"formats":["pcm_s16le"]}))
+        }
     }
 
     thread_local! {
@@ -41,7 +40,7 @@ mod guest {
             .collect()
     }
 
-    fn harness(input: &HarnessInput) -> Result<HarnessEvent, extism_pdk::Error> {
+    fn harness(input: &HarnessInput) -> Result<HarnessEvent, Failure> {
         Ok(match input {
             HarnessInput::Start { prompt, cwd } => {
                 // The host opens a session only when it holds none, so a
@@ -87,7 +86,7 @@ mod guest {
             }
             HarnessInput::Prompt { prompt } => {
                 if STEP.get() != Step::Live {
-                    return Err(extism_pdk::Error::msg("no harness session"));
+                    return Err(Failure::new("no harness session"));
                 }
                 let follow_up = text_of(prompt);
                 let cwd = CWD.with_borrow(Clone::clone);
@@ -105,10 +104,10 @@ mod guest {
                 outcome,
             } => {
                 if STEP.get() != Step::AwaitingPermission {
-                    return Err(extism_pdk::Error::msg("no permission request"));
+                    return Err(Failure::new("no permission request"));
                 }
                 if request_id != PERMISSION {
-                    return Err(extism_pdk::Error::msg("wrong permission request"));
+                    return Err(Failure::new("wrong permission request"));
                 }
                 STEP.set(Step::Live);
                 let allowed = matches!(
@@ -160,87 +159,84 @@ mod guest {
         })
     }
 
-    fn emit_update(update: SessionUpdate) -> Result<(), extism_pdk::Error> {
+    fn emit_update(update: SessionUpdate) -> Result<(), Failure> {
         emit(Event::Harness {
             event: HarnessEvent::Update { update },
         })
     }
 
-    #[plugin_fn]
-    pub fn ene_invoke(Json(operation): Json<Operation>) -> FnResult<Json<Value>> {
-        match operation {
-            Operation::Transcribe { request } => {
-                if request.sample_rate != 16_000 || request.pcm_base64.is_empty() {
-                    return Err(
-                        extism_pdk::Error::msg("expected nonempty 16 kHz fixture audio").into(),
-                    );
+    ene_plugin::export! {
+        pub fn ene_invoke(operation: Operation) -> Result<Value, Failure> {
+            match operation {
+                Operation::Transcribe { request } => {
+                    if request.sample_rate != 16_000 || request.pcm_base64.is_empty() {
+                        return Err(Failure::new("expected nonempty 16 kHz fixture audio"));
+                    }
+                    return Ok(serde_json::to_value(TranscriptionResult {
+                        text: "reference transcript".into(),
+                    })?);
                 }
-                return Ok(Json(serde_json::to_value(TranscriptionResult {
-                    text: "reference transcript".into(),
-                })?));
-            }
-            Operation::Observe {
-                application, idle, ..
-            } => {
-                return Ok(Json(json!({"observation":application,"interpretation":
-                    if idle == Some(true) { "離席中" } else { "前面アプリを検出" }})));
-            }
-            Operation::Character { target, event } => {
-                if let CharacterEvent::Custom { data, .. } = &event {
-                    let name = data
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| extism_pdk::Error::msg("name required"))?;
-                    emit(Event::Character {
-                        target,
-                        action: CharacterAction::Expression {
-                            name: name.into(),
-                            duration_ms: 0,
+                Operation::Observe {
+                    application, idle, ..
+                } => {
+                    return Ok(json!({"observation":application,"interpretation":
+                        if idle == Some(true) { "離席中" } else { "前面アプリを検出" }}));
+                }
+                Operation::Character { target, event } => {
+                    if let CharacterEvent::Custom { data, .. } = &event {
+                        let name = data
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| Failure::new("name required"))?;
+                        emit(Event::Character {
+                            target,
+                            action: CharacterAction::Expression {
+                                name: name.into(),
+                                duration_ms: 0,
+                            },
+                        })?;
+                        return Ok(json!({}));
+                    }
+                    if matches!(
+                        event,
+                        CharacterEvent::Activated | CharacterEvent::ConversationFinished { .. }
+                    ) {
+                        // The state service holds a JSON value, so a stored count
+                        // survives a host that changed its own bookkeeping.
+                        let count = state_read("visits")?
+                            .and_then(|value| value.as_u64())
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .ok_or_else(|| Failure::new("visit count overflow"))?;
+                        state_write("visits", json!(count))?;
+                        emit(Event::Character {
+                            target,
+                            action: CharacterAction::Expression {
+                                name: "happy".into(),
+                                duration_ms: 1500,
+                            },
+                        })?;
+                        return Ok(json!({"visits":count}));
+                    }
+                }
+                Operation::Harness { input } => {
+                    let event = harness(&input)?;
+                    emit(Event::Harness { event })?;
+                }
+                Operation::Hook { event } => {
+                    let decision = match event {
+                        HookEvent::Perception { .. } => HookDecision::MaskPerception {
+                            observation: false,
+                            interpretation: true,
                         },
-                    })?;
-                    return Ok(Json(json!({})));
+                        HookEvent::PreSpeech { .. } => HookDecision::TuneSpeech { speed: 1.05 },
+                        _ => HookDecision::Continue,
+                    };
+                    return Ok(serde_json::to_value(decision)?);
                 }
-                if matches!(
-                    event,
-                    CharacterEvent::Activated | CharacterEvent::ConversationFinished { .. }
-                ) {
-                    let count = service::<Option<u64>>(ServiceRequest::StateRead {
-                        key: "visits".into(),
-                    })?
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| extism_pdk::Error::msg("visit count overflow"))?;
-                    service::<()>(ServiceRequest::StateWrite {
-                        key: "visits".into(),
-                        value: json!(count),
-                    })?;
-                    emit(Event::Character {
-                        target,
-                        action: CharacterAction::Expression {
-                            name: "happy".into(),
-                            duration_ms: 1500,
-                        },
-                    })?;
-                    return Ok(Json(json!({"visits":count})));
-                }
+                _ => return Err(Failure::new("unsupported operation")),
             }
-            Operation::Harness { input } => {
-                let event = harness(&input)?;
-                emit(Event::Harness { event })?;
-            }
-            Operation::Hook { event } => {
-                let decision = match event {
-                    HookEvent::Perception { .. } => HookDecision::MaskPerception {
-                        observation: false,
-                        interpretation: true,
-                    },
-                    HookEvent::PreSpeech { .. } => HookDecision::TuneSpeech { speed: 1.05 },
-                    _ => HookDecision::Continue,
-                };
-                return Ok(Json(serde_json::to_value(decision)?));
-            }
-            _ => return Err(extism_pdk::Error::msg("unsupported operation").into()),
+            Ok(json!({}))
         }
-        Ok(Json(json!({})))
     }
 }
