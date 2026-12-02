@@ -10,6 +10,7 @@ pub(crate) use pointer::{Action, Input, Pointer};
 use ene_vrm_wgpu::character::{AvatarState, Character};
 use glam::Vec2;
 
+#[cfg(windows)]
 pub(crate) fn pick_output<'a>(config: &Config, outputs: &'a [Output]) -> Option<&'a Output> {
     outputs
         .iter()

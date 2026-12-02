@@ -95,6 +95,7 @@ pub enum Event {
         character: String,
         paths: Vec<PathBuf>,
     },
+    #[cfg_attr(not(windows), allow(dead_code))]
     PerchLost {
         character: String,
     },

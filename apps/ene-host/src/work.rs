@@ -577,9 +577,12 @@ mod tests {
         let (host, running) = Actor::start(state.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {
-                let fail = "CREATE TRIGGER fail_step BEFORE UPDATE ON records
-                WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END";
-                sqlx::query(fail).execute(&actor.db).await?;
+                sqlx::raw_sql(
+                    "CREATE TRIGGER fail_start BEFORE UPDATE ON records
+                     WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+                )
+                .execute(&actor.db)
+                .await?;
                 let request = w::WorkInput {
                     session_id: "retry".into(),
                     companion_id: "ene".into(),
@@ -594,7 +597,7 @@ mod tests {
                     w::Outcome::Unspecified
                 );
                 assert_eq!(actor.send_work(request).await?, accepted);
-                sqlx::query("DROP TRIGGER fail_step")
+                sqlx::raw_sql("DROP TRIGGER fail_start")
                     .execute(&actor.db)
                     .await?;
                 actor.tick_work().await;
@@ -602,7 +605,12 @@ mod tests {
                     actor.work["retry"].session.runs[0].outcome,
                     w::Outcome::Running
                 );
-                sqlx::query(fail).execute(&actor.db).await?;
+                sqlx::raw_sql(
+                    "CREATE TRIGGER fail_finish BEFORE UPDATE ON records
+                     WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+                )
+                .execute(&actor.db)
+                .await?;
                 let result = Ok("done".into());
                 assert!(
                     actor
@@ -615,7 +623,7 @@ mod tests {
                     actor.work["retry"].session.runs[0].outcome,
                     w::Outcome::Running
                 );
-                sqlx::query("DROP TRIGGER fail_step")
+                sqlx::raw_sql("DROP TRIGGER fail_finish")
                     .execute(&actor.db)
                     .await?;
                 actor.finish_work("retry", &accepted.id, &result).await?;
