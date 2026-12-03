@@ -45,11 +45,15 @@ pub struct Output {
     pub name: String,
     pub origin: Vec2,
     pub size: Vec2,
+    /// Default foot position as a fraction of this output's width and height.
+    pub avatar_anchor: Vec2,
     pub units_per_logical_pixel: f32,
     pub buffer_scale: f32,
 }
 
 impl Output {
+    pub const CENTERED_AVATAR_ANCHOR: Vec2 = Vec2::new(0.5, 0.8);
+
     pub fn bounds(&self) -> Rect {
         Rect {
             min: self.origin,
@@ -84,7 +88,10 @@ pub struct Placement {
 impl Placement {
     pub fn new(config: &CharacterConfig, outputs: &[Output], depth: f32) -> Option<Self> {
         let output = pick_output(config, outputs)?;
-        let origin = output.desktop_position(resolved_position(config, Some(output))?);
+        let origin = config.position.map_or_else(
+            || output.origin + output.size * output.avatar_anchor,
+            |position| output.desktop_position(Vec2::from_array(position)),
+        );
         Some(Self {
             origin,
             scale: 3.2 * config.size_percent * output.units_per_logical_pixel,
@@ -115,12 +122,6 @@ fn pick_output<'a>(config: &CharacterConfig, outputs: &'a [Output]) -> Option<&'
         .iter()
         .find(|output| config.monitor.as_deref() == Some(output.name.as_str()))
         .or(outputs.first())
-}
-
-fn resolved_position(config: &CharacterConfig, output: Option<&Output>) -> Option<Vec2> {
-    config.position.map(Vec2::from_array).or_else(|| {
-        output.map(|output| output.size / output.units_per_logical_pixel * Vec2::new(0.5, 0.8))
-    })
 }
 
 /// What a character should load and how it is drawn.
@@ -253,6 +254,7 @@ mod tests {
             name: "primary".into(),
             origin: Vec2::new(0., 0.),
             size: Vec2::new(1920., 1080.),
+            avatar_anchor: Vec2::new(0.75, 0.8),
             units_per_logical_pixel: 1.,
             buffer_scale: 2.,
         };
@@ -276,5 +278,11 @@ mod tests {
             Some(Vec2::new(420., -120.))
         );
         assert_eq!(output.buffer_size(), Some([3840, 2160]));
+        let mut config = config;
+        config.position = None;
+        assert_eq!(
+            Placement::new(&config, &[output], 0.).map(|placement| placement.origin),
+            Some(Vec2::new(1440., 864.))
+        );
     }
 }

@@ -155,6 +155,7 @@ impl Scene {
             name: "test".into(),
             origin: Vec2::ZERO,
             size: Vec2::splat(512.),
+            avatar_anchor: Output::CENTERED_AVATAR_ANCHOR,
             units_per_logical_pixel: 1.,
             buffer_scale: 1.,
         });

@@ -41,6 +41,7 @@ pub(super) fn history_empty(window: &Window) -> bool {
 pub(super) fn can_send(window: &Window) -> bool {
     !window.companion.is_empty()
         && window.connected
+        && layout::onboarding_companion(window).is_none()
         && !window.draft.as_ref().is_some_and(|draft| draft.sending)
 }
 

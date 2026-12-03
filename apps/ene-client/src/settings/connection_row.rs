@@ -18,21 +18,23 @@ pub(super) fn row(
         .w_full()
         .px(px(16.))
         .py(px(12.))
-        .h_flex()
-        .justify_between()
+        .v_flex()
         .gap(px(12.))
         .child(
             div()
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .v_flex()
                 .gap(px(3.))
                 .child(
                     div()
                         .h_flex()
+                        .flex_wrap()
                         .gap(px(6.))
                         .child(
                             div()
+                                .max_w_full()
+                                .min_w_0()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme.ink)
@@ -85,7 +87,7 @@ fn row_actions(
     let id = connection.id.clone();
     let voice = connection.kind == w::ProviderKind::Voicevox;
     div()
-        .flex_none()
+        .w_full()
         .flex()
         .flex_row()
         .flex_wrap()

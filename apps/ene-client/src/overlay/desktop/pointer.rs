@@ -213,6 +213,7 @@ mod tests {
             name: format!("output-{key}"),
             origin: Vec2::new(x, 0.),
             size: Vec2::splat(200.),
+            avatar_anchor: Output::CENTERED_AVATAR_ANCHOR,
             units_per_logical_pixel: scale,
             buffer_scale: 1.,
         }

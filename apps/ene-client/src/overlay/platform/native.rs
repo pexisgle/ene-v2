@@ -229,6 +229,7 @@ impl Run {
             name: "Wayland".into(),
             origin: Vec2::ZERO,
             size: Vec2::new(size.width as f32, size.height as f32),
+            avatar_anchor: Output::CENTERED_AVATAR_ANCHOR,
             units_per_logical_pixel: window.scale_factor() as f32,
             buffer_scale: 1.,
         };

@@ -33,20 +33,8 @@ pub(super) fn root_frame(window: &Window, cx: &Context<Window>) -> AnyElement {
             voice::stop_or_cancel(this, cx);
         }))
         .child(render_bubble_stage(window, cx))
-        .when(!onboarding, |root| {
-            root.children(chat::chips(window, &theme, cx))
-                .child(composer::render_capsule_dock(window, cx))
-        })
-        .when(onboarding && window.menu_open, |root| {
-            // The avatar's context menu also opens before the composer is visible.
-            root.child(
-                div()
-                    .absolute()
-                    .bottom(px(14.))
-                    .right(px(14.))
-                    .child(menu::popover(window, &theme, cx, div().into_any_element())),
-            )
-        })
+        .children(chat::chips(window, &theme, cx))
+        .child(composer::render_capsule_dock(window, onboarding, cx))
         .into_any_element()
 }
 

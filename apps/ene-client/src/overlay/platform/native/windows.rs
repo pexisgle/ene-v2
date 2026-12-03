@@ -141,6 +141,7 @@ fn monitor_output(monitor: &MonitorHandle, key: u64) -> Output {
         name: monitor.name().unwrap_or_else(|| format!("monitor-{key}")),
         origin: Vec2::new(position.x as f32, position.y as f32),
         size: Vec2::new(size.width as f32, size.height as f32),
+        avatar_anchor: Output::CENTERED_AVATAR_ANCHOR,
         units_per_logical_pixel: monitor.scale_factor() as f32,
         buffer_scale: 1.,
     }

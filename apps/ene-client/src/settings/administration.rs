@@ -300,7 +300,7 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
                 )
                 .child(widgets::action_button(
                     "avatar-center",
-                    "中央に戻す",
+                    "位置を戻す",
                     ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
                     cx,
                     |window, _, _| window.center_avatar(),

@@ -40,7 +40,7 @@ const MENU: [(&str, Action); 7] = [
     ("ウィンドウを隠す", Action::Hide),
     ("自動マイクのオン・オフ", Action::ToggleAutoMic),
     ("音声のオン・オフ", Action::Mute),
-    ("アバターを中央に戻す", Action::Center),
+    ("アバターの位置を戻す", Action::Center),
     ("ene を終了", Action::Quit),
 ];
 

@@ -23,6 +23,7 @@ impl Harness {
             name: "screen".into(),
             origin: glam::Vec2::ZERO,
             size: glam::Vec2::splat(100.),
+            avatar_anchor: Output::CENTERED_AVATAR_ANCHOR,
             units_per_logical_pixel: 1.,
             buffer_scale: 1.,
         });

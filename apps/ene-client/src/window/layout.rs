@@ -270,6 +270,10 @@ pub(super) fn apply_size(
             .or_else(|| pod.bottom());
         window.resize_anchor = bottom.map(|bottom| (bottom, requested));
     }
+    // Wayland must commit the current frame before changing its window geometry.
+    #[cfg(target_os = "linux")]
+    gpui_window.defer(cx, move |window, _| window.resize(requested));
+    #[cfg(not(target_os = "linux"))]
     gpui_window.resize(requested);
 }
 

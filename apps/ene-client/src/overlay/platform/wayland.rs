@@ -151,6 +151,8 @@ impl Renderer {
             name,
             origin: Vec2::new(x as f32, y as f32),
             size: Vec2::new(width as f32, height as f32),
+            // Unplaced xdg_toplevels can open at the center of this output.
+            avatar_anchor: Vec2::new(0.83, 0.8),
             units_per_logical_pixel: 1.,
             buffer_scale: surface_scale(unit, width, height),
         };
