@@ -278,7 +278,15 @@ impl Actor {
         let session_id = session_id.to_owned();
         self.jobs.spawn(async move {
             let result = Arc::new(
-                run_work(&host, &models, &operation, binding, &history, &session_id).await,
+                Box::pin(run_work(
+                    &host,
+                    &models,
+                    &operation,
+                    binding,
+                    &history,
+                    &session_id,
+                ))
+                .await,
             );
             loop {
                 let session = session_id.clone();

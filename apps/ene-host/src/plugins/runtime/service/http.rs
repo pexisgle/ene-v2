@@ -70,7 +70,17 @@ pub trait HttpGrants: Send + Sync {
     fn allows(&self, provider: &str, url: &Url) -> bool;
     /// The headers `provider` sends with. The host attaches its credential
     /// here, so the value never reaches the plugin.
-    fn authorize(&self, provider: &str, headers: &mut HeaderMap) -> Result<(), Failure>;
+    fn authorize(&self, _provider: &str, _headers: &mut HeaderMap) -> Result<(), Failure> {
+        Err(Failure::new("http_denied"))
+    }
+
+    fn authorize_async<'a>(
+        &'a self,
+        provider: &'a str,
+        headers: &'a mut HeaderMap,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(std::future::ready(self.authorize(provider, headers)))
+    }
 }
 
 /// Refuses every exchange. The default for a host that has not opted in.
@@ -212,7 +222,12 @@ impl HttpBroker {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| Failure::new("invalid_method"))?;
         let mut headers = request_headers(&request.headers)?;
-        self.grants.authorize(provider, &mut headers)?;
+        self.grants.authorize_async(provider, &mut headers).await?;
+        let private_headers: Vec<_> = headers
+            .iter()
+            .filter(|(_, value)| value.is_sensitive())
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut call = self.client.request(method, url).headers(headers);
         if let Some(encoded) = request.body_base64 {
             call = call.body(
@@ -237,7 +252,7 @@ impl HttpBroker {
         let status = response.status().as_u16();
         let mut entry = Open {
             status,
-            headers: copy_headers(response.headers()),
+            headers: copy_headers(response.headers(), &private_headers),
             pending: Bytes::new(),
             stream: None,
         };
@@ -842,8 +857,10 @@ mod tests {
             );
         }
         headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let custom = HeaderName::from_static("x-custom-key");
+        headers.insert(&custom, HeaderValue::from_static("host-secret"));
         assert_eq!(
-            copy_headers(&headers),
+            copy_headers(&headers, &[custom]),
             BTreeMap::from([("content-type".into(), "application/json".into())])
         );
     }

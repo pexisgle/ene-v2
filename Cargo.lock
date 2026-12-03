@@ -2594,6 +2594,7 @@ dependencies = [
  "rtrb",
  "rustix 1.1.6",
  "schemars 1.2.3",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2665,6 +2666,7 @@ dependencies = [
  "rig-reqwest",
  "rmcp",
  "rustix 1.1.6",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2680,15 +2682,6 @@ dependencies = [
  "which",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
-]
-
-[[package]]
-name = "ene-openrouter-wasm"
-version = "0.1.8"
-dependencies = [
- "base64 0.23.1",
- "ene-plugin",
- "serde_json",
 ]
 
 [[package]]
@@ -2722,8 +2715,10 @@ name = "ene-plugin"
 version = "0.1.8"
 dependencies = [
  "agent-client-protocol-schema",
+ "base64 0.23.1",
  "serde",
  "serde_json",
+ "wav-codec",
 ]
 
 [[package]]
@@ -2736,6 +2731,7 @@ dependencies = [
  "ene-plugin",
  "hex",
  "parking_lot 0.13.0",
+ "private-fs",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2744,6 +2740,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "wasmtime",
  "wat",
 ]
@@ -5537,6 +5534,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "job-provider"
+version = "0.1.8"
+dependencies = [
+ "ene-plugin",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7200,6 +7206,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openrouter-wasm"
+version = "0.1.8"
+dependencies = [
+ "base64 0.23.1",
+ "ene-plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8147,6 +8162,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reference"
+version = "0.1.8"
+dependencies = [
+ "ene-plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "referencing"
 version = "0.63.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8750,6 +8773,15 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "sakura"
+version = "0.1.8"
+dependencies = [
+ "ene-plugin",
+ "serde_json",
+ "voicevox-api",
+]
 
 [[package]]
 name = "same-file"
@@ -9364,6 +9396,14 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "speech-fixture"
+version = "0.1.8"
+dependencies = [
+ "ene-plugin",
+ "serde_json",
 ]
 
 [[package]]
@@ -10666,6 +10706,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "voicevox"
+version = "0.1.8"
+dependencies = [
+ "ene-plugin",
+ "serde_json",
+ "voicevox-api",
+]
+
+[[package]]
+name = "voicevox-api"
+version = "0.1.8"
+dependencies = [
+ "base64 0.23.1",
+ "ene-plugin",
+ "form_urlencoded",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

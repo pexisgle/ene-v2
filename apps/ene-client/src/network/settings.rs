@@ -90,7 +90,8 @@ pub(super) async fn setup_provider(
     reload(clients, updates).await?;
     let ids = match clients
         .settings
-        .models(w::Id {
+        .models(w::ModelListRequest {
+            role: w::model_selection::Role::Dialogue.into(),
             id: saved.id.clone(),
             ..Default::default()
         })

@@ -1,0 +1,36 @@
+{
+  "contract_version": 9,
+  "id": "ollama",
+  "name": "Ollama",
+  "version": "1.0.0",
+  "entrypoints": [
+    {
+      "id": "models",
+      "target": "host",
+      "provides": [
+        "llm"
+      ],
+      "provider": {
+        "id": "ollama",
+        "auth": {
+          "type": "none"
+        },
+        "destinations": [
+          "http://127.0.0.1:11434"
+        ],
+        "operations": {
+          "llm": {
+            "route": {
+              "rig": "openai"
+            },
+            "preset": {
+              "label": "Ollama（ローカル）",
+              "endpoint": "http://127.0.0.1:11434/v1",
+              "order": 70
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -6,6 +6,29 @@ mod history;
 use crate::{actor::Actor, config::HostArgs};
 use anyhow::Result;
 
+#[cfg(test)]
+pub(crate) async fn test_endpoint(
+    host: crate::actor::Host,
+) -> Result<(
+    String,
+    tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
+)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/rpc", listener.local_addr()?);
+    let shutdown = host.shutdown.clone();
+    let router = api::router(
+        host,
+        auth::Guard::with_allowed_hosts("test-token".into(), ""),
+        [1; 32],
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+    Ok((endpoint, tokio_util::task::AbortOnDropHandle::new(server)))
+}
+
 pub async fn run(args: HostArgs) -> Result<()> {
     use tracing_subscriber::{EnvFilter, filter::filter_fn, prelude::*};
     let events = tracing_subscriber::fmt::layer()

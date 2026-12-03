@@ -3,12 +3,14 @@
 //! The actor holds the speech floor while this job runs, so a cancelled floor
 //! stops the stream without waiting for the engine to answer.
 
-use super::{AudioPacket, Tuning, WIRE_RATE, resample_pcm16_mono, synthesize};
+use super::{AudioPacket, Tuning, WIRE_RATE, synthesis};
 use crate::{
     actor::Host,
     model::{Model, Models, truncate},
 };
 use ene_rpc as w;
+use ene_rpc::pcm::{StreamingResampler, decode, encode};
+use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 /// One utterance's streaming state: the device it plays on, the utterance it
@@ -16,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Utterance {
     pub(super) host: Host,
     pub(super) db: sqlx::SqlitePool,
-    pub(super) audio: tokio::sync::broadcast::Sender<AudioPacket>,
     pub(super) device_id: String,
     pub(super) generation: u64,
     pub(super) companion_id: String,
@@ -24,6 +25,39 @@ pub(crate) struct Utterance {
     pub(super) voice: String,
     pub(super) tuning: Tuning,
     pub(super) cancel: CancellationToken,
+}
+
+impl Utterance {
+    /// Publish samples and stream boundaries only while this utterance owns this device.
+    async fn send(&self, output: w::AudioOutput) -> bool {
+        let packet = AudioPacket {
+            device_id: self.device_id.clone(),
+            output: w::AudioOutput {
+                utterance_id: self.utterance_id.clone(),
+                companion_id: self.companion_id.clone(),
+                generation: self.generation,
+                ..output
+            },
+        };
+        self.host
+            .call(move |actor| {
+                Box::pin(async move {
+                    let output = &packet.output;
+                    let current = actor.speech.floor.as_ref().is_some_and(|(companion, id)| {
+                        *companion == output.companion_id && *id == output.utterance_id
+                    }) && actor
+                        .activations
+                        .get(output.companion_id.as_str())
+                        .is_some_and(|active| {
+                            active.generation == output.generation
+                                && active.device_id == packet.device_id
+                        });
+                    Ok(current && actor.audio.send(packet).is_ok())
+                })
+            })
+            .await
+            .unwrap_or(false)
+    }
 }
 
 /// Synthesizes queued sentences and streams their PCM to the active device.
@@ -36,16 +70,12 @@ pub(super) async fn speak_sentences(
 ) {
     let completed = stream_sentences(models, selection, connection, &utterance, &mut queue).await;
     if !completed && !utterance.cancel.is_cancelled() {
-        let _closed = utterance.audio.send(AudioPacket {
-            device_id: utterance.device_id.clone(),
-            output: w::AudioOutput {
-                utterance_id: utterance.utterance_id.clone(),
-                companion_id: utterance.companion_id.clone(),
-                generation: utterance.generation,
+        utterance
+            .send(w::AudioOutput {
                 stop: true,
                 ..Default::default()
-            },
-        });
+            })
+            .await;
     }
     close(&utterance, &utterance.cancel).await;
 }
@@ -81,27 +111,22 @@ async fn stream_sentences(
     };
     let mut spoken = false;
     while let Some(sentence) = next_sentence(queue, &cancel).await {
-        let Some((pcm, rate)) = render(&model, &sentence, &utterance.voice, &tuning, &cancel).await
-        else {
-            return false;
-        };
-        spoken = true;
-        if !play(utterance, &pcm, rate, &cancel).await {
+        if !render_and_play(&model, &sentence, utterance, &tuning)
+            .await
+            .unwrap_or(false)
+        {
             return false;
         }
+        spoken = true;
     }
     if !cancel.is_cancelled() && spoken {
-        let _closed = utterance.audio.send(AudioPacket {
-            device_id: utterance.device_id.clone(),
-            output: w::AudioOutput {
-                utterance_id: utterance.utterance_id.clone(),
-                companion_id: utterance.companion_id.clone(),
-                generation: utterance.generation,
+        utterance
+            .send(w::AudioOutput {
                 sample_rate: WIRE_RATE,
                 end: true,
                 ..Default::default()
-            },
-        });
+            })
+            .await;
     }
     true
 }
@@ -118,36 +143,100 @@ async fn next_sentence(
     }
 }
 
-/// Synthesizes one sentence and normalizes it to the wire rate, so the client
-/// receives one format whatever the engine answered.
-async fn render(
+/// Keeps one resampler for a sentence so an HTTP chunk boundary never resets its filter.
+async fn render_and_play(
     model: &Model,
     sentence: &str,
-    voice: &str,
+    utterance: &Utterance,
     tuning: &Tuning,
-    cancel: &CancellationToken,
-) -> Option<(Vec<u8>, u32)> {
-    let (pcm, rate) = tokio::select! {
-        () = cancel.cancelled() => return None,
-        result = synthesize(model, truncate(sentence, 4096), voice.to_owned(), tuning, cancel) => result.ok()?,
+) -> anyhow::Result<bool> {
+    // The network deadline measures the engine, independent of how long playback
+    // takes. Both futures end with this utterance; its byte and event budgets
+    // bound everything queued between them.
+    let (sender, mut audio) = tokio::sync::mpsc::unbounded_channel();
+    let render = render_samples(model, sentence, utterance, tuning, sender);
+    let playback = async {
+        while let Some(pcm) = audio.recv().await {
+            anyhow::ensure!(
+                play(utterance, &pcm, WIRE_RATE, &utterance.cancel).await,
+                "playback interrupted"
+            );
+        }
+        anyhow::Ok(())
     };
-    if pcm.len() > 12 * 1024 * 1024 || !pcm.len().is_multiple_of(2) || rate == 0 {
-        return None;
+    let (spoken, ()) = tokio::try_join!(render, playback)?;
+    Ok(spoken)
+}
+
+async fn render_samples(
+    model: &Model,
+    sentence: &str,
+    utterance: &Utterance,
+    tuning: &Tuning,
+    audio: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> anyhow::Result<bool> {
+    let cancel = &utterance.cancel;
+    let stream = synthesis::samples(
+        model,
+        truncate(sentence, 4096),
+        utterance.voice.clone(),
+        tuning,
+        cancel,
+    );
+    tokio::pin!(stream);
+    let mut filter = None;
+    let mut received = 0;
+    let mut produced = 0;
+    loop {
+        let part = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(false),
+            part = stream.next() => part,
+        };
+        let Some(part) = part else { break };
+        let (pcm, rate) = part?;
+        received += pcm.len();
+        anyhow::ensure!(
+            received <= 12 * 1024 * 1024
+                && pcm.len().is_multiple_of(2)
+                && (8000..=192_000).contains(&rate),
+            "invalid speech audio"
+        );
+        // Bound CPU and memory even when a buffered provider returns a very long clip.
+        for chunk in pcm.chunks(8192) {
+            let converted;
+            let chunk = if rate == WIRE_RATE {
+                chunk
+            } else {
+                let resampler = match &mut filter {
+                    Some(resampler) => resampler,
+                    None => filter.insert(StreamingResampler::new(rate, WIRE_RATE)?),
+                };
+                converted = encode(&resampler.push(&decode(chunk))?);
+                &converted
+            };
+            produced += chunk.len();
+            anyhow::ensure!(produced <= 12 * 1024 * 1024, "speech exceeds audio budget");
+            if !chunk.is_empty() {
+                audio
+                    .send(chunk.to_owned())
+                    .map_err(|_| anyhow::anyhow!("playback interrupted"))?;
+            }
+        }
     }
-    let pcm = if rate == WIRE_RATE {
-        pcm
-    } else {
-        // Resampling one sentence is pure CPU work; it runs off the runtime so
-        // the queued sentences and the transcription stream keep flowing.
-        tokio::task::spawn_blocking(move || resample_pcm16_mono(&pcm, rate, WIRE_RATE))
-            .await
-            .ok()?
-            .ok()?
-    };
-    if pcm.len() > 12 * 1024 * 1024 || !pcm.len().is_multiple_of(2) {
-        return None;
+    if let Some(mut filter) = filter {
+        let tail = encode(&filter.finish()?);
+        anyhow::ensure!(
+            produced + tail.len() <= 12 * 1024 * 1024,
+            "speech exceeds audio budget"
+        );
+        if !tail.is_empty() {
+            audio
+                .send(tail)
+                .map_err(|_| anyhow::anyhow!("playback interrupted"))?;
+        }
     }
-    Some((pcm, WIRE_RATE))
+    Ok(received > 0)
 }
 
 /// Streams one sentence at its own pace; `false` means the listener left.
@@ -156,23 +245,23 @@ async fn play(utterance: &Utterance, pcm: &[u8], rate: u32, cancel: &Cancellatio
         if cancel.is_cancelled() {
             return false;
         }
-        let packet = AudioPacket {
-            device_id: utterance.device_id.clone(),
-            output: w::AudioOutput {
-                utterance_id: utterance.utterance_id.clone(),
-                companion_id: utterance.companion_id.clone(),
-                generation: utterance.generation,
+        if !utterance
+            .send(w::AudioOutput {
                 pcm: chunk.to_vec(),
                 sample_rate: rate,
                 ..Default::default()
-            },
-        };
-        if utterance.audio.send(packet).is_err() {
+            })
+            .await
+        {
             return false;
         }
         let duration =
             std::time::Duration::from_secs_f64(chunk.len() as f64 / f64::from(rate) / 2.0);
-        tokio::time::sleep(duration.mul_f64(0.8)).await;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            () = tokio::time::sleep(duration.mul_f64(0.8)) => {}
+        }
     }
     true
 }

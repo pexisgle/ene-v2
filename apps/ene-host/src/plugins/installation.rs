@@ -1,57 +1,10 @@
-use crate::plugins::runtime::Package;
-use anyhow::{Result, ensure};
-use private_fs::PrivateDir;
+//! Old UUID directories belong exclusively to the host. Immutable ID/digest releases
+//! may also be active on a desktop and are retained when a registration is removed.
+use anyhow::Result;
+use ene_plugin_runtime::PluginRoots;
 use std::path::Path;
 
-pub(super) fn install(state: &Path, package: &Package) -> Result<String> {
-    let root = state.join("plugins");
-    PrivateDir::ensure(&root)?;
-    let directory = root.join(uuid::Uuid::new_v4().to_string());
-    let path = directory
-        .to_str()
-        .ok_or_else(|| crate::error::invalid("invalid installation path"))?;
-    // The package directory and every file in it are created through the
-    // private capability, so the plugin's code is never readable by another
-    // account, not even while it is being written.
-    let copy = (|| {
-        let installed = PrivateDir::ensure(&directory)?;
-        for name in std::iter::once("manifest.json").chain(
-            package
-                .manifest
-                .entrypoints
-                .iter()
-                .map(|entry| entry.file.as_str())
-                .filter(|name| !name.is_empty()),
-        ) {
-            let file = Path::new(name);
-            let body = package.code(name)?;
-            match file.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => {
-                    let leaf = file
-                        .file_name()
-                        .ok_or_else(|| crate::error::invalid("invalid plugin entry path"))?;
-                    installed
-                        .ensure_dir_all(parent)?
-                        .write_atomic_durable(leaf, body)?;
-                }
-                _ => installed.write_atomic_durable(file, body)?,
-            }
-        }
-        drop(installed);
-        ensure!(
-            Package::load(&directory)?.revision == package.revision,
-            "installed plugin digest differs"
-        );
-        Ok(())
-    })();
-    if copy.is_err() {
-        let _removed = std::fs::remove_dir_all(&directory);
-    }
-    copy?;
-    Ok(path.to_owned())
-}
-
-pub(super) fn is_installed(state: &Path, path: &Path) -> bool {
+fn is_legacy_install(state: &Path, path: &Path) -> bool {
     path.parent() == Some(state.join("plugins").as_path())
         && path
             .file_name()
@@ -59,14 +12,56 @@ pub(super) fn is_installed(state: &Path, path: &Path) -> bool {
             .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
 }
 
-pub(crate) fn retire(state: &Path, path: &str) {
-    let path = Path::new(path);
-    if is_installed(state, path)
-        && let Err(error) = std::fs::remove_dir_all(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("retired plugin package could not be removed");
+/// Clean up an obsolete layout only when its contents still match the retired registration.
+pub(super) async fn retire_legacy(roots: &PluginRoots, old: &ene_rpc::Plugin) -> Result<()> {
+    let Some(data) = roots.user.parent() else {
+        return Ok(());
+    };
+    if !is_legacy_install(data, Path::new(&old.path)) {
+        return Ok(());
     }
+    let roots = roots.clone();
+    let old = old.clone();
+    tokio::task::spawn_blocking(move || {
+        let path = Path::new(&old.path);
+        let Ok(package) = roots.load(path) else {
+            return;
+        };
+        if package.manifest.id != old.id
+            || package.revision != old.package_digest
+            || path.file_name() == Some(std::ffi::OsStr::new(&old.id))
+        {
+            return;
+        }
+        let Ok(directory) = private_fs::PrivateDir::open(path) else {
+            return;
+        };
+        let files = package
+            .manifest
+            .entrypoints
+            .iter()
+            .map(|e| e.file.as_str())
+            .filter(|s| !s.is_empty())
+            .chain(["manifest.json"])
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut parents = std::collections::BTreeSet::new();
+        for file in files {
+            if directory
+                .remove_file(file, private_fs::Durability::Full)
+                .is_err()
+            {
+                return;
+            }
+            parents.extend(Path::new(file).ancestors().skip(1));
+        }
+        drop(directory);
+        for parent in parents.into_iter().rev() {
+            // remove_dir succeeds only for an empty directory.
+            let _retired = std::fs::remove_dir(path.join(parent));
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -74,6 +69,7 @@ pub(crate) fn retire(state: &Path, path: &str) {
 async fn racing_registrations_keep_only_the_published_package() -> Result<()> {
     use crate::actor::Actor;
     use ene_rpc as w;
+    use private_fs::PrivateDir;
     let state = tempfile::tempdir()?;
     let source = state.path().join("source");
     PrivateDir::ensure(&source)?.write_atomic_durable(
@@ -112,10 +108,18 @@ async fn racing_registrations_keep_only_the_published_package() -> Result<()> {
         super::put_plugin(host.clone(), request(key)).await?,
         published
     );
-    let installed: Vec<_> = std::fs::read_dir(state.path().join("plugins"))?
+    let parent = state.path().join("plugins/sample");
+    let installed: Vec<_> = std::fs::read_dir(&parent)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<_>>()?;
     assert_eq!(installed, [Path::new(&published.path)]);
+    assert_eq!(
+        Path::new(&published.path),
+        parent.join(&published.package_digest)
+    );
+    std::fs::remove_dir_all(source)?;
+    let read = crate::plugins::roots_for_data(state.path())?.load(Path::new(&published.path))?;
+    assert_eq!(read.revision, published.package_digest);
     host.shutdown.cancel();
     running.await?;
     Ok(())

@@ -86,10 +86,15 @@ pub(crate) fn embedding_dimensions(connection: &Connection, model: &str) -> u32 
         return 0;
     }
     let name = model.rsplit('/').next().unwrap_or_default();
-    super::presets::SAKURA_EMBEDDINGS
-        .iter()
-        .find(|(id, _)| name.eq_ignore_ascii_case(id))
-        .map_or(0, |(_, width)| *width)
+    // Legacy native connections must retain their historical vector width even
+    // when the corresponding package has been removed. Packaged models use its manifest.
+    if name.eq_ignore_ascii_case("multilingual-e5-large") {
+        1024
+    } else if name.eq_ignore_ascii_case("qwen3-embedding-4b") {
+        2560
+    } else {
+        0
+    }
 }
 
 async fn download(http: &reqwest::Client) -> anyhow::Result<Catalog> {

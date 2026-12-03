@@ -21,6 +21,8 @@ enum Expected {
     Any,
     /// One raw HTTP exchange, terminated by a chunk with `done`.
     Http,
+    /// Normalized generation events terminated by Finish.
+    Generation,
     /// Exactly one model list.
     Models,
     /// Audio chunks terminated by `done`, or one result carrying an audio
@@ -57,6 +59,7 @@ impl Events {
             extension: operation.extension(),
             expected: match operation {
                 Operation::GenerateHttp { .. } => Expected::Http,
+                Operation::Generate { .. } => Expected::Generation,
                 Operation::ListModels { .. } => Expected::Models,
                 Operation::Synthesize { .. } => Expected::Audio,
                 Operation::Transcribe { .. } => Expected::Transcription,
@@ -86,6 +89,13 @@ impl Events {
             bail!("invalid_plugin_contract");
         }
         let progress = match (self.expected, event) {
+            (Expected::Generation, Event::Generation { event }) => {
+                if matches!(event, GenerationEvent::Finish { .. }) {
+                    Progress::Finished
+                } else {
+                    Progress::Streaming
+                }
+            }
             (Expected::Models, Event::Models { models }) => {
                 if models.len() > 32_768 {
                     bail!("invalid_plugin_contract");
@@ -171,7 +181,9 @@ impl Events {
     pub fn finish(&self) -> Result<()> {
         let complete = match self.expected {
             Expected::Any => true,
-            Expected::Http | Expected::Models => self.progress == Progress::Finished,
+            Expected::Http | Expected::Models | Expected::Generation => {
+                self.progress == Progress::Finished
+            }
             Expected::Audio | Expected::Transcription => {
                 self.needs_result() || self.progress == Progress::Finished
             }

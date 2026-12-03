@@ -62,7 +62,9 @@ impl Space {
             "dimensions": dimensions,
             "preprocessing": PREP,
         });
-        if let Some(plugin) = model.plugin() {
+        if let Some(space) = &model.embedding_space {
+            canonical["plugin"] = serde_json::json!(space);
+        } else if let Some(plugin) = model.plugin() {
             canonical["plugin"] = serde_json::json!([
                 model.connection.plugin_id,
                 model.connection.entrypoint,

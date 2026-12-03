@@ -1,0 +1,57 @@
+{
+  "contract_version": 9,
+  "id": "voicevox",
+  "name": "VOICEVOX",
+  "version": "1.0.1",
+  "entrypoints": [
+    {
+      "id": "tts",
+      "target": "host",
+      "provides": [
+        "tts"
+      ],
+      "provider": {
+        "id": "voicevox",
+        "auth": {
+          "type": "none"
+        },
+        "destinations": [
+          "http://127.0.0.1:50021"
+        ],
+        "operations": {
+          "tts": {
+            "route": "wasm",
+            "preset": {
+              "label": "VOICEVOX（ローカル）",
+              "endpoint": "http://127.0.0.1:50021",
+              "order": 10,
+              "signup_url": "https://voicevox.hiroshiba.jp/",
+              "suggested_models": [
+                "3:ずんだもん（ノーマル）",
+                "2:四国めたん（ノーマル）",
+                "8:春日部つむぎ（ノーマル）",
+                "10:雨晴はう（ノーマル）",
+                "9:波音リツ（ノーマル）",
+                "14:冥鳴ひまり（ノーマル）",
+                "16:九州そら（ノーマル）",
+                "67:WhiteCUL（ノーマル）",
+                "27:後鬼（人間ver.）",
+                "29:No.7（ノーマル）",
+                "43:櫻歌ミコ（ノーマル）",
+                "46:小夜/SAYO（ノーマル）",
+                "47:ナースロボ＿タイプＴ（ノーマル）",
+                "54:春歌ナナ（ノーマル）",
+                "55:猫使アル（ノーマル）",
+                "61:中国うさぎ（ノーマル）"
+              ]
+            }
+          }
+        }
+      },
+      "file": "provider.wasm",
+      "uses": [
+        "http"
+      ]
+    }
+  ]
+}

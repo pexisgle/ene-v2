@@ -96,7 +96,7 @@ pub(super) async fn validate_delete(
     db: &mut sqlx::SqliteConnection,
     kind: &str,
     id: &str,
-) -> Result<Option<String>> {
+) -> Result<()> {
     if kind == "character"
         && store::list::<w::Companion>(db, "companion")
             .await?
@@ -114,12 +114,15 @@ pub(super) async fn validate_delete(
     {
         return Err(conflict("companion has an active turn"));
     }
-    Ok(if kind == "plugin" {
-        let plugin: Option<w::Plugin> = store::get(db, kind, id).await?;
-        plugin.map(|plugin| plugin.path)
-    } else {
-        None
-    })
+    if kind == "plugin" {
+        sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('removed_bundle',?,1,'true') ON CONFLICT(kind,id) DO NOTHING")
+                .bind(id).execute(&mut *db).await?;
+        sqlx::query("DELETE FROM records WHERE kind='user_plugin_release' AND id=?")
+            .bind(id)
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn retire_connection(

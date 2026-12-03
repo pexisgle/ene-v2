@@ -1,0 +1,19 @@
+{
+  "contract_version": 9,
+  "id": "job-provider",
+  "name": "Job API example",
+  "version": "1.0.0",
+  "entrypoints": [{
+    "id": "llm",
+    "target": "host",
+    "file": "provider.wasm",
+    "provides": ["llm"],
+    "uses": ["http"],
+    "provider": {
+      "id": "jobs",
+      "auth": {"type": "bearer"},
+      "headers": {"x-organization": "jobs-example"},
+      "destinations": ["http://127.0.0.1:8080"]
+    }
+  }]
+}

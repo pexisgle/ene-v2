@@ -42,6 +42,7 @@ rig-reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver = "1"
 sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
 subtle = "2"
@@ -65,11 +66,16 @@ rustix = { version = "1", default-features = false, features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
 
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
 [dev-dependencies]
+tempfile.workspace = true
 regex = "1"
 tokio = { workspace = true, features = ["test-util"] }
 ene-rpc = { workspace = true, features = ["client"] }
-tempfile = "3"
 
 [lints]
 workspace = true

@@ -19,11 +19,33 @@ pub enum Operation {
         /// Adapter options from the connection; the host overwrites them.
         options: Value,
     },
+    /// Return model identifiers for an embedding or transcription operation.
+    ListProviderModels {
+        /// The model operation selected in settings.
+        extension: Extension,
+        /// The approved base URL for the operation.
+        endpoint: String,
+        /// Nonsecret operation settings.
+        options: Value,
+    },
+    /// Return selectable voice/style identifiers for a synthesis provider.
+    /// The response is a JSON array of model identifiers and display names.
+    ListVoices {
+        /// Base URL selected by the host.
+        endpoint: String,
+        /// Settings for this connection.
+        options: Value,
+    },
     /// Forward one OpenAI-compatible exchange to the provider through the
     /// broker. The guest is a transport, not a protocol decoder.
     GenerateHttp {
         /// The HTTP exchange to perform.
         request: HttpRequest,
+    },
+    /// Run a turn using the normalized generation contract.
+    Generate {
+        /// Model inputs for this turn.
+        request: super::GenerationRequest,
     },
     /// Embed the given texts.
     Embed {
@@ -79,9 +101,12 @@ impl Operation {
     /// The extension this operation serves.
     pub fn extension(&self) -> Extension {
         match self {
-            Self::ListModels { .. } | Self::GenerateHttp { .. } => Extension::Llm,
+            Self::ListModels { .. } | Self::GenerateHttp { .. } | Self::Generate { .. } => {
+                Extension::Llm
+            }
+            Self::ListProviderModels { extension, .. } => *extension,
             Self::Embed { .. } => Extension::Embedding,
-            Self::Synthesize { .. } => Extension::Tts,
+            Self::ListVoices { .. } | Self::Synthesize { .. } => Extension::Tts,
             Self::Transcribe { .. } => Extension::Stt,
             Self::Character { .. } => Extension::Character,
             Self::Observe { .. } => Extension::Perception,
@@ -113,6 +138,11 @@ pub enum Event {
     Http {
         /// The chunk of the response.
         chunk: HttpChunk,
+    },
+    /// Normalized output from a generation operation.
+    Generation {
+        /// Text, tool arguments or the final status.
+        event: super::GenerationEvent,
     },
     /// An action for the character to perform.
     Character {
@@ -151,7 +181,7 @@ impl Event {
     /// The extension this event comes from.
     pub fn extension(&self) -> Extension {
         match self {
-            Self::Models { .. } | Self::Http { .. } => Extension::Llm,
+            Self::Models { .. } | Self::Http { .. } | Self::Generation { .. } => Extension::Llm,
             Self::Character { .. } => Extension::Character,
             Self::Harness { .. } => Extension::Harness,
             Self::Audio { .. } => Extension::Tts,
@@ -182,6 +212,11 @@ pub enum ServiceRequest {
         key: String,
         /// Value to store.
         value: Value,
+    },
+    /// Wait between polls of a remote job. Covered by the invocation's deadline.
+    HttpWait {
+        /// Delay requested by the provider in milliseconds.
+        millis: u32,
     },
     /// Start an HTTP exchange through the broker.
     HttpOpen {
@@ -222,7 +257,10 @@ impl ServiceRequest {
             Self::Log { .. } => Service::Log,
             Self::Configuration => Service::Configuration,
             Self::StateRead { .. } | Self::StateWrite { .. } => Service::State,
-            Self::HttpOpen { .. } | Self::HttpRead { .. } | Self::HttpClose { .. } => Service::Http,
+            Self::HttpOpen { .. }
+            | Self::HttpRead { .. }
+            | Self::HttpClose { .. }
+            | Self::HttpWait { .. } => Service::Http,
             Self::AudioRead { .. } => Service::Http,
             Self::Tool { .. } => Service::Tools,
         }

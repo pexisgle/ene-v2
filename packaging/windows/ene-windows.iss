@@ -20,6 +20,8 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Files]
+Source: "{#BuildDir}\ene-bundled-files.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildDir}\ene-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\ene-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -35,3 +37,36 @@ Name: "{autoprograms}\ene"; Filename: "{app}\ene-client.exe"; WorkingDir: "{app}
 
 [Run]
 Filename: "{app}\ene-client.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,ene}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+var
+  PreviousBundleFiles: TArrayOfString;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Inventory, Relative, Filename: String;
+  CurrentFiles: TArrayOfString;
+  I, J: Integer;
+  Keep: Boolean;
+begin
+  Inventory := ExpandConstant('{app}\ene-bundled-files.txt');
+  if CurStep = ssInstall then
+    LoadStringsFromFile(Inventory, PreviousBundleFiles);
+  if CurStep <> ssPostInstall then Exit;
+  if not LoadStringsFromFile(Inventory, CurrentFiles) then Exit;
+  for I := 0 to GetArrayLength(PreviousBundleFiles) - 1 do begin
+    Relative := PreviousBundleFiles[I];
+    if (Relative = '') or (Pos('/', Relative) <= 1) or
+       (Pos('..', Relative) > 0) or (Pos(':', Relative) > 0) or
+       (Pos('\', Relative) > 0) then Continue;
+    Keep := False;
+    for J := 0 to GetArrayLength(CurrentFiles) - 1 do
+      if CompareText(CurrentFiles[J], Relative) = 0 then Keep := True;
+    if not Keep then begin
+      StringChangeEx(Relative, '/', '\', True);
+      Filename := ExpandConstant('{app}\plugins\') + Relative;
+      DeleteFile(Filename);
+      RemoveDir(ExtractFileDir(Filename));
+    end;
+  end;
+end;

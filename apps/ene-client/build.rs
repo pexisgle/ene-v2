@@ -1,6 +1,10 @@
 //! Links the Windows window and tray icon with the native resource compiler.
 
-fn main() -> Result<(), embed_resource::CompilationResult> {
+#[path = "../../packaging/cargo_plugins.rs"]
+mod cargo_plugins;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    cargo_plugins::stage()?;
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
@@ -16,4 +20,5 @@ fn main() -> Result<(), embed_resource::CompilationResult> {
         embed_resource::ParamsIncludeDirs([directory]),
     )
     .manifest_required()
+    .map_err(|error| format!("Windows resource compilation failed: {error:?}").into())
 }

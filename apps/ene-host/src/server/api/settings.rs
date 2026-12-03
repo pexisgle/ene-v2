@@ -65,24 +65,42 @@ impl w::SettingsService for Api {
         })
     });
 
-    unary!(list_providers, w::Empty, w::ProviderList, |_actor, _req| {
-        Ok(crate::model::presets::list())
-    });
+    async fn list_providers(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, w::Empty>,
+    ) -> ServiceResult<w::ProviderList> {
+        let db = self
+            .0
+            .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
+            .await
+            .map_err(rpc)?;
+        Response::ok(crate::plugins::catalog::list(&db).await.map_err(rpc)?)
+    }
 
     async fn models(
         &self,
         _: RequestContext,
-        request: ServiceRequest<'_, w::Id>,
+        request: ServiceRequest<'_, w::ModelListRequest>,
     ) -> ServiceResult<w::ModelList> {
-        let id = request.to_owned_message().id;
+        let query = request.to_owned_message();
+        let id = query.id;
         let (models, connection) = self.connection(id).await?;
+        let connection_revision = connection.revision;
         let model = models
-            .model(w::ModelSelection::default(), connection)
+            .model(
+                w::ModelSelection {
+                    role: query.role,
+                    ..Default::default()
+                },
+                connection,
+            )
             .await
             .map_err(rpc)?;
         let ids = model.models().await.map_err(rpc)?;
         Response::ok(w::ModelList {
             ids,
+            connection_revision,
             ..Default::default()
         })
     }
@@ -241,16 +259,11 @@ async fn check(
             }
         }
     } else {
-        if connection.adapter == "openrouter" {
-            models
-                .verify_openrouter_key(&connection)
-                .await
-                .map_err(rpc)?;
-        }
         let model = models
             .model(w::ModelSelection::default(), connection)
             .await
             .map_err(rpc)?;
+        models.verify_openrouter_key(&model).await.map_err(rpc)?;
         model.models().await.map_err(rpc)?;
     }
     Ok(0)

@@ -57,7 +57,7 @@ pub(crate) async fn try_run(
     session_id: &str,
 ) -> Result<Option<String>> {
     let plugin_id = connection.plugin_id.clone();
-    let (plugin, cwd) = host
+    let (plugin, db, cwd) = host
         .call(move |actor| {
             Box::pin(async move {
                 let mut db = actor.db.acquire().await?;
@@ -65,16 +65,13 @@ pub(crate) async fn try_run(
                     .await?
                     .filter(|plugin| plugin.enabled)
                     .ok_or_else(|| missing("harness plugin not enabled"))?;
-                Ok((plugin, actor.state.join("work")))
+                Ok((plugin, actor.db.clone(), actor.state.join("work")))
             })
         })
         .await?;
-    let path = PathBuf::from(&plugin.path);
-    let package = tokio::task::spawn_blocking(move || Package::load(&path)).await??;
-    ensure!(
-        package.revision == plugin.package_digest,
-        "harness manifest changed"
-    );
+    let package = crate::plugins::load_registered(&db, &plugin)
+        .await?
+        .context("harness package unavailable or changed")?;
     let entry = package.entry(&connection.entrypoint)?.clone();
     if !entry.provides.contains(&Extension::Harness) {
         return Ok(None);

@@ -101,6 +101,7 @@ def run(root, directory):
         )
         # Windows locks the running image. Launch a copy so another run can rebuild.
         binary = shutil.copy2(build_dir / "debug" / EXE, scratch / EXE)
+        shutil.copytree(build_dir / "debug" / "plugins", scratch / "plugins")
         version = subprocess.check_output([binary, "--version"], text=True, env=env)
         (scratch / "version.txt").write_text(version.split()[-1] + "\n")
         with (evidence / "host.log").open("ab") as log:

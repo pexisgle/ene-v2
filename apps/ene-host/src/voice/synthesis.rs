@@ -4,6 +4,7 @@ use super::{Tuning, options::Options};
 use crate::model::Model;
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::{Stream, StreamExt};
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,85 @@ use tokio_util::sync::CancellationToken;
 /// The answer is 16-bit mono PCM at the engine's own rate; the caller converts
 /// it to the wire rate once per utterance.
 pub(crate) async fn synthesize(
+    model: &Model,
+    text: &str,
+    voice: String,
+    tuning: &Tuning,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, u32)> {
+    let stream = samples(model, text, voice, tuning, cancel);
+    tokio::pin!(stream);
+    let mut clip = Vec::new();
+    let mut rate = 0;
+    while let Some(part) = stream.next().await {
+        let (pcm, source_rate) = part?;
+        rate = source_rate;
+        ensure!(
+            clip.len() + pcm.len() <= MAX_PLUGIN_AUDIO,
+            "speech exceeds audio budget"
+        );
+        clip.extend(pcm);
+    }
+    ensure!(rate != 0, "provider returned no audio");
+    Ok((clip, rate))
+}
+
+/// PCM yielded by the provider before the rest of this sentence has been synthesized.
+pub(super) fn samples<'a>(
+    model: &'a Model,
+    text: &'a str,
+    voice: String,
+    tuning: &'a Tuning,
+    cancel: &'a CancellationToken,
+) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
+    async_stream::try_stream! {
+        if let Some(plugin) = model.plugin() {
+            let mut request = ene_plugin::SynthesisRequest {
+                endpoint: plugin.endpoint().to_owned(),
+                options: plugin.options.clone(),
+                model: model.selection.model.clone(),
+                text: text.to_owned(), voice, speed: tuning.speed(),
+                format: ene_plugin::AudioFormat::Pcm16,
+            };
+            request.set_voice_tuning(tuning.pitch(), tuning.style());
+            let (send, mut events) = tokio::sync::mpsc::channel(8);
+            let operation = ene_plugin::Operation::Synthesize { request };
+            let call = plugin.invoke_events(operation, cancel, send);
+            tokio::pin!(call);
+            let mut result = None;
+            let mut audio = PcmEvents::default();
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
+                    event = events.recv() => Ok(event),
+                    reply = &mut call, if result.is_none() => {
+                        // The guest can finish while it still has audio in the channel.
+                        result = Some(reply);
+                        continue;
+                    }
+                }?;
+                let Some(event) = event else { break };
+                if let Some(chunk) = audio.push(event)? {
+                    yield chunk;
+                }
+            }
+            let (reply, services) = match result {
+                Some(reply) => reply?,
+                None => call.await?,
+            };
+            if audio.count == 0 {
+                yield audio_handle(reply, services.as_ref()).await?;
+            } else {
+                audio.finish()?;
+            }
+        } else {
+            yield buffered(model, text, voice, tuning, cancel).await?;
+        }
+    }
+}
+
+async fn buffered(
     model: &Model,
     text: &str,
     voice: String,
@@ -29,25 +109,6 @@ pub(crate) async fn synthesize(
             () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
             result = engine.synthesize(&model.connection, text, style, tuning, secret) => result,
         };
-    }
-    if let Some(plugin) = model.plugin() {
-        let (reply, events, services) = plugin
-            .invoke(
-                ene_plugin::Operation::Synthesize {
-                    request: ene_plugin::SynthesisRequest {
-                        endpoint: model.connection.endpoint.clone(),
-                        options: plugin.options.clone(),
-                        model: model.selection.model.clone(),
-                        text: text.into(),
-                        voice,
-                        speed: tuning.speed(),
-                        format: ene_plugin::AudioFormat::Pcm16,
-                    },
-                },
-                cancel,
-            )
-            .await?;
-        return plugin_audio(reply, events, services.as_ref()).await;
     }
     if let Some(provider) = model.gemini() {
         let voice = if voice.trim().is_empty() {
@@ -85,70 +146,96 @@ async fn decode_base64(data: impl AsRef<[u8]> + Send + 'static) -> Result<Vec<u8
 
 const MAX_PLUGIN_AUDIO: usize = 12 * 1024 * 1024;
 
-async fn plugin_audio(
+async fn audio_handle(
     reply: serde_json::Value,
-    events: Vec<ene_plugin::Event>,
     services: &crate::plugins::provider::ProviderServices,
 ) -> Result<(Vec<u8>, u32)> {
-    if events.is_empty() {
-        let audio: ene_plugin::SynthesisResult = serde_json::from_value(reply)?;
+    let audio: ene_plugin::SynthesisResult = serde_json::from_value(reply)?;
+    ensure!(
+        audio.bytes <= MAX_PLUGIN_AUDIO as u64 && (8000..=192_000).contains(&audio.sample_rate),
+        "invalid plugin audio handle"
+    );
+    let mut data = Vec::new();
+    loop {
+        let chunk = services.read_audio(&audio.handle).await?;
         ensure!(
-            audio.bytes <= MAX_PLUGIN_AUDIO as u64 && (8000..=192_000).contains(&audio.sample_rate),
-            "invalid plugin audio handle"
+            (200..300).contains(&chunk.status),
+            "plugin audio request failed"
         );
-        let mut data = Vec::new();
-        loop {
-            let chunk = services.read_audio(&audio.handle).await?;
-            ensure!(
-                (200..300).contains(&chunk.status),
-                "plugin audio request failed"
-            );
-            data.extend(decode_base64(chunk.data_base64).await?);
-            ensure!(
-                data.len() as u64 <= audio.bytes,
-                "plugin exceeded declared audio size"
-            );
-            if chunk.done {
-                break;
-            }
+        data.extend(decode_base64(chunk.data_base64).await?);
+        ensure!(
+            data.len() as u64 <= audio.bytes,
+            "plugin exceeded declared audio size"
+        );
+        if chunk.done {
+            break;
         }
-        ensure!(data.len() as u64 == audio.bytes, "incomplete plugin audio");
-        if audio.format == ene_plugin::AudioFormat::Wav {
-            return decode_wav_async(data).await;
-        }
-        ensure!(data.len().is_multiple_of(2), "invalid PCM audio length");
-        return Ok((data, audio.sample_rate));
     }
-    let mut rate = 0;
-    let mut pcm = Vec::new();
-    let mut finished = false;
-    for event in events {
-        if let ene_plugin::Event::Audio {
+    ensure!(data.len() as u64 == audio.bytes, "incomplete plugin audio");
+    if audio.format == ene_plugin::AudioFormat::Wav {
+        return decode_wav_async(data).await;
+    }
+    ensure!(data.len().is_multiple_of(2), "invalid PCM audio length");
+    Ok((data, audio.sample_rate))
+}
+
+#[derive(Default)]
+struct PcmEvents {
+    count: usize,
+    bytes: usize,
+    rate: u32,
+    done: bool,
+    pending: Vec<u8>,
+}
+
+impl PcmEvents {
+    fn push(&mut self, event: ene_plugin::Event) -> Result<Option<(Vec<u8>, u32)>> {
+        let ene_plugin::Event::Audio {
             data_base64,
             sample_rate,
             done,
         } = event
-        {
-            ensure!(
-                !finished && (sample_rate == 0 || rate == 0 || sample_rate == rate),
-                "invalid plugin audio sequence"
-            );
-            if sample_rate > 0 {
-                rate = sample_rate;
-            }
-            pcm.extend(decode_base64(data_base64).await?);
-            ensure!(
-                pcm.len() <= MAX_PLUGIN_AUDIO,
-                "plugin returned too much audio"
-            );
-            finished = done;
+        else {
+            anyhow::bail!("unexpected speech event");
+        };
+        ensure!(
+            !self.done
+                && (sample_rate == 0
+                    || ((8_000..=192_000).contains(&sample_rate)
+                        && (self.rate == 0 || self.rate == sample_rate))),
+            "invalid plugin audio sequence"
+        );
+        if sample_rate != 0 {
+            self.rate = sample_rate;
         }
+        let bytes = STANDARD.decode(data_base64)?;
+        self.bytes += bytes.len();
+        ensure!(
+            self.bytes <= MAX_PLUGIN_AUDIO,
+            "plugin returned too much audio"
+        );
+        self.pending.extend(bytes);
+        self.count += 1;
+        self.done = done;
+        if self.rate == 0 || self.pending.len() < 2 {
+            return Ok(None);
+        }
+        let mut pcm = std::mem::take(&mut self.pending);
+        if pcm.len() % 2 == 1
+            && let Some(last) = pcm.pop()
+        {
+            self.pending.push(last);
+        }
+        Ok(Some((pcm, self.rate)))
     }
-    ensure!(
-        finished && pcm.len().is_multiple_of(2) && (8000..=192_000).contains(&rate),
-        "plugin did not return complete PCM audio"
-    );
-    Ok((pcm, rate))
+
+    fn finish(self) -> Result<()> {
+        ensure!(
+            self.done && self.pending.is_empty() && self.rate != 0 && self.bytes > 0,
+            "plugin did not return complete PCM audio"
+        );
+        Ok(())
+    }
 }
 
 /// OpenAI-compatible speech, including the Sakura AI Engine's `/audio/speech`.

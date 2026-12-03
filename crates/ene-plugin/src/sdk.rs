@@ -15,6 +15,9 @@
 //!
 //! Every import lives in the `ene` module. A guest that never calls one still
 //! links, because the module is only instantiated when the host builds it.
+mod http;
+pub use http::{HttpReader, http_json};
+
 use crate::{Event, Failure, HttpChunk, HttpRequest, ServiceRequest};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -201,6 +204,11 @@ pub fn service<T: DeserializeOwned>(request: ServiceRequest) -> Result<T, Failur
 /// Runs one host service and discards its reply without building a `Value`.
 fn acknowledged(request: ServiceRequest) -> Result<(), Failure> {
     service::<serde::de::IgnoredAny>(request).map(drop)
+}
+
+/// Wait between job-status requests. The host interrupts the wait on cancellation.
+pub fn http_wait(millis: u32) -> Result<(), Failure> {
+    acknowledged(ServiceRequest::HttpWait { millis })
 }
 
 /// Starts an HTTP exchange through the host broker.

@@ -188,6 +188,7 @@ mod guest {
                 model_list: true,
                 tool_calls: true,
                 openai_http: true,
+                ..LlmCapabilities::default()
             })
         }
     }

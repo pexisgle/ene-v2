@@ -166,29 +166,20 @@ impl Actor {
                 .collect(),
         };
         actor.restore().await?;
-        actor.jobs.spawn(crate::memory::backfill(
-            actor.models.clone(),
-            actor.db.clone(),
-            shutdown.clone(),
-        ));
-        if !cfg!(test) {
-            let models = actor.models.clone();
-            let stop = shutdown.clone();
-            actor.jobs.spawn(async move {
-                models.catalog.refresh(models.http, stop).await;
-            });
-        }
-        // A character plugin learns which companions the host restored before
-        // the first turn, so its own state is ready when the dialogue starts.
-        for companion in actor.conversations.companions() {
-            if let Err(error) =
-                crate::character::reactions::activate_character_plugins(&mut actor, &companion)
-                    .await
-            {
-                tracing::debug!(%error, %companion, "character activation was not delivered");
-            }
-        }
+        let (initialized, mut ready) = oneshot::channel();
         let running = tokio::spawn(async move {
+            // Register packages and migrate receivers before a schedule or embedding job can run.
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    result = &mut ready => if result.is_ok() { break; } else { return; },
+                    job = receive.recv() => match job {
+                        Some(job) => job(&mut actor).await,
+                        None => return,
+                    },
+                }
+            }
+            actor.start_background().await;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -224,7 +215,44 @@ impl Actor {
                 actor.jobs.shutdown().await;
             }
         });
+        if let Err(error) = async {
+            crate::plugins::catalog::ensure_bundled(&host).await?;
+            crate::configuration::providers::migrate(&host).await
+        }
+        .await
+        {
+            host.shutdown.cancel();
+            running.await?;
+            return Err(error);
+        }
+        initialized
+            .send(())
+            .map_err(|()| anyhow::anyhow!("actor stopped during initialization"))?;
         Ok((host, running))
+    }
+
+    async fn start_background(&mut self) {
+        self.jobs.spawn(crate::memory::backfill(
+            self.models.clone(),
+            self.db.clone(),
+            self.host.shutdown.clone(),
+        ));
+        if !cfg!(test) {
+            let models = self.models.clone();
+            let stop = self.host.shutdown.clone();
+            self.jobs.spawn(async move {
+                models.catalog.refresh(models.http, stop).await;
+            });
+        }
+        // A character plugin learns which companions the host restored before
+        // the first turn, so its own state is ready when the dialogue starts.
+        for companion in self.conversations.companions() {
+            if let Err(error) =
+                crate::character::reactions::activate_character_plugins(self, &companion).await
+            {
+                tracing::debug!(%error, %companion, "character activation was not delivered");
+            }
+        }
     }
 
     async fn restore(&mut self) -> Result<()> {

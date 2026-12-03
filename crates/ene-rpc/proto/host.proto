@@ -287,6 +287,8 @@ message Connection {
   string secret_env_var = 18;
   map<string, string> headers = 19;
   string auth_header = 20;
+  // Host-bound credential purpose of the selected package entrypoint.
+  string provider_auth_identity = 21;
 }
 message McpToolScope {
   bool all = 1;
@@ -327,8 +329,13 @@ message CredentialChange {
   string connection_id = 2;
   optional string secret = 3;
 }
+message ModelListRequest {
+  string id = 1;
+  ModelSelection.Role role = 2;
+}
 message ModelList {
   repeated string ids = 1;
+  int64 connection_revision = 2;
 }
 message ProviderList {
   repeated ProviderPreset presets = 1;
@@ -345,6 +352,9 @@ message ProviderPreset {
   uint32 embedding_dimensions = 8;
   // Fixed widths keyed by the ASCII-lowercase model name after the last slash.
   map<string, uint32> model_embedding_dimensions = 9;
+  string plugin_id = 10;
+  string entrypoint = 11;
+  repeated string suggested_models = 12;
 }
 message ProbeResult {
   string connection_id = 1;
@@ -451,6 +461,8 @@ message Plugin {
   repeated string destinations = 6;
   repeated string capabilities = 7;
   string package_digest = 8;
+  string version = 11;
+  map<string, string> provider_auth_identities = 12;
 }
 message PluginChange {
   Mutation mutation = 1;
@@ -624,7 +636,7 @@ service SettingsService {
   rpc DeleteConnection(DeleteRequest) returns (Empty);
   rpc SetCredential(CredentialChange) returns (Empty);
   rpc ListProviders(Empty) returns (ProviderList);
-  rpc Models(Id) returns (ModelList);
+  rpc Models(ModelListRequest) returns (ModelList);
   rpc McpTools(Id) returns (ModelList);
   rpc Probe(ProbeRequest) returns (ProbeResult);
   rpc PutPolicy(PolicyChange) returns (Policy);

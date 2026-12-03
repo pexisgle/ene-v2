@@ -65,8 +65,16 @@ impl Playback {
 
     pub(crate) fn push(&mut self, packet: &AudioOutput) -> Result<()> {
         if packet.stop {
-            if packet.companion_id.is_empty() || packet.companion_id == self.companion {
-                self.clear();
+            if packet.utterance_id.is_empty() {
+                if packet.companion_id.is_empty() || packet.companion_id == self.companion {
+                    self.interrupt();
+                }
+            } else {
+                // The stop may precede the first samples or arrive after a replacement.
+                self.interrupted.clone_from(&packet.utterance_id);
+                if self.utterance == packet.utterance_id {
+                    self.clear();
+                }
             }
             return Ok(());
         }
@@ -271,6 +279,21 @@ fn output<T: SizedSample + FromSample<f32>>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn late_audio_and_stop_from_an_interrupted_utterance_leave_the_new_speaker_alone() {
+        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()));
+        playback.begin("ene", "new");
+        let mut old = AudioOutput {
+            companion_id: "ene".into(),
+            utterance_id: "old".into(),
+            stop: true,
+            ..Default::default()
+        };
+        playback.push(&old).unwrap();
+        old.stop = false;
+        playback.push(&old).unwrap();
+        assert_eq!(playback.utterance, "new");
+    }
     #[test]
     fn clearing_playback_drops_the_companion_and_the_utterance() {
         let frame = Arc::new(AvatarFrameState::default());

@@ -41,7 +41,7 @@ pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Resul
         .await?;
     let mut tools = Vec::new();
     for plugin in plugins.into_iter().filter(|plugin| plugin.enabled).take(12) {
-        let Some(package) = load_registered(&plugin).await? else {
+        let Some(package) = load_registered(&db, &plugin).await? else {
             continue;
         };
         let services = PluginServices::new(plugin.id.clone(), db.clone());

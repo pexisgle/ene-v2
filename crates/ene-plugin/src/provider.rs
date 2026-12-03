@@ -19,9 +19,12 @@ pub struct LlmCapabilities {
     pub tool_calls: bool,
     /// Whether the plugin accepts `GenerateHttp`: an OpenAI-compatible HTTP
     /// request forwarded through the broker, answered with HTTP chunks. This
-    /// is the only generation format an LLM provider may serve.
+    /// keeps existing transport-only extensions compatible.
     #[serde(default)]
     pub openai_http: bool,
+    /// Whether the plugin accepts a normalized one-turn Generate operation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generate: bool,
 }
 
 /// How the host attaches a credential to a provider request.
@@ -36,6 +39,18 @@ pub enum AuthProfile {
     Header {
         /// Header name the credential is sent in.
         name: String,
+    },
+    /// Exchange the connection credential at a host-owned OAuth token endpoint.
+    TokenExchange {
+        /// Absolute token endpoint. The host sends the grant only to this URL.
+        token_endpoint: String,
+        /// Form field holding the stored credential, e.g. `client_secret` or `refresh_token`.
+        credential_field: String,
+        /// Public form values, such as `grant_type`, `client_id` and `scope`.
+        parameters: std::collections::BTreeMap<String, String>,
+        /// Optional JSON pointer to the access token (default `/access_token`).
+        #[serde(default)]
+        access_token_pointer: Option<String>,
     },
     /// A query parameter the provider names.
     ///

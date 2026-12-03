@@ -4,6 +4,7 @@
 mod audio;
 mod character;
 mod embedding;
+mod generation;
 mod harness;
 mod hook;
 mod http;
@@ -13,6 +14,7 @@ mod wire;
 pub use audio::*;
 pub use character::*;
 pub use embedding::*;
+pub use generation::*;
 pub use harness::*;
 pub use hook::*;
 pub use http::*;

@@ -53,6 +53,7 @@ type ModuleCache = Mutex<Vec<((String, String), Arc<Module>)>>;
 static MODULES: LazyLock<ModuleCache> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 pub struct Instance {
+    llm: Option<LlmCapabilities>,
     store: Store<State>,
     exports: Option<Exports>,
     package: Package,
@@ -461,6 +462,7 @@ impl Instance {
             }
         };
         let mut instance = Self {
+            llm: None,
             store,
             exports: Some(exports),
             package,
@@ -471,12 +473,21 @@ impl Instance {
         Ok(instance)
     }
 
-    /// Runs the guest's initialization hook. A provider entry declares its
-    /// capabilities there; anything less than streaming HTTP generation is not
-    /// a provider this host can use.
+    /// Returns the operations negotiated by this LLM entrypoint.
+    pub fn llm_capabilities(&self) -> Option<LlmCapabilities> {
+        self.llm
+    }
+
+    /// Collect the operations supported by this entrypoint.
     async fn initialize(&mut self, cancel: &CancellationToken) -> Result<()> {
         let entry = self.package.entry(&self.entrypoint)?;
-        let provider = entry.provider.is_some() && entry.provides.contains(&Extension::Llm);
+        let declared = entry
+            .provider
+            .as_ref()
+            .and_then(|p| p.operations.get(&Extension::Llm))
+            .map(|op| (op.route == ProviderRoute::Wasm, op.wasm_list));
+        let provider = entry.provides.contains(&Extension::Llm)
+            && declared.is_none_or(|(generate, list)| generate || list);
         let budget = Budget {
             cancel,
             events: None,
@@ -487,9 +498,24 @@ impl Instance {
             let capabilities = self
                 .call::<LlmCapabilities>(Function::Initialize, b"{}", None, budget)
                 .await?;
-            if !capabilities.streaming_text || !capabilities.openai_http {
+            if !(capabilities.generate
+                || capabilities.model_list
+                || (capabilities.openai_http && capabilities.streaming_text))
+            {
                 return Err(anyhow::anyhow!("unsupported_capability"));
             }
+            if let Some((generate, list)) = declared {
+                if list && !capabilities.model_list {
+                    return Err(anyhow::anyhow!("model discovery is unavailable"));
+                }
+                if generate
+                    && !(capabilities.generate
+                        || (capabilities.openai_http && capabilities.streaming_text))
+                {
+                    return Err(anyhow::anyhow!("model generation is unavailable"));
+                }
+            }
+            self.llm = Some(capabilities);
         } else {
             self.call::<Value>(Function::Initialize, b"{}", None, budget)
                 .await?;
@@ -515,7 +541,14 @@ impl Instance {
     ) -> Result<Value> {
         let entry = self.package.entry(&self.entrypoint)?;
         let extension = operation.extension();
-        if !entry.provides.contains(&extension) {
+        let accepted = match &operation {
+            Operation::Generate { .. } => self.llm.is_some_and(|c| c.generate),
+            Operation::GenerateHttp { .. } => {
+                self.llm.is_some_and(|c| c.openai_http && c.streaming_text)
+            }
+            _ => true,
+        };
+        if !accepted || !entry.provides.contains(&extension) {
             return Err(anyhow::anyhow!("unsupported_capability"));
         }
         let timeout = execution_timeout(extension == Extension::Harness);

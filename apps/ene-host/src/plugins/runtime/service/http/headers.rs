@@ -26,13 +26,19 @@ pub(super) fn request_headers(input: &BTreeMap<String, String>) -> Result<Header
 }
 
 /// The reply headers a plugin may see, bounded.
-pub(super) fn copy_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+pub(super) fn copy_headers(
+    headers: &HeaderMap,
+    private: &[HeaderName],
+) -> BTreeMap<String, String> {
     let mut copied = BTreeMap::new();
     let mut total = 0usize;
     for (name, value) in headers {
         // The host's own credential and transport details stay out of the
         // plugin's view.
-        if is_host_owned(name) || matches!(name.as_str(), "set-cookie" | "transfer-encoding") {
+        if private.contains(name)
+            || is_host_owned(name)
+            || matches!(name.as_str(), "set-cookie" | "transfer-encoding")
+        {
             continue;
         }
         let Ok(value) = value.to_str() else {

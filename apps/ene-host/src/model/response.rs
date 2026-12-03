@@ -153,15 +153,27 @@ impl Model {
     }
 
     /// Streams one reply, forwarding text deltas when a client is listening.
-    async fn reply(
+    pub(super) async fn reply(
         &self,
         request: &CompletionRequest,
         progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
     ) -> Result<CompletionResponse> {
-        let Some(progress) = progress else {
-            return self.complete(request.clone()).await;
-        };
+        if let Some(plugin) = self.plugin() {
+            let capabilities = plugin.llm_capabilities().await?;
+            if capabilities.generate {
+                return Box::pin(plugin.generate(
+                    &self.selection.model,
+                    request,
+                    capabilities,
+                    progress,
+                ))
+                .await;
+            }
+        }
         let adapter = self.completion()?;
+        let Some(progress) = progress else {
+            return adapter.call(request.clone()).await.map_err(provider_error);
+        };
         let mut stream = adapter.stream(request.clone()).map_err(provider_error)?;
         let mut text = String::new();
         while let Some(item) = stream.next().await {

@@ -11,10 +11,10 @@ async fn fixture_models(
     entry: &str,
     endpoint: String,
 ) -> Result<(Models, Connection)> {
-    let package = Package::load(path)?;
+    let package = crate::plugins::roots_for_data(root)?.import(path)?;
     let mut plugin = Plugin {
         id: package.manifest.id.clone(),
-        path: path.to_string_lossy().into_owned(),
+        path: package.root.to_string_lossy().into_owned(),
         enabled: true,
         package_digest: package.revision.clone(),
         ..Default::default()
@@ -66,7 +66,7 @@ async fn openrouter_guest_streams_split_arguments_and_propagates_errors() -> Res
     let path = root.path().join("package");
     fs::create_dir(&path)?;
     let mut manifest: Value = serde_json::from_str(include_str!(
-        "../../../../examples/plugins/openrouter-wasm/manifest.json"
+        "../../../../plugins/examples/openrouter-wasm/manifest.json"
     ))?;
     let provider = &mut manifest["entrypoints"][0]["provider"];
     provider["destinations"] = json!([endpoint]);
@@ -200,3 +200,8 @@ async fn speech_guest_reads_audio_events_and_caller_owned_handles() -> Result<()
     }
     Ok(())
 }
+
+mod anthropic;
+mod gemini;
+mod jobs;
+mod modalities;

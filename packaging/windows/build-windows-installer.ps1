@@ -31,8 +31,22 @@ try {
     cargo.exe build --release --locked --target $winTarget -p ene-host -p ene-client
     if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)." }
 
-    & $iscc "/DAppVersion=$version" "/DBuildDir=$buildDir" "/DCrtDir=$(Split-Path -Parent $crt)" "$PSScriptRoot\ene-windows.iss"
-    if ($LASTEXITCODE) { throw "Inno Setup compilation failed ($LASTEXITCODE)." }
+    $bundles = Join-Path ([IO.Path]::GetTempPath()) ("ene-plugins-" + [guid]::NewGuid())
+    [IO.Directory]::CreateDirectory($bundles) | Out-Null
+    try {
+        foreach ($file in Get-Content -LiteralPath "$buildDir\ene-bundled-files.txt" -Encoding UTF8) {
+            $destination = [IO.Path]::GetFullPath((Join-Path $bundles $file))
+            if (-not $destination.StartsWith($bundles + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Invalid bundled plugin path."
+            }
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+            Copy-Item -LiteralPath (Join-Path "$buildDir\plugins" $file) -Destination $destination
+        }
+        & $iscc "/DAppVersion=$version" "/DBuildDir=$buildDir" "/DBundleDir=$bundles" "/DCrtDir=$(Split-Path -Parent $crt)" "$PSScriptRoot\ene-windows.iss"
+        if ($LASTEXITCODE) { throw "Inno Setup compilation failed ($LASTEXITCODE)." }
+    } finally {
+        Remove-Item -LiteralPath $bundles -Recurse -Force
+    }
 } finally {
     Pop-Location
 }

@@ -9,7 +9,13 @@ members = [
     "crates/ene-rpc",
     "crates/ene-vrm-wgpu",
     "crates/ene-workspace",
-    "examples/plugins/openrouter-wasm",
+    "crates/ene-plugin/tests/fixtures/speech",
+    "plugins/bundled/sakura",
+    "plugins/bundled/voicevox",
+    "plugins/shared/voicevox-api",
+    "plugins/examples/job-provider",
+    "plugins/examples/openrouter-wasm",
+    "plugins/examples/reference",
 ]
 resolver = "3"
 

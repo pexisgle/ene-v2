@@ -503,7 +503,6 @@ mod tests {
     use super::*;
     use crate::actor::Actor;
     use ene_rpc::event::Payload;
-    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn an_interim_pass_waits_for_fresh_audio_and_a_spacing_gap() {
@@ -524,28 +523,9 @@ mod tests {
     async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
         let state = tempfile::tempdir()?;
         let (host, actor) = Actor::start(state.path().to_owned()).await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}/rpc", listener.local_addr()?);
-        let shutdown = CancellationToken::new();
-        let server = tokio::spawn({
-            let shutdown = shutdown.clone();
-            let host = host.clone();
-            async move {
-                axum::serve(
-                    listener,
-                    router(
-                        host,
-                        auth::Guard::with_allowed_hosts("test-token".into(), ""),
-                        [1; 32],
-                    ),
-                )
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
-            }
-        });
+        let (endpoint, server) = crate::server::test_endpoint(host.clone()).await?;
         Ok((endpoint, async move {
             host.shutdown.cancel();
-            shutdown.cancel();
             server.await??;
             actor.await?;
             drop(state);

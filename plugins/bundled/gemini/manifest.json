@@ -1,0 +1,65 @@
+{
+  "contract_version": 9,
+  "id": "gemini",
+  "name": "Google Gemini",
+  "version": "1.0.0",
+  "entrypoints": [
+    {
+      "id": "models",
+      "target": "host",
+      "provides": [
+        "llm",
+        "tts",
+        "stt"
+      ],
+      "provider": {
+        "id": "gemini",
+        "auth": {
+          "type": "header",
+          "name": "x-goog-api-key"
+        },
+        "destinations": [
+          "https://generativelanguage.googleapis.com"
+        ],
+        "operations": {
+          "llm": {
+            "route": {
+              "rig": "gcp.gemini"
+            },
+            "preset": {
+              "label": "Google Gemini",
+              "endpoint": "https://generativelanguage.googleapis.com",
+              "order": 40,
+              "signup_url": "https://aistudio.google.com/apikey",
+              "adapter": "gcp.gemini"
+            }
+          },
+          "tts": {
+            "route": {
+              "rig": "gcp.gemini"
+            },
+            "preset": {
+              "label": "Google Gemini TTS",
+              "endpoint": "https://generativelanguage.googleapis.com",
+              "order": 40,
+              "signup_url": "https://aistudio.google.com/apikey",
+              "adapter": "gcp.gemini"
+            }
+          },
+          "stt": {
+            "route": {
+              "rig": "gcp.gemini"
+            },
+            "preset": {
+              "label": "Google Gemini STT",
+              "endpoint": "https://generativelanguage.googleapis.com",
+              "order": 30,
+              "signup_url": "https://aistudio.google.com/apikey",
+              "adapter": "gcp.gemini"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "contract_version": 9,
+  "id": "anthropic",
+  "name": "Anthropic",
+  "version": "1.0.0",
+  "entrypoints": [
+    {
+      "id": "models",
+      "target": "host",
+      "provides": [
+        "llm"
+      ],
+      "provider": {
+        "id": "anthropic",
+        "auth": {
+          "type": "header",
+          "name": "x-api-key"
+        },
+        "destinations": [
+          "https://api.anthropic.com"
+        ],
+        "operations": {
+          "llm": {
+            "route": {
+              "rig": "anthropic"
+            },
+            "preset": {
+              "label": "Anthropic",
+              "endpoint": "https://api.anthropic.com",
+              "order": 30,
+              "signup_url": "https://console.anthropic.com/settings/keys",
+              "adapter": "anthropic"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

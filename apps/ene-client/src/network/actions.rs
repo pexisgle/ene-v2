@@ -149,7 +149,8 @@ async fn call_setup(
 async fn fetch_models(clients: &Clients, updates: &mpsc::Sender<Update>, id: String) -> Result<()> {
     let models = clients
         .settings
-        .models(w::Id {
+        .models(w::ModelListRequest {
+            role: w::model_selection::Role::Dialogue.into(),
             id: id.clone(),
             ..Default::default()
         })

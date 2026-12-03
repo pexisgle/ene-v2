@@ -37,7 +37,7 @@ pub(crate) async fn transcribe(
             .invoke(
                 ene_plugin::Operation::Transcribe {
                     request: ene_plugin::TranscriptionRequest {
-                        endpoint: model.connection.endpoint.clone(),
+                        endpoint: plugin.endpoint().to_owned(),
                         options: plugin.options.clone(),
                         model: model.selection.model.clone(),
                         pcm_base64,
@@ -92,31 +92,41 @@ async fn raw_stt(
     options: &Options,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let base = model.connection.endpoint.trim_end_matches('/');
-    let url = format!("{base}{}", options.path(DEFAULT_STT_PATH));
-    let secret = models.credential(&model.connection).await?;
-    let wav = encode_wav_16k(pcm.to_vec()).await?;
-    let mut request = models
-        .http
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .header(reqwest::header::ACCEPT, "text/plain")
-        .body(wav);
-    if let Some(secret) = secret {
-        request = request.bearer_auth(secret);
-    }
-    let response = tokio::select! {
-        () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
-        result = request.timeout(Duration::from_secs(60)).send() => {
-            result.map_err(reqwest::Error::without_url).context("the transcription endpoint is unreachable")?
-        }
-    };
-    let status = response.status();
-    ensure!(
-        status.is_success(),
-        "the transcription endpoint rejected the audio: {status}"
+    use rig_core::http_client::HttpClientExt as _;
+    let url = format!(
+        "{}{}",
+        model.endpoint.trim_end_matches('/'),
+        options.path(DEFAULT_STT_PATH)
     );
-    let body = crate::model::bounded_body(response, MAX_TEXT_BYTES).await?;
+    let wav = encode_wav_16k(pcm.to_vec()).await?;
+    let mut request = http::Request::post(url)
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(http::header::ACCEPT, "text/plain");
+    if model.connection.kind != ene_rpc::ProviderKind::Plugin
+        && let Some(secret) = models.credential(&model.connection).await?
+    {
+        let mut value = http::HeaderValue::from_str(&format!("Bearer {secret}"))?;
+        value.set_sensitive(true);
+        request = request.header(http::header::AUTHORIZATION, value);
+    }
+    let request = request.body(bytes::Bytes::from(wav))?;
+    let read = async {
+        let response = model
+            .http
+            .send_streaming(request)
+            .await
+            .map_err(|_| anyhow::anyhow!("the transcription endpoint is unreachable"))?;
+        ensure!(
+            response.status().is_success(),
+            "the transcription endpoint rejected the audio: {}",
+            response.status()
+        );
+        crate::model::read_stream(response, MAX_TEXT_BYTES).await
+    };
+    let body = tokio::select! {
+        () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
+        result = tokio::time::timeout(Duration::from_secs(60), read) => result??,
+    };
     let text = std::str::from_utf8(&body).context("the transcript is not UTF-8")?;
     Ok(text.trim().to_owned())
 }
@@ -131,7 +141,8 @@ async fn encode_wav_16k(pcm: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 fn is_raw(model: &Model, options: &Options) -> bool {
-    options.is_raw() || model.connection.adapter == "raw"
+    model.raw_transcription
+        || (model.connection.kind != ene_rpc::ProviderKind::Plugin && options.is_raw())
 }
 
 #[cfg(test)]

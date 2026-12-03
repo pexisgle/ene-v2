@@ -38,6 +38,32 @@ pub struct SynthesisRequest {
     pub format: AudioFormat,
 }
 
+impl SynthesisRequest {
+    /// Optional speaker controls travel inside options so v9 guests can ignore them.
+    pub fn set_voice_tuning(&mut self, pitch: f32, style: &str) {
+        if let Some(options) = self.options.as_object_mut() {
+            options.insert(
+                "voice_tuning".into(),
+                serde_json::json!({ "pitch": pitch, "style": style }),
+            );
+        }
+    }
+
+    /// Pitch adjustment from the host's speaker settings.
+    pub fn pitch(&self) -> f64 {
+        self.options["voice_tuning"]["pitch"]
+            .as_f64()
+            .unwrap_or_default()
+    }
+
+    /// Delivery style from the host's speaker settings.
+    pub fn style(&self) -> &str {
+        self.options["voice_tuning"]["style"]
+            .as_str()
+            .unwrap_or_default()
+    }
+}
+
 /// The handle a synthesis answer opens.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

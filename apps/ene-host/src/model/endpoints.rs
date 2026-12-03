@@ -7,14 +7,16 @@ pub(crate) fn is_sakura(connection: &Connection) -> bool {
 }
 
 pub(crate) fn receiver(connection: &Connection) -> Result<String> {
-    let effective_receiver = if connection.kind == ProviderKind::Native
-        && connection.adapter == ene_core::agent_platform::ADAPTER
+    let effective_receiver = if (connection.kind == ProviderKind::Native
+        && connection.adapter == ene_core::agent_platform::ADAPTER)
+        || (connection.kind == ProviderKind::Plugin
+            && connection.plugin_id == "google-agent-platform")
     {
         Some(agent_platform::publisher(connection)?)
     } else {
         None
     };
-    store::fingerprint(&(
+    let legacy = store::fingerprint(&(
         &connection.id,
         connection.kind,
         &connection.adapter,
@@ -29,7 +31,12 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
         &connection.env,
         &connection.headers,
         effective_receiver,
-    ))
+    ))?;
+    if connection.provider_auth_identity.is_empty() {
+        Ok(legacy)
+    } else {
+        store::fingerprint(&(legacy, &connection.provider_auth_identity))
+    }
 }
 
 pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {

@@ -2,9 +2,12 @@
 //! in memory; plugins receive no filesystem access to the code.
 mod paths;
 mod read;
+mod roots;
+
+pub use roots::PluginRoots;
 
 use paths::{identifier, portable_name, relative};
-use read::{Stamp, open_root, read};
+use read::{Source, Stamp, read};
 
 use crate::{Result, limits::MAX_CODE};
 use ene_plugin::*;
@@ -54,21 +57,75 @@ fn code_files(manifest: &Manifest) -> Vec<&str> {
     files
 }
 
+/// Normalize the modalities first so discovery, grants and execution agree on this entry.
+fn validate_provider(entry: &mut EntryPoint) -> Result<()> {
+    let Some(provider) = &mut entry.provider else {
+        if entry.provides.iter().any(|ext| ext.serves_provider()) {
+            return Err(anyhow::anyhow!("invalid_package"));
+        }
+        return Ok(());
+    };
+    if provider.extensions.is_empty() {
+        provider.extensions.extend(
+            entry
+                .provides
+                .iter()
+                .copied()
+                .filter(|ext| ext.serves_provider()),
+        );
+    }
+    if !identifier(&provider.id)
+        || provider.extensions.is_empty()
+        || !unique(&provider.extensions)
+        || provider
+            .extensions
+            .iter()
+            .any(|ext| !ext.serves_provider() || !entry.provides.contains(ext))
+    {
+        return Err(anyhow::anyhow!("invalid_package"));
+    }
+    for (kind, operation) in &provider.operations {
+        let route_valid = match &operation.route {
+            ProviderRoute::Rig(adapter) => {
+                !adapter.is_empty()
+                    && adapter.len() <= 80
+                    && adapter.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'-' | b'.' | b'_')
+                    })
+            }
+            ProviderRoute::Wasm => !entry.file.is_empty(),
+        };
+        let path_valid = operation.path.as_ref().is_none_or(|path| {
+            path.starts_with('/') && !path.starts_with("//") && !path.contains(['?', '#', '\\'])
+        });
+        if !provider.extensions.contains(kind) || !route_valid || !path_valid {
+            return Err(anyhow::anyhow!("invalid_package"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct Package {
     pub root: PathBuf,
     pub manifest: Manifest,
     pub revision: String,
     files: Arc<BTreeMap<String, (Vec<u8>, Stamp)>>,
+    source: Source,
 }
 impl Package {
     pub fn load(root: &Path) -> Result<Self> {
-        let directory = open_root(root)?;
-        let (raw, manifest_stamp) = read(&directory, "manifest.json", 65536)?;
-        let manifest: Manifest = serde_json::from_slice(&raw)?;
+        Self::load_from(root, Source::Import)
+    }
+
+    fn load_from(root: &Path, source: Source) -> Result<Self> {
+        let directory = source.open(root)?;
+        let (raw, manifest_stamp) = read(&directory, "manifest.json", 65536, source.bundled())?;
+        let mut manifest: Manifest = serde_json::from_slice(&raw)?;
         if manifest.contract_version != CONTRACT_VERSION
             || !identifier(&manifest.id)
-            || manifest.id == "openai"
             || manifest.name.trim().is_empty()
             || !text(&manifest.name, MAX_NAME)
             || !text(&manifest.version, MAX_NAME)
@@ -96,7 +153,15 @@ impl Package {
                         && e.provider.is_none()
                 }
                 Target::Host => {
-                    relative(&e.file)
+                    (relative(&e.file)
+                        || (e.file.is_empty()
+                            && e.provider.as_ref().is_some_and(|provider| {
+                                e.provides.iter().all(|ext| {
+                                    provider.operations.get(ext).is_some_and(|op| {
+                                        matches!(&op.route, ProviderRoute::Rig(_)) && !op.wasm_list
+                                    })
+                                })
+                            })))
                         && e.command.is_empty()
                         && !e.provides.contains(&Extension::Perception)
                 }
@@ -122,33 +187,15 @@ impl Package {
                 return Err(anyhow::anyhow!("invalid_package"));
             }
             ids.push(&e.id);
-            if let Some(p) = &e.provider {
-                // A provider serves at least one modality, and may serve
-                // several from one endpoint. `extensions` names them when the
-                // entrypoint provides more than the provider answers for.
-                let serves_provider = e
-                    .provides
-                    .iter()
-                    .any(|extension| extension.serves_provider());
-                if !serves_provider
-                    || !identifier(&p.id)
-                    || p.id == "openai"
-                    || providers.contains(&p.id.as_str())
-                    || p.extensions.iter().any(|extension| {
-                        !extension.serves_provider() || !e.provides.contains(extension)
-                    })
-                    || !unique(&p.extensions)
-                {
+            if let Some(provider) = &e.provider {
+                if providers.contains(&provider.id.as_str()) {
                     return Err(anyhow::anyhow!("invalid_package"));
                 }
-                providers.push(&p.id);
-            } else if e
-                .provides
-                .iter()
-                .any(|extension| extension.serves_provider())
-            {
-                return Err(anyhow::anyhow!("invalid_package"));
+                providers.push(&provider.id);
             }
+        }
+        for entry in &mut manifest.entrypoints {
+            validate_provider(entry)?;
         }
         let mut total = raw.len() as u64;
         let mut files = BTreeMap::from([("manifest.json".to_owned(), (raw, manifest_stamp))]);
@@ -156,31 +203,42 @@ impl Package {
         portable_name(&mut portable_names, "manifest.json")?;
         for path in code_files(&manifest) {
             portable_name(&mut portable_names, path)?;
-            let (bytes, stamp) = read(&directory, path, MAX_CODE - total)?;
+            let (bytes, stamp) = read(&directory, path, MAX_CODE - total, source.bundled())?;
             total += bytes.len() as u64;
             files.insert(path.to_owned(), (bytes, stamp));
         }
+        let revision = Self::digest(
+            files
+                .iter()
+                .map(|(path, (bytes, _))| (path.as_str(), bytes.as_slice())),
+        );
+        Ok(Self {
+            root: root.to_path_buf(),
+            manifest,
+            revision,
+            files: Arc::new(files),
+            source,
+        })
+    }
+    /// Content identity over relative file names and bytes, including the manifest.
+    pub fn digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> String {
         let mut hash = Sha256::new();
-        for (path, (bytes, _)) in &files {
+        for (path, bytes) in files.into_iter().collect::<BTreeMap<_, _>>() {
             hash.update((path.len() as u64).to_le_bytes());
             hash.update(path.as_bytes());
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        Ok(Self {
-            root: root.to_path_buf(),
-            manifest,
-            revision: hex::encode(hash.finalize()),
-            files: Arc::new(files),
-        })
+        hex::encode(hash.finalize())
     }
     #[cfg(unix)]
     fn current(&self) -> bool {
-        let Ok(root) = open_root(&self.root) else {
+        let Ok(root) = self.source.open(&self.root) else {
             return false;
         };
         self.files.iter().all(|(path, (_, expected))| {
-            read::open_code(&root, path).is_ok_and(|(_, stamp)| stamp == *expected)
+            read::open_code(&root, path, self.source.bundled())
+                .is_ok_and(|(_, stamp)| stamp == *expected)
         })
     }
     pub fn verify(&self) -> Result<()> {
@@ -192,7 +250,7 @@ impl Package {
                 return Ok(());
             }
         }
-        if Self::load(&self.root)?.revision != self.revision {
+        if Self::load_from(&self.root, self.source.clone())?.revision != self.revision {
             return Err(anyhow::anyhow!("package_changed"));
         }
         Ok(())

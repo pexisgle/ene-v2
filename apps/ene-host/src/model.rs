@@ -23,6 +23,7 @@ use rig_core::{
     catalog::Catalog,
     completion::{CompletionRequest, CompletionResponse, Message, ToolDefinition},
     error::ProviderError,
+    http_client::DynHttpClient,
     message::{
         DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolResultContent,
         UserContent,
@@ -53,6 +54,23 @@ pub(crate) async fn bounded_body(
     Ok(body.to_bytes())
 }
 
+pub(super) async fn read_stream(
+    response: rig_core::http_client::StreamingResponse,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut stream = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| anyhow::anyhow!("response body could not be read"))?;
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "response body exceeds limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone)]
 pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
@@ -70,13 +88,17 @@ pub(crate) struct Model {
     adapter: Adapter,
     pub(crate) metadata: catalog::ModelMetadata,
     input_limit: Option<u32>,
-    http: reqwest::Client,
+    pub(crate) http: DynHttpClient,
+    pub(crate) endpoint: String,
+    list_override: Option<Box<PluginProvider>>,
+    pub(crate) embedding_space: Option<String>,
+    pub(crate) raw_transcription: bool,
 }
 
 #[derive(Clone)]
 enum Adapter {
     Compatible(Box<OpenAI>),
-    Native(Box<ProviderConfig>),
+    Native(Box<Native>),
     Plugin {
         client: Box<OpenAI>,
         provider: Box<PluginProvider>,
@@ -86,6 +108,73 @@ enum Adapter {
         secret: Option<String>,
     },
     Google(agent_platform::AgentPlatform),
+}
+
+#[derive(Clone)]
+struct Native {
+    provider: ProviderId,
+    config: ProviderConfig,
+}
+
+fn compatible_config(endpoint: &str, secret: String, sakura: bool) -> OpenAIConfig {
+    if sakura {
+        use rig_core::providers::openai::wire::{Dialect, DimensionsField, Quirks, Route};
+        let mut quirks = Quirks::openai();
+        quirks.completion_route = Route::Chat;
+        quirks.embedding.requires_usage = false;
+        quirks.embedding.dimensions = DimensionsField::Ignored;
+        let dialect = Dialect::gateway(
+            "sakura",
+            "https://api.ai.sakura.ad.jp/v1",
+            "SAKURA_AI_API_KEY",
+        )
+        .with_quirks(quirks);
+        OpenAIConfig::with_key(&dialect, secret)
+            .with_base_url(endpoint)
+            .with_route(Route::Chat)
+    } else {
+        OpenAIConfig::new(secret).with_base_url(endpoint)
+    }
+}
+
+fn package_endpoint(
+    route: &ene_plugin::ProviderRoute,
+    endpoint: &str,
+    connection: &Connection,
+) -> Result<url::Url> {
+    if matches!(route, ene_plugin::ProviderRoute::Rig(id) if id == ene_core::agent_platform::ADAPTER)
+    {
+        if connection.plugin_id != "google-agent-platform" {
+            return Err(invalid("Google publisher routing requires its own package"));
+        }
+        return check_endpoint(&agent_platform::publisher(connection)?);
+    }
+    check_endpoint(endpoint)
+}
+
+fn rig_adapter(
+    id: &str,
+    secret: &str,
+    endpoint: &str,
+    connection: &Connection,
+    http: DynHttpClient,
+) -> Result<Adapter> {
+    match id {
+        "openai" | "sakura" | "raw" => Ok(Adapter::Compatible(Box::new(
+            compatible_config(endpoint, secret.into(), id == "sakura").connect(http),
+        ))),
+        ene_core::agent_platform::ADAPTER => Ok(Adapter::Google(
+            agent_platform::AgentPlatform::new(http, connection, Some(secret))?,
+        )),
+        id => {
+            let provider = native_provider(id)?;
+            let config = provider
+                .config(secret)
+                .ok_or_else(|| invalid("unsupported provider adapter"))?
+                .with_base_url(endpoint);
+            Ok(Adapter::Native(Box::new(Native { provider, config })))
+        }
+    }
 }
 
 impl Models {
@@ -106,6 +195,19 @@ impl Models {
     }
 
     pub(crate) async fn credential(&self, connection: &Connection) -> Result<Option<String>> {
+        if connection.kind == ProviderKind::Plugin
+            && (connection.credential_configured || connection.credential_env.is_some())
+            && connection.provider_auth_identity
+                != crate::configuration::providers::authority(
+                    &mut *self.db.acquire().await?,
+                    connection,
+                )
+                .await?
+        {
+            return Err(crate::error::denied(
+                "provider credential permissions changed",
+            ));
+        }
         if let Some(name) = &connection.credential_env {
             return std::env::var(name).map(Some).map_err(|_| {
                 ApiError(
@@ -163,6 +265,13 @@ impl Models {
         }
         check_endpoint(&connection.endpoint)?;
         let endpoint = connection.endpoint.trim_end_matches('/');
+        let mut http = DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.http.clone()));
+        let mut metadata = self.catalog.metadata(&connection, &selection.model);
+        let mut list_override = None;
+        let mut embedding_space = None;
+        let mut raw_transcription =
+            connection.kind != ProviderKind::Plugin && connection.adapter == "raw";
+        let mut effective_endpoint = endpoint.to_owned();
         let adapter = match connection.kind.as_known() {
             Some(ProviderKind::OpenaiCompatible)
                 if crate::voice::options::Options::parse(&connection)
@@ -175,59 +284,69 @@ impl Models {
             }
             Some(ProviderKind::OpenaiCompatible) => {
                 let secret = self.credential(&connection).await?.unwrap_or_default();
-                let config = if is_sakura(&connection) {
-                    use rig_core::providers::openai::wire::{
-                        Dialect, DimensionsField, Quirks, Route,
-                    };
-                    let mut quirks = Quirks::openai();
-                    quirks.completion_route = Route::Chat;
-                    quirks.embedding.requires_usage = false;
-                    quirks.embedding.dimensions = DimensionsField::Ignored;
-                    let dialect = Dialect::gateway(
-                        "sakura",
-                        "https://api.ai.sakura.ad.jp/v1",
-                        "SAKURA_AI_API_KEY",
-                    )
-                    .with_quirks(quirks);
-                    OpenAIConfig::with_key(&dialect, secret)
-                        .with_base_url(endpoint)
-                        .with_route(Route::Chat)
-                } else {
-                    OpenAIConfig::new(secret).with_base_url(endpoint)
-                };
-                Adapter::Compatible(Box::new(
-                    config.connect(rig_reqwest::ReqwestClient::from(self.http.clone())),
-                ))
+                let config = compatible_config(endpoint, secret, is_sakura(&connection));
+                Adapter::Compatible(Box::new(config.connect(http.clone())))
             }
             Some(ProviderKind::Plugin) => {
-                let plugin =
-                    PluginProvider::open(self.db.clone(), self, connection.clone()).await?;
-                let client = OpenAIConfig::new("plugin")
-                    .with_base_url(endpoint)
-                    .connect(plugin.clone());
-                Adapter::Plugin {
-                    client: Box::new(client),
-                    provider: Box::new(plugin),
+                use ene_plugin::ProviderRoute;
+                let resolved = crate::plugins::catalog::resolve(
+                    &self.db,
+                    &connection,
+                    selection.role.as_known(),
+                )
+                .await?;
+                metadata.embedding_dimensions = resolved.embedding_width(&selection.model);
+                let route = resolved.route.clone();
+                raw_transcription = matches!(&route, ProviderRoute::Rig(id) if id == "raw");
+                let wasm_list = resolved.wasm_list;
+                embedding_space = resolved.embedding_identity(&connection)?;
+                let endpoint = resolved.endpoint.trim_end_matches('/').to_owned();
+                effective_endpoint.clone_from(&endpoint);
+                let authorized = package_endpoint(&route, &endpoint, &connection)?;
+                let plugin = Box::pin(PluginProvider::bind(
+                    self.db.clone(),
+                    self,
+                    connection.clone(),
+                    resolved,
+                    authorized,
+                ))
+                .await?;
+                if wasm_list {
+                    list_override = Some(Box::new(plugin.clone()));
+                }
+                match route {
+                    ProviderRoute::Wasm => {
+                        if connection.plugin_id == "voicevox"
+                            && plugin.extension == ene_plugin::Extension::Tts
+                        {
+                            self.voicevox.ensure_local(&connection).await?;
+                        }
+                        let client = OpenAIConfig::new("plugin")
+                            .with_base_url(&endpoint)
+                            .connect(plugin.clone());
+                        Adapter::Plugin {
+                            client: Box::new(client),
+                            provider: Box::new(plugin),
+                        }
+                    }
+                    ProviderRoute::Rig(id) => {
+                        http = DynHttpClient::new(crate::plugins::provider::PackageHttp::new(
+                            plugin,
+                            self.http.clone(),
+                        ));
+                        rig_adapter(&id, "package", &endpoint, &connection, http.clone())?
+                    }
                 }
             }
-            Some(ProviderKind::Native)
-                if connection.adapter == ene_core::agent_platform::ADAPTER =>
-            {
-                let secret = self.credential(&connection).await?;
-                Adapter::Google(agent_platform::AgentPlatform::new(
-                    self.http.clone(),
-                    &connection,
-                    secret.as_deref(),
-                )?)
-            }
             Some(ProviderKind::Native) => {
-                let provider = native_provider(&connection.adapter)?;
                 let secret = self.credential(&connection).await?.unwrap_or_default();
-                let config = provider
-                    .config(secret)
-                    .ok_or_else(|| invalid("unsupported native provider"))?
-                    .with_base_url(endpoint);
-                Adapter::Native(Box::new(config))
+                rig_adapter(
+                    &connection.adapter,
+                    &secret,
+                    endpoint,
+                    &connection,
+                    http.clone(),
+                )?
             }
             Some(ProviderKind::Voicevox) => Adapter::Voicevox {
                 engine: self.voicevox.clone(),
@@ -235,7 +354,6 @@ impl Models {
             },
             _ => return Err(invalid("connection cannot serve this model role")),
         };
-        let mut metadata = self.catalog.metadata(&connection, &selection.model);
         if let Some(accepts_images) = selection
             .image_input
             .filter(|value| !*value || self.catalog.spec(&connection, &selection.model).is_none())
@@ -249,28 +367,44 @@ impl Models {
             metadata,
             input_limit,
             adapter,
-            http: self.http.clone(),
+            http,
+            endpoint: effective_endpoint,
+            list_override,
+            embedding_space,
+            raw_transcription,
         })
     }
 
-    pub(crate) async fn verify_openrouter_key(&self, connection: &Connection) -> Result<()> {
-        if connection.adapter != "openrouter" {
-            return Ok(());
+    pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
+        use rig_core::http_client::HttpClientExt as _;
+        let connection = &model.connection;
+        let mut request =
+            http::Request::get(format!("{}/key", model.endpoint.trim_end_matches('/')));
+        match connection.kind.as_known() {
+            Some(ProviderKind::Native) if connection.adapter == "openrouter" => {
+                let secret = self.credential(connection).await?.ok_or(ApiError(
+                    ErrorCode::Unauthenticated,
+                    "OpenRouter API key is missing",
+                ))?;
+                let mut key = http::HeaderValue::from_str(&format!("Bearer {secret}"))?;
+                key.set_sensitive(true);
+                request = request.header(http::header::AUTHORIZATION, key);
+            }
+            Some(ProviderKind::Plugin)
+                if connection.plugin_id == "openrouter" && model.plugin().is_none() => {}
+            _ => return Ok(()),
         }
-        let secret = self.credential(connection).await?.ok_or(ApiError(
-            ErrorCode::Unauthenticated,
-            "OpenRouter API key is missing",
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            model.http.send(request.body(bytes::Bytes::new())?),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(ApiError(
+            ErrorCode::Unavailable,
+            "configured provider unavailable",
         ))?;
-        let base = check_endpoint(&connection.endpoint)?;
-        let base = base.as_str().trim_end_matches('/');
-        let response = self
-            .http
-            .get(format!("{base}/key"))
-            .bearer_auth(secret)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|_| ApiError(ErrorCode::Unavailable, "configured provider unavailable"))?;
         match response.status() {
             status if status.is_success() => Ok(()),
             http::StatusCode::UNAUTHORIZED => {
@@ -293,10 +427,8 @@ impl Model {
             Adapter::Compatible(client) | Adapter::Plugin { client, .. } => {
                 Ok(client.as_ref().clone())
             }
-            Adapter::Native(config) => match config.as_ref() {
-                ProviderConfig::OpenAi(config) => Ok(config
-                    .clone()
-                    .connect(rig_reqwest::ReqwestClient::from(self.http.clone()))),
+            Adapter::Native(native) => match &native.config {
+                ProviderConfig::OpenAi(config) => Ok(config.clone().connect(self.http.clone())),
                 _ => Err(invalid("role requires an OpenAI-compatible provider")),
             },
             _ => Err(invalid("role requires an OpenAI-compatible provider")),
@@ -304,15 +436,11 @@ impl Model {
     }
 
     pub(crate) fn gemini(&self) -> Option<rig_core::providers::gemini::Gemini> {
-        let Adapter::Native(config) = &self.adapter else {
+        let Adapter::Native(native) = &self.adapter else {
             return None;
         };
-        if let ProviderConfig::Gemini(config) = config.as_ref() {
-            return Some(
-                config
-                    .clone()
-                    .connect(rig_reqwest::ReqwestClient::from(self.http.clone())),
-            );
+        if let ProviderConfig::Gemini(config) = &native.config {
+            return Some(config.clone().connect(self.http.clone()));
         }
         None
     }
@@ -335,26 +463,17 @@ impl Model {
         let model = &self.selection.model;
         match &self.adapter {
             Adapter::Google(google) => google.completion(model),
-            Adapter::Native(config) => {
-                let provider = native_provider(&self.connection.adapter)?;
-                let http = rig_reqwest::ReqwestClient::from(self.http.clone());
-                let facts = Catalog::builtin().facts(provider, model);
-                Ok(config.completion_model(
-                    model,
-                    rig_core::http_client::DynHttpClient::new(http),
-                    facts,
-                ))
+            Adapter::Native(native) => {
+                let http = self.http.clone();
+                let facts = Catalog::builtin().facts(native.provider, model);
+                Ok(native.config.completion_model(model, http, facts))
             }
             _ => Ok(self.openai()?.chat(model).erase()),
         }
     }
 
     pub(crate) async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
-        let response = self
-            .completion()?
-            .call(request)
-            .await
-            .map_err(provider_error)?;
+        let response = self.reply(&request, None).await?;
         ensure!(
             !response.stop().is_failure(),
             "provider returned a failed completion"
@@ -398,7 +517,10 @@ impl Model {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
-        if let Some(plugin) = self.plugin() {
+        if let Some(plugin) = self.list_override.as_deref().or_else(|| self.plugin()) {
+            if plugin.extension == ene_plugin::Extension::Tts {
+                return plugin.voices().await;
+            }
             return plugin.models().await;
         }
         if let Some((engine, secret)) = self.voicevox() {
@@ -407,9 +529,9 @@ impl Model {
         if let Adapter::Google(google) = &self.adapter {
             return google.models().await;
         }
-        let list = if let Adapter::Native(config) = &self.adapter {
-            let http = rig_reqwest::ReqwestClient::from(self.http.clone());
-            match config.as_ref().clone() {
+        let list = if let Adapter::Native(native) = &self.adapter {
+            let http = self.http.clone();
+            match native.config.clone() {
                 ProviderConfig::OpenAi(config) => config.connect(http).list_models().await,
                 ProviderConfig::Anthropic(config) => config.connect(http).list_models().await,
                 ProviderConfig::Gemini(config) => config.connect(http).list_models().await,
@@ -436,7 +558,7 @@ impl Model {
                 .invoke(
                     ene_plugin::Operation::Embed {
                         request: ene_plugin::EmbeddingRequest {
-                            endpoint: self.connection.endpoint.clone(),
+                            endpoint: plugin.endpoint().to_owned(),
                             options: plugin.options.clone(),
                             model: self.selection.model.clone(),
                             inputs,

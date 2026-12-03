@@ -1,9 +1,13 @@
+mod generation;
+mod native;
 mod routing;
+mod token;
+pub(crate) use native::PackageHttp;
 mod stream;
 
 use crate::{
-    error::{conflict, denied, invalid, missing},
-    model::{Models, check_endpoint},
+    error::{denied, invalid},
+    model::Models,
     plugins::runtime::{
         Package,
         instance::{Instance, Services},
@@ -33,53 +37,69 @@ use url::Url;
 
 #[derive(Clone)]
 pub(crate) struct PluginProvider {
+    llm: Arc<tokio::sync::OnceCell<ene_plugin::LlmCapabilities>>,
     db: SqlitePool,
     package: Package,
     plugin: Plugin,
     connection: Connection,
     grant: Arc<Grant>,
     routing: BrokerRouting,
+    pub(crate) extension: ene_plugin::Extension,
     pub options: Value,
 }
 
 impl PluginProvider {
+    pub(super) async fn check_current(&self) -> Result<(), Failure> {
+        let mut db = self
+            .db
+            .acquire()
+            .await
+            .map_err(|_| Failure::new("state_unavailable"))?;
+        let connection: Option<Connection> = store::get(&mut db, "connection", &self.connection.id)
+            .await
+            .map_err(|_| Failure::new("state_unavailable"))?;
+        let plugin: Option<Plugin> = store::get(&mut db, "plugin", &self.plugin.id)
+            .await
+            .map_err(|_| Failure::new("state_unavailable"))?;
+        if !connection.is_some_and(|selected| {
+            selected.enabled && selected.revision == self.connection.revision
+        }) || !plugin
+            .is_some_and(|plugin| plugin.enabled && plugin.revision == self.plugin.revision)
+        {
+            return Err(Failure::new("provider_changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        self.grant.endpoint.as_str().trim_end_matches('/')
+    }
+
     pub(crate) fn package_revision(&self) -> &str {
         &self.package.revision
     }
 
-    pub(crate) async fn open(
+    pub(crate) async fn bind(
         db: SqlitePool,
         models: &Models,
         connection: Connection,
+        resolved: crate::plugins::catalog::ResolvedProvider,
+        endpoint: Url,
     ) -> Result<Self> {
-        let mut read = db.acquire().await?;
-        let plugin: Plugin = store::get(&mut read, "plugin", &connection.plugin_id)
-            .await?
-            .filter(|plugin: &Plugin| plugin.enabled)
-            .ok_or_else(|| missing("provider plugin disabled or missing"))?;
-        drop(read);
-        let path = std::path::PathBuf::from(&plugin.path);
-        let package = tokio::task::spawn_blocking(move || Package::load(&path)).await??;
-        if package.revision != plugin.package_digest || package.manifest.id != plugin.id {
-            return Err(conflict(
-                "plugin package changed; reinstall to approve its capabilities",
-            ));
-        }
-        let provider = package
-            .entry(&connection.entrypoint)?
-            .provider
-            .as_ref()
-            .ok_or_else(|| invalid("plugin entrypoint has no provider"))?;
-        let endpoint = check_endpoint(&connection.endpoint)?;
-        if !provider
-            .destinations
-            .iter()
-            .filter_map(|url| check_endpoint(url).ok())
-            .any(|url| url.origin() == endpoint.origin())
+        let crate::plugins::catalog::ResolvedProvider {
+            plugin,
+            package,
+            provider,
+            extension,
+            ..
+        } = resolved;
+        crate::plugins::catalog::validate_auth(&provider)?;
+        let has_secret = connection.credential_configured || connection.credential_env.is_some();
+        if has_secret
+            && connection.provider_auth_identity
+                != crate::plugins::catalog::auth_identity(&provider)?
         {
-            return Err(denied(
-                "connection endpoint is outside the plugin's declared destinations",
-            ));
+            return Err(denied("provider credential permissions changed"));
         }
         if let Err(reason) = routing::validate(&provider.routing, &endpoint) {
             return Err(denied(reason));
@@ -93,6 +113,7 @@ impl PluginProvider {
             }
             headers.insert(name, HeaderValue::from_str(value)?);
         }
+        let mut exchange = None;
         match (&provider.auth, credential) {
             (AuthProfile::Bearer, Some(secret)) => {
                 let mut value = HeaderValue::from_str(&format!("Bearer {secret}"))?;
@@ -103,6 +124,27 @@ impl PluginProvider {
                 let mut value = HeaderValue::from_str(&secret)?;
                 value.set_sensitive(true);
                 headers.insert(HeaderName::from_bytes(name.as_bytes())?, value);
+            }
+            (
+                AuthProfile::TokenExchange {
+                    token_endpoint,
+                    credential_field,
+                    parameters,
+                    access_token_pointer,
+                },
+                Some(secret),
+            ) => {
+                exchange = Some(token::Exchange::new(
+                    models.http.clone(),
+                    token_endpoint,
+                    credential_field,
+                    parameters,
+                    access_token_pointer.as_deref(),
+                    &secret,
+                )?);
+            }
+            (AuthProfile::TokenExchange { .. }, None) => {
+                return Err(invalid("token exchange requires a credential"));
             }
             (AuthProfile::Query { .. }, _) => {
                 return Err(invalid("query credentials are unsupported"));
@@ -120,14 +162,17 @@ impl PluginProvider {
             endpoint,
             headers,
             provider: provider.id.clone(),
+            exchange,
         });
         Ok(Self {
+            llm: Arc::default(),
             db,
             package,
             plugin,
             connection,
             grant,
             routing,
+            extension,
             options: options.into(),
         })
     }
@@ -137,18 +182,8 @@ impl PluginProvider {
         operation: Operation,
         cancel: &CancellationToken,
     ) -> Result<(Value, Vec<Event>, Arc<ProviderServices>)> {
-        let mut instance = Instance::load(
-            self.package.clone(),
-            self.connection.entrypoint.clone(),
-            cancel,
-        )
-        .await?;
-        let services = Arc::new(ProviderServices {
-            provider: self.clone(),
-            broker: HttpBroker::with_lifetime(self.grant.clone(), None, cancel.child_token())?,
-        });
         let (sender, mut receiver) = mpsc::channel(32);
-        let result = instance.invoke(operation, services.clone(), sender, cancel);
+        let result = self.invoke_events(operation, cancel, sender);
         let collect = async {
             let mut events = Vec::new();
             while let Some(event) = receiver.recv().await {
@@ -157,16 +192,74 @@ impl PluginProvider {
             events
         };
         let (result, events) = tokio::join!(result, collect);
-        Ok((result?, events, services))
+        let (reply, services) = result?;
+        Ok((reply, events, services))
+    }
+
+    pub(crate) async fn invoke_events(
+        &self,
+        operation: Operation,
+        cancel: &CancellationToken,
+        sender: mpsc::Sender<Event>,
+    ) -> Result<(Value, Arc<ProviderServices>)> {
+        let mut instance = Instance::load(
+            self.package.clone(),
+            self.connection.entrypoint.clone(),
+            cancel,
+        )
+        .await?;
+        let services = Arc::new(ProviderServices {
+            provider: self.clone(),
+            broker: HttpBroker::with_lifetime(Arc::new(self.clone()), None, cancel.child_token())?,
+        });
+        let reply = instance
+            .invoke(operation, services.clone(), sender, cancel)
+            .await?;
+        Ok((reply, services))
+    }
+
+    pub(crate) async fn voices(&self) -> Result<Vec<String>> {
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let (reply, _, _) = self
+            .invoke(
+                Operation::ListVoices {
+                    endpoint: self.endpoint().to_owned(),
+                    options: self.options.clone(),
+                },
+                &cancel,
+            )
+            .await?;
+        let voices: Vec<ene_plugin::Model> = serde_json::from_value(reply)?;
+        ensure!(voices.len() <= 32_768, "plugin returned too many voices");
+        Ok(voices.into_iter().map(|voice| voice.id).collect())
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
+        if matches!(
+            self.extension,
+            ene_plugin::Extension::Embedding | ene_plugin::Extension::Stt
+        ) {
+            let (reply, _, _) = self
+                .invoke(
+                    Operation::ListProviderModels {
+                        extension: self.extension,
+                        endpoint: self.endpoint().into(),
+                        options: self.options.clone(),
+                    },
+                    &cancel,
+                )
+                .await?;
+            let models: Vec<ene_plugin::Model> = serde_json::from_value(reply)?;
+            ensure!(models.len() <= 32_768, "plugin returned too many models");
+            return Ok(models.into_iter().map(|model| model.id).collect());
+        }
         let (_, events, _) = self
             .invoke(
                 Operation::ListModels {
-                    endpoint: self.connection.endpoint.clone(),
+                    endpoint: self.endpoint().to_owned(),
                     options: self.options.clone(),
                 },
                 &cancel,
@@ -195,7 +288,9 @@ impl PluginProvider {
         let headers = parts
             .headers
             .iter()
-            .filter(|(key, _)| !is_host_owned(key.as_str()))
+            .filter(|(key, _)| {
+                !is_host_owned(key.as_str()) && !self.grant.headers.contains_key(*key)
+            })
             .filter_map(|(key, value)| Some((key.as_str().into(), value.to_str().ok()?.into())))
             .collect::<BTreeMap<_, _>>();
         // The upstream restriction is written after the plugin built the body,
@@ -269,7 +364,22 @@ impl PluginProvider {
 struct Grant {
     endpoint: Url,
     headers: HeaderMap,
+    exchange: Option<token::Exchange>,
     provider: String,
+}
+
+impl Grant {
+    async fn apply(&self, headers: &mut HeaderMap) -> Result<(), Failure> {
+        headers.extend(self.headers.clone());
+        if let Some(exchange) = &self.exchange {
+            let value = exchange
+                .header()
+                .await
+                .map_err(|_| Failure::new("token_exchange_failed"))?;
+            headers.insert(http::header::AUTHORIZATION, value);
+        }
+        Ok(())
+    }
 }
 
 impl HttpGrants for Grant {
@@ -283,12 +393,35 @@ impl HttpGrants for Grant {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
-    fn authorize(&self, provider: &str, headers: &mut HeaderMap) -> Result<(), Failure> {
-        if provider != self.provider {
-            return Err(Failure::new("wrong_provider"));
-        }
-        headers.extend(self.headers.clone());
-        Ok(())
+    fn authorize_async<'a>(
+        &'a self,
+        provider: &'a str,
+        headers: &'a mut HeaderMap,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            if provider != self.provider {
+                return Err(Failure::new("wrong_provider"));
+            }
+            self.apply(headers).await
+        })
+    }
+}
+
+impl HttpGrants for PluginProvider {
+    fn allows(&self, provider: &str, url: &Url) -> bool {
+        self.grant.allows(provider, url)
+    }
+
+    fn authorize_async<'a>(
+        &'a self,
+        provider: &'a str,
+        headers: &'a mut HeaderMap,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            self.check_current().await?;
+            self.grant.authorize_async(provider, headers).await?;
+            self.check_current().await
+        })
     }
 }
 
@@ -307,26 +440,7 @@ impl ProviderServices {
 impl Services for ProviderServices {
     fn check(&self) -> BoxFuture<'_, Result<(), Failure>> {
         Box::pin(async move {
-            let mut db = self
-                .provider
-                .db
-                .acquire()
-                .await
-                .map_err(|_| Failure::new("state_unavailable"))?;
-            let connection: Option<Connection> =
-                store::get(&mut db, "connection", &self.provider.connection.id)
-                    .await
-                    .map_err(|_| Failure::new("state_unavailable"))?;
-            let plugin: Option<Plugin> = store::get(&mut db, "plugin", &self.provider.plugin.id)
-                .await
-                .map_err(|_| Failure::new("state_unavailable"))?;
-            if !connection.is_some_and(|selected| {
-                selected.enabled && selected.revision == self.provider.connection.revision
-            }) || !plugin.is_some_and(|plugin| {
-                plugin.enabled && plugin.revision == self.provider.plugin.revision
-            }) {
-                return Err(Failure::new("provider_changed"));
-            }
+            self.provider.check_current().await?;
             self.broker.check()
         })
     }
@@ -336,6 +450,10 @@ impl Services for ProviderServices {
             self.check().await?;
             let chunk = match request {
                 ServiceRequest::Configuration => return Ok(self.provider.options.clone()),
+                ServiceRequest::HttpWait { millis } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(u64::from(millis))).await;
+                    return Ok(Value::Null);
+                }
                 ServiceRequest::HttpOpen { request } => {
                     self.broker
                         .open(&self.provider.grant.provider, self.provider.route(request))
@@ -401,7 +519,7 @@ impl HttpClientExt for PluginProvider {
 ///
 /// A plugin names headers in its own casing, so the comparison is
 /// case-insensitive rather than relying on the name having been normalized.
-fn is_host_owned(name: &str) -> bool {
+pub(in crate::plugins) fn is_host_owned(name: &str) -> bool {
     [
         "host",
         "authorization",
@@ -443,6 +561,7 @@ fn provider_grant_keeps_requests_under_the_configured_path() -> Result<()> {
         endpoint: Url::parse("https://example.org/v1/")?,
         headers: HeaderMap::new(),
         provider: "fixture".into(),
+        exchange: None,
     };
     for (path, allowed) in [
         ("/v1", true),

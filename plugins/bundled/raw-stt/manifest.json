@@ -1,0 +1,41 @@
+{
+  "contract_version": 9,
+  "id": "raw-stt",
+  "name": "ローカル Raw STT",
+  "version": "1.0.0",
+  "entrypoints": [
+    {
+      "id": "models",
+      "target": "host",
+      "provides": [
+        "stt"
+      ],
+      "provider": {
+        "id": "raw-stt",
+        "auth": {
+          "type": "none"
+        },
+        "destinations": [
+          "http://127.0.0.1:8080"
+        ],
+        "operations": {
+          "stt": {
+            "route": {
+              "rig": "raw"
+            },
+            "preset": {
+              "label": "ローカル Raw STT",
+              "endpoint": "http://127.0.0.1:8080",
+              "order": 40,
+              "adapter": "raw",
+              "options": {
+                "protocol": "raw",
+                "path": "/asr"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

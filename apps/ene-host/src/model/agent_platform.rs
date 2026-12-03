@@ -86,14 +86,14 @@ fn valid_model(model: &str) -> bool {
 
 #[derive(Clone)]
 pub(super) struct AgentPlatform {
-    http: reqwest::Client,
+    http: http_client::DynHttpClient,
     publisher: String,
     key: HeaderValue,
 }
 
 impl AgentPlatform {
     pub(super) fn new(
-        http: reqwest::Client,
+        http: http_client::DynHttpClient,
         connection: &Connection,
         secret: Option<&str>,
     ) -> Result<Self> {
@@ -124,7 +124,7 @@ impl AgentPlatform {
         Ok(rig_core::Model::new(
             wire,
             PublisherHttp {
-                http: rig_reqwest::ReqwestClient::from(self.http.clone()),
+                http: self.http.clone(),
                 publisher: self.publisher.clone(),
                 key: self.key.clone(),
             },
@@ -149,14 +149,14 @@ impl AgentPlatform {
     }
 
     async fn verify_model(&self, model: &'static str) -> Result<Option<&'static str>> {
-        let Ok(response) = self
-            .http
-            .post(format!("{}/{model}:countTokens", self.publisher))
+        let request = Request::post(format!("{}/{model}:countTokens", self.publisher))
             .header("x-goog-api-key", self.key.clone())
-            .json(&serde_json::json!({"contents":[{"role":"user","parts":[{"text":"Hi"}]}]}))
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
+            .header("content-type", "application/json")
+            .body(Bytes::from_static(
+                br#"{"contents":[{"role":"user","parts":[{"text":"Hi"}]}]}"#,
+            ))?;
+        let Ok(Ok(response)) =
+            tokio::time::timeout(Duration::from_secs(4), self.http.send_streaming(request)).await
         else {
             return Ok(None);
         };
@@ -172,7 +172,12 @@ impl AgentPlatform {
             )
             .into()),
             status if status.is_success() => {
-                let Ok(bytes) = super::bounded_body(response, 16 * 1024).await else {
+                let Ok(Ok(bytes)) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    super::read_stream(response, 16 * 1024),
+                )
+                .await
+                else {
                     return Ok(None);
                 };
                 let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -189,7 +194,7 @@ impl AgentPlatform {
 
 #[derive(Clone)]
 struct PublisherHttp {
-    http: rig_reqwest::ReqwestClient,
+    http: http_client::DynHttpClient,
     publisher: String,
     key: HeaderValue,
 }
@@ -279,7 +284,9 @@ mod tests {
     #[test]
     fn publisher_routes_only_generate_content_and_sets_a_sensitive_key() -> Result<()> {
         let publisher = PublisherHttp {
-            http: rig_reqwest::ReqwestClient::from(reqwest::Client::new()),
+            http: http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
+                reqwest::Client::new(),
+            )),
             publisher: publisher(&Connection {
                 endpoint: ENDPOINT.into(),
                 options_json: r#"{"project_id":"test-project","location":"asia-northeast1"}"#

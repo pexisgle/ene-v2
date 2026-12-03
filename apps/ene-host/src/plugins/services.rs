@@ -116,6 +116,7 @@ impl Services for PluginServices {
                 // An exchange goes through the broker of the provider the
                 // plugin serves, which only a provider entrypoint has.
                 ServiceRequest::HttpOpen { .. }
+                | ServiceRequest::HttpWait { .. }
                 | ServiceRequest::HttpRead { .. }
                 | ServiceRequest::HttpClose { .. }
                 | ServiceRequest::AudioRead { .. } => Err(Failure::new("undeclared_service")),

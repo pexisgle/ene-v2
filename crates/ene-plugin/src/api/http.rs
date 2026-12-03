@@ -41,3 +41,30 @@ pub struct HttpChunk {
     /// Whether this is the last chunk.
     pub done: bool,
 }
+
+impl HttpRequest {
+    /// An empty GET request to the specified URL.
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            method: "GET".into(),
+            url: url.into(),
+            headers: BTreeMap::new(),
+            body_base64: None,
+            stream: false,
+        }
+    }
+
+    /// A POST request carrying JSON, encoded for the broker.
+    pub fn post_json(
+        url: impl Into<String>,
+        value: &impl Serialize,
+    ) -> Result<Self, crate::Failure> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        Ok(Self {
+            method: "POST".into(),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            body_base64: Some(STANDARD.encode(serde_json::to_vec(value)?)),
+            ..Self::get(url)
+        })
+    }
+}

@@ -9,6 +9,7 @@ use ene_rpc as w;
 
 mod companion;
 pub(crate) mod credential;
+pub(crate) mod providers;
 mod storage;
 
 pub(crate) use storage::{identifier, rule_id, save, save_setting, staged};
@@ -182,23 +183,8 @@ impl Actor {
         }
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
         crate::mcp::validate_fields(&value)?;
-        let old = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
-        let changed_receiver = old.as_ref().is_some_and(|old| {
-            crate::model::receiver(old)
-                .ok()
-                .zip(crate::model::receiver(&value).ok())
-                .is_none_or(|(before, after)| before != after)
-        });
-        value.credential_configured = old
-            .as_ref()
-            .is_some_and(|old| old.credential_configured && !changed_receiver);
-        if changed_receiver
-            && old
-                .as_ref()
-                .is_some_and(|old| old.credential_env == value.credential_env)
-        {
-            value.credential_env = None;
-        }
+        value.provider_auth_identity = providers::authority(&mut db, &value).await?;
+        providers::retain_credential(&mut db, &mut value).await?;
         if !value.options_json.is_empty()
             && !serde_json::from_str::<serde_json::Value>(&value.options_json)
                 .is_ok_and(|options| options.is_object())
@@ -320,8 +306,11 @@ impl Actor {
         if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
             return Ok(saved);
         }
-        let plugin_path = storage::validate_delete(self, &mut tx, kind, &request.id).await?;
+        storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id, key.revision).await?;
+        if kind == "plugin" {
+            providers::invalidate_connections(&mut tx, &request.id).await?;
+        }
         if kind == "companion" {
             sqlx::query("DELETE FROM schedules WHERE companion_id=?")
                 .bind(&request.id)
@@ -336,11 +325,6 @@ impl Actor {
         let response = w::Empty::default();
         store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
-        if let Some(path) = plugin_path {
-            let state = self.state.clone();
-            self.jobs
-                .spawn_blocking(move || crate::plugins::retire(&state, &path));
-        }
         match kind {
             "connection" => self.models.mcp.evict(&request.id).await,
             "rule" => self.authorization_changed().await?,

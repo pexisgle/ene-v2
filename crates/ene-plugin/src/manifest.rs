@@ -1,4 +1,7 @@
 //! Plugin package manifests and capability identifiers.
+mod operation;
+pub use operation::{ModelPreset, ProviderOperation, ProviderRoute};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -95,7 +98,7 @@ pub struct EntryPoint {
     pub id: String,
     /// Where the entrypoint runs.
     pub target: Target,
-    /// Relative file inside the verified code snapshot; empty for `acp`.
+    /// Relative Wasm module path. ACP and fully declarative providers omit it.
     #[serde(default)]
     pub file: String,
     /// Executable and arguments for `acp` entrypoints; never a shell command.
@@ -136,6 +139,9 @@ pub struct ProviderConfiguration {
     /// `provides`; a named extension the entrypoint does not provide is refused.
     #[serde(default)]
     pub extensions: Vec<Extension>,
+    /// Per-modality routes and connection suggestions. A legacy guest can omit this map.
+    #[serde(default)]
+    pub operations: BTreeMap<Extension, ProviderOperation>,
 }
 fn object() -> Value {
     Value::Object(Default::default())

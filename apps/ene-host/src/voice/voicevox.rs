@@ -151,6 +151,32 @@ impl Engine {
         }
     }
 
+    /// Ensures the operator's local engine is ready before handing its URL to a guest.
+    pub(crate) async fn ensure_local(&self, connection: &Connection) -> Result<()> {
+        let base = endpoint(connection)?;
+        let url = crate::model::check_endpoint(&base)?;
+        if url.scheme() != "http"
+            || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        {
+            return Ok(());
+        }
+        // Any HTTP response means a service is listening. Compatibility engines need
+        // only implement the synthesis endpoints.
+        match self
+            .http
+            .get(format!("{base}/version"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_connect() => {
+                self.start_local(&base, &Options::parse(connection)?).await
+            }
+            Err(error) => Err(error.without_url().into()),
+        }
+    }
+
     async fn start_local(&self, base: &str, options: &Options) -> Result<()> {
         use process_wrap::tokio::CommandWrap;
 

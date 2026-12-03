@@ -10,7 +10,7 @@ mod synthesis;
 mod transcription;
 pub(crate) mod voicevox;
 
-pub(crate) use ene_rpc::pcm::{WIRE_RATE, resample_pcm16_mono};
+pub(crate) use ene_rpc::pcm::WIRE_RATE;
 
 /// The rate transcription engines expect, which the desktop capture path also
 /// uses for voice-activity detection.
@@ -139,20 +139,18 @@ pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
     if let Some(previous) = actor.speech.speaking.remove(companion) {
         previous.cancel();
     }
-    if actor
+    let utterance_id = actor
         .speech
         .floor
-        .as_ref()
-        .is_some_and(|(floor, _)| floor == companion)
-    {
-        actor.speech.floor = None;
-    }
+        .take_if(|(floor, _)| floor == companion)
+        .map_or_default(|(_, utterance)| utterance);
     if let Some(active) = actor.activations.get(companion) {
         let _no_receivers = actor.audio.send(AudioPacket {
             device_id: active.device_id.clone(),
             output: w::AudioOutput {
                 generation: active.generation,
                 companion_id: companion.into(),
+                utterance_id,
                 stop: true,
                 ..Default::default()
             },
@@ -220,7 +218,6 @@ pub(crate) async fn speech_queue(
     let utterance = Utterance {
         host: actor.host.clone(),
         db: actor.db.clone(),
-        audio: actor.audio.clone(),
         device_id,
         generation,
         companion_id: companion_id.to_owned(),

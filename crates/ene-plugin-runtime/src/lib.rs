@@ -11,7 +11,7 @@ pub mod instance;
 pub mod limits;
 mod package;
 
-pub use package::Package;
+pub use package::{Package, PluginRoots};
 
 /// Every internal failure is an `anyhow` error; callers at the Connect boundary
 /// translate it into a status without leaking guest or credential context.
