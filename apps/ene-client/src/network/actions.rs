@@ -1,6 +1,7 @@
 use super::connection::save_remote_host;
 use super::settings::{
-    probe, reload, reload_audit, save_credentials, setup_provider, setup_search, setup_voice,
+    probe, reload, reload_audit, reload_providers, save_credentials, setup_provider, setup_search,
+    setup_voice,
 };
 use super::*;
 
@@ -37,7 +38,21 @@ async fn call_write(
     action: Action,
 ) -> Result<()> {
     match action {
-        Action::PutConnection(query) => clients.settings.put_connection(query).await.map(drop)?,
+        Action::PutConnection(query) => {
+            let key = query.mutation.request_key.clone();
+            let result = clients
+                .settings
+                .put_connection(query)
+                .await
+                .map(|reply| reply.into_owned().id);
+            updates
+                .send(Update::ConnectionWrite {
+                    key,
+                    saved_id: result.as_ref().ok().cloned(),
+                })
+                .await?;
+            let _saved_id = result?;
+        }
         Action::DeleteConnection(query) => {
             clients.settings.delete_connection(query).await.map(drop)?;
         }
@@ -45,8 +60,14 @@ async fn call_write(
         Action::Policy(query) => clients.settings.put_policy(query).await.map(drop)?,
         Action::PutRule(query) => clients.settings.put_rule(query).await.map(drop)?,
         Action::DeleteRule(query) => clients.settings.delete_rule(query).await.map(drop)?,
-        Action::PutPlugin(query) => clients.settings.put_plugin(query).await.map(drop)?,
-        Action::DeletePlugin(query) => clients.settings.delete_plugin(query).await.map(drop)?,
+        Action::PutPlugin(query) => {
+            clients.settings.put_plugin(query).await?;
+            reload_providers(clients, updates).await?;
+        }
+        Action::DeletePlugin(query) => {
+            clients.settings.delete_plugin(query).await?;
+            reload_providers(clients, updates).await?;
+        }
         _ => return Ok(()),
     }
     reload(clients, updates).await
@@ -83,7 +104,7 @@ async fn call_custom(
         | Action::SetupProvider(..)
         | Action::SetupModel(..) => call_setup(clients, updates, action).await,
         Action::Probe(query) => probe(clients, updates, query).await,
-        Action::Models(id) => fetch_models(clients, updates, id).await,
+        Action::Models(id, role) => fetch_models(clients, updates, id, role).await,
         Action::McpTools(id) => fetch_mcp_tools(clients, updates, id).await,
         Action::History(companion, before) => history(clients, updates, companion, before).await,
         Action::Send(query) => send_message(clients, updates, query).await,
@@ -120,10 +141,7 @@ async fn call_setup(
         }
         Action::Settings => {
             reload(clients, updates).await?;
-            let providers = clients.settings.list_providers(w::Empty::default()).await?;
-            updates
-                .send(Update::Providers(providers.into_owned()))
-                .await?;
+            reload_providers(clients, updates).await?;
             reload_audit(clients, updates).await
         }
         Action::SetupVoice {
@@ -146,11 +164,16 @@ async fn call_setup(
     }
 }
 
-async fn fetch_models(clients: &Clients, updates: &mpsc::Sender<Update>, id: String) -> Result<()> {
+async fn fetch_models(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    id: String,
+    role: w::model_selection::Role,
+) -> Result<()> {
     let models = clients
         .settings
         .models(w::ModelListRequest {
-            role: w::model_selection::Role::Dialogue.into(),
+            role: role.into(),
             id: id.clone(),
             ..Default::default()
         })
@@ -159,6 +182,8 @@ async fn fetch_models(clients: &Clients, updates: &mpsc::Sender<Update>, id: Str
     updates
         .send(Update::Models {
             connection: id,
+            revision: models.connection_revision,
+            role,
             ids: models.ids,
         })
         .await?;

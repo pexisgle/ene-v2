@@ -38,7 +38,7 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         ))
         .child(
             widgets::card(theme)
-                .child(full_access_row(settings, &policy, theme, cx))
+                .child(full_access_row(&policy, theme, cx))
                 .child(work_shortcut_row(settings, theme, cx))
                 .child(policy_text_row(&policy, theme, cx))
                 .children(
@@ -67,63 +67,36 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         .into_any_element()
 }
 
-fn full_access_row(
-    settings: &Settings,
-    policy: &w::Policy,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
+fn full_access_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let full_access = policy.full_access;
-    let confirm = settings.full_access_confirmation == Some(policy.revision);
-    let revision = policy.revision;
+    let mut changed = policy.clone();
+    changed.full_access = !full_access;
     widgets::row_frame(
         false,
         "FullAccess（高リスクも自動許可）",
         None,
-        if confirm && !full_access {
-            div()
-                .flex()
-                .gap_2()
-                .child(widgets::action_button(
-                    "policy-full-access-cancel",
-                    "取消",
-                    ButtonStyle::new(Tone::Ghost),
-                    cx,
-                    |window, _, cx| {
-                        window.editor().full_access_confirmation = None;
-                        cx.notify();
-                    },
-                ))
-                .child(widgets::action_button(
-                    "policy-full-access-confirm",
-                    "FullAccess を有効にする",
-                    ButtonStyle::new(Tone::Danger),
-                    cx,
-                    move |window, _, cx| {
-                        if window.editor().data.policy.revision == revision {
-                            window.editor().full_access_confirmation = None;
-                            window.toggle_full_access(true, cx);
-                        }
-                    },
-                ))
-                .into_any_element()
-        } else {
-            crate::ui::widgets::toggle_switch(
-                "policy-full-access",
-                full_access,
-                true,
-                theme,
-                widgets::deferred(cx, move |window, _, cx| {
-                    if full_access {
-                        window.toggle_full_access(false, cx);
-                    } else {
-                        window.editor().full_access_confirmation = Some(revision);
-                        cx.notify();
-                    }
-                }),
-            )
-            .into_any_element()
-        },
+        crate::ui::widgets::toggle_switch(
+            "policy-full-access",
+            full_access,
+            true,
+            theme,
+            widgets::deferred(cx, move |window, gpui, cx| {
+                let action = Action::Policy(w::PolicyChange {
+                    mutation: mutation(changed.revision),
+                    policy: Some(changed.clone()).into(),
+                    ..Default::default()
+                });
+                if full_access {
+                    window.apply_settings(action, cx);
+                } else {
+                    window.confirm_action(
+                        Confirmation::new("FullAccess を有効にしますか？", "有効にする", Icon::Shield)
+                            .detail("高リスクの操作でも実行前の確認を省略します。禁止されている操作と保存済みの拒否ルールは引き続き適用されます。"),
+                        action, gpui, cx,
+                    );
+                }
+            }),
+        ),
         theme,
     )
 }
@@ -283,9 +256,10 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                     ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
                     cx,
                     move |window, gpui, cx| {
-                        let title = format!("ルール「{operation}」を解除しますか？");
                         window.confirm_action(
-                            (&title, Some(&details), "解除"),
+                            Confirmation::new("ルールを解除しますか？", "解除する", Icon::Shield)
+                                .subject(operation.clone())
+                                .detail(details.clone()),
                             Action::DeleteRule(w::DeleteRequest {
                                 mutation: mutation(revision),
                                 id: id.clone(),

@@ -18,9 +18,9 @@ pub(super) fn row(
         .w_full()
         .px(px(16.))
         .py(px(12.))
-        .v_flex()
-        .gap(px(8.))
-        .child(identity(character, theme))
+        .h_flex()
+        .gap(px(12.))
+        .child(div().flex_1().min_w_0().child(identity(character, theme)))
         .child(actions(snapshot, character, editing, cx));
     let editor = settings
         .editing(Form::Character, &id)
@@ -29,16 +29,12 @@ pub(super) fn row(
         .child(row)
         .children(character_form::preview_reply(settings, Some(&id), theme))
         .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
-        .when(
-            settings.editing(Form::Companion, &format!("new-companion/{id}"))
-                || settings.editing(Form::Package, &id),
-            |card| {
-                card.child(widgets::expansion_fence(
-                    theme,
-                    forms::form_body(settings, cx),
-                ))
-            },
-        )
+        .when(settings.editing(Form::Package, &id), |card| {
+            card.child(widgets::expansion_fence(
+                theme,
+                forms::form_body(settings, cx),
+            ))
+        })
         .into_any_element()
 }
 
@@ -77,7 +73,7 @@ fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// Actions wrap below the identity even when the preview button is available.
+/// Keep editing on the row and occasional operations in its menu.
 fn actions(
     snapshot: &w::Snapshot,
     character: &w::Character,
@@ -88,20 +84,22 @@ fn actions(
         .companions
         .iter()
         .any(|companion| companion.character_id == character.id);
+    let mut commands = Vec::new();
+    if let Some(model) = dialogue_model(snapshot, character) {
+        commands.push(preview_button(character, &model, cx));
+    }
+    commands.push(export_button(character, cx));
+    commands.push(delete_button(character, in_use, cx));
     div()
         .flex_none()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
+        .h_flex()
         .gap(px(6.))
         .child(edit_button(character, editing, cx))
-        .child(companion_button(character, cx))
-        .child(export_button(character, cx))
-        .when_some(dialogue_model(snapshot, character), |line, model| {
-            line.child(preview_button(character, &model, cx))
-        })
-        .child(delete_button(character, in_use, cx))
+        .child(action_menu::menu(
+            format!("character-actions-{}", character.id),
+            format!("{}の操作", character.profile.name),
+            commands,
+        ))
         .into_any_element()
 }
 
@@ -128,54 +126,22 @@ fn edit_button(character: &w::Character, editing: bool, cx: &Context<Window>) ->
     )
 }
 
-/// Opens a fresh companion draft bound to this character.
-fn companion_button(character: &w::Character, cx: &Context<Window>) -> AnyElement {
-    widgets::action_button(
-        format!("{}-new-companion", character.id),
-        "コンパニオンを作成",
-        ButtonStyle::new(Tone::Ghost).icon(Icon::Plus),
-        cx,
-        {
-            let character = character.clone();
-            move |window, gpui, cx| {
-                let companion = w::Companion {
-                    character_id: character.id.clone(),
-                    name: format!("{}のコンパニオン", character.profile.name),
-                    ..Default::default()
-                };
-                let target = format!("new-companion/{}", character.id);
-                let specs = [FieldSpec::line("名前", companion.name.clone())];
-                let settings = window.editor();
-                settings.companion = companion;
-                settings.open(Form::Companion, target, specs, gpui, cx);
-                cx.notify();
-            }
-        },
-    )
-}
-
 /// Opens the package form that writes this character out to disk.
-fn export_button(character: &w::Character, cx: &Context<Window>) -> AnyElement {
-    widgets::action_button(
-        format!("{}-export", character.id),
-        "書き出し",
-        ButtonStyle::new(Tone::Ghost).icon(Icon::Download),
-        cx,
-        {
-            let character = character.clone();
-            move |window, gpui, cx| {
-                let subject = character.id.clone();
-                let settings = window.editor();
-                settings.character = character.clone();
-                settings.export_profile = true;
-                settings.export_avatar = true;
-                settings.export_voice = true;
-                let specs = [FieldSpec::line("保存先ファイルパス", String::new())];
-                settings.open(Form::Package, subject, specs, gpui, cx);
-                cx.notify();
-            }
-        },
-    )
+fn export_button(character: &w::Character, cx: &Context<Window>) -> action_menu::Command {
+    action_menu::Command::new("書き出し", Icon::Download, cx, {
+        let character = character.clone();
+        move |window, gpui, cx| {
+            let subject = character.id.clone();
+            let settings = window.editor();
+            settings.character = character.clone();
+            settings.export_profile = true;
+            settings.export_avatar = true;
+            settings.export_voice = true;
+            let specs = [FieldSpec::line("保存先ファイルパス", String::new())];
+            settings.open(Form::Package, subject, specs, gpui, cx);
+            cx.notify();
+        }
+    })
 }
 
 /// Asks the host for one reply from the companion's dialogue model.
@@ -183,14 +149,13 @@ fn preview_button(
     character: &w::Character,
     model: &w::ModelSelection,
     cx: &Context<Window>,
-) -> AnyElement {
+) -> action_menu::Command {
     let id = character.id.clone();
     let profile = (*character.profile).clone();
     let model = model.clone();
-    widgets::action_button(
-        format!("{}-preview", character.id),
+    action_menu::Command::new(
         "応答を試す",
-        ButtonStyle::new(Tone::Soft).icon(Icon::Sparkles),
+        Icon::Sparkles,
         cx,
         move |window, _, cx| {
             window.preview_character(Some(id.clone()), profile.clone(), model.clone(), cx);
@@ -199,21 +164,25 @@ fn preview_button(
 }
 
 /// Deletes the character once the confirmation card is answered.
-fn delete_button(character: &w::Character, in_use: bool, cx: &Context<Window>) -> AnyElement {
+fn delete_button(
+    character: &w::Character,
+    in_use: bool,
+    cx: &Context<Window>,
+) -> action_menu::Command {
     let id = character.id.clone();
     let name = character.profile.name.clone();
     let revision = character.revision;
-    widgets::action_button(
-        format!("{id}-character-delete"),
-        "削除",
-        ButtonStyle::new(Tone::Danger)
-            .icon(Icon::Trash)
-            .enabled(!in_use),
+    action_menu::Command::new(
+        if in_use {
+            "使用中のため削除不可"
+        } else {
+            "キャラクターを削除"
+        },
+        Icon::Trash,
         cx,
         move |window, gpui, cx| {
-            let title = format!("キャラクター「{name}」を削除しますか？");
             window.confirm_action(
-                (&title, None, "削除"),
+                Confirmation::delete("キャラクターを削除しますか？", name.clone()),
                 Action::DeleteCharacter(w::DeleteRequest {
                     id: id.clone(),
                     mutation: mutation(revision),
@@ -224,6 +193,7 @@ fn delete_button(character: &w::Character, in_use: bool, cx: &Context<Window>) -
             );
         },
     )
+    .enabled(!in_use)
 }
 
 /// The dialogue model of the companion standing in for this character.

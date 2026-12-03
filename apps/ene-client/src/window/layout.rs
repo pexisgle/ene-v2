@@ -197,6 +197,9 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
         return gpui::size(px(POD_WIDTH), px(EXPANDED_HEIGHT));
     }
     let mut height = mini_height(window);
+    if !window.connected {
+        height = height.max(280.);
+    }
     if approvals_pending(window) {
         height = height.max(APPROVAL_HEIGHT);
     }

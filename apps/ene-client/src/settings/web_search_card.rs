@@ -104,28 +104,35 @@ impl SearchCard {
                 theme.ink_muted,
             ),
         };
-        let switches = settings
+        let engines = settings
             .presets
             .iter()
             .filter(|p| p.kind == w::ProviderKind::Search)
-            .cloned()
-            .map(|preset| {
-                let selected = chosen.as_deref() == Some(preset.adapter.as_str());
-                widgets::action_button(
-                    format!("search-engine-{}", preset.adapter),
-                    preset.label,
-                    ButtonStyle::new(if selected { Tone::Primary } else { Tone::Ghost }),
-                    cx,
-                    move |window, gpui, cx| {
-                        let settings = window.editor();
-                        settings
-                            .search
-                            .select(&preset.adapter, &preset.endpoint, gpui, cx);
-                        settings.search.open = true;
-                        cx.notify();
-                    },
-                )
-            });
+            .map(|preset| Choice {
+                value: preset.adapter.clone(),
+                label: preset.label.clone(),
+                detail: None,
+            })
+            .collect();
+        let select = widgets::deferred_value(cx, |window, adapter: &String, gpui, cx| {
+            let settings = window.editor();
+            let Some(preset) = settings
+                .presets
+                .iter()
+                .find(|p| p.kind == w::ProviderKind::Search && p.adapter == *adapter)
+            else {
+                return;
+            };
+            let saved = settings
+                .data
+                .connections
+                .iter()
+                .find(|c| c.kind == w::ProviderKind::Search && c.adapter == *adapter);
+            let endpoint = saved.map_or(&preset.endpoint, |c| &c.endpoint);
+            settings.search.select(adapter, endpoint, gpui, cx);
+            settings.search.open = true;
+            cx.notify();
+        });
         let open = self.open;
         widgets::card(&theme)
             .child(
@@ -150,36 +157,54 @@ impl SearchCard {
                             )
                             .child(pill),
                     )
-                    .child(widgets::action_button(
-                        "search-edit",
-                        if open { "閉じる" } else { "設定" },
-                        ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost })
-                            .icon(Icon::SlidersVertical),
-                        cx,
-                        |window, _, cx| {
-                            let settings = window.editor();
-                            settings.search.open = !settings.search.open;
-                            cx.notify();
-                        },
-                    )),
+                    .when(open || active.is_some(), |row| {
+                        row.child(widgets::action_button(
+                            "search-edit",
+                            if open { "閉じる" } else { "設定" },
+                            ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost })
+                                .icon(Icon::SlidersVertical),
+                            cx,
+                            |window, gpui, cx| {
+                                let settings = window.editor();
+                                if settings.search.open {
+                                    settings.search.inputs.clear_key(gpui, cx);
+                                    settings.search.adapter = None;
+                                } else {
+                                    let active = self::active(&settings.data.connections);
+                                    settings.search.sync(active, gpui, cx);
+                                }
+                                settings.search.open = !settings.search.open;
+                                cx.notify();
+                            },
+                        ))
+                    }),
             )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(16.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(switches),
-            )
+            .when(open || active.is_none(), |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .px(px(16.))
+                        .pb(px(12.))
+                        .child(widgets::labeled_field(
+                            "検索サービス",
+                            Picker {
+                                id: "search-engine",
+                                selected: chosen.unwrap_or_default(),
+                                placeholder: "検索サービスを選ぶ",
+                                choices: engines,
+                                on_select: select,
+                            },
+                            &theme,
+                        )),
+                )
+            })
             .when(open, |card| card.child(self.editor(settings, &theme, cx)))
             .into_any_element()
     }
 
     fn editor(&self, settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-        let can_save = self.adapter(active(&settings.data.connections)).is_some();
+        let can_save = self.adapter(active(&settings.data.connections)).is_some()
+            && !self.inputs.endpoint.read(cx).value().trim().is_empty();
         widgets::inset_section(theme)
             .child(widgets::labeled_field(
                 "検索エンドポイント",
@@ -212,11 +237,12 @@ impl SearchCard {
                             .icon(Icon::Check)
                             .enabled(can_save),
                         cx,
-                        |window, _, cx| {
+                        |window, gpui, cx| {
                             let settings = window.editor();
                             let action = settings.search.action(settings, cx);
                             let Some(action) = action else { return };
-                            window.editor().search.open = false;
+                            settings.search.inputs.clear_key(gpui, cx);
+                            settings.search.open = false;
                             window.apply_settings(action, cx);
                         },
                     )),
@@ -259,11 +285,6 @@ pub(in crate::settings) fn active(connections: &[w::Connection]) -> Option<&w::C
     connections
         .iter()
         .find(|connection| connection.kind == w::ProviderKind::Search && connection.enabled)
-        .or_else(|| {
-            connections
-                .iter()
-                .find(|connection| connection.kind == w::ProviderKind::Search)
-        })
 }
 
 /// The label a search adapter carries in the design vocabulary.
@@ -285,6 +306,7 @@ mod tests {
             adapter: "mwmbl".into(),
             ..Default::default()
         };
+        assert!(active(std::slice::from_ref(&disabled)).is_none());
         let mut enabled = disabled.clone();
         enabled.adapter = "brave".into();
         enabled.enabled = true;

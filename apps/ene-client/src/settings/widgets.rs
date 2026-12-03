@@ -1,7 +1,7 @@
 //! Window chrome and row furniture shared by every `設定 — ene` chapter.
 //!
 //! The studio keeps one visual vocabulary: a 38px Strawberry-Milk titlebar, a
-//! 196px milk sidebar with berry pills, cards with a single hairline border,
+//! 164px milk sidebar with berry pills, cards with a single hairline border,
 //! and inline expansion fences so a row's editor never floats away from it.
 
 pub(super) use crate::ui::widgets::disclosure_row;
@@ -20,6 +20,42 @@ use gpui::{
 };
 
 use super::Chapter;
+use gpui::component::{Sizable as _, alert::Alert, scroll::ScrollableElement as _};
+
+pub(super) fn field_error(message: &'static str) -> Alert {
+    let theme = Theme::strawberry_milk();
+    Alert::error("field-error", message)
+        .small()
+        .bg(theme.danger_soft)
+        .text_color(theme.danger_fg)
+        .border_color(theme.danger.alpha(0.35))
+}
+
+/// A bounded list of independent choices with native checkbox keyboard behaviour.
+pub(super) fn checklist(id: &'static str) -> impl gpui::ParentElement + IntoElement {
+    div()
+        .w_full()
+        .max_h(px(216.))
+        .v_flex()
+        .gap(px(2.))
+        .overflow_y_scrollbar()
+        .id(id)
+}
+
+pub(super) fn checkbox(
+    id: String,
+    label: String,
+    checked: bool,
+    select: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    gpui::component::checkbox::Checkbox::new(id)
+        .label(label)
+        .checked(checked)
+        .w_full()
+        .flex_none()
+        .py(px(5.))
+        .on_click(move |_, window, cx| select(window, cx))
+}
 
 /// One card: surface fill, hairline border and the surface radius.
 pub(super) fn card(theme: &Theme) -> gpui::Div {
@@ -74,7 +110,7 @@ pub(super) fn section_heading(
 }
 
 /// Labelled form field: a muted bold caption over the control.
-pub(super) fn labeled_field(
+pub(crate) fn labeled_field(
     label: &'static str,
     field: impl IntoElement,
     theme: &Theme,
@@ -208,7 +244,7 @@ pub(super) fn titlebar(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// The 196px `#fadce6` rail of berry pills.
+/// The 164px `#fadce6` rail of berry pills.
 pub(super) fn sidebar(
     active: Chapter,
     theme: &Theme,
@@ -264,7 +300,7 @@ pub(super) fn sidebar(
     });
     div()
         .flex_none()
-        .w(px(196.))
+        .w(px(164.))
         .h_full()
         .bg(theme.bg_milk)
         .border_r_1()

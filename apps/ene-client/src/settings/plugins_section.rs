@@ -13,7 +13,7 @@ pub(super) fn plugins_and_danger(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let add_open = settings.creating(Form::Plugin);
+    let add_open = settings.open_form() == Some(Form::Plugin);
     let add_client = settings.creating(Form::ClientPlugin);
     div()
         .w_full()
@@ -34,7 +34,7 @@ pub(super) fn plugins_and_danger(
                 },
                 cx,
                 move |window, gpui, cx| {
-                    if window.editor().creating(Form::Plugin) {
+                    if window.editor().open_form() == Some(Form::Plugin) {
                         window.editor().close_form();
                     } else {
                         let specs = [FieldSpec::line(
@@ -90,6 +90,7 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
             let id = plugin.id.clone();
             let label = plugin.label.clone();
             let revision = plugin.revision;
+            let update_id = id.clone();
             let enabled = plugin.enabled;
             let mut changed = plugin.clone();
             changed.enabled = !enabled;
@@ -114,7 +115,11 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme.ink)
                                 .truncate()
-                                .child(label.clone()),
+                                .child(if plugin.version.is_empty() {
+                                    label.clone()
+                                } else {
+                                    format!("{label}  {}", plugin.version)
+                                }),
                         )
                         .when(!plugin.capabilities.is_empty(), |this| {
                             this.child(
@@ -157,14 +162,26 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                             }),
                         ))
                         .child(widgets::action_button(
+                            format!("plugin-update-{id}"),
+                            "更新",
+                            ButtonStyle::new(Tone::Soft),
+                            cx,
+                            move |window, gpui, cx| {
+                                open_update(window, gpui, cx, update_id.clone());
+                                cx.notify();
+                            },
+                        ))
+                        .child(widgets::action_button(
                             format!("plugin-remove-{id}"),
                             "削除",
                             ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
                             cx,
                             move |window, gpui, cx| {
-                                let title = format!("プラグイン「{label}」を削除しますか？");
                                 window.confirm_action(
-                                    (&title, None, "削除"),
+                                    Confirmation::delete(
+                                        "プラグインを削除しますか？",
+                                        label.clone(),
+                                    ),
                                     Action::DeletePlugin(w::DeleteRequest {
                                         id: id.clone(),
                                         mutation: mutation(revision),
@@ -179,6 +196,14 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                 .into_any_element()
         })
         .collect()
+}
+
+fn open_update(window: &mut Window, gpui: &mut GpuiWindow, cx: &mut Context<Window>, id: String) {
+    let specs = [FieldSpec::line(
+        "新版のマニフェストが入ったフォルダー",
+        String::new(),
+    )];
+    window.editor().open(Form::Plugin, id, specs, gpui, cx);
 }
 
 fn client_plugins_header(
@@ -267,9 +292,8 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                     ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
                     cx,
                     move |window, gpui, cx| {
-                        let title = format!("端末プラグイン「{display}」を削除しますか？");
                         window.confirm_action(
-                            (&title, None, "削除"),
+                            Confirmation::delete("端末プラグインを削除しますか？", display.clone()),
                             Action::ClientPlugin {
                                 path: path.clone(),
                                 enabled: false,

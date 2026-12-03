@@ -117,10 +117,13 @@ impl Theme {
 pub(crate) fn init_components(cx: &mut gpui::App) {
     gpui::init(cx);
     let palette = Theme::strawberry_milk();
+    let font = resolve_ui_font_family(cx);
     gpui::component::Theme::update(cx, |theme| {
+        theme.font_family = font;
         let colors = &mut theme.colors;
         colors.background = gpui::transparent_black();
         colors.foreground = palette.ink;
+        colors.overlay = palette.ink.alpha(0.28);
         colors.border = palette.border;
         colors.window_border = gpui::transparent_black();
         colors.input = palette.border;
@@ -194,9 +197,10 @@ pub(crate) fn resolve_ui_font_family(cx: &gpui::App) -> gpui::SharedString {
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn pick_linux_ui_font(available: &[String]) -> String {
     const LINUX_UI_FONTS: &[&str] = &[
-        "Noto Sans CJK JP",
         "BIZ UDPGothic",
         "IBM Plex Sans JP",
+        "HackGen35",
+        "Noto Sans CJK JP",
         "IPAPGothic",
         "IPAGothic",
         "VL PGothic",

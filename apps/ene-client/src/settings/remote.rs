@@ -1,4 +1,4 @@
-//! The remote HTTPS host section of `この端末`.
+//! Host status and the saved target in the connection settings.
 //!
 //! Saving writes the protected `remote.json` next to the desktop configuration file; the
 //! client prefers it over local discovery on the next launch.
@@ -7,27 +7,21 @@ use super::*;
 use crate::ui::widgets::ButtonStyle;
 
 /// The whole `ホスト接続先` block: heading, mode row and the collapsible form.
-pub(super) fn card(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+pub(super) fn card(settings: &Settings, connected: bool, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let open = settings.panels.remote_host;
-    let pill = if let Some(endpoint) = &settings.remote_current {
-        crate::ui::widgets::status_pill(
-            format!("遠隔 HTTPS ({endpoint})"),
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        )
+    let status = if connected {
+        crate::ui::widgets::StatusTone::Ok.pill("接続済み", &theme)
     } else {
-        crate::ui::widgets::status_pill(
-            "ローカル（自動検出）",
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        )
+        crate::ui::widgets::StatusTone::Warn.pill("未接続・自動再試行中", &theme)
     };
     let toggle = widgets::action_button(
         "dev-remote-toggle",
-        if open { "閉じる" } else { "遠隔設定" },
+        if open {
+            "閉じる"
+        } else {
+            "接続先を変更"
+        },
         ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost }),
         cx,
         |window, _, cx| {
@@ -35,36 +29,17 @@ pub(super) fn card(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             cx.notify();
         },
     );
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(16.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .child("ホスト接続先"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(
-                    "既定はローカルホスト（自動検出）です。Tailscale Serve や HTTPS リバースプロキシ経由で遠隔ホストへ接続することもできます。",
-                ),
-        )
-        .child(
-            widgets::card(&theme)
-                .child(widgets::row_frame(
-                    false,
-                    "接続モード",
-                    Some(pill),
-                    toggle,
-                    &theme,
-                ))
-                .when(open, |this| this.child(form(settings, cx))),
-        )
+    div().w_full().v_flex().gap(px(14.))
+        .child(widgets::section_heading("ene ホスト", Some(status), &theme))
+        .when(!connected, |body| body.child(div().text_sm().text_color(theme.ink_muted)
+            .child("ホストを起動すると自動で接続します。遠隔ホストを使う場合は、URL とトークンを設定してください。")))
+        .child(widgets::card(&theme)
+            .child(div().w_full().h_flex().gap(px(12.)).p(px(16.))
+                .child(div().v_flex().min_w_0().flex_1().gap(px(4.))
+                    .child(div().text_xs().text_color(theme.ink_muted).child("既定の接続先"))
+                    .child(div().text_sm().truncate().child(settings.remote_current.clone().unwrap_or_else(|| "この端末のホスト（自動検出）".into()))))
+                .child(toggle))
+            .when(open, |card| card.child(form(settings, cx))))
         .into_any_element()
 }
 
@@ -77,10 +52,8 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .unmask_value()
         .trim()
         .is_empty();
-    let invalid = (!endpoint.is_empty())
-        .then(|| ene_rpc::validate_remote_endpoint(&endpoint).err())
-        .flatten()
-        .map(|error| error.to_string());
+    let invalid = (!endpoint.is_empty() && ene_rpc::validate_remote_endpoint(&endpoint).is_err())
+        .then_some("HTTPS のホスト URL を /rpc まで入力してください。");
     let can_save = !endpoint.is_empty() && has_token && invalid.is_none();
     let has_current = settings.remote_current.is_some();
     div()
@@ -91,7 +64,7 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .v_flex()
         .gap(px(10.))
         .child(widgets::labeled_field(
-            "遠隔エンドポイント（HTTPS /rpc 必須）",
+            "ホストの URL（https://…/rpc）",
             Input::new(&settings.remote_endpoint),
             &theme,
         ))
@@ -100,8 +73,9 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             Input::new(&settings.remote_token).mask_toggle(),
             &theme,
         ))
+        .child(div().text_xs().text_color(theme.ink_muted).child("設定した接続先は次にホストへ接続するときに使います。起動時に指定した接続ファイルがあれば、そちらが優先されます。"))
         .when_some(invalid, |this, message| {
-            this.child(div().text_xs().text_color(theme.danger_fg).child(message))
+            this.child(widgets::field_error(message))
         })
         .child(
             div()

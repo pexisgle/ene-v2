@@ -1,7 +1,15 @@
 //! The controls popover opened by the orb beside the composer.
 
 use super::*;
-use crate::ui::widgets::{ButtonStyle, pill_button};
+use crate::ui::{
+    dropdown::{Choice, Picker},
+    widgets::{CircleButtonStyle, circle_icon_button, deferred},
+};
+use gpui::component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+    switch::Switch,
+};
 use gpui::{Anchor, AnyElement, base::Popover};
 
 pub(super) fn popover(
@@ -29,169 +37,222 @@ pub(super) fn popover(
 }
 
 fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .id("pod-menu-popover")
-        .w(px(268.))
-        .occlude()
-        .rounded(crate::ui::theme::radius::orb())
-        .border_2()
-        .border_color(theme.border_float)
-        .bg(theme.bg_surface)
-        .shadow(theme.float_shadow())
-        .p(px(10.))
-        .v_flex()
-        .gap(px(6.))
-        .child(mode_row(window, theme, cx))
-        .child(companion_rows(window, theme, cx))
-        .child(toggle_rows(window, theme, cx))
-        .children(avatar_rows(window, theme, cx))
-        .child(nav_rows(window, theme, cx))
-        .into_any_element()
-}
-
-fn mode_row(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
-    let pod = cx.entity();
     let expanded = window.expanded;
-    div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(6.))
-        .child(pill_button(
+    let pod = cx.entity();
+    let menu = div()
+        .id("pod-menu-scroll")
+        .w_full()
+        .max_h(px(330.))
+        .overflow_y_scroll()
+        .v_flex()
+        .gap(px(3.))
+        .children(companion_picker(window, cx))
+        .child(menu_link(
             "pod-mode-toggle",
             if expanded {
                 "ミニに戻す"
             } else {
                 "履歴を表示"
             },
-            ButtonStyle::new(Tone::Primary).icon(if expanded {
+            if expanded {
                 Icon::Minimize2
             } else {
                 Icon::Maximize2
-            }),
+            },
             theme,
             move |window, cx| {
                 pod.update(cx, |this, cx| {
                     this.expanded = !expanded;
                     this.menu_open = false;
-                    let desired = layout::desired_size(this);
-                    layout::apply_size(this, desired, window, cx);
+                    layout::apply_size(this, layout::desired_size(this), window, cx);
                     cx.notify();
-                });
+                })
             },
         ))
-}
-
-fn companion_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
-    let rows = window.snapshot.companions.iter().map(|companion| {
-        let active = companion.id == window.companion;
-        let palette = companion_palette(&companion.id);
-        let pod = cx.entity();
-        let id = companion.id.clone();
-        div()
-            .id(gpui::SharedString::from(format!(
-                "pod-roster-{}",
-                companion.id
-            )))
-            .flex_1()
-            .min_w_0()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded_full()
-            .cursor_pointer()
-            .border_1()
-            .border_color(if active { palette.ring } else { theme.border })
-            .bg(if active { palette.bg } else { theme.bg_surface })
-            .text_color(if active { palette.fg } else { theme.ink_muted })
-            .text_xs()
-            .font_weight(if active {
-                gpui::FontWeight::BOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
-            .truncate()
-            .child(companion.name.clone())
-            .on_click(move |_, _, cx| {
-                let id = id.clone();
-                pod.update(cx, |this, cx| this.select_companion(id, cx));
-            })
-    });
-    div()
-        .v_flex()
-        .gap(px(4.))
-        .pt(px(4.))
-        .border_t_1()
-        .border_color(theme.border)
         .child(
             div()
-                .text_size(px(11.))
-                .text_color(theme.ink_placeholder)
-                .child("コンパニオン"),
+                .w_full()
+                .flex_none()
+                .border_t_1()
+                .border_color(theme.border)
+                .pt(px(4.))
+                .child(sound_switch(
+                    "pod-auto-mic",
+                    "マイクの自動検出",
+                    voice::auto_mic(window),
+                    theme,
+                    deferred(cx, |this, _, cx| voice::toggle_auto_mic(this, cx)),
+                ))
+                .child(sound_switch(
+                    "pod-mute",
+                    "マイクをミュート",
+                    window.voice.muted,
+                    theme,
+                    deferred(cx, |this, _, cx| this.toggle_microphone_mute(cx)),
+                ))
+                .child(sound_switch(
+                    "pod-speaker",
+                    "読み上げ",
+                    window.local.speaker,
+                    theme,
+                    deferred(cx, |this, _, cx| {
+                        voice::toggle_speaker(this);
+                        cx.notify();
+                    }),
+                )),
         )
+        .children(avatar_controls(window, theme, cx))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(4.))
-                .children(rows),
+                .w_full()
+                .flex_none()
+                .border_t_1()
+                .border_color(theme.border)
+                .pt(px(4.))
+                .child(menu_link(
+                    "pod-settings",
+                    "設定を開く",
+                    Icon::Settings,
+                    theme,
+                    deferred(cx, |this, _, cx| this.open_settings(cx)),
+                ))
+                .child(menu_link(
+                    "pod-hide",
+                    "対話ポッドを隠す",
+                    Icon::Close,
+                    theme,
+                    deferred(cx, |this, window, cx| {
+                        this.hide_pod(window);
+                        cx.notify();
+                    }),
+                )),
+        );
+    div()
+        .id("pod-menu-popover")
+        .w(px(258.))
+        .occlude()
+        .rounded(crate::ui::theme::radius::orb())
+        .border_2()
+        .border_color(theme.border_float)
+        .bg(theme.bg_surface)
+        .shadow(theme.float_shadow())
+        .p(px(8.))
+        .child(menu)
+        .into_any_element()
+}
+
+fn menu_link(
+    id: &'static str,
+    label: &'static str,
+    kind: Icon,
+    theme: &Theme,
+    press: impl Fn(&mut GpuiWindow, &mut App) + 'static,
+) -> impl IntoElement {
+    Button::new(id)
+        .ghost()
+        .small()
+        .w_full()
+        .flex_none()
+        .h(px(30.))
+        .accessibility_label(label)
+        .child(
+            div()
+                .flex_1()
+                .h_flex()
+                .gap(px(8.))
+                .child(icon(kind, 14., theme.ink_muted))
+                .child(label),
+        )
+        .on_click(move |_, window, cx| press(window, cx))
+}
+
+fn sound_switch(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    theme: &Theme,
+    press: impl Fn(&mut GpuiWindow, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(28.))
+        .px(px(8.))
+        .h_flex()
+        .justify_between()
+        .child(div().text_sm().child(label))
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .color(theme.mint)
+                .accessibility_label(label)
+                .on_change(move |_, window, cx| press(window, cx)),
         )
 }
 
-fn toggle_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
-    let auto = voice::auto_mic(window);
-    let speaker = window.local.speaker;
-    let mic = cx.entity();
-    let output = cx.entity();
-    div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(6.))
-        .pt(px(4.))
-        .border_t_1()
-        .border_color(theme.border)
-        .child(pill_button(
-            "pod-auto-mic",
-            if auto {
-                "自動マイク オン"
-            } else {
-                "自動マイク"
+fn companion_picker(window: &Window, cx: &Context<Window>) -> Option<AnyElement> {
+    let companions = &window.snapshot.companions;
+    let first = companions.first()?;
+    if companions.len() == 1 && first.id == window.companion {
+        let palette = companion_palette(&first.id);
+        return Some(
+            div()
+                .w_full()
+                .flex_none()
+                .px(px(8.))
+                .h(px(30.))
+                .h_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(palette.ring)
+                        .bg(palette.bg)
+                        .child(icon(Icon::Heart, 12., palette.fg)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .truncate()
+                        .child(first.name.clone()),
+                )
+                .into_any_element(),
+        );
+    }
+    let pod = cx.entity();
+    Some(
+        Picker {
+            id: "pod-companion-picker",
+            selected: window.companion.clone(),
+            placeholder: "コンパニオンを選ぶ",
+            choices: companions
+                .iter()
+                .map(|c| Choice {
+                    value: c.id.clone(),
+                    label: c.name.clone(),
+                    detail: None,
+                })
+                .collect(),
+            on_select: move |id, _, cx: &mut App| {
+                pod.update(cx, |this, cx| this.select_companion(id, cx))
             },
-            ButtonStyle::new(if auto { Tone::Mint } else { Tone::Ghost }).icon(Icon::Mic),
-            theme,
-            move |_, cx| {
-                mic.update(cx, voice::toggle_auto_mic);
-            },
-        ))
-        .child(pill_button(
-            "pod-speaker",
-            if speaker {
-                "音声 オン"
-            } else {
-                "音声 オフ"
-            },
-            ButtonStyle::new(if speaker { Tone::Mint } else { Tone::Ghost }).icon(if speaker {
-                Icon::Volume2
-            } else {
-                Icon::VolumeX
-            }),
-            theme,
-            move |_, cx| {
-                output.update(cx, |this, cx| {
-                    voice::toggle_speaker(this);
-                    cx.notify();
-                });
-            },
-        ))
+        }
+        .into_any_element(),
+    )
 }
 
-fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<gpui::Div> {
-    if window.companion.is_empty()
-        || !window
-            .renderer
-            .as_ref()
-            .is_some_and(crate::overlay::renderer::Renderer::available)
+fn avatar_controls(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<gpui::Div> {
+    if !window
+        .renderer
+        .as_ref()
+        .is_some_and(crate::overlay::renderer::Renderer::available)
     {
         return None;
     }
@@ -199,42 +260,69 @@ fn avatar_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<g
         .snapshot
         .companions
         .iter()
-        .find(|row| row.id == window.companion)?;
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(6.))
-        .pt(px(4.))
-        .border_t_1()
-        .border_color(theme.border);
-    for (id, label, step) in [
-        ("pod-avatar-smaller", "小さく", -10.0),
-        ("pod-avatar-larger", "大きく", 10.0),
-    ] {
-        let pod = cx.entity();
-        let companion = companion.id.clone();
-        row = row.child(pill_button(
-            id,
-            label,
-            ButtonStyle::new(Tone::Ghost),
+        .find(|c| c.id == window.companion)?;
+    let scale = companion
+        .avatar_override
+        .size_percent
+        .unwrap_or(window.local.avatar_scale);
+    let step_button = |button_id, label, kind, step| {
+        let id = companion.id.clone();
+        circle_icon_button(
+            button_id,
+            CircleButtonStyle::new(kind, label, 26., 12.).enabled(if step < 0. {
+                scale > 50.
+            } else {
+                scale < 200.
+            }),
             theme,
-            move |_, cx| {
-                pod.update(cx, |this, cx| {
-                    resize_companion(this, &companion, step);
-                    cx.notify();
-                });
-            },
-        ));
-    }
-    let pod = cx.entity();
-    Some(row.child(pill_button(
-        "pod-avatar-center",
-        "位置を戻す",
-        ButtonStyle::new(Tone::Ghost),
-        theme,
-        move |_, cx| pod.update(cx, |this, _| this.center_avatar()),
-    )))
+            deferred(cx, move |this, _, cx| {
+                resize_companion(this, &id, step);
+                cx.notify();
+            }),
+        )
+    };
+    Some(
+        div()
+            .w_full()
+            .flex_none()
+            .v_flex()
+            .border_t_1()
+            .border_color(theme.border)
+            .pt(px(4.))
+            .child(
+                div()
+                    .h_flex()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .child(div().text_sm().child("アバターの倍率"))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(px(6.))
+                            .child(step_button(
+                                "pod-avatar-smaller",
+                                "アバターを小さく",
+                                Icon::Minus,
+                                -10.,
+                            ))
+                            .child(div().text_xs().child(format!("{scale:.0}%")))
+                            .child(step_button(
+                                "pod-avatar-larger",
+                                "アバターを大きく",
+                                Icon::Plus,
+                                10.,
+                            )),
+                    ),
+            )
+            .child(menu_link(
+                "pod-avatar-center",
+                "アバターの位置を戻す",
+                Icon::Crosshair,
+                theme,
+                deferred(cx, |this, _, _| this.center_avatar()),
+            )),
+    )
 }
 
 fn resize_companion(window: &mut Window, id: &str, step: f32) {
@@ -261,57 +349,4 @@ fn resize_companion(window: &mut Window, id: &str, step: f32) {
             ..Default::default()
         }));
     }
-}
-
-fn nav_rows(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
-    let settings = cx.entity();
-    let hide = cx.entity();
-    let muted = window.voice.muted;
-    let mute = cx.entity();
-    div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(6.))
-        .pt(px(4.))
-        .border_t_1()
-        .border_color(theme.border)
-        .child(pill_button(
-            "pod-mute",
-            if muted {
-                "ミュート中"
-            } else {
-                "ミュート"
-            },
-            ButtonStyle::new(if muted { Tone::Danger } else { Tone::Ghost }).icon(if muted {
-                Icon::MicOff
-            } else {
-                Icon::Mic
-            }),
-            theme,
-            move |_, cx| {
-                mute.update(cx, Window::toggle_microphone_mute);
-            },
-        ))
-        .child(pill_button(
-            "pod-settings",
-            "設定",
-            ButtonStyle::new(Tone::Ghost).icon(Icon::Settings),
-            theme,
-            move |_, cx| {
-                settings.update(cx, Window::open_settings);
-            },
-        ))
-        .child(pill_button(
-            "pod-hide",
-            "隠す",
-            ButtonStyle::new(Tone::Ghost).icon(Icon::Close),
-            theme,
-            move |window, cx| {
-                hide.update(cx, |this, cx| {
-                    this.hide_pod(window);
-                    cx.notify();
-                });
-            },
-        ))
 }

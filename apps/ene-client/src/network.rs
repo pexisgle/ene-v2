@@ -150,7 +150,7 @@ pub(crate) enum Action {
         connection: w::Connection,
         secret: Option<String>,
     },
-    Models(String),
+    Models(String, w::model_selection::Role),
     McpTools(String),
     Probe(w::ProbeRequest),
     Policy(w::PolicyChange),
@@ -194,7 +194,13 @@ pub(crate) enum Update {
     /// Model or speaker ids, attributed to the connection that served them.
     Models {
         connection: String,
+        revision: i64,
+        role: w::model_selection::Role,
         ids: Vec<String>,
+    },
+    ConnectionWrite {
+        key: String,
+        saved_id: Option<String>,
     },
     McpTools(String, Vec<String>),
     PreviewReply(

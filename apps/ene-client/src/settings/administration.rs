@@ -30,7 +30,14 @@ pub(super) fn device_chapter(
         .v_flex()
         .gap(px(16.))
         .child(header)
-        .child(hardware_card(snapshot, studio, active, &theme, cx))
+        .child(hardware_card(
+            snapshot,
+            studio,
+            active,
+            settings.panels.capabilities,
+            &theme,
+            cx,
+        ))
         .child(policy::card(settings, &theme, cx))
         .child(policy::audit(settings, &theme, cx))
         .child(plugins_section::plugins_and_danger(
@@ -40,7 +47,6 @@ pub(super) fn device_chapter(
             &theme,
             cx,
         ))
-        .child(remote::card(settings, cx))
         .into_element()
 }
 
@@ -49,12 +55,15 @@ fn hardware_card(
     snapshot: &w::Snapshot,
     studio: Studio<'_>,
     active: bool,
+    capabilities_open: bool,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
     let local = studio.local;
     let version = snapshot.host_version.clone();
-    let link = if version.is_empty() {
+    let link = if !studio.connected {
+        crate::ui::widgets::StatusTone::Warn.pill("未接続", theme)
+    } else if version.is_empty() {
         crate::ui::widgets::status_pill("接続中", Some(theme.mint), theme.mint_soft, theme.mint_fg)
     } else {
         crate::ui::widgets::status_pill(
@@ -64,7 +73,18 @@ fn hardware_card(
             theme.mint_fg,
         )
     };
-    let activation = if active {
+    let activation = if !studio.connected {
+        widgets::action_button(
+            "device-host-settings",
+            "ホスト接続を開く",
+            Tone::Soft,
+            cx,
+            |window, _, cx| {
+                window.show_connections(ConnectionPage::Host);
+                cx.notify();
+            },
+        )
+    } else if active {
         crate::ui::widgets::status_pill(
             "この端末で対話中",
             Some(theme.mint),
@@ -130,7 +150,13 @@ fn hardware_card(
         })
         .child(avatar_block(local, theme, cx))
         .child(workspace_row(local, theme, cx))
-        .child(capabilities_block(snapshot, studio.local, theme, cx))
+        .child(capabilities_block(
+            snapshot,
+            studio.local,
+            capabilities_open,
+            theme,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -267,15 +293,14 @@ fn switch_row(
 
 fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let scale = local.avatar_scale;
-    let chips = [75_f32, 100., 125., 150.].into_iter().map(|percent| {
-        let selected = (scale - percent).abs() < 1.0;
-        widgets::action_button(
-            format!("avatar-scale-{percent}"),
-            format!("{percent}%"),
-            ButtonStyle::new(if selected { Tone::Primary } else { Tone::Ghost }),
-            cx,
-            move |window, _, cx| window.apply_settings(Action::AvatarScale(percent), cx),
-        )
+    let choices = [75, 100, 125, 150]
+        .into_iter()
+        .map(|percent| Choice::plain(format!("{percent}%")))
+        .collect();
+    let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
+        if let Ok(percent) = value.trim_end_matches('%').parse::<f32>() {
+            window.apply_settings(Action::AvatarScale(percent), cx);
+        }
     });
     div()
         .w_full()
@@ -319,14 +344,13 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
                         .text_color(theme.ink_muted)
                         .child("表示倍率"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(chips),
-                ),
+                .child(div().w(px(106.)).child(Picker {
+                    id: "avatar-scale",
+                    selected: format!("{scale}%"),
+                    placeholder: "表示倍率",
+                    choices,
+                    on_select: select,
+                })),
         )
         .into_any_element()
 }
@@ -366,77 +390,109 @@ fn workspace_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> A
 fn capabilities_block(
     snapshot: &w::Snapshot,
     local: &crate::Local,
+    open: bool,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let mut pills: Vec<AnyElement> =
-        this_device(snapshot, &local.id).map_or_else(Vec::new, |device| {
-            device
-                .declared_capabilities
-                .iter()
-                .map(|capability| {
-                    let name = capability.name.clone();
-                    let mut names = device.granted_names.clone();
-                    let granted = names.contains(&name);
-                    if granted {
-                        names.retain(|current| current != &name);
-                    } else {
-                        names.push(name.clone());
-                    }
-                    let id = device.id.clone();
-                    let revision = device.grants_revision;
-                    widgets::action_button(
-                        format!("capability-{name}"),
-                        format!("{} {name}", if granted { "許可済み" } else { "未許可" }),
-                        ButtonStyle::new(if granted { Tone::Soft } else { Tone::Ghost }),
-                        cx,
-                        move |window, _, cx| {
-                            window.apply_settings(
-                                Action::DeviceCapabilities(w::DeviceCapabilityChange {
-                                    mutation: crate::network::mutation(revision),
-                                    device_id: id.clone(),
-                                    names: names.clone(),
-                                    ..Default::default()
+    let device = this_device(snapshot, &local.id);
+    let capabilities = device.map_or(&[][..], |device| device.declared_capabilities.as_slice());
+    let granted = device.map_or(0, |device| {
+        capabilities
+            .iter()
+            .filter(|capability| device.granted_names.contains(&capability.name))
+            .count()
+    });
+    let summary = if capabilities.is_empty() {
+        "登録なし".to_owned()
+    } else {
+        format!("{granted} / {} 件を許可", capabilities.len())
+    };
+    widgets::inset_section(theme)
+        .child(
+            div()
+                .h_flex()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child("この端末の公開機能"),
+                        )
+                        .child(div().text_xs().text_color(theme.ink_muted).child(summary)),
+                )
+                .when(!capabilities.is_empty(), |row| {
+                    row.child(widgets::disclosure_row(
+                        "show-capabilities",
+                        "許可を編集",
+                        open,
+                        theme,
+                        widgets::deferred(cx, move |window, _, cx| {
+                            window.editor().panels.capabilities = !open;
+                            cx.notify();
+                        }),
+                    ))
+                }),
+        )
+        .when_some(
+            device.filter(|_| open && !capabilities.is_empty()),
+            |body, device| {
+                body.child(
+                    widgets::checklist("capability-list").children(capabilities.iter().map(
+                        |capability| {
+                            let id = device.id.clone();
+                            let name = capability.name.clone();
+                            let revision = device.grants_revision;
+                            let granted = device.granted_names.contains(&name);
+                            let mut names = device.granted_names.clone();
+                            if granted {
+                                names.retain(|current| current != &name);
+                            } else {
+                                names.push(name.clone());
+                            }
+                            widgets::checkbox(
+                                format!("capability-{name}"),
+                                capability_label(&name),
+                                granted,
+                                widgets::deferred(cx, move |window, _, cx| {
+                                    window.apply_settings(
+                                        Action::DeviceCapabilities(w::DeviceCapabilityChange {
+                                            mutation: mutation(revision),
+                                            device_id: id.clone(),
+                                            names: names.clone(),
+                                            ..Default::default()
+                                        }),
+                                        cx,
+                                    );
                                 }),
-                                cx,
                             )
                         },
-                    )
-                })
-                .collect()
-        });
-    if pills.is_empty() {
-        pills.push(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("登録なし")
-                .into_any_element(),
-        );
-    }
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(14.))
-        .v_flex()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .child("この端末の公開機能"),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(pills),
+                    )),
+                )
+            },
         )
         .into_any_element()
+}
+
+fn capability_label(name: &str) -> String {
+    let label = match name {
+        "work.read" => "ファイルを読む",
+        "work.write" => "ファイルを作成・上書きする",
+        "work.edit" => "ファイルの一部を書き換える",
+        "work.grep" => "ファイル内の文字を検索する",
+        "work.find" => "ファイルを名前で探す",
+        "work.ls" => "フォルダーの中身を一覧する",
+        "work.bash" => "作業フォルダーでコマンドを実行する",
+        "desktop.input" => "画面を取得・操作する",
+        "body.look_at" => "アバターの視線を動かす",
+        "body.expression" => "アバターの表情を変える",
+        "body.perch" => "アバターの位置と姿勢を変える",
+        "body.motion" => "アバターのモーションを再生する",
+        _ => return name.to_owned(),
+    };
+    format!("{label}（{name}）")
 }

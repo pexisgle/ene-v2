@@ -202,26 +202,28 @@ fn mode_stage(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let vad = voice.auto_vad;
+    let modes = ["自動検出", "押して話す"];
+    let select = widgets::deferred_value(cx, move |window, value: &String, _, cx| {
+        window.set_auto_mic(value == modes[0], cx);
+    });
     stage_row(
         "3. 入力モード",
         div()
             .h_flex()
-            .gap(px(6.))
-            .child(widgets::action_button(
-                "voice-mode-vad",
-                "VAD（自動検出）",
-                ButtonStyle::new(if vad { Tone::Primary } else { Tone::Ghost }),
-                cx,
-                |window, _, cx| window.set_auto_mic(true, cx),
-            ))
-            .child(widgets::action_button(
-                "voice-mode-manual",
-                "手動（押して話す）",
-                ButtonStyle::new(if vad { Tone::Ghost } else { Tone::Primary }),
-                cx,
-                |window, _, cx| window.set_auto_mic(false, cx),
-            ))
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                div().w(px(135.)).child(Picker {
+                    id: "voice-input-mode",
+                    selected: if voice.auto_vad { modes[0] } else { modes[1] }.to_owned(),
+                    placeholder: "入力モード",
+                    choices: modes
+                        .into_iter()
+                        .map(|mode| Choice::plain(mode.to_owned()))
+                        .collect(),
+                    on_select: select,
+                }),
+            )
             .child(widgets::action_button(
                 "test-mic",
                 if recording {

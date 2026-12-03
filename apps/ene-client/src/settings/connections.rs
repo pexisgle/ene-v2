@@ -1,310 +1,287 @@
-//! `接続`: the role table, the web search quick card, the MCP wizard and the
-//! provider rows with their inline editors.
-//!
-//! The eight-role assignment table stays visible so it is obvious which
-//! connection serves dialogue, work, perception, embedding, synthesis and
-//! transcription.
+//! Connection settings are organized by the task the user is performing.
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
 
-/// The chapter body.
-pub(super) fn render(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    companion_id: &str,
-    cx: &Context<Window>,
-) -> impl IntoElement {
-    let theme = Theme::strawberry_milk();
-    let companion = snapshot
-        .companions
-        .iter()
-        .find(|row| row.id == companion_id)
-        .cloned();
-    let roles = companion
-        .as_ref()
-        .map(|companion| role_table(settings, companion, &theme, cx));
-    let rows: Vec<AnyElement> = settings
-        .data
-        .connections
-        .iter()
-        .map(|connection| connection_row::row(settings, connection, &theme, cx))
-        .collect();
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(16.))
-        .child(header(settings, &theme, cx))
-        .child(settings.search.render(settings, cx))
-        .children(roles)
-        .child(widgets::section_heading(
-            "プロバイダー・検索・MCP 接続",
-            None,
-            &theme,
-        ))
-        .when(settings.panels.add_mcp, |list| {
-            list.child(settings.mcp.render(&theme, cx))
-        })
-        .when(settings.creating(Form::Provider), |list| {
-            list.child(new_provider_card(settings, &theme, cx))
-        })
-        .child(
-            div()
-                .w_full()
-                .v_flex()
-                .gap(px(10.))
-                .when(settings.data.connections.is_empty(), |list| {
-                    list.child(
-                        widgets::card(&theme).child(
-                            div()
-                                .px(px(16.))
-                                .py(px(18.))
-                                .text_xs()
-                                .text_color(theme.ink_muted)
-                                .child(
-                                    "登録されている接続はありません。右上の「接続を追加」から設定できます。",
-                                ),
-                        ),
-                    )
-                })
-                .children(rows),
-        )
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ConnectionPage {
+    #[default]
+    Providers,
+    Models,
+    Search,
+    Mcp,
+    Host,
 }
 
-fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let adding = settings.creating(Form::Provider);
-    let wizard = settings.panels.add_mcp;
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(12.))
-        .child(widgets::chapter_header(
-            "接続",
-            "モデル・音声・検索・MCP の接続先と、用途ごとの割り当てを管理します。",
-            theme,
-        ))
-        .child(
-            div()
-                .h_flex()
-                .gap(px(8.))
-                .child(widgets::action_button(
-                    "new-mcp",
-                    if wizard {
-                        "MCP を閉じる"
-                    } else {
-                        "MCP を追加"
-                    },
-                    ButtonStyle::new(if wizard { Tone::Soft } else { Tone::Ghost })
-                        .icon(Icon::Plug),
-                    cx,
-                    move |window, _, cx| {
-                        let settings = window.editor();
-                        settings.panels.add_mcp = !wizard;
-                        settings.mcp.open(mcp_wizard::Mode::Npx);
-                        cx.notify();
-                    },
-                ))
-                .child(widgets::action_button(
-                    "new-provider",
-                    if adding {
-                        "追加を閉じる"
-                    } else {
-                        "接続を追加"
-                    },
-                    ButtonStyle::new(if adding { Tone::Soft } else { Tone::Primary })
-                        .icon(Icon::Plus),
-                    cx,
-                    move |window, gpui, cx| {
-                        if window.editor().creating(Form::Provider) {
-                            window.editor().close_form();
-                            cx.notify();
-                            return;
-                        }
-                        let connection = w::Connection {
-                            enabled: true,
-                            ..Default::default()
-                        };
-                        let specs = provider_form::specs(&connection);
-                        let settings = window.editor();
-                        settings.connection = connection;
-                        settings.provider = w::ProviderKind::OpenaiCompatible;
-                        settings.all_mcp_tools = false;
-                        settings.open(Form::Provider, String::new(), specs, gpui, cx);
-                        cx.notify();
-                    },
-                )),
-        )
-        .into_any_element()
-}
+impl ConnectionPage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Providers => "プロバイダー",
+            Self::Models => "モデル割り当て",
+            Self::Search => "Web 検索",
+            Self::Mcp => "MCP",
+            Self::Host => "ホスト",
+        }
+    }
 
-/// The new-connection editor, drawn above the list it will join.
-fn new_provider_card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    widgets::card(theme)
-        .child(
-            div()
-                .px(px(16.))
-                .py(px(12.))
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .child("新しい接続"),
-        )
-        .child(widgets::expansion_fence(
-            theme,
-            forms::form_body(settings, cx),
-        ))
-        .into_any_element()
-}
-
-/// The eight-role assignment table for the active companion.
-fn role_table(
-    settings: &Settings,
-    companion: &w::Companion,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let rows = ROLES
-        .iter()
-        .copied()
-        .map(|(role, label)| role_row(settings, companion, role, label, theme, cx));
-    let editing = settings.editing(Form::Role, &companion.id);
-    let editor = editing.then(|| role_editor::render(settings, cx));
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(4.))
-        .child(widgets::section_heading(
-            "用途ごとのモデル割り当て",
-            Some(
-                div()
-                    .text_xs()
-                    .text_color(theme.ink_muted)
-                    .child(companion.name.clone())
-                    .into_any_element(),
-            ),
-            theme,
-        ))
-        .child(
-            widgets::card(theme)
-                .children(rows)
-                .children(editor.map(|editor| widgets::expansion_fence(theme, editor))),
-        )
-        .into_any_element()
-}
-
-/// One assignment row: role icon, who serves it and the edit pill.
-fn role_row(
-    settings: &Settings,
-    companion: &w::Companion,
-    role: Role,
-    label: &'static str,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let assigned = companion
-        .models
-        .iter()
-        .any(|selection| selection.role == role);
-    let summary = role_summary(settings, companion, role);
-    div()
-        .w_full()
-        .h_flex()
-        .justify_between()
-        .gap(px(12.))
-        .px(px(16.))
-        .py(px(9.))
-        .border_t_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .h_flex()
-                .gap(px(8.))
-                .child(crate::ui::icons::icon(
-                    role_icon(role),
-                    14.,
-                    if assigned {
-                        theme.accent
-                    } else {
-                        theme.ink_placeholder
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink)
-                        .w(px(96.))
-                        .child(label),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .truncate()
-                .text_color(if assigned { theme.ink } else { theme.ink_muted })
-                .child(summary),
-        )
-        .child(role_pill(settings, companion, role, assigned, cx))
-        .into_any_element()
-}
-
-fn role_summary(settings: &Settings, companion: &w::Companion, role: Role) -> String {
-    let Some(selection) = companion.models.iter().find(|model| model.role == role) else {
-        return role_fallback_label(role, companion).to_owned();
-    };
-    let provider = settings
-        .data
-        .connections
-        .iter()
-        .find(|connection| connection.id == selection.connection_id)
-        .map_or(selection.connection_id.as_str(), |connection| {
-            connection.name.as_str()
-        });
-    format!("{provider} / {}", selection.model)
-}
-
-fn role_fallback_label(role: Role, companion: &w::Companion) -> &'static str {
-    let has = |candidate: Role| companion.models.iter().any(|model| model.role == candidate);
-    match role {
-        Role::Work if has(Role::Dialogue) => "フォールバック: 対話モデル",
-        Role::Perception | Role::Reflection if has(Role::Dialogue) => "フォールバック: 対話モデル",
-        Role::Policy if has(Role::Work) => "フォールバック: 作業モデル",
-        Role::Policy if has(Role::Dialogue) => "フォールバック: 対話モデル",
-        _ => "未割り当て",
+    fn includes(self, connection: &w::Connection) -> bool {
+        match connection.kind.as_known() {
+            Some(w::ProviderKind::Search) => self == Self::Search,
+            kind if is_mcp(kind) => self == Self::Mcp,
+            _ => self == Self::Providers,
+        }
     }
 }
 
-fn role_pill(
+pub(super) fn navigation(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+    use ConnectionPage::*;
+    div()
+        .flex_none()
+        .v_flex()
+        .gap(px(14.))
+        .px(px(24.))
+        .pt(px(20.))
+        .child(
+            div()
+                .text_size(px(22.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child("接続"),
+        )
+        .child(
+            div()
+                .w_full()
+                .h_flex()
+                .border_b_1()
+                .border_color(theme.border)
+                .children([Providers, Models, Search, Mcp, Host].map(|page| {
+                    let active = settings.connection_page == page;
+                    let press = widgets::deferred(cx, move |window, _, cx| {
+                        if window.editor().connection_page != page {
+                            window.editor().show_connections(page);
+                            cx.notify();
+                        }
+                    });
+                    gpui::base::Button::new(gpui::SharedString::from(format!("nav-{page:?}")))
+                        .accessibility_label(page.label())
+                        .selected(active)
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_sm()
+                        .font_weight(if active {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            theme.accent_soft_fg
+                        } else {
+                            theme.ink_muted
+                        })
+                        .border_b_2()
+                        .border_color(if active {
+                            theme.accent
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|style| style.bg(theme.bg_blush))
+                        .focus_visible(|style| style.bg(theme.accent_soft))
+                        .child(page.label())
+                        .on_click(move |_, gpui, cx| press(gpui, cx))
+                })),
+        )
+}
+
+pub(super) fn render(
     settings: &Settings,
-    companion: &w::Companion,
-    role: Role,
-    assigned: bool,
+    snapshot: &w::Snapshot,
+    studio: Studio<'_>,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let open = settings.editing(Form::Role, &companion.id) && settings.role == role;
-    let target = companion.clone();
-    widgets::action_button(
-        format!("role-edit-{role:?}"),
-        if open {
-            "閉じる"
-        } else if assigned {
-            "変更"
-        } else {
-            "割り当て"
-        },
-        ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost }).icon(role_icon(role)),
-        cx,
-        move |window, gpui, cx| {
-            if window.editor().editing(Form::Role, &target.id) && window.editor().role == role {
-                window.editor().close_form();
-            } else {
-                role_editor::open(window, &target, role, gpui, cx);
-            }
-            cx.notify();
-        },
-    )
+    use ConnectionPage::*;
+    let theme = Theme::strawberry_milk();
+    let page = settings.connection_page;
+    if page == Host {
+        return remote::card(settings, studio.connected, cx);
+    }
+    if !studio.connected {
+        return empty_state(
+            "ホストに接続していません",
+            "接続すると、ホストに保存した設定を編集できます。",
+            Some(widgets::action_button(
+                "offline-host",
+                "ホスト接続を開く",
+                Tone::Soft,
+                cx,
+                |window, _, cx| {
+                    window.editor().show_connections(Host);
+                    cx.notify();
+                },
+            )),
+            &theme,
+        );
+    }
+    if page == Models {
+        return snapshot
+            .companions
+            .iter()
+            .find(|row| row.id == studio.companion_id)
+            .map_or_else(
+                || {
+                    empty_state(
+                        "コンパニオンが選ばれていません",
+                        "コンパニオンを選ぶと、用途ごとにモデルを指定できます。",
+                        None,
+                        &theme,
+                    )
+                },
+                |companion| {
+                    if companion.models.is_empty()
+                        && !settings
+                            .data
+                            .connections
+                            .iter()
+                            .any(|c| c.enabled && Providers.includes(c))
+                    {
+                        empty_state(
+                            "モデルの接続先がありません",
+                            "プロバイダーを追加するか、登録済みの接続先を有効にしてください。",
+                            Some(widgets::action_button(
+                                "models-open-providers",
+                                "プロバイダーを開く",
+                                Tone::Soft,
+                                cx,
+                                |window, _, cx| {
+                                    window.show_connections(Providers);
+                                    cx.notify();
+                                },
+                            )),
+                            &theme,
+                        )
+                    } else {
+                        roles::table(settings, companion, &theme, cx)
+                    }
+                },
+            );
+    }
+    if settings.pending_connection_write.is_some() {
+        return div()
+            .py(px(16.))
+            .text_sm()
+            .child("接続先を保存しています…")
+            .into_any_element();
+    }
+    if settings.creating(Form::Provider) {
+        return provider_form::new_form(settings, &theme, cx);
+    }
+    if page == Mcp && settings.panels.add_mcp {
+        return settings.mcp.render(&theme, cx);
+    }
+    let mut rows = settings
+        .data
+        .connections
+        .iter()
+        .filter(|connection| page.includes(connection))
+        .peekable();
+    let mut body = div().v_flex().w_full().gap(px(12.));
+    if page == Search {
+        body = body.child(settings.search.render(settings, cx));
+    }
+    let (title, empty_title, help) = match page {
+        Providers => (
+            "登録したプロバイダー",
+            "プロバイダーを追加しましょう",
+            "対話モデルや音声サービスの接続先を登録します。",
+        ),
+        Mcp => (
+            "MCP サーバー",
+            "MCP サーバーは未登録です",
+            "サーバーを追加して、作業モデルが使えるツールを選びます。",
+        ),
+        Search => ("登録した検索先", "", ""),
+        Models | Host => unreachable!(),
+    };
+    let add = add_button(page, cx);
+    if rows.peek().is_some() {
+        body = body
+            .child(widgets::section_heading(title, add, &theme))
+            .children(rows.map(|connection| connection_row::row(settings, connection, &theme, cx)));
+    } else if page != Search {
+        body = body.child(empty_state(empty_title, help, add, &theme));
+    }
+    body.into_any_element()
+}
+
+fn add_button(page: ConnectionPage, cx: &Context<Window>) -> Option<AnyElement> {
+    use ConnectionPage::*;
+    match page {
+        Providers => Some(widgets::action_button(
+            "new-provider",
+            "プロバイダーを追加",
+            ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
+            cx,
+            |window, gpui, cx| {
+                let settings = window.editor();
+                let connection = w::Connection {
+                    enabled: true,
+                    ..Default::default()
+                };
+                settings.open(
+                    Form::Provider,
+                    String::new(),
+                    provider_form::specs(&connection),
+                    gpui,
+                    cx,
+                );
+                settings.connection = connection;
+                settings.provider = w::ProviderKind::OpenaiCompatible;
+                settings.all_mcp_tools = false;
+                settings.expanded_connection = None;
+                cx.notify();
+            },
+        )),
+        Mcp => Some(widgets::action_button(
+            "new-mcp",
+            "MCP を追加",
+            ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
+            cx,
+            |window, gpui, cx| {
+                let settings = window.editor();
+                settings.close_form();
+                settings.expanded_connection = None;
+                settings.panels.add_mcp = true;
+                settings.mcp = mcp_wizard::McpWizard::new(gpui, cx);
+                cx.notify();
+            },
+        )),
+        _ => None,
+    }
+}
+
+fn empty_state(
+    title: &'static str,
+    hint: &'static str,
+    action: Option<AnyElement>,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .w_full()
+        .v_flex()
+        .items_center()
+        .gap(px(12.))
+        .py(px(36.))
+        .px(px(16.))
+        .rounded(px(14.))
+        .bg(theme.bg_blush)
+        .child(crate::ui::icons::icon(Icon::Plug, 26., theme.accent))
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(title),
+        )
+        .child(div().text_sm().text_color(theme.ink_muted).child(hint))
+        .children(action)
+        .into_any_element()
 }
 
 pub(super) fn is_mcp(kind: Option<w::ProviderKind>) -> bool {

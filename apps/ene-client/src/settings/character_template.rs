@@ -1,48 +1,43 @@
-//! The starter persona chips that fill the create form in one click.
+//! Optional starter personas for a new character.
 
 use super::*;
-use crate::ui::widgets::ButtonStyle;
 
-/// Starter persona chips that fill the create form in one click.
-pub(super) fn row(cx: &Context<Window>) -> AnyElement {
-    let theme = Theme::strawberry_milk();
-    let chips = STARTERS.iter().map(|starter| {
-        widgets::action_button(
-            format!("character-template-{}", starter.id),
-            starter.name,
-            ButtonStyle::new(Tone::Soft).icon(Icon::Sparkles),
-            cx,
-            move |window, gpui, cx| {
-                for (index, value) in [
-                    starter.name,
-                    starter.persona,
-                    starter.speech,
-                    starter.facets,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    window
-                        .editor()
-                        .set_field_value(index, value.to_owned(), gpui, cx);
-                }
-                cx.notify();
-            },
-        )
+pub(super) fn row(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+    let values: Vec<_> = settings
+        .fields
+        .iter()
+        .take(4)
+        .map(|(_, field)| field.text(cx))
+        .collect();
+    let selected = STARTERS.iter().find(|starter| values == starter.fields());
+    let select = widgets::deferred_value(cx, |window, id: &String, gpui, cx| {
+        if let Some(starter) = STARTERS.iter().find(|starter| starter.id == id) {
+            for (index, value) in starter.fields().into_iter().enumerate() {
+                window
+                    .editor()
+                    .set_field_value(index, value.to_owned(), gpui, cx);
+            }
+            cx.notify();
+        }
     });
-    div()
-        .w_full()
-        .h_flex()
-        .flex_wrap()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("雛形を反映:"),
-        )
-        .children(chips)
-        .into_any_element()
+    widgets::labeled_field(
+        "性格の雛形（任意）",
+        Picker {
+            id: "character-starter",
+            selected: selected.map_or("", |s| s.id).to_owned(),
+            placeholder: "雛形を選ぶ",
+            choices: STARTERS
+                .iter()
+                .map(|starter| Choice {
+                    value: starter.id.to_owned(),
+                    label: starter.name.to_owned(),
+                    detail: Some(starter.persona.to_owned()),
+                })
+                .collect(),
+            on_select: select,
+        },
+        &Theme::strawberry_milk(),
+    )
 }
 
 /// One starter persona template.
@@ -52,6 +47,12 @@ struct Starter {
     persona: &'static str,
     speech: &'static str,
     facets: &'static str,
+}
+
+impl Starter {
+    fn fields(&self) -> [&'static str; 4] {
+        [self.name, self.persona, self.speech, self.facets]
+    }
 }
 
 const STARTERS: [Starter; 3] = [

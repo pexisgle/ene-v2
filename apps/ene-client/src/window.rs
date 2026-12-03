@@ -7,6 +7,8 @@
 mod approvals;
 mod chat;
 mod composer;
+mod confirmation;
+pub(crate) use confirmation::Confirmation;
 mod conversations;
 mod events;
 mod layout;
@@ -380,6 +382,10 @@ impl Window {
 }
 
 impl Window {
+    pub(crate) fn sync_setup(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        self.onboarding.sync_presets(&self.settings, window, cx);
+    }
+
     pub(crate) fn setup_preset(
         &mut self,
         label: &str,
@@ -408,7 +414,7 @@ impl Window {
                 .settings
                 .presets
                 .iter()
-                .find(|p| p.kind == w::ProviderKind::Voicevox)
+                .find(|p| p.kind == w::ProviderKind::Voicevox || p.plugin_id == "voicevox")
         {
             self.start_setup(
                 Action::SetupVoice {
@@ -462,6 +468,26 @@ impl Window {
         cx.notify();
     }
 
+    pub(crate) fn save_connection_draft(
+        &mut self,
+        query: w::ConnectionChange,
+        cx: &mut Context<Self>,
+    ) {
+        let key = query.mutation.request_key.clone();
+        if self.connected
+            && self.settings.pending_connection_write.is_none()
+            && self.submit(Action::PutConnection(query))
+        {
+            self.settings.pending_connection_write = Some(key);
+            self.clear_notice();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn characters(&self) -> &[w::Character] {
+        &self.snapshot.characters
+    }
+
     pub(crate) fn editor(&mut self) -> &mut Settings {
         &mut self.settings
     }
@@ -472,6 +498,11 @@ impl Window {
             voice::stop_voice_test(self);
         }
         self.settings.set_chapter(chapter);
+    }
+
+    pub(crate) fn show_connections(&mut self, page: crate::settings::ConnectionPage) {
+        voice::stop_voice_test(self);
+        self.settings.show_connections(page);
     }
 
     /// Shows or hides the floating pod without leaving the studio.
@@ -541,7 +572,9 @@ impl Window {
             .data
             .connections
             .iter()
-            .filter(|connection| connection.kind == w::ProviderKind::Voicevox)
+            .filter(|connection| {
+                connection.kind == w::ProviderKind::Voicevox || connection.plugin_id == "voicevox"
+            })
             .map(|connection| connection.id.clone())
             .collect();
         if ids.is_empty() {
@@ -550,23 +583,9 @@ impl Window {
             return;
         }
         for id in ids {
-            self.submit(Action::Models(id));
+            self.submit(Action::Models(id, w::model_selection::Role::Synthesis));
         }
         cx.notify();
-    }
-
-    /// Saves FullAccess without reopening the free-text policy editor.
-    pub(crate) fn toggle_full_access(&mut self, value: bool, cx: &mut Context<Self>) {
-        let mut policy = (*self.settings.data.policy).clone();
-        policy.full_access = value;
-        self.apply_settings(
-            Action::Policy(w::PolicyChange {
-                mutation: mutation(policy.revision),
-                policy: Some(policy).into(),
-                ..Default::default()
-            }),
-            cx,
-        );
     }
 
     pub(crate) fn toggle_voice_test(&mut self, cx: &mut Context<Self>) {
@@ -660,25 +679,18 @@ impl Window {
 
     pub(crate) fn confirm_reset(&self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
         if self.managed_host {
-            confirm(
+            self.confirm_action(
+                Confirmation::new(
+                    "会話・作業履歴と記憶を消去しますか？",
+                    "消去する",
+                    Icon::Trash,
+                )
+                .detail("実行中の作業は終了します。消去した履歴と記憶は復元できません。"),
+                Action::ResetHistory,
                 window,
                 cx,
-                "会話・作業履歴と記憶を消去しますか？",
-                Some("実行中の作業は終了します。"),
-                "消去",
-                Action::ResetHistory,
             );
         }
-    }
-
-    pub(crate) fn confirm_action(
-        &self,
-        prompt: (&str, Option<&str>, &str),
-        action: Action,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Self>,
-    ) {
-        confirm(window, cx, prompt.0, prompt.1, prompt.2, action);
     }
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -763,29 +775,6 @@ fn settings_window_bounds(cx: &gpui::App) -> gpui::Bounds<gpui::Pixels> {
     gpui::Bounds::centered(None, default_size, cx)
 }
 
-fn confirm(
-    window: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-    message: &str,
-    detail: Option<&str>,
-    confirm_label: &str,
-    action: Action,
-) {
-    let choice = window.prompt(
-        gpui::PromptLevel::Warning,
-        message,
-        detail,
-        &["キャンセル", confirm_label],
-        cx,
-    );
-    cx.spawn(async move |owner, cx| {
-        if choice.await == Ok(1) {
-            let _closed = owner.update(cx, |owner, cx| owner.apply_settings(action, cx));
-        }
-    })
-    .detach();
-}
-
 impl Render for Window {
     fn render(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) -> impl IntoElement {
         if self.connected {
@@ -829,7 +818,16 @@ impl SettingsWindow {
             owner.settings.bind_window(window, cx, &config);
             owner.settings.remote_inputs()
         });
-        let observe = cx.observe(&owner, |_, _, cx| cx.notify());
+        let mut connected = owner.read(cx).connected;
+        let observe = cx.observe_in(&owner, window, move |_, owner, studio, cx| {
+            let online = owner.read(cx).connected;
+            if connected && !online {
+                use gpui::component::WindowExt as _;
+                studio.close_all_dialogs(cx);
+            }
+            connected = online;
+            cx.notify();
+        });
         Self {
             owner,
             _observe: observe,
@@ -849,7 +847,7 @@ impl Render for SettingsWindow {
                 .font_family(font)
                 .bg(theme.bg_surface)
                 .text_color(theme.ink)
-                .child(owner.settings.render(
+                .child(div().flex_1().min_h_0().child(owner.settings.render(
                     cx,
                     &owner.voice,
                     &owner.snapshot,
@@ -859,8 +857,9 @@ impl Render for SettingsWindow {
                         watch_available: owner.watch_available,
                         managed: owner.managed_host,
                         pod_visible: owner.pod_visible,
+                        connected: owner.connected,
                     },
-                ))
+                )))
                 .when(!owner.notice.is_empty(), |content| {
                     content.child(
                         div()
@@ -876,30 +875,32 @@ impl Render for SettingsWindow {
                             .gap_2()
                             .child(div().flex_1().text_sm().child(owner.notice.clone()))
                             .when(owner.settings_conflict, |bar| {
-                                bar.child(
-                                    div()
-                                        .id("settings-reload")
-                                        .cursor_pointer()
-                                        .p_1()
-                                        .child("再読み込み")
-                                        .on_click(cx.listener(|owner, _, _, cx| {
-                                            owner.clear_notice();
-                                            owner.submit(Action::Settings);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("settings-dismiss-notice")
-                                    .cursor_pointer()
-                                    .p_1()
-                                    .child(icon(Icon::Close, 14., theme.amber_fg))
-                                    .on_click(cx.listener(|owner, _, _, cx| {
+                                bar.child(crate::ui::widgets::pill_button(
+                                    "settings-reload",
+                                    "再読み込み",
+                                    Tone::Ghost,
+                                    &theme,
+                                    crate::ui::widgets::deferred(cx, |owner, _, cx| {
                                         owner.clear_notice();
+                                        owner.submit(Action::Settings);
                                         cx.notify();
-                                    })),
-                            ),
+                                    }),
+                                ))
+                            })
+                            .child(crate::ui::widgets::circle_icon_button(
+                                "settings-dismiss-notice",
+                                crate::ui::widgets::CircleButtonStyle::new(
+                                    Icon::Close,
+                                    "通知を閉じる",
+                                    28.,
+                                    14.,
+                                ),
+                                &theme,
+                                crate::ui::widgets::deferred(cx, |owner, _, cx| {
+                                    owner.clear_notice();
+                                    cx.notify();
+                                }),
+                            )),
                     )
                 })
         })

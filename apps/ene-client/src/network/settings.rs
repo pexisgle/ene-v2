@@ -19,6 +19,17 @@ pub(super) async fn reload(clients: &Clients, updates: &mpsc::Sender<Update>) ->
     Ok(())
 }
 
+pub(super) async fn reload_providers(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+) -> Result<()> {
+    let providers = clients.settings.list_providers(w::Empty::default()).await?;
+    updates
+        .send(Update::Providers(providers.into_owned()))
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn reload_audit(clients: &Clients, updates: &mpsc::Sender<Update>) -> Result<()> {
     let audit = clients
         .settings
@@ -88,7 +99,7 @@ pub(super) async fn setup_provider(
         return Err(error.into());
     }
     reload(clients, updates).await?;
-    let ids = match clients
+    let models = match clients
         .settings
         .models(w::ModelListRequest {
             role: w::model_selection::Role::Dialogue.into(),
@@ -97,7 +108,7 @@ pub(super) async fn setup_provider(
         })
         .await
     {
-        Ok(models) => models.into_owned().ids,
+        Ok(models) => models.into_owned(),
         Err(error)
             if matches!(
                 error.code,
@@ -106,12 +117,14 @@ pub(super) async fn setup_provider(
         {
             return Err(error.into());
         }
-        Err(_) => Vec::new(),
+        Err(_) => return Ok(()),
     };
     updates
         .send(Update::Models {
             connection: saved.id,
-            ids,
+            role: w::model_selection::Role::Dialogue,
+            revision: models.connection_revision,
+            ids: models.ids,
         })
         .await?;
     Ok(())
@@ -151,16 +164,32 @@ pub(super) async fn save_connection(
 pub(super) fn require_probe(
     reply: &w::ProbeResult,
 ) -> std::result::Result<(), connectrpc::ConnectError> {
+    use connectrpc::ErrorCode;
     use w::probe_result::Status;
-    let code = match reply.status.as_known() {
+    let (code, message) = match reply.status.as_known() {
         Some(Status::Ok) => return Ok(()),
-        Some(Status::Authentication) => connectrpc::ErrorCode::Unauthenticated,
-        Some(Status::Access) => connectrpc::ErrorCode::PermissionDenied,
-        Some(Status::Limit) => connectrpc::ErrorCode::ResourceExhausted,
-        Some(Status::Configuration) => connectrpc::ErrorCode::FailedPrecondition,
-        _ => connectrpc::ErrorCode::Unavailable,
+        Some(Status::Authentication) => (
+            ErrorCode::Unauthenticated,
+            "認証できませんでした。接続先の API キーを確認してください。",
+        ),
+        Some(Status::Access) => (
+            ErrorCode::PermissionDenied,
+            "アクセスを拒否されました。接続先で利用権限を確認してください。",
+        ),
+        Some(Status::Limit) => (
+            ErrorCode::ResourceExhausted,
+            "サービスの利用制限に達しました。利用枠や残高を確認してください。",
+        ),
+        Some(Status::Configuration) => (
+            ErrorCode::FailedPrecondition,
+            "設定を確認できませんでした。接続方式と、指定したモデルや話者を確認してください。",
+        ),
+        _ => (
+            ErrorCode::Unavailable,
+            "接続先が応答しません。URL とサービスの起動状態を確認してください。",
+        ),
     };
-    Err(connectrpc::ConnectError::new(code, reply.message.clone()))
+    Err(connectrpc::ConnectError::new(code, message))
 }
 
 pub(super) async fn setup_voice(
@@ -178,10 +207,14 @@ pub(super) async fn setup_voice(
         .connections
         .into_iter()
         .find(|entry| {
-            entry.kind == w::ProviderKind::Voicevox
+            entry.kind == preset.kind
+                && entry.plugin_id == preset.plugin_id
+                && entry.entrypoint == preset.entrypoint
                 && entry.endpoint.trim_end_matches('/') == preset.endpoint.trim_end_matches('/')
         })
         .unwrap_or_else(|| w::Connection {
+            plugin_id: preset.plugin_id,
+            entrypoint: preset.entrypoint,
             name: preset.label,
             kind: preset.kind,
             endpoint: preset.endpoint,
@@ -193,6 +226,23 @@ pub(super) async fn setup_voice(
         saved.enabled = true;
         saved = save_connection(clients, saved).await?;
     }
+    let style = if style.is_empty() {
+        clients
+            .settings
+            .models(w::ModelListRequest {
+                id: saved.id.clone(),
+                role: w::model_selection::Role::Synthesis.into(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned()
+            .ids
+            .into_iter()
+            .next()
+            .context("no voices available")?
+    } else {
+        style
+    };
     let selection = w::ModelSelection {
         role: w::model_selection::Role::Synthesis.into(),
         connection_id: saved.id.clone(),

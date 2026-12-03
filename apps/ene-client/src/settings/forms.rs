@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
-use gpui::component::alert::Alert;
 
 /// Field index of the companion editor's avatar override.
 ///
@@ -16,6 +15,48 @@ use gpui::component::alert::Alert;
 const COMPANION_AVATAR: usize = 1;
 /// Field index of the companion editor's voice override.
 const COMPANION_SPEAKER: usize = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Detail {
+    Personality,
+    Avatar,
+    Voice,
+}
+
+impl Detail {
+    pub(super) fn section(
+        self,
+        settings: &Settings,
+        cx: &Context<Window>,
+        fields: impl IntoIterator<Item = AnyElement>,
+    ) -> impl IntoElement {
+        let label = match self {
+            Self::Personality => "性格・会話例・背景",
+            Self::Avatar if settings.open_form() == Some(Form::Character) => "アバター",
+            Self::Avatar => "アバターと配置",
+            Self::Voice => "声と読み上げ",
+        };
+        let open = settings.panels.detail == Some(self);
+        let theme = Theme::strawberry_milk();
+        div()
+            .w_full()
+            .v_flex()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(div().h_flex().child(widgets::disclosure_row(
+                label,
+                label,
+                open,
+                &theme,
+                widgets::deferred(cx, move |window, _, cx| {
+                    window.editor().panels.detail = (!open).then_some(self);
+                    cx.notify();
+                }),
+            )))
+            .when(open, |body| body.children(fields))
+    }
+}
 
 /// Draws the open form's body, whatever kind it is.
 pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement {
@@ -35,27 +76,38 @@ pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement
 
 /// Fields plus extras plus the confirm/close footer.
 fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
-    let fields: Vec<AnyElement> = (0..settings.fields.len())
-        .map(|index| match (form, index) {
-            (Form::Companion, COMPANION_AVATAR) => {
-                character_form::avatar_field(settings, index, "", cx)
-            }
-            (Form::Companion, COMPANION_SPEAKER) => {
-                character_form::voice_field(settings, index, true, cx)
-            }
-            _ => plain_field(settings, index),
-        })
-        .collect();
+    let field = |index| match (form, index) {
+        (Form::Companion, COMPANION_AVATAR) => {
+            character_form::avatar_field(settings, index, "", cx)
+        }
+        (Form::Companion, COMPANION_SPEAKER) => {
+            character_form::voice_field(settings, index, true, cx)
+        }
+        _ => plain_field(settings, index),
+    };
+    let editing_companion = form == Form::Companion && !settings.creating(form);
     div()
         .w_full()
         .v_flex()
         .gap(px(10.))
         .child(extras(settings, form, cx))
-        .children(fields)
-        .when_some(settings.form_error, |body, error| {
-            body.child(Alert::error("form-error", error))
+        .when(editing_companion, |body| {
+            body.child(field(0))
+                .child(Detail::Avatar.section(
+                    settings,
+                    cx,
+                    (COMPANION_AVATAR..COMPANION_SPEAKER).map(field),
+                ))
+                .child(Detail::Voice.section(
+                    settings,
+                    cx,
+                    (COMPANION_SPEAKER..settings.fields.len()).map(field),
+                ))
         })
-        .child(footer(form, cx))
+        .when(!editing_companion, |body| {
+            body.children((0..settings.fields.len()).map(field))
+        })
+        .child(footer(settings, form, cx))
         .into_any_element()
 }
 
@@ -188,8 +240,8 @@ fn export_scope(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 }
 
 /// Confirm and close buttons for a form body.
-pub(super) fn footer(form: Form, cx: &Context<Window>) -> AnyElement {
-    div()
+pub(super) fn footer(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
+    let buttons = div()
         .w_full()
         .flex()
         .flex_row()
@@ -197,7 +249,7 @@ pub(super) fn footer(form: Form, cx: &Context<Window>) -> AnyElement {
         .gap(px(8.))
         .child(widgets::action_button(
             "form-cancel",
-            "閉じる",
+            "キャンセル",
             ButtonStyle::new(Tone::Ghost),
             cx,
             |window, _, cx| {
@@ -207,15 +259,26 @@ pub(super) fn footer(form: Form, cx: &Context<Window>) -> AnyElement {
         ))
         .child(widgets::action_button(
             "form-save",
-            "確定",
+            "保存",
             ButtonStyle::new(Tone::Primary).icon(Icon::Check),
             cx,
             move |window, _, cx| {
                 if let Some(action) = save::save_form(window.editor(), form, cx) {
-                    window.apply_settings(action, cx);
+                    match action {
+                        Action::PutConnection(query) => window.save_connection_draft(query, cx),
+                        action => window.apply_settings(action, cx),
+                    }
                 }
                 cx.notify();
             },
-        ))
+        ));
+    div()
+        .w_full()
+        .v_flex()
+        .gap(px(10.))
+        .when_some(settings.form_error, |body, message| {
+            body.child(widgets::field_error(message))
+        })
+        .child(buttons)
         .into_any_element()
 }

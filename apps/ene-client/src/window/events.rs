@@ -12,14 +12,14 @@ pub(super) fn apply_update(
         Update::Event(event) => apply_event(this, event),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
-            this.settings.data = settings;
+            this.settings.replace_data(settings);
             // The reload landed, so the stale revision the offer retried is gone.
             this.settings_conflict = false;
-            this.onboarding.sync_presets(&this.settings, window, cx);
+            this.sync_setup(window, cx);
         }
         Update::Providers(catalog) => {
             this.settings.presets = catalog.presets;
-            this.onboarding.sync_presets(&this.settings, window, cx);
+            this.sync_setup(window, cx);
         }
         Update::ClientPlugins(paths) => {
             this.local.plugins = paths;
@@ -40,29 +40,28 @@ pub(super) fn apply_update(
             is_final,
             diagnostic,
         } => {
-            if is_final {
-                this.voice.interim_text.clear();
-                if diagnostic {
-                    this.settings.voice.transcript.clone_from(&text);
-                }
-                this.voice.remember(text);
-            } else {
-                this.voice.interim_text = text;
-            }
+            transcription(this, text, is_final, diagnostic);
         }
-        Update::Models { connection, ids } => {
-            this.settings.models.insert(connection, ids);
+        Update::Models {
+            connection,
+            role,
+            revision,
+            ids,
+        } => {
+            this.settings
+                .receive_models(connection, revision, role, ids);
+        }
+        Update::ConnectionWrite { key, saved_id } => {
+            this.settings.finish_connection_write(&key, saved_id)
         }
         Update::McpTools(connection, tools) => {
-            if !this
+            if this
                 .settings
                 .editing(crate::settings::Form::Provider, &connection)
             {
-                return;
+                this.notice = format!("公開可能な MCP ツールを {} 件取得しました。", tools.len());
+                this.settings.mcp_tools = tools;
             }
-            let count = tools.len();
-            this.settings.mcp_tools = tools;
-            this.notice = format!("公開可能な MCP ツールを {count} 件取得しました。");
         }
         Update::PreviewReply(id, result) => {
             if this.settings.preview_pending != Some(id) {
@@ -81,11 +80,7 @@ pub(super) fn apply_update(
         Update::Audit(audit) => this.settings.audit = audit,
         Update::RemoteHost(endpoint) => {
             this.settings.remote_current = endpoint;
-            this.notice = if this.settings.remote_current.is_some() {
-                "遠隔ホスト設定を保存しました。次回の起動で遠隔 HTTPS ホストへ接続します。".into()
-            } else {
-                "ローカルホスト（自動検出）に戻しました。".into()
-            };
+            this.notice = "既定のホスト接続先を保存しました。".into();
         }
         Update::BargeIn => this.playback.interrupt(),
         Update::Audio(audio) => {
@@ -127,6 +122,18 @@ pub(super) fn apply_update(
         }
     }
     cx.notify();
+}
+
+fn transcription(this: &mut Window, text: String, is_final: bool, diagnostic: bool) {
+    if is_final {
+        this.voice.interim_text.clear();
+        if diagnostic {
+            this.settings.voice.transcript.clone_from(&text);
+        }
+        this.voice.remember(text);
+    } else {
+        this.voice.interim_text = text;
+    }
 }
 
 fn connection(

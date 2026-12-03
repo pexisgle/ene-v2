@@ -64,8 +64,9 @@ impl Tone {
 }
 
 /// Visual state and optional leading icon for [`pill_button`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ButtonStyle {
+    focus: Option<gpui::FocusHandle>,
     leading: Option<Icon>,
     tone: Tone,
     enabled: bool,
@@ -74,10 +75,16 @@ pub(crate) struct ButtonStyle {
 impl ButtonStyle {
     pub(crate) const fn new(tone: Tone) -> Self {
         Self {
+            focus: None,
             leading: None,
             tone,
             enabled: true,
         }
+    }
+
+    pub(crate) fn track_focus(mut self, focus: &gpui::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
     }
 
     pub(crate) const fn icon(mut self, leading: Icon) -> Self {
@@ -121,6 +128,9 @@ where
             .font_weight(gpui::FontWeight::BOLD)
             .gap(px(6.))
             .accessibility_label(label.clone())
+            .when_some(style.focus.as_ref(), |button, focus| {
+                button.track_focus(focus)
+            })
             .when_some(style.leading, |button, kind| {
                 button.child(icon(kind, 13., fg))
             })

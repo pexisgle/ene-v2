@@ -90,26 +90,30 @@ pub(super) fn render(
 ) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let creating = settings.creating(Form::Character);
-    let templates = creating.then(|| character_template::row(cx));
-    let fields: Vec<AnyElement> = (0..settings.fields.len())
-        .map(|index| match index {
-            AVATAR => avatar_field(settings, index, BUNDLED_AVATAR, cx),
-            VOICE => voice_field(settings, index, false, cx),
-            SPEED | PITCH => tuning_field(settings, index, cx),
-            _ => forms::plain_field(settings, index),
-        })
-        .collect();
+    let templates = creating.then(|| character_template::row(settings, cx));
+    let field = |index| match index {
+        AVATAR => avatar_field(settings, index, BUNDLED_AVATAR, cx),
+        VOICE => voice_field(settings, index, false, cx),
+        SPEED | PITCH => tuning_field(settings, index, cx),
+        _ => forms::plain_field(settings, index),
+    };
     div()
         .w_full()
         .v_flex()
         .gap(px(12.))
         .children(templates)
-        .children(fields)
+        .children((0..3).map(field))
+        .child(forms::Detail::Personality.section(settings, cx, (3..AVATAR).map(field)))
+        .child(forms::Detail::Avatar.section(settings, cx, std::iter::once_with(|| field(AVATAR))))
+        .child(forms::Detail::Voice.section(settings, cx, (VOICE..=STYLE).map(field)))
         .when_some(
             preview_reply(settings, None, &theme),
             gpui::ParentElement::child,
         )
-        .child(form_actions(settings, snapshot, creating, cx))
+        .when_some(settings.form_error, |body, message| {
+            body.child(widgets::field_error(message))
+        })
+        .child(form_actions(settings, snapshot, cx))
         .into_any_element()
 }
 
@@ -336,12 +340,7 @@ pub(super) fn preview_reply(
     )
 }
 
-fn form_actions(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    creating: bool,
-    cx: &Context<Window>,
-) -> AnyElement {
+fn form_actions(settings: &Settings, snapshot: &w::Snapshot, cx: &Context<Window>) -> AnyElement {
     let model = snapshot
         .companions
         .first()
@@ -362,7 +361,6 @@ fn form_actions(
     div()
         .w_full()
         .h_flex()
-        .justify_end()
         .gap(px(8.))
         .child(widgets::action_button(
             "character-preview",
@@ -380,16 +378,14 @@ fn form_actions(
                 window.preview_character(None, profile, model, cx);
             },
         ))
+        .child(div().flex_1())
         .child(widgets::action_button(
             "character-cancel",
-            "閉じる",
+            "キャンセル",
             ButtonStyle::new(Tone::Ghost),
             cx,
             move |window, _, cx| {
                 window.editor().close_form();
-                if creating {
-                    window.editor().panels.create_companion = false;
-                }
                 cx.notify();
             },
         ))
@@ -400,8 +396,9 @@ fn form_actions(
             cx,
             move |window, _, cx| {
                 if let Some(action) = save::save_form(window.editor(), Form::Character, cx) {
-                    window.editor().panels.create_companion = false;
                     window.apply_settings(action, cx);
+                } else {
+                    cx.notify();
                 }
             },
         ))

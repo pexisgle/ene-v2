@@ -52,12 +52,13 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .w_full()
         .v_flex()
         .gap(px(10.))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("保存済みの鍵は表示されません。入力して確定すると置き換えます。"),
-        )
+        .child(div().text_xs().text_color(theme.ink_muted).child(
+            if settings.connection.credential_configured {
+                "新しい API キーを保存すると、登録済みのキーを置き換えます。"
+            } else {
+                "この接続先の認証に使う API キーを入力してください。"
+            },
+        ))
         .when_some(field, |body, field| {
             body.child(widgets::labeled_field("API キー", field, &theme))
         });
@@ -87,7 +88,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                 )),
         );
     }
-    body.child(forms::footer(Form::Credential, cx))
+    body.child(forms::footer(settings, Form::Credential, cx))
         .into_any_element()
 }
 

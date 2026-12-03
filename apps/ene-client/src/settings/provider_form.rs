@@ -35,14 +35,6 @@ const KINDS: [(w::ProviderKind, &str); 7] = [
     (w::ProviderKind::Plugin, "プラグイン"),
 ];
 
-/// The preset groups, each with the role it serves.
-const GROUPS: &[(&str, Role)] = &[
-    ("対話・作業", Role::Dialogue),
-    ("音声合成（TTS）", Role::Synthesis),
-    ("音声認識（STT）", Role::Transcription),
-    ("埋め込み", Role::Embedding),
-];
-
 /// The provider editor's field specs, in the order `save` reads them.
 pub(super) fn specs(connection: &w::Connection) -> Vec<FieldSpec> {
     let mut env: Vec<String> = connection
@@ -102,86 +94,118 @@ pub(super) fn adapter(settings: &Settings, cx: &App) -> String {
         .map_or_else(String::new, |(_, field)| field.text(cx))
 }
 
-pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
-    let theme = Theme::strawberry_milk();
-    let kinds = KINDS.iter().map(|(kind, label)| {
-        let tone = if settings.provider == *kind {
-            Tone::Primary
-        } else {
-            Tone::Ghost
-        };
-        widgets::action_button(
-            format!("kind-{label}"),
-            *label,
-            ButtonStyle::new(tone),
-            cx,
-            move |window, _, cx| {
-                window.editor().provider = *kind;
-                cx.notify();
-            },
-        )
-    });
-    let visible = visible_fields(settings, cx);
-    let fields: Vec<AnyElement> = visible
-        .into_iter()
-        .map(|index| forms::plain_field(settings, index))
-        .collect();
-    let agent_platform = schema_options::is_agent_platform(&adapter(settings, cx));
+pub(super) fn new_form(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     div()
         .w_full()
         .v_flex()
-        .gap(px(10.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(kinds),
-        )
-        .child(enabled_row(settings, &theme, cx))
-        .children(preset_groups(settings, cx))
-        .children(fields)
-        .when(agent_platform, |this| {
-            this.child(schema_options::render(settings, &theme, cx))
-        })
-        .when(is_mcp(Some(settings.provider)), |this| {
-            this.child(mcp_scope(settings, &theme, cx))
-        })
-        .when_some(settings.form_error, gpui::ParentElement::child)
-        .child(forms::footer(Form::Provider, cx))
+        .gap(px(16.))
+        .child(widgets::section_heading("プロバイダーを追加", None, theme))
+        .child(render(settings, cx))
         .into_any_element()
 }
 
-/// The field indices worth showing for the kind the form is on.
-fn visible_fields(settings: &Settings, cx: &App) -> Vec<usize> {
-    let mut visible = match settings.provider {
-        w::ProviderKind::McpStdio => vec![NAME, COMMAND, ARGS, OPTIONS_JSON, CWD, ENV, SECRET_ENV],
-        w::ProviderKind::McpHttp => vec![
-            NAME,
-            ENDPOINT,
-            CREDENTIAL_ENV,
-            OPTIONS_JSON,
-            AUTH_HEADER,
-            HEADERS,
-        ],
-        w::ProviderKind::Plugin => vec![
-            NAME,
-            ENDPOINT,
-            PLUGIN_ID,
-            ENTRYPOINT,
-            CREDENTIAL_ENV,
-            OPTIONS_JSON,
-        ],
-        w::ProviderKind::Native => vec![NAME, ENDPOINT, CREDENTIAL_ENV, ADAPTER, OPTIONS_JSON],
-        _ => vec![NAME, ENDPOINT, CREDENTIAL_ENV, ADAPTER, OPTIONS_JSON],
+pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+    let theme = Theme::strawberry_milk();
+    let advanced = settings.provider_advanced;
+    let kind = settings.provider;
+    let stdio = kind == w::ProviderKind::McpStdio;
+    let google = schema_options::is_agent_platform(&adapter(settings, cx));
+    let fields = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&i| forms::plain_field(settings, i))
+            .collect::<Vec<_>>()
     };
-    // The Google Agent Platform block owns its own JSON editor.
-    if schema_options::is_agent_platform(&adapter(settings, cx)) {
-        visible.retain(|index| *index != OPTIONS_JSON);
-    }
-    visible
+    let extra: &[usize] = match kind {
+        w::ProviderKind::McpStdio => &[CWD, ENV, SECRET_ENV],
+        w::ProviderKind::McpHttp => &[CREDENTIAL_ENV, AUTH_HEADER, HEADERS],
+        w::ProviderKind::Plugin => &[CREDENTIAL_ENV],
+        _ => &[ADAPTER, CREDENTIAL_ENV],
+    };
+    div()
+        .w_full()
+        .v_flex()
+        .gap(px(12.))
+        .when(
+            !is_mcp(Some(kind)) && kind != w::ProviderKind::Search,
+            |body| body.child(preset_picker(settings, &theme, cx)),
+        )
+        .child(forms::plain_field(settings, NAME))
+        .when(!stdio, |body| {
+            body.child(forms::plain_field(settings, ENDPOINT))
+        })
+        .when(stdio, |body| body.children(fields(&[COMMAND, ARGS])))
+        .when(kind == w::ProviderKind::Plugin, |body| {
+            body.children(fields(&[PLUGIN_ID, ENTRYPOINT]))
+        })
+        .when(google, |body| {
+            body.child(schema_options::render(settings, &theme, cx))
+        })
+        .when(is_mcp(Some(kind)), |body| {
+            body.child(mcp_scope(settings, &theme, cx))
+        })
+        .child(div().h_flex().child(widgets::disclosure_row(
+            "provider-details",
+            "詳細設定",
+            advanced,
+            &theme,
+            widgets::deferred(cx, |window, _, cx| {
+                let settings = window.editor();
+                settings.provider_advanced = !settings.provider_advanced;
+                cx.notify();
+            }),
+        )))
+        .when(advanced, |body| {
+            body.child(
+                div()
+                    .v_flex()
+                    .gap(px(10.))
+                    .bg(theme.bg_blush)
+                    .rounded(px(10.))
+                    .p(px(12.))
+                    .child(kind_picker(settings, &theme, cx))
+                    .child(enabled_row(settings, &theme, cx))
+                    .children(fields(extra))
+                    .when(!google, |body| {
+                        body.child(forms::plain_field(settings, OPTIONS_JSON))
+                    }),
+            )
+        })
+        .child(forms::footer(settings, Form::Provider, cx))
+        .into_any_element()
+}
+
+fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let current = settings.provider;
+    let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
+        if let Some((kind, _)) = KINDS.iter().find(|(_, label)| *label == value) {
+            window.editor().provider = *kind;
+            cx.notify();
+        }
+    });
+    widgets::labeled_field(
+        "接続方式",
+        Picker {
+            id: "provider-kind",
+            selected: KINDS
+                .iter()
+                .find(|(k, _)| *k == current)
+                .map_or("", |(_, label)| *label)
+                .to_owned(),
+            choices: KINDS
+                .iter()
+                .filter(|(kind, _)| {
+                    is_mcp(Some(*kind)) == is_mcp(Some(current))
+                        && (*kind == w::ProviderKind::Search)
+                            == (current == w::ProviderKind::Search)
+                })
+                .map(|(_, label)| Choice::plain((*label).to_owned()))
+                .collect(),
+            placeholder: "方式を選択",
+            on_select: select,
+        },
+        theme,
+    )
 }
 
 fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -210,88 +234,69 @@ fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
         .into_any_element()
 }
 
-/// The categorized preset pills, one labeled row per role.
-fn preset_groups(settings: &Settings, cx: &Context<Window>) -> Vec<AnyElement> {
-    let theme = Theme::strawberry_milk();
-    let search = settings.provider == w::ProviderKind::Search;
-    let groups = if search {
-        &[("Web 検索", Role::Unspecified)][..]
-    } else {
-        GROUPS
-    };
-    groups
+fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let choices = settings
+        .presets
         .iter()
-        .filter_map(|(heading, role)| {
-            let mut presets = settings
-                .presets
+        .filter(|preset| !preset.roles.is_empty())
+        .map(|preset| {
+            let purpose = ROLES
                 .iter()
-                .filter(|p| {
-                    p.kind.as_known().is_some()
-                        && if search {
-                            p.kind == w::ProviderKind::Search
-                        } else {
-                            p.roles.contains(&(*role).into())
-                        }
-                })
-                .peekable();
-            presets.peek()?;
-            let buttons = presets.map(|preset| preset_button(preset, cx));
-            Some(
-                div()
-                    .w_full()
-                    .v_flex()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.ink_muted)
-                            .child(*heading),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(buttons),
-                    )
-                    .into_any_element(),
-            )
-        })
-        .collect()
-}
-
-fn preset_button(preset: &w::ProviderPreset, cx: &Context<Window>) -> AnyElement {
-    let preset = preset.clone();
-    widgets::action_button(
-        format!("preset-{}", preset.label),
-        preset.label.clone(),
-        ButtonStyle::new(Tone::Soft),
-        cx,
-        move |window, gpui, cx| {
-            let settings = window.editor();
-            let google = schema_options::is_agent_platform(&preset.adapter);
-            let keep_options = google && schema_options::is_agent_platform(&adapter(settings, cx));
-            let Some(kind) = preset.kind.as_known() else {
-                return;
-            };
-            settings.provider = kind;
-            settings.set_field_value(NAME, preset.label.clone(), gpui, cx);
-            settings.set_field_value(ENDPOINT, preset.endpoint.clone(), gpui, cx);
-            settings.set_field_value(ADAPTER, preset.adapter.clone(), gpui, cx);
-            if !keep_options {
-                settings.set_field_value(OPTIONS_JSON, preset.options_json.clone(), gpui, cx);
-                if google {
-                    let options =
-                        schema_options::Options::parse(&preset.options_json).unwrap_or_default();
-                    settings.set_field_value(SCHEMA_PROJECT, options.project_id, gpui, cx);
-                    settings.set_field_value(SCHEMA_LOCATION, options.location, gpui, cx);
-                }
+                .find(|(role, _)| preset.roles.contains(&(*role).into()))
+                .map(|(_, label)| (*label).to_owned());
+            Choice {
+                value: preset.label.clone(),
+                label: preset.label.clone(),
+                detail: purpose,
             }
-            cx.notify();
+        })
+        .collect();
+    let name = settings.fields[NAME].1.text(cx);
+    let current_adapter = adapter(settings, cx);
+    let selected = settings
+        .presets
+        .iter()
+        .find(|p| p.label == name && p.kind == settings.provider && p.adapter == current_adapter)
+        .map_or_else(String::new, |p| p.label.clone());
+    let select = widgets::deferred_value(cx, |window, label: &String, gpui, cx| {
+        let settings = window.editor();
+        let Some(preset) = settings.presets.iter().find(|p| p.label == *label).cloned() else {
+            return;
+        };
+        let Some(kind) = preset.kind.as_known() else {
+            return;
+        };
+        let google = schema_options::is_agent_platform(&preset.adapter);
+        let keep_options = google && schema_options::is_agent_platform(&adapter(settings, cx));
+        settings.provider = kind;
+        settings.set_field_value(NAME, preset.label, gpui, cx);
+        settings.set_field_value(ENDPOINT, preset.endpoint, gpui, cx);
+        settings.set_field_value(ADAPTER, preset.adapter, gpui, cx);
+        settings.set_field_value(PLUGIN_ID, preset.plugin_id, gpui, cx);
+        settings.set_field_value(ENTRYPOINT, preset.entrypoint, gpui, cx);
+        if !keep_options {
+            settings.schema_raw = false;
+            settings.set_field_value(OPTIONS_JSON, preset.options_json.clone(), gpui, cx);
+            if google {
+                let options =
+                    schema_options::Options::parse(&preset.options_json).unwrap_or_default();
+                settings.set_field_value(SCHEMA_PROJECT, options.project_id, gpui, cx);
+                settings.set_field_value(SCHEMA_LOCATION, options.location, gpui, cx);
+            }
+        }
+        settings.form_error = None;
+        cx.notify();
+    });
+    widgets::labeled_field(
+        "サービス",
+        Picker {
+            id: "provider-preset",
+            placeholder: "サービスを選ぶか、下の欄に直接入力",
+            selected,
+            choices,
+            on_select: select,
         },
+        theme,
     )
 }
 
@@ -360,25 +365,25 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
         })
         .when(
             !settings.all_mcp_tools && !settings.mcp_tools.is_empty(),
-            |this| this.child(tool_chips(settings, theme, cx)),
+            |this| this.child(tool_checklist(settings, theme, cx)),
         )
         .into_any_element()
 }
 
 /// The checkbox-style toggles for selecting tools from a fetched MCP list.
-fn tool_chips(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let chips = settings.mcp_tools.iter().map(|tool| {
-        let listed = settings
-            .fields
-            .get(TOOLS)
-            .is_some_and(|(_, field)| field.text(cx).split(',').any(|name| name.trim() == tool));
+fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let selection = settings
+        .fields
+        .get(TOOLS)
+        .map_or_else(String::new, |(_, field)| field.text(cx));
+    let selected: std::collections::HashSet<_> = selection.split(',').map(str::trim).collect();
+    let rows = settings.mcp_tools.iter().map(|tool| {
         let id = tool.clone();
-        widgets::action_button(
+        widgets::checkbox(
             format!("mcp-tool-{tool}"),
             tool.clone(),
-            ButtonStyle::new(if listed { Tone::Mint } else { Tone::Ghost }),
-            cx,
-            move |window, gpui, cx| {
+            selected.contains(tool.as_str()),
+            widgets::deferred(cx, move |window, gpui, cx| {
                 let Some((_, field)) = window.editor().fields.get(TOOLS) else {
                     return;
                 };
@@ -398,7 +403,7 @@ fn tool_chips(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEl
                     .editor()
                     .set_field_value(TOOLS, list.join(", "), gpui, cx);
                 cx.notify();
-            },
+            }),
         )
     });
     div()
@@ -411,18 +416,10 @@ fn tool_chips(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEl
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme.ink_muted)
                 .child(format!(
-                    "取得した MCP ツール（{} 件・クリックで許可リストに追加/解除）",
+                    "公開する MCP ツール（候補 {} 件）",
                     settings.mcp_tools.len()
                 )),
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(chips),
-        )
+        .child(widgets::checklist("mcp-tools").children(rows))
         .into_any_element()
 }

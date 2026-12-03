@@ -195,10 +195,21 @@ pub(super) fn watch(
     fields
         .iter()
         .map(|(_, field)| match field {
-            FieldInput::Line(input) => cx.observe(input, |_, _, cx| cx.notify()),
-            FieldInput::Multi(area) => cx.observe(area, |_, _, cx| cx.notify()),
+            FieldInput::Line(input) => {
+                cx.subscribe(input, |window, _, event, cx| edited(window, event, cx))
+            }
+            FieldInput::Multi(area) => {
+                cx.subscribe(area, |window, _, event, cx| edited(window, event, cx))
+            }
         })
         .collect()
+}
+
+fn edited(window: &mut Window, event: &InputEvent, cx: &mut Context<Window>) {
+    if matches!(event, InputEvent::Change) {
+        window.editor().form_error = None;
+        cx.notify();
+    }
 }
 
 /// An unsaved credential, read out of a masked field only.

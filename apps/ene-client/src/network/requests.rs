@@ -53,6 +53,10 @@ async fn forward(
     config: &Path,
     setup: bool,
 ) {
+    let saving_connection = matches!(
+        &action,
+        Action::PutConnection(_) | Action::SetupProvider(..) | Action::SetupSearch { .. }
+    );
     let Err(error) = Box::pin(call(&clients, &updates, action, config)).await else {
         if setup {
             let _closed = updates.send(Update::SetupFinished).await;
@@ -65,8 +69,17 @@ async fn forward(
     let message = error
         .downcast_ref::<connectrpc::ConnectError>()
         .and_then(|error| error.message.as_deref())
-        .unwrap_or("操作に失敗しました。")
-        .to_owned();
+        .unwrap_or("操作に失敗しました。");
+    let message = if saving_connection {
+        match message {
+            "invalid provider endpoint" | "provider endpoint requires HTTPS or local HTTP" =>
+                "URL を確認してください。HTTPS またはローカルの HTTP を指定し、クエリや # 以降は除いてください。",
+            "unknown native provider" => "専用 API のアダプターが見つかりません。サービスを選び直すか、詳細設定を確認してください。",
+            "unsupported provider configuration" => "接続方式に必要な項目を入力してください。",
+            "provider options must be a JSON object" => "詳細設定には JSON オブジェクトを入力してください。",
+            _ => message,
+        }
+    } else { message }.to_owned();
     let update = if setup {
         Update::SetupFailed(message)
     } else if conflict {

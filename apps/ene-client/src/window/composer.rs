@@ -23,7 +23,10 @@ pub(super) fn render_capsule_dock(
         .relative()
         .h_flex()
         .gap(px(8.))
-        .child(capsule(window, onboarding, &theme, cx))
+        .justify_end()
+        .when(!onboarding && window.connected, |dock| {
+            dock.child(capsule(window, &theme, cx))
+        })
         .child(menu::popover(
             window,
             &theme,
@@ -33,7 +36,7 @@ pub(super) fn render_capsule_dock(
         .into_any_element()
 }
 
-fn capsule(window: &Window, onboarding: bool, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
     div()
         .flex_1()
         .min_w_0()
@@ -54,7 +57,7 @@ fn capsule(window: &Window, onboarding: bool, theme: &Theme, cx: &Context<Window
                     .focus_bordered(false),
             ),
         )
-        .when(!onboarding, |this| this.child(hold_orb(window, theme, cx)))
+        .child(hold_orb(window, theme, cx))
         .when(voice::holding_ptt(window), |this| {
             this.child(circle_icon_button(
                 "pod-ptt-cancel",
@@ -88,28 +91,18 @@ fn capsule(window: &Window, onboarding: bool, theme: &Theme, cx: &Context<Window
                 ))
             },
         )
-        .child(send_orb(window, onboarding, theme, cx))
+        .child(send_orb(window, theme, cx))
 }
 
 /// The borderless input pill, whose send orb brightens once there is text.
-fn send_orb(
-    window: &Window,
-    onboarding: bool,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> impl IntoElement {
+fn send_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoElement {
     let can_send = chat::can_send(window)
         && (!window.input.read(cx).value().trim().is_empty()
             || !chat::for_companion(window).is_empty());
     let pod = cx.entity();
-    let label = if onboarding {
-        "対話モデルの設定後に送信できます"
-    } else {
-        "メッセージを送信"
-    };
     circle_icon_button(
         "pod-send",
-        CircleButtonStyle::new(Icon::Send, label, INNER_ORB, 14.)
+        CircleButtonStyle::new(Icon::Send, "メッセージを送信", INNER_ORB, 14.)
             .tone(Tone::Primary)
             .enabled(can_send),
         theme,

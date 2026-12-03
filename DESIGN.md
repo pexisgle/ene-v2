@@ -122,12 +122,12 @@ components:
 
 **Creative North Star: "Strawberry Milk Capsule"**
 
-`ene-client` treats the desktop companion interface as a warm strawberry-milk cutout floating gently above arbitrary desktop wallpapers, paired with a calm, uncluttered three-chapter settings studio. Everyday voice and text turns, first-run onboarding, and safety approvals resolve inside an asymmetric transparent-window speech pod (`CompanionPod`) anchored at bottom-right with a single-line capsule composer and a detached controls menu button.
+`ene-client` treats the desktop companion interface as a warm strawberry-milk cutout floating gently above arbitrary desktop wallpapers, paired with a four-chapter settings studio. Everyday voice and text turns, first-run onboarding, and safety approvals resolve inside an asymmetric transparent-window speech pod (`CompanionPod`) anchored at bottom-right with a single-line capsule composer and a detached controls menu button.
 
 Complexity is strictly hidden behind progressive disclosure and clear standard Japanese labels: nested bordered cards, uppercase eyebrow kickers, Unicode glyph icons, raw diagnostic dumps, memory tables, and childish copy are explicitly rejected in favor of crisp vector SVG icons (`apps/ene-client/src/ui/icons.rs`), `>= 4.5:1` cocoa-and-plum contrast on pure milk surfaces, and single-line hairline rows in `SettingsStudio`.
 
 **Key Characteristics:**
-- Dual-window separation: frameless transparent `CompanionPod` (`444x232..400` dynamic mini / `444x540` expanded) for live dialogue and `SettingsStudio` (`780x580`) for infrequent configuration.
+- Dual-window separation: frameless transparent `CompanionPod` (`444x232..400` dynamic mini / `444x540` expanded) for live dialogue and `SettingsStudio` for infrequent configuration.
 - Zero nested bordered cards: structured containers use a single `1px` petal border (`#f3c4d5`) with hairline dividers or flat blush strips (`#fff4f8`) inside.
 - Progressive disclosure by default: 3-step inline onboarding disappears once configured, at most one row expands at a time, and 7-role model slot overrides stay collapsed under `詳細設定`.
 - Tactile capsule silhouette paired with crisp stroke SVG iconography (`Icon` / `ExtraIcons`) across every control and window chrome button.
@@ -150,7 +150,7 @@ The palette pairs pure warm milk whites (`#fffdfd`) and strawberry-milk washes (
 
 ### Neutral
 - **Milk Surface** (`#fffdfd`): Primary opaque panel and floating bubble ground.
-- **Strawberry Milk** (`#fadce6`): `38px` Settings titlebar, `196px` left chapter sidebar, and `kind_pill` tag background.
+- **Strawberry Milk** (`#fadce6`): `38px` Settings titlebar, `164px` left chapter sidebar, and `kind_pill` tag background.
 - **Blush Wash** (`#fff4f8`): Inset disclosure strips inside expanded cards, disabled switch track, and inactive timeline assistant bubbles.
 - **User Petal** (`#fce2ec`): User message bubbles inside expanded chat history.
 - **Cocoa Ink** (`#3b232c`): Primary headings, body copy, and row titles on light milk grounds.
@@ -170,7 +170,7 @@ The palette pairs pure warm milk whites (`#fffdfd`) and strawberry-milk washes (
 **Character:** Clear, warm Windows Japanese system typography relying strictly on weight (`700` vs `500`/`400`) and clean size steps rather than decorative display faces or uppercase tracking.
 
 ### Hierarchy
-- **Display / Section Heading** (`700`, `22px`, `1.35`): Chapter titles (`コンパニオン`, `接続`, `この端末`) in `SettingsStudio`.
+- **Display / Section Heading** (`700`, `22px`, `1.35`): Chapter titles (`コンパニオン`, `接続`, `音声テスト`, `この端末`) in `SettingsStudio`.
 - **Headline / Subsection Heading** (`700`, `18px`, `1.4`): Secondary section headers such as `許可ルール`.
 - **Title / Row Title** (`700`, `14px`, `1.4`): Companion/connection row labels and device capability settings.
 - **Body** (`400`, `14px`, `1.5`): Dialogue speech text, timeline messages, and single-line inputs.
@@ -184,17 +184,17 @@ The palette pairs pure warm milk whites (`#fffdfd`) and strawberry-milk washes (
 
 Two purpose-built GPUI windows separate high-frequency companionship from low-frequency configuration:
 - **`CompanionPod`** (`444x232..400` dynamic `MiniVoice`, expanding to `444x540` `ExpandedChat`) uses a transparent bottom-right window, an asymmetric speech bubble with a `12px` tail dot, and a bottom row with a `44px` composer for typing and sending. A detached `40px` menu button opens companion switching, microphone, speaker, history, settings, and close controls above the row.
-- **`SettingsStudio`** (`780x580`, minimum `680x480`): Bounded window with a `38px` Strawberry-Milk custom titlebar (`設定 — ene` + SVG minimize/maximize/close), a `196px` left chapter sidebar (`コンパニオン`, `接続`, `この端末`), and a scrollable `#fffdfd` content pane (`28px` horizontal / `22px` vertical padding, `16px` vertical section stack, `62px` list rows with `10px` vertical gaps and at most one expanded row per section).
+- **`SettingsStudio`** (up to `820x740`, minimum `680x480`): Bounded window with a `38px` Strawberry-Milk custom titlebar (`設定 — ene` + SVG minimize/maximize/close), a `164px` left chapter sidebar (`コンパニオン`, `接続`, `音声テスト`, `この端末`), and a scrollable `#fffdfd` content pane (`28px` horizontal / `22px` vertical padding, `16px` vertical section stack, `62px` list rows with `10px` vertical gaps and at most one expanded row per section).
 
 ## Elevation & Depth
 
-`ene-client` stays completely flat inside bounded settings chrome while reserving a single crisp cutout drop shadow strictly for the frameless transparent `CompanionPod` floating over desktop wallpapers.
+Settings cards and rows stay flat. A modal confirmation floats above a dimmed settings window. The frameless transparent `CompanionPod` uses a cutout shadow against the desktop wallpaper.
 
 ### Shadow Vocabulary
 - **`float-cutout`** (`box-shadow: 0 4px 10px hsla(340, 45%, 14%, 0.16)`): Single ambient lift applied alongside a `2px` `#f09bb8` cutout stroke only to floating transparent-window islands (`CompanionPod` speech bubble, `12px` tail dot, composer capsule, `40px` orb buttons, and companion switcher popover).
 
 ### Named Rules
-**The Single-Boundary Elevation Rule.** Elements inside `SettingsStudio` never carry shadows or nested bordered boxes; sections expand via a `1px` `#f3c4d5` hairline divider (`border_t_1`) and flat `#fff4f8` inset strips.
+**The Single-Boundary Elevation Rule.** Settings cards stay flat. Sections expand via a `1px` `#f3c4d5` hairline divider (`border_t_1`) and flat `#fff4f8` inset strips.
 
 ## Shapes
 
@@ -207,6 +207,11 @@ Every surface balances soft circularity against anchored structure:
 ## Components
 
 ### Buttons
+
+Keep the most frequent action visible on each settings row. Put secondary commands in the row’s labelled ellipsis menu, with destructive actions last. Keep creation next to the heading of the list that receives the new item.
+
+Use a picker for a single choice and a checklist for independent selections. Long lists scroll within their section. Keep names and essential fields visible when editing a character or companion and group optional fields in labelled disclosures.
+
 - **Shape:** Full capsule (`9999px`) for `pill_button` (`padding: 6px 14px`, `gap: 6px`) and circular `circle_icon_button` / `floating_orb_button`.
 - **Primary:** Solid Berry Accent (`#cf2e68`) with crisp `#fffdfd` bold label and optional `13px` SVG leading icon.
 - **Hover / Focus:** Transitions to `#b52358` on primary pills; Soft/Mint hover washes to `0.84` alpha; Ghost hovers to Blush Wash (`#fff4f8`).
@@ -228,8 +233,14 @@ Every surface balances soft circularity against anchored structure:
 - **Focus:** `2px` `#cf2e68` border shift (standard inputs) and `#cf2e68` text caret + `20%` alpha berry selection highlight.
 - **Masked / Password:** Toggleable mask state (`•`) paired with adjacent `Icon::Eye` / `Icon::EyeOff` circular toggle button.
 
+### Settings confirmations and validation
+
+- Settings confirmations open in the window that initiated the action. Use the studio font, a milk surface with a petal border, an 18px heading and a cocoa backdrop at 28% opacity.
+- Put the action in the heading and the affected name on its own line. Explain the consequence where it matters, such as removing a stored credential. Place `キャンセル` and the specific action side by side at the bottom right. Start focus on `キャンセル`.
+- Keep field validation inside its editor. Use the same soft rose alert, icon and dark rose text for connection, credential, model and device forms.
+
 ### Navigation
-- **Style:** `196px` fixed `#fadce6` sidebar with three full-width pill items (`コンパニオン`, `接続`, `この端末`), active item filled `#cf2e68` with `#ffffff` bold text and SVG icon; inactive items transparent with `#3b232c` ink and hover tint.
+- **Style:** `164px` fixed `#fadce6` sidebar with four full-width pill items (`コンパニオン`, `接続`, `音声テスト`, `この端末`), active item filled `#cf2e68` with `#ffffff` bold text and SVG icon; inactive items transparent with `#3b232c` ink and hover tint.
 
 ### Floating Speech Pod
 - The speech bubble pairs the draggable `#cf2e68` name badge with asymmetric `24/24/8/24px` corners and a `12px` circular tail. The bottom composer pairs a borderless `Input` (`Draft`) with send, and the menu button sits immediately to its right.
@@ -245,7 +256,7 @@ Every surface balances soft circularity against anchored structure:
 ### Don't:
 - **Don't** render Unicode emojis or text symbols (`✓`, `✕`, `●`, `▸`, `✨`) as UI icons.
 - **Don't** place kickers, eyebrows, or explanatory prose paragraphs above headings in `SettingsStudio`.
-- **Don't** nest bordered cards inside other bordered cards or apply drop shadows inside `SettingsStudio`.
+- **Don't** nest bordered cards inside other bordered cards or apply drop shadows to settings rows.
 - **Don't** expose internal host tables (memory lists, work sessions, raw RMS telemetry floats, or avatar test buttons) in user-facing desktop UI.
 
 ## Preserved Interaction Details

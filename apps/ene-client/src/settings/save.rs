@@ -84,29 +84,40 @@ pub(super) fn save_form(
 ) -> Option<Action> {
     let drafts = Drafts { settings, cx };
     let action = match form {
-        Form::Credential => credential_action(&drafts),
-        Form::Character => character_action(&drafts),
-        Form::Provider => provider_action(&drafts)
-            .map_err(|error| settings.form_error = Some(error))
-            .ok(),
-        Form::Companion | Form::Role => companion_action(&drafts, form)
-            .map_err(|error| settings.form_error = Some(error))
-            .ok(),
-        Form::Policy => Some(policy_action(&drafts)),
-        Form::Rule => rule_action(&drafts),
-        Form::Plugin => Some(Action::PutPlugin(w::PluginChange {
-            mutation: mutation(0),
-            plugin: Some(w::Plugin {
-                path: drafts.text(0),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        })),
-        Form::ClientPlugin => client_plugin_action(&drafts),
-        Form::Package => package_action(&drafts),
-    };
-    if action.is_some() {
+        Form::Credential => credential_action(&drafts).ok_or("API キーを入力してください。"),
+        Form::Character => {
+            character_action(&drafts).ok_or("キャラクターの名前を入力してください。")
+        }
+        Form::Provider => provider_action(&drafts),
+        Form::Companion | Form::Role => companion_action(&drafts, form),
+        Form::Policy => Ok(policy_action(&drafts)),
+        Form::Rule => rule_action(&drafts).ok_or("ルールを適用する操作を入力してください。"),
+        Form::Plugin if drafts.text(0).is_empty() => {
+            Err("プラグインのフォルダーを選んでください。")
+        }
+        Form::Plugin => {
+            let target = settings.editor.as_ref().map_or("", ActiveEditor::target);
+            let installed = settings.data.plugins.iter().find(|p| p.id == target);
+            if !target.is_empty() && installed.is_none() {
+                Err("更新対象のプラグインが見つかりません。")
+            } else {
+                let mut plugin = installed.cloned().unwrap_or_default();
+                plugin.path = drafts.text(0);
+                Ok(Action::PutPlugin(w::PluginChange {
+                    mutation: mutation(plugin.revision),
+                    plugin: Some(plugin).into(),
+                    ..Default::default()
+                }))
+            }
+        }
+        Form::ClientPlugin => {
+            client_plugin_action(&drafts).ok_or("プラグインのフォルダーを選んでください。")
+        }
+        Form::Package => package_action(&drafts).ok_or("パッケージのファイルを指定してください。"),
+    }
+    .map_err(|error| settings.form_error = Some(error))
+    .ok();
+    if action.is_some() && form != Form::Provider {
         settings.close_form();
     }
     action
@@ -129,6 +140,16 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.kind = settings.provider.into();
     connection.name = drafts.text(NAME);
     connection.endpoint = drafts.text(ENDPOINT);
+    if connection.name.is_empty() {
+        return Err("接続先の名前を入力してください。");
+    }
+    if !matches!(
+        settings.provider,
+        w::ProviderKind::McpStdio | w::ProviderKind::Plugin
+    ) && connection.endpoint.is_empty()
+    {
+        return Err("接続先の URL を入力してください。");
+    }
     connection.command = drafts.text(COMMAND);
     connection.args = drafts.lines(ARGS);
     connection.plugin_id = drafts.text(PLUGIN_ID);
@@ -234,6 +255,14 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
     let mut companion = settings.companion.clone();
     if form == Form::Companion {
         let name = drafts.text(0);
+        if settings.creating(Form::Companion) {
+            if companion.character_id.is_empty() {
+                return Err("キャラクターを選んでください。");
+            }
+            if name.trim().is_empty() {
+                return Err("コンパニオンの名前を入力してください。");
+            }
+        }
         if !name.is_empty() {
             companion.name = name;
         }
@@ -247,7 +276,12 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
                     text.parse::<f32>()
                         .ok()
                         .filter(|number| range.contains(number))
-                        .ok_or("座標・表示サイズ・話速・音高を指定範囲の数値で入力してください。")
+                        .ok_or(match index {
+                            3 | 4 => "「アバターと配置」の初期位置を数値で入力してください。",
+                            5 => "「アバターと配置」の表示サイズを 50〜200 の数値で入力してください。",
+                            7 => "「声と読み上げ」の話速を 0.5〜2.0 の数値で入力してください。",
+                            _ => "「声と読み上げ」の音高を -0.15〜0.15 の数値で入力してください。",
+                        })
                 })
                 .transpose()
         };
@@ -259,7 +293,7 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
                 y,
                 ..Default::default()
             }),
-            _ => return Err("初期位置を指定する場合は、X と Y の両方を入力してください。"),
+            _ => return Err("「アバターと配置」の初期位置は、X と Y の両方を入力してください。"),
         };
         let avatar = w::AvatarOverride {
             model: text(1),
@@ -278,17 +312,28 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
         companion.avatar_override = Some(avatar).into();
         companion.voice_override = Some(voice).into();
     } else {
-        companion.models.retain(|model| model.role != settings.role);
         let model = drafts.text(0);
-        if !model.is_empty() && !settings.connection.id.is_empty() {
-            companion.models.push(w::ModelSelection {
-                role: settings.role.into(),
-                connection_id: settings.connection.id.clone(),
-                model,
-                dimensions: dimensions(drafts, settings.role),
-                ..Default::default()
-            });
+        if settings.connection.id.is_empty() || model.is_empty() {
+            return Err("接続先とモデル ID を指定してください。");
         }
+        let previous = companion
+            .models
+            .iter()
+            .find(|m| {
+                m.role == settings.role
+                    && m.connection_id == settings.connection.id
+                    && m.model == model
+            })
+            .cloned()
+            .unwrap_or_default();
+        companion.models.retain(|model| model.role != settings.role);
+        companion.models.push(w::ModelSelection {
+            role: settings.role.into(),
+            connection_id: settings.connection.id.clone(),
+            model,
+            dimensions: dimensions(drafts, settings.role),
+            ..previous
+        });
     }
     Ok(Action::PutCompanion(w::CompanionChange {
         mutation: mutation(companion.revision),
@@ -304,7 +349,7 @@ fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
     }
     let fixed = super::role_editor::model_dimensions(
         &drafts.settings.presets,
-        &drafts.settings.connection.adapter,
+        &drafts.settings.connection,
         &drafts.text(0),
     );
     if fixed != 0 {

@@ -108,10 +108,13 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
     let (title, detail) = if window.ever_connected {
         (
             "ホストとの接続が切れました",
-            "再接続すると会話を続けられます。",
+            "ホストの起動と接続先を確認してください。自動で再接続します。",
         )
     } else {
-        ("ホストへ接続しています", "ene-host の起動を待っています。")
+        (
+            "ホストへ接続しています",
+            "ホストが応答すると、自動で会話画面に切り替わります。",
+        )
     };
     div()
         .v_flex()
@@ -126,11 +129,14 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
         .child(div().text_xs().text_color(theme.ink_muted).child(detail))
         .child(div().flex().flex_row().pt(px(2.)).child(pill_button(
             "pod-offline-settings",
-            "接続を確認",
+            "ホスト接続を開く",
             ButtonStyle::new(Tone::Soft).icon(Icon::Plug),
             theme,
             move |_, cx| {
-                pod.update(cx, Window::open_settings);
+                pod.update(cx, |pod, cx| {
+                    pod.show_connections(crate::settings::ConnectionPage::Host);
+                    pod.open_settings(cx);
+                });
             },
         )))
         .into_any_element()

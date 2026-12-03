@@ -100,36 +100,28 @@ impl McpWizard {
         }
     }
 
-    /// Opens the wizard on a mode; the typed text survives a mode switch.
-    pub(in crate::settings) fn open(&mut self, mode: Mode) {
-        self.error = None;
-        self.mode = mode;
-        self.advanced = false;
-    }
-
     pub(in crate::settings) fn render(&self, theme: &Theme, cx: &Context<Window>) -> AnyElement {
         let mode = self.mode;
-        let tabs = Mode::ALL.into_iter().map(|candidate| {
-            widgets::action_button(
-                format!("mcp-mode-{}", candidate.label()),
-                candidate.label(),
-                ButtonStyle::new(if candidate == mode {
-                    Tone::Primary
-                } else {
-                    Tone::Ghost
-                }),
-                cx,
-                move |window, _, cx| {
-                    let wizard = &mut window.editor().mcp;
-                    wizard.mode = candidate;
-                    wizard.advanced = false;
-                    cx.notify();
-                },
-            )
+        let select_mode = widgets::deferred_value(cx, |window, value: &String, gpui, cx| {
+            let Some(candidate) = Mode::ALL.into_iter().find(|mode| mode.label() == value) else {
+                return;
+            };
+            let wizard = &mut window.editor().mcp;
+            if wizard.mode != candidate {
+                wizard.target = line_input(gpui, cx, candidate.target_label(), "", false);
+                wizard.error = None;
+                wizard.mode = candidate;
+                wizard.advanced = false;
+                cx.notify();
+            }
         });
         let disclosure = widgets::disclosure_row(
             "mcp-advanced",
-            "詳細設定（環境変数・ヘッダー・作業ディレクトリ）",
+            if mode.stdio() {
+                "詳細設定（環境変数・作業ディレクトリ）"
+            } else {
+                "詳細設定（HTTP ヘッダー）"
+            },
             self.advanced,
             theme,
             widgets::deferred(cx, |window, _, cx| {
@@ -157,7 +149,9 @@ impl McpWizard {
                 ))
             })
             .child(disclosure)
-            .when_some(self.error, gpui::ParentElement::child);
+            .when_some(self.error, |body, message| {
+                body.child(widgets::field_error(message))
+            });
         let mut card = widgets::card(theme)
             .child(
                 div()
@@ -175,12 +169,16 @@ impl McpWizard {
                             .child("MCP を追加"),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(tabs),
+                        div().w(px(176.)).child(Picker {
+                            id: "mcp-transport",
+                            selected: mode.label().to_owned(),
+                            placeholder: "接続方法を選ぶ",
+                            choices: Mode::ALL
+                                .into_iter()
+                                .map(|mode| Choice::plain(mode.label().to_owned()))
+                                .collect(),
+                            on_select: select_mode,
+                        }),
                     ),
             )
             .child(primary);
@@ -191,23 +189,29 @@ impl McpWizard {
     }
 
     fn advanced_section(&self, theme: &Theme) -> AnyElement {
-        widgets::inset_section(theme)
-            .child(widgets::labeled_field(
-                "環境変数",
-                Textarea::new(&self.env),
-                theme,
-            ))
-            .child(widgets::labeled_field(
-                "カスタムヘッダー",
-                Textarea::new(&self.headers),
-                theme,
-            ))
-            .child(widgets::labeled_field(
-                "作業ディレクトリ",
-                Input::new(&self.cwd),
-                theme,
-            ))
-            .into_any_element()
+        let section = widgets::inset_section(theme);
+        if self.mode.stdio() {
+            section
+                .child(widgets::labeled_field(
+                    "環境変数",
+                    Textarea::new(&self.env),
+                    theme,
+                ))
+                .child(widgets::labeled_field(
+                    "作業ディレクトリ",
+                    Input::new(&self.cwd),
+                    theme,
+                ))
+                .into_any_element()
+        } else {
+            section
+                .child(widgets::labeled_field(
+                    "カスタムヘッダー",
+                    Textarea::new(&self.headers),
+                    theme,
+                ))
+                .into_any_element()
+        }
     }
 
     fn footer(&self, mode: Mode, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -229,9 +233,19 @@ impl McpWizard {
                     .child(match mode {
                         Mode::Npx => "npx は初回起動時にパッケージを取得します。",
                         Mode::Http => "HTTP の MCP はヘッダーで認証する場合があります。",
-                        Mode::Command => "コマンドはこの端末で直接実行されます。",
+                        Mode::Command => "コマンドはホスト上で実行されます。",
                     }),
             )
+            .child(widgets::action_button(
+                "mcp-cancel",
+                "キャンセル",
+                Tone::Ghost,
+                cx,
+                |window, _, cx| {
+                    window.editor().panels.add_mcp = false;
+                    cx.notify();
+                },
+            ))
             .child(widgets::action_button(
                 "mcp-add",
                 "追加する",
@@ -246,13 +260,12 @@ impl McpWizard {
                             return;
                         }
                     };
-                    window.editor().panels.add_mcp = false;
-                    window.apply_settings(
-                        Action::PutConnection(w::ConnectionChange {
+                    window.save_connection_draft(
+                        w::ConnectionChange {
                             mutation: mutation(0),
                             connection: Some(connection).into(),
                             ..Default::default()
-                        }),
+                        },
                         cx,
                     );
                 },
@@ -279,9 +292,6 @@ impl McpWizard {
                 w::ProviderKind::McpHttp.into()
             },
             enabled: true,
-            cwd: self.cwd.read(cx).value().trim().to_owned(),
-            env: parse_kv_lines(&self.env.read(cx).value(), '=')?,
-            headers: parse_kv_lines(&self.headers.read(cx).value(), ':')?,
             ..Default::default()
         };
         match self.mode {
@@ -291,8 +301,14 @@ impl McpWizard {
                 connection.args.push(target);
             }
             Mode::Command => connection.command = target,
-            Mode::Http => connection.endpoint = target,
+            Mode::Http => {
+                connection.endpoint = target;
+                connection.headers = parse_kv_lines(&self.headers.read(cx).value(), ':')?;
+                return Ok(connection);
+            }
         }
+        connection.cwd = self.cwd.read(cx).value().trim().to_owned();
+        connection.env = parse_kv_lines(&self.env.read(cx).value(), '=')?;
         connection.args.extend(
             self.args
                 .read(cx)

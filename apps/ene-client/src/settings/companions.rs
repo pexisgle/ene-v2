@@ -16,7 +16,11 @@ pub(super) fn render(
     cx: &Context<Window>,
 ) -> impl IntoElement {
     let theme = Theme::strawberry_milk();
-    let header = header(settings, &theme, cx);
+    let header = widgets::chapter_header(
+        "コンパニオン",
+        "キャラクターの性格・姿・声と、一緒に過ごすコンパニオンを設定します。",
+        &theme,
+    );
     let create_panel = settings
         .creating(Form::Character)
         .then(|| character_form::render(settings, snapshot, cx));
@@ -34,9 +38,14 @@ pub(super) fn render(
         .v_flex()
         .gap(px(16.))
         .child(header)
-        .children(import_open.then(|| forms::form_body(settings, cx)))
-        .children(create_panel)
-        .child(widgets::section_heading("コンパニオン", None, &theme))
+        .child(widgets::section_heading(
+            "コンパニオン",
+            Some(add_companion(snapshot, settings, cx)),
+            &theme,
+        ))
+        .when(settings.creating(Form::Companion), |body| {
+            body.child(new_companion_form(settings, snapshot, &theme, cx))
+        })
         .child(
             div()
                 .w_full()
@@ -44,7 +53,11 @@ pub(super) fn render(
                 .gap(px(10.))
                 .when(snapshot.companions.is_empty(), |list| {
                     list.child(widgets::card(&theme).child(empty_line(
-                        "登録されているコンパニオンはありません。",
+                        if snapshot.characters.is_empty() {
+                            "下の「キャラクターを追加」で作成すると、コンパニオンに選べます。"
+                        } else {
+                            "登録されているコンパニオンはありません。"
+                        },
                         &theme,
                     )))
                 })
@@ -52,19 +65,11 @@ pub(super) fn render(
         )
         .child(widgets::section_heading(
             "キャラクター",
-            Some(widgets::action_button(
-                "new-character",
-                "追加",
-                ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
-                cx,
-                |window, gpui, cx| {
-                    window.editor().panels.create_companion = true;
-                    character_form::open_new(window, gpui, cx);
-                    cx.notify();
-                },
-            )),
+            Some(character_actions(settings, cx)),
             &theme,
         ))
+        .children(import_open.then(|| forms::form_body(settings, cx)))
+        .children(create_panel)
         .child(
             div()
                 .w_full()
@@ -72,7 +77,7 @@ pub(super) fn render(
                 .gap(px(10.))
                 .when(snapshot.characters.is_empty(), |list| {
                     list.child(widgets::card(&theme).child(empty_line(
-                        "キャラクターがいません。「追加」から作成してください。",
+                        "キャラクターがいません。「キャラクターを追加」から作成してください。",
                         &theme,
                     )))
                 })
@@ -90,73 +95,146 @@ fn empty_line(text: &'static str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn header(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn character_actions(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let creating = settings.creating(Form::Character);
     let importing = settings.creating(Form::Package);
     div()
-        .w_full()
-        .v_flex()
-        .gap(px(12.))
-        .child(widgets::chapter_header(
-            "コンパニオン",
-            "キャラクター（心・姿・声）と、それを動かすコンパニオンを管理します。",
+        .h_flex()
+        .gap(px(8.))
+        .child(widgets::action_button(
+            "comp-toggle-import",
+            if importing {
+                "読込を閉じる"
+            } else {
+                "読み込む"
+            },
+            ButtonStyle::new(if importing { Tone::Soft } else { Tone::Ghost }).icon(Icon::Upload),
+            cx,
+            move |window, gpui, cx| {
+                if window.editor().creating(Form::Package) {
+                    window.editor().close_form();
+                } else {
+                    window.editor().character = w::Character::default();
+                    let specs = [FieldSpec::line("パッケージファイルパス", String::new())];
+                    let settings = window.editor();
+                    settings.open(Form::Package, String::new(), specs, gpui, cx);
+                }
+                cx.notify();
+            },
+        ))
+        .child(widgets::action_button(
+            "comp-toggle-create",
+            if creating {
+                "閉じる"
+            } else {
+                "キャラクターを追加"
+            },
+            {
+                let style = ButtonStyle::new(if creating { Tone::Ghost } else { Tone::Primary });
+                if creating {
+                    style
+                } else {
+                    style.icon(Icon::Plus)
+                }
+            },
+            cx,
+            move |window, gpui, cx| {
+                if window.editor().creating(Form::Character) {
+                    window.editor().close_form();
+                } else {
+                    character_form::open_new(window, gpui, cx);
+                }
+                cx.notify();
+            },
+        ))
+        .into_any_element()
+}
+
+fn add_companion(snapshot: &w::Snapshot, settings: &Settings, cx: &Context<Window>) -> AnyElement {
+    let open = settings.creating(Form::Companion);
+    widgets::action_button(
+        "add-companion",
+        if open {
+            "閉じる"
+        } else {
+            "コンパニオンを追加"
+        },
+        ButtonStyle::new(if open { Tone::Ghost } else { Tone::Primary })
+            .icon(if open { Icon::Close } else { Icon::Plus })
+            .enabled(open || !snapshot.characters.is_empty()),
+        cx,
+        move |window, gpui, cx| {
+            if open {
+                window.editor().close_form();
+            } else {
+                let companion = match window.characters() {
+                    [] => return,
+                    [character] => w::Companion {
+                        character_id: character.id.clone(),
+                        name: format!("{}のコンパニオン", character.profile.name),
+                        ..Default::default()
+                    },
+                    _ => w::Companion::default(),
+                };
+                let specs = [FieldSpec::line("名前", companion.name.clone())];
+                let settings = window.editor();
+                settings.companion = companion;
+                settings.open(Form::Companion, String::new(), specs, gpui, cx);
+            }
+            cx.notify();
+        },
+    )
+}
+
+fn new_companion_form(
+    settings: &Settings,
+    snapshot: &w::Snapshot,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let choices = snapshot
+        .characters
+        .iter()
+        .map(|character| Choice {
+            value: character.id.clone(),
+            label: character.profile.name.clone(),
+            detail: None,
+        })
+        .collect();
+    let select = widgets::deferred_value(cx, |window, id: &String, gpui, cx| {
+        let Some(character) = window.characters().iter().find(|c| c.id == *id) else {
+            return;
+        };
+        let name = format!("{}のコンパニオン", character.profile.name);
+        let settings = window.editor();
+        let old_name = settings.companion.name.clone();
+        if settings
+            .fields
+            .first()
+            .is_some_and(|(_, field)| field.text(cx) == old_name)
+        {
+            settings.set_field_value(0, name.clone(), gpui, cx);
+        }
+        settings.companion.character_id.clone_from(id);
+        settings.companion.name = name;
+        settings.form_error = None;
+        cx.notify();
+    });
+    widgets::card(theme)
+        .p(px(16.))
+        .gap(px(10.))
+        .child(widgets::labeled_field(
+            "キャラクター",
+            Picker {
+                id: "companion-character",
+                selected: settings.companion.character_id.clone(),
+                placeholder: "キャラクターを選ぶ",
+                choices,
+                on_select: select,
+            },
             theme,
         ))
-        .child(
-            div()
-                .h_flex()
-                .gap(px(8.))
-                .child(widgets::action_button(
-                    "comp-toggle-import",
-                    if importing {
-                        "読込を閉じる"
-                    } else {
-                        "テンプレート読込"
-                    },
-                    ButtonStyle::new(if importing { Tone::Soft } else { Tone::Ghost })
-                        .icon(Icon::Upload),
-                    cx,
-                    move |window, gpui, cx| {
-                        if window.editor().creating(Form::Package) {
-                            window.editor().close_form();
-                        } else {
-                            window.editor().character = w::Character::default();
-                            let specs = [FieldSpec::line("パッケージファイルパス", String::new())];
-                            let settings = window.editor();
-                            settings.open(Form::Package, String::new(), specs, gpui, cx);
-                        }
-                        cx.notify();
-                    },
-                ))
-                .child(widgets::action_button(
-                    "comp-toggle-create",
-                    if creating {
-                        "閉じる"
-                    } else {
-                        "新規作成"
-                    },
-                    {
-                        let style =
-                            ButtonStyle::new(if creating { Tone::Ghost } else { Tone::Primary });
-                        if creating {
-                            style
-                        } else {
-                            style.icon(Icon::Plus)
-                        }
-                    },
-                    cx,
-                    move |window, gpui, cx| {
-                        if window.editor().creating(Form::Character) {
-                            window.editor().close_form();
-                            window.editor().panels.create_companion = false;
-                        } else {
-                            window.editor().panels.create_companion = true;
-                            character_form::open_new(window, gpui, cx);
-                        }
-                        cx.notify();
-                    },
-                )),
-        )
+        .child(forms::form_body(settings, cx))
         .into_any_element()
 }
 
@@ -248,14 +326,19 @@ fn controls(
     cx: &Context<Window>,
 ) -> AnyElement {
     let editing = settings.editing(Form::Companion, &companion.id);
-    let armed = settings.delete_armed.as_deref() == Some(companion.id.as_str());
     div()
         .flex_none()
         .h_flex()
         .gap(px(8.))
         .child(residency_switch(companion, resident, theme, cx))
-        .child(edit_button(companion, editing, cx))
-        .child(delete_button(companion, armed, cx))
+        .child(action_menu::menu(
+            format!("companion-menu-{}", companion.id),
+            format!("{}の操作", companion.name),
+            vec![
+                edit_button(companion, editing, cx),
+                delete_button(companion, cx),
+            ],
+        ))
         .into_any_element()
 }
 
@@ -297,13 +380,20 @@ fn residency_switch(
 }
 
 /// Opens and closes the inline companion editor.
-fn edit_button(companion: &w::Companion, editing: bool, cx: &Context<Window>) -> AnyElement {
+fn edit_button(
+    companion: &w::Companion,
+    editing: bool,
+    cx: &Context<Window>,
+) -> action_menu::Command {
     let id = companion.id.clone();
     let draft = companion.clone();
-    widgets::action_button(
-        format!("companion-edit-{id}"),
-        if editing { "閉じる" } else { "編集" },
-        ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost }),
+    action_menu::Command::new(
+        if editing {
+            "編集を閉じる"
+        } else {
+            "コンパニオンを編集"
+        },
+        Icon::SlidersVertical,
         cx,
         {
             let target = id;
@@ -311,7 +401,6 @@ fn edit_button(companion: &w::Companion, editing: bool, cx: &Context<Window>) ->
                 if window.editor().editing(Form::Companion, &target) {
                     window.editor().close_form();
                 } else {
-                    window.editor().delete_armed = None;
                     let specs = companion_fields(&draft);
                     let settings = window.editor();
                     settings.companion = draft.clone();
@@ -355,29 +444,25 @@ fn companion_fields(companion: &w::Companion) -> Vec<FieldSpec> {
 }
 
 /// Deletes the companion, arming first and executing on the second press.
-fn delete_button(companion: &w::Companion, armed: bool, cx: &Context<Window>) -> AnyElement {
+fn delete_button(companion: &w::Companion, cx: &Context<Window>) -> action_menu::Command {
     let id = companion.id.clone();
+    let name = companion.name.clone();
     let revision = companion.revision;
-    widgets::action_button(
-        format!("companion-remove-{id}"),
-        if armed { "削除を実行" } else { "削除" },
-        ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
+    action_menu::Command::new(
+        "コンパニオンを削除",
+        Icon::Trash,
         cx,
-        move |window, _, cx| {
-            if window.editor().delete_armed.as_deref() == Some(id.as_str()) {
-                window.editor().delete_armed = None;
-                window.apply_settings(
-                    Action::DeleteCompanion(w::DeleteRequest {
-                        id: id.clone(),
-                        mutation: mutation(revision),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-            } else {
-                window.editor().delete_armed = Some(id.clone());
-                cx.notify();
-            }
+        move |window, gpui, cx| {
+            window.confirm_action(
+                Confirmation::delete("コンパニオンを削除しますか？", name.clone()),
+                Action::DeleteCompanion(w::DeleteRequest {
+                    id: id.clone(),
+                    mutation: mutation(revision),
+                    ..Default::default()
+                }),
+                gpui,
+                cx,
+            );
         },
     )
 }

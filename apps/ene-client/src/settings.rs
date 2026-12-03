@@ -4,6 +4,7 @@
 //! the open editor form (anchored to the row it belongs to), the single shared
 //! dropdown state and the chapter it is showing.
 
+mod action_menu;
 mod administration;
 mod chapters;
 mod character_form;
@@ -29,12 +30,14 @@ mod web_search_card;
 mod widgets;
 
 pub(crate) use chapters::Chapter;
+pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;
 pub(crate) use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
-pub(in crate::settings) use roles::{ROLES, role_icon};
+pub(in crate::settings) use roles::ROLES;
+pub(crate) use widgets::labeled_field;
 
 use crate::{
     network::{Action, mutation},
@@ -44,14 +47,15 @@ use crate::{
         theme::Theme,
         widgets::Tone,
     },
-    window::{Window, value},
+    window::{Confirmation, Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
 use gpui::component::input::{Input, InputState, TextareaState};
+use gpui::component::scroll::ScrollableElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window as GpuiWindow, div, px,
+    Styled as _, Subscription, Window as GpuiWindow, div, px,
 };
 use std::{
     collections::BTreeMap,
@@ -117,7 +121,8 @@ impl ActiveEditor {
 /// Collapsible panels that are not full editor forms.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Panels {
-    pub(super) create_companion: bool,
+    detail: Option<forms::Detail>,
+    pub(super) capabilities: bool,
     pub(super) remote_host: bool,
     pub(super) add_mcp: bool,
 }
@@ -131,6 +136,7 @@ pub(crate) struct Studio<'a> {
     pub(crate) watch_available: bool,
     pub(crate) managed: bool,
     pub(crate) pod_visible: bool,
+    pub(crate) connected: bool,
 }
 
 impl Studio<'_> {
@@ -145,7 +151,7 @@ impl Studio<'_> {
 pub(crate) struct Settings {
     pub(crate) data: w::Settings,
     pub(crate) presets: Vec<w::ProviderPreset>,
-    pub(crate) models: BTreeMap<String, Vec<String>>,
+    pub(crate) models: BTreeMap<(String, i32), Vec<String>>,
     pub(crate) mcp_tools: Vec<String>,
     pub(crate) preview_reply: String,
     pub(crate) preview_row: Option<String>,
@@ -155,6 +161,10 @@ pub(crate) struct Settings {
     pub(crate) voice: voice::VoiceTest,
     pub(super) panels: Panels,
     pub(super) chapter: Chapter,
+    connection_page: ConnectionPage,
+    expanded_connection: Option<String>,
+    provider_advanced: bool,
+    pub(crate) pending_connection_write: Option<String>,
     pub(super) editor: Option<ActiveEditor>,
     pub(super) form_error: Option<&'static str>,
     pub(in crate::settings) fields: Vec<(&'static str, FieldInput)>,
@@ -163,9 +173,6 @@ pub(crate) struct Settings {
     /// The inputs are entities of their own, so without these the open body
     /// would keep whatever it derived from their values when the form opened.
     _field_watchers: Vec<Subscription>,
-    pub(super) delete_armed: Option<String>,
-    /// The connection whose stored key is armed for deletion.
-    pub(super) credential_armed: Option<String>,
     /// Whether saving the key also applies it to every other Sakura connection.
     pub(super) credential_bulk: bool,
     /// Whether the Google Agent Platform block shows the raw JSON editor.
@@ -177,7 +184,6 @@ pub(crate) struct Settings {
     pub(super) provider: w::ProviderKind,
     pub(super) all_mcp_tools: bool,
     pub(super) role: Role,
-    pub(crate) full_access_confirmation: Option<i64>,
     pub(super) rule_allow: bool,
     pub(super) export_profile: bool,
     pub(super) export_avatar: bool,
@@ -189,6 +195,33 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn replace_data(&mut self, settings: w::Settings) {
+        self.models.retain(|(id, _), _| {
+            let old = self.data.connections.iter().find(|c| &c.id == id);
+            let new = settings.connections.iter().find(|c| &c.id == id);
+            old.zip(new).is_some_and(|(a, b)| a.revision == b.revision)
+        });
+        self.data = settings;
+    }
+
+    pub(crate) fn receive_models(
+        &mut self,
+        id: String,
+        revision: i64,
+        role: w::model_selection::Role,
+        ids: Vec<String>,
+    ) {
+        if revision == 0
+            || self
+                .data
+                .connections
+                .iter()
+                .any(|c| c.id == id && c.revision == revision)
+        {
+            self.models.insert((id, role as i32), ids);
+        }
+    }
+
     pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
             data: w::Settings::default(),
@@ -202,12 +235,14 @@ impl Settings {
             voice: voice::VoiceTest::new(window, cx),
             panels: Panels::default(),
             chapter: Chapter::default(),
+            connection_page: ConnectionPage::default(),
+            expanded_connection: None,
+            provider_advanced: false,
+            pending_connection_write: None,
             editor: None,
             form_error: None,
             fields: Vec::new(),
             _field_watchers: Vec::new(),
-            delete_armed: None,
-            credential_armed: None,
             credential_bulk: false,
             schema_raw: false,
             preview_pending: None,
@@ -217,7 +252,6 @@ impl Settings {
             provider: w::ProviderKind::OpenaiCompatible,
             all_mcp_tools: false,
             role: Role::Dialogue,
-            full_access_confirmation: None,
             rule_allow: true,
             export_profile: true,
             export_avatar: true,
@@ -275,13 +309,23 @@ impl Settings {
         }
     }
 
-    pub(super) fn probe_result(&self, connection_id: &str) -> Option<w::probe_result::Status> {
+    pub(super) fn probe_result(
+        &self,
+        connection: &w::Connection,
+    ) -> Option<w::probe_result::Status> {
         self.data
             .last_checks
             .iter()
-            .find(|probe| probe.connection_id == connection_id)?
+            .find(|probe| {
+                probe.connection_id == connection.id
+                    && probe.connection_revision == connection.revision
+            })?
             .status
             .as_known()
+    }
+
+    pub(crate) fn offers(&self, connection: &w::Connection, role: Role) -> bool {
+        role_editor::available(&self.presets, &self.data.plugins, connection, role)
     }
 
     /// Whether a connection serves speech, so its model list is a speaker list.
@@ -290,15 +334,20 @@ impl Settings {
             .connections
             .iter()
             .find(|connection| connection.id == id)
-            .is_some_and(|connection| connection.kind == w::ProviderKind::Voicevox)
+            .is_some_and(|connection| {
+                connection.kind == w::ProviderKind::Voicevox || connection.plugin_id == "voicevox"
+            })
+    }
+
+    pub(crate) fn show_connections(&mut self, page: ConnectionPage) {
+        self.set_chapter(Chapter::Connections);
+        self.connection_page = page;
     }
 
     pub(crate) fn set_chapter(&mut self, chapter: Chapter) {
         self.chapter = chapter;
+        self.expanded_connection = None;
         self.close_form();
-        self.delete_armed = None;
-        self.credential_armed = None;
-        self.full_access_confirmation = None;
         self.panels = Panels::default();
     }
 
@@ -311,6 +360,8 @@ impl Settings {
         cx: &mut Context<Window>,
     ) {
         self.clear_editor_results();
+        self.provider_advanced = false;
+        self.panels.detail = None;
         self.editor = Some(ActiveEditor::new(form, target));
         self.form_error = None;
         self.fields = specs
@@ -329,8 +380,21 @@ impl Settings {
         self._field_watchers = fields::watch(&self.fields, cx);
     }
 
+    pub(crate) fn finish_connection_write(&mut self, key: &str, saved_id: Option<String>) {
+        if self.pending_connection_write.as_deref() != Some(key) {
+            return;
+        }
+        self.pending_connection_write = None;
+        if let Some(id) = saved_id {
+            self.close_form();
+            self.panels.add_mcp = false;
+            self.expanded_connection = Some(id);
+        }
+    }
+
     pub(super) fn close_form(&mut self) {
         self.clear_editor_results();
+        self.pending_connection_write = None;
         self.editor = None;
         self.form_error = None;
         self.fields.clear();
@@ -343,9 +407,9 @@ impl Settings {
         self.data = w::Settings::default();
         self.presets.clear();
         self.search.disconnected(window, cx);
-        if self.open_form() == Some(Form::Credential) {
-            self.close_form();
-        }
+        self.close_form();
+        self.expanded_connection = None;
+        self.panels.add_mcp = false;
     }
 
     pub(crate) fn clear_editor_results(&mut self) {
@@ -378,7 +442,7 @@ impl Settings {
     pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
         self.models
             .iter()
-            .filter(|(id, _)| self.is_voice_connection(id))
+            .filter(|((_, role), _)| *role == Role::Synthesis as i32)
             .flat_map(|(_, ids)| ids)
             .cloned()
             .map(|speaker| {
@@ -396,15 +460,17 @@ impl Settings {
 
     /// Models offered by a connection, or its speakers when it is a voice one.
     pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
-        self.model_ids(connection)
+        self.model_ids(connection, self.role)
             .iter()
             .cloned()
             .map(Choice::plain)
             .collect()
     }
 
-    pub(crate) fn model_ids(&self, connection: &str) -> &[String] {
-        self.models.get(connection).map_or(&[], Vec::as_slice)
+    pub(crate) fn model_ids(&self, connection: &str, role: Role) -> &[String] {
+        self.models
+            .get(&(connection.to_owned(), role as i32))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn render(
@@ -429,9 +495,7 @@ impl Settings {
             Chapter::Companions => {
                 companions::render(self, snapshot, studio.companion_id, cx).into_any_element()
             }
-            Chapter::Connections => {
-                connections::render(self, snapshot, studio.companion_id, cx).into_any_element()
-            }
+            Chapter::Connections => connections::render(self, snapshot, studio, cx),
             Chapter::Voice => self.voice.render(self, voice, cx).into_any_element(),
             Chapter::Device => {
                 administration::device_chapter(self, snapshot, studio, cx).into_any_element()
@@ -452,14 +516,28 @@ impl Settings {
                     .child(sidebar)
                     .child(
                         div()
-                            .id("settings-body")
+                            .v_flex()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .px(px(28.))
-                            .py(px(22.))
-                            .child(body),
+                            .when(self.chapter == Chapter::Connections, |pane| {
+                                pane.child(connections::navigation(self, &theme, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .px(px(24.))
+                                    .py(px(18.))
+                                    .child(body)
+                                    .overflow_y_scrollbar()
+                                    .id(gpui::SharedString::from(format!(
+                                        "settings-{}-{:?}",
+                                        self.chapter.key(),
+                                        self.connection_page
+                                    ))),
+                            ),
                     ),
             )
     }
