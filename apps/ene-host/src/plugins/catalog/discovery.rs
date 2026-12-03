@@ -208,8 +208,8 @@ mod tests {
         let distribution = crate::plugins::roots(&db)?;
         let mut tx = db.begin().await?;
         sqlx::query("DELETE FROM records WHERE kind='plugin' OR (kind='migration' AND id='two-plugin-roots-v1')").execute(&mut *tx).await?;
-        let _user_library = PrivateDir::ensure(&roots.user)?;
-        let _distribution_library = PrivateDir::ensure(&roots.bundled)?;
+        drop(PrivateDir::ensure(&roots.user)?);
+        drop(PrivateDir::ensure(&roots.bundled)?);
         let mut old_folders = Vec::new();
         for id in ["anthropic", "gemini"] {
             let former = roots.user.join(uuid::Uuid::new_v4().to_string());
@@ -224,6 +224,7 @@ mod tests {
                 descriptor["version"] = json!("0.9.0");
                 staged.write_atomic_durable("manifest.json", &serde_json::to_vec(&descriptor)?)?;
             }
+            drop(staged);
             let former_package = roots.load(&former)?;
             let mut registered = super::super::metadata(&former_package, false)?;
             registered.path = former.to_str().unwrap().to_owned();

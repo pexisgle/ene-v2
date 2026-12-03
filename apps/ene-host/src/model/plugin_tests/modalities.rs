@@ -34,6 +34,7 @@ impl Fixture {
                 &fs::read(providers.join(id).join(&entry.file))?,
             )?;
         }
+        drop(files);
         let (models, mut connection) =
             fixture_models(root.path(), &path, &entry.id, origin).await?;
         let preset = crate::plugins::catalog::list(&models.db)

@@ -92,7 +92,6 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
 
     let source = tempfile::tempdir()?;
     let package_path = source.path().join("release");
-    let dir = PrivateDir::ensure(&package_path)?;
     let mut descriptor: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../../../plugins/bundled/anthropic/manifest.json"
     ))?;
@@ -108,7 +107,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
             0,
         )
     };
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(&descriptor)?)?;
+    write_manifest(&package_path, &descriptor)?;
     let updated = put_plugin(host.clone(), install()).await?;
     assert_eq!(updated.version, "1.2.0");
     assert!(!updated.enabled);
@@ -121,7 +120,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
     );
     assert_eq!(updated.provider_auth_identities, original);
     assert_eq!(put_plugin(host.clone(), install()).await?, updated);
-    reject_invalid_releases(&host, &dir, &mut descriptor, install).await?;
+    reject_invalid_releases(&host, &package_path, &mut descriptor, install).await?;
     ensure_bundled(&host).await?;
     assert_eq!(
         store::get::<w::Plugin>(&mut *db.acquire().await?, "plugin", "anthropic")
@@ -134,7 +133,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
         json!({"rig": "anthropic"});
     descriptor["entrypoints"][0]["provider"]["auth"] =
         json!({"type":"header","name":"x-new-secret-header"});
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(&descriptor)?)?;
+    write_manifest(&package_path, &descriptor)?;
     let new_auth = put_plugin(host.clone(), install()).await?;
     assert_ne!(new_auth.provider_auth_identities, original);
     let revision = new_auth.revision;
@@ -143,7 +142,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
     descriptor["version"] = json!("2.1.0");
     descriptor["entrypoints"][0]["provider"]["destinations"] =
         json!(["https://api.anthropic.com", "https://second.example"]);
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(&descriptor)?)?;
+    write_manifest(&package_path, &descriptor)?;
     let request = install();
     let expanded = put_plugin(host.clone(), request.clone()).await?;
     assert_eq!(put_plugin(host.clone(), request).await?, expanded);
@@ -241,27 +240,36 @@ async fn enable(host: &Host, mut plugin: w::Plugin, revision: i64) -> Result<w::
     put_plugin(host.clone(), change(plugin, revision)).await
 }
 
+fn write_package_file(path: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
+    PrivateDir::ensure(path)?.write_atomic_durable(name, bytes)?;
+    Ok(())
+}
+
+fn write_manifest(path: &std::path::Path, descriptor: &serde_json::Value) -> Result<()> {
+    write_package_file(path, "manifest.json", &serde_json::to_vec(descriptor)?)
+}
+
 async fn reject_invalid_releases(
     host: &Host,
-    dir: &PrivateDir,
+    package_path: &std::path::Path,
     descriptor: &mut serde_json::Value,
     install: impl Fn() -> w::PluginChange,
 ) -> Result<()> {
     descriptor["version"] = json!("1.0.0");
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(descriptor)?)?;
+    write_manifest(package_path, descriptor)?;
     assert!(put_plugin(host.clone(), install()).await.is_err());
     descriptor["version"] = json!("1.2.0+local");
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(descriptor)?)?;
+    write_manifest(package_path, descriptor)?;
     assert!(put_plugin(host.clone(), install()).await.is_err());
     descriptor["version"] = json!("2.0.0");
     descriptor["entrypoints"][0]["provider"]["operations"]["llm"]["route"] =
         json!({"rig": "unknown-rig-adapter"});
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(descriptor)?)?;
+    write_manifest(package_path, descriptor)?;
     assert!(put_plugin(host.clone(), install()).await.is_err());
     descriptor["entrypoints"][0]["file"] = json!("provider.wasm");
     descriptor["entrypoints"][0]["provider"]["operations"]["llm"]["route"] = json!("wasm");
-    dir.write_atomic_durable("provider.wasm", b"\0asm\x01\0\0\0")?;
-    dir.write_atomic_durable("manifest.json", &serde_json::to_vec(descriptor)?)?;
+    write_package_file(package_path, "provider.wasm", b"\0asm\x01\0\0\0")?;
+    write_manifest(package_path, descriptor)?;
     assert!(put_plugin(host.clone(), install()).await.is_err());
     descriptor["entrypoints"][0]
         .as_object_mut()
@@ -394,7 +402,6 @@ fn credential_profiles_are_validated_at_registration_and_display_the_exchange_de
 -> Result<()> {
     let state = tempfile::tempdir()?;
     let root = state.path().join("release");
-    let dir = PrivateDir::ensure(&root)?;
     let mut descriptor: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../../../plugins/bundled/anthropic/manifest.json"
     ))?;
@@ -402,7 +409,7 @@ fn credential_profiles_are_validated_at_registration_and_display_the_exchange_de
         "credential_field":"refresh_token", "parameters":{"grant_type":"refresh_token","provider.custom":"value"},
         "access_token_pointer":"/credentials/issued~1token"});
     let load = |descriptor: &serde_json::Value| -> Result<Package> {
-        dir.write_atomic_durable("manifest.json", &serde_json::to_vec(descriptor)?)?;
+        write_manifest(&root, descriptor)?;
         Package::load(&root)
     };
     descriptor["entrypoints"][0]["provider"]["auth"] = exchange.clone();
