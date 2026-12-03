@@ -128,10 +128,7 @@ fn client_plugin_action(drafts: &Drafts<'_>) -> Option<Action> {
     if path.as_os_str().is_empty() {
         return None;
     }
-    Some(Action::ClientPlugin {
-        path,
-        enabled: true,
-    })
+    Some(Action::ClientPlugin(crate::plugins::Change::Install(path)))
 }
 
 fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {

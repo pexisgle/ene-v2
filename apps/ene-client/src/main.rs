@@ -50,6 +50,7 @@ struct Args {
     /// Open the settings window on launch.
     #[arg(long)]
     open_settings: bool,
+    /// Import a desktop plugin and enable it for this launch.
     #[arg(long)]
     plugin: Vec<PathBuf>,
     #[arg(long)]
@@ -66,7 +67,11 @@ struct Local {
     input: bool,
     speaker: bool,
     stop_host_on_exit: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     plugins: Vec<PathBuf>,
+    desktop_plugins: plugins::Preferences,
+    #[serde(skip)]
+    plugin_rows: Vec<plugins::Row>,
     workspace: Option<PathBuf>,
     avatar_scale: f32,
 }
@@ -80,6 +85,8 @@ impl Default for Local {
             speaker: true,
             stop_host_on_exit: true,
             plugins: Vec::new(),
+            desktop_plugins: plugins::Preferences::default(),
+            plugin_rows: Vec::new(),
             workspace: None,
             avatar_scale: 100.0,
         }
@@ -102,6 +109,26 @@ impl Local {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn restore_plugins(
+        &mut self,
+        roots: ene_plugin_runtime::PluginRoots,
+        config: &Path,
+        launch: &[PathBuf],
+    ) -> Result<(plugins::Catalog, bool)> {
+        let mut catalog = plugins::Catalog::new(roots, self.desktop_plugins.clone());
+        let missing = catalog.restore(&self.plugins, false);
+        if missing != self.plugins {
+            self.desktop_plugins = catalog.preferences.clone();
+            self.plugins = missing;
+            self.save(config)?;
+        }
+        let missing_launch = catalog.restore(launch, true);
+        Ok((
+            catalog,
+            !missing_launch.is_empty() || !self.plugins.is_empty(),
+        ))
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {
@@ -186,6 +213,7 @@ impl Overrides {
 /// Where the desktop looks for its host, renderer and assets.
 struct Paths {
     discovery: PathBuf,
+    plugin_data: PathBuf,
     local_host: Option<PathBuf>,
     assets: PathBuf,
     model: Option<PathBuf>,
@@ -232,8 +260,17 @@ impl Paths {
             }
             usable
         });
+        let plugin_data = args
+            .config_dir
+            .clone()
+            .or_else(|| std::env::var_os("ENE_HOST_STATE_DIR").map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("ENE_DEV_HOST_DIR").map(|p| PathBuf::from(p).join("state"))
+            })
+            .unwrap_or_else(|| dirs.state_dir().unwrap_or(dirs.data_local_dir()).to_owned());
         Ok(Self {
             discovery,
+            plugin_data,
             local_host,
             assets,
             model,
@@ -284,7 +321,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| dirs.config_local_dir())
         .join("desktop-v2.json");
     std::fs::create_dir_all(config.parent().context("desktop config path missing")?)?;
-    let local = Local::load(&config)?;
+    let mut local = Local::load(&config)?;
     let paths = Paths::resolve(&args, &overrides, &dirs)?;
     let stop = CancellationToken::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -304,22 +341,21 @@ fn main() -> Result<()> {
         &desktop_events,
         &interactions,
     );
-    // Launch plugins are used for this process only; the stored list stays
-    // whatever the settings window last saved.
-    let plugin_paths: Vec<PathBuf> = {
-        let mut paths = local.plugins.clone();
-        paths.extend(overrides.plugins.iter().cloned());
-        paths.sort();
-        paths.dedup();
-        paths
-    };
     let (updates, incoming) = mpsc::channel(96);
-    let plugins = plugins::ClientPlugin::load(&plugin_paths).unwrap_or_else(|_| {
+    let roots = ene_plugin_runtime::PluginRoots::for_data(&paths.plugin_data)?;
+    let (plugin_catalog, missing) = local.restore_plugins(roots, &config, &overrides.plugins)?;
+    let selected = runtime
+        .block_on(plugin_catalog.resolve(&stop))
+        .unwrap_or_else(|_| plugins::Selection {
+            unavailable: true,
+            ..Default::default()
+        });
+    if missing || selected.unavailable {
         let _sent = updates.try_send(network::Update::Notice(
-            "端末プラグインを読み込めません。設定を確認してください。".into(),
+            "一部の端末プラグインを読み込めません。設定を確認してください。".into(),
         ));
-        Vec::new()
-    });
+    }
+    local.plugin_rows = selected.rows;
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
     let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(
         local.eyes,
@@ -347,8 +383,8 @@ fn main() -> Result<()> {
         device,
         access: permissions,
         renderer: renderer.clone(),
-        plugins: plugins.into(),
-        plugin_paths,
+        plugins: selected.plugins.into(),
+        plugin_catalog,
         stop: stop.clone(),
         speaker: local.speaker,
         avatar_scale: local.avatar_scale,

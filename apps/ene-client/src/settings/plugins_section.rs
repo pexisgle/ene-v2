@@ -231,16 +231,18 @@ fn client_plugins_header(
                         .text_color(theme.ink)
                         .child("端末プラグイン（Wasm）"),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child(format!("{} 件を読み込み中", local.plugins.len())),
-                ),
+                .child(div().text_xs().text_color(theme.ink_muted).child(format!(
+                    "{} 件が有効",
+                    local.plugin_rows.iter().filter(|p| p.active).count()
+                ))),
         )
         .child(widgets::action_button(
             "client-plugin-add",
-            if add_open { "閉じる" } else { "追加" },
+            if add_open {
+                "閉じる"
+            } else {
+                "追加・更新"
+            },
             ButtonStyle::new(Tone::Ghost).icon(Icon::Plus),
             cx,
             move |window, gpui, cx| {
@@ -262,12 +264,18 @@ fn client_plugins_header(
 
 fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
     local
-        .plugins
+        .plugin_rows
         .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, path)| {
-            let display = path.display().to_string();
+        .map(|row| {
+            let id = row.id.clone();
+            let remove_id = row.id.clone();
+            let enabled = row.enabled;
+            let source = if row.bundled {
+                "組み込み"
+            } else {
+                "ユーザー"
+            };
+            let name = format!("{}  {}", row.name, row.version);
             div()
                 .w_full()
                 .border_t_1()
@@ -281,28 +289,58 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .truncate()
-                        .child(display.clone()),
-                )
-                .child(widgets::action_button(
-                    format!("desktop-plugin-remove-{index}"),
-                    "削除",
-                    ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
-                    cx,
-                    move |window, gpui, cx| {
-                        window.confirm_action(
-                            Confirmation::delete("端末プラグインを削除しますか？", display.clone()),
-                            Action::ClientPlugin {
-                                path: path.clone(),
-                                enabled: false,
+                        .v_flex()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.ink)
+                                .truncate()
+                                .child(name.clone()),
+                        )
+                        .child(div().text_xs().text_color(theme.ink_muted).child(
+                            if row.enabled && !row.active {
+                                format!("{source}・読み込み失敗")
+                            } else {
+                                source.to_owned()
                             },
-                            gpui,
+                        )),
+                )
+                .child(crate::ui::widgets::toggle_switch(
+                    format!("desktop-plugin-toggle-{id}"),
+                    enabled,
+                    true,
+                    theme,
+                    widgets::deferred(cx, move |window, _, cx| {
+                        window.apply_settings(
+                            Action::ClientPlugin(crate::plugins::Change::Enable(
+                                id.clone(),
+                                !enabled,
+                            )),
                             cx,
                         );
-                    },
+                    }),
                 ))
+                .when(row.removable, |this| {
+                    this.child(widgets::action_button(
+                        format!("desktop-plugin-remove-{remove_id}"),
+                        "登録解除",
+                        ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
+                        cx,
+                        move |window, gpui, cx| {
+                            window.confirm_action(
+                                Confirmation::delete(
+                                    "追加した端末プラグインの登録を解除しますか？",
+                                    name.clone(),
+                                ),
+                                Action::ClientPlugin(crate::plugins::Change::Remove(
+                                    remove_id.clone(),
+                                )),
+                                gpui,
+                                cx,
+                            );
+                        },
+                    ))
+                })
                 .into_any_element()
         })
         .collect()

@@ -22,7 +22,7 @@ pub(super) async fn request(
                 .send_if_modified(|active| upsert_activation(active, entry));
             Ok(())
         }
-        Action::ClientPlugin { path, enabled } => set_plugin(network, path, enabled, live).await,
+        Action::ClientPlugin(change) => set_plugin(network, change, live).await,
         Action::Workspace(path) => open_workspace(network, path, live).await,
         Action::Speaker(yes) => {
             network.speaker = yes;
@@ -112,19 +112,11 @@ async fn reset_history(network: &Network, live: &Session<'_>) -> Result<()> {
 /// Adds or removes a client plugin, then re-registers its capabilities.
 async fn set_plugin(
     network: &mut Network,
-    path: PathBuf,
-    enabled: bool,
+    change: crate::plugins::Change,
     live: &Session<'_>,
 ) -> Result<()> {
-    let mut paths = network.plugin_paths.clone();
-    paths.retain(|item| *item != path);
-    if enabled {
-        paths.push(path);
-    }
-    let candidate = paths.clone();
-    let loaded =
-        tokio::task::spawn_blocking(move || crate::plugins::ClientPlugin::load(&candidate)).await?;
-    let Ok(loaded) = loaded else {
+    let mut catalog = network.plugin_catalog.clone();
+    let Ok(selected) = catalog.change(change, &network.stop).await else {
         live.state
             .updates
             .send(Update::Notice(
@@ -139,19 +131,23 @@ async fn set_plugin(
         .retain(|cap| !cap.name.starts_with("body.plugin."));
     if network.renderer.as_ref().is_some_and(Renderer::available) {
         device.capabilities.extend(
-            loaded
+            selected
+                .plugins
                 .iter()
                 .filter_map(crate::plugins::ClientPlugin::capability),
         );
     }
     live.clients.register_device(device.clone()).await?;
     network.device = device;
-    network.plugin_paths = paths;
-    network.plugins = loaded.into();
+    network.plugin_catalog = catalog;
+    network.plugins = selected.plugins.into();
     live.plugins_changed.send_replace(network.plugins.clone());
     live.state
         .updates
-        .send(Update::ClientPlugins(network.plugin_paths.clone()))
+        .send(Update::ClientPlugins(
+            network.plugin_catalog.preferences.clone(),
+            selected.rows,
+        ))
         .await?;
     Ok(())
 }

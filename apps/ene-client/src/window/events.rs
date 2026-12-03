@@ -21,8 +21,9 @@ pub(super) fn apply_update(
             this.settings.presets = catalog.presets;
             this.sync_setup(window, cx);
         }
-        Update::ClientPlugins(paths) => {
-            this.local.plugins = paths;
+        Update::ClientPlugins(preferences, rows) => {
+            this.local.desktop_plugins = preferences;
+            this.local.plugin_rows = rows;
             this.persist();
         }
         Update::Workspace(path) => {

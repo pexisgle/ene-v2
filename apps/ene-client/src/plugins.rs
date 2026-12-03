@@ -1,3 +1,6 @@
+mod catalog;
+pub(crate) use catalog::{Catalog, Change, Preferences, Row, Selection};
+
 use crate::overlay::core::avatar::Command;
 use anyhow::{Result, ensure};
 use ene_plugin::{
@@ -9,10 +12,7 @@ use ene_plugin_runtime::{
 };
 use ene_rpc::{Capability, DeviceOperation};
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -25,37 +25,37 @@ pub(crate) struct ClientPlugin {
 }
 
 impl ClientPlugin {
-    pub(crate) fn load(paths: &[PathBuf]) -> Result<Vec<Self>> {
-        let mut plugins = Vec::<Self>::new();
-        for path in paths {
-            let package = Package::load(path)?;
-            let before = plugins.len();
-            for entry in package
-                .manifest
-                .entrypoints
-                .iter()
-                .filter(|entry| entry.target == Target::Client)
-            {
-                let name = format!("body.plugin.{}.{}", package.manifest.id, entry.id);
-                let perception = entry.provides.contains(&Extension::Perception);
-                ensure!(
-                    !plugins
-                        .iter()
-                        .any(|other| other.name == name || perception && other.perception),
-                    "duplicate desktop extension or sensor"
-                );
-                plugins.push(Self {
-                    package: package.clone(),
-                    entry: entry.id.clone(),
-                    name,
-                    body: entry.provides.contains(&Extension::Character),
-                    perception,
-                });
-            }
-            ensure!(plugins.len() > before, "package has no desktop entrypoints");
+    async fn entries(package: &Package, cancel: &CancellationToken) -> Result<Vec<Self>> {
+        let mut plugins = Vec::new();
+        for entry in package
+            .manifest
+            .entrypoints
+            .iter()
+            .filter(|entry| entry.target == Target::Client)
+        {
+            Instance::load_for_target(package.clone(), entry.id.clone(), Target::Client, cancel)
+                .await?;
+            plugins.push(Self {
+                package: package.clone(),
+                entry: entry.id.clone(),
+                name: format!("body.plugin.{}.{}", package.manifest.id, entry.id),
+                body: entry.provides.contains(&Extension::Character),
+                perception: entry.provides.contains(&Extension::Perception),
+            });
         }
-        ensure!(plugins.len() <= 16, "too many desktop extensions");
+        ensure!(!plugins.is_empty(), "package has no desktop entrypoints");
         Ok(plugins)
+    }
+
+    fn can_add(current: &[Self], added: &[Self]) -> bool {
+        current.len() + added.len() <= 16
+            && current
+                .iter()
+                .chain(added)
+                .filter(|p| p.perception)
+                .take(2)
+                .count()
+                <= 1
     }
 
     pub(crate) fn capability(&self) -> Option<Capability> {
@@ -206,8 +206,14 @@ mod tests {
     async fn sandboxed_desktop_plugin_interprets_an_observation_and_renders_an_effect() -> Result<()>
     {
         let path = std::env::var_os("ENE_TEST_DESKTOP_PLUGIN").expect("reference plugin path");
-        let plugins = ClientPlugin::load(&[PathBuf::from(path)])?;
+        let data = tempfile::tempdir()?;
+        let roots = ene_plugin_runtime::PluginRoots::for_data(data.path())?;
+        let mut catalog = Catalog::new(roots, Preferences::default());
         let cancel = CancellationToken::new();
+        let plugins = catalog
+            .change(Change::Install(path.into()), &cancel)
+            .await?
+            .plugins;
         let plugin = &plugins[0];
         let (fact, interpretation) = plugin
             .observe("test-editor", "private buffer", None, &cancel)
