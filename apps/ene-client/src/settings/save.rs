@@ -151,6 +151,15 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.args = drafts.lines(ARGS);
     connection.plugin_id = drafts.text(PLUGIN_ID);
     connection.entrypoint = drafts.text(ENTRYPOINT);
+    if settings.provider == w::ProviderKind::Plugin && connection.plugin_id.is_empty() {
+        // A name and URL with no service picked describe an OpenAI-compatible
+        // server, as the service picker's hint invites.
+        if connection.endpoint.is_empty() {
+            return Err("サービスを選ぶか、接続先の URL を入力してください。");
+        }
+        connection.plugin_id = "openai-compatible".into();
+        connection.entrypoint = "models".into();
+    }
     connection.credential_env = Some(drafts.text(CREDENTIAL_ENV)).filter(|name| !name.is_empty());
     connection.adapter = drafts.text(ADAPTER);
     connection.options_json = options_json(drafts);
