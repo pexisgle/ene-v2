@@ -193,7 +193,7 @@ impl Workspace {
         )?
         .read_only(read_only);
         let authorization = host.authorize(operation, action.clone()).await?;
-        crate::plugins::observe_tool(host, operation, &tool, None).await;
+        crate::plugins::before_tool(host, operation, &tool).await?;
         let result = async {
             host.verify_authorization(operation.clone(), action, authorization)
                 .await?;
@@ -214,7 +214,7 @@ impl Workspace {
             .await
         }
         .await;
-        crate::plugins::observe_tool(host, operation, &tool, Some(result.is_err())).await;
+        crate::plugins::observe_tool(host, operation, &tool, result.is_err()).await;
         result
     }
 }

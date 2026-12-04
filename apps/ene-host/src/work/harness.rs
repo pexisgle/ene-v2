@@ -1,12 +1,8 @@
-﻿use crate::{
+use crate::{
     actor::Host,
     approval::Operation,
-    error::{conflict, denied, missing},
+    error::{conflict, denied},
     model::truncate,
-    plugins::runtime::{
-        Package,
-        instance::{DenyServices, Instance},
-    },
     store,
 };
 use agent_client_protocol::{
@@ -16,8 +12,7 @@ use agent_client_protocol::{
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::policy::Action;
-use ene_plugin::{Event, Extension, HarnessEvent, HarnessInput};
-use ene_rpc::{Connection, Plugin};
+use ene_rpc::Connection;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::{
@@ -25,7 +20,6 @@ use std::{
     path::PathBuf,
     sync::{Arc, LazyLock},
 };
-use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -49,61 +43,43 @@ impl Drop for Slot {
     }
 }
 
-pub(crate) async fn try_run(
+/// Runs the work instruction on the connection's ACP agent and returns its report.
+pub(crate) async fn run(
     host: &Host,
     operation: &Operation,
     connection: &Connection,
     history: &str,
     session_id: &str,
-) -> Result<Option<String>> {
-    let plugin_id = connection.plugin_id.clone();
-    let (plugin, db, cwd) = host
-        .call(move |actor| {
-            Box::pin(async move {
-                let mut db = actor.db.acquire().await?;
-                let plugin = store::get::<Plugin>(&mut db, "plugin", &plugin_id)
-                    .await?
-                    .filter(|plugin| plugin.enabled)
-                    .ok_or_else(|| missing("harness plugin not enabled"))?;
-                Ok((plugin, actor.db.clone(), actor.state.join("work")))
-            })
-        })
-        .await?;
-    let package = crate::plugins::load_registered(&db, &plugin)
-        .await?
-        .context("harness package unavailable or changed")?;
-    let entry = package.entry(&connection.entrypoint)?.clone();
-    if !entry.provides.contains(&Extension::Harness) {
-        return Ok(None);
-    }
-    if entry.target == ene_plugin::Target::Client {
-        return Err(denied("harness is declared for a different target"));
-    }
-    let binding = store::fingerprint(&(&plugin.id, plugin.revision, &package.revision, &entry.id))?;
-    let _slot = Slot::acquire(binding.clone())?;
-    let session_key =
-        store::fingerprint(&(session_id, &binding, &connection.id, connection.revision))?;
+) -> Result<String> {
+    let _slot = Slot::acquire(connection.id.clone())?;
+    let session_key = store::fingerprint(&(session_id, &connection.id, connection.revision))?;
     let permission = HarnessPermission {
         host: host.clone(),
         operation: operation.clone(),
-        receiver: format!("plugin/{}/{}", plugin.id, entry.id),
+        receiver: format!("agent/{}", connection.id),
     };
     let action = permission.action(
         "harness.prompt",
         serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
     )?;
     let authorization = host.authorize(operation, action.clone()).await?;
-    let cwd = if entry.target == ene_plugin::Target::Acp && !connection.cwd.trim().is_empty() {
-        PathBuf::from(connection.cwd.trim())
+    let cwd = if connection.cwd.trim().is_empty() {
+        let work = host
+            .call(|actor| Box::pin(async { Ok(actor.state.join("work")) }))
+            .await?;
+        tokio::fs::create_dir_all(&work).await?;
+        work
     } else {
-        tokio::fs::create_dir_all(&cwd).await?;
-        cwd
+        PathBuf::from(connection.cwd.trim())
     };
     let cwd = tokio::fs::canonicalize(cwd).await?;
     let env: Vec<_> = connection
         .env
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let command: Vec<String> = std::iter::once(connection.command.clone())
+        .chain(connection.args.iter().cloned())
         .collect();
     let prompt = if history.is_empty() {
         operation.brief.clone()
@@ -114,21 +90,20 @@ pub(crate) async fn try_run(
         )
     };
     let run = async {
-        // Verify the approval and that neither the connection nor the plugin
-        // was disabled or changed since, in one actor turn so nothing can
-        // change between the two checks.
-        let (scope, expected, plugin_id) =
-            (operation.clone(), connection.clone(), plugin.id.clone());
+        // Verify the approval and that the connection was not disabled or
+        // changed since, in one actor turn so nothing can change in between.
+        let (scope, expected) = (operation.clone(), connection.clone());
         host.call(move |actor| {
             Box::pin(async move {
                 authorization.verify(actor, &scope, &action)?;
-                check_receiver(actor, &expected, &plugin_id, plugin.revision).await
+                let current = actor.connection(&expected.id).await?;
+                if current != expected || !current.enabled {
+                    return Err(conflict("harness receiver changed"));
+                }
+                Ok(())
             })
         })
         .await?;
-        if entry.target != ene_plugin::Target::Acp {
-            return wasm(permission, package, entry.id, cwd, prompt).await;
-        }
         let saved = host
             .call({
                 let key = session_key.clone();
@@ -141,7 +116,7 @@ pub(crate) async fn try_run(
             })
             .await?;
         let (report, resumable) =
-            acp(permission, cwd, &entry.command, &env, prompt, saved.clone()).await?;
+            acp(permission, cwd, &command, &env, prompt, saved.clone()).await?;
         if saved.is_none()
             && let Some(resumable) = resumable
         {
@@ -155,30 +130,11 @@ pub(crate) async fn try_run(
         }
         Ok(report)
     };
-    let result = tokio::select! {
+    tokio::select! {
         biased;
-        () = operation.cancel.cancelled() => return Err(denied("harness cancelled")),
-        result = run => result?,
-    };
-    Ok(Some(result))
-}
-
-async fn check_receiver(
-    actor: &crate::actor::Actor,
-    expected: &Connection,
-    plugin_id: &str,
-    plugin_revision: i64,
-) -> Result<()> {
-    let connection = actor.connection(&expected.id).await?;
-    let mut db = actor.db.acquire().await?;
-    let plugin = store::get::<Plugin>(&mut db, "plugin", plugin_id).await?;
-    let unchanged = connection == *expected
-        && connection.enabled
-        && plugin.is_some_and(|plugin| plugin.enabled && plugin.revision == plugin_revision);
-    if !unchanged {
-        return Err(conflict("harness receiver changed"));
+        () = operation.cancel.cancelled() => Err(denied("harness cancelled")),
+        result = run => result,
     }
-    Ok(())
 }
 
 #[derive(Clone)]
@@ -217,17 +173,14 @@ impl HarnessPermission {
                 .to_owned();
             let action = self.action(&name, arguments_of(&call))?;
             let authorization = self.host.authorize(&self.operation, action.clone()).await?;
+            crate::plugins::before_tool(&self.host, &self.operation, &name).await?;
             Ok::<_, anyhow::Error>((name, action, authorization))
         }
         .await;
         let tool = decision
             .as_ref()
             .map_or("harness.tool", |(name, _, _)| name);
-        if decision.is_ok() {
-            crate::plugins::observe_tool(&self.host, &self.operation, tool, None).await;
-        }
-        crate::plugins::observe_tool(&self.host, &self.operation, tool, Some(decision.is_err()))
-            .await;
+        crate::plugins::observe_tool(&self.host, &self.operation, tool, decision.is_err()).await;
         let allowed = match decision {
             Ok((_, action, authorization)) => self
                 .host
@@ -324,63 +277,6 @@ async fn acp(
             ensure!(reason == StopReason::EndTurn, "ACP work did not complete");
             Ok((std::mem::take(&mut *collected.lock()).report, resume))
         })
-}
-
-async fn wasm(
-    permission: HarnessPermission,
-    package: Package,
-    entry: String,
-    cwd: PathBuf,
-    prompt: String,
-) -> Result<String> {
-    let cancel = &permission.operation.cancel;
-    let mut instance = Instance::load(package, entry, cancel).await?;
-    let mut input = HarnessInput::Start {
-        prompt: vec![ContentBlock::Text(TextContent::new(prompt))],
-        cwd: cwd.to_string_lossy().into_owned(),
-    };
-    let mut progress = Progress::default();
-    for _ in 0..16 {
-        let (sender, mut events) = mpsc::channel(32);
-        let work = instance.invoke(
-            ene_plugin::Operation::Harness { input },
-            Arc::new(DenyServices),
-            sender,
-            cancel,
-        );
-        let receive = async {
-            let mut terminal = None;
-            while let Some(event) = events.recv().await {
-                if let Event::Harness { event } = event {
-                    match event {
-                        HarnessEvent::Update { update } => progress.apply(&update),
-                        other => terminal = Some(other),
-                    }
-                }
-            }
-            terminal
-        };
-        let (result, terminal) = tokio::join!(work, receive);
-        result?;
-        match terminal {
-            Some(HarnessEvent::Stop {
-                stop_reason: StopReason::EndTurn,
-            }) => return Ok(progress.report),
-            Some(HarnessEvent::RequestPermission {
-                request_id,
-                tool_call,
-                options,
-            }) => {
-                let outcome = permission.answer(tool_call, &options).await;
-                input = HarnessInput::Respond {
-                    request_id,
-                    outcome,
-                };
-            }
-            _ => anyhow::bail!("Wasm harness ended without a successful outcome"),
-        }
-    }
-    anyhow::bail!("harness exceeded permission limit")
 }
 
 /// Streams ACP session updates into the work report and remembers the tool name

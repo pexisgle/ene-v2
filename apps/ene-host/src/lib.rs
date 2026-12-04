@@ -27,7 +27,6 @@ mod work;
 mod workspace;
 
 pub use cli::HostArgs;
-pub use plugins::runtime as plugin_runtime;
 pub use server::run;
 
 #[cfg(test)]

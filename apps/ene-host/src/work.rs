@@ -50,7 +50,6 @@ struct WorkContext {
     search: Option<w::Connection>,
     operation: Operation,
     tools: BTreeMap<String, Tool>,
-    plugin_tools: BTreeMap<String, crate::plugins::tools::PluginTool>,
 }
 
 impl Work {

@@ -1,20 +1,13 @@
-use super::{Connection, ProviderId, ProviderKind, Result, agent_platform, invalid, store};
+use super::{Connection, Result, invalid, store};
 
 pub(crate) fn receiver(connection: &Connection) -> Result<String> {
-    let effective_receiver = if connection.kind == ProviderKind::Plugin
-        && connection.plugin_id == "google-agent-platform"
-    {
-        Some(agent_platform::publisher(connection)?)
-    } else {
-        None
-    };
-    let legacy = store::fingerprint(&(
+    store::fingerprint(&(
         &connection.id,
         connection.kind,
         &connection.adapter,
         &connection.endpoint,
         &connection.plugin_id,
-        &connection.entrypoint,
+        &connection.provider,
         &connection.command,
         &connection.args,
         &connection.cwd,
@@ -22,13 +15,7 @@ pub(crate) fn receiver(connection: &Connection) -> Result<String> {
         &connection.auth_header,
         &connection.env,
         &connection.headers,
-        effective_receiver,
-    ))?;
-    if connection.provider_auth_identity.is_empty() {
-        Ok(legacy)
-    } else {
-        store::fingerprint(&(legacy, &connection.provider_auth_identity))
-    }
+    ))
 }
 
 pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
@@ -46,10 +33,4 @@ pub(crate) fn check_endpoint(endpoint: &str) -> Result<url::Url> {
         return Err(invalid("provider endpoint requires HTTPS or local HTTP"));
     }
     Ok(url)
-}
-
-pub(crate) fn native_provider(adapter: &str) -> Result<ProviderId> {
-    ProviderId::catalog(adapter)
-        .filter(|provider| provider.config("").is_some())
-        .ok_or_else(|| invalid("unknown native provider"))
 }

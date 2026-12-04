@@ -52,10 +52,7 @@ async fn set_with(
                     {
                         return Ok(None);
                     }
-                    let mut connection = actor.connection(&connection_id).await?;
-                    connection.provider_auth_identity =
-                        super::providers::authority(&mut *actor.db.acquire().await?, &connection)
-                            .await?;
+                    let connection = actor.connection(&connection_id).await?;
                     if connection.revision != key.revision {
                         return Err(conflict("provider changed"));
                     }
@@ -114,11 +111,6 @@ async fn publish(
         .is_some()
     {
         return Ok(slot);
-    }
-    if connection.provider_auth_identity
-        != super::providers::authority(&mut tx, &connection).await?
-    {
-        return Err(conflict("provider changed while saving credential"));
     }
     connection.credential_configured = slot.is_some();
     store::put_setting(&mut tx, key.revision, &mut connection).await?;

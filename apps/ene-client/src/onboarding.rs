@@ -94,7 +94,7 @@ impl Onboarding {
                         && p.kind == connection.kind
                         && p.adapter == connection.adapter
                         && p.plugin_id == connection.plugin_id
-                        && p.entrypoint == connection.entrypoint
+                        && p.provider == connection.provider
                         && p.endpoint == connection.endpoint
                 })
                 .cloned();
@@ -241,7 +241,7 @@ impl Onboarding {
                                 ),
                             )
                             .child(self.voice_step(
-                                settings.presets.iter().find(|p| p.plugin_id == "voicevox"),
+                                settings.presets.iter().find(|p| p.adapter == "voicevox"),
                                 companion.models.iter().any(|m| m.role == Role::Synthesis),
                                 &theme,
                                 cx,
@@ -742,7 +742,7 @@ fn connection_for_setup(
                 id: id.to_owned(),
                 enabled: true,
                 plugin_id: preset.plugin_id.clone(),
-                entrypoint: preset.entrypoint.clone(),
+                provider: preset.provider.clone(),
                 kind: preset.kind,
                 adapter: preset.adapter.clone(),
                 name: preset.label.clone(),
@@ -778,14 +778,14 @@ mod tests {
     #[test]
     fn setup_uses_the_saved_receiver_until_the_user_edits_its_endpoint() {
         let preset = w::ProviderPreset {
-            kind: w::ProviderKind::Plugin.into(),
+            kind: w::ProviderKind::Model.into(),
             adapter: "first".into(),
             endpoint: "https://catalog.example".into(),
             ..Default::default()
         };
         let saved = w::Connection {
             id: "saved".into(),
-            kind: w::ProviderKind::Plugin.into(),
+            kind: w::ProviderKind::Model.into(),
             endpoint: "https://saved.example/custom".into(),
             revision: 7,
             ..Default::default()

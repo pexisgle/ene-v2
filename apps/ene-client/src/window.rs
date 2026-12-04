@@ -414,7 +414,7 @@ impl Window {
                 .settings
                 .presets
                 .iter()
-                .find(|p| p.plugin_id == "voicevox")
+                .find(|p| p.adapter == "voicevox")
         {
             self.start_setup(
                 Action::SetupVoice {
@@ -572,7 +572,7 @@ impl Window {
             .data
             .connections
             .iter()
-            .filter(|connection| connection.plugin_id == "voicevox")
+            .filter(|connection| connection.adapter == "voicevox")
             .map(|connection| connection.id.clone())
             .collect();
         if ids.is_empty() {

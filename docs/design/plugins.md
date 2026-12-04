@@ -28,38 +28,67 @@
 ## ホストプラグイン
 
 ホストのデータフォルダー（既定は OS 標準のデータ領域の `ene-host/`、`--state-dir` で変更）の `plugins/<id>/plugin.json` に置きます。
-ホストは起動時と設定変更時にフォルダーを読み、有効なプラグインを登録します。有効・無効はどの端末の設定画面からでも切り替えられます。
-本体に同梱するプロバイダー（OpenAI 互換・Anthropic・Gemini・VOICEVOX）は組み込みで、プラグインとしては扱いません。
+設定画面でフォルダーを指定すると、ホストはそれを `plugins/<id>/` へ複写して導入します。フォルダーを直接置いた場合も起動時と設定の読み込み時に見つけますが、利用者が有効にするまでは無効のままです。有効・無効はどの端末の設定画面からでも切り替えられ、変更すると動いている子プロセスは止まり、次の呼び出しで起動し直します。
+
+本体に組み込んだプロバイダーはプラグインとしては扱わず、接続の `adapter` で選びます。
+
+| `adapter` | 接続先 |
+| --- | --- |
+| `openai` | OpenAI と OpenAI 互換のサーバー（Ollama・vLLM など） |
+| `openrouter`・`anthropic`・`gemini` | 各社の API |
+| `sakura` | さくらの AI Engine（読み上げは VOICEVOX 互換の `/tts/v1`） |
+| `voicevox` | VOICEVOX エンジン |
+| `raw` | 16 kHz WAV を POST して文字列を受け取る音声認識サーバー（`options` の `path`、既定は `/asr`） |
+| `plugin` | プラグインの子プロセス（接続の `plugin_id` と `provider` で指定） |
 
 ```jsonc
 {
-  "id": "acme",
+  "id": "acme",                // 英小文字・数字・ハイフン。フォルダー名と同じ
   "name": "Acme",
   "version": "1.0.0",
+  "description": "Acme の音声と調査エージェント",
   "providers": [
-    // 宣言だけ：既知の API 形式（openai / anthropic / gemini / ollama / voicevox）
-    { "id": "acme-llm", "kind": "llm", "api": "openai",
-      "endpoint": "https://api.acme.ai/v1",
-      "auth": { "header": "Authorization", "prefix": "Bearer " } },
+    // 宣言だけ：既知の API 形式（openai / anthropic / gemini / voicevox）
+    { "id": "acme-llm", "name": "Acme", "kinds": ["llm", "embedding"], "api": "openai",
+      "endpoint": "https://api.acme.ai/v1", "signup_url": "https://acme.ai/keys" },
     // 独自 API は子プロセスで実装する
-    { "id": "acme-tts", "kind": "tts", "command": ["./acme-tts"] }
+    { "id": "acme-tts", "name": "Acme 音声", "kinds": ["tts"], "command": ["./acme-tts"] }
   ],
-  "mcp_servers": { "acme": { "command": ["./acme-mcp"] } },
+  "mcp_servers": { "acme": { "command": ["./acme-mcp"], "env": { "ACME_MODE": "fast" } } },
   "agents": [{ "id": "acme-agent", "name": "Acme 調査", "command": ["./agent"] }],
   "hooks": { "perception": [["./mask"]], "before_speech": [["./tune"]], "after_tool": [["./log"]] }
 }
 ```
 
-`command` は配列で、先頭がプラグインフォルダーからの相対パスか PATH 上のコマンドです。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
-子プロセスとは標準入出力の改行区切り JSON-RPC 2.0 で通信します（MCP の stdio と同じ形）。API キーはホストが OS キーチェーンなどで保管し、`initialize` でプラグインへ渡します。
-子プロセスはホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
+`kinds` は `llm`・`embedding`・`tts`・`stt` から選びます。各プロバイダーは `api` か `command` のどちらか一方を持ちます。
+`command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か PATH 上のコマンドです。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
+子プロセスはプラグインフォルダーで起動し、ホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
+
+`mcp_servers` は有効な間、ホストの作業に stdio の MCP サーバーとして加わります。`agents` は設定画面のプリセットに並び、選ぶとその ACP エージェントを動かす接続（種類 `AGENT`）になります。
 
 | 種類 | 追加できるもの | 仕組み |
 | --- | --- | --- |
-| プロバイダー | LLM・埋め込み・読み上げ・音声認識の接続先 | 既知の API 形式は宣言だけ。独自 API は子プロセスが `models/list`・`generate`（差分は `generate/delta` 通知）・`synthesize`・`transcribe`・`embed` を実装する |
+| プロバイダー | LLM・埋め込み・読み上げ・音声認識の接続先 | 既知の API 形式は宣言だけ。独自 API は子プロセス（下記） |
 | ツール | 「手」が使う道具 | 同梱した MCP サーバー。既存の MCP サーバーもそのまま使える |
 | ハーネス | 「手」の進め方そのもの | ACP の上位互換（下記） |
 | フック | 処理の途中での加工・観察・反応 | イベントの JSON を標準入力で受け取り、判断の JSON を標準出力に返すコマンド |
+
+### プロバイダーの子プロセス
+
+標準入出力の改行区切り JSON-RPC 2.0 で通信します（MCP の stdio と同じ形）。子プロセスは (プラグイン, プロバイダー) ごとに一つ起動し、複数の接続で使い回します。
+そのため各リクエストの `params` には `provider` と `connection: {endpoint, credential, options}` が入ります。API キーはホストが保管し、呼び出しのたびにこの形で渡します。
+取り消しやタイムアウト（180 秒）ではホストが `$/cancelRequest` を送ります。子プロセスからホストへのリクエストには `-32601` を返します。
+
+| メソッド | `params`（共通部分を除く） | 結果 |
+| --- | --- | --- |
+| `models/list` | なし | `{models: [{id}]}` |
+| `generate` | `model`、`messages`、`tools`、`max_tokens` | `{text, tool_calls: [{id, name, arguments}], stop, usage: {input_tokens, output_tokens}}` |
+| `synthesize` | `model`、`voice`、`text`、`speed`、`pitch`、`style` | `{audio}`（base64 の WAV） |
+| `transcribe` | `model`、`audio`（base64 の 16 kHz WAV）、`language` | `{text}` |
+| `embed` | `model`、`inputs`、`dimensions` | `{vectors}` |
+
+`messages` はよくあるチャット形式です。`role` は `system`・`user`・`assistant`・`tool` で、`user` の `content` は `{type: "text", text}` と `{type: "image", media_type, data}` の配列、`assistant` は `content` と `tool_calls`、`tool` は `tool_call_id`・`name`・`is_error`・`content` を持ちます。
+生成の途中経過は `generate/delta` 通知 `{request, text}` で送ります。`request` は元のリクエストの `id` です。`stop` が `"length"` なら長さ切れとして扱います。
 
 ### ハーネス：ACP ＋ `_ene/*` 拡張
 
@@ -68,8 +97,10 @@
 - ホスト → ハーネス：`initialize`、`session/new`、`session/prompt`、`session/cancel`
 - ハーネス → ホスト：`session/update`（進捗・本文・ツール呼び出しの報告）、`session/request_permission`（ene の承認につながる）
 
-`session/new` では、ホストの組み込み作業ツール・MCP プラグイン・`端末能力` を一つの MCP サーバーとしてハーネスへ渡します。ハーネスからのツール呼び出しは、すべて ene の承認を通ります。
+ハーネスは接続（種類 `AGENT`）として登録し、作業の依頼ごとに起動します。作業フォルダーは接続の `cwd`、空ならホストの `work/` です。対応していれば `session/load` で前回のセッションを続けます。
 
+次の二つは設計のみで、まだ実装していません。
+`session/new` では、ホストの組み込み作業ツール・MCP プラグイン・`端末能力` を一つの MCP サーバーとしてハーネスへ渡します。ハーネスからのツール呼び出しは、すべて ene の承認を通ります。
 自作のハーネスは、ACP が認める拡張メソッドの形でホストの機能も使えます。ハーネスは `initialize` で `_meta.ene` を宣言した場合にだけこれらを呼べます。
 
 | メソッド | 内容 |
@@ -85,13 +116,14 @@
 
 | イベント | 受け取るもの | 返せるもの |
 | --- | --- | --- |
-| `perception` | 端末からの観測と解釈 | 観測・解釈の一部を消す（個人情報の除去） |
-| `before_speech` | 発話の本文とコンパニオン | 話す速さの調整 |
-| `before_tool` | ツール名と引数 | 拒否（理由付き）。引数の書き換えはできない |
-| `after_tool` | ツール名・成否 | なし（観察のみ） |
-| `activated`・`conversation_finished` | コンパニオンと会話の要約 | キャラクターの動作（発話・表情・モーション） |
+| `perception` | `observation`・`interpretation` | 置き換えた `observation`・`interpretation`（個人情報の除去）。`observation` を空にするとその知覚を捨てる |
+| `before_speech` | `companion_id` | `{"speed": 1.2}`（0.5〜2 に丸める） |
+| `before_tool` | `companion_id`・`tool` | `{"deny": "理由"}` で拒否。引数の書き換えはできない |
+| `after_tool` | `companion_id`・`tool`・`failed` | なし（観察のみ） |
+| `activated`・`conversation_finished` | `companion_id`、終了時は最後の発話 `text` | `{"say": "本文"}` でキャラクターに話させる |
 
-フックの失敗やタイムアウト（既定 5 秒）は無視して処理を続けます。会話ログや記憶の本文はフックから変更できません。
+入力には常に `event` が入ります。複数のフックは導入順に動き、同じ項目は後の答えが優先します。
+フックの失敗・タイムアウト（5 秒）・空の答えは無視して処理を続けます。会話ログや記憶の本文はフックから変更できません。
 
 ## クライアントプラグイン
 

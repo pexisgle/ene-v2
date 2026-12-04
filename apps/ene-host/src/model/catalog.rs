@@ -70,8 +70,7 @@ fn vendor(connection: &Connection) -> Option<&'static str> {
     match (connection.adapter.as_str(), host.host_str()?) {
         ("openrouter", "openrouter.ai") => Some("openrouter"),
         ("anthropic", "api.anthropic.com") => Some("anthropic"),
-        ("gcp.gemini", "generativelanguage.googleapis.com") => Some("google"),
-        ("google-agent-platform", "aiplatform.googleapis.com") => Some("google"),
+        ("gemini", "generativelanguage.googleapis.com") => Some("google"),
         (_, "api.openai.com") => Some("openai"),
         (_, "api.ai.sakura.ad.jp") => Some("sakura"),
         _ => None,

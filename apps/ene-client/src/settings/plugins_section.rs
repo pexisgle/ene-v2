@@ -130,13 +130,13 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                                     .child(plugin.capabilities.join(" / ")),
                             )
                         })
-                        .when(!plugin.destinations.is_empty(), |this| {
+                        .when(!plugin.description.is_empty(), |this| {
                             this.child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.ink_muted)
                                     .truncate()
-                                    .child(plugin.destinations.join(" / ")),
+                                    .child(plugin.description.clone()),
                             )
                         }),
                 )

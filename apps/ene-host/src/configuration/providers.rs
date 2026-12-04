@@ -1,39 +1,8 @@
-//! Provider authority and credential retention for connections.
-use crate::{error::invalid, model::receiver, store};
+//! Credential retention for connections.
+use crate::{model::receiver, store};
 use anyhow::Result;
-use ene_rpc::{Connection, Plugin, ProviderKind};
+use ene_rpc::Connection;
 use sqlx::SqliteConnection;
-
-pub(crate) async fn authority(
-    db: &mut SqliteConnection,
-    connection: &Connection,
-) -> Result<String> {
-    if connection.kind != ProviderKind::Plugin {
-        return Ok(String::new());
-    }
-    let plugin: Plugin = store::get(db, "plugin", &connection.plugin_id)
-        .await?
-        .ok_or_else(|| invalid("provider package is not installed"))?;
-    // Non-provider entrypoints (e.g. ACP harnesses) have their own grants.
-    Ok(plugin
-        .provider_auth_identities
-        .get(&connection.entrypoint)
-        .cloned()
-        .unwrap_or_default())
-}
-
-/// A provider change retires pending model lists, probes and jobs for these connections.
-pub(crate) async fn invalidate_connections(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    plugin_id: &str,
-) -> Result<()> {
-    for mut connection in store::list::<Connection>(tx, "connection").await? {
-        if connection.kind == ProviderKind::Plugin && connection.plugin_id == plugin_id {
-            store::put_setting(tx, connection.revision, &mut connection).await?;
-        }
-    }
-    Ok(())
-}
 
 /// Keeps the stored credential when the receiver is unchanged or only the URL
 /// moved, so editing an endpoint doesn't make the user enter the key again; any
@@ -85,7 +54,7 @@ async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
                     Connection {
                         id: "mcp".into(),
                         name: "mcp".into(),
-                        kind: ProviderKind::McpHttp.into(),
+                        kind: ene_rpc::ProviderKind::McpHttp.into(),
                         endpoint: "https://one.example/mcp".into(),
                         ..Default::default()
                     },

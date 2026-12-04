@@ -14,7 +14,7 @@ pub(super) fn row(
     let editing = settings.editing(Form::Provider, &id);
     let keying = settings.editing(Form::Credential, &id);
     // A speech connection's model list is a speaker list.
-    let voice = connection.plugin_id == "voicevox";
+    let voice = connection.adapter == "voicevox";
     let description = row_description(connection);
     let open = settings.expanded_connection.as_deref() == Some(id.as_str());
     let target = id.clone();
@@ -132,7 +132,7 @@ pub(super) fn row(
 
 fn row_description(connection: &w::Connection) -> String {
     match connection.kind.as_known() {
-        Some(w::ProviderKind::McpStdio) => {
+        Some(w::ProviderKind::McpStdio | w::ProviderKind::Agent) => {
             if connection.args.is_empty() {
                 connection.command.clone()
             } else {
@@ -145,9 +145,8 @@ fn row_description(connection: &w::Connection) -> String {
 
 fn row_actions(connection: &w::Connection, editing: bool, cx: &Context<Window>) -> AnyElement {
     let id = connection.id.clone();
-    let voice = connection.plugin_id == "voicevox";
-    let offers_models =
-        !is_mcp(connection.kind.as_known()) && connection.kind != w::ProviderKind::Search;
+    let voice = connection.adapter == "voicevox";
+    let offers_models = connection.kind == w::ProviderKind::Model;
     let mut commands = vec![edit_cell(connection, editing, cx)];
     if offers_models {
         commands.push(models_cell(&id, voice, cx));
@@ -320,10 +319,8 @@ fn edit_cell(
                 .kind
                 .as_known()
                 .filter(|kind| *kind != w::ProviderKind::Unspecified)
-                .unwrap_or(w::ProviderKind::Plugin)
+                .unwrap_or(w::ProviderKind::Model)
                 .into();
-            settings.schema_raw = schema_options::is_agent_platform(&draft.adapter)
-                && schema_options::Options::parse(&draft.options_json).is_none();
             settings.open(Form::Provider, id.clone(), specs, gpui, cx);
             cx.notify();
         },

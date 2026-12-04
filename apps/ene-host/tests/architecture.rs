@@ -12,11 +12,6 @@ const RULES: &[(&str, &str, &str)] = &[
         "core cannot depend on the wire protocol or an app",
     ),
     (
-        "apps/ene-host/src/plugins/runtime",
-        r"\b(?:crate|super)::model\b",
-        "plugin services cannot depend on model adapters",
-    ),
-    (
         "apps/ene-host/src/server",
         r"\bArc\s*<\s*(?:tokio::sync::|std::sync::)?(?:Mutex|RwLock)\b|\b(?:static\s+mut|OnceLock|LazyLock)\b",
         "RPC must use the actor handle for mutable state",

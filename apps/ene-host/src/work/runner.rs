@@ -10,18 +10,17 @@ pub(super) async fn run_work(
     session_id: &str,
 ) -> Result<String> {
     let (selection, connection) = binding?;
-    if connection.kind == w::ProviderKind::Plugin
-        && let Some(report) =
-            crate::work::harness::try_run(host, operation, &connection, history, session_id).await?
-    {
-        return Ok(report);
+    if connection.kind == w::ProviderKind::Agent {
+        return crate::work::harness::run(host, operation, &connection, history, session_id).await;
     }
     let model = models.model(selection, connection).await?;
     let connections = host
         .call(|actor| {
             Box::pin(async {
                 let mut db = actor.db.acquire().await?;
-                store::list::<w::Connection>(&mut db, "connection").await
+                let mut connections = store::list::<w::Connection>(&mut db, "connection").await?;
+                connections.extend(crate::plugins::mcp_connections(&actor.db, &actor.state).await?);
+                Ok(connections)
             })
         })
         .await?;
@@ -61,21 +60,10 @@ pub(super) async fn run_work(
         json!({"type":"object","properties":{"action":{"enum":["list","get","save"]},"name":{"type":"string"},"overview":{"type":"string"},"instructions":{"type":"string"}},"required":["action"]}),
     ));
     definitions.extend(mind_tools()?);
-    let mut plugin_tools = BTreeMap::new();
-    for tool in crate::plugins::tools::list_tools(host, &operation.cancel)
-        .await?
-        .into_iter()
-        .take(48)
-    {
-        let alias = format!("plugin_{}", plugin_tools.len() + 1);
-        definitions.push(tool.definition(&alias)?);
-        plugin_tools.insert(alias, tool);
-    }
     let context = WorkContext {
         search,
         operation: operation.clone(),
         tools,
-        plugin_tools,
         image_input: model.metadata.image_input,
     };
     let shared = Arc::new(context);
@@ -290,11 +278,6 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
                 .invoke(&host, &context.operation, name, args)
                 .await
         }
-        name if context.plugin_tools.contains_key(name) => {
-            context.plugin_tools[name]
-                .call(&host, &context.operation, args)
-                .await
-        }
         _ => {
             let tool = context
                 .tools
@@ -331,7 +314,7 @@ async fn call_external(
         Box::pin(async move { check_mcp_receiver(actor, &expected, &name).await })
     })
     .await?;
-    crate::plugins::observe_tool(host, operation, &tool.spec.name, None).await;
+    crate::plugins::before_tool(host, operation, &tool.spec.name).await?;
     let authorization = host.authorize(operation, action.clone()).await?;
     let expected = tool.peer.connection.clone();
     let name = tool.spec.name.clone();
@@ -359,7 +342,7 @@ async fn call_external(
         host,
         operation,
         &tool.spec.name,
-        Some(result.is_error == Some(true)),
+        result.is_error == Some(true),
     )
     .await;
     ensure!(result.is_error != Some(true), "external operation failed");
@@ -367,7 +350,15 @@ async fn call_external(
 }
 
 async fn check_mcp_receiver(actor: &Actor, expected: &w::Connection, name: &str) -> Result<()> {
-    let connection = actor.connection(&expected.id).await?;
+    let connection = if expected.id.starts_with("plugin.") {
+        crate::plugins::mcp_connections(&actor.db, &actor.state)
+            .await?
+            .into_iter()
+            .find(|connection| connection.id == expected.id)
+            .ok_or_else(|| conflict("tool receiver changed"))?
+    } else {
+        actor.connection(&expected.id).await?
+    };
     if connection != *expected || !connection.enabled || !crate::mcp::permits(&connection, name) {
         return Err(conflict("tool receiver changed"));
     }

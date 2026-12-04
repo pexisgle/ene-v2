@@ -3,7 +3,6 @@
 use super::{TRANSCRIPTION_RATE, options::Options};
 use crate::model::Model;
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ene_rpc::pcm::{encode_wav, resample_pcm16_mono};
 use rig_core::transcription::TranscriptionRequestBuilder;
 use std::time::Duration;
@@ -29,37 +28,12 @@ pub(crate) async fn transcribe(
     let options = Options::parse(&model.connection)?;
     let language = options.language();
     if let Some(plugin) = model.plugin() {
-        let pcm_base64 = tokio::task::spawn_blocking(move || STANDARD.encode(&pcm))
-            .await
-            .context("audio encoding task failed")?;
-        let (reply, events, _) = plugin
-            .invoke(
-                ene_plugin::Operation::Transcribe {
-                    request: ene_plugin::TranscriptionRequest {
-                        endpoint: plugin.endpoint().to_owned(),
-                        options: plugin.options.clone(),
-                        model: model.selection.model.clone(),
-                        pcm_base64,
-                        sample_rate: TRANSCRIPTION_RATE,
-                        language,
-                    },
-                },
-                cancel,
-            )
-            .await?;
-        if let Some(text) = events.into_iter().find_map(|event| match event {
-            ene_plugin::Event::Transcription {
-                text,
-                is_final: true,
-            } => Some(text),
-            _ => None,
-        }) {
-            return Ok(text);
-        }
-        let reply: ene_plugin::TranscriptionResult = serde_json::from_value(reply)?;
-        return Ok(reply.text);
+        let wav = encode_wav_16k(pcm).await?;
+        return plugin
+            .transcribe(&model.selection.model, wav, language, cancel)
+            .await;
     }
-    if model.raw_transcription {
+    if model.connection.adapter == "raw" {
         return raw_stt(model, &pcm, &options, cancel).await;
     }
     let mut request = TranscriptionRequestBuilder::new(encode_wav_16k(pcm).await?)

@@ -62,14 +62,9 @@ impl Space {
             "dimensions": dimensions,
             "preprocessing": PREP,
         });
-        if let Some(space) = &model.embedding_space {
-            canonical["plugin"] = serde_json::json!(space);
-        } else if let Some(plugin) = model.plugin() {
-            canonical["plugin"] = serde_json::json!([
-                model.connection.plugin_id,
-                model.connection.entrypoint,
-                plugin.package_revision()
-            ]);
+        if model.plugin().is_some() {
+            canonical["plugin"] =
+                serde_json::json!([model.connection.plugin_id, model.connection.provider]);
         }
         Ok(Self {
             id: store::fingerprint(&canonical)?,
@@ -407,17 +402,15 @@ mod tests {
         dimensions: u32,
     ) -> Result<Model> {
         let models = Models::new(db.clone(), state.to_owned())?;
-        let connection = crate::model::plugin_tests::compatible_fixture(
-            db,
-            state,
-            Connection {
-                id: "embedding".into(),
-                name: "fixture".into(),
-                endpoint: endpoint.into(),
-                ..Default::default()
-            },
-        )
-        .await?;
+        let connection = Connection {
+            id: "embedding".into(),
+            name: "fixture".into(),
+            endpoint: endpoint.into(),
+            kind: ene_rpc::ProviderKind::Model.into(),
+            adapter: "openai".into(),
+            enabled: true,
+            ..Default::default()
+        };
         let selection = ModelSelection {
             role: Role::Embedding.into(),
             connection_id: connection.id.clone(),

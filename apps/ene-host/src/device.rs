@@ -421,7 +421,7 @@ impl Host {
     ) -> Result<w::DeviceResult> {
         let authorization = self.authorize(operation, action.clone()).await?;
         let tool = action.operation().to_owned();
-        crate::plugins::observe_tool(self, operation, &tool, None).await;
+        crate::plugins::before_tool(self, operation, &tool).await?;
         let result = async {
             let operation = Operation {
                 brief: String::new(),
@@ -447,17 +447,10 @@ impl Host {
             Ok::<w::DeviceResult, anyhow::Error>(result)
         }
         .await;
-        crate::plugins::observe_tool(
-            self,
-            operation,
-            &tool,
-            Some(
-                result
-                    .as_ref()
-                    .map_or(true, |reply| reply.outcome != w::Outcome::Completed),
-            ),
-        )
-        .await;
+        let failed = result
+            .as_ref()
+            .map_or(true, |reply| reply.outcome != w::Outcome::Completed);
+        crate::plugins::observe_tool(self, operation, &tool, failed).await;
         result
     }
 }

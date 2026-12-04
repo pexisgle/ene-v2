@@ -19,8 +19,6 @@ connectrpc = { workspace = true, features = ["axum"] }
 croner.workspace = true
 directories = "6"
 ene-core.workspace = true
-ene-plugin.workspace = true
-ene-plugin-runtime.workspace = true
 ene-rpc.workspace = true
 ene-workspace.workspace = true
 futures-util.workspace = true
@@ -42,12 +40,11 @@ rig-reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-semver = "1"
 sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
 subtle = "2"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util", "process", "fs"] }
-tokio-util = { workspace = true, features = ["compat"] }
+tokio-util = { workspace = true, features = ["codec", "compat"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url.workspace = true
@@ -65,11 +62,6 @@ rustix = { version = "1", default-features = false, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
-
-[build-dependencies]
-serde.workspace = true
-serde_json.workspace = true
-tempfile.workspace = true
 
 [dev-dependencies]
 ignore = "0.4"

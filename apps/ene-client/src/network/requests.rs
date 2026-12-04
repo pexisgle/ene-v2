@@ -107,14 +107,8 @@ fn explain(saving: Saving, message: &str) -> &str {
         ) => {
             "URL を確認してください。HTTPS またはローカルの HTTP を指定し、クエリや # 以降は除いてください。"
         }
-        (Saving::Connection, "unknown native provider") => {
-            "専用 API のアダプターが見つかりません。サービスを選び直すか、詳細設定を確認してください。"
-        }
-        (
-            Saving::Connection,
-            "connection endpoint is outside the plugin's declared destinations",
-        ) => {
-            "このサービスはこの URL に接続できません。URL を確認するか、「OpenAI 互換」を選んでください。"
+        (Saving::Connection, "a plugin provider needs its plugin and provider id") => {
+            "プラグインのプロバイダーには、プラグイン ID とプロバイダー ID が必要です。"
         }
         (Saving::Connection, "unsupported provider configuration") => {
             "接続方式に必要な項目を入力してください。"

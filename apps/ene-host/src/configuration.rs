@@ -40,7 +40,7 @@ impl Actor {
             last_checks,
             policy: Some(policy).into(),
             rules,
-            plugins: store::list(&mut db, "plugin").await?,
+            plugins: crate::plugins::sync(&self.db, &self.state).await?,
             ..Default::default()
         })
     }
@@ -152,11 +152,10 @@ impl Actor {
             return Ok(saved);
         }
         drop(db);
-        check_kind(&self.db, &value).await?;
+        check_kind(&value)?;
         let mut db = self.db.acquire().await?;
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
         crate::mcp::validate_fields(&value)?;
-        value.provider_auth_identity = providers::authority(&mut db, &value).await?;
         let rebind = providers::retain_credential(&mut db, &mut value).await?;
         if !value.options_json.is_empty()
             && !serde_json::from_str::<serde_json::Value>(&value.options_json)
@@ -248,9 +247,6 @@ impl Actor {
         }
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id, key.revision).await?;
-        if kind == "plugin" {
-            providers::invalidate_connections(&mut tx, &request.id).await?;
-        }
         if kind == "companion" {
             sqlx::query("DELETE FROM schedules WHERE companion_id=?")
                 .bind(&request.id)
@@ -299,23 +295,32 @@ pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
 /// Checks the fields a connection's kind needs, including that a plugin
 /// connection's endpoint is one its package may reach, so a wrong URL is
 /// reported when it is saved rather than on first use.
-async fn check_kind(db: &sqlx::SqlitePool, value: &w::Connection) -> Result<()> {
+fn check_kind(value: &w::Connection) -> Result<()> {
     match value.kind.as_known() {
         Some(w::ProviderKind::McpHttp) => check_endpoint(&value.endpoint).map(drop),
         Some(w::ProviderKind::Search) => {
             crate::web_search::Adapter::parse(&value.adapter)?;
             check_endpoint(&value.endpoint).map(drop)
         }
-        Some(w::ProviderKind::Plugin)
-            if !value.plugin_id.is_empty() && !value.entrypoint.is_empty() =>
-        {
+        Some(w::ProviderKind::Model) if value.adapter == "plugin" => {
+            if value.plugin_id.is_empty() || value.provider.is_empty() {
+                return Err(invalid(
+                    "a plugin provider needs its plugin and provider id",
+                ));
+            }
             if value.endpoint.is_empty() {
                 return Ok(());
             }
-            check_endpoint(&value.endpoint)?;
-            crate::plugins::catalog::check_destination(db, value).await
+            check_endpoint(&value.endpoint).map(drop)
         }
-        Some(w::ProviderKind::McpStdio) if !value.command.trim().is_empty() => Ok(()),
+        Some(w::ProviderKind::Model) if crate::model::presets::is_adapter(&value.adapter) => {
+            check_endpoint(&value.endpoint).map(drop)
+        }
+        Some(w::ProviderKind::McpStdio | w::ProviderKind::Agent)
+            if !value.command.trim().is_empty() =>
+        {
+            Ok(())
+        }
         _ => Err(invalid("unsupported provider configuration")),
     }
 }

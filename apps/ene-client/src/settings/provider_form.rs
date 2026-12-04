@@ -12,7 +12,7 @@ pub(super) const ENDPOINT: usize = 1;
 pub(super) const COMMAND: usize = 2;
 pub(super) const ARGS: usize = 3;
 pub(super) const PLUGIN_ID: usize = 4;
-pub(super) const ENTRYPOINT: usize = 5;
+pub(super) const PROVIDER: usize = 5;
 pub(super) const CREDENTIAL_ENV: usize = 6;
 pub(super) const TOOLS: usize = 7;
 pub(super) const ADAPTER: usize = 8;
@@ -22,9 +22,6 @@ pub(super) const ENV: usize = 11;
 pub(super) const SECRET_ENV: usize = 12;
 pub(super) const AUTH_HEADER: usize = 13;
 pub(super) const HEADERS: usize = 14;
-/// The two explicit Google Agent Platform inputs.
-pub(super) const SCHEMA_PROJECT: usize = 15;
-pub(super) const SCHEMA_LOCATION: usize = 16;
 
 /// The two MCP transports; model and search connections have one kind each.
 const MCP_KINDS: [(w::ProviderKind, &str); 2] = [
@@ -46,13 +43,13 @@ pub(super) fn specs(connection: &w::Connection) -> Vec<FieldSpec> {
         .map(|(key, value)| format!("{key}: {value}"))
         .collect();
     headers.sort();
-    let mut specs = vec![
+    vec![
         FieldSpec::line("名前", connection.name.clone()),
         FieldSpec::line("URL", connection.endpoint.clone()),
         FieldSpec::line("コマンド", connection.command.clone()),
         FieldSpec::multi("引数（1行に1つ）", connection.args.join("\n"), 3),
         FieldSpec::line("プラグイン ID", connection.plugin_id.clone()),
-        FieldSpec::line("エントリーポイント", connection.entrypoint.clone()),
+        FieldSpec::line("プロバイダー ID", connection.provider.clone()),
         FieldSpec::line(
             "認証用環境変数",
             connection.credential_env.clone().unwrap_or_default(),
@@ -74,9 +71,7 @@ pub(super) fn specs(connection: &w::Connection) -> Vec<FieldSpec> {
             connection.auth_header.clone(),
         ),
         FieldSpec::multi(HEADERS_PLACEHOLDER, headers.join("\n"), 3),
-    ];
-    specs.extend(schema_options::specs(&connection.options_json));
-    specs
+    ]
 }
 
 /// The adapter the open form currently names.
@@ -104,9 +99,9 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .connection
         .kind
         .as_known()
-        .unwrap_or(w::ProviderKind::Plugin);
-    let stdio = kind == w::ProviderKind::McpStdio;
-    let google = schema_options::is_agent_platform(&adapter(settings, cx));
+        .unwrap_or(w::ProviderKind::Model);
+    // MCP stdio servers and ACP agents are both commands the host runs.
+    let stdio = matches!(kind, w::ProviderKind::McpStdio | w::ProviderKind::Agent);
     let fields = |indices: &[usize]| {
         indices
             .iter()
@@ -115,26 +110,25 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     };
     let extra: &[usize] = match kind {
         w::ProviderKind::McpStdio => &[CWD, ENV, SECRET_ENV],
+        w::ProviderKind::Agent => &[CWD, ENV],
         w::ProviderKind::McpHttp => &[CREDENTIAL_ENV, AUTH_HEADER, HEADERS],
         // The service picker fills in the package; its IDs are for hand edits.
-        w::ProviderKind::Plugin => &[PLUGIN_ID, ENTRYPOINT, CREDENTIAL_ENV],
+        w::ProviderKind::Model => &[PLUGIN_ID, PROVIDER, CREDENTIAL_ENV],
         _ => &[ADAPTER, CREDENTIAL_ENV],
     };
     div()
         .w_full()
         .v_flex()
         .gap(px(12.))
-        .when(kind == w::ProviderKind::Plugin, |body| {
-            body.child(preset_picker(settings, &theme, cx))
-        })
+        .when(
+            matches!(kind, w::ProviderKind::Model | w::ProviderKind::Agent),
+            |body| body.child(preset_picker(settings, &theme, cx)),
+        )
         .child(forms::plain_field(settings, NAME))
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
         .when(stdio, |body| body.children(fields(&[COMMAND, ARGS])))
-        .when(google, |body| {
-            body.child(schema_options::render(settings, &theme, cx))
-        })
         .when(is_mcp(Some(kind)), |body| {
             body.child(mcp_scope(settings, &theme, cx))
         })
@@ -162,9 +156,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                     })
                     .child(enabled_row(settings, &theme, cx))
                     .children(fields(extra))
-                    .when(!google, |body| {
-                        body.child(forms::plain_field(settings, OPTIONS_JSON))
-                    }),
+                    .child(forms::plain_field(settings, OPTIONS_JSON)),
             )
         })
         .child(forms::footer(settings, Form::Provider, cx))
@@ -229,12 +221,16 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
     let choices = settings
         .presets
         .iter()
-        .filter(|preset| !preset.roles.is_empty())
+        .filter(|preset| !preset.roles.is_empty() || preset.kind == w::ProviderKind::Agent)
         .map(|preset| {
-            let purpose = ROLES
-                .iter()
-                .find(|(role, _)| preset.roles.contains(&(*role).into()))
-                .map(|(_, label)| (*label).to_owned());
+            let purpose = if preset.kind == w::ProviderKind::Agent {
+                Some("作業エージェント".to_owned())
+            } else {
+                ROLES
+                    .iter()
+                    .find(|(role, _)| preset.roles.contains(&(*role).into()))
+                    .map(|(_, label)| (*label).to_owned())
+            };
             Choice {
                 value: preset.label.clone(),
                 label: preset.label.clone(),
@@ -259,24 +255,16 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
         let Some(kind) = preset.kind.as_known() else {
             return;
         };
-        let google = schema_options::is_agent_platform(&preset.adapter);
-        let keep_options = google && schema_options::is_agent_platform(&adapter(settings, cx));
         settings.connection.kind = kind.into();
         settings.set_field_value(NAME, preset.label, gpui, cx);
         settings.set_field_value(ENDPOINT, preset.endpoint, gpui, cx);
         settings.set_field_value(ADAPTER, preset.adapter, gpui, cx);
         settings.set_field_value(PLUGIN_ID, preset.plugin_id, gpui, cx);
-        settings.set_field_value(ENTRYPOINT, preset.entrypoint, gpui, cx);
-        if !keep_options {
-            settings.schema_raw = false;
-            settings.set_field_value(OPTIONS_JSON, preset.options_json.clone(), gpui, cx);
-            if google {
-                let options =
-                    schema_options::Options::parse(&preset.options_json).unwrap_or_default();
-                settings.set_field_value(SCHEMA_PROJECT, options.project_id, gpui, cx);
-                settings.set_field_value(SCHEMA_LOCATION, options.location, gpui, cx);
-            }
-        }
+        settings.set_field_value(PROVIDER, preset.provider, gpui, cx);
+        settings.set_field_value(OPTIONS_JSON, preset.options_json, gpui, cx);
+        settings.set_field_value(COMMAND, preset.command, gpui, cx);
+        settings.set_field_value(ARGS, preset.args.join("\n"), gpui, cx);
+        settings.set_field_value(CWD, preset.cwd, gpui, cx);
         settings.form_error = None;
         cx.notify();
     });

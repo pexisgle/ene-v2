@@ -93,7 +93,7 @@ pub(crate) async fn invoke(
         ]),
     )?;
     let authorization = host.authorize(operation, action.clone()).await?;
-    crate::plugins::observe_tool(host, operation, "web_search", None).await;
+    crate::plugins::before_tool(host, operation, "web_search").await?;
     let result = async {
         let models = host
             .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
@@ -126,7 +126,7 @@ pub(crate) async fn invoke(
         Ok::<String, anyhow::Error>(parse_hits(adapter, &connection.name, &body, limit).to_string())
     }
     .await;
-    crate::plugins::observe_tool(host, operation, "web_search", Some(result.is_err())).await;
+    crate::plugins::observe_tool(host, operation, "web_search", result.is_err()).await;
     result
 }
 

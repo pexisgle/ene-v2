@@ -24,7 +24,6 @@ mod remote;
 mod role_editor;
 mod roles;
 mod save;
-mod schema_options;
 mod voice;
 mod web_search_card;
 mod widgets;
@@ -138,8 +137,6 @@ pub(crate) struct Settings {
     _field_watchers: Vec<Subscription>,
     /// Whether saving the key also applies it to every other Sakura connection.
     pub(super) credential_bulk: bool,
-    /// Whether the Google Agent Platform block shows the raw JSON editor.
-    pub(super) schema_raw: bool,
     pub(super) preview_pending: Option<uuid::Uuid>,
     pub(super) connection: w::Connection,
     pub(super) character: w::Character,
@@ -205,7 +202,6 @@ impl Settings {
             fields: Vec::new(),
             _field_watchers: Vec::new(),
             credential_bulk: false,
-            schema_raw: false,
             preview_pending: None,
             connection: w::Connection::default(),
             character: w::Character::default(),
@@ -348,7 +344,6 @@ impl Settings {
         self.fields.clear();
         self._field_watchers.clear();
         self.credential_bulk = false;
-        self.schema_raw = false;
     }
 
     pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {

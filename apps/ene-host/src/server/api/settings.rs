@@ -52,11 +52,16 @@ impl w::SettingsService for Api {
         _: RequestContext,
         request: ServiceRequest<'_, w::PluginChange>,
     ) -> ServiceResult<w::Plugin> {
-        let job = crate::plugins::put_plugin(self.0.clone(), request.to_owned_message());
-        Response::ok(self.run_job(job).await.map_err(rpc)?)
+        let request = request.to_owned_message();
+        let plugin = self
+            .0
+            .call(move |actor| Box::pin(crate::plugins::put_plugin(actor, request)))
+            .await
+            .map_err(rpc)?;
+        Response::ok(plugin)
     }
     unary!(delete_plugin, w::DeleteRequest, w::Empty, |actor, req| {
-        actor.delete_record("plugin", req).await
+        crate::plugins::delete_plugin(actor, req).await
     });
     unary!(audit_history, w::AuditQuery, w::Audit, |actor, req| {
         Ok(w::Audit {
@@ -70,12 +75,17 @@ impl w::SettingsService for Api {
         _: RequestContext,
         _: ServiceRequest<'_, w::Empty>,
     ) -> ServiceResult<w::ProviderList> {
-        let db = self
+        let list = self
             .0
-            .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
+            .call(|actor| {
+                Box::pin(async {
+                    let plugins = crate::plugins::enabled(&actor.db, &actor.state).await?;
+                    Ok(crate::model::presets::list(&plugins))
+                })
+            })
             .await
             .map_err(rpc)?;
-        Response::ok(crate::plugins::catalog::list(&db).await.map_err(rpc)?)
+        Response::ok(list)
     }
 
     async fn models(

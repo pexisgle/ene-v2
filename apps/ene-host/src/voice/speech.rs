@@ -89,18 +89,10 @@ async fn stream_sentences(
 ) -> bool {
     let cancel = utterance.cancel.clone();
     let mut tuning = utterance.tuning.clone();
-    for decision in crate::plugins::hooks(
-        &utterance.db,
-        ene_plugin::HookEvent::PreSpeech {
-            companion_id: utterance.companion_id.clone(),
-        },
-        &cancel,
-    )
-    .await
+    if let Some(speed) =
+        crate::plugins::before_speech(&utterance.db, &models.state, &utterance.companion_id).await
     {
-        if let ene_plugin::HookDecision::TuneSpeech { speed } = decision {
-            tuning = tuning.with_speed(speed);
-        }
+        tuning = tuning.with_speed(speed);
     }
     let initialized = tokio::select! {
         () = cancel.cancelled() => return false,
@@ -194,7 +186,7 @@ async fn render_samples(
         let (pcm, rate) = part?;
         received += pcm.len();
         anyhow::ensure!(
-            received <= synthesis::MAX_PLUGIN_AUDIO
+            received <= synthesis::MAX_AUDIO
                 && pcm.len().is_multiple_of(2)
                 && (8000..=192_000).contains(&rate),
             "invalid speech audio"
@@ -214,7 +206,7 @@ async fn render_samples(
             };
             produced += chunk.len();
             anyhow::ensure!(
-                produced <= synthesis::MAX_PLUGIN_AUDIO,
+                produced <= synthesis::MAX_AUDIO,
                 "speech exceeds audio budget"
             );
             if !chunk.is_empty() {
@@ -227,7 +219,7 @@ async fn render_samples(
     if let Some(mut filter) = filter {
         let tail = encode(&filter.finish()?);
         anyhow::ensure!(
-            produced + tail.len() <= synthesis::MAX_PLUGIN_AUDIO,
+            produced + tail.len() <= synthesis::MAX_AUDIO,
             "speech exceeds audio budget"
         );
         if !tail.is_empty() {
@@ -267,7 +259,7 @@ async fn play(utterance: &Utterance, pcm: &[u8]) -> bool {
     true
 }
 
-/// Releases the floor and lets the plugins observe the finished utterance.
+/// Releases the floor.
 async fn close(utterance: &Utterance) {
     let (spoken, finished) = (
         utterance.companion_id.clone(),
@@ -282,12 +274,4 @@ async fn close(utterance: &Utterance) {
             })
         })
         .await;
-    let _observed = crate::plugins::hooks(
-        &utterance.db,
-        ene_plugin::HookEvent::PostSpeech {
-            companion_id: utterance.companion_id.clone(),
-        },
-        &utterance.cancel,
-    )
-    .await;
 }

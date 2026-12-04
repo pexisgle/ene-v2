@@ -1,10 +1,8 @@
 use crate::{
     actor::{Actor, id},
-    plugins::{self, CharacterReaction},
-    store,
+    plugins,
 };
 use anyhow::Result;
-use ene_plugin::{CharacterAction, CharacterEvent, CharacterTarget};
 use ene_rpc as w;
 use tokio_util::sync::CancellationToken;
 
@@ -27,38 +25,27 @@ fn activation(actor: &Actor, companion: &str) -> Option<(String, u64)> {
         .map(|active| (active.device_id.clone(), active.generation))
 }
 
-fn target(companion: w::Companion, activation: Option<&(String, u64)>) -> CharacterTarget {
-    CharacterTarget {
-        device_id: activation.map_or_else(|| "host".into(), |(device, _)| device.clone()),
-        character_id: companion.character_id,
-    }
-}
-
 // Keep the activation hook ordered before request serving begins.
 pub(crate) async fn activate_character_plugins(actor: &mut Actor, companion: &str) -> Result<()> {
-    let target = target(
-        actor.companion(companion).await?,
-        activation(actor, companion).as_ref(),
-    );
-    let cancel = actor.host.shutdown.child_token();
-    let actions = plugins::character(&actor.db, target, CharacterEvent::Activated, &cancel).await;
-    apply_character_reactions(actor, companion, actions).await
+    let lines = plugins::character(&actor.db, &actor.state, companion, None).await;
+    apply_character_reactions(actor, companion, lines).await
 }
 
+/// Lets the hooks react when a conversation ends; `text` is the closing exchange.
 pub(crate) async fn queue_character_event(
     actor: &mut Actor,
     companion: &str,
-    event: CharacterEvent,
+    text: String,
 ) -> Result<()> {
     let config = actor.companion(companion).await?;
     let (ticket, cancel) = admit_character_event(actor, &config);
-    let target = target(config, ticket.activation.as_ref());
-    let db = actor.db.clone();
+    let (db, state) = (actor.db.clone(), actor.state.clone());
     let host = actor.host.clone();
+    let id = companion.to_owned();
     actor.jobs.spawn(async move {
         let actions = tokio::select! {
             () = cancel.cancelled() => return,
-            actions = plugins::character(&db, target, event, &cancel) => actions,
+            actions = plugins::character(&db, &state, &id, Some(&text)) => actions,
         };
         let _closed = host
             .call(move |actor| {
@@ -120,23 +107,10 @@ async fn accept_character_completion(actor: &mut Actor, ticket: &Ticket) -> Resu
 async fn apply_character_reactions(
     actor: &mut Actor,
     companion: &str,
-    actions: Vec<CharacterReaction>,
+    lines: Vec<(String, String)>,
 ) -> Result<()> {
-    for reaction in actions {
-        let current = {
-            let mut db = actor.db.acquire().await?;
-            store::get::<w::Plugin>(&mut db, "plugin", &reaction.plugin_id).await?
-        };
-        if !current.is_some_and(|plugin| {
-            plugin.enabled
-                && plugin.revision == reaction.plugin_revision
-                && plugin.package_digest == reaction.package_digest
-        }) {
-            continue;
-        }
-        if let CharacterAction::Speak { text } = reaction.action {
-            crate::voice::speak_if_configured(actor, companion, text).await?;
-        }
+    for (_, text) in lines {
+        crate::voice::speak_if_configured(actor, companion, text).await?;
     }
     Ok(())
 }

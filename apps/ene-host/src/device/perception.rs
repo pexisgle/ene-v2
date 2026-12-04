@@ -87,14 +87,8 @@ pub(crate) async fn perception(actor: &mut Actor, request: w::Perception) -> Res
     let db = actor.db.clone();
     actor.jobs.spawn(async move {
         let mut incoming = incoming;
-        for decision in crate::plugins::hooks(&db, ene_plugin::HookEvent::Perception {
-            observation: incoming.0.clone(), interpretation: incoming.1.clone(),
-        }, &cancel).await {
-            if let ene_plugin::HookDecision::MaskPerception { observation, interpretation } = decision {
-                if observation { incoming.0.clear(); frame = None; }
-                if interpretation { incoming.1.clear(); }
-            }
-        }
+        crate::plugins::mask_perception(&db, &models.state, &mut incoming.0, &mut incoming.1).await;
+        if incoming.0.is_empty() { frame = None; }
         if incoming.0.is_empty() && incoming.1.is_empty() && frame.is_none() { return; }
         let observation = incoming.clone();
         let visible_frame = frame.clone();

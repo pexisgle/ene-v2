@@ -8,8 +8,8 @@ use super::*;
 
 /// Whether a connection speaks to the Sakura AI Engine.
 pub(super) fn is_sakura(connection: &w::Connection) -> bool {
-    connection.kind == w::ProviderKind::Plugin
-        && connection.plugin_id == "sakura"
+    connection.kind == w::ProviderKind::Model
+        && connection.adapter == "sakura"
         && url::Url::parse(&connection.endpoint).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.host_str() == Some("api.ai.sakura.ad.jp")
@@ -95,10 +95,10 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 mod tests {
     use super::*;
 
-    fn connection(plugin_id: &str, endpoint: &str) -> w::Connection {
+    fn connection(adapter: &str, endpoint: &str) -> w::Connection {
         w::Connection {
-            kind: w::ProviderKind::Plugin.into(),
-            plugin_id: plugin_id.into(),
+            kind: w::ProviderKind::Model.into(),
+            adapter: adapter.into(),
             endpoint: endpoint.into(),
             ..Default::default()
         }

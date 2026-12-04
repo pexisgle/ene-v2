@@ -3,8 +3,8 @@
 //! Saving closes the form once it produces an action.
 
 use super::provider_form::{
-    ADAPTER, ARGS, AUTH_HEADER, COMMAND, CREDENTIAL_ENV, CWD, ENDPOINT, ENTRYPOINT, ENV, HEADERS,
-    NAME, OPTIONS_JSON, PLUGIN_ID, SCHEMA_LOCATION, SCHEMA_PROJECT, SECRET_ENV, TOOLS,
+    ADAPTER, ARGS, AUTH_HEADER, COMMAND, CREDENTIAL_ENV, CWD, ENDPOINT, ENV, HEADERS, NAME,
+    OPTIONS_JSON, PLUGIN_ID, PROVIDER, SECRET_ENV, TOOLS,
 };
 use super::*;
 
@@ -137,19 +137,18 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.command = drafts.text(COMMAND);
     connection.args = drafts.lines(ARGS);
     connection.plugin_id = drafts.text(PLUGIN_ID);
-    connection.entrypoint = drafts.text(ENTRYPOINT);
-    if connection.kind == w::ProviderKind::Plugin && connection.plugin_id.is_empty() {
+    connection.provider = drafts.text(PROVIDER);
+    connection.credential_env = Some(drafts.text(CREDENTIAL_ENV)).filter(|name| !name.is_empty());
+    connection.adapter = drafts.text(ADAPTER);
+    if connection.kind == w::ProviderKind::Model && connection.adapter.is_empty() {
         // A name and URL with no service picked describe an OpenAI-compatible
         // server, as the service picker's hint invites.
         if connection.endpoint.is_empty() {
             return Err("サービスを選ぶか、接続先の URL を入力してください。");
         }
-        connection.plugin_id = "openai-compatible".into();
-        connection.entrypoint = "models".into();
+        "openai".clone_into(&mut connection.adapter);
     }
-    connection.credential_env = Some(drafts.text(CREDENTIAL_ENV)).filter(|name| !name.is_empty());
-    connection.adapter = drafts.text(ADAPTER);
-    connection.options_json = options_json(drafts);
+    connection.options_json = drafts.text(OPTIONS_JSON);
     connection.cwd = drafts.text(CWD);
     connection.env = parse_kv_lines(&drafts.text(ENV), '=')?;
     connection.secret_env_var = drafts.text(SECRET_ENV);
@@ -172,19 +171,6 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
         connection: Some(connection).into(),
         ..Default::default()
     }))
-}
-
-/// The options block, either composed from the explicit inputs or raw.
-fn options_json(drafts: &Drafts<'_>) -> String {
-    let settings = drafts.settings;
-    let adapter = drafts.text(ADAPTER);
-    if schema_options::is_agent_platform(&adapter) && !settings.schema_raw {
-        return schema_options::compose(
-            &drafts.text(SCHEMA_PROJECT),
-            &drafts.text(SCHEMA_LOCATION),
-        );
-    }
-    drafts.text(OPTIONS_JSON)
 }
 
 fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {

@@ -536,9 +536,8 @@ async fn seed_models(
                 name: "fixture".into(),
                 endpoint,
                 enabled: true,
-                kind: w::ProviderKind::Plugin.into(),
-                plugin_id: "openai-compatible".into(),
-                entrypoint: "models".into(),
+                kind: w::ProviderKind::Model.into(),
+                adapter: "openai".into(),
                 ..Default::default()
             })
             .into(),

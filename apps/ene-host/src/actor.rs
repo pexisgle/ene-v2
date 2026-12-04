@@ -214,7 +214,10 @@ impl Actor {
                 actor.jobs.shutdown().await;
             }
         });
-        if let Err(error) = crate::plugins::catalog::ensure_bundled(&host).await {
+        let synced = host
+            .call(|actor| Box::pin(crate::plugins::sync(&actor.db, &actor.state)))
+            .await;
+        if let Err(error) = synced {
             host.shutdown.cancel();
             running.await?;
             return Err(error);

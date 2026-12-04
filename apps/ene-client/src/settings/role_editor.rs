@@ -17,19 +17,22 @@ pub(super) fn available(
         return false;
     }
     match connection.kind.as_known() {
-        Some(w::ProviderKind::Plugin) => {
-            if !plugins
-                .iter()
-                .any(|p| p.enabled && p.id == connection.plugin_id)
+        Some(w::ProviderKind::Model) => {
+            let plugin = connection.adapter == "plugin";
+            if plugin
+                && !plugins
+                    .iter()
+                    .any(|p| p.enabled && p.id == connection.plugin_id)
             {
                 return false;
             }
-            let mut advertised = presets.iter().filter(|p| {
-                p.plugin_id == connection.plugin_id && p.entrypoint == connection.entrypoint
-            });
-            // A legacy entrypoint can be installed without a settings preset.
-            advertised.clone().next().is_none()
-                || advertised.any(|preset| preset.roles.contains(&role.into()))
+            presets.iter().any(|preset| {
+                preset.adapter == connection.adapter
+                    && (!plugin
+                        || (preset.plugin_id == connection.plugin_id
+                            && preset.provider == connection.provider))
+                    && preset.roles.contains(&role.into())
+            })
         }
         _ => false,
     }
@@ -85,11 +88,9 @@ fn embedding_preset<'a>(
         preset.roles.contains(&Role::Embedding.into())
             && preset.kind == connection.kind
             && preset.plugin_id == connection.plugin_id
-            && preset.entrypoint == connection.entrypoint
+            && preset.provider == connection.provider
             && preset.adapter == connection.adapter
-            && (!connection.adapter.is_empty()
-                || preset.endpoint.trim_end_matches('/')
-                    == connection.endpoint.trim_end_matches('/'))
+            && preset.endpoint.trim_end_matches('/') == connection.endpoint.trim_end_matches('/')
     })
 }
 
@@ -312,55 +313,70 @@ mod tests {
     #[test]
     fn only_model_connections_can_be_assigned_and_voicevox_only_serves_synthesis() {
         let installed = [w::Plugin {
-            id: "voicevox".into(),
+            id: "speech".into(),
             enabled: true,
             ..Default::default()
         }];
-        let voice = [w::ProviderPreset {
-            plugin_id: "voicevox".into(),
-            entrypoint: "tts".into(),
-            roles: vec![Role::Synthesis.into()],
-            ..Default::default()
-        }];
-        for (kind, plugin_id, dialogue, synthesis) in [
-            (w::ProviderKind::Search, "", false, false),
-            (w::ProviderKind::McpStdio, "", false, false),
-            (w::ProviderKind::McpHttp, "", false, false),
-            (w::ProviderKind::Plugin, "voicevox", false, true),
-            (w::ProviderKind::Plugin, "missing", false, false),
+        let presets = [
+            w::ProviderPreset {
+                adapter: "voicevox".into(),
+                roles: vec![Role::Synthesis.into()],
+                ..Default::default()
+            },
+            w::ProviderPreset {
+                adapter: "plugin".into(),
+                plugin_id: "speech".into(),
+                provider: "tts".into(),
+                roles: vec![Role::Synthesis.into()],
+                ..Default::default()
+            },
+        ];
+        for (kind, adapter, plugin_id, dialogue, synthesis) in [
+            (w::ProviderKind::Search, "", "", false, false),
+            (w::ProviderKind::McpStdio, "", "", false, false),
+            (w::ProviderKind::Agent, "", "", false, false),
+            (w::ProviderKind::Model, "voicevox", "", false, true),
+            (w::ProviderKind::Model, "plugin", "speech", false, true),
+            (w::ProviderKind::Model, "plugin", "missing", false, false),
         ] {
             let mut connection = w::Connection {
                 kind: kind.into(),
+                adapter: adapter.into(),
                 plugin_id: plugin_id.into(),
-                entrypoint: "tts".into(),
+                provider: "tts".into(),
                 enabled: true,
                 ..Default::default()
             };
             assert_eq!(
-                available(&voice, &installed, &connection, Role::Dialogue),
+                available(&presets, &installed, &connection, Role::Dialogue),
                 dialogue
             );
             assert_eq!(
-                available(&voice, &installed, &connection, Role::Synthesis),
+                available(&presets, &installed, &connection, Role::Synthesis),
                 synthesis
             );
             connection.enabled = false;
-            assert!(!available(&voice, &installed, &connection, Role::Synthesis));
+            assert!(!available(
+                &presets,
+                &installed,
+                &connection,
+                Role::Synthesis
+            ));
         }
     }
 
     #[test]
     fn compatible_servers_only_inherit_dimensions_for_their_own_endpoint() {
         let presets = [w::ProviderPreset {
-            kind: w::ProviderKind::Plugin.into(),
-            plugin_id: "openai-compatible".into(),
+            kind: w::ProviderKind::Model.into(),
+            adapter: "openai".into(),
             endpoint: "https://provider.example/v1".into(),
             roles: vec![Role::Embedding.into()],
             ..Default::default()
         }];
         let mut connection = w::Connection {
-            kind: w::ProviderKind::Plugin.into(),
-            plugin_id: "openai-compatible".into(),
+            kind: w::ProviderKind::Model.into(),
+            adapter: "openai".into(),
             endpoint: "http://localhost:11434/v1".into(),
             ..Default::default()
         };

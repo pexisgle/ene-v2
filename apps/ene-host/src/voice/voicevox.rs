@@ -244,6 +244,97 @@ fn engine_path(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
     Ok(paths.into_iter().find(|path| path.is_file()))
 }
 
+/// Sends one request through the connection's client and reads the whole body.
+async fn exchange(
+    model: &crate::model::Model,
+    request: http::Request<bytes::Bytes>,
+) -> Result<Vec<u8>> {
+    use rig_core::http_client::HttpClientExt as _;
+    let response = model
+        .http
+        .send_streaming(request)
+        .await
+        .map_err(|_| anyhow::anyhow!("the speech engine is unreachable"))?;
+    ensure!(
+        response.status().is_success(),
+        "the speech engine refused the request: {}",
+        response.status()
+    );
+    crate::model::read_stream(response, super::synthesis::MAX_AUDIO).await
+}
+
+/// The engine's speaker styles, as `id:speaker（style）`.
+pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Speaker {
+        name: String,
+        styles: Vec<Style>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Style {
+        id: u64,
+        name: String,
+    }
+    let request =
+        http::Request::get(format!("{}/speakers", model.endpoint)).body(bytes::Bytes::new())?;
+    let speakers: Vec<Speaker> = serde_json::from_slice(&exchange(model, request).await?)?;
+    Ok(speakers
+        .into_iter()
+        .flat_map(|speaker| {
+            speaker
+                .styles
+                .into_iter()
+                .map(move |style| format!("{}:{}（{}）", style.id, speaker.name, style.name))
+        })
+        .collect())
+}
+
+/// One sentence as 16-bit mono PCM and its rate. The voice, or else the
+/// model, names the style by its leading number.
+pub(crate) async fn synthesize(
+    model: &crate::model::Model,
+    text: &str,
+    voice: &str,
+    tuning: &super::Tuning,
+) -> Result<(Vec<u8>, u32)> {
+    let chosen = if voice.trim().is_empty() {
+        &model.selection.model
+    } else {
+        voice
+    };
+    let speaker: u64 = match chosen.split(':').next().unwrap_or("").trim() {
+        "" => 3,
+        id => id.parse().context("invalid VOICEVOX style")?,
+    };
+    let query = form_urlencoded_query(speaker, text);
+    let request = http::Request::post(format!("{}/audio_query?{query}", model.endpoint))
+        .body(bytes::Bytes::new())?;
+    let mut query: serde_json::Value = serde_json::from_slice(&exchange(model, request).await?)?;
+    let fields = query
+        .as_object_mut()
+        .context("invalid VOICEVOX audio query")?;
+    fields.insert("speedScale".into(), tuning.speed.into());
+    fields.insert("pitchScale".into(), tuning.pitch.into());
+    fields.insert("outputStereo".into(), false.into());
+    if let Ok(value) = tuning.style.parse::<f32>()
+        && value.is_finite()
+    {
+        fields.insert("intonationScale".into(), value.clamp(0., 2.).into());
+    }
+    let request = http::Request::post(format!("{}/synthesis?speaker={speaker}", model.endpoint))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(bytes::Bytes::from(serde_json::to_vec(&query)?))?;
+    let wav = exchange(model, request).await?;
+    tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&wav)).await?
+}
+
+fn form_urlencoded_query(speaker: u64, text: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("speaker", &speaker.to_string())
+        .append_pair("text", text)
+        .finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

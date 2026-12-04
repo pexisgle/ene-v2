@@ -271,48 +271,11 @@ impl VoiceDevice {
     }
 }
 
-async fn install_voicevox(host: &Host, root: &std::path::Path, endpoint: &str) -> Result<()> {
-    let package = root.join("voicevox-test");
-    std::fs::create_dir(&package)?;
-    let manifest = serde_json::json!({
-        "contract_version": ene_plugin::CONTRACT_VERSION, "id": "voicevox-test", "name": "Voice test", "version":"1.0.0",
-        "entrypoints": [{"id":"tts","target":"host","file":"provider.wasm","provides":["tts"],"uses":["http"],
-            "provider":{"id":"voicevox-test","auth":{"type":"none"},"destinations":[endpoint]}}]
-    });
-    std::fs::write(
-        package.join("manifest.json"),
-        serde_json::to_vec(&manifest)?,
-    )?;
-    std::fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../plugins/bundled/voicevox/provider.wasm"
-        ),
-        package.join("provider.wasm"),
-    )?;
-    crate::plugins::put_plugin(
-        host.clone(),
-        w::PluginChange {
-            mutation: mutation("install-voicevox", 0),
-            plugin: Some(w::Plugin {
-                path: package.to_string_lossy().into_owned(),
-                enabled: true,
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        },
-    )
-    .await?;
-    Ok(())
-}
-
 async fn voicevox_device(
     root: &std::path::Path,
     endpoint: String,
 ) -> Result<(Host, tokio::task::JoinHandle<()>, VoiceDevice)> {
     let (host, actor) = start(root).await?;
-    install_voicevox(&host, root, &endpoint).await?;
     let (generation, id) = host
         .call(move |actor| {
             Box::pin(async move {
@@ -321,11 +284,10 @@ async fn voicevox_device(
                         mutation: mutation("voicevox-connection", 0),
                         connection: Some(w::Connection {
                             name: "Voice test".into(),
-                            plugin_id: "voicevox-test".into(),
-                            entrypoint: "tts".into(),
+                            adapter: "voicevox".into(),
                             endpoint,
                             enabled: true,
-                            kind: w::ProviderKind::Plugin.into(),
+                            kind: w::ProviderKind::Model.into(),
                             ..Default::default()
                         })
                         .into(),
@@ -407,52 +369,25 @@ async fn voicevox_device(
 }
 
 #[tokio::test]
-async fn voicevox_audio_reaches_the_device_while_the_engine_is_still_synthesizing() -> Result<()> {
+async fn voicevox_speech_reaches_the_device() -> Result<()> {
     use axum::{
         Json, Router,
-        body::{Body, Bytes},
         routing::{get, post},
     };
     use serde_json::{Value, json};
-    use std::{sync::Arc, time::Duration};
-    struct Disconnected(Arc<tokio::sync::Notify>);
-    impl Drop for Disconnected {
-        fn drop(&mut self) {
-            self.0.notify_one();
-        }
-    }
-    let disconnected = Arc::new(tokio::sync::Notify::new());
-    let signal = disconnected.clone();
-    let tail = Arc::new(tokio::sync::Notify::new());
-    let gate = tail.clone();
+    use std::time::Duration;
     let routes = Router::new()
+        .route("/version", get(|| async { "0.0.0" }))
         .route(
             "/speakers",
             get(|| async { Json(json!([{"name":"speaker","styles":[{"id":3,"name":"normal"}]}])) }),
         )
-        .route(
-            "/engine_manifest",
-            get(|| async { Json(json!({"supported_features":{"streaming_synthesis":true}})) }),
-        )
         .route("/audio_query", post(|| async { Json(json!({})) }))
         .route(
-            "/streaming_synthesis",
-            post(move |Json(query): Json<Value>| {
-                let signal = signal.clone();
-                let gate = gate.clone();
-                async move {
-                    assert_eq!(query["outputStereo"], false);
-                    let wave = ene_rpc::pcm::encode_wav(24_000, &[3, 0, 2, 0]).unwrap();
-                    let body = async_stream::stream! {
-                        let _disconnected = Disconnected(signal);
-                        // One WAV, with even its header split across network writes.
-                        yield Ok::<_,std::io::Error>(Bytes::copy_from_slice(&wave[..20]));
-                        yield Ok(Bytes::copy_from_slice(&wave[20..46]));
-                        gate.notified().await;
-                        yield Ok(Bytes::copy_from_slice(&wave[46..]));
-                    };
-                    Body::from_stream(body)
-                }
+            "/synthesis",
+            post(|Json(query): Json<Value>| async move {
+                assert_eq!(query["outputStereo"], false);
+                ene_rpc::pcm::encode_wav(24_000, &[3, 0, 2, 0]).unwrap()
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -462,62 +397,18 @@ async fn voicevox_audio_reaches_the_device_while_the_engine_is_still_synthesizin
     }));
     let root = tempfile::tempdir()?;
     let (host, actor, mut audio) = voicevox_device(root.path(), endpoint).await?;
-    let first = tokio::time::timeout(Duration::from_secs(15), async {
+    let pcm = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut pcm = Vec::new();
         loop {
             let packet = audio.recv().await?;
-            if !packet.pcm.is_empty() {
-                break Ok::<_, anyhow::Error>(packet);
+            pcm.extend(packet.pcm);
+            if packet.end {
+                break Ok::<_, anyhow::Error>(pcm);
             }
         }
     })
     .await??;
-    assert_eq!(first.pcm, [3, 0]);
-    tail.notify_one();
-    let last = tokio::time::timeout(Duration::from_secs(5), audio.recv()).await??;
-    assert_eq!(last.pcm, [2, 0]);
-    assert_eq!(last.utterance_id, first.utterance_id);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), audio.recv())
-            .await??
-            .end
-    );
-    disconnected.notified().await;
-    host.call(|actor| {
-        Box::pin(async move {
-            crate::voice::speak(
-                actor,
-                w::SpeakRequest {
-                    mutation: mutation("interrupt-voicevox", 0),
-                    companion_id: "ene".into(),
-                    text: "こんにちは".into(),
-                    ..Default::default()
-                },
-            )
-            .await
-        })
-    })
-    .await?;
-    let interrupted = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let packet = audio.recv().await?;
-            if !packet.pcm.is_empty() {
-                break Ok::<_, anyhow::Error>(packet.utterance_id);
-            }
-        }
-    })
-    .await??;
-    host.call(|actor| {
-        Box::pin(async move {
-            crate::voice::stop_speech(actor, "ene");
-            Ok(())
-        })
-    })
-    .await?;
-    let stopped = tokio::time::timeout(Duration::from_secs(5), audio.recv()).await??;
-    assert!(stopped.stop);
-    assert_eq!(stopped.utterance_id, interrupted);
-    // The engine still withholds the tail. Cancellation closes its body anyway.
-    tokio::time::timeout(Duration::from_secs(5), disconnected.notified()).await?;
+    assert_eq!(pcm, [3, 0, 2, 0]);
     host.shutdown.cancel();
     actor.await?;
     Ok(())
@@ -525,7 +416,7 @@ async fn voicevox_audio_reaches_the_device_while_the_engine_is_still_synthesizin
 
 #[tokio::test]
 #[ignore = "requires a running VOICEVOX Engine"]
-async fn installed_voicevox_engine_speaks_using_the_bundled_wasm() -> Result<()> {
+async fn installed_voicevox_engine_speaks() -> Result<()> {
     let root = tempfile::tempdir()?;
     let endpoint = std::env::var("ENE_TEST_VOICEVOX_ENDPOINT")?;
     let (host, actor, mut audio) = voicevox_device(root.path(), endpoint).await?;

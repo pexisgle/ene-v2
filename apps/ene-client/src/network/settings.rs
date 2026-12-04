@@ -200,13 +200,14 @@ pub(super) async fn setup_voice(
         .into_iter()
         .find(|entry| {
             entry.kind == preset.kind
+                && entry.adapter == preset.adapter
                 && entry.plugin_id == preset.plugin_id
-                && entry.entrypoint == preset.entrypoint
+                && entry.provider == preset.provider
                 && entry.endpoint.trim_end_matches('/') == preset.endpoint.trim_end_matches('/')
         })
         .unwrap_or_else(|| w::Connection {
             plugin_id: preset.plugin_id,
-            entrypoint: preset.entrypoint,
+            provider: preset.provider,
             name: preset.label,
             kind: preset.kind,
             endpoint: preset.endpoint,

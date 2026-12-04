@@ -247,16 +247,14 @@ async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Res
         .await
 }
 
-/// A host character plugin sees the exchange that just ended, with the text
+/// The hooks see the exchange that just ended, with the text
 /// clipped to what its state and its actions may use. A plugin that cannot
 /// answer must not fail the turn.
 async fn notify_character(actor: &mut Actor, companion: &str, text: &str) {
     if let Err(error) = crate::character::reactions::queue_character_event(
         actor,
         companion,
-        ene_plugin::CharacterEvent::ConversationFinished {
-            text: crate::model::truncate(text, 512).to_owned(),
-        },
+        crate::model::truncate(text, 512).to_owned(),
     )
     .await
     {

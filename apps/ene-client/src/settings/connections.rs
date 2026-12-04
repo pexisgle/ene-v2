@@ -222,7 +222,7 @@ fn add_button(page: ConnectionPage, cx: &Context<Window>) -> Option<AnyElement> 
             |window, gpui, cx| {
                 let settings = window.editor();
                 let connection = w::Connection {
-                    kind: w::ProviderKind::Plugin.into(),
+                    kind: w::ProviderKind::Model.into(),
                     enabled: true,
                     ..Default::default()
                 };

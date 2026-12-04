@@ -254,14 +254,16 @@ message History {
   uint64 next_before = 2;
 }
 enum ProviderKind {
-  // Model connections all go through a provider package (PLUGIN).
   reserved 1, 5, 6;
   reserved "PROVIDER_KIND_OPENAI_COMPATIBLE", "PROVIDER_KIND_NATIVE", "PROVIDER_KIND_VOICEVOX";
   PROVIDER_KIND_UNSPECIFIED = 0;
   PROVIDER_KIND_MCP_HTTP = 2;
   PROVIDER_KIND_MCP_STDIO = 3;
-  PROVIDER_KIND_PLUGIN = 4;
+  // A model provider: a built-in `adapter`, or `plugin_id`/`provider` of a host plugin.
+  PROVIDER_KIND_MODEL = 4;
   PROVIDER_KIND_SEARCH = 7;
+  // An ACP agent the work role runs as its harness.
+  PROVIDER_KIND_AGENT = 8;
 }
 message Connection {
   string id = 1;
@@ -272,7 +274,7 @@ message Connection {
   string command = 6;
   repeated string args = 7;
   string plugin_id = 8;
-  string entrypoint = 9;
+  string provider = 9;
   bool credential_configured = 10;
   bool enabled = 11;
   optional string credential_env = 12;
@@ -284,8 +286,7 @@ message Connection {
   string secret_env_var = 18;
   map<string, string> headers = 19;
   string auth_header = 20;
-  // Host-bound credential purpose of the selected package entrypoint.
-  string provider_auth_identity = 21;
+  reserved 21;
 }
 message McpToolScope {
   bool all = 1;
@@ -351,8 +352,12 @@ message ProviderPreset {
   // Fixed widths keyed by the ASCII-lowercase model name after the last slash.
   map<string, uint32> model_embedding_dimensions = 9;
   string plugin_id = 10;
-  string entrypoint = 11;
+  string provider = 11;
   repeated string suggested_models = 12;
+  // The agent command of an AGENT preset, resolved in the plugin's folder.
+  string command = 13;
+  repeated string args = 14;
+  string cwd = 15;
 }
 message ProbeResult {
   string connection_id = 1;
@@ -444,17 +449,19 @@ message ApprovalAnswer {
   }
   Choice choice = 4;
 }
+// A host plugin in the host's plugins folder. `path`, when set on a change,
+// names a folder on the host to copy in.
 message Plugin {
   string id = 1;
   int64 revision = 2;
   string path = 3;
   bool enabled = 4;
   string label = 5;
-  repeated string destinations = 6;
+  reserved 6, 8, 12;
+  // What the plugin adds: provider, mcp, agent, hook.
   repeated string capabilities = 7;
-  string package_digest = 8;
   string version = 11;
-  map<string, string> provider_auth_identities = 12;
+  string description = 13;
 }
 message PluginChange {
   Mutation mutation = 1;
