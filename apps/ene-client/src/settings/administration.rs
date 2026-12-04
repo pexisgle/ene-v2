@@ -7,11 +7,6 @@
 use super::*;
 use crate::ui::widgets::{ButtonStyle, StatusTone};
 
-/// The device this desktop is registered as, when the snapshot knows it.
-fn this_device<'a>(snapshot: &'a w::Snapshot, id: &str) -> Option<&'a w::Device> {
-    snapshot.devices.iter().find(|device| device.id == id)
-}
-
 pub(super) fn device_chapter(
     settings: &Settings,
     snapshot: &w::Snapshot,
@@ -377,7 +372,8 @@ fn capabilities_block(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let device = this_device(snapshot, &local.id);
+    // The device this desktop is registered as, when the snapshot knows it.
+    let device = snapshot.devices.iter().find(|device| device.id == local.id);
     let capabilities = device.map_or(&[][..], |device| device.declared_capabilities.as_slice());
     let granted = device.map_or(0, |device| {
         capabilities

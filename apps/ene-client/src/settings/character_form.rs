@@ -274,47 +274,37 @@ fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
     let down = format!("{:.2}", (current - step).clamp(low, high));
     let up = format!("{:.2}", (current + step).clamp(low, high));
     let caption = LABELS.get(index).copied().unwrap_or(label);
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink_muted)
-                .child(caption),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .gap(px(6.))
-                .child(widgets::action_button(
-                    format!("character-step-down-{index}"),
-                    "−",
-                    ButtonStyle::new(Tone::Ghost),
-                    cx,
-                    move |window, gpui, cx| {
-                        window
-                            .editor()
-                            .set_field_value(index, down.clone(), gpui, cx);
-                        cx.notify();
-                    },
-                ))
-                .child(div().flex_1().min_w_0().child(input.render()))
-                .child(widgets::action_button(
-                    format!("character-step-up-{index}"),
-                    "＋",
-                    ButtonStyle::new(Tone::Ghost),
-                    cx,
-                    move |window, gpui, cx| {
-                        window.editor().set_field_value(index, up.clone(), gpui, cx);
-                        cx.notify();
-                    },
-                )),
-        )
-        .into_any_element()
+    widgets::labeled_field(
+        caption,
+        div()
+            .w_full()
+            .h_flex()
+            .gap(px(6.))
+            .child(widgets::action_button(
+                format!("character-step-down-{index}"),
+                "−",
+                ButtonStyle::new(Tone::Ghost),
+                cx,
+                move |window, gpui, cx| {
+                    window
+                        .editor()
+                        .set_field_value(index, down.clone(), gpui, cx);
+                    cx.notify();
+                },
+            ))
+            .child(div().flex_1().min_w_0().child(input.render()))
+            .child(widgets::action_button(
+                format!("character-step-up-{index}"),
+                "＋",
+                ButtonStyle::new(Tone::Ghost),
+                cx,
+                move |window, gpui, cx| {
+                    window.editor().set_field_value(index, up.clone(), gpui, cx);
+                    cx.notify();
+                },
+            )),
+        &theme,
+    )
 }
 
 pub(super) fn preview_reply(

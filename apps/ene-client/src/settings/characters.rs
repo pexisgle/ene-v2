@@ -22,9 +22,7 @@ pub(super) fn row(
         .gap(px(12.))
         .child(div().flex_1().min_w_0().child(identity(character, theme)))
         .child(actions(snapshot, character, editing, cx));
-    let editor = settings
-        .editing(Form::Character, &id)
-        .then(|| character_form::render(settings, snapshot, cx));
+    let editor = editing.then(|| character_form::render(settings, snapshot, cx));
     widgets::card(theme)
         .child(row)
         .children(character_form::preview_reply(settings, Some(&id), theme))

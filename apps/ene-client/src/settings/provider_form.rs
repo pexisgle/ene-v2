@@ -368,10 +368,7 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
 
 /// The checkbox-style toggles for selecting tools from a fetched MCP list.
 fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let selection = settings
-        .fields
-        .get(TOOLS)
-        .map_or_else(String::new, |(_, field)| field.text(cx));
+    let selection = settings.fields[TOOLS].1.text(cx);
     let selected: std::collections::HashSet<_> = selection.split(',').map(str::trim).collect();
     let rows = settings.mcp_tools.iter().map(|tool| {
         let id = tool.clone();

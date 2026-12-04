@@ -171,7 +171,7 @@ fn add_companion(snapshot: &w::Snapshot, settings: &Settings, cx: &Context<Windo
                     [] => return,
                     [character] => w::Companion {
                         character_id: character.id.clone(),
-                        name: format!("{}のコンパニオン", character.profile.name),
+                        name: default_name(character),
                         ..Default::default()
                     },
                     _ => w::Companion::default(),
@@ -184,6 +184,11 @@ fn add_companion(snapshot: &w::Snapshot, settings: &Settings, cx: &Context<Windo
             cx.notify();
         },
     )
+}
+
+/// The name a new companion takes from its character.
+fn default_name(character: &w::Character) -> String {
+    format!("{}のコンパニオン", character.profile.name)
 }
 
 fn new_companion_form(
@@ -205,7 +210,7 @@ fn new_companion_form(
         let Some(character) = window.characters().iter().find(|c| c.id == *id) else {
             return;
         };
-        let name = format!("{}のコンパニオン", character.profile.name);
+        let name = default_name(character);
         let settings = window.editor();
         let old_name = settings.companion.name.clone();
         if settings
