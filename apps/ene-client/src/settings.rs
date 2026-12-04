@@ -393,16 +393,7 @@ impl Settings {
             .filter(|((_, role), _)| *role == Role::Synthesis as i32)
             .flat_map(|(_, ids)| ids)
             .cloned()
-            .map(|speaker| {
-                let detail = speaker
-                    .split_once(':')
-                    .map_or_else(|| speaker.clone(), |(id, _)| format!("ID: {id}"));
-                Choice {
-                    value: speaker.clone(),
-                    label: speaker,
-                    detail: Some(detail),
-                }
-            })
+            .map(Choice::speaker)
             .collect()
     }
 

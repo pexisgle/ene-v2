@@ -670,10 +670,7 @@ impl Onboarding {
             id: "onboard-speakers",
             selected,
             placeholder: "話者を選択",
-            choices: speakers
-                .iter()
-                .map(|speaker| speaker_choice(speaker))
-                .collect(),
+            choices: speakers.iter().cloned().map(Choice::speaker).collect(),
             on_select: move |value: String, _: &mut GpuiWindow, cx: &mut App| {
                 pod.update(cx, |pod, cx| {
                     pod.onboarding.speaker = Some(value);
@@ -731,15 +728,6 @@ fn saved_picker(
     )
 }
 
-fn speaker_choice(speaker: &str) -> Choice {
-    let label = speaker.split_once(':').map_or(speaker, |(_, label)| label);
-    Choice {
-        value: speaker.to_owned(),
-        label: label.to_owned(),
-        detail: None,
-    }
-}
-
 fn connection_for_setup(
     id: &str,
     saved: Option<&w::Connection>,
@@ -778,11 +766,12 @@ mod tests {
     fn speaker_options_keep_the_voicevox_style_id_when_selected() {
         use gpui::component::select::SelectItem;
         for style in ["3:ずんだもん（ノーマル）", "540:追加された話者"] {
-            let choice = speaker_choice(style);
+            let choice = Choice::speaker(style.to_owned());
             let (id, label) = style.split_once(':').unwrap();
             assert!(id.parse::<u64>().is_ok());
             assert_eq!(choice.title().as_str(), label);
             assert_eq!(choice.value(), style);
+            assert_eq!(choice.detail, Some(format!("ID: {id}")));
         }
     }
 
