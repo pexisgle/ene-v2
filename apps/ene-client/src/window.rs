@@ -101,10 +101,6 @@ pub(crate) struct Window {
     last_size: gpui::Size<gpui::Pixels>,
     #[cfg(any(windows, target_os = "linux"))]
     resize_anchor: Option<(i32, gpui::Size<gpui::Pixels>)>,
-    /// Re-sent size requests left for a pod on the Wayland layer shell, or
-    /// `None` for a toplevel. See `layout::retry_layer_resize`.
-    #[cfg(target_os = "linux")]
-    layer_resizes_left: Option<u8>,
     tail_left: bool,
 }
 
@@ -227,16 +223,7 @@ impl Window {
             last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
             #[cfg(any(windows, target_os = "linux"))]
             resize_anchor: None,
-            #[cfg(target_os = "linux")]
-            layer_resizes_left: None,
         }
-    }
-
-    /// Records that the pod opened as a layer surface, whose size GPUI can
-    /// revert to a stale compositor configure after a resize request.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn on_layer_shell(&mut self) {
-        self.layer_resizes_left = Some(layout::LAYER_RESIZE_RETRIES);
     }
 
     pub(crate) fn tray_action(

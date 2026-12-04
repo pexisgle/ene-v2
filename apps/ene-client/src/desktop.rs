@@ -26,62 +26,6 @@ fn pod_bounds(cx: &gpui::App) -> Bounds<gpui::Pixels> {
     }
 }
 
-/// The pod's window options for `kind`, opening at its bottom-right frame.
-fn pod_options(kind: WindowKind, cx: &gpui::App) -> WindowOptions {
-    WindowOptions {
-        kind,
-        window_background: WindowBackgroundAppearance::Transparent,
-        window_decorations: Some(WindowDecorations::Client),
-        window_bounds: Some(WindowBounds::Windowed(pod_bounds(cx))),
-        window_min_size: Some(size(px(POD_MIN.0), px(POD_MIN.1))),
-        app_id: Some("ene-client".into()),
-        is_movable: true,
-        is_resizable: false,
-        titlebar: None,
-        focus: true,
-        ..Default::default()
-    }
-}
-
-/// A Wayland toplevel cannot place itself, so the compositor puts the pod where
-/// it likes (sway centres it under Settings). Pin the pod to the bottom-right on
-/// the layer shell where the compositor offers one.
-#[cfg(target_os = "linux")]
-fn pod_kind(cx: &gpui::App) -> WindowKind {
-    if cx.compositor_name() == "Wayland" && crate::overlay::shell::wayland::layer_shell_available()
-    {
-        layer_shell_kind()
-    } else {
-        WindowKind::Floating
-    }
-}
-
-#[cfg(windows)]
-fn pod_kind(_: &gpui::App) -> WindowKind {
-    WindowKind::PopUp
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn pod_kind(_: &gpui::App) -> WindowKind {
-    WindowKind::Floating
-}
-
-/// The pod above ordinary windows at the bottom-right of the output, with the
-/// gaps of [`pod_bounds`]. The surface grows upwards as the bubble resizes and
-/// takes the keyboard only when clicked. A layer surface cannot be dragged.
-#[cfg(target_os = "linux")]
-fn layer_shell_kind() -> WindowKind {
-    use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
-    WindowKind::LayerShell(LayerShellOptions {
-        namespace: "ene-companion-pod".into(),
-        layer: Layer::Top,
-        anchor: Anchor::BOTTOM | Anchor::RIGHT,
-        margin: Some((px(0.), px(28.), px(64.), px(0.))),
-        keyboard_interactivity: KeyboardInteractivity::OnDemand,
-        ..Default::default()
-    })
-}
-
 /// The window and tray wiring handed to the gpui event loop.
 pub(crate) struct DesktopInit {
     pub(crate) window: window::WindowInit,
@@ -100,31 +44,44 @@ pub(crate) fn open(init: DesktopInit) {
         .run(move |cx| {
             ui::theme::init_components(cx);
             window::bind_keys(cx);
-            let kind = pod_kind(cx);
-            #[cfg(target_os = "linux")]
-            let layered = matches!(kind, WindowKind::LayerShell(_));
-            let result = gpui::open_window(pod_options(kind, cx), cx, move |win, cx| {
-                win.set_window_title("ene-companion-pod");
-                #[cfg(windows)]
-                if let Some(pod) = ene_platform_os::window::PodWindow::for_window(win) {
-                    pod.suppress_dwm_frame();
-                    pod.keep_topmost();
-                }
-                win.on_window_should_close(cx, |_, cx| {
-                    cx.quit();
-                    false
-                });
-                cx.new(|cx| window::Window::new(win, cx, init))
-            });
+            let bounds = pod_bounds(cx);
+            let result = gpui::open_window(
+                WindowOptions {
+                    #[cfg(windows)]
+                    kind: WindowKind::PopUp,
+                    #[cfg(not(windows))]
+                    kind: WindowKind::Floating,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(POD_MIN.0), px(POD_MIN.1))),
+                    app_id: Some("ene-client".into()),
+                    is_movable: true,
+                    is_resizable: false,
+                    titlebar: None,
+                    focus: true,
+                    ..Default::default()
+                },
+                cx,
+                move |win, cx| {
+                    win.set_window_title("ene-companion-pod");
+                    #[cfg(windows)]
+                    if let Some(pod) = ene_platform_os::window::PodWindow::for_window(win) {
+                        pod.suppress_dwm_frame();
+                        pod.keep_topmost();
+                    }
+                    win.on_window_should_close(cx, |_, cx| {
+                        cx.quit();
+                        false
+                    });
+                    cx.new(|cx| window::Window::new(win, cx, init))
+                },
+            );
             let Ok((handle, content)) = result else {
                 tracing::error!("desktop window could not be opened");
                 cx.quit();
                 return;
             };
-            #[cfg(target_os = "linux")]
-            if layered {
-                content.update(cx, |content, _| content.on_layer_shell());
-            }
             if open_settings {
                 content.update(cx, window::Window::open_settings);
             }
