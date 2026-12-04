@@ -12,9 +12,9 @@ use gpui::component::input::Textarea;
 
 const NAME_PLACEHOLDER: &str = "名前（例: ファイルサーバー）";
 const ARGS_PLACEHOLDER: &str = "追加の引数（1行に1つ）";
-const ENV_PLACEHOLDER: &str = "環境変数（KEY=VALUE を改行区切り）";
-const HEADERS_PLACEHOLDER: &str = "カスタムヘッダー（Name: Value を改行区切り）";
-const CWD_PLACEHOLDER: &str = "作業ディレクトリ（cwd）";
+pub(super) const ENV_PLACEHOLDER: &str = "環境変数（KEY=VALUE を改行区切り）";
+pub(super) const HEADERS_PLACEHOLDER: &str = "カスタムヘッダー（Name: Value を改行区切り）";
+pub(super) const CWD_PLACEHOLDER: &str = "作業ディレクトリ（cwd）";
 
 /// The three ways a connection can speak MCP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

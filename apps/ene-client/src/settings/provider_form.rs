@@ -1,6 +1,7 @@
 //! The provider editor: categorized presets, the MCP transport and only the
 //! fields the chosen kind uses.
 
+use super::mcp_wizard::{CWD_PLACEHOLDER, ENV_PLACEHOLDER, HEADERS_PLACEHOLDER};
 use super::save::split_list;
 use super::*;
 use crate::ui::widgets::ButtonStyle;
@@ -62,8 +63,8 @@ pub(super) fn specs(connection: &w::Connection) -> Vec<FieldSpec> {
         ),
         FieldSpec::line("アダプター ID", connection.adapter.clone()),
         FieldSpec::multi("詳細設定（JSON）", connection.options_json.clone(), 2),
-        FieldSpec::line("作業ディレクトリ（cwd）", connection.cwd.clone()),
-        FieldSpec::multi("環境変数（KEY=VALUE を改行区切り）", env.join("\n"), 3),
+        FieldSpec::line(CWD_PLACEHOLDER, connection.cwd.clone()),
+        FieldSpec::multi(ENV_PLACEHOLDER, env.join("\n"), 3),
         FieldSpec::line(
             "秘密情報を渡す環境変数名（secret_env_var）",
             connection.secret_env_var.clone(),
@@ -72,11 +73,7 @@ pub(super) fn specs(connection: &w::Connection) -> Vec<FieldSpec> {
             "認証ヘッダー名（空欄時は Bearer）",
             connection.auth_header.clone(),
         ),
-        FieldSpec::multi(
-            "カスタムヘッダー（Name: Value を改行区切り）",
-            headers.join("\n"),
-            3,
-        ),
+        FieldSpec::multi(HEADERS_PLACEHOLDER, headers.join("\n"), 3),
     ];
     specs.extend(schema_options::specs(&connection.options_json));
     specs
