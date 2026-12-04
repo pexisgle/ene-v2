@@ -1,23 +1,6 @@
 //! The built-in search presets. Model presets come from provider packages.
 use ene_rpc::{ProviderKind, ProviderPreset};
 
-fn preset(
-    label: &str,
-    kind: ProviderKind,
-    adapter: &str,
-    endpoint: &str,
-    signup_url: &str,
-) -> ProviderPreset {
-    ProviderPreset {
-        label: label.into(),
-        kind: kind.into(),
-        adapter: adapter.into(),
-        endpoint: endpoint.into(),
-        signup_url: signup_url.into(),
-        ..Default::default()
-    }
-}
-
 pub(crate) fn fallbacks() -> Vec<ProviderPreset> {
     [
         ("Mwmbl", "mwmbl", "https://api.mwmbl.org/api/v2/search/", ""),
@@ -42,8 +25,13 @@ pub(crate) fn fallbacks() -> Vec<ProviderPreset> {
         ),
     ]
     .into_iter()
-    .map(|(label, adapter, endpoint, signup)| {
-        preset(label, ProviderKind::Search, adapter, endpoint, signup)
+    .map(|(label, adapter, endpoint, signup_url)| ProviderPreset {
+        label: label.into(),
+        kind: ProviderKind::Search.into(),
+        adapter: adapter.into(),
+        endpoint: endpoint.into(),
+        signup_url: signup_url.into(),
+        ..Default::default()
     })
     .collect()
 }

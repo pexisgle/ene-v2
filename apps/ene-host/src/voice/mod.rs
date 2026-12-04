@@ -330,7 +330,7 @@ pub(crate) async fn transcribe_capture(
     let model = models.model(selection, connection).await?;
     let cancel = host.shutdown.child_token();
     let _cancel = cancel.clone().drop_guard();
-    let text = transcribe(&models, &model, rate, pcm, &cancel).await?;
+    let text = transcribe(&model, rate, pcm, &cancel).await?;
     if text.trim().is_empty() {
         return Ok(w::Transcription {
             is_final: finalize,

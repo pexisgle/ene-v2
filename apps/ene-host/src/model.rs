@@ -10,7 +10,7 @@ pub(crate) use endpoints::{check_endpoint, native_provider, receiver};
 pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
 
 use crate::{
-    error::{ApiError, invalid},
+    error::{ApiError, invalid, status_error},
     plugins::provider::PluginProvider,
     store,
 };
@@ -141,11 +141,9 @@ fn package_endpoint(
     endpoint: &str,
     connection: &Connection,
 ) -> Result<url::Url> {
+    // Registration lets only the Google package select this route.
     if matches!(route, ene_plugin::ProviderRoute::Rig(id) if id == ene_core::agent_platform::ADAPTER)
     {
-        if connection.plugin_id != "google-agent-platform" {
-            return Err(invalid("Google publisher routing requires its own package"));
-        }
         return check_endpoint(&agent_platform::publisher(connection)?);
     }
     check_endpoint(endpoint)
@@ -164,16 +162,14 @@ fn rig_adapter(
             compatible_config(endpoint, id == "sakura").connect(http),
         ))),
         ene_core::agent_platform::ADAPTER => Ok(Adapter::Google(
-            agent_platform::AgentPlatform::new(http, connection, Some(PLACEHOLDER_KEY))?,
+            agent_platform::AgentPlatform::new(http, connection)?,
         )),
-        id => {
-            let provider = native_provider(id)?;
-            let config = provider
-                .config(PLACEHOLDER_KEY)
-                .ok_or_else(|| invalid("unsupported provider adapter"))?
-                .with_base_url(endpoint);
-            Ok(Adapter::Native(Box::new(Native { provider, config })))
-        }
+        id => ProviderId::catalog(id)
+            .and_then(|provider| {
+                let config = provider.config(PLACEHOLDER_KEY)?.with_base_url(endpoint);
+                Some(Adapter::Native(Box::new(Native { provider, config })))
+            })
+            .ok_or_else(|| invalid("unknown native provider")),
     }
 }
 
@@ -284,7 +280,11 @@ impl Models {
         ))
         .await?;
         let list_override = wasm_list.then(|| Box::new(plugin.clone()));
-        let (adapter, http) = match route {
+        let http = DynHttpClient::new(crate::plugins::provider::PackageHttp::new(
+            plugin.clone(),
+            self.http.clone(),
+        ));
+        let adapter = match route {
             ProviderRoute::Wasm => {
                 if connection.plugin_id == "voicevox"
                     && plugin.extension == ene_plugin::Extension::Tts
@@ -294,21 +294,12 @@ impl Models {
                 let client = OpenAIConfig::new("plugin")
                     .with_base_url(&endpoint)
                     .connect(plugin.clone());
-                let adapter = Adapter::Plugin {
+                Adapter::Plugin {
                     client: Box::new(client),
                     provider: Box::new(plugin),
-                };
-                let http = DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.http.clone()));
-                (adapter, http)
+                }
             }
-            ProviderRoute::Rig(id) => {
-                let http = DynHttpClient::new(crate::plugins::provider::PackageHttp::new(
-                    plugin,
-                    self.http.clone(),
-                ));
-                let adapter = rig_adapter(&id, &endpoint, &connection, http.clone())?;
-                (adapter, http)
-            }
+            ProviderRoute::Rig(id) => rig_adapter(&id, &endpoint, &connection, http.clone())?,
         };
         if let Some(accepts_images) = selection
             .image_input
@@ -334,10 +325,7 @@ impl Models {
     pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
         use rig_core::http_client::HttpClientExt as _;
         let connection = &model.connection;
-        if connection.kind != ProviderKind::Plugin
-            || connection.plugin_id != "openrouter"
-            || model.plugin().is_some()
-        {
+        if connection.plugin_id != "openrouter" || model.plugin().is_some() {
             return Ok(());
         }
         let request = http::Request::get(format!("{}/key", model.endpoint.trim_end_matches('/')));
@@ -348,22 +336,10 @@ impl Models {
         .await
         .ok()
         .and_then(Result::ok)
-        .ok_or(ApiError(
-            ErrorCode::Unavailable,
-            "configured provider unavailable",
-        ))?;
+        .ok_or(status_error(None))?;
         match response.status() {
             status if status.is_success() => Ok(()),
-            http::StatusCode::UNAUTHORIZED => {
-                Err(ApiError(ErrorCode::Unauthenticated, "provider rejected credentials").into())
-            }
-            http::StatusCode::FORBIDDEN => {
-                Err(ApiError(ErrorCode::PermissionDenied, "provider denied access").into())
-            }
-            http::StatusCode::TOO_MANY_REQUESTS => {
-                Err(ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached").into())
-            }
-            _ => Err(ApiError(ErrorCode::Unavailable, "configured provider unavailable").into()),
+            status => Err(status_error(Some(status)).into()),
         }
     }
 }
@@ -457,7 +433,8 @@ impl Model {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
-        if let Some(plugin) = self.list_override.as_deref().or_else(|| self.plugin()) {
+        // A Wasm-routed provider always lists through its package.
+        if let Some(plugin) = self.list_override.as_deref() {
             if plugin.extension == ene_plugin::Extension::Tts {
                 return plugin.voices().await;
             }

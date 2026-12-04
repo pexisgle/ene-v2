@@ -116,11 +116,8 @@ async fn bundled_sakura_embeddings_keep_pinned_and_discovered_widths() -> Result
         ("multilingual-e5-large", 1024, 1024),
         ("custom-model", 0, 7),
     ] {
-        assert_eq!(
-            catalog::embedding_dimensions(&fixture.connection, name),
-            known
-        );
         let model = fixture.model(Role::Embedding, name, known).await?;
+        assert_eq!(model.metadata.embedding_dimensions, known);
         let vectors = model
             .embed(vec!["sample".into()], &CancellationToken::new())
             .await?;
@@ -180,7 +177,7 @@ async fn bundled_openai_speech_preserves_pcm_and_transcribes_wav_multipart() -> 
         let fixture = Fixture::start(package, Role::Transcription, stt).await?;
         let model = fixture.model(Role::Transcription, "whisper-1", 0).await?;
         assert_eq!(
-            crate::voice::transcribe(&fixture.models, &model, 16_000, pcm.into(), &cancel).await?,
+            crate::voice::transcribe(&model, 16_000, pcm.into(), &cancel).await?,
             "transcribed"
         );
     }
@@ -204,14 +201,8 @@ async fn bundled_raw_stt_sends_wav_and_decodes_plain_text() -> Result<()> {
     let fixture = Fixture::start("raw-stt", Role::Transcription, api).await?;
     let model = fixture.model(Role::Transcription, "raw", 0).await?;
     assert_eq!(
-        crate::voice::transcribe(
-            &fixture.models,
-            &model,
-            16_000,
-            vec![1, 0, 2, 0],
-            &CancellationToken::new()
-        )
-        .await?,
+        crate::voice::transcribe(&model, 16_000, vec![1, 0, 2, 0], &CancellationToken::new())
+            .await?,
         "raw transcript"
     );
     Ok(())
@@ -257,7 +248,7 @@ async fn bundled_gemini_speaks_and_transcribes_on_its_native_endpoints() -> Resu
         .model(Role::Transcription, "gemini-3-flash-preview", 0)
         .await?;
     assert_eq!(
-        crate::voice::transcribe(&fixture.models, &model, 16_000, pcm.into(), &cancel).await?,
+        crate::voice::transcribe(&model, 16_000, pcm.into(), &cancel).await?,
         "voice transcript"
     );
     Ok(())

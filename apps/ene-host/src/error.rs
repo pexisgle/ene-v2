@@ -22,15 +22,28 @@ pub(crate) fn rpc(error: anyhow::Error) -> ConnectError {
         return ConnectError::new(*code, *message);
     }
     if let Some(source) = error.downcast_ref::<reqwest::Error>() {
-        return match source.status().map(|status| status.as_u16()) {
-            Some(401) => ConnectError::unauthenticated("provider rejected credentials"),
-            Some(403) => ConnectError::permission_denied("provider denied access"),
-            Some(429) => ConnectError::resource_exhausted("provider rate limit reached"),
-            _ => ConnectError::unavailable("configured provider unavailable"),
-        };
+        let ApiError(code, message) = status_error(source.status());
+        return ConnectError::new(code, message);
     }
     tracing::warn!("host operation failed");
     ConnectError::internal("host operation failed")
+}
+
+/// What a provider's HTTP status means to the client. The messages are fixed,
+/// so neither the provider's reply nor a credential reaches a diagnostic.
+pub(crate) fn status_error(status: Option<http::StatusCode>) -> ApiError {
+    match status {
+        Some(http::StatusCode::UNAUTHORIZED) => {
+            ApiError(ErrorCode::Unauthenticated, "provider rejected credentials")
+        }
+        Some(http::StatusCode::FORBIDDEN) => {
+            ApiError(ErrorCode::PermissionDenied, "provider denied access")
+        }
+        Some(http::StatusCode::TOO_MANY_REQUESTS) => {
+            ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached")
+        }
+        _ => ApiError(ErrorCode::Unavailable, "configured provider unavailable"),
+    }
 }
 
 pub(crate) fn invalid(message: &'static str) -> anyhow::Error {

@@ -106,7 +106,10 @@ impl Model {
                         } else {
                             String::from("Tool unavailable for this turn.").into()
                         };
-                        let text = truncate_bytes(&output.text, TOOL_OUTPUT_BYTES);
+                        // Cut on a character boundary, so text charged to the
+                        // budget by length stays inside the limit.
+                        let text =
+                            &output.text[..output.text.floor_char_boundary(TOOL_OUTPUT_BYTES)];
                         tool_context += text.len() + 128;
                         let mut content = vec![ToolResultContent::text(text)];
                         if let Some(frame) = output.frame {
@@ -227,19 +230,6 @@ pub(crate) fn truncate(text: &str, limit: usize) -> &str {
     }
 }
 
-/// Truncates to a byte count on a character boundary, so text that is charged
-/// to the budget by length stays inside the limit it was charged against.
-pub(crate) fn truncate_bytes(text: &str, limit: usize) -> &str {
-    if text.len() <= limit {
-        return text;
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 /// The budget is counted in bytes and usage is reported in tokens; a token is
 /// estimated at four bytes so both units agree on one measurement.
 fn estimated_tokens(bytes: usize) -> usize {
@@ -320,18 +310,7 @@ pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
         ProviderError::ProviderResponse(response) => response.status,
         _ => None,
     };
-    match status {
-        Some(http::StatusCode::UNAUTHORIZED) => {
-            ApiError(ErrorCode::Unauthenticated, "provider rejected credentials").into()
-        }
-        Some(http::StatusCode::FORBIDDEN) => {
-            ApiError(ErrorCode::PermissionDenied, "provider denied access").into()
-        }
-        Some(http::StatusCode::TOO_MANY_REQUESTS) => {
-            ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached").into()
-        }
-        _ => ApiError(ErrorCode::Unavailable, "configured provider unavailable").into(),
-    }
+    crate::error::status_error(status).into()
 }
 
 pub(super) fn validate_embeddings(
@@ -401,16 +380,6 @@ mod tests {
         assert_eq!(truncate("あいうえお", 0), "");
         assert_eq!(truncate("あいうえお", 99), "あいうえお");
         assert_eq!(truncate("abcdef", 3), "abc");
-    }
-
-    #[test]
-    fn byte_truncation_stops_on_a_character_boundary() {
-        assert_eq!(truncate_bytes("abcdef", 3), "abc");
-        assert_eq!(truncate_bytes("abcdef", 99), "abcdef");
-        // Each character is three bytes, so four bytes keep one of them.
-        assert_eq!(truncate_bytes("あいうえお", 4), "あ");
-        assert_eq!(truncate_bytes("あいうえお", 0), "");
-        assert_eq!(truncate_bytes("あいうえお", 9), "あいう");
     }
 
     #[test]

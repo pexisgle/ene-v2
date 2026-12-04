@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use bytes::Bytes;
 use ene_core::agent_platform::Options;
 use ene_rpc::Connection;
-use http::{HeaderValue, Method, Request, Response, Uri};
+use http::{Method, Request, Response, Uri};
 use rig_core::{
     catalog::Catalog,
     http_client::{self, HttpClientExt, LazyBody, MultipartForm, StreamingResponse},
@@ -84,32 +84,19 @@ fn valid_model(model: &str) -> bool {
         })
 }
 
+/// Sends through the package's HTTP client, which attaches the real
+/// credential, so no key is held here.
 #[derive(Clone)]
 pub(super) struct AgentPlatform {
     http: http_client::DynHttpClient,
     publisher: String,
-    key: HeaderValue,
 }
 
 impl AgentPlatform {
-    pub(super) fn new(
-        http: http_client::DynHttpClient,
-        connection: &Connection,
-        secret: Option<&str>,
-    ) -> Result<Self> {
-        let publisher = publisher(connection)?;
-        let mut key = HeaderValue::from_str(secret.filter(|key| !key.is_empty()).ok_or({
-            crate::error::ApiError(
-                connectrpc::ErrorCode::Unauthenticated,
-                "Google API key missing",
-            )
-        })?)
-        .map_err(|_| invalid("invalid Google API key"))?;
-        key.set_sensitive(true);
+    pub(super) fn new(http: http_client::DynHttpClient, connection: &Connection) -> Result<Self> {
         Ok(Self {
             http,
-            publisher,
-            key,
+            publisher: publisher(connection)?,
         })
     }
 
@@ -126,7 +113,6 @@ impl AgentPlatform {
             PublisherHttp {
                 http: self.http.clone(),
                 publisher: self.publisher.clone(),
-                key: self.key.clone(),
             },
         )
         .erase())
@@ -150,7 +136,6 @@ impl AgentPlatform {
 
     async fn verify_model(&self, model: &'static str) -> Result<Option<&'static str>> {
         let request = Request::post(format!("{}/{model}:countTokens", self.publisher))
-            .header("x-goog-api-key", self.key.clone())
             .header("content-type", "application/json")
             .body(Bytes::from_static(
                 br#"{"contents":[{"role":"user","parts":[{"text":"Hi"}]}]}"#,
@@ -161,16 +146,9 @@ impl AgentPlatform {
             return Ok(None);
         };
         match response.status() {
-            http::StatusCode::UNAUTHORIZED => Err(crate::error::ApiError(
-                connectrpc::ErrorCode::Unauthenticated,
-                "provider rejected credentials",
-            )
-            .into()),
-            http::StatusCode::FORBIDDEN => Err(crate::error::ApiError(
-                connectrpc::ErrorCode::PermissionDenied,
-                "provider denied access",
-            )
-            .into()),
+            status @ (http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN) => {
+                Err(crate::error::status_error(Some(status)).into())
+            }
             status if status.is_success() => {
                 let Ok(Ok(bytes)) = tokio::time::timeout(
                     Duration::from_secs(4),
@@ -196,7 +174,6 @@ impl AgentPlatform {
 struct PublisherHttp {
     http: http_client::DynHttpClient,
     publisher: String,
-    key: HeaderValue,
 }
 
 impl PublisherHttp {
@@ -220,9 +197,6 @@ impl PublisherHttp {
         *request.uri_mut() = format!("{}/{model}:{suffix}", self.publisher)
             .parse::<Uri>()
             .ok()?;
-        request
-            .headers_mut()
-            .insert("x-goog-api-key", self.key.clone());
         Some(request)
     }
 }
@@ -282,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn publisher_routes_only_generate_content_and_sets_a_sensitive_key() -> Result<()> {
+    fn publisher_routes_only_generate_content() -> Result<()> {
         let publisher = PublisherHttp {
             http: http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
                 reqwest::Client::new(),
@@ -293,11 +267,6 @@ mod tests {
                     .into(),
                 ..Default::default()
             })?,
-            key: {
-                let mut key = HeaderValue::from_static("fixture");
-                key.set_sensitive(true);
-                key
-            },
         };
         let request =
             Request::post("/v1beta/models/gemini-test:streamGenerateContent?alt=sse").body(())?;
@@ -306,7 +275,6 @@ mod tests {
             routed.uri().to_string(),
             "https://asia-northeast1-aiplatform.googleapis.com/v1/projects/test-project/locations/asia-northeast1/publishers/google/models/gemini-test:streamGenerateContent?alt=sse",
         );
-        assert!(routed.headers()["x-goog-api-key"].is_sensitive());
         let other = Request::post("/v1beta/models/gemini-test:countTokens").body(())?;
         assert!(publisher.route(other).is_none());
         Ok(())

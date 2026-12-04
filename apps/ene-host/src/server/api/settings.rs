@@ -227,7 +227,7 @@ async fn check(
                 .map_err(rpc)?;
             }
             Some(Role::Transcription) => {
-                crate::voice::transcribe(models, &model, 24_000, vec![0; 24_000], cancel)
+                crate::voice::transcribe(&model, 24_000, vec![0; 24_000], cancel)
                     .await
                     .map_err(rpc)?;
             }

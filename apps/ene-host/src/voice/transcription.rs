@@ -1,7 +1,7 @@
 //! Transcription: capture resampled to 16 kHz, then one engine call.
 
 use super::{TRANSCRIPTION_RATE, options::Options};
-use crate::model::{Model, Models};
+use crate::model::Model;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ene_rpc::pcm::{encode_wav, resample_pcm16_mono};
@@ -14,7 +14,6 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const DEFAULT_STT_PATH: &str = "/audio/transcriptions";
 
 pub(crate) async fn transcribe(
-    models: &Models,
     model: &Model,
     rate: u32,
     pcm: Vec<u8>,
@@ -61,7 +60,7 @@ pub(crate) async fn transcribe(
         return Ok(reply.text);
     }
     if model.raw_transcription {
-        return raw_stt(models, model, &pcm, &options, cancel).await;
+        return raw_stt(model, &pcm, &options, cancel).await;
     }
     let mut request = TranscriptionRequestBuilder::new(encode_wav_16k(pcm).await?)
         .filename(Some("input.wav".into()));
@@ -84,9 +83,9 @@ pub(crate) async fn transcribe(
     Ok(reply.text)
 }
 
-/// `Protocol::Raw`: the endpoint takes a WAV body and answers plain UTF-8 text.
+/// The package's `raw` route: the endpoint takes a WAV body and answers plain
+/// UTF-8 text. The package's HTTP client attaches the credential.
 async fn raw_stt(
-    models: &Models,
     model: &Model,
     pcm: &[u8],
     options: &Options,
@@ -99,17 +98,10 @@ async fn raw_stt(
         options.path(DEFAULT_STT_PATH)
     );
     let wav = encode_wav_16k(pcm.to_vec()).await?;
-    let mut request = http::Request::post(url)
+    let request = http::Request::post(url)
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
-        .header(http::header::ACCEPT, "text/plain");
-    if model.connection.kind != ene_rpc::ProviderKind::Plugin
-        && let Some(secret) = models.credential(&model.connection).await?
-    {
-        let mut value = http::HeaderValue::from_str(&format!("Bearer {secret}"))?;
-        value.set_sensitive(true);
-        request = request.header(http::header::AUTHORIZATION, value);
-    }
-    let request = request.body(bytes::Bytes::from(wav))?;
+        .header(http::header::ACCEPT, "text/plain")
+        .body(bytes::Bytes::from(wav))?;
     let read = async {
         let response = model
             .http

@@ -55,10 +55,7 @@ impl ModelCatalog {
     }
 
     pub(crate) fn metadata(&self, connection: &Connection, model: &str) -> ModelMetadata {
-        let mut result = ModelMetadata {
-            embedding_dimensions: embedding_dimensions(connection, model),
-            ..Default::default()
-        };
+        let mut result = ModelMetadata::default();
         if let Some(spec) = self.spec(connection, model) {
             result.context_window = spec.context_window.unwrap_or_default();
             result.max_output_tokens = spec.max_output_tokens.unwrap_or_default();
@@ -78,22 +75,6 @@ fn vendor(connection: &Connection) -> Option<&'static str> {
         (_, "api.openai.com") => Some("openai"),
         (_, "api.ai.sakura.ad.jp") => Some("sakura"),
         _ => None,
-    }
-}
-
-pub(crate) fn embedding_dimensions(connection: &Connection, model: &str) -> u32 {
-    if connection.adapter != "sakura" && vendor(connection) != Some("sakura") {
-        return 0;
-    }
-    let name = model.rsplit('/').next().unwrap_or_default();
-    // Legacy native connections must retain their historical vector width even
-    // when the corresponding package has been removed. Packaged models use its manifest.
-    if name.eq_ignore_ascii_case("multilingual-e5-large") {
-        1024
-    } else if name.eq_ignore_ascii_case("qwen3-embedding-4b") {
-        2560
-    } else {
-        0
     }
 }
 
