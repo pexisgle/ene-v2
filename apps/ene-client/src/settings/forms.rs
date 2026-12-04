@@ -58,24 +58,8 @@ impl Detail {
     }
 }
 
-/// Draws the open form's body, whatever kind it is.
-pub(super) fn form_body(settings: &Settings, cx: &Context<Window>) -> AnyElement {
-    match settings.open_form() {
-        Some(Form::Provider) => provider_form::render(settings, cx),
-        Some(Form::Role) => role_editor::render(settings, cx),
-        Some(Form::Credential) => credentials::render(settings, cx),
-        Some(Form::Character) => div()
-            .text_xs()
-            .text_color(Theme::strawberry_milk().ink_muted)
-            .child("キャラクターは一覧から編集してください。")
-            .into_any_element(),
-        Some(form) => simple_form(settings, form, cx),
-        None => div().into_any_element(),
-    }
-}
-
 /// Fields plus extras plus the confirm/close footer.
-fn simple_form(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
+pub(super) fn form_body(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
     let field = |index| match (form, index) {
         (Form::Companion, COMPANION_AVATAR) => {
             character_form::avatar_field(settings, index, "", cx)

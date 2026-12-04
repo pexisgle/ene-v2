@@ -32,7 +32,7 @@ pub(super) fn row(
         .when(settings.editing(Form::Package, &id), |card| {
             card.child(widgets::expansion_fence(
                 theme,
-                forms::form_body(settings, cx),
+                forms::form_body(settings, Form::Package, cx),
             ))
         })
         .into_any_element()

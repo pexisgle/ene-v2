@@ -60,7 +60,7 @@ pub(super) fn row(
                 cx.notify();
             }),
         ));
-    let editor = editing.then(|| forms::form_body(settings, cx));
+    let editor = editing.then(|| provider_form::render(settings, cx));
     let key_editor = keying.then(|| credentials::render(settings, cx));
     widgets::card(theme)
         .child(summary)

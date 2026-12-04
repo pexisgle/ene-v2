@@ -68,7 +68,7 @@ pub(super) fn render(
             Some(character_actions(settings, cx)),
             &theme,
         ))
-        .children(import_open.then(|| forms::form_body(settings, cx)))
+        .children(import_open.then(|| forms::form_body(settings, Form::Package, cx)))
         .children(create_panel)
         .child(
             div()
@@ -234,7 +234,7 @@ fn new_companion_form(
             },
             theme,
         ))
-        .child(forms::form_body(settings, cx))
+        .child(forms::form_body(settings, Form::Companion, cx))
         .into_any_element()
 }
 
@@ -260,7 +260,7 @@ fn companion_row(
         .child(controls(settings, companion, resident, theme, cx));
     let editor = settings
         .editing(Form::Companion, &id)
-        .then(|| forms::form_body(settings, cx));
+        .then(|| forms::form_body(settings, Form::Companion, cx));
     widgets::card(theme)
         .child(row)
         .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))

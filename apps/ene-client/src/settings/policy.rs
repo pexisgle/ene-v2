@@ -51,7 +51,7 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
                         theme,
-                        forms::form_body(settings, cx),
+                        forms::form_body(settings, Form::Rule, cx),
                     ))
                 }),
         )
@@ -60,7 +60,7 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
             widgets::card(theme).when(settings.creating(Form::Policy), |this| {
                 this.child(widgets::expansion_fence(
                     theme,
-                    forms::form_body(settings, cx),
+                    forms::form_body(settings, Form::Policy, cx),
                 ))
             }),
         )

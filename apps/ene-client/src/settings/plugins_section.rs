@@ -54,7 +54,7 @@ pub(super) fn plugins_and_danger(
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
                         theme,
-                        forms::form_body(settings, cx),
+                        forms::form_body(settings, Form::Plugin, cx),
                     ))
                 })
                 .when(settings.data.plugins.is_empty(), |this| {
@@ -72,7 +72,7 @@ pub(super) fn plugins_and_danger(
                 .when(add_client, |this| {
                     this.child(widgets::expansion_fence(
                         theme,
-                        forms::form_body(settings, cx),
+                        forms::form_body(settings, Form::ClientPlugin, cx),
                     ))
                 })
                 .children(client_plugins(local, theme, cx)),
