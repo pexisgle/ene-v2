@@ -246,9 +246,9 @@ pub(super) fn apply_size(
         return;
     }
     if window.last_size == desired {
-        // GPUI resizes asynchronously on Windows. The resize event redraws us
-        // with the actual viewport, which may be a frame later than the request.
-        #[cfg(windows)]
+        // GPUI resizes asynchronously on Windows and X11. The resize event redraws
+        // us with the actual viewport, which may be a frame later than the request.
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some((bottom, requested)) = window.resize_anchor
             && gpui_window
                 .viewport_size()
@@ -265,7 +265,8 @@ pub(super) fn apply_size(
     let requested = gpui_window.display(cx).map_or(desired, |display| {
         desired.min(&display.visible_bounds().size)
     });
-    #[cfg(windows)]
+    // Wayland has no X11 handle and places the window itself.
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(pod) = ene_platform_os::window::PodWindow::for_window(gpui_window) {
         let bottom = window
             .resize_anchor

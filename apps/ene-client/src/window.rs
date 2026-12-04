@@ -99,7 +99,7 @@ pub(crate) struct Window {
     voice: VoiceDiagnostics,
     events: mpsc::UnboundedSender<VoiceEvent>,
     last_size: gpui::Size<gpui::Pixels>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     resize_anchor: Option<(i32, gpui::Size<gpui::Pixels>)>,
     tail_left: bool,
 }
@@ -221,7 +221,7 @@ impl Window {
             events,
             tail_left: false,
             last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             resize_anchor: None,
         }
     }

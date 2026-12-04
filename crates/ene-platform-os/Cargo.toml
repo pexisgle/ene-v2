@@ -35,6 +35,7 @@ windows = { version = "0.62", features = [
 xcap = { version = "0.9.10", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
 ashpd = { version = "0.13.13", default-features = false, features = ["screenshot", "async-io"] }
 enigo = "0.6"
 ksni = "0.3.8"

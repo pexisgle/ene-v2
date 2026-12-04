@@ -23,6 +23,9 @@ pub use sensor::observe;
 pub mod perch;
 #[cfg(windows)]
 pub mod window;
+#[cfg(target_os = "linux")]
+#[path = "window_x11.rs"]
+pub mod window;
 #[cfg(windows)]
 pub mod windows;
 
