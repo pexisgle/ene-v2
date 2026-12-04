@@ -85,13 +85,11 @@ pub(super) fn save_form(
     let drafts = Drafts { settings, cx };
     let action = match form {
         Form::Credential => credential_action(&drafts).ok_or("API キーを入力してください。"),
-        Form::Character => {
-            character_action(&drafts).ok_or("キャラクターの名前を入力してください。")
-        }
+        Form::Character => Ok(character_action(&drafts)),
         Form::Provider => provider_action(&drafts),
         Form::Companion | Form::Role => companion_action(&drafts, form),
         Form::Policy => Ok(policy_action(&drafts)),
-        Form::Rule => rule_action(&drafts).ok_or("ルールを適用する操作を入力してください。"),
+        Form::Rule => Ok(rule_action(&drafts)),
         Form::Plugin if drafts.text(0).is_empty() => {
             Err("プラグインのフォルダーを選んでください。")
         }
@@ -136,15 +134,6 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     let mut connection = settings.connection.clone();
     connection.name = drafts.text(NAME);
     connection.endpoint = drafts.text(ENDPOINT);
-    if connection.name.is_empty() {
-        return Err("接続先の名前を入力してください。");
-    }
-    if connection.kind != w::ProviderKind::McpStdio
-        && connection.kind != w::ProviderKind::Plugin
-        && connection.endpoint.is_empty()
-    {
-        return Err("接続先の URL を入力してください。");
-    }
     connection.command = drafts.text(COMMAND);
     connection.args = drafts.lines(ARGS);
     connection.plugin_id = drafts.text(PLUGIN_ID);
@@ -232,11 +221,8 @@ pub(super) fn profile(settings: &Settings, cx: &App) -> w::Profile {
     }
 }
 
-fn character_action(drafts: &Drafts<'_>) -> Option<Action> {
+fn character_action(drafts: &Drafts<'_>) -> Action {
     let profile = profile(drafts.settings, drafts.cx);
-    if profile.name.trim().is_empty() {
-        return None;
-    }
     let mut character = drafts.settings.character.clone();
     character.profile = Some(profile).into();
     character.avatar = drafts.text(7);
@@ -248,11 +234,11 @@ fn character_action(drafts: &Drafts<'_>) -> Option<Action> {
         ..Default::default()
     })
     .into();
-    Some(Action::PutCharacter(w::CharacterChange {
+    Action::PutCharacter(w::CharacterChange {
         mutation: mutation(character.revision),
         character: Some(character).into(),
         ..Default::default()
-    }))
+    })
 }
 
 fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {
@@ -260,14 +246,6 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
     let mut companion = settings.companion.clone();
     if form == Form::Companion {
         let name = drafts.text(0);
-        if settings.creating(Form::Companion) {
-            if companion.character_id.is_empty() {
-                return Err("キャラクターを選んでください。");
-            }
-            if name.trim().is_empty() {
-                return Err("コンパニオンの名前を入力してください。");
-            }
-        }
         if !name.is_empty() {
             companion.name = name;
         }
@@ -275,23 +253,19 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
             let value = drafts.text(index);
             (!value.is_empty()).then_some(value)
         };
-        let number = |index, range: std::ops::RangeInclusive<f32>| {
+        let number = |index| {
             text(index)
                 .map(|text| {
-                    text.parse::<f32>()
-                        .ok()
-                        .filter(|number| range.contains(number))
-                        .ok_or(match index {
-                            3 | 4 => "「アバターと配置」の初期位置を数値で入力してください。",
-                            5 => "「アバターと配置」の表示サイズを 50〜200 の数値で入力してください。",
-                            7 => "「声と読み上げ」の話速を 0.5〜2.0 の数値で入力してください。",
-                            _ => "「声と読み上げ」の音高を -0.15〜0.15 の数値で入力してください。",
-                        })
+                    text.parse::<f32>().map_err(|_| match index {
+                        3 | 4 => "「アバターと配置」の初期位置を数値で入力してください。",
+                        5 => "「アバターと配置」の表示サイズを数値で入力してください。",
+                        7 => "「声と読み上げ」の話速を数値で入力してください。",
+                        _ => "「声と読み上げ」の音高を数値で入力してください。",
+                    })
                 })
                 .transpose()
         };
-        let coordinates = f32::MIN..=f32::MAX;
-        let position = match (number(3, coordinates.clone())?, number(4, coordinates)?) {
+        let position = match (number(3)?, number(4)?) {
             (None, None) => None,
             (Some(x), Some(y)) => Some(w::AvatarPosition {
                 x,
@@ -304,13 +278,13 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
             model: text(1),
             monitor: text(2),
             position: position.into(),
-            size_percent: number(5, 50.0..=200.0)?,
+            size_percent: number(5)?,
             ..Default::default()
         };
         let voice = w::VoiceOverride {
             speaker: text(6),
-            speed: number(7, 0.5..=2.0)?,
-            pitch: number(8, -0.15..=0.15)?,
+            speed: number(7)?,
+            pitch: number(8)?,
             style: text(9),
             ..Default::default()
         };
@@ -318,9 +292,6 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
         companion.voice_override = Some(voice).into();
     } else {
         let model = drafts.text(0);
-        if settings.connection.id.is_empty() || model.is_empty() {
-            return Err("接続先とモデル ID を指定してください。");
-        }
         let previous = companion
             .models
             .iter()
@@ -376,17 +347,14 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
     })
 }
 
-fn rule_action(drafts: &Drafts<'_>) -> Option<Action> {
+fn rule_action(drafts: &Drafts<'_>) -> Action {
     let operation = drafts.text(0);
-    if operation.is_empty() {
-        return None;
-    }
     let mode = if drafts.settings.rule_allow {
         w::RuleEffect::Allow
     } else {
         w::RuleEffect::Deny
     };
-    Some(Action::PutRule(w::RuleChange {
+    Action::PutRule(w::RuleChange {
         mutation: mutation(0),
         rule: Some(w::Rule {
             operation,
@@ -396,7 +364,7 @@ fn rule_action(drafts: &Drafts<'_>) -> Option<Action> {
         })
         .into(),
         ..Default::default()
-    }))
+    })
 }
 
 fn package_action(drafts: &Drafts<'_>) -> Option<Action> {
