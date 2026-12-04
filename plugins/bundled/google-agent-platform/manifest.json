@@ -1,8 +1,8 @@
 {
-  "contract_version": 9,
+  "contract_version": 10,
   "id": "google-agent-platform",
   "name": "Google Agent Platform",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entrypoints": [
     {
       "id": "models",

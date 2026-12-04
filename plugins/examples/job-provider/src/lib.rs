@@ -114,7 +114,7 @@ mod guest {
 
     ene_plugin::export! {
         pub fn ene_initialize() -> Result<LlmCapabilities, Failure> {
-            Ok(LlmCapabilities { generate: true, tool_calls: true, model_list: true, ..Default::default() })
+            Ok(LlmCapabilities { generate: true, tool_calls: true, model_list: true })
         }
     }
     ene_plugin::export! {

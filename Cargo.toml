@@ -14,7 +14,6 @@ members = [
     "plugins/bundled/voicevox",
     "plugins/shared/voicevox-api",
     "plugins/examples/job-provider",
-    "plugins/examples/openrouter-wasm",
     "plugins/examples/reference",
 ]
 resolver = "3"

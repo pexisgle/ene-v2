@@ -31,8 +31,6 @@ enum Expected {
     /// The operation has no terminal-event contract of its own; only the
     /// extension gate applies, and the value carries the answer.
     Any,
-    /// One raw HTTP exchange, terminated by a chunk with `done`.
-    Http,
     /// Normalized generation events terminated by Finish.
     Generation,
     /// Exactly one model list.
@@ -70,7 +68,6 @@ impl Events {
         Self {
             extension: operation.extension(),
             expected: match operation {
-                Operation::GenerateHttp { .. } => Expected::Http,
                 Operation::Generate { .. } => Expected::Generation,
                 Operation::ListModels { .. } => Expected::Models,
                 Operation::Synthesize { .. } => Expected::Audio,
@@ -113,14 +110,6 @@ impl Events {
                     bail!(ContractError);
                 }
                 Progress::Finished
-            }
-            (Expected::Http, Event::Http { chunk }) => {
-                http(chunk)?;
-                if chunk.done {
-                    Progress::Finished
-                } else {
-                    Progress::Streaming
-                }
             }
             (
                 Expected::Audio,
@@ -193,9 +182,7 @@ impl Events {
     pub fn finish(&self) -> Result<()> {
         let complete = match self.expected {
             Expected::Any => true,
-            Expected::Http | Expected::Models | Expected::Generation => {
-                self.progress == Progress::Finished
-            }
+            Expected::Models | Expected::Generation => self.progress == Progress::Finished,
             Expected::Audio | Expected::Transcription => {
                 self.needs_result() || self.progress == Progress::Finished
             }
@@ -208,22 +195,6 @@ impl Events {
             bail!(ContractError)
         }
     }
-}
-
-fn http(chunk: &HttpChunk) -> Result<()> {
-    if chunk.handle.len() > 1024
-        || chunk.headers.len() > MAX_HTTP_HEADER_FIELDS
-        || chunk
-            .headers
-            .iter()
-            .map(|(key, value)| key.len() + value.len())
-            .sum::<usize>()
-            > MAX_HTTP_HEADER_BYTES
-        || chunk.data_base64.len() > MAX_CHUNK
-    {
-        bail!(ContractError);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -256,14 +227,12 @@ mod tests {
         assert!(events.finish().is_err());
         assert!(
             events
-                .accept(&Event::Http {
-                    chunk: HttpChunk {
-                        handle: String::new(),
-                        status: 200,
-                        headers: Default::default(),
-                        data_base64: String::new(),
-                        done: true,
-                    }
+                .accept(&Event::Generation {
+                    event: GenerationEvent::Finish {
+                        reason: GenerationStop::Stop,
+                        usage: GenerationUsage::default(),
+                        context: None,
+                    },
                 })
                 .is_err()
         );

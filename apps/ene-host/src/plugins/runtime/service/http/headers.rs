@@ -13,7 +13,7 @@ pub(crate) fn is_host_owned(name: &HeaderName) -> bool {
 
 /// Whether a reply header must not reach the plugin or the caller: the host's
 /// own credential and transport details.
-pub(crate) fn is_protected_reply(name: &HeaderName) -> bool {
+pub(super) fn is_protected_reply(name: &HeaderName) -> bool {
     is_host_owned(name) || matches!(name.as_str(), "set-cookie" | "transfer-encoding")
 }
 

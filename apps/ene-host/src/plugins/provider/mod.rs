@@ -3,7 +3,6 @@ mod native;
 mod routing;
 mod token;
 pub(crate) use native::PackageHttp;
-mod stream;
 
 use crate::plugins::services::state_unavailable;
 use crate::{
@@ -12,14 +11,11 @@ use crate::{
     plugins::runtime::{
         Package,
         instance::{Instance, Services},
-        service::{
-            HttpBroker, HttpGrants,
-            http::{is_host_owned, is_protected_reply},
-        },
+        service::{HttpBroker, HttpGrants},
     },
     store,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ene_plugin::{
     Event, Failure, HttpRequest, Operation, ServiceRequest,
@@ -27,14 +23,11 @@ use ene_plugin::{
 };
 use ene_rpc::{Connection, Plugin};
 use futures_util::future::BoxFuture;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use rig_core::http_client::{
-    Bytes, Error as HttpError, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StreamingResponse,
-};
+use http::{HeaderMap, HeaderName, HeaderValue};
+use rig_core::http_client::Error as HttpError;
 use serde_json::Value;
 use sqlx::SqlitePool;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -262,39 +255,11 @@ impl PluginProvider {
             .collect())
     }
 
-    fn build_http_request(&self, request: Request<Bytes>, stream: bool) -> Result<HttpRequest> {
-        let (parts, bytes) = request.into_parts();
-        let url = if parts.uri.scheme().is_some() {
-            parts.uri.to_string()
-        } else {
-            self.grant
-                .endpoint
-                .join(parts.uri.path_and_query().map_or("/", |path| path.as_str()))?
-                .to_string()
-        };
-        let headers = parts
-            .headers
-            .iter()
-            .filter(|(key, _)| !is_host_owned(key) && !self.grant.headers.contains_key(*key))
-            .filter_map(|(key, value)| Some((key.as_str().into(), value.to_str().ok()?.into())))
-            .collect::<BTreeMap<_, _>>();
-        // The upstream restriction is written after the plugin built the body,
-        // so a plugin cannot widen its own routing.
-        let bytes = routing::apply(&self.routing, bytes);
-        Ok(HttpRequest {
-            method: parts.method.as_str().into(),
-            url,
-            headers,
-            body_base64: Some(STANDARD.encode(bytes)),
-            stream,
-        })
-    }
-
     /// Applies the host's routing to a request the plugin opened itself.
     ///
-    /// A provider entrypoint can send its own `HttpOpen`, so that path is held
-    /// to the same upstream list as the buffered one: whatever the plugin wrote
-    /// into the body is replaced, never merged. A body that is not valid base64
+    /// A provider entrypoint sends its own `HttpOpen`, so that path is held to
+    /// the same upstream list as a Rig request: whatever the plugin wrote into
+    /// the body is replaced, never merged. A body that is not valid base64
     /// is left for the broker to refuse.
     fn route(&self, mut request: HttpRequest) -> HttpRequest {
         let Some(body) = request
@@ -306,43 +271,6 @@ impl PluginProvider {
         };
         request.body_base64 = Some(STANDARD.encode(routing::apply(&self.routing, body.into())));
         request
-    }
-
-    async fn exchange(&self, request: Request<Bytes>) -> Result<(StatusCode, HeaderMap, Bytes)> {
-        let http_request = self.build_http_request(request, false)?;
-        let cancel = CancellationToken::new();
-        let _cancel = cancel.clone().drop_guard();
-        let (_, events, _) = self
-            .invoke(
-                Operation::GenerateHttp {
-                    request: http_request,
-                },
-                &cancel,
-            )
-            .await?;
-        let mut status = None;
-        let mut headers = HeaderMap::new();
-        let mut body = Vec::new();
-        let mut finished = false;
-        for event in events {
-            let Event::Http { chunk } = event else {
-                anyhow::bail!("invalid plugin response");
-            };
-            ensure!(!finished, "unexpected response after terminal chunk");
-            if status.is_none() {
-                status = Some(StatusCode::from_u16(chunk.status)?);
-                headers = response_headers(chunk.headers)?;
-            }
-            body.extend(STANDARD.decode(chunk.data_base64)?);
-            ensure!(body.len() <= 16 * 1024 * 1024, "plugin response too large");
-            finished = chunk.done;
-        }
-        ensure!(finished, "plugin response did not finish");
-        Ok((
-            status.context("missing plugin status")?,
-            headers,
-            Bytes::from(body),
-        ))
     }
 }
 
@@ -431,60 +359,6 @@ impl Services for ProviderServices {
             serde_json::to_value(chunk).map_err(|_| Failure::new("invalid_response"))
         })
     }
-}
-
-impl HttpClientExt for PluginProvider {
-    fn send(
-        &self,
-        request: Request<Bytes>,
-    ) -> impl std::future::Future<Output = Result<Response<LazyBody>, HttpError>> + Send + 'static
-    {
-        let provider = self.clone();
-        async move {
-            let (status, headers, body) = provider
-                .exchange(request)
-                .await
-                .map_err(|_| plugin_error())?;
-            let mut response = Response::new(Box::pin(async move { Ok(body) }) as LazyBody);
-            *response.status_mut() = status;
-            *response.headers_mut() = headers;
-            Ok(response)
-        }
-    }
-
-    fn send_multipart(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl std::future::Future<Output = Result<Response<LazyBody>, HttpError>> + Send + 'static
-    {
-        std::future::ready(Err(plugin_error()))
-    }
-
-    async fn send_streaming(
-        &self,
-        request: Request<Bytes>,
-    ) -> Result<StreamingResponse, HttpError> {
-        let (status, headers, stream) = self
-            .exchange_streaming(request)
-            .await
-            .map_err(|_| plugin_error())?;
-        let mut response = Response::new(stream);
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-        Ok(response)
-    }
-}
-
-fn response_headers(raw: BTreeMap<String, String>) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    for (name, value) in raw {
-        let name = HeaderName::from_bytes(name.as_bytes())?;
-        if is_protected_reply(&name) {
-            continue;
-        }
-        headers.insert(name, HeaderValue::from_str(&value)?);
-    }
-    Ok(headers)
 }
 
 fn plugin_error() -> HttpError {

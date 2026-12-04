@@ -128,7 +128,9 @@ mod tests {
 
     #[test]
     fn typed_documents_and_service_failures_keep_their_contract() {
-        assert!(serde_json::from_slice::<LlmCapabilities>(b"{}").is_err());
+        // A retired capability is refused rather than silently ignored.
+        assert!(serde_json::from_slice::<LlmCapabilities>(br#"{"openai_http":true}"#).is_err());
+        assert!(serde_json::from_slice::<LlmCapabilities>(br#"{"generate":true}"#).is_ok());
         assert!(serde_json::from_slice::<EmbeddingResult>(br#"{"vectors":[[1.0]]}"#).is_ok());
         let reply: std::result::Result<Value, Failure> = Err(Failure::new("denied"));
         let bytes = encode::<_, MAX_CHUNK>(&reply).unwrap();

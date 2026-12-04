@@ -505,10 +505,11 @@ impl Instance {
         let declared = entry
             .provider
             .as_ref()
-            .and_then(|p| p.operations.get(&Extension::Llm))
-            .map(|op| (op.route == ProviderRoute::Wasm, op.wasm_list));
-        let provider = entry.provides.contains(&Extension::Llm)
-            && declared.is_none_or(|(generate, list)| generate || list);
+            .and_then(|p| p.operations.get(&Extension::Llm));
+        // An LLM entrypoint without a declared route runs generation in Wasm.
+        let generate = declared.is_none_or(|op| op.route == ProviderRoute::Wasm);
+        let list = declared.is_some_and(|op| op.wasm_list);
+        let provider = entry.provides.contains(&Extension::Llm) && (generate || list);
         let budget = Budget {
             cancel,
             events: None,
@@ -519,22 +520,12 @@ impl Instance {
             let capabilities = self
                 .call::<LlmCapabilities>(Function::Initialize, b"{}", None, budget)
                 .await?;
-            if !(capabilities.generate
-                || capabilities.model_list
-                || (capabilities.openai_http && capabilities.streaming_text))
-            {
-                return Err(anyhow::anyhow!("unsupported_capability"));
+            if list && !capabilities.model_list {
+                return Err(anyhow::anyhow!("model discovery is unavailable"));
             }
-            if let Some((generate, list)) = declared {
-                if list && !capabilities.model_list {
-                    return Err(anyhow::anyhow!("model discovery is unavailable"));
-                }
-                if generate
-                    && !(capabilities.generate
-                        || (capabilities.openai_http && capabilities.streaming_text))
-                {
-                    return Err(anyhow::anyhow!("model generation is unavailable"));
-                }
+            // Generate is the only way a guest serves a turn.
+            if generate && !capabilities.generate {
+                return Err(anyhow::anyhow!("model generation is unavailable"));
             }
             self.llm = Some(capabilities);
         } else {
@@ -564,9 +555,6 @@ impl Instance {
         let extension = operation.extension();
         let accepted = match &operation {
             Operation::Generate { .. } => self.llm.is_some_and(|c| c.generate),
-            Operation::GenerateHttp { .. } => {
-                self.llm.is_some_and(|c| c.openai_http && c.streaming_text)
-            }
             _ => true,
         };
         if !accepted || !entry.provides.contains(&extension) {

@@ -37,7 +37,7 @@ Rig で扱える API は `operations` に用途とアダプターを宣言しま
 
 一覧の形式だけが異なる場合は、対象の用途に `wasm_list: true` を指定します。生成には引き続き Rig を使い、同じエントリーポイントの Wasm に一覧を問い合わせます。`ListModels` は LLM、`ListVoices` は話者、`ListProviderModels` は埋め込み・音声認識のモデルを扱います。
 
-生成手順全体を実装する場合は `"route": "wasm"` を選びます。SDK の `GenerationRequest` でモデル、履歴、ツール定義を受け取り、`GenerationEvent` でテキスト差分、ツール引数、終了理由、使用量や次ターン用の状態を返します。ツール実行と承認はホストが担当します。ジョブ作成・ポーリング・応答ストリーミングの実装例は [job-provider](../../plugins/examples/job-provider/) にあります。従来の OpenAI 互換 HTTP を転送する契約も利用できます。
+生成手順全体を実装する場合は `"route": "wasm"` を選びます。この経路のゲストは初期化で `generate` を宣言し、`Generate` 操作を実装します。宣言しないゲストはホストが読み込む時点で拒否します。SDK の `GenerationRequest` でモデル、履歴、ツール定義を受け取り、`GenerationEvent` でテキスト差分、ツール引数、終了理由、使用量や次ターン用の状態を返します。ツール実行と承認はホストが担当します。ジョブ作成・ポーリング・応答ストリーミングの実装例は [job-provider](../../plugins/examples/job-provider/) にあります。
 
 ### 認証と更新
 

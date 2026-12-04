@@ -100,10 +100,7 @@ pub(crate) struct Model {
 enum Adapter {
     Compatible(Box<OpenAI>),
     Native(Box<Native>),
-    Plugin {
-        client: Box<OpenAI>,
-        provider: Box<PluginProvider>,
-    },
+    Plugin(Box<PluginProvider>),
     Google(agent_platform::AgentPlatform),
 }
 
@@ -291,13 +288,7 @@ impl Models {
                 {
                     self.voicevox.ensure_local(&connection).await?;
                 }
-                let client = OpenAIConfig::new("plugin")
-                    .with_base_url(&endpoint)
-                    .connect(plugin.clone());
-                Adapter::Plugin {
-                    client: Box::new(client),
-                    provider: Box::new(plugin),
-                }
+                Adapter::Plugin(Box::new(plugin))
             }
             ProviderRoute::Rig(id) => rig_adapter(&id, &endpoint, &connection, http.clone())?,
         };
@@ -347,9 +338,7 @@ impl Models {
 impl Model {
     pub(crate) fn openai(&self) -> Result<OpenAI> {
         match &self.adapter {
-            Adapter::Compatible(client) | Adapter::Plugin { client, .. } => {
-                Ok(client.as_ref().clone())
-            }
+            Adapter::Compatible(client) => Ok(client.as_ref().clone()),
             Adapter::Native(native) => match &native.config {
                 ProviderConfig::OpenAi(config) => Ok(config.clone().connect(self.http.clone())),
                 _ => Err(invalid("role requires an OpenAI-compatible provider")),
@@ -370,7 +359,7 @@ impl Model {
 
     pub(crate) fn plugin(&self) -> Option<&PluginProvider> {
         match &self.adapter {
-            Adapter::Plugin { provider, .. } => Some(provider),
+            Adapter::Plugin(provider) => Some(provider),
             _ => None,
         }
     }

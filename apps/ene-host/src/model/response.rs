@@ -161,17 +161,17 @@ impl Model {
         request: &CompletionRequest,
         progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
     ) -> Result<CompletionResponse> {
+        // A Wasm-routed provider serves every turn through Generate; the
+        // runtime refused the package at load if the guest does not offer it.
         if let Some(plugin) = self.plugin() {
             let capabilities = plugin.llm_capabilities().await?;
-            if capabilities.generate {
-                return Box::pin(plugin.generate(
-                    &self.selection.model,
-                    request,
-                    capabilities,
-                    progress,
-                ))
-                .await;
-            }
+            return Box::pin(plugin.generate(
+                &self.selection.model,
+                request,
+                capabilities,
+                progress,
+            ))
+            .await;
         }
         let adapter = self.completion()?;
         let Some(progress) = progress else {

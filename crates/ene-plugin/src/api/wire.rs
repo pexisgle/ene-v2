@@ -1,7 +1,7 @@
 //! Shared wire enums for operations, events and service requests.
 use super::{
     CharacterAction, CharacterEvent, CharacterTarget, EmbeddingRequest, HarnessEvent, HarnessInput,
-    HookEvent, HttpChunk, HttpRequest, SynthesisRequest, ToolInvokeRequest, TranscriptionRequest,
+    HookEvent, HttpRequest, SynthesisRequest, ToolInvokeRequest, TranscriptionRequest,
 };
 use crate::manifest::{Extension, Service};
 use serde::{Deserialize, Serialize};
@@ -35,12 +35,6 @@ pub enum Operation {
         endpoint: String,
         /// Settings for this connection.
         options: Value,
-    },
-    /// Forward one OpenAI-compatible exchange to the provider through the
-    /// broker. The guest is a transport, not a protocol decoder.
-    GenerateHttp {
-        /// The HTTP exchange to perform.
-        request: HttpRequest,
     },
     /// Run a turn using the normalized generation contract.
     Generate {
@@ -101,9 +95,7 @@ impl Operation {
     /// The extension this operation serves.
     pub fn extension(&self) -> Extension {
         match self {
-            Self::ListModels { .. } | Self::GenerateHttp { .. } | Self::Generate { .. } => {
-                Extension::Llm
-            }
+            Self::ListModels { .. } | Self::Generate { .. } => Extension::Llm,
             Self::ListProviderModels { extension, .. } => *extension,
             Self::Embed { .. } => Extension::Embedding,
             Self::ListVoices { .. } | Self::Synthesize { .. } => Extension::Tts,
@@ -132,12 +124,6 @@ pub enum Event {
     Models {
         /// The model list.
         models: Vec<crate::provider::Model>,
-    },
-    /// One brokered HTTP chunk, verbatim. The first carries status and
-    /// headers; the last has `done`.
-    Http {
-        /// The chunk of the response.
-        chunk: HttpChunk,
     },
     /// Normalized output from a generation operation.
     Generation {
@@ -181,7 +167,7 @@ impl Event {
     /// The extension this event comes from.
     pub fn extension(&self) -> Extension {
         match self {
-            Self::Models { .. } | Self::Http { .. } | Self::Generation { .. } => Extension::Llm,
+            Self::Models { .. } | Self::Generation { .. } => Extension::Llm,
             Self::Character { .. } => Extension::Character,
             Self::Harness { .. } => Extension::Harness,
             Self::Audio { .. } => Extension::Tts,

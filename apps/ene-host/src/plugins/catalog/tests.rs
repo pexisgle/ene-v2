@@ -95,7 +95,10 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
     old.version = "999.0.0".into();
     let revision = old.revision;
     let disabled = put_plugin(host.clone(), change(old, revision)).await?;
-    assert_eq!(disabled.version, "1.1.0");
+    let shipped: ene_plugin::Manifest = serde_json::from_str(include_str!(
+        "../../../../../plugins/bundled/anthropic/manifest.json"
+    ))?;
+    assert_eq!(disabled.version, shipped.version);
     assert_eq!(disabled.provider_auth_identities, original);
     assert!(
         !list(&db)
@@ -110,7 +113,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
     let mut descriptor: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../../../plugins/bundled/anthropic/manifest.json"
     ))?;
-    descriptor["version"] = json!("1.2.0");
+    descriptor["version"] = json!("1.9.0");
     descriptor["name"] = json!("Updated Anthropic");
     let install = || {
         change(
@@ -124,7 +127,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
     };
     write_manifest(&package_path, &descriptor)?;
     let updated = put_plugin(host.clone(), install()).await?;
-    assert_eq!(updated.version, "1.2.0");
+    assert_eq!(updated.version, "1.9.0");
     assert!(!updated.enabled);
     assert_eq!(
         std::path::Path::new(&updated.path),
@@ -275,7 +278,7 @@ async fn reject_invalid_releases(
     descriptor["version"] = json!("1.0.0");
     write_manifest(package_path, descriptor)?;
     assert!(put_plugin(host.clone(), install()).await.is_err());
-    descriptor["version"] = json!("1.2.0+local");
+    descriptor["version"] = json!("1.9.0+local");
     write_manifest(package_path, descriptor)?;
     assert!(put_plugin(host.clone(), install()).await.is_err());
     descriptor["version"] = json!("2.0.0");

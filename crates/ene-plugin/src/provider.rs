@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmCapabilities {
-    /// Whether the provider streams its reply as it generates.
-    pub streaming_text: bool,
     /// Whether the provider can list the models it serves.
     #[serde(default)]
     pub model_list: bool,
@@ -17,12 +15,9 @@ pub struct LlmCapabilities {
     /// offered no tools, so a host never waits on a call it will not get.
     #[serde(default)]
     pub tool_calls: bool,
-    /// Whether the plugin accepts `GenerateHttp`: an OpenAI-compatible HTTP
-    /// request forwarded through the broker, answered with HTTP chunks. This
-    /// keeps existing transport-only extensions compatible.
-    #[serde(default)]
-    pub openai_http: bool,
     /// Whether the plugin accepts a normalized one-turn Generate operation.
+    /// An entrypoint whose LLM route is Wasm must set it: Generate is the only
+    /// way the host runs a turn through a guest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generate: bool,
 }
