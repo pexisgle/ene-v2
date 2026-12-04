@@ -12,7 +12,11 @@ mod lifecycle_tests;
 
 pub use invocation::{DenyServices, Services};
 
-use crate::{Package, Result, contract::Events, limits::*};
+use crate::{
+    Package, Result,
+    contract::{ContractError, Events},
+    limits::*,
+};
 use ene_plugin::*;
 use invocation::{Invocation, decode, encode};
 use parking_lot::{Condvar, Mutex};
@@ -29,8 +33,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
-    Caller, Config, Engine, Extern, Linker, Memory, Module, PoolingAllocationConfig, Store,
-    TypedFunc, UpdateDeadline,
+    AsContext, AsContextMut, Caller, Config, Engine, Extern, Linker, Memory, Module,
+    PoolingAllocationConfig, Store, TypedFunc, UpdateDeadline,
 };
 
 /// Events buffered ahead of a caller that has not caught up yet.
@@ -344,37 +348,54 @@ fn fault(mut caller: Caller<'_, State>, outcome: Result<i32>) -> i32 {
 
 /// Copies `len` guest bytes, refusing a buffer past the ABI limit first.
 fn read(caller: &mut Caller<'_, State>, ptr: u32, len: usize, limit: usize) -> Result<Vec<u8>> {
-    anyhow::ensure!(len <= limit, "invalid_plugin_contract");
+    anyhow::ensure!(len <= limit, ContractError);
     let memory = memory(caller)?;
-    let mut bytes = vec![0_u8; len];
-    memory
-        .read(&*caller, ptr as usize, &mut bytes)
-        .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
-    Ok(bytes)
+    take(&*caller, memory, ptr, len)
 }
 
 /// Copies `bytes` into a fresh guest allocation the guest now owns.
 async fn write(caller: &mut Caller<'_, State>, bytes: &[u8]) -> Result<(u32, u32)> {
-    let len = u32::try_from(bytes.len()).map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
     let alloc = caller
         .get_export("ene_alloc")
         .and_then(Extern::into_func)
-        .ok_or_else(|| anyhow::anyhow!("invalid_plugin_contract"))?
+        .ok_or(ContractError)?
         .typed::<u32, u32>(&*caller)
         .map_err(vm)?;
-    let ptr = alloc.call_async(&mut *caller, len).await.map_err(vm)?;
-    anyhow::ensure!(ptr != 0 || len == 0, "invalid_plugin_contract");
-    memory(caller)?
-        .write(&mut *caller, ptr as usize, bytes)
-        .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
+    let memory = memory(caller)?;
+    put(&mut *caller, memory, &alloc, bytes).await
+}
+
+/// Asks the guest allocator for room and copies `bytes` into it; the guest
+/// owns every buffer, including the ones the host fills.
+async fn put(
+    mut store: impl AsContextMut<Data = State>,
+    memory: Memory,
+    alloc: &TypedFunc<u32, u32>,
+    bytes: &[u8],
+) -> Result<(u32, u32)> {
+    let len = u32::try_from(bytes.len()).map_err(|_| ContractError)?;
+    let ptr = alloc.call_async(&mut store, len).await.map_err(vm)?;
+    anyhow::ensure!(ptr != 0 || len == 0, ContractError);
+    memory
+        .write(&mut store, ptr as usize, bytes)
+        .map_err(|_| ContractError)?;
     Ok((ptr, len))
+}
+
+/// Copies `len` bytes out of guest memory.
+fn take(store: impl AsContext, memory: Memory, ptr: u32, len: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0_u8; len];
+    memory
+        .read(&store, ptr as usize, &mut bytes)
+        .map_err(|_| ContractError)?;
+    Ok(bytes)
 }
 
 /// Overwrites one `u32` the guest owns, used for the service reply slots.
 fn store_u32(caller: &mut Caller<'_, State>, ptr: u32, value: u32) -> Result<()> {
     memory(caller)?
         .write(&mut *caller, ptr as usize, &value.to_le_bytes())
-        .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))
+        .map_err(|_| ContractError.into())
 }
 
 /// The guest's linear memory, the only address space an import can touch.
@@ -382,7 +403,7 @@ fn memory(caller: &mut Caller<'_, State>) -> Result<Memory> {
     caller
         .get_export("memory")
         .and_then(Extern::into_memory)
-        .ok_or_else(|| anyhow::anyhow!("invalid_plugin_contract"))
+        .ok_or_else(|| ContractError.into())
 }
 
 /// The compiled module for one `(revision, file)`, reusing a recent one.
@@ -685,40 +706,25 @@ async fn call_guest<T: DeserializeOwned>(
     if budget.cancel.is_cancelled() {
         return Err(anyhow::anyhow!("cancelled"));
     }
-    anyhow::ensure!(input.len() <= MAX_MESSAGE_BYTES, "invalid_plugin_contract");
+    anyhow::ensure!(input.len() <= MAX_MESSAGE_BYTES, ContractError);
     let exports = exports
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("plugin_unavailable"))?
         .clone();
-    let len = u32::try_from(input.len()).map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
     let active = ActiveCall(store);
     active.0.data_mut().invocation = invocation;
     active.0.data_mut().fault = None;
     active.0.set_fuel(budget.fuel).map_err(vm)?;
-    // The guest owns every buffer, so the host asks it for the request.
-    let ptr = exports
-        .alloc
-        .call_async(&mut *active.0, len)
-        .await
-        .map_err(vm)?;
-    anyhow::ensure!(ptr != 0 || len == 0, "invalid_plugin_contract");
-    exports
-        .memory
-        .write(&mut *active.0, ptr as usize, input)
-        .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
+    let (ptr, len) = put(&mut *active.0, exports.memory, &exports.alloc, input).await?;
     let packed = execute(active.0, function.of(&exports), (ptr, len), budget).await?;
     let fault = active.0.data_mut().fault.take();
     let reply_ptr = (packed >> 32) as u32;
     let reply_len = packed as u32;
     anyhow::ensure!(
         usize::try_from(reply_len).is_ok_and(|len| len != 0 && len <= MAX_MESSAGE_BYTES),
-        "invalid_plugin_contract"
+        ContractError
     );
-    let mut reply = vec![0_u8; reply_len as usize];
-    exports
-        .memory
-        .read(&*active.0, reply_ptr as usize, &mut reply)
-        .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
+    let reply = take(&*active.0, exports.memory, reply_ptr, reply_len as usize)?;
     active.0.set_fuel(WASM_INITIALIZATION_FUEL).map_err(vm)?;
     release(active.0, &exports, (ptr, len)).await?;
     release(active.0, &exports, (reply_ptr, reply_len)).await?;
@@ -742,7 +748,7 @@ async fn release(store: &mut Store<State>, exports: &Exports, buffer: (u32, u32)
         exports.free.call_async(&mut *store, buffer),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
+    .map_err(|_| ContractError)?;
     freed.map_err(vm)
 }
 
@@ -799,7 +805,7 @@ async fn instantiate(
     Ok(Exports {
         memory: instance
             .get_memory(&mut *store, "memory")
-            .ok_or_else(|| anyhow::anyhow!("invalid_plugin_contract"))?,
+            .ok_or(ContractError)?,
         alloc: typed(&instance, store, "ene_alloc")?,
         free: typed(&instance, store, "ene_free")?,
         initialize: typed(&instance, store, "ene_initialize")?,
@@ -819,5 +825,5 @@ where
 {
     instance
         .get_typed_func(&mut *store, name)
-        .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))
+        .map_err(|_| ContractError.into())
 }

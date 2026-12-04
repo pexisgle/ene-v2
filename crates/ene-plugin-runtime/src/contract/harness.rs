@@ -1,4 +1,5 @@
 //! ACP-shaped harness event validation.
+use super::ContractError;
 use crate::{Result, limits::MAX_CHUNK};
 use ene_plugin::{
     ContentBlock, HarnessEvent, PermissionOption, Plan, SessionUpdate, ToolCall, ToolCallContent,
@@ -51,7 +52,7 @@ fn validate_update(update: &SessionUpdate) -> Result<()> {
         SessionUpdate::Plan(plan) => validate_plan(plan),
         // The schema type is wider than the harness contract; the other
         // session-update kinds are not part of the guest ABI.
-        _ => Err(anyhow::anyhow!("invalid_plugin_contract")),
+        _ => Err(ContractError.into()),
     }
 }
 
@@ -86,10 +87,7 @@ fn validate_tool_update(update: &ToolCallUpdate) -> Result<()> {
 }
 
 fn validate_plan(plan: &Plan) -> Result<()> {
-    anyhow::ensure!(
-        plan.entries.len() <= MAX_PLAN_ENTRIES,
-        "invalid_plugin_contract"
-    );
+    anyhow::ensure!(plan.entries.len() <= MAX_PLAN_ENTRIES, ContractError);
     for entry in &plan.entries {
         bounded(&entry.content, MAX_PLAN_TEXT)?;
     }
@@ -99,7 +97,7 @@ fn validate_plan(plan: &Plan) -> Result<()> {
 fn validate_options(options: &[PermissionOption]) -> Result<()> {
     anyhow::ensure!(
         !options.is_empty() && options.len() <= MAX_OPTIONS,
-        "invalid_plugin_contract"
+        ContractError
     );
     for (index, option) in options.iter().enumerate() {
         identifier(option.option_id.0.as_ref())?;
@@ -110,33 +108,27 @@ fn validate_options(options: &[PermissionOption]) -> Result<()> {
             !options[..index]
                 .iter()
                 .any(|earlier| earlier.option_id == option.option_id),
-            "invalid_plugin_contract"
+            ContractError
         );
     }
     Ok(())
 }
 
 fn content(items: &[ToolCallContent]) -> Result<()> {
-    anyhow::ensure!(items.len() <= MAX_TOOL_CONTENT, "invalid_plugin_contract");
+    anyhow::ensure!(items.len() <= MAX_TOOL_CONTENT, ContractError);
     for item in items {
         match item {
             ToolCallContent::Content(content) => text(&content.content)?,
-            _ => return Err(anyhow::anyhow!("invalid_plugin_contract")),
+            _ => return Err(ContractError.into()),
         }
     }
     Ok(())
 }
 
 fn locations<'a>(paths: impl ExactSizeIterator<Item = &'a ToolCallLocation>) -> Result<()> {
-    anyhow::ensure!(paths.len() <= MAX_TOOL_LOCATIONS, "invalid_plugin_contract");
+    anyhow::ensure!(paths.len() <= MAX_TOOL_LOCATIONS, ContractError);
     for location in paths {
-        bounded(
-            location
-                .path
-                .to_str()
-                .ok_or(anyhow::anyhow!("invalid_plugin_contract"))?,
-            MAX_PATH,
-        )?;
+        bounded(location.path.to_str().ok_or(ContractError)?, MAX_PATH)?;
     }
     Ok(())
 }
@@ -144,7 +136,7 @@ fn locations<'a>(paths: impl ExactSizeIterator<Item = &'a ToolCallLocation>) -> 
 fn text(block: &ContentBlock) -> Result<()> {
     match block {
         ContentBlock::Text(text) => bounded(&text.text, MAX_CHUNK),
-        _ => Err(anyhow::anyhow!("invalid_plugin_contract")),
+        _ => Err(ContractError.into()),
     }
 }
 
@@ -166,8 +158,7 @@ impl std::io::Write for RawSize {
 
 fn raw(value: Option<&serde_json::Value>) -> Result<()> {
     if let Some(value) = value {
-        serde_json::to_writer(&mut RawSize(MAX_RAW_BYTES), value)
-            .map_err(|_| anyhow::anyhow!("invalid_plugin_contract"))?;
+        serde_json::to_writer(&mut RawSize(MAX_RAW_BYTES), value).map_err(|_| ContractError)?;
     }
     Ok(())
 }
@@ -175,13 +166,13 @@ fn raw(value: Option<&serde_json::Value>) -> Result<()> {
 fn identifier(value: &str) -> Result<()> {
     anyhow::ensure!(
         !value.is_empty() && value.len() <= MAX_IDENTIFIER && !value.chars().any(char::is_control),
-        "invalid_plugin_contract"
+        ContractError
     );
     Ok(())
 }
 
 fn bounded(value: &str, limit: usize) -> Result<()> {
-    anyhow::ensure!(value.len() <= limit, "invalid_plugin_contract");
+    anyhow::ensure!(value.len() <= limit, ContractError);
     Ok(())
 }
 

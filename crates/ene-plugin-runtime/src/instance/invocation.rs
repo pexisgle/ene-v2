@@ -4,7 +4,11 @@
 //! both of them land here: every call is charged to the invocation budget,
 //! checked against what the entrypoint declared, and answered by the services
 //! the caller supplied.
-use crate::{Result, contract::Events, limits::*};
+use crate::{
+    Result,
+    contract::{ContractError, Events},
+    limits::*,
+};
 use ene_plugin::*;
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
@@ -41,14 +45,14 @@ impl Services for DenyServices {
 
 /// Decodes one ABI document, refusing it before the parser sees the bytes.
 pub(super) fn decode<T: DeserializeOwned, const LIMIT: usize>(raw: &[u8]) -> Result<T> {
-    anyhow::ensure!(raw.len() <= LIMIT, "invalid_plugin_contract");
+    anyhow::ensure!(raw.len() <= LIMIT, ContractError);
     Ok(serde_json::from_slice::<T>(raw)?)
 }
 
 /// Encodes one ABI document, refusing a document that grew past its bound.
 pub(super) fn encode<T: Serialize + ?Sized, const LIMIT: usize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value)?;
-    anyhow::ensure!(bytes.len() <= LIMIT, "invalid_plugin_contract");
+    anyhow::ensure!(bytes.len() <= LIMIT, ContractError);
     Ok(bytes)
 }
 
@@ -69,7 +73,7 @@ impl Invocation {
     #[tracing::instrument(name = "wasm.host_service", skip_all, fields(service = ?request.service()))]
     pub(super) async fn service(&self, request: ServiceRequest) -> ServiceResult {
         if self.calls.fetch_add(1, Ordering::Relaxed) >= MAX_SERVICE_CALLS {
-            return Err(anyhow::anyhow!("invalid_plugin_contract"));
+            return Err(ContractError.into());
         }
         self.services.check().await?;
         if !self.declared.contains(&request.service()) {
@@ -95,9 +99,9 @@ impl Invocation {
         let total = total
             .fetch_add(bytes, Ordering::Relaxed)
             .checked_add(bytes)
-            .ok_or(anyhow::anyhow!("invalid_plugin_contract"))?;
+            .ok_or(ContractError)?;
         if total > limit {
-            return Err(anyhow::anyhow!("invalid_plugin_contract"));
+            return Err(ContractError.into());
         }
         Ok(())
     }
@@ -110,8 +114,7 @@ mod tests {
     use serde_json::json;
 
     fn rejected<const LIMIT: usize>(raw: &[u8]) -> bool {
-        decode::<Value, LIMIT>(raw)
-            .is_err_and(|error| error.to_string() == "invalid_plugin_contract")
+        decode::<Value, LIMIT>(raw).is_err_and(|error| error.is::<ContractError>())
     }
 
     #[test]
@@ -153,7 +156,7 @@ mod tests {
         assert_eq!(encode::<_, MAX_CHUNK>(&exact).unwrap().len(), MAX_CHUNK);
         assert!(
             encode::<_, MAX_CHUNK>(&format!("{exact}x"))
-                .is_err_and(|error| error.to_string() == "invalid_plugin_contract")
+                .is_err_and(|error| error.is::<ContractError>())
         );
     }
 

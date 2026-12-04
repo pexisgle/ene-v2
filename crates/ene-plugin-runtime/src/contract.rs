@@ -13,6 +13,18 @@ use crate::{
 use anyhow::bail;
 use ene_plugin::*;
 
+/// A guest broke the Core ABI or an extension's message contract.
+#[derive(Debug)]
+pub(crate) struct ContractError;
+
+impl std::fmt::Display for ContractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid_plugin_contract")
+    }
+}
+
+impl std::error::Error for ContractError {}
+
 /// What one operation must produce before [`Events::finish`] accepts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expected {
@@ -86,7 +98,7 @@ impl Events {
             || self.count >= MAX_STREAM_EVENTS
             || event.extension() != self.extension
         {
-            bail!("invalid_plugin_contract");
+            bail!(ContractError);
         }
         let progress = match (self.expected, event) {
             (Expected::Generation, Event::Generation { event }) => {
@@ -98,7 +110,7 @@ impl Events {
             }
             (Expected::Models, Event::Models { models }) => {
                 if models.len() > 32_768 {
-                    bail!("invalid_plugin_contract");
+                    bail!(ContractError);
                 }
                 Progress::Finished
             }
@@ -119,7 +131,7 @@ impl Events {
                 },
             ) => {
                 if data_base64.len() > MAX_CHUNK || *sample_rate > 192_000 {
-                    bail!("invalid_plugin_contract");
+                    bail!(ContractError);
                 }
                 if *done {
                     Progress::Finished
@@ -129,7 +141,7 @@ impl Events {
             }
             (Expected::Transcription, Event::Transcription { text, is_final }) => {
                 if text.len() > 16_384 {
-                    bail!("invalid_plugin_contract");
+                    bail!(ContractError);
                 }
                 if *is_final {
                     Progress::Finished
@@ -146,7 +158,7 @@ impl Events {
                 self.accept_character(target, action)?;
                 Progress::Streaming
             }
-            _ => bail!("invalid_plugin_contract"),
+            _ => bail!(ContractError),
         };
         self.progress = progress;
         self.count += 1;
@@ -155,18 +167,18 @@ impl Events {
 
     fn accept_character(&self, target: &CharacterTarget, action: &CharacterAction) -> Result<()> {
         if self.character.as_ref() != Some(target) {
-            bail!("invalid_plugin_contract");
+            bail!(ContractError);
         }
         match action {
             CharacterAction::Speak { text } if text.len() > 16_384 => {
-                bail!("invalid_plugin_contract")
+                bail!(ContractError)
             }
             CharacterAction::Expression { name, duration_ms }
             | CharacterAction::Motion {
                 asset: name,
                 duration_ms,
             } if name.len() > 128 || *duration_ms > 60_000 => {
-                bail!("invalid_plugin_contract")
+                bail!(ContractError)
             }
             _ => Ok(()),
         }
@@ -193,7 +205,7 @@ impl Events {
         if complete {
             Ok(())
         } else {
-            bail!("invalid_plugin_contract")
+            bail!(ContractError)
         }
     }
 }
@@ -209,7 +221,7 @@ fn http(chunk: &HttpChunk) -> Result<()> {
             > MAX_HTTP_HEADER_BYTES
         || chunk.data_base64.len() > MAX_CHUNK
     {
-        bail!("invalid_plugin_contract");
+        bail!(ContractError);
     }
     Ok(())
 }
