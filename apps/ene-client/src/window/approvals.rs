@@ -17,9 +17,7 @@ enum Risk {
 /// The human name of an operation and the risk it usually carries.
 fn operation_label(operation: &str) -> (&'static str, Risk) {
     match operation {
-        "work.read" | "work.grep" | "work.find" | "work.ls" | "work.glob" => {
-            ("フォルダーの読み取り", Risk::Low)
-        }
+        "work.read" | "work.grep" | "work.find" | "work.ls" => ("フォルダーの読み取り", Risk::Low),
         "work.write" | "work.edit" => ("ファイルの変更", Risk::Medium),
         "web_search" => ("Web 検索", Risk::Low),
         "desktop.input" => ("画面の取得・操作", Risk::High),
@@ -30,17 +28,23 @@ fn operation_label(operation: &str) -> (&'static str, Risk) {
     }
 }
 
+impl Risk {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Low => "読み取り",
+            Self::Medium => "変更・送信",
+            Self::High => "高リスク操作",
+        }
+    }
+}
+
 /// The effect the policy engine reported, falling back to the tool's own risk.
-fn risk_from_effect(effect: &str, fallback: Risk) -> (&'static str, Risk) {
+fn risk_from_effect(effect: &str, fallback: Risk) -> Risk {
     match effect.to_ascii_lowercase().as_str() {
-        "read" => ("読み取り", Risk::Low),
-        "write" | "send" => ("変更・送信", Risk::Medium),
-        "execute" | "delete" | "system" | "payment" => ("高リスク操作", Risk::High),
-        _ => match fallback {
-            Risk::Low => ("読み取り", Risk::Low),
-            Risk::Medium => ("変更・送信", Risk::Medium),
-            Risk::High => ("高リスク操作", Risk::High),
-        },
+        "read" => Risk::Low,
+        "write" | "send" => Risk::Medium,
+        "execute" | "delete" | "system" | "payment" => Risk::High,
+        _ => fallback,
     }
 }
 
@@ -74,7 +78,7 @@ pub(super) fn render_approval_cards(
 fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpui::AnyElement {
     let theme = Theme::strawberry_milk();
     let (op_title, fallback_risk) = operation_label(&card.operation);
-    let (risk_label, risk) = risk_from_effect(&card.effect, fallback_risk);
+    let risk = risk_from_effect(&card.effect, fallback_risk);
     let (badge_bg, badge_fg, border) = risk_colors(risk, &theme);
     let expanded = window.expanded_approvals.contains(&card.id);
     let companion = window
@@ -95,7 +99,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .child(header(
             op_title,
             &card.operation,
-            risk_label,
+            risk.label(),
             badge_bg,
             badge_fg,
             &theme,
@@ -243,10 +247,6 @@ fn standing_answer(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> gpui::AnyElement {
-    let pod = cx.entity();
-    let id = card.id.clone();
-    let digest = card.digest.clone();
-    let minimize = local_screen(card, window) && !crate::computer::portal_session();
     div()
         .h_flex()
         .flex_wrap()
@@ -254,25 +254,13 @@ fn standing_answer(
         .pt(px(6.))
         .border_t_1()
         .border_color(theme.border)
-        .child(pill_button(
-            format!("approval-always-{}", card.id),
+        .child(answer_button(
+            card,
+            window,
+            w::approval_answer::Choice::AlwaysAllow,
             "次回から常に承認",
             ButtonStyle::new(Tone::Ghost),
-            theme,
-            move |window, cx| {
-                if minimize {
-                    window.minimize_window();
-                }
-                pod.update(cx, |this, cx| {
-                    answer(
-                        this,
-                        &id,
-                        digest.clone(),
-                        w::approval_answer::Choice::AlwaysAllow,
-                    );
-                    cx.notify();
-                });
-            },
+            cx,
         ))
         .child(
             div()
