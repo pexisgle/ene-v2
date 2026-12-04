@@ -79,8 +79,9 @@ impl Catalog {
         }
     }
 
-    /// A launch flag and a pre-migration selection both explicitly name an import source.
-    pub fn restore(&mut self, paths: &[PathBuf], launch: bool) -> Vec<PathBuf> {
+    /// Imports the packages a launch flag names for this launch only, returning
+    /// the paths that could not be used.
+    pub fn restore(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
         let mut missing = Vec::new();
         for path in paths {
             let result = self.roots.import(path).and_then(|package| {
@@ -89,13 +90,9 @@ impl Catalog {
             });
             match result {
                 Ok(package) => {
-                    let versions = if launch {
-                        &mut self.launch
-                    } else {
-                        &mut self.preferences.installed
-                    };
-                    // Multiple legacy paths could retain old releases of the same package.
-                    let keep = versions
+                    // Several flags could name old releases of the same package.
+                    let keep = self
+                        .launch
                         .get(&package.manifest.id)
                         .and_then(|digest| {
                             self.roots
@@ -107,7 +104,7 @@ impl Catalog {
                                 != Ordering::Greater
                         });
                     if !keep {
-                        versions.insert(package.manifest.id, package.revision);
+                        self.launch.insert(package.manifest.id, package.revision);
                     }
                 }
                 Err(_) => missing.push(path.clone()),

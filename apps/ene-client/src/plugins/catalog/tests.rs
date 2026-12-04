@@ -45,13 +45,12 @@ async fn imports_and_launch_overrides_select_the_newest_usable_release_and_keep_
     let selected = catalog.resolve(&cancel).await?;
     assert_eq!(selected.plugins.len(), 1);
     assert!(selected.rows[0].bundled);
-    assert_eq!(
-        catalog.restore(std::slice::from_ref(&source), false),
-        Vec::<PathBuf>::new()
-    );
+    catalog
+        .change(Change::Install(source.clone()), &cancel)
+        .await?;
     fs::remove_dir_all(source)?;
     assert_eq!(
-        catalog.restore(std::slice::from_ref(&cli), true),
+        catalog.restore(std::slice::from_ref(&cli)),
         Vec::<PathBuf>::new()
     );
     fs::remove_dir_all(cli)?;

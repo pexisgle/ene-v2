@@ -67,8 +67,6 @@ struct Local {
     input: bool,
     speaker: bool,
     stop_host_on_exit: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    plugins: Vec<PathBuf>,
     desktop_plugins: plugins::Preferences,
     #[serde(skip)]
     plugin_rows: Vec<plugins::Row>,
@@ -84,7 +82,6 @@ impl Default for Local {
             input: false,
             speaker: true,
             stop_host_on_exit: true,
-            plugins: Vec::new(),
             desktop_plugins: plugins::Preferences::default(),
             plugin_rows: Vec::new(),
             workspace: None,
@@ -111,24 +108,16 @@ impl Local {
         }
     }
 
+    /// The desktop plugin catalog, with this launch's flags applied, and
+    /// whether any flagged package could not be used.
     fn restore_plugins(
-        &mut self,
+        &self,
         roots: ene_plugin_runtime::PluginRoots,
-        config: &Path,
         launch: &[PathBuf],
-    ) -> Result<(plugins::Catalog, bool)> {
+    ) -> (plugins::Catalog, bool) {
         let mut catalog = plugins::Catalog::new(roots, self.desktop_plugins.clone());
-        let missing = catalog.restore(&self.plugins, false);
-        if missing != self.plugins {
-            self.desktop_plugins = catalog.preferences.clone();
-            self.plugins = missing;
-            self.save(config)?;
-        }
-        let missing_launch = catalog.restore(launch, true);
-        Ok((
-            catalog,
-            !missing_launch.is_empty() || !self.plugins.is_empty(),
-        ))
+        let missing = !catalog.restore(launch).is_empty();
+        (catalog, missing)
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {
@@ -311,7 +300,7 @@ fn main() -> Result<()> {
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
     let roots = ene_plugin_runtime::PluginRoots::for_data(&paths.plugin_data)?;
-    let (plugin_catalog, missing) = local.restore_plugins(roots, &config, &args.plugin)?;
+    let (plugin_catalog, missing) = local.restore_plugins(roots, &args.plugin);
     let selected = runtime
         .block_on(plugin_catalog.resolve(&stop))
         .unwrap_or_else(|_| plugins::Selection {
@@ -419,6 +408,15 @@ mod tests {
         assert_eq!(blank.device_id(&Local::load(&path)?), stored);
         // The override never reached the file the settings window saves.
         assert_eq!(Local::load(&path)?.id, stored);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_settings_file_with_a_plugin_path_list_still_loads() -> Result<()> {
+        let local = Local::parse(br#"{"id":"device-1","plugins":["/old/plugin"]}"#)?;
+        assert_eq!(local.id, "device-1");
+        let saved = serde_json::to_value(&local)?;
+        assert!(saved.get("plugins").is_none());
         Ok(())
     }
 
