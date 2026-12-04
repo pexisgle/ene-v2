@@ -3,10 +3,9 @@ pub(crate) use ene_platform_os::computer::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ene_platform_os::computer::{self as native, Bounds, Desktop};
+use ene_platform_os::computer::{self as native, Bounds, Desktop, Input};
 use ene_rpc as w;
 use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
@@ -42,14 +41,17 @@ fn input_schema(portal: bool) -> Value {
     if portal {
         return json!({"type":"object","properties":{"action":{"const":"screenshot"}},"required":["action"],"additionalProperties":false});
     }
-    let mut schema = crate::network::capability_schema::<Input>();
+    let mut schema = crate::network::capability_schema::<InputSchema>();
     schema["type"] = json!("object");
     schema
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+// Describes `Input` to the host; requests deserialize into the platform type.
+#[expect(dead_code, reason = "only the derived schema is used")]
+#[derive(schemars::JsonSchema)]
+#[schemars(rename = "Input")]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Input {
+enum InputSchema {
     Screenshot,
     Move {
         #[schemars(extend("format" = "uuid"))]
@@ -92,7 +94,8 @@ enum Input {
     },
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[expect(dead_code, reason = "only the derived schema is used")]
+#[derive(schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Click {
     Left,
@@ -100,76 +103,26 @@ enum Click {
     Double,
 }
 
-impl Input {
-    fn parse(args: Value) -> Result<Self> {
-        let input = serde_json::from_value(args)?;
-        match &input {
-            Self::Scroll { steps, .. } => {
-                ensure!(
-                    *steps != 0 && (-12..=12).contains(steps),
-                    "invalid scroll distance"
-                );
-            }
-            Self::TypeText { text, .. } => {
-                ensure!(
-                    !text.is_empty()
-                        && text.encode_utf16().count() <= 512
-                        && !text.chars().any(char::is_control),
-                    "enter at most 512 units of plain text"
-                );
-            }
-            _ => {}
+fn parse(args: Value) -> Result<Input> {
+    let input = serde_json::from_value(args)?;
+    match &input {
+        Input::Scroll { steps, .. } => {
+            ensure!(
+                *steps != 0 && (-12..=12).contains(steps),
+                "invalid scroll distance"
+            );
         }
-        Ok(input)
-    }
-}
-
-/// Hands the validated action to the platform backend that submits it.
-impl From<&Input> for native::Input {
-    fn from(input: &Input) -> Self {
-        match input {
-            Input::Screenshot => Self::Screenshot,
-            Input::Move { frame_id, x, y } => Self::Move {
-                frame_id: frame_id.clone(),
-                x: *x,
-                y: *y,
-            },
-            Input::Click {
-                frame_id,
-                x,
-                y,
-                button,
-            } => Self::Click {
-                frame_id: frame_id.clone(),
-                x: *x,
-                y: *y,
-                button: match button {
-                    Click::Left => native::Click::Left,
-                    Click::Right => native::Click::Right,
-                    Click::Double => native::Click::Double,
-                },
-            },
-            Input::Scroll {
-                frame_id,
-                x,
-                y,
-                steps,
-            } => Self::Scroll {
-                frame_id: frame_id.clone(),
-                x: *x,
-                y: *y,
-                steps: *steps,
-            },
-            Input::TypeText { frame_id, text } => Self::TypeText {
-                frame_id: frame_id.clone(),
-                text: text.clone(),
-            },
-            Input::Key { frame_id, key } => Self::Key {
-                frame_id: frame_id.clone(),
-                key: key.clone(),
-            },
+        Input::TypeText { text, .. } => {
+            ensure!(
+                !text.is_empty()
+                    && text.encode_utf16().count() <= 512
+                    && !text.chars().any(char::is_control),
+                "enter at most 512 units of plain text"
+            );
         }
+        _ => {}
     }
+    Ok(input)
 }
 
 pub(crate) struct Frame {
@@ -203,7 +156,7 @@ pub(crate) async fn execute(
         available() && !run.is_empty(),
         "desktop capability unavailable"
     );
-    let input = Input::parse(args)?;
+    let input = parse(args)?;
     #[cfg(target_os = "linux")]
     if portal_session() {
         *frame = None;
@@ -213,19 +166,26 @@ pub(crate) async fn execute(
         );
         return Ok(Some(encode(native::portal_capture().await?)?));
     }
-    if matches!(input, Input::Screenshot) {
+    let (Input::Move { frame_id, .. }
+    | Input::Click { frame_id, .. }
+    | Input::Scroll { frame_id, .. }
+    | Input::TypeText { frame_id, .. }
+    | Input::Key { frame_id, .. }) = &input
+    else {
         *frame = None;
         let (next, wire) =
             tokio::task::spawn_blocking(move || native::physical(|| capture(run, &permitted)))
                 .await??;
         *frame = Some(next);
         return Ok(Some(wire));
-    }
+    };
     let frame = frame.take().context("capture a fresh screenshot first")?;
-    tokio::task::spawn_blocking(move || {
-        native::physical(|| apply(&frame, &run, &input, &permitted))
-    })
-    .await??;
+    ensure!(
+        frame.id == *frame_id && frame.run == run && frame.at.elapsed() < Duration::from_secs(60),
+        "capture a fresh screenshot for this run"
+    );
+    tokio::task::spawn_blocking(move || native::physical(|| apply(&frame, &input, &permitted)))
+        .await??;
     Ok(None)
 }
 
@@ -336,19 +296,7 @@ fn focused(
     }
 }
 
-fn apply(frame: &Frame, run: &str, input: &Input, permitted: &impl Fn() -> bool) -> Result<()> {
-    let expected = match input {
-        Input::Move { frame_id, .. }
-        | Input::Click { frame_id, .. }
-        | Input::Scroll { frame_id, .. }
-        | Input::TypeText { frame_id, .. }
-        | Input::Key { frame_id, .. } => frame_id,
-        Input::Screenshot => anyhow::bail!("screenshot is not an input action"),
-    };
-    ensure!(
-        frame.id == *expected && frame.run == run && frame.at.elapsed() < Duration::from_secs(60),
-        "capture a fresh screenshot for this run"
-    );
+fn apply(frame: &Frame, input: &Input, permitted: &impl Fn() -> bool) -> Result<()> {
     let coordinates = match input {
         Input::Move { x, y, .. } | Input::Click { x, y, .. } | Input::Scroll { x, y, .. } => Some(
             point(frame.desktop.region, (frame.width, frame.height), *x, *y)?,
@@ -365,7 +313,7 @@ fn apply(frame: &Frame, run: &str, input: &Input, permitted: &impl Fn() -> bool)
         current.matches(native::desktop()?),
         "desktop changed during verification"
     );
-    native::send(&native::Input::from(input), coordinates, current, permitted)
+    native::send(input, coordinates, current, permitted)
 }
 
 #[cfg(test)]
@@ -376,14 +324,11 @@ mod tests {
     fn invalid_input_is_rejected_before_native_dispatch() {
         for steps in [-13, 0, 13] {
             assert!(
-                Input::parse(json!({"action":"scroll","frame_id":"f","x":0,"y":0,"steps":steps}))
-                    .is_err()
+                parse(json!({"action":"scroll","frame_id":"f","x":0,"y":0,"steps":steps})).is_err()
             );
         }
         for text in [String::new(), "\n".into(), "😀".repeat(257)] {
-            assert!(
-                Input::parse(json!({"action":"type_text","frame_id":"f","text":text})).is_err()
-            );
+            assert!(parse(json!({"action":"type_text","frame_id":"f","text":text})).is_err());
         }
     }
 
