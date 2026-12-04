@@ -311,11 +311,7 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
         "skill" => {
             host.call(move |actor| {
                 Box::pin(async move {
-                    if !actor.work.values().any(|work| {
-                        work.active
-                            .as_ref()
-                            .is_some_and(|run| run.id == context.operation.run)
-                    }) {
+                    if !actor.touch_work(&context.operation.run) {
                         return Err(denied("work run no longer active"));
                     }
                     crate::skills::skill(actor, &context.operation.companion, &args).await
