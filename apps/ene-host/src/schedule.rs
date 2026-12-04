@@ -91,20 +91,29 @@ pub(crate) async fn schedule_tool(
     }
 }
 
+/// Selects the columns of a [`Delivery`] with the given `WHERE` clause.
+macro_rules! delivery {
+    ($filter:literal) => {
+        concat!(
+            "SELECT s.id AS schedule_id, s.companion_id, s.instruction, d.turn_id, d.work_started, s.cron IS NULL AS once
+             FROM schedule_deliveries d JOIN schedules s ON s.id=d.schedule_id ",
+            $filter
+        )
+    };
+}
+
 pub(crate) async fn tick_schedule(actor: &mut Actor) -> Result<()> {
     queue_due(&actor.db, now()).await?;
-    let rows: Vec<Delivery> = sqlx::query_as(
-            "SELECT s.id AS schedule_id, s.companion_id, s.instruction, d.turn_id, d.work_started, s.cron IS NULL AS once
-             FROM schedule_deliveries d JOIN schedules s ON s.id=d.schedule_id
-             WHERE d.ready_at<=? AND s.companion_id NOT IN (SELECT value FROM json_each(?))
-             ORDER BY d.ready_at, d.due LIMIT 32",
-        )
-        .bind(now())
-        .bind(serde_json::to_string(
-            &actor.conversations.turns.keys().collect::<Vec<_>>(),
-        )?)
-        .fetch_all(&actor.db)
-        .await?;
+    let rows: Vec<Delivery> = sqlx::query_as(delivery!(
+        "WHERE d.ready_at<=? AND s.companion_id NOT IN (SELECT value FROM json_each(?))
+         ORDER BY d.ready_at, d.due LIMIT 32"
+    ))
+    .bind(now())
+    .bind(serde_json::to_string(
+        &actor.conversations.turns.keys().collect::<Vec<_>>(),
+    )?)
+    .fetch_all(&actor.db)
+    .await?;
     for delivery in rows {
         if actor
             .conversations
@@ -121,10 +130,7 @@ pub(crate) async fn tick_schedule(actor: &mut Actor) -> Result<()> {
 }
 
 pub(crate) async fn complete_schedule(actor: &Actor, turn: &str) -> Result<()> {
-    let delivery = sqlx::query_as(
-            "SELECT s.id AS schedule_id, s.companion_id, s.instruction, d.turn_id, d.work_started, s.cron IS NULL AS once
-             FROM schedule_deliveries d JOIN schedules s ON s.id=d.schedule_id WHERE d.turn_id=?",
-        )
+    let delivery = sqlx::query_as(delivery!("WHERE d.turn_id=?"))
         .bind(turn)
         .fetch_optional(&actor.db)
         .await?;

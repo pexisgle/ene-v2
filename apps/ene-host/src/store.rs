@@ -1,5 +1,5 @@
 use crate::error::{conflict, invalid};
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 pub(crate) use ene_core::policy::fingerprint;
 use ene_rpc::{AuditEntry, Mutation};
 use serde::{Serialize, de::DeserializeOwned};
@@ -12,6 +12,7 @@ use std::{path::Path, time::Duration};
 
 /// How long an acknowledged request may be replayed. The receipt is what makes
 /// a retried mutation idempotent, so it outlives any plausible client retry.
+/// Audit rows are kept as long.
 const RECEIPT_TTL_SECONDS: i64 = 90 * 24 * 3600;
 
 /// How often an erasure checkpoint is retried before the host reports it.
@@ -39,19 +40,18 @@ pub(crate) async fn open(directory: &Path) -> Result<SqlitePool> {
 /// the erasure is retried rather than dropped: a silent failure would leave the
 /// erased text on disk indefinitely.
 pub(crate) async fn flush_erasure(db: &SqlitePool) -> Result<()> {
-    let mut last = None;
+    let mut error = anyhow::anyhow!("checkpoint never ran");
     for attempt in 0..ERASURE_ATTEMPTS {
-        match sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)")
+        error = match sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)")
             .fetch_one(db)
             .await
         {
             Ok(0) => return Ok(()),
-            Ok(busy) => last = Some(anyhow::anyhow!("checkpoint still busy ({busy})")),
-            Err(error) => last = Some(error.into()),
-        }
+            Ok(busy) => anyhow::anyhow!("checkpoint still busy ({busy})"),
+            Err(error) => error.into(),
+        };
         tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
     }
-    let error = last.context("could not flush erased data")?;
     tracing::warn!(%error, "erased data is still in the write-ahead log");
     Err(error.context("could not flush erased data"))
 }
@@ -292,7 +292,8 @@ pub(crate) async fn audit(
         .bind(source)
         .execute(&mut *db)
         .await?;
-    sqlx::query("DELETE FROM audit WHERE time < unixepoch()-7776000 OR position <= (SELECT max(position)-10000 FROM audit)")
+    sqlx::query("DELETE FROM audit WHERE time < unixepoch()-? OR position <= (SELECT max(position)-10000 FROM audit)")
+        .bind(RECEIPT_TTL_SECONDS)
         .execute(db)
         .await?;
     Ok(())

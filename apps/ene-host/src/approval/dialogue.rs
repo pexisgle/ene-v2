@@ -96,10 +96,10 @@ pub(crate) async fn policy_tool(
             }
         }
     };
-    if (action == "allow" && direct_choice != Choice::Allow)
-        || (action == "deny" && direct_choice != Choice::Deny)
-        || !matches!(action, "allow" | "deny")
-    {
+    if !matches!(
+        (action, direct_choice),
+        ("allow", Choice::Allow) | ("deny", Choice::Deny)
+    ) {
         return Err(denied("approval choice differs from direct input"));
     }
     let pending = cards

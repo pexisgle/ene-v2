@@ -143,12 +143,6 @@ impl ValidatedAuthority {
     }
 }
 
-impl std::fmt::Display for ValidatedAuthority {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 fn authority(value: &str) -> Option<ValidatedAuthority> {
     let parsed: Authority = value.parse().ok()?;
     let suffix = value.strip_prefix(parsed.host())?;
@@ -165,11 +159,6 @@ fn authority(value: &str) -> Option<ValidatedAuthority> {
 
 /// A `Host` authority: `localhost`, `127.0.0.1` or `[::1]`, with a numeric
 /// port. Userinfo, paths and whitespace are never accepted.
-#[cfg(test)]
-fn loopback_host(value: &str) -> bool {
-    authority(value).is_some_and(|host| host.is_loopback())
-}
-
 /// An `Origin` header: an http(s) URL whose authority is a literal loopback
 /// address, with no userinfo, path, query or fragment.
 fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
@@ -209,6 +198,10 @@ fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback_host(value: &str) -> bool {
+        authority(value).is_some_and(|host| host.is_loopback())
+    }
 
     fn hosts(values: &[&str]) -> http::HeaderMap {
         let mut headers = http::HeaderMap::new();
@@ -275,7 +268,10 @@ mod tests {
     fn a_configured_authority_is_trusted_besides_loopback() {
         let allowed = authority_list(" ene.example.com , Desk.TS.NET:443 ");
         assert_eq!(
-            allowed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            allowed
+                .iter()
+                .map(|host| host.0.as_str())
+                .collect::<Vec<_>>(),
             vec!["ene.example.com", "desk.ts.net:443"]
         );
         // The tunnel forwards its public name; the operator named it.
@@ -351,7 +347,7 @@ mod tests {
         assert!(authority_list("").is_empty());
         assert!(authority_list(" , ").is_empty());
         assert!(authority_list("bad host,host@evil,/path").is_empty());
-        assert_eq!(authority_list("Example.COM")[0].to_string(), "example.com");
+        assert_eq!(authority_list("Example.COM")[0].0.as_str(), "example.com");
     }
 
     #[test]

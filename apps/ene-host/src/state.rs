@@ -6,9 +6,9 @@
 //! list of fields on `Actor`.
 
 use crate::{approval::Pending, journal::Journal};
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
 use tokio_util::sync::CancellationToken;
 
 /// Upper bound on queued non-forced notices per companion.
@@ -56,13 +56,12 @@ impl Conversations {
         db: &SqlitePool,
         shutdown: CancellationToken,
     ) -> Result<&mut Journal> {
-        if !self.journals.contains_key(companion) {
-            let journal = Journal::open(companion.to_owned(), db.clone(), shutdown).await?;
-            self.journals.insert(companion.to_owned(), journal);
-        }
-        self.journals
-            .get_mut(companion)
-            .context("conversation journal not loaded")
+        Ok(match self.journals.entry(companion.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(Journal::open(companion.to_owned(), db.clone(), shutdown).await?)
+            }
+        })
     }
 
     /// Takes the notices the next turn must carry, leaving none behind.
