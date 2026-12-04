@@ -209,7 +209,11 @@ pub(crate) async fn resolve(
     role: Option<Role>,
 ) -> Result<ResolvedProvider> {
     if !connection.enabled {
-        return Err(denied("provider disabled"));
+        return Err(crate::error::ApiError(
+            connectrpc::ErrorCode::FailedPrecondition,
+            "provider disabled",
+        )
+        .into());
     }
     let plugin: w::Plugin = store::get(&mut *db.acquire().await?, "plugin", &connection.plugin_id)
         .await?

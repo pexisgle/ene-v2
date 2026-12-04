@@ -250,13 +250,9 @@ impl Models {
         selection: ModelSelection,
         connection: Connection,
     ) -> Result<Model> {
-        if !connection.enabled {
-            return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
-        }
         if connection.kind != ProviderKind::Plugin {
             return Err(invalid("connection cannot serve this model role"));
         }
-        check_endpoint(&connection.endpoint)?;
         let mut metadata = self.catalog.metadata(&connection, &selection.model);
         let resolved =
             crate::plugins::catalog::resolve(&self.db, &connection, selection.role.as_known())
