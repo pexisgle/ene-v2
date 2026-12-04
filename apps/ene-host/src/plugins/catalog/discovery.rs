@@ -6,7 +6,7 @@ use ene_plugin_runtime::PluginRoots;
 use ene_rpc as w;
 use semver::Version;
 use sqlx::SqlitePool;
-use std::{cmp::Ordering, collections::BTreeMap, path::Path};
+use std::{cmp::Ordering, collections::BTreeMap};
 
 pub(crate) async fn ensure_bundled(host: &Host) -> Result<()> {
     let db = host
@@ -169,6 +169,7 @@ mod tests {
     use crate::actor::Actor;
     use private_fs::PrivateDir;
     use serde_json::json;
+    use std::path::Path;
 
     fn release(root: &Path, version: &str, adapter: &str) -> Result<()> {
         let manifest = json!({
