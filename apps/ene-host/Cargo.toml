@@ -21,7 +21,7 @@ directories = "6"
 ene-core.workspace = true
 ene-plugin.workspace = true
 ene-plugin-runtime.workspace = true
-ene-rpc = { workspace = true, features = ["audio"] }
+ene-rpc.workspace = true
 ene-workspace.workspace = true
 futures-util.workspace = true
 getrandom = "0.4"

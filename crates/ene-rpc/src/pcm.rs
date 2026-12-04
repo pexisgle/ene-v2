@@ -7,7 +7,6 @@
 /// The default sample rate for capture and playback on the wire.
 pub const WIRE_RATE: u32 = 24_000;
 /// The rate speech recognition expects and voice-activity detection uses.
-#[cfg(feature = "audio")]
 pub const VOICE_RATE: u32 = 16_000;
 /// The size of one mono sample.
 pub const SAMPLE_BYTES: usize = size_of::<i16>();
@@ -39,11 +38,9 @@ fn to_i16(sample: f32) -> i16 {
     (value * 32_767.0).round() as i16
 }
 
-#[cfg(feature = "audio")]
 pub use audio::{StreamingResampler, decode_wav, encode_wav, resample_pcm16_mono};
 
 /// Rate conversion and WAV framing, shared by the host and the desktop.
-#[cfg(feature = "audio")]
 mod audio {
     use super::{SAMPLE_BYTES, decode, encode};
     use anyhow::{Context as _, Result, bail, ensure};

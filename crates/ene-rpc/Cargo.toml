@@ -8,20 +8,19 @@ publish.workspace = true
 [features]
 client = ["connectrpc/client", "dep:http", "dep:url"]
 client-tls = ["client", "connectrpc/client-tls", "dep:ene-core", "dep:rustls-platform-verifier"]
-audio = ["dep:anyhow", "dep:rubato", "dep:wav-codec"]
 
 [dependencies]
 buffa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 connectrpc.workspace = true
-anyhow = { version = "1", optional = true }
+anyhow = "1"
 ene-core = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
-rubato = { workspace = true, optional = true }
+rubato.workspace = true
 rustls-platform-verifier = { version = "0.7", optional = true }
 url = { workspace = true, optional = true }
-wav-codec = { version = "0.1.0", optional = true }
+wav-codec = "0.1.0"
 
 [build-dependencies]
 connectrpc-build = "0.9"

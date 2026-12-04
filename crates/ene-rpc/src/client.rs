@@ -9,33 +9,32 @@ use http::header::{AUTHORIZATION, HeaderValue};
 use rustls_platform_verifier::ConfigVerifierExt;
 use url::Url;
 
+/// One message for every rejected endpoint or token, so the error never says
+/// which of the two was wrong.
+fn invalid() -> ConnectError {
+    ConnectError::invalid_argument("invalid API endpoint or Bearer token")
+}
+
 fn parse_bearer(token: &str) -> Result<HeaderValue, ConnectError> {
     if token.is_empty() || token.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
-        return Err(ConnectError::invalid_argument(
-            "invalid API endpoint or Bearer token",
-        ));
+        return Err(invalid());
     }
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token))
-        .map_err(|_| ConnectError::invalid_argument("invalid API endpoint or Bearer token"))?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token)).map_err(|_| invalid())?;
     bearer.set_sensitive(true);
     Ok(bearer)
 }
 
 fn build_client_config(endpoint: &Url, bearer: HeaderValue) -> Result<ClientConfig, ConnectError> {
-    Ok(ClientConfig::new(
-        endpoint
-            .as_str()
-            .parse()
-            .map_err(|_| ConnectError::invalid_argument("invalid API endpoint or Bearer token"))?,
+    Ok(
+        ClientConfig::new(endpoint.as_str().parse().map_err(|_| invalid())?)
+            .with_default_header(AUTHORIZATION, bearer),
     )
-    .with_default_header(AUTHORIZATION, bearer))
 }
 
 /// HTTP on a literal loopback address, and nothing else. Credentials never
 /// follow redirects.
 pub fn connect(endpoint: &str, token: &str) -> Result<(HttpClient, ClientConfig), ConnectError> {
-    let endpoint = Url::parse(endpoint)
-        .map_err(|_| ConnectError::invalid_argument("invalid API endpoint or Bearer token"))?;
+    let endpoint = Url::parse(endpoint).map_err(|_| invalid())?;
     let loopback = match endpoint.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -49,9 +48,7 @@ pub fn connect(endpoint: &str, token: &str) -> Result<(HttpClient, ClientConfig)
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
     {
-        return Err(ConnectError::invalid_argument(
-            "invalid API endpoint or Bearer token",
-        ));
+        return Err(invalid());
     }
     let bearer = parse_bearer(token)?;
     // The contract puts the full-duplex voice stream on HTTP/2

@@ -27,7 +27,7 @@ ene-vrm-wgpu = { path = "../../crates/ene-vrm-wgpu" }
 ene-platform-os.workspace = true
 ene-plugin.workspace = true
 ene-plugin-runtime.workspace = true
-ene-rpc = { workspace = true, features = ["audio", "client-tls"] }
+ene-rpc = { workspace = true, features = ["client-tls"] }
 ene-workspace = { workspace = true, features = ["image"] }
 flume.workspace = true
 glam = "0.33"
