@@ -222,6 +222,7 @@ fn add_button(page: ConnectionPage, cx: &Context<Window>) -> Option<AnyElement> 
             |window, gpui, cx| {
                 let settings = window.editor();
                 let connection = w::Connection {
+                    kind: w::ProviderKind::Plugin.into(),
                     enabled: true,
                     ..Default::default()
                 };
@@ -233,8 +234,6 @@ fn add_button(page: ConnectionPage, cx: &Context<Window>) -> Option<AnyElement> 
                     cx,
                 );
                 settings.connection = connection;
-                settings.provider = w::ProviderKind::Plugin;
-                settings.all_mcp_tools = false;
                 settings.expanded_connection = None;
                 cx.notify();
             },

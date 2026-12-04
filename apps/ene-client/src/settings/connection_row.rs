@@ -314,12 +314,12 @@ fn edit_cell(
             let specs = provider_form::specs(&draft);
             let settings = window.editor();
             settings.connection = draft.clone();
-            settings.provider = draft
+            settings.connection.kind = draft
                 .kind
                 .as_known()
                 .filter(|kind| *kind != w::ProviderKind::Unspecified)
-                .unwrap_or(w::ProviderKind::Plugin);
-            settings.all_mcp_tools = draft.mcp_tools.all;
+                .unwrap_or(w::ProviderKind::Plugin)
+                .into();
             settings.schema_raw = schema_options::is_agent_platform(&draft.adapter)
                 && schema_options::Options::parse(&draft.options_json).is_none();
             settings.open(Form::Provider, id.clone(), specs, gpui, cx);

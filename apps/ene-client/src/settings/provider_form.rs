@@ -102,7 +102,11 @@ pub(super) fn new_form(settings: &Settings, theme: &Theme, cx: &Context<Window>)
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let advanced = settings.provider_advanced;
-    let kind = settings.provider;
+    let kind = settings
+        .connection
+        .kind
+        .as_known()
+        .unwrap_or(w::ProviderKind::Plugin);
     let stdio = kind == w::ProviderKind::McpStdio;
     let google = schema_options::is_agent_platform(&adapter(settings, cx));
     let fields = |indices: &[usize]| {
@@ -171,10 +175,10 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 }
 
 fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let current = settings.provider;
+    let current = settings.connection.kind;
     let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
         if let Some((kind, _)) = MCP_KINDS.iter().find(|(_, label)| *label == value) {
-            window.editor().provider = *kind;
+            window.editor().connection.kind = (*kind).into();
             cx.notify();
         }
     });
@@ -184,7 +188,7 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
             id: "provider-kind",
             selected: MCP_KINDS
                 .iter()
-                .find(|(k, _)| *k == current)
+                .find(|(k, _)| current == *k)
                 .map_or("", |(_, label)| *label)
                 .to_owned(),
             choices: MCP_KINDS
@@ -246,7 +250,9 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
     let selected = settings
         .presets
         .iter()
-        .find(|p| p.label == name && p.kind == settings.provider && p.adapter == current_adapter)
+        .find(|p| {
+            p.label == name && p.kind == settings.connection.kind && p.adapter == current_adapter
+        })
         .map_or_else(String::new, |p| p.label.clone());
     let select = widgets::deferred_value(cx, |window, label: &String, gpui, cx| {
         let settings = window.editor();
@@ -258,7 +264,7 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
         };
         let google = schema_options::is_agent_platform(&preset.adapter);
         let keep_options = google && schema_options::is_agent_platform(&adapter(settings, cx));
-        settings.provider = kind;
+        settings.connection.kind = kind.into();
         settings.set_field_value(NAME, preset.label, gpui, cx);
         settings.set_field_value(ENDPOINT, preset.endpoint, gpui, cx);
         settings.set_field_value(ADAPTER, preset.adapter, gpui, cx);
@@ -312,12 +318,12 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                 )
                 .child(crate::ui::widgets::toggle_switch(
                     "mcp-scope",
-                    settings.all_mcp_tools,
+                    settings.connection.mcp_tools.all,
                     true,
                     theme,
                     widgets::deferred(cx, |window, _, cx| {
-                        let all = window.editor().all_mcp_tools;
-                        window.editor().all_mcp_tools = !all;
+                        let scope = window.editor().connection.mcp_tools.get_or_insert_default();
+                        scope.all = !scope.all;
                         cx.notify();
                     }),
                 )),
@@ -350,11 +356,11 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                         }),
                 ),
         )
-        .when(!settings.all_mcp_tools, |this| {
+        .when(!settings.connection.mcp_tools.all, |this| {
             this.child(forms::plain_field(settings, TOOLS))
         })
         .when(
-            !settings.all_mcp_tools && !settings.mcp_tools.is_empty(),
+            !settings.connection.mcp_tools.all && !settings.mcp_tools.is_empty(),
             |this| this.child(tool_checklist(settings, theme, cx)),
         )
         .into_any_element()

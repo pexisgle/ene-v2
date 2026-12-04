@@ -134,16 +134,14 @@ fn client_plugin_action(drafts: &Drafts<'_>) -> Option<Action> {
 fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     let settings = drafts.settings;
     let mut connection = settings.connection.clone();
-    connection.kind = settings.provider.into();
     connection.name = drafts.text(NAME);
     connection.endpoint = drafts.text(ENDPOINT);
     if connection.name.is_empty() {
         return Err("接続先の名前を入力してください。");
     }
-    if !matches!(
-        settings.provider,
-        w::ProviderKind::McpStdio | w::ProviderKind::Plugin
-    ) && connection.endpoint.is_empty()
+    if connection.kind != w::ProviderKind::McpStdio
+        && connection.kind != w::ProviderKind::Plugin
+        && connection.endpoint.is_empty()
     {
         return Err("接続先の URL を入力してください。");
     }
@@ -151,7 +149,7 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.args = drafts.lines(ARGS);
     connection.plugin_id = drafts.text(PLUGIN_ID);
     connection.entrypoint = drafts.text(ENTRYPOINT);
-    if settings.provider == w::ProviderKind::Plugin && connection.plugin_id.is_empty() {
+    if connection.kind == w::ProviderKind::Plugin && connection.plugin_id.is_empty() {
         // A name and URL with no service picked describe an OpenAI-compatible
         // server, as the service picker's hint invites.
         if connection.endpoint.is_empty() {
@@ -168,10 +166,11 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.secret_env_var = drafts.text(SECRET_ENV);
     connection.auth_header = drafts.text(AUTH_HEADER);
     connection.headers = parse_kv_lines(&drafts.text(HEADERS), ':')?;
-    connection.mcp_tools = is_mcp(Some(settings.provider))
+    let all = settings.connection.mcp_tools.all;
+    connection.mcp_tools = is_mcp(connection.kind.as_known())
         .then(|| w::McpToolScope {
-            all: settings.all_mcp_tools,
-            names: if settings.all_mcp_tools {
+            all,
+            names: if all {
                 Vec::new()
             } else {
                 split_list(&drafts.text(TOOLS), ',')
