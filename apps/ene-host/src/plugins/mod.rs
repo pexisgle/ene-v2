@@ -17,23 +17,67 @@ use ene_plugin::{
 };
 use ene_plugin_runtime::PluginRoots;
 use ene_rpc as w;
+use serde_json::Value;
 use sqlx::SqlitePool;
 use std::{path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-const MAX_EVENT_PLUGINS: usize = 8;
+/// Most enabled plugins one host extension call visits. Hooks, character
+/// reactions and tool listing all share this cap.
+const MAX_HOST_PLUGINS: usize = 8;
 const HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 const CHARACTER_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn event_plugins(db: &SqlitePool, extension: Extension) -> Result<Vec<w::Plugin>> {
+/// One host entrypoint's reply to an operation.
+pub(crate) struct EntryReply<'a> {
+    pub(crate) plugin: &'a w::Plugin,
+    pub(crate) package: &'a Package,
+    pub(crate) entry: &'a EntryPoint,
+    pub(crate) reply: Result<(Value, Vec<Event>)>,
+}
+
+/// Invokes `operation` on every host entrypoint that provides `extension`, in
+/// the first enabled plugins that declare it, and hands each reply to `accept`
+/// in order. A package that no longer loads is skipped.
+pub(crate) async fn each_host_entrypoint(
+    db: &SqlitePool,
+    extension: Extension,
+    operation: &ene_plugin::Operation,
+    cancel: &CancellationToken,
+    mut accept: impl FnMut(EntryReply<'_>) -> Result<()>,
+) -> Result<()> {
     let capability = format!("{extension:?}");
-    let mut read = db.acquire().await?;
-    let plugins = store::list::<w::Plugin>(&mut read, "plugin").await?;
-    Ok(plugins
-        .into_iter()
+    let plugins = {
+        let mut read = db.acquire().await?;
+        store::list::<w::Plugin>(&mut read, "plugin").await?
+    };
+    for plugin in plugins
+        .iter()
         .filter(|plugin| plugin.enabled && plugin.capabilities.contains(&capability))
-        .take(MAX_EVENT_PLUGINS)
-        .collect())
+        .take(MAX_HOST_PLUGINS)
+    {
+        let Ok(Some(package)) = load_registered(db, plugin).await else {
+            continue;
+        };
+        let services = PluginServices::new(plugin.id.clone(), db.clone());
+        for entry in host_entrypoints(&package, extension) {
+            let reply = tools::invoke(
+                &package,
+                &entry.id,
+                operation.clone(),
+                services.clone(),
+                cancel,
+            )
+            .await;
+            accept(EntryReply {
+                plugin,
+                package: &package,
+                entry,
+                reply,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn roots_for_data(data: &std::path::Path) -> Result<PluginRoots> {
@@ -89,36 +133,19 @@ pub(crate) async fn hooks(
     event: ene_plugin::HookEvent,
     cancel: &CancellationToken,
 ) -> Vec<ene_plugin::HookDecision> {
-    let work = async {
-        let mut replies = Vec::new();
-        for plugin in event_plugins(db, Extension::Hook).await? {
-            let Ok(Some(package)) = load_registered(db, &plugin).await else {
-                continue;
-            };
-            let services = PluginServices::new(plugin.id.clone(), db.clone());
-            for entry in host_entrypoints(&package, Extension::Hook) {
-                let reply = crate::plugins::tools::invoke(
-                    &package,
-                    &entry.id,
-                    ene_plugin::Operation::Hook {
-                        event: event.clone(),
-                    },
-                    services.clone(),
-                    cancel,
-                )
-                .await;
-                match reply.map(|(value, _)| serde_json::from_value(value)) {
-                    Ok(Ok(decision)) => replies.push(decision),
-                    _ => {
-                        tracing::warn!(plugin_id = %plugin.id, entrypoint = %entry.id, "plugin hook failed")
-                    }
-                }
+    let mut decisions = Vec::new();
+    let operation = ene_plugin::Operation::Hook { event };
+    let work = each_host_entrypoint(db, Extension::Hook, &operation, cancel, |answer| {
+        match answer.reply.map(|(value, _)| serde_json::from_value(value)) {
+            Ok(Ok(decision)) => decisions.push(decision),
+            _ => {
+                tracing::warn!(plugin_id = %answer.plugin.id, entrypoint = %answer.entry.id, "plugin hook failed");
             }
         }
-        Ok::<_, anyhow::Error>(replies)
-    };
+        Ok(())
+    });
     match tokio::time::timeout(HOOK_TIMEOUT, work).await {
-        Ok(Ok(decisions)) => decisions,
+        Ok(Ok(())) => decisions,
         _ => Vec::new(),
     }
 }
@@ -137,47 +164,33 @@ pub(crate) async fn character(
     event: CharacterEvent,
     cancel: &CancellationToken,
 ) -> Vec<CharacterReaction> {
-    let work = async {
-        let mut actions = Vec::new();
-        for plugin in event_plugins(db, Extension::Character).await? {
-            let Ok(Some(package)) = load_registered(db, &plugin).await else {
-                continue;
-            };
-            let services = PluginServices::new(plugin.id.clone(), db.clone());
-            for entry in host_entrypoints(&package, Extension::Character) {
-                let reply = crate::plugins::tools::invoke(
-                    &package,
-                    &entry.id,
-                    ene_plugin::Operation::Character {
-                        target: target.clone(),
-                        event: event.clone(),
-                    },
-                    services.clone(),
-                    cancel,
-                )
-                .await;
-                let Ok((_, events)) = reply else {
-                    tracing::warn!(plugin_id = %plugin.id, entrypoint = %entry.id, "character plugin failed");
-                    continue;
-                };
-                actions.extend(events.into_iter().filter_map(|event| match event {
-                    Event::Character {
-                        target: addressee,
-                        action,
-                    } if addressee == target => Some(CharacterReaction {
-                        plugin_id: plugin.id.clone(),
-                        plugin_revision: plugin.revision,
-                        package_digest: plugin.package_digest.clone(),
-                        action,
-                    }),
-                    _ => None,
-                }));
-            }
-        }
-        Ok::<_, anyhow::Error>(actions)
+    let mut actions = Vec::new();
+    let operation = ene_plugin::Operation::Character {
+        target: target.clone(),
+        event,
     };
+    let work = each_host_entrypoint(db, Extension::Character, &operation, cancel, |answer| {
+        let Ok((_, events)) = answer.reply else {
+            tracing::warn!(plugin_id = %answer.plugin.id, entrypoint = %answer.entry.id, "character plugin failed");
+            return Ok(());
+        };
+        let plugin = answer.plugin;
+        actions.extend(events.into_iter().filter_map(|event| match event {
+            Event::Character {
+                target: addressee,
+                action,
+            } if addressee == target => Some(CharacterReaction {
+                plugin_id: plugin.id.clone(),
+                plugin_revision: plugin.revision,
+                package_digest: plugin.package_digest.clone(),
+                action,
+            }),
+            _ => None,
+        }));
+        Ok(())
+    });
     match tokio::time::timeout(CHARACTER_TIMEOUT, work).await {
-        Ok(Ok(actions)) => actions,
+        Ok(Ok(())) => actions,
         _ => Vec::new(),
     }
 }

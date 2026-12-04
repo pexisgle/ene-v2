@@ -7,7 +7,7 @@ use crate::{
         Package,
         instance::{Instance, Services},
     },
-    plugins::{PluginServices, host_entrypoints, load_registered},
+    plugins::{PluginServices, each_host_entrypoint},
     store,
 };
 use anyhow::{Result, ensure};
@@ -29,52 +29,36 @@ pub(crate) struct PluginTool {
 }
 
 pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Result<Vec<PluginTool>> {
-    let (plugins, db) = host
-        .call(|actor| {
-            Box::pin(async {
-                let mut db = actor.db.acquire().await?;
-                let plugins = store::list::<Plugin>(&mut db, "plugin").await?;
-                Ok((plugins, actor.db.clone()))
-            })
-        })
+    let db = host
+        .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
         .await?;
     let mut tools = Vec::new();
-    for plugin in plugins.into_iter().filter(|plugin| plugin.enabled).take(12) {
-        let Some(package) = load_registered(&db, &plugin).await? else {
-            continue;
+    let operation = ene_plugin::Operation::ListTools;
+    each_host_entrypoint(&db, Extension::Tool, &operation, cancel, |answer| {
+        let Ok(Ok(definitions)) = answer
+            .reply
+            .map(|(reply, _)| serde_json::from_value::<Vec<PluginToolDefinition>>(reply))
+        else {
+            tracing::warn!(plugin_id = %answer.plugin.id, entrypoint = %answer.entry.id, "plugin tool listing failed");
+            return Ok(());
         };
-        let services = PluginServices::new(plugin.id.clone(), db.clone());
-        for entry in host_entrypoints(&package, Extension::Tool) {
-            let result = invoke(
-                &package,
-                &entry.id,
-                ene_plugin::Operation::ListTools,
-                services.clone(),
-                cancel,
-            )
-            .await;
-            let Ok(Ok(definitions)) =
-                result.map(|(reply, _)| serde_json::from_value::<Vec<PluginToolDefinition>>(reply))
-            else {
-                tracing::warn!(plugin_id = %plugin.id, entrypoint = %entry.id, "plugin tool listing failed");
+        for definition in definitions.into_iter().take(24) {
+            if !definition.parameters.is_object()
+                || serde_json::to_vec(&definition.parameters)?.len() > 12_000
+            {
                 continue;
-            };
-            for definition in definitions.into_iter().take(24) {
-                if !definition.parameters.is_object()
-                    || serde_json::to_vec(&definition.parameters)?.len() > 12_000
-                {
-                    continue;
-                }
-                tools.push(PluginTool {
-                    package: package.clone(),
-                    entrypoint: entry.id.clone(),
-                    plugin: plugin.clone(),
-                    definition,
-                    db: db.clone(),
-                });
             }
+            tools.push(PluginTool {
+                package: answer.package.clone(),
+                entrypoint: answer.entry.id.clone(),
+                plugin: answer.plugin.clone(),
+                definition,
+                db: db.clone(),
+            });
         }
-    }
+        Ok(())
+    })
+    .await?;
     Ok(tools)
 }
 
