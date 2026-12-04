@@ -46,6 +46,12 @@ impl Manifest {
         }
         Ok(manifest)
     }
+
+    /// The native extension for this OS, if the plugin ships one.
+    pub(crate) fn native_library(&self, dir: &Path) -> Option<PathBuf> {
+        let file = self.native.get(std::env::consts::OS)?;
+        inside(dir, file).ok()
+    }
 }
 
 /// A plugin-relative path, refused if it would leave the plugin folder.

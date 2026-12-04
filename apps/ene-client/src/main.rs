@@ -55,6 +55,9 @@ struct Args {
     /// Import a desktop plugin and enable it for this launch.
     #[arg(long)]
     plugin: Vec<PathBuf>,
+    /// Runs as a plugin's native extension process (started by the desktop).
+    #[arg(long, hide = true)]
+    native_extension: Option<PathBuf>,
     #[arg(long)]
     allow_input: bool,
     #[arg(long)]
@@ -161,11 +164,11 @@ impl Args {
 }
 
 /// Where the desktop looks for its host, renderer and assets.
-struct Paths {
+pub(crate) struct Paths {
     discovery: PathBuf,
-    plugin_data: PathBuf,
+    pub(crate) plugin_data: PathBuf,
     local_host: Option<PathBuf>,
-    assets: PathBuf,
+    pub(crate) assets: PathBuf,
     model: Option<PathBuf>,
 }
 
@@ -266,6 +269,9 @@ fn main() -> Result<()> {
     args.plugin.sort();
     args.plugin.dedup();
     init_tracing();
+    if let Some(library) = &args.native_extension {
+        return plugins::native::serve(library);
+    }
     let dirs = ProjectDirs::from("", "", "ene").context("cannot locate user directories")?;
     let config = args
         .config_dir
@@ -295,18 +301,14 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
-    let (effects, shown) = mpsc::unbounded_channel();
-    if let Some(renderer) = renderer.clone() {
-        runtime.spawn(plugins::show(shown, renderer, paths.assets.clone()));
-    }
-    let mut plugin_catalog =
-        plugins::Catalog::new(&paths.plugin_data, local.desktop_plugins.clone(), effects)?;
-    let missing = !plugin_catalog.restore(&args.plugin).is_empty();
-    let selected = runtime.block_on(plugin_catalog.resolve());
-    runtime.spawn(plugins::forward_touches(
-        plugin_catalog.clone(),
+    let (plugin_catalog, selected, missing) = plugins::launch(
+        &runtime,
+        renderer.clone(),
+        &paths,
+        local.desktop_plugins.clone(),
+        &args.plugin,
         interactions.subscribe(),
-    ));
+    )?;
     if missing || selected.unavailable {
         let _sent = updates.try_send(network::Update::Notice(
             "一部の端末プラグインを読み込めません。設定を確認してください。".into(),

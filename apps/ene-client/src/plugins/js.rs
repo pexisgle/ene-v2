@@ -40,6 +40,13 @@ pub(super) enum Message {
         name: String,
         data: serde_json::Value,
     },
+    /// The native extension answered `ene.native.call` number `id`.
+    NativeReply {
+        id: u64,
+        result: std::result::Result<serde_json::Value, String>,
+    },
+    /// The plugin was turned off or replaced.
+    Stop,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -62,15 +69,21 @@ pub(super) struct Setup {
     pub main: PathBuf,
     pub motions: BTreeMap<String, PathBuf>,
     pub effects: UnboundedSender<Effect>,
+    /// The command that starts the native extension, if this OS has one.
+    pub native: Option<Vec<std::ffi::OsString>>,
 }
 
 /// Starts the plugin's thread and waits until its `start` has run.
 pub(super) async fn spawn(setup: Setup) -> Result<(Sender<Message>, Started)> {
     let (inbox, messages) = std::sync::mpsc::channel();
     let (ready, started) = oneshot::channel();
+    let native = setup
+        .native
+        .clone()
+        .map(|command| super::native::bridge(command, inbox.clone()));
     std::thread::Builder::new()
         .name(format!("plugin-{}", setup.id))
-        .spawn(move || run(&setup, &messages, ready))?;
+        .spawn(move || run(&setup, native, &messages, ready))?;
     let started = started
         .await
         .context("the plugin stopped while starting")??;
@@ -85,6 +98,9 @@ struct State {
     timers: BTreeMap<(Instant, u32), Persistent<Function<'static>>>,
     next_timer: u32,
     started: bool,
+    native: Option<UnboundedSender<super::native::Request>>,
+    native_calls: HashMap<u64, (Persistent<Function<'static>>, Persistent<Function<'static>>)>,
+    next_native: u64,
     pending: Vec<(
         Persistent<Promise<'static>>,
         oneshot::Sender<Result<serde_json::Value>>,
@@ -93,9 +109,14 @@ struct State {
 
 type Shared = Rc<RefCell<State>>;
 
-fn run(setup: &Setup, messages: &Receiver<Message>, ready: oneshot::Sender<Result<Started>>) {
+fn run(
+    setup: &Setup,
+    native: Option<UnboundedSender<super::native::Request>>,
+    messages: &Receiver<Message>,
+    ready: oneshot::Sender<Result<Started>>,
+) {
     let deadline = Rc::new(Cell::new(Instant::now()));
-    let prepared = prepare(setup, &deadline);
+    let prepared = prepare(setup, native, &deadline);
     let (runtime, context, state) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -119,7 +140,11 @@ fn run(setup: &Setup, messages: &Receiver<Message>, ready: oneshot::Sender<Resul
     runtime.run_gc();
 }
 
-fn prepare(setup: &Setup, deadline: &Rc<Cell<Instant>>) -> Result<(Runtime, Context, Shared)> {
+fn prepare(
+    setup: &Setup,
+    native: Option<UnboundedSender<super::native::Request>>,
+    deadline: &Rc<Cell<Instant>>,
+) -> Result<(Runtime, Context, Shared)> {
     let runtime = Runtime::new()?;
     runtime.set_memory_limit(MEMORY);
     runtime.set_max_stack_size(1 << 20);
@@ -129,6 +154,7 @@ fn prepare(setup: &Setup, deadline: &Rc<Cell<Instant>>) -> Result<(Runtime, Cont
     runtime.set_loader(Folder(dir.clone()), Folder(dir));
     let context = Context::full(&runtime)?;
     let state = Shared::default();
+    state.borrow_mut().native = native;
     context.with(|ctx| -> Result<()> {
         deadline.set(Instant::now() + BUDGET * 5);
         let ene = install(&ctx, &state, setup).catch(&ctx).map_err(js_error)?;
@@ -173,9 +199,9 @@ fn serve(
             None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let message = match message {
+            Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(message) => Some(message),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
         };
         context.with(|ctx| {
             deadline.set(Instant::now() + BUDGET);
@@ -194,65 +220,99 @@ fn serve(
 
 fn handle(ctx: &Ctx<'_>, state: &Shared, message: Message) {
     match message {
-        Message::Event { name, data } => {
-            let handlers: Vec<_> = state
-                .borrow()
-                .handlers
-                .get(&name)
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect();
-            for handler in handlers {
-                let called = handler
-                    .restore(ctx)
-                    .and_then(|handler| handler.call::<_, Value>((to_js(ctx, &data)?,)))
-                    .catch(ctx);
-                if let Err(error) = called {
-                    tracing::warn!(event = name, %error, "plugin event handler failed");
-                }
-            }
-        }
-        Message::Call { tool, input, reply } => {
-            let function = {
-                let state = state.borrow();
-                match &tool {
-                    Some(name) => state
-                        .tools
-                        .iter()
-                        .find(|(tool, _)| tool.name == *name)
-                        .map(|(_, run)| run.clone()),
-                    None => state.interpreter.clone(),
-                }
-            };
-            let Some(function) = function else {
-                let _closed = reply.send(Err(anyhow!("the plugin no longer offers this")));
-                return;
-            };
-            let called = (|| {
-                let args = input
-                    .iter()
-                    .map(|value| to_js(ctx, value))
-                    .collect::<rquickjs::Result<Vec<_>>>()?;
-                let mut call = rquickjs::function::Args::new(ctx.clone(), args.len());
-                call.push_args(args)?;
-                function.restore(ctx)?.call_arg::<Value>(call)
-            })()
+        Message::Stop => {}
+        Message::NativeReply { id, result } => settle_native(ctx, state, id, result),
+        Message::Event { name, data } => dispatch(ctx, state, &name, &data),
+        Message::Call { tool, input, reply } => call(ctx, state, tool.as_deref(), &input, reply),
+    }
+}
+
+fn settle_native(
+    ctx: &Ctx<'_>,
+    state: &Shared,
+    id: u64,
+    result: std::result::Result<serde_json::Value, String>,
+) {
+    let Some((resolve, reject)) = state.borrow_mut().native_calls.remove(&id) else {
+        return;
+    };
+    let settled = match result {
+        Ok(value) => resolve
+            .restore(ctx)
+            .and_then(|resolve| resolve.call::<_, ()>((to_js(ctx, &value)?,))),
+        Err(message) => reject.restore(ctx).and_then(|reject| {
+            reject.call::<_, ()>((Exception::from_message(ctx.clone(), &message)?,))
+        }),
+    };
+    if let Err(error) = settled.catch(ctx) {
+        tracing::warn!(%error, "could not settle a native call");
+    }
+}
+
+fn dispatch(ctx: &Ctx<'_>, state: &Shared, name: &str, data: &serde_json::Value) {
+    let handlers: Vec<_> = state
+        .borrow()
+        .handlers
+        .get(name)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for handler in handlers {
+        let called = handler
+            .restore(ctx)
+            .and_then(|handler| handler.call::<_, Value>((to_js(ctx, data)?,)))
             .catch(ctx);
-            match called {
-                Ok(value) => match value.as_promise() {
-                    Some(promise) => state
-                        .borrow_mut()
-                        .pending
-                        .push((Persistent::save(ctx, promise.clone()), reply)),
-                    None => {
-                        let _closed = reply.send(from_js(ctx, value));
-                    }
-                },
-                Err(error) => {
-                    let _closed = reply.send(Err(anyhow!("{error}")));
-                }
+        if let Err(error) = called {
+            tracing::warn!(event = name, %error, "plugin event handler failed");
+        }
+    }
+}
+
+fn call(
+    ctx: &Ctx<'_>,
+    state: &Shared,
+    tool: Option<&str>,
+    input: &[serde_json::Value],
+    reply: oneshot::Sender<Result<serde_json::Value>>,
+) {
+    let function = {
+        let state = state.borrow();
+        match tool {
+            Some(name) => state
+                .tools
+                .iter()
+                .find(|(tool, _)| tool.name == name)
+                .map(|(_, run)| run.clone()),
+            None => state.interpreter.clone(),
+        }
+    };
+    let Some(function) = function else {
+        let _closed = reply.send(Err(anyhow!("the plugin no longer offers this")));
+        return;
+    };
+    let called = (|| {
+        let args = input
+            .iter()
+            .map(|value| to_js(ctx, value))
+            .collect::<rquickjs::Result<Vec<_>>>()?;
+        let mut call = rquickjs::function::Args::new(ctx.clone(), args.len());
+        call.push_args(args)?;
+        function.restore(ctx)?.call_arg::<Value>(call)
+    })()
+    .catch(ctx);
+    match called {
+        Ok(value) => match value.as_promise() {
+            Some(promise) => state
+                .borrow_mut()
+                .pending
+                .push((Persistent::save(ctx, promise.clone()), reply)),
+            None => {
+                let _closed = reply.send(from_js(ctx, value));
             }
+        },
+        Err(error) => {
+            let _closed = reply.send(Err(anyhow!("{error}")));
         }
     }
 }
@@ -439,6 +499,9 @@ fn install<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Resu
     ene.set("perception", perception)?;
 
     ene.set("avatar", avatar(ctx, setup)?)?;
+    if state.borrow().native.is_some() {
+        ene.set("native", native(ctx, state)?)?;
+    }
     Ok(ene)
 }
 
@@ -574,6 +637,70 @@ fn avatar<'js>(ctx: &Ctx<'js>, setup: &Setup) -> rquickjs::Result<Object<'js>> {
         )?,
     )?;
     Ok(avatar)
+}
+
+/// `ene.native`: `call(name, args)` resolves with the extension's answer and
+/// `on(event, fn)` receives what it emits.
+fn native<'js>(ctx: &Ctx<'js>, state: &Shared) -> rquickjs::Result<Object<'js>> {
+    let native = Object::new(ctx.clone())?;
+    let calls = state.clone();
+    native.set(
+        "call",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  name: String,
+                  args: Opt<Value<'js>>|
+                  -> rquickjs::Result<Promise<'js>> {
+                let args = match args.0 {
+                    Some(value) => from_js(&ctx, value)
+                        .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?,
+                    None => serde_json::Value::Null,
+                };
+                let (promise, resolve, reject) = Promise::new(&ctx)?;
+                let mut state = calls.borrow_mut();
+                state.next_native += 1;
+                let id = state.next_native;
+                let sent = state.native.as_ref().is_some_and(|native| {
+                    native
+                        .send(super::native::Request { id, name, args })
+                        .is_ok()
+                });
+                if sent {
+                    state.native_calls.insert(
+                        id,
+                        (
+                            Persistent::save(&ctx, resolve),
+                            Persistent::save(&ctx, reject),
+                        ),
+                    );
+                } else {
+                    drop(state);
+                    reject.call::<_, ()>((Exception::from_message(
+                        ctx.clone(),
+                        "the native extension is unavailable",
+                    )?,))?;
+                }
+                Ok(promise)
+            },
+        )?,
+    )?;
+    let handlers = state.clone();
+    native.set(
+        "on",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, event: String, handler: Function<'js>| {
+                handlers
+                    .borrow_mut()
+                    .handlers
+                    .entry(format!("native:{event}"))
+                    .or_default()
+                    .push(Persistent::save(&ctx, handler));
+            },
+        )?,
+    )?;
+    Ok(native)
 }
 
 /// Resolves `./` and `../` imports inside the plugin folder, and loads them.

@@ -5,6 +5,7 @@
 mod catalog;
 mod js;
 mod manifest;
+pub(crate) mod native;
 pub(crate) use catalog::{Catalog, Change, Preferences, Row};
 
 use crate::overlay::{core::avatar::Command, renderer::Renderer};
@@ -101,6 +102,27 @@ fn command(action: &Action, character: String, assets: &std::path::Path) -> Opti
     })
 }
 
+/// Starts this launch's plugins: the catalog, what it started, and whether
+/// a `--plugin` folder could not be read.
+pub(crate) fn launch(
+    runtime: &tokio::runtime::Runtime,
+    renderer: Option<Renderer>,
+    paths: &crate::Paths,
+    preferences: Preferences,
+    folders: &[PathBuf],
+    touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
+) -> Result<(Catalog, catalog::Selection, bool)> {
+    let (effects, shown) = mpsc::unbounded_channel();
+    if let Some(renderer) = renderer {
+        runtime.spawn(show(shown, renderer, paths.assets.clone()));
+    }
+    let mut catalog = Catalog::new(&paths.plugin_data, preferences, effects)?;
+    let missing = !catalog.restore(folders).is_empty();
+    let selected = runtime.block_on(catalog.resolve());
+    runtime.spawn(forward_touches(catalog.clone(), touches));
+    Ok((catalog, selected, missing))
+}
+
 /// Tells plugins when a character on this desktop is touched.
 pub(crate) async fn forward_touches(
     catalog: Catalog,
@@ -140,6 +162,12 @@ struct Inner {
     inbox: std::sync::mpsc::Sender<js::Message>,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _stopped = self.inbox.send(js::Message::Stop);
+    }
+}
+
 impl ClientPlugin {
     async fn start(dir: PathBuf, effects: Effects) -> Result<Self> {
         let (manifest, revision) = {
@@ -160,6 +188,10 @@ impl ClientPlugin {
             main: manifest::inside(&dir, &manifest.main)?,
             motions,
             effects,
+            native: manifest
+                .native_library(&dir)
+                .map(|library| native::command(&library))
+                .transpose()?,
         })
         .await?;
         Ok(Self(Arc::new(Inner {

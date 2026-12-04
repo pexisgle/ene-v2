@@ -179,3 +179,49 @@ async fn the_reference_example_cheers_and_interprets() -> Result<()> {
     assert_eq!(observation, "editor");
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn javascript_awaits_native_calls_and_hears_native_events() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_plugin(
+        dir.path(),
+        "bridge",
+        r#"
+        export function start(ene) {
+            let heard = null;
+            ene.native.on("tick", (data) => { heard = data.n; });
+            ene.tools.register({
+                name: "ask",
+                run: async () => ({ answer: await ene.native.call("ping", { q: 1 }), heard }),
+            });
+        }
+        "#,
+    )?;
+    // Answers the first request after an event, as an extension process would.
+    let fake = r#"read line; echo '{"event":"tick","data":{"n":7}}'; echo '{"id":1,"result":"pong"}'; read line"#;
+    let (effects, _shown) = mpsc::unbounded_channel();
+    let (inbox, started) = js::spawn(js::Setup {
+        id: "bridge".into(),
+        dir: dir.path().to_owned(),
+        main: dir.path().join("main.js"),
+        motions: std::collections::BTreeMap::new(),
+        effects,
+        native: Some(vec!["sh".into(), "-c".into(), fake.into()]),
+    })
+    .await?;
+    assert_eq!(started.tools.len(), 1);
+    let (reply, answer) = oneshot::channel();
+    inbox
+        .send(js::Message::Call {
+            tool: Some("ask".into()),
+            input: vec![json!({}), json!({})],
+            reply,
+        })
+        .ok()
+        .context("plugin")?;
+    let value = tokio::time::timeout(Duration::from_secs(5), answer).await???;
+    assert_eq!(value, json!({"answer": "pong", "heard": 7}));
+    let _stopped = inbox.send(js::Message::Stop);
+    Ok(())
+}

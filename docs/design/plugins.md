@@ -170,7 +170,7 @@ export function start(ene) {
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
 | シーン | `ene.scene` | 3D オブジェクト（glTF）の追加と骨への取り付け、パーティクル、独自シェーダー（WGSL）、移動・回転・拡大縮小のアニメーション | 未実装 |
 | 発話 | `ene.speak` | キャラクターに話させる（読み上げはホスト経由） | 未実装 |
-| ネイティブ拡張 | `ene.native` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る | 未実装 |
+| ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 
 `main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。
 `端末能力` の名前は `body.plugin.<プラグイン ID>.<ツール名>` で、スキーマにはプラグインのフォルダー全体のダイジェストが入ります。プラグインを書き換えると別の受け手になり、承認はやり直しになります。
@@ -183,14 +183,28 @@ JavaScript は本体のプロセスで、プラグインごとのスレッドと
 組み込みの JavaScript でできないこと（グローバルな入力イベント、特定アプリや機器との連携、重い処理）は、Rust・C・C++ などで作った `.dll`/`.so` で足します。Godot の GDExtension や Node の N-API と同じく、ene が決めた小さな C の窓口だけを使い、QuickJS には触れません。そのため QuickJS の更新で作り直す必要はありません。
 
 ```c
-// ene が呼ぶ入口。ene の関数表を受け取り、拡張の関数表を返す
+#define ENE_EXTENSION_ABI 1
+typedef struct EneHost {
+    uint32_t abi;
+    void *context;
+    /* ene.native.on のハンドラーへイベントを送る。どのスレッドから呼んでもよい */
+    void (*emit)(void *context, const char *event, const char *json);
+} EneHost;
+typedef struct EneExtension {
+    uint32_t abi;
+    /* ene.native.call(name, args) を処理する。*result に JSON（0 以外を返すときはエラー文）を置き、
+       free_result で解放されるまで拡張が持つ */
+    int32_t (*call)(const char *name, const char *args, char **result);
+    void (*free_result)(char *result);
+    void (*shutdown)(void); /* 省略可 */
+} EneExtension;
 const EneExtension *ene_extension_init(const EneHost *host);
-// call(name, json) -> json と、host->emit(event, json) によるイベント通知だけで連携する
 ```
 
-ネイティブ拡張は、ene が管理する拡張用プロセスに読み込まれます（VS Code の Extension Host と同じ方式）。`ene.native.call("hotkeys.register", {...})` や `ene.native.on("hotkey", ...)` の中継は ene が行うので、作者がプロセスや通信を意識する必要はありません。拡張が落ちても本体は動き続け、拡張用プロセスを再起動して設定画面で知らせます。呼び出しは 1 回あたり数十マイクロ秒かかるため、OS イベントや機器の操作に使い、毎フレームの処理は JavaScript かシェーダーで行います。
+ネイティブ拡張は、ene が管理する拡張用プロセス（`ene-client --native-extension <ライブラリ>`）に読み込まれます。VS Code の Extension Host と同じ方式です。`ene.native.call("echo", {...})` は拡張の答えで解決する Promise を返し、`ene.native.on("pong", fn)` は拡張が `emit` したイベントを受け取ります。中継は ene が標準入出力の JSON 行で行うので、作者がプロセスや通信を意識する必要はありません。
+拡張用プロセスはプラグインごとに一つで、最初の呼び出しで起動します。拡張が落ちると処理中の呼び出しは失敗し、本体は動き続け、次の呼び出しで起動し直します。`call` は一つずつ順に処理されるため、時間のかかる処理は拡張の中でスレッドに移し、結果を `emit` で返します。呼び出しは 1 回あたり数十マイクロ秒かかるため、OS イベントや機器の操作に使い、毎フレームの処理は JavaScript かシェーダーで行います。
 
-OS ごとの違いは拡張の中で吸収します。Rust なら入力イベントやウィンドウ操作の各 OS 対応をまとめたクレートを使い、同じソースを OS ごとにビルドするのが簡単です。
+OS ごとの違いは拡張の中で吸収します。Rust なら入力イベントやウィンドウ操作の各 OS 対応をまとめたクレートを使い、同じソースを OS ごとにビルドするのが簡単です。例は [native-echo](../../plugins/examples/native-echo/) にあります。
 
 プラグインが自分の判断で行う演出には承認をかけません。コンパニオンがツールとして呼ぶ場合はほかの体の能力と同じ扱いで、プラグインが `confirm: true` を宣言したツール（キー入力やファイル削除など）は毎回 [操作の確認](work.md#操作の確認) の対象にします。
-今の OS 用のネイティブ拡張がないプラグインでは `ene.native` が使えず、それを使うツールは申告されません。
+今の OS 用のネイティブ拡張がないプラグインでは `ene.native` が `undefined` になります。

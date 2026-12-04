@@ -1,0 +1,11 @@
+{
+  "id": "native-echo",
+  "name": "ネイティブ拡張の例",
+  "version": "1.0.0",
+  "main": "main.js",
+  "native": {
+    "linux": "libnative_echo.so",
+    "windows": "native_echo.dll",
+    "macos": "libnative_echo.dylib"
+  }
+}

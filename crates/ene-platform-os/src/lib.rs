@@ -6,6 +6,7 @@
 #[cfg(any(windows, target_os = "linux"))]
 mod anchor;
 pub mod computer;
+pub mod extension;
 mod observation;
 pub use observation::{Observation, ObservedWindow, Window};
 pub mod tray;
