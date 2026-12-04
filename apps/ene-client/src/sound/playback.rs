@@ -30,6 +30,8 @@ struct Shared {
     ended: AtomicBool,
     /// Set by the callback when the device reported a failure.
     failed: AtomicBool,
+    /// Set by the callback once an ended utterance has fully played.
+    drained: AtomicBool,
 }
 
 pub(crate) struct Playback {
@@ -85,7 +87,14 @@ impl Playback {
             self.clear();
             self.begin(&packet.companion_id, &packet.utterance_id);
         }
-        self.ensure_stream()?;
+        if let Err(error) = self.ensure_stream() {
+            // Nothing will play, so let go of the utterance rather than show it
+            // as speaking; the rest of its packets are skipped.
+            self.interrupted.clone_from(&packet.utterance_id);
+            self.clear();
+            return Err(error);
+        }
+        self.shared.drained.store(false, Ordering::Relaxed);
         let decoded = decode(&packet.pcm);
         let samples = match self.filter.as_mut() {
             Some(filter) => filter.push(&decoded)?,
@@ -176,6 +185,18 @@ impl Playback {
         self.starved = false;
     }
 
+    /// Lets go of an utterance whose audio has fully played, reporting whether
+    /// it did so the caller can redraw.
+    pub(crate) fn settle(&mut self) -> bool {
+        if self.utterance.is_empty() || !self.shared.drained.swap(false, Ordering::Acquire) {
+            return false;
+        }
+        self.utterance.clear();
+        self.companion.clear();
+        self.frame.set_speaker("");
+        true
+    }
+
     pub(crate) fn interrupt(&mut self) {
         if !self.utterance.is_empty() {
             self.interrupted.clone_from(&self.utterance);
@@ -263,6 +284,7 @@ fn output<T: SizedSample + FromSample<f32>>(
             }
             if shared.ended.load(Ordering::Acquire) && consumer.is_empty() {
                 shared.ended.store(false, Ordering::Relaxed);
+                shared.drained.store(true, Ordering::Release);
                 frame.set_playing(false);
             }
             frame.set_amplitude((energy / count.max(1) as f32).sqrt() * LIP_GAIN);
@@ -309,6 +331,17 @@ mod tests {
         assert_eq!(playback.utterance, "");
         assert!(!frame.playing());
         frame.speaking(|speaker, rms| assert_eq!((speaker, rms), ("", 0.)));
+    }
+
+    #[test]
+    fn a_fully_played_utterance_is_no_longer_speaking() {
+        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()));
+        playback.begin("ene", "reply");
+        assert!(!playback.settle());
+        playback.shared.drained.store(true, Ordering::Release);
+        assert!(playback.settle());
+        assert_eq!(playback.utterance, "");
+        assert!(!playback.settle());
     }
 
     #[test]
