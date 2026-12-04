@@ -108,20 +108,9 @@ pub(crate) async fn invoke(
         let models = host
             .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
             .await?;
-        let key = if adapter.requires_key() {
-            let key = models.credential(connection).await?;
-            if key.as_deref().is_none_or(str::is_empty) {
-                return Err(denied("search credential missing"));
-            }
-            key
-        } else {
-            None
-        };
-        tokio::select! {
-            biased;
-            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
-            () = wait_for_slot(adapter, &endpoint) => {}
-        }
+        let key = search_key(&models, connection, adapter).await?;
+        let stop = &operation.cancel;
+        until_cancelled(stop, "work stopped", wait_for_slot(adapter, &endpoint)).await?;
         let admitted = connection.clone();
         let scope = operation.clone();
         host.call(move |actor| {
@@ -142,11 +131,7 @@ pub(crate) async fn invoke(
             limit,
             key.as_deref(),
         );
-        let bytes = tokio::select! {
-            biased;
-            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
-            result = fetched => result?,
-        };
+        let bytes = until_cancelled(stop, "work stopped", fetched).await??;
         let body: Value = serde_json::from_slice(&bytes)?;
         Ok::<String, anyhow::Error>(parse_hits(adapter, &connection.name, &body, limit).to_string())
     }
@@ -162,32 +147,45 @@ pub(crate) async fn probe(
 ) -> Result<()> {
     let adapter = Adapter::parse(&connection.adapter)?;
     let endpoint = crate::model::check_endpoint(&connection.endpoint)?;
-    let key = if adapter.requires_key() {
-        let key = models.credential(connection).await?;
-        if key.as_deref().is_none_or(str::is_empty) {
-            return Err(crate::error::ApiError(
-                connectrpc::ErrorCode::Unauthenticated,
-                "search credential missing",
-            )
-            .into());
-        }
-        key
-    } else {
-        None
-    };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(denied("probe cancelled")),
-        () = wait_for_slot(adapter, &endpoint) => {}
-    }
+    let key = search_key(models, connection, adapter).await?;
+    until_cancelled(cancel, "probe cancelled", wait_for_slot(adapter, &endpoint)).await?;
     let fetched = fetch(&models.http, adapter, endpoint, "ene", 1, key.as_deref());
-    let bytes = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(denied("probe cancelled")),
-        result = fetched => result?,
-    };
+    let bytes = until_cancelled(cancel, "probe cancelled", fetched).await??;
     let _: Value = serde_json::from_slice(&bytes)?;
     Ok(())
+}
+
+/// The provider's API key, refused when the adapter needs one and none is saved.
+async fn search_key(
+    models: &crate::model::Models,
+    connection: &Connection,
+    adapter: Adapter,
+) -> Result<Option<String>> {
+    if !adapter.requires_key() {
+        return Ok(None);
+    }
+    let key = models.credential(connection).await?;
+    if key.as_deref().is_none_or(str::is_empty) {
+        return Err(crate::error::ApiError(
+            connectrpc::ErrorCode::Unauthenticated,
+            "search credential missing",
+        )
+        .into());
+    }
+    Ok(key)
+}
+
+/// Runs `work` unless `cancel` fires first, which fails with `stopped`.
+async fn until_cancelled<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    stopped: &'static str,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(denied(stopped)),
+        result = work => Ok(result),
+    }
 }
 
 async fn fetch(
