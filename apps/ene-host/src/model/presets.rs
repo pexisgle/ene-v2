@@ -73,7 +73,7 @@ mod tests {
             Some(ProviderKind::Plugin.into())
         );
         assert_eq!(for_role(Role::Transcription).count(), 5);
-        assert!(for_role(Role::Transcription).any(|p| p.options_json.contains("raw")));
+        assert!(for_role(Role::Transcription).any(|p| p.adapter == "raw"));
         let widths = for_role(Role::Embedding)
             .map(|p| (p.adapter.as_str(), p.embedding_dimensions))
             .collect::<Vec<_>>();

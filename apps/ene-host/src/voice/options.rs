@@ -13,7 +13,6 @@ pub(crate) struct Options {
     pub(crate) path: Option<String>,
     pub(crate) engine_path: Option<std::path::PathBuf>,
     pub(crate) language: Option<String>,
-    pub(crate) language_hints: Vec<String>,
 }
 
 impl Options {
@@ -27,10 +26,9 @@ impl Options {
 
     pub(crate) fn language(&self) -> Option<String> {
         self.language
-            .iter()
-            .chain(&self.language_hints)
-            .map(|hint| hint.trim())
-            .find(|hint| !hint.is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty())
             .map(str::to_owned)
     }
 

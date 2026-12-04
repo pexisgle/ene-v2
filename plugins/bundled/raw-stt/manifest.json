@@ -2,7 +2,7 @@
   "contract_version": 11,
   "id": "raw-stt",
   "name": "ローカル Raw STT",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "entrypoints": [
     {
       "id": "models",
@@ -30,7 +30,6 @@
               "order": 40,
               "adapter": "raw",
               "options": {
-                "protocol": "raw",
                 "path": "/asr"
               }
             }
