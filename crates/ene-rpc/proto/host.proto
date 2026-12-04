@@ -34,6 +34,8 @@ message SubscribeRequest {
   Cursor after = 1;
 }
 message Event {
+  reserved 10;
+  reserved "speech_completed";
   Cursor cursor = 1;
   oneof payload {
     Snapshot snapshot = 2;
@@ -45,17 +47,12 @@ message Event {
     Approval approval = 7;
     Activation activation = 8;
     Notice notice = 9;
-    SpeechCompleted speech_completed = 10;
   }
 }
 message Notice {
   string companion_id = 1;
   string text = 2;
   MemoryChangeResult.Status memory_status = 3;
-}
-message SpeechCompleted {
-  string companion_id = 1;
-  string utterance_id = 2;
 }
 message Profile {
   string name = 1;
@@ -306,10 +303,11 @@ message ModelSelection {
     ROLE_SYNTHESIS = 7;
     ROLE_TRANSCRIPTION = 8;
   }
+  reserved 4;
+  reserved "context_bytes";
   Role role = 1;
   string connection_id = 2;
   string model = 3;
-  uint32 context_bytes = 4;
   uint32 dimensions = 5;
   optional bool image_input = 6;
 }
@@ -428,6 +426,8 @@ message Audit {
   repeated AuditEntry items = 1;
 }
 message Approval {
+  reserved 9;
+  reserved "card_only";
   string id = 1;
   string companion_id = 2;
   string run_id = 3;
@@ -436,7 +436,6 @@ message Approval {
   string effect = 6;
   string arguments_json = 7;
   string digest = 8;
-  bool card_only = 9;
   string device_id = 10;
   bool standing_allowed = 11;
 }
@@ -529,18 +528,18 @@ message SpeakRequest {
 }
 
 message Capability {
+  reserved 5, 7;
+  reserved "tool_name", "output_schema_json";
   string name = 1;
   string schema_json = 2;
   string description = 3;
   repeated string presets = 4;
-  string tool_name = 5;
   enum Approval {
     APPROVAL_UNSPECIFIED = 0;
     APPROVAL_STANDARD = 1;
     APPROVAL_ALWAYS_CONFIRM = 2;
   }
   Approval approval = 6;
-  string output_schema_json = 7;
 }
 message Device {
   string id = 1;

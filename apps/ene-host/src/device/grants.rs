@@ -7,7 +7,7 @@ use anyhow::Result;
 use ene_core::id::ClientId;
 use ene_rpc as w;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::HashSet};
+use std::collections::HashSet;
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Grants {
@@ -30,19 +30,7 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
             || !names.insert(&capability.name)
             || capability.schema_json.len() > 8000
             || !serde_json::from_str::<serde_json::Value>(&capability.schema_json)?.is_object()
-            || capability.output_schema_json.len() > 8000
-            || (!capability.output_schema_json.is_empty()
-                && !serde_json::from_str::<serde_json::Value>(&capability.output_schema_json)?
-                    .is_object())
-            || (!capability.tool_name.is_empty() && alias.is_none())
-            || alias.is_some_and(|name| {
-                name.len() > 64
-                    || !name.starts_with("device_")
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    || !aliases.insert(name)
-            })
+            || alias.is_some_and(|name| !aliases.insert(name))
         {
             return Err(invalid("invalid capability declaration"));
         }
@@ -158,16 +146,12 @@ pub(crate) async fn set(
     update(actor, id, device).await
 }
 
-pub(crate) fn dialogue_tool(capability: &w::Capability) -> Option<Cow<'_, str>> {
-    if capability.tool_name.is_empty() {
-        capability
-            .name
-            .starts_with("body.")
-            .then(|| tool_name(&capability.name).into())
-    } else {
-        (capability.name.starts_with("body.") || capability.name.starts_with("eye."))
-            .then(|| capability.tool_name.as_str().into())
-    }
+/// The dialogue tool name of a body capability, which the model calls directly.
+pub(crate) fn dialogue_tool(capability: &w::Capability) -> Option<String> {
+    capability
+        .name
+        .starts_with("body.")
+        .then(|| tool_name(&capability.name))
 }
 
 pub(crate) fn tool_name(name: &str) -> String {
@@ -186,16 +170,15 @@ pub(crate) fn tool_name(name: &str) -> String {
 
 #[cfg(test)]
 #[test]
-fn an_eye_tool_cannot_shadow_a_body_operation() {
-    let body = w::Capability {
-        name: "body.motion".into(),
+fn body_capabilities_with_the_same_tool_name_are_rejected() {
+    let motion = w::Capability {
+        name: "body.look_at".into(),
         schema_json: "{}".into(),
         ..Default::default()
     };
-    let eye = w::Capability {
-        name: "eye.watch".into(),
-        tool_name: "device_body_motion".into(),
-        ..body.clone()
+    let shadow = w::Capability {
+        name: "body.look-at".into(),
+        ..motion.clone()
     };
-    assert!(validate(&[body, eye]).is_err());
+    assert!(validate(&[motion, shadow]).is_err());
 }

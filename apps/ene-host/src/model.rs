@@ -499,11 +499,7 @@ impl Model {
     }
 
     pub(crate) fn budget(&self) -> usize {
-        let requested = match self.selection.context_bytes {
-            0 => u32::MAX,
-            bytes => bytes.clamp(1024, 1_048_576),
-        };
-        let input = self.input_limit.unwrap_or_else(|| requested.min(16_000));
+        let input = self.input_limit.unwrap_or(16_000);
         let available = if self.metadata.context_window > 0 {
             let reserve = self
                 .output_limit()
@@ -513,7 +509,7 @@ impl Model {
         } else {
             input
         };
-        available.min(requested) as usize
+        available as usize
     }
 }
 

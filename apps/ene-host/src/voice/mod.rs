@@ -25,7 +25,7 @@ use crate::{
     store,
 };
 use anyhow::{Result, ensure};
-use ene_rpc::{self as w, event::Payload, model_selection::Role};
+use ene_rpc::{self as w, model_selection::Role};
 
 #[derive(Clone, Debug)]
 pub(crate) struct AudioPacket {
@@ -136,8 +136,8 @@ pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
     }
 }
 
-/// Releases the floor when this utterance still holds it and reports the
-/// utterance as finished so clients can leave their speaking state.
+/// Releases the floor when this utterance still holds it. Clients leave their
+/// speaking state when their own audio drains.
 pub(crate) fn finish_speech(actor: &mut Actor, companion: &str, utterance_id: &str) {
     if actor
         .speech
@@ -149,11 +149,6 @@ pub(crate) fn finish_speech(actor: &mut Actor, companion: &str, utterance_id: &s
     }
     actor.speech.floor = None;
     actor.speech.speaking.remove(companion);
-    actor.emit(Payload::SpeechCompleted(Box::new(w::SpeechCompleted {
-        companion_id: companion.into(),
-        utterance_id: utterance_id.into(),
-        ..Default::default()
-    })));
 }
 
 pub(crate) async fn speech_queue(

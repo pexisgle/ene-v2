@@ -187,12 +187,12 @@ async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
 }
 
 #[tokio::test]
-async fn the_speech_floor_serializes_companions_and_reports_completion() -> Result<()> {
+async fn the_speech_floor_serializes_companions_and_releases_on_completion() -> Result<()> {
     use std::time::Duration;
 
     let root = tempfile::tempdir()?;
     let (host, actor) = start(root.path()).await?;
-    let (mut events, _audio, _first) = host
+    let (_audio, _first) = host
         .call(|actor| {
             Box::pin(async move {
                 seed_speech_floor(actor).await?;
@@ -206,7 +206,6 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
                 )
                 .await?;
                 let audio = actor.audio.subscribe();
-                let events = actor.events.subscribe();
                 let first = crate::voice::speech_queue(actor, "ene")
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("no speech queue for the first companion"))?;
@@ -218,7 +217,7 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
                         .map(|(companion, _)| companion.as_str()),
                     Some("ene")
                 );
-                Ok((events, audio, first))
+                Ok((audio, first))
             })
         })
         .await?;
@@ -236,27 +235,25 @@ async fn the_speech_floor_serializes_companions_and_reports_completion() -> Resu
             })
         })
         .await?;
-    let Some((companion, utterance)) = floor else {
+    let Some((companion, _utterance)) = floor else {
         anyhow::bail!("the second companion never took the floor");
     };
     assert_eq!(companion, "ken");
     assert!(!stopped, "the previous companion must stop speaking");
     drop(queue);
-    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+    // A finished utterance releases the floor.
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match events.recv().await?.payload {
-                Some(Payload::SpeechCompleted(done)) => return Ok::<_, anyhow::Error>(done),
-                _ => continue,
+            let floor = host
+                .call(|actor| Box::pin(async move { Ok(actor.speech.floor.clone()) }))
+                .await?;
+            if floor.is_none() {
+                return Ok::<_, anyhow::Error>(());
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await??;
-    assert_eq!(completed.companion_id, "ken");
-    assert_eq!(completed.utterance_id, utterance);
-    let floor = host
-        .call(|actor| Box::pin(async move { Ok(actor.speech.floor.clone()) }))
-        .await?;
-    assert!(floor.is_none(), "a finished utterance releases the floor");
     host.shutdown.cancel();
     actor.await?;
     Ok(())

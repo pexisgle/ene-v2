@@ -31,10 +31,7 @@ impl TurnRunner {
         let (selection, connection) = self.dialogue.clone();
         let model = self.models.model(selection, connection).await?;
         let mut tools = dialogue_tools(dialogue.trigger)?;
-        tools.extend(
-            super::capabilities::definitions(&self.host, &dialogue.companion, dialogue.trigger)
-                .await?,
-        );
+        tools.extend(super::capabilities::definitions(&self.host, &dialogue.companion).await?);
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
         let observed = observe_reply(&self.host, dialogue, receive);
         self.retrieve(dialogue, context).await?;

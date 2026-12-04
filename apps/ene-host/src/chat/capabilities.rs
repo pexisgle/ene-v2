@@ -10,21 +10,14 @@ fn available<'a>(actor: &'a Actor, companion: &str) -> &'a [w::Capability] {
         .map_or(&[], |device| &device.capabilities)
 }
 
-pub(super) async fn definitions(
-    host: &Host,
-    companion: &str,
-    trigger: Trigger,
-) -> Result<Vec<ToolDefinition>> {
+pub(super) async fn definitions(host: &Host, companion: &str) -> Result<Vec<ToolDefinition>> {
     let companion = companion.to_owned();
     let capabilities = host
         .call(move |actor| Box::pin(async move { Ok(available(actor, &companion).to_vec()) }))
         .await?;
     capabilities
         .into_iter()
-        .filter(|cap| {
-            !cap.name.starts_with("eye.") || !matches!(trigger, Trigger::Event | Trigger::Schedule)
-        })
-        .filter_map(|cap| Some((dialogue_tool(&cap)?.into_owned(), cap)))
+        .filter_map(|cap| Some((dialogue_tool(&cap)?, cap)))
         .map(|(name, cap)| {
             let mut description = cap.description;
             if !cap.presets.is_empty() {

@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Pending {
     pub card: w::Approval,
+    /// Only the approval card may answer, never a spoken or typed reply.
+    card_only: bool,
     action: Action,
     revision: u64,
     response: oneshot::Sender<Option<u64>>,
@@ -228,7 +230,6 @@ pub(crate) async fn approval_stage(
                 effect: action.target().effect.to_string(),
                 arguments_json: serde_json::to_string(action.arguments())?,
                 digest,
-                card_only: matches!(stage, Gate::Card { .. }),
                 standing_allowed,
                 device_id: action
                     .target()
@@ -243,6 +244,7 @@ pub(crate) async fn approval_stage(
                 card.id.clone(),
                 Pending {
                     card: card.clone(),
+                    card_only: matches!(stage, Gate::Card { .. }),
                     action,
                     revision,
                     response,
@@ -278,7 +280,7 @@ async fn answer_from(
         .pending
         .get(&request.id)
         .ok_or_else(|| missing("approval no longer pending"))?;
-    if pending.card.card_only && source != "card" {
+    if pending.card_only && source != "card" {
         return Err(denied("approval requires a card"));
     }
     check_operation(

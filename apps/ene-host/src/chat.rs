@@ -305,11 +305,7 @@ impl Actor {
             return Ok(());
         };
         let context = self.models.catalog.context(&connection, &selection.model);
-        let capacity = if selection.context_bytes > 0 {
-            selection.context_bytes
-        } else {
-            context.unwrap_or(16_000)
-        };
+        let capacity = context.unwrap_or(16_000);
         let mind = crate::memory::mind(self, companion_id).await?;
         let journal = self.journal(companion_id).await?;
         let reflection_budget = (capacity as usize).saturating_sub(6000).max(1000);

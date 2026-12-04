@@ -364,20 +364,6 @@ pub(crate) fn complete_device(actor: &mut Actor, result: w::DeviceResult) -> Res
     {
         return Err(invalid("invalid device operation outcome"));
     }
-    if result.outcome == w::Outcome::Completed
-        && let Some(device) = actor.devices.get(result.device_id.as_str())
-        && let Some(spec) = device
-            .capabilities
-            .iter()
-            .find(|capability| capability.name == dispatch.operation.capability)
-        && !spec.output_schema_json.is_empty()
-    {
-        let schema: Value = serde_json::from_str(&spec.output_schema_json)?;
-        let output: Value = serde_json::from_str(&result.result_json)?;
-        if !jsonschema::is_valid(&schema, &output) {
-            return Err(invalid("device result does not match the declared schema"));
-        }
-    }
     if let Some(frame) = result.frame.as_option() {
         helpers::frame(
             &result,
