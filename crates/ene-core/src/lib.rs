@@ -6,4 +6,3 @@ pub mod mind;
 pub mod net;
 pub mod persona;
 pub mod policy;
-pub mod workspace;

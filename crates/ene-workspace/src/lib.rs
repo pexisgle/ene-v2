@@ -24,6 +24,7 @@ use std::{
     ffi::OsString,
     io::{self, Read as _, Write as _},
     num::NonZeroUsize,
+    ops::Range,
     path::{Component, Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -31,21 +32,30 @@ use std::{
 /// Largest file the workspace will read or write.
 pub const FILE_LIMIT: usize = 4 * 1024 * 1024;
 /// Largest image the workspace will decode.
-pub const IMAGE_LIMIT: usize = 512 * 1024;
+const IMAGE_LIMIT: usize = 512 * 1024;
 /// Largest single tool result the workspace will return.
 pub const OUTPUT_LIMIT: usize = 24 * 1024;
 /// Most directory entries one search will visit.
-pub const SCAN_LIMIT: usize = 20_000;
+const SCAN_LIMIT: usize = 20_000;
 /// Most file bytes one grep will charge before it stops.
-pub const GREP_BYTES: usize = 16 * 1024 * 1024;
+const GREP_BYTES: usize = 16 * 1024 * 1024;
 /// Most results one search will report.
-pub const MAX_RESULTS: usize = 500;
+const MAX_RESULTS: usize = 500;
 /// Bytes inspected before a file is judged text or binary.
 const TEXT_HEAD: usize = 8 * 1024;
 /// Most bytes one matched grep line contributes to a result.
 const LINE_LIMIT: usize = 2048;
 /// Deepest directory recursion a find or grep performs.
 const SEARCH_DEPTH: usize = 64;
+
+/// The byte range of a single nonempty match, counting overlapping occurrences.
+fn unique_edit_range(text: &str, old: &str) -> Option<Range<usize>> {
+    if old.is_empty() {
+        return None;
+    }
+    let start = text.find(old)?;
+    (text.rfind(old) == Some(start)).then_some(start..start + old.len())
+}
 
 /// The digest a caller must quote to change a file it has already read.
 pub fn revision(bytes: &[u8]) -> String {
@@ -80,7 +90,7 @@ fn is_protected(name: &str) -> bool {
 }
 
 /// Open the directory that holds `path` without following a single symlink.
-pub fn open_parent(dir: &Dir, path: &Path) -> Result<(Dir, OsString)> {
+fn open_parent(dir: &Dir, path: &Path) -> Result<(Dir, OsString)> {
     let mut cursor = dir.try_clone()?;
     if let Some(parent) = path.parent() {
         for component in parent.components() {
@@ -187,9 +197,6 @@ impl Workspace {
 
     /// Create a file, or replace one whose exact revision the caller quoted.
     pub fn write(&self, args: &WriteArgs) -> Result<Written> {
-        if args.content.len() > FILE_LIMIT {
-            bail!("file exceeds the 4 MiB limit");
-        }
         let _guard = self.edits();
         let previous = match &args.revision {
             Some(expected) => {
@@ -220,7 +227,7 @@ impl Workspace {
         );
         let mut content = text(&previous)?.to_owned();
         for edit in &args.edits {
-            let range = ene_core::workspace::unique_edit_range(&content, &edit.old_text)
+            let range = unique_edit_range(&content, &edit.old_text)
                 .context("oldText must be nonempty and match exactly once")?;
             ensure!(
                 content.len() - edit.old_text.len() + edit.new_text.len() <= FILE_LIMIT,
@@ -332,18 +339,22 @@ impl Workspace {
     }
 }
 
-fn read_named(dir: &Dir, name: &Path) -> Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
+/// Open a regular file without following a link.
+fn open_regular(dir: &Dir, name: &Path) -> Result<cap_std::fs::File> {
     let file = dir.open_with(
         name,
-        options
+        OpenOptions::new()
             .read(true)
             .follow(FollowSymlinks::No)
             // A named pipe swapped in after the metadata check must not block.
             .nonblock(true),
     )?;
-    let mut file = file;
     ensure!(file.metadata()?.is_file(), "regular text file required");
+    Ok(file)
+}
+
+fn read_named(dir: &Dir, name: &Path) -> Result<Vec<u8>> {
+    let mut file = open_regular(dir, name)?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(FILE_LIMIT as u64 + 1)
@@ -650,23 +661,17 @@ impl Scanner<'_> {
     }
 }
 
-/// Read a file for grep: the header decides text or binary before any byte is
-/// charged to the caller's budget.
 /// Whether `path` names an entry reached from the workspace root without
 /// following a single link.
 fn reachable(dir: &Dir, path: &Path) -> bool {
     open_parent(dir, path).is_ok_and(|(parent, name)| parent.symlink_metadata(name).is_ok())
 }
 
+/// Read a file for grep: the header decides text or binary before any byte is
+/// charged to the caller's budget.
 fn read_grep_file(dir: &Dir, path: &Path) -> Result<Option<Vec<u8>>> {
     let (parent, name) = open_parent(dir, path)?;
-    let mut options = OpenOptions::new();
-    let file = parent.open_with(
-        &name,
-        options.read(true).follow(FollowSymlinks::No).nonblock(true),
-    )?;
-    let mut file = file;
-    ensure!(file.metadata()?.is_file(), "regular text file required");
+    let mut file = open_regular(&parent, Path::new(&name))?;
     let mut head = vec![0_u8; TEXT_HEAD];
     let mut filled = 0;
     while filled < head.len() {
@@ -723,6 +728,20 @@ mod tests {
             path: PathBuf::from(path),
             content: content.into(),
             revision: revision.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn edits_require_one_nonempty_match_including_overlaps() {
+        assert_eq!(unique_edit_range("アイウ", "イ"), Some(3..6));
+        for (text, old) in [
+            ("aaa", "aa"),
+            ("あああ", "ああ"),
+            ("aa", "a"),
+            ("a", "b"),
+            ("", ""),
+        ] {
+            assert_eq!(unique_edit_range(text, old), None);
         }
     }
 

@@ -56,7 +56,7 @@ async fn shell(workspace: &Workspace, command: &str, timeout: Duration) -> Resul
     if command.trim().is_empty() {
         bail!("a command is required");
     }
-    let mut prepared = process::prepare(PROGRAM, Some(workspace.path()), &[]);
+    let mut prepared = process::prepare(PROGRAM, Some(workspace.path()));
     arguments(&mut prepared, command);
     // `output_bounded` owns a `KillOnDrop` child, so a dropped run takes the
     // whole group or job down and reaps it.

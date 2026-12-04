@@ -13,7 +13,6 @@ anyhow.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 cap-tempfile.workspace = true
-ene-core.workspace = true
 globset.workspace = true
 hex.workspace = true
 ignore = "0.4"

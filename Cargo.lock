@@ -2793,7 +2793,6 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "cap-tempfile",
- "ene-core",
  "globset",
  "hex",
  "ignore",

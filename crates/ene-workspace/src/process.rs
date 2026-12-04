@@ -19,7 +19,7 @@ use tokio::{
 
 /// Variables a child may inherit. Everything else is cleared.
 #[cfg(windows)]
-pub const ENV_ALLOWLIST: &[&str] = &[
+const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "PATHEXT",
     "COMSPEC",
@@ -40,7 +40,7 @@ pub const ENV_ALLOWLIST: &[&str] = &[
 ];
 
 #[cfg(not(windows))]
-pub const ENV_ALLOWLIST: &[&str] = &[
+const ENV_ALLOWLIST: &[&str] = &[
     "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME", "SHELL",
     "TMPDIR", "PWD",
 ];
@@ -71,20 +71,13 @@ pub fn isolate_environment(command: &mut tokio::process::Command) {
     }
 }
 
-/// Build a contained command: allowlisted environment, optional working
-/// directory, then the caller's extra variables.
-pub fn prepare(
-    program: impl AsRef<OsStr>,
-    cwd: Option<&Path>,
-    extra_env: &[(&str, &str)],
-) -> tokio::process::Command {
+/// Build a contained command: allowlisted environment and optional working
+/// directory.
+pub fn prepare(program: impl AsRef<OsStr>, cwd: Option<&Path>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     isolate_environment(&mut command);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
-    }
-    for (name, value) in extra_env {
-        command.env(name, value);
     }
     command
 }
@@ -111,19 +104,8 @@ impl Drop for Child {
 }
 
 impl Child {
-    pub fn inner_mut(&mut self) -> Result<&mut dyn ChildWrapper> {
+    fn inner_mut(&mut self) -> Result<&mut dyn ChildWrapper> {
         Ok(self.0.as_mut().context("child missing")?.inner_mut())
-    }
-
-    pub fn id(&self) -> Option<u32> {
-        self.0.as_ref()?.id()
-    }
-
-    pub fn start_kill(&mut self) -> io::Result<()> {
-        match self.0.as_mut() {
-            Some(child) => child.start_kill(),
-            None => Ok(()),
-        }
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -238,7 +220,7 @@ mod tests {
                 script,
             ],
         );
-        let mut command = prepare(program, None, &[]);
+        let mut command = prepare(program, None);
         command.args(args);
         command
     }
