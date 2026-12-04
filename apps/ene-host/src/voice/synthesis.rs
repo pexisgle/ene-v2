@@ -51,10 +51,10 @@ pub(super) fn samples<'a>(
                 endpoint: plugin.endpoint().to_owned(),
                 options: plugin.options.clone(),
                 model: model.selection.model.clone(),
-                text: text.to_owned(), voice, speed: tuning.speed(),
+                text: text.to_owned(), voice, speed: tuning.speed,
                 format: ene_plugin::AudioFormat::Pcm16,
             };
-            request.set_voice_tuning(tuning.pitch(), tuning.style());
+            request.set_voice_tuning(tuning.pitch, &tuning.style);
             let (send, mut events) = tokio::sync::mpsc::channel(8);
             let operation = ene_plugin::Operation::Synthesize { request };
             let call = plugin.invoke_events(operation, cancel, send);
@@ -133,7 +133,7 @@ async fn decode_base64(data: impl AsRef<[u8]> + Send + 'static) -> Result<Vec<u8
         .map_err(Into::into)
 }
 
-const MAX_PLUGIN_AUDIO: usize = 12 * 1024 * 1024;
+pub(super) const MAX_PLUGIN_AUDIO: usize = 12 * 1024 * 1024;
 
 async fn audio_handle(
     reply: serde_json::Value,
@@ -242,13 +242,13 @@ async fn openai_speech(
     };
     let name = &*model.selection.model;
     let mut extra = json!({"response_format": "pcm"});
-    if !tuning.style().is_empty() {
+    if !tuning.style.is_empty() {
         // The engines that accept a prose style read it as delivery instructions.
-        extra["instructions"] = json!(tuning.style());
+        extra["instructions"] = json!(tuning.style);
     }
     let request = AudioGenerationRequestBuilder::new(text, voice)
         .additional_params(extra)
-        .speed(tuning.speed());
+        .speed(tuning.speed);
     let provider = model.openai()?;
     let response = tokio::select! {
         () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
@@ -268,8 +268,8 @@ mod tests {
     #[test]
     fn tuning_keeps_the_speed_the_engines_accept() {
         let tuning = Tuning::default().with_speed(3.0);
-        assert_eq!(tuning.speed(), 1.0);
+        assert_eq!(tuning.speed, 1.0);
         let tuning = Tuning::default().with_speed(1.25);
-        assert_eq!(tuning.speed(), 1.25);
+        assert_eq!(tuning.speed, 1.25);
     }
 }

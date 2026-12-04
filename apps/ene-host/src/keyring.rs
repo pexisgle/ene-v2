@@ -45,13 +45,14 @@ pub(crate) fn entry(account: &str) -> Result<Entry, Error> {
 }
 
 /// Reports a missing or locked system keychain as such, so the owner learns
-/// why a key could not be saved instead of seeing a generic failure.
+/// why a key could not be saved instead of seeing a generic failure. The
+/// client matches this exact message.
 fn native(error: Error) -> anyhow::Error {
     match error {
         Error::NoStorageAccess(_) | Error::PlatformFailure(_) | Error::NoDefaultStore => {
             crate::error::ApiError(
                 connectrpc::ErrorCode::FailedPrecondition,
-                KEYCHAIN_UNAVAILABLE,
+                "system keychain unavailable",
             )
             .into()
         }
@@ -59,7 +60,17 @@ fn native(error: Error) -> anyhow::Error {
     }
 }
 
-pub(crate) const KEYCHAIN_UNAVAILABLE: &str = "system keychain unavailable";
+/// Stores `secret` under `account`, or forgets the account when it is `None`.
+fn put(map: &mut HashMap<String, String>, account: &str, secret: Option<&str>) {
+    match secret {
+        Some(value) => {
+            map.insert(account.to_owned(), value.to_owned());
+        }
+        None => {
+            map.remove(account);
+        }
+    }
+}
 
 pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
     if env_truthy("ENE_HOST_SESSION_CREDENTIALS") {
@@ -84,15 +95,7 @@ pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
 
 pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) -> Result<()> {
     if env_truthy("ENE_HOST_SESSION_CREDENTIALS") {
-        let mut map = SESSION_SECRETS.lock();
-        match secret {
-            Some(value) => {
-                map.insert(account.to_owned(), value.to_owned());
-            }
-            None => {
-                map.remove(account);
-            }
-        }
+        put(&mut SESSION_SECRETS.lock(), account, secret);
         return Ok(());
     }
     if let Some(path) = headless_file(state_dir) {
@@ -102,14 +105,7 @@ pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) 
             Err(_) if !path.exists() => HashMap::new(),
             Err(error) => return Err(error),
         };
-        match secret {
-            Some(value) => {
-                map.insert(account.to_owned(), value.to_owned());
-            }
-            None => {
-                map.remove(account);
-            }
-        }
+        put(&mut map, account, secret);
         write_headless_file(&path, &map)?;
         return Ok(());
     }

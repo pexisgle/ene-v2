@@ -9,50 +9,31 @@ use super::dialogue::dynamic;
 use super::*;
 use anyhow::Context as _;
 
-/// The model roles one dialogue turn resolved before it was spawned.
-pub(super) struct TurnRoles {
-    pub(super) dialogue: (w::ModelSelection, w::Connection),
-    pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
-}
-
 /// What a spawned dialogue turn needs from the actor it was started on. It owns
-/// clones so the turn can retrieve, generate and report without holding the
-/// actor, whose single thread must stay free.
+/// clones, and the model roles resolved before it was spawned, so the turn can
+/// retrieve, generate and report without holding the actor, whose single
+/// thread must stay free.
 pub(super) struct TurnRunner {
     pub(super) host: Host,
     pub(super) models: crate::model::Models,
     pub(super) db: sqlx::SqlitePool,
-    pub(super) roles: TurnRoles,
+    pub(super) dialogue: (w::ModelSelection, w::Connection),
+    pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
 }
 
 impl TurnRunner {
-    /// Runs the turn and hands back everything the actor needs to finish it.
-    pub(super) async fn run(
-        &self,
-        dialogue: std::sync::Arc<Dialogue>,
-        trigger: Trigger,
-        mut context: Conversation,
-    ) -> (
-        std::sync::Arc<Dialogue>,
-        Vec<w::Memory>,
-        Result<(String, bool, crate::model::TurnUsage)>,
-    ) {
-        let result = self.reply(&dialogue, trigger, &mut context).await;
-        (dialogue, context.memories, result)
-    }
-
     /// Retrieves the memories this turn may recall, then generates the reply.
-    async fn reply(
+    pub(super) async fn reply(
         &self,
         dialogue: &std::sync::Arc<Dialogue>,
-        trigger: Trigger,
         context: &mut Conversation,
     ) -> Result<(String, bool, crate::model::TurnUsage)> {
-        let (selection, connection) = self.roles.dialogue.clone();
+        let (selection, connection) = self.dialogue.clone();
         let model = self.models.model(selection, connection).await?;
-        let mut tools = dialogue_tools(trigger)?;
+        let mut tools = dialogue_tools(dialogue.trigger)?;
         tools.extend(
-            super::capabilities::definitions(&self.host, &dialogue.companion, trigger).await?,
+            super::capabilities::definitions(&self.host, &dialogue.companion, dialogue.trigger)
+                .await?,
         );
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
         let observed = observe_reply(&self.host, dialogue, receive);
@@ -67,7 +48,7 @@ impl TurnRunner {
             context.prompt(&dynamic),
             tools,
             &dialogue.cancel,
-            (!dialogue.scheduled).then_some(output),
+            (dialogue.trigger != Trigger::Schedule).then_some(output),
             |call| execute_tool(self.host.clone(), dialogue.clone(), call),
         );
         let (text, (speech, sentence)) = tokio::join!(generation, observed);
@@ -94,7 +75,6 @@ impl TurnRunner {
     ) -> Result<()> {
         let retrieval = async {
             let (selection, connection) = self
-                .roles
                 .embedding
                 .clone()
                 .context("embedding role unavailable")?;
@@ -145,7 +125,7 @@ async fn observe_reply(
             speech.take();
         }
         let text = delta.unwrap_or_default();
-        let delta = if dialogue.grouped && combined.len() < 9 {
+        let delta = if dialogue.trigger == Trigger::Group && combined.len() < 9 {
             combined.push_str(&text);
             if !cleared && "<silent/>".starts_with(combined.trim()) {
                 continue;
@@ -163,11 +143,7 @@ async fn observe_reply(
         let result = host
             .call(move |actor| {
                 Box::pin(async move {
-                    if !actor
-                        .conversations
-                        .turns
-                        .get(&dialogue.companion)
-                        .is_some_and(|turn| turn.id == dialogue.turn)
+                    if !actor.is_current_turn(&dialogue)
                         || (!cleared && !actor.claim(&dialogue).await)
                     {
                         return Ok((false, None));

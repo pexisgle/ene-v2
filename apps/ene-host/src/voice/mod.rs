@@ -36,9 +36,9 @@ pub(crate) struct AudioPacket {
 /// `Character.voice_tuning` clamped to the ranges the engines accept.
 #[derive(Clone, Debug)]
 pub(crate) struct Tuning {
-    speed: f32,
-    pitch: f32,
-    style: String,
+    pub(crate) speed: f32,
+    pub(crate) pitch: f32,
+    pub(crate) style: String,
 }
 
 impl Default for Tuning {
@@ -72,18 +72,6 @@ impl Tuning {
             pitch,
             style: tuning.style.trim().to_owned(),
         }
-    }
-
-    pub(crate) fn speed(&self) -> f32 {
-        self.speed
-    }
-
-    pub(crate) fn pitch(&self) -> f32 {
-        self.pitch
-    }
-
-    pub(crate) fn style(&self) -> &str {
-        &self.style
     }
 
     fn with_override(mut self, value: &w::VoiceOverride) -> Self {
@@ -295,7 +283,9 @@ pub(crate) async fn transcribe_capture(
             let device = device.clone();
             move |actor| {
                 Box::pin(async move {
-                    crate::device::active(actor, &device, generation)?;
+                    let binding_id = crate::device::active(actor, &device, generation)?
+                        .companion_id
+                        .clone();
                     let mut db = actor.db.acquire().await?;
                     let mut companions: Vec<w::Companion> =
                         store::list(&mut db, "companion").await?;
@@ -305,11 +295,9 @@ pub(crate) async fn transcribe_capture(
                             .get(companion.id.as_str())
                             .is_some_and(|active| active.device_id == device)
                     });
-                    let binding_id =
-                        &crate::device::active(actor, &device, generation)?.companion_id;
                     let selected = companions
                         .iter()
-                        .filter(|companion| !diagnostic || &companion.id == binding_id)
+                        .filter(|companion| !diagnostic || companion.id == binding_id)
                         .find(|companion| {
                             companion
                                 .models
@@ -408,11 +396,11 @@ mod companion_voice_tests {
             },
         );
         assert_eq!(voice, "companion voice");
-        assert_eq!(tuning.speed(), 1.25);
-        assert_eq!(tuning.pitch(), 0.0);
-        assert_eq!(tuning.style(), "character style");
+        assert_eq!(tuning.speed, 1.25);
+        assert_eq!(tuning.pitch, 0.0);
+        assert_eq!(tuning.style, "character style");
         let (voice, tuning) = speech_settings(Some(character), &w::VoiceOverride::default());
         assert_eq!(voice, "character voice");
-        assert_eq!(tuning.pitch(), 0.1);
+        assert_eq!(tuning.pitch, 0.1);
     }
 }

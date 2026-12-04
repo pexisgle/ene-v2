@@ -171,6 +171,13 @@ struct Sessions {
     drops: HashMap<String, u64>,
 }
 
+impl Sessions {
+    /// How many times this connection's session has been dropped so far.
+    fn drops(&self, id: &str) -> u64 {
+        self.drops.get(id).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Pool {
     sessions: Arc<Mutex<Sessions>>,
@@ -187,17 +194,6 @@ impl Pool {
             Some((cached, peer)) if *cached == revision => Some(peer.clone()),
             _ => None,
         }
-    }
-
-    /// How many times this connection's session has been dropped so far.
-    async fn drops(&self, id: &str) -> u64 {
-        self.sessions
-            .lock()
-            .await
-            .drops
-            .get(id)
-            .copied()
-            .unwrap_or_default()
     }
 
     async fn gate(&self, id: &str) -> Arc<Mutex<()>> {
@@ -224,15 +220,10 @@ impl Pool {
         if let Some(peer) = self.cached(&connection.id, connection.revision).await {
             return Ok(peer);
         }
-        let drops = self.drops(&connection.id).await;
+        let drops = self.sessions.lock().await.drops(&connection.id);
         let opened = Arc::new(Mcp::open(connection.clone(), models, lifetime).await?);
         let mut sessions = self.sessions.lock().await;
-        let removed = sessions
-            .drops
-            .get(&connection.id)
-            .copied()
-            .unwrap_or_default()
-            != drops;
+        let removed = sessions.drops(&connection.id) != drops;
         let replaced = if removed {
             None
         } else {
@@ -250,20 +241,16 @@ impl Pool {
         Ok(opened)
     }
 
-    pub(crate) async fn evict(&self, id: &str) {
-        self.drop_session(id).await;
-    }
-
     pub(crate) async fn clear(&self) {
         let ids: Vec<String> = self.sessions.lock().await.peers.keys().cloned().collect();
         for id in ids {
-            self.drop_session(&id).await;
+            self.evict(&id).await;
         }
     }
 
     /// Drops the cached peer and records the drop, so an open that started
     /// before it is not cached afterwards.
-    async fn drop_session(&self, id: &str) {
+    pub(crate) async fn evict(&self, id: &str) {
         let mut sessions = self.sessions.lock().await;
         *sessions.drops.entry(id.to_owned()).or_default() += 1;
         let _previous = sessions.peers.remove(id);

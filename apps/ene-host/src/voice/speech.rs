@@ -77,7 +77,7 @@ pub(super) async fn speak_sentences(
             })
             .await;
     }
-    close(&utterance, &utterance.cancel).await;
+    close(&utterance).await;
 }
 
 async fn stream_sentences(
@@ -157,10 +157,7 @@ async fn render_and_play(
     let render = render_samples(model, sentence, utterance, tuning, sender);
     let playback = async {
         while let Some(pcm) = audio.recv().await {
-            anyhow::ensure!(
-                play(utterance, &pcm, WIRE_RATE, &utterance.cancel).await,
-                "playback interrupted"
-            );
+            anyhow::ensure!(play(utterance, &pcm).await, "playback interrupted");
         }
         anyhow::Ok(())
     };
@@ -197,7 +194,7 @@ async fn render_samples(
         let (pcm, rate) = part?;
         received += pcm.len();
         anyhow::ensure!(
-            received <= 12 * 1024 * 1024
+            received <= synthesis::MAX_PLUGIN_AUDIO
                 && pcm.len().is_multiple_of(2)
                 && (8000..=192_000).contains(&rate),
             "invalid speech audio"
@@ -216,7 +213,10 @@ async fn render_samples(
                 &converted
             };
             produced += chunk.len();
-            anyhow::ensure!(produced <= 12 * 1024 * 1024, "speech exceeds audio budget");
+            anyhow::ensure!(
+                produced <= synthesis::MAX_PLUGIN_AUDIO,
+                "speech exceeds audio budget"
+            );
             if !chunk.is_empty() {
                 audio
                     .send(chunk.to_owned())
@@ -227,7 +227,7 @@ async fn render_samples(
     if let Some(mut filter) = filter {
         let tail = encode(&filter.finish()?);
         anyhow::ensure!(
-            produced + tail.len() <= 12 * 1024 * 1024,
+            produced + tail.len() <= synthesis::MAX_PLUGIN_AUDIO,
             "speech exceeds audio budget"
         );
         if !tail.is_empty() {
@@ -240,7 +240,8 @@ async fn render_samples(
 }
 
 /// Streams one sentence at its own pace; `false` means the listener left.
-async fn play(utterance: &Utterance, pcm: &[u8], rate: u32, cancel: &CancellationToken) -> bool {
+async fn play(utterance: &Utterance, pcm: &[u8]) -> bool {
+    let (cancel, rate) = (&utterance.cancel, WIRE_RATE);
     for chunk in pcm.chunks(8192) {
         if cancel.is_cancelled() {
             return false;
@@ -267,7 +268,7 @@ async fn play(utterance: &Utterance, pcm: &[u8], rate: u32, cancel: &Cancellatio
 }
 
 /// Releases the floor and lets the plugins observe the finished utterance.
-async fn close(utterance: &Utterance, cancel: &CancellationToken) {
+async fn close(utterance: &Utterance) {
     let (spoken, finished) = (
         utterance.companion_id.clone(),
         utterance.utterance_id.clone(),
@@ -286,7 +287,7 @@ async fn close(utterance: &Utterance, cancel: &CancellationToken) {
         ene_plugin::HookEvent::PostSpeech {
             companion_id: utterance.companion_id.clone(),
         },
-        cancel,
+        &utterance.cancel,
     )
     .await;
 }

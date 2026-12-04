@@ -1,4 +1,4 @@
-use crate::chat::turn::{TurnRoles, TurnRunner};
+use crate::chat::turn::TurnRunner;
 
 use super::*;
 
@@ -55,22 +55,20 @@ pub(super) async fn start_dialogue(
         host: actor.host.clone(),
         models: actor.models.clone(),
         db,
-        roles: TurnRoles {
-            dialogue: (selection, connection),
-            embedding,
-        },
+        dialogue: (selection, connection),
+        embedding,
     };
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: companion.id,
         turn,
         direct: matches!(trigger, Trigger::User | Trigger::Group).then(|| context.input.clone()),
         cancel,
-        grouped: trigger == Trigger::Group,
-        scheduled: trigger == Trigger::Schedule,
+        trigger,
         deferred: Default::default(),
     });
     actor.jobs.spawn(async move {
-        let (dialogue, memories, result) = runner.run(dialogue, trigger, context).await;
+        let result = runner.reply(&dialogue, &mut context).await;
+        let memories = context.memories;
         let _closed = runner
             .host
             .call(move |actor| {
@@ -128,13 +126,7 @@ async fn finish_dialogue(
     memories: Vec<w::Memory>,
     result: Result<(String, bool, crate::model::TurnUsage)>,
 ) -> Result<()> {
-    if dialogue.cancel.is_cancelled()
-        || !actor
-            .conversations
-            .turns
-            .get(&dialogue.companion)
-            .is_some_and(|turn| turn.id == dialogue.turn)
-    {
+    if dialogue.cancel.is_cancelled() || !actor.is_current_turn(dialogue) {
         return Ok(());
     }
     let (result, usage) = match result {
@@ -161,7 +153,7 @@ async fn finish_dialogue(
         }
     };
     actor.conversations.turns.remove(&dialogue.companion);
-    actor.clean_group(&dialogue.turn);
+    actor.conversations.clean_group(&dialogue.turn);
     actor.turn_state(dialogue.companion.clone(), dialogue.turn.clone(), outcome);
     if outcome == w::Outcome::Completed
         && let Some(usage) = usage
@@ -184,7 +176,7 @@ async fn persist_dialogue(
         append_reply(actor, dialogue, &text).await?;
         notify_character(actor, &dialogue.companion, &text).await;
     }
-    if dialogue.scheduled {
+    if dialogue.trigger == Trigger::Schedule {
         crate::schedule::complete_schedule(actor, &dialogue.turn).await?;
     }
     if reply && !streamed {

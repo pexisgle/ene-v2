@@ -89,8 +89,7 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
         turn: "group".into(),
         direct: Some("move".into()),
         cancel: host.shutdown.child_token(),
-        grouped: true,
-        scheduled: false,
+        trigger: Trigger::Group,
         deferred: Default::default(),
     });
     let mut stream = host

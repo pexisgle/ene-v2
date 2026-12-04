@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Mutex;
+use url::Url;
 
 #[derive(Clone)]
 pub(crate) struct Engine {
@@ -32,13 +33,11 @@ impl Engine {
 
     /// Ensures the operator's local engine is ready before handing its URL to a guest.
     pub(crate) async fn ensure_local(&self, connection: &Connection) -> Result<()> {
-        let base = endpoint(connection)?;
-        let url = crate::model::check_endpoint(&base)?;
-        if url.scheme() != "http"
-            || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-        {
+        let url = endpoint(connection)?;
+        if !loopback_http(&url) {
             return Ok(());
         }
+        let base = url.as_str().trim_end_matches('/');
         // Any HTTP response means a service is listening. Compatibility engines need
         // only implement the synthesis endpoints.
         match self
@@ -50,21 +49,17 @@ impl Engine {
         {
             Ok(_) => Ok(()),
             Err(error) if error.is_connect() => {
-                self.start_local(&base, &Options::parse(connection)?).await
+                self.start_local(&url, base, &Options::parse(connection)?)
+                    .await
             }
             Err(error) => Err(error.without_url().into()),
         }
     }
 
-    async fn start_local(&self, base: &str, options: &Options) -> Result<()> {
+    /// Starts the engine for `url`, a loopback HTTP endpoint whose text is `base`.
+    async fn start_local(&self, url: &Url, base: &str, options: &Options) -> Result<()> {
         use process_wrap::tokio::CommandWrap;
 
-        let url = crate::model::check_endpoint(base)?;
-        ensure!(
-            url.scheme() == "http"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-            "only a loopback VOICEVOX engine can be started locally"
-        );
         let mut process = self.process.lock().await;
         let version = format!("{base}/version");
         if self
@@ -131,11 +126,14 @@ impl Engine {
     }
 }
 
-fn endpoint(connection: &Connection) -> Result<String> {
+fn loopback_http(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+fn endpoint(connection: &Connection) -> Result<Url> {
     let mut url = crate::model::check_endpoint(&connection.endpoint)?;
     if url.port().is_none()
-        && url.scheme() == "http"
-        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        && loopback_http(&url)
         && !connection
             .endpoint
             .split("://")
@@ -146,7 +144,7 @@ fn endpoint(connection: &Connection) -> Result<String> {
         url.set_port(Some(50021))
             .map_err(|()| crate::error::invalid("invalid VOICEVOX port"))?;
     }
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    Ok(url)
 }
 
 /// An operator-supplied engine is only honoured as an absolute file path
@@ -257,11 +255,11 @@ mod tests {
             ("http://localhost:80", 80),
             ("http://localhost:10000", 10000),
         ] {
-            let base = endpoint(&Connection {
+            let url = endpoint(&Connection {
                 endpoint: address.into(),
                 ..Default::default()
             })?;
-            assert_eq!(url::Url::parse(&base)?.port_or_known_default(), Some(port));
+            assert_eq!(url.port_or_known_default(), Some(port));
         }
         Ok(())
     }

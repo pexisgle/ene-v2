@@ -111,13 +111,7 @@ pub(super) async fn execute_tool(
 }
 
 pub(super) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {
-    if dialogue.cancel.is_cancelled()
-        || !actor
-            .conversations
-            .turns
-            .get(&dialogue.companion)
-            .is_some_and(|turn| turn.id == dialogue.turn)
-    {
+    if dialogue.cancel.is_cancelled() || !actor.is_current_turn(dialogue) {
         return Err(invalid("dialogue turn is no longer active"));
     }
     if claim && !actor.claim(dialogue).await {
@@ -184,7 +178,8 @@ async fn start_work(
     dialogue: &Dialogue,
     input: &serde_json::Map<String, Value>,
 ) -> Result<String> {
-    if dialogue.scheduled {
+    let scheduled = dialogue.trigger == Trigger::Schedule;
+    if scheduled {
         let companion = actor.companion(&dialogue.companion).await?;
         if let Err(error) = actor
             .selection(&companion, model_selection::Role::Work)
@@ -199,7 +194,7 @@ async fn start_work(
     let receipt = actor
         .submit_work(
             w::WorkInput {
-                mutation: if dialogue.scheduled {
+                mutation: if scheduled {
                     Some(w::Mutation {
                         request_key: crate::schedule::work_key(&dialogue.turn),
                         ..Default::default()
@@ -213,7 +208,7 @@ async fn start_work(
                 instruction: arg(input, "instruction").into(),
                 ..Default::default()
             },
-            dialogue.scheduled.then_some(dialogue.turn.as_str()),
+            scheduled.then_some(dialogue.turn.as_str()),
         )
         .await?;
     Ok(serde_json::to_string(&receipt)?)
@@ -303,8 +298,7 @@ mod tests {
                 let dialogue = |name: &str| Dialogue {
                     companion: name.into(),
                     turn: "group".into(),
-                    grouped: true,
-                    scheduled: false,
+                    trigger: Trigger::Group,
                     direct: Some("save my skill".into()),
                     cancel: Default::default(),
                     deferred: Default::default(),

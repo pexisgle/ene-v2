@@ -28,8 +28,7 @@ pub(crate) struct Dialogue {
     pub turn: String,
     pub direct: Option<String>,
     pub cancel: CancellationToken,
-    grouped: bool,
-    scheduled: bool,
+    trigger: Trigger,
     deferred: std::sync::atomic::AtomicBool,
 }
 
@@ -116,27 +115,40 @@ impl Actor {
         store::acknowledge(&mut db, key, &hash, &response).await?;
         drop(db);
         self.conversations.groups.insert(group.clone(), None);
-        for companion in companions {
-            if Self::validate_input(&text).is_err() {
-                continue;
-            }
-            let message = Message {
-                id: id(),
-                turn_id: group.clone(),
-                role: Role::User,
-                text: text.clone(),
-                time: now(),
-            };
-            self.append_message(&companion.id, message, None).await?;
-            dialogue::start_dialogue(self, companion, group.clone(), text.clone(), Trigger::Group)
+        if Self::validate_input(&text).is_ok() {
+            for companion in companions {
+                let message = Message {
+                    id: id(),
+                    turn_id: group.clone(),
+                    role: Role::User,
+                    text: text.clone(),
+                    time: now(),
+                };
+                self.append_message(&companion.id, message, None).await?;
+                dialogue::start_dialogue(
+                    self,
+                    companion,
+                    group.clone(),
+                    text.clone(),
+                    Trigger::Group,
+                )
                 .await?;
+            }
         }
-        self.clean_group(&group);
+        self.conversations.clean_group(&group);
         Ok(response)
     }
 
+    /// Whether `dialogue` is still its companion's current turn.
+    fn is_current_turn(&self, dialogue: &Dialogue) -> bool {
+        self.conversations
+            .turns
+            .get(&dialogue.companion)
+            .is_some_and(|turn| turn.id == dialogue.turn)
+    }
+
     pub(crate) async fn claim(&mut self, dialogue: &Dialogue) -> bool {
-        if !dialogue.grouped {
+        if dialogue.trigger != Trigger::Group {
             return true;
         }
         let Some(winner) = self.conversations.groups.get_mut(&dialogue.turn) else {
@@ -159,10 +171,6 @@ impl Actor {
             self.cancel_turn(&companion).await;
         }
         true
-    }
-
-    fn clean_group(&mut self, turn: &str) {
-        self.conversations.clean_group(turn);
     }
 
     pub(crate) async fn schedule_event(
@@ -194,7 +202,7 @@ impl Actor {
         crate::character::reactions::cancel_character_event(self, companion);
         if let Some(turn) = self.conversations.turns.remove(companion) {
             turn.cancel.cancel();
-            self.clean_group(&turn.id);
+            self.conversations.clean_group(&turn.id);
             let revoked = self.approvals.revoke(companion, &turn.id);
             self.turn_state(companion.to_owned(), turn.id, w::Outcome::Stopped);
             if revoked != 0 && self.announce_snapshot().await.is_err() {
