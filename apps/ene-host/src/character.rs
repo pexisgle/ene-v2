@@ -153,9 +153,6 @@ async fn export_avatar(package: &mut w::CharacterPackage, path: &Path) {
 }
 
 async fn read_avatar(path: &Path) -> Result<Vec<u8>> {
-    if !tokio::fs::metadata(path).await?.is_file() {
-        return Err(invalid("avatar asset is not a regular file"));
-    }
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     // A file replaced while opening must never block before the type check.
