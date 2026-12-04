@@ -24,7 +24,9 @@ pub(super) fn router(host: Host, guard: auth::Guard, receipt_key: [u8; 32]) -> a
     let router = w::ClientServiceExt::register(api, router);
     let router = router.with_route_limits(
         "/ene.host.v2.HostService/ImportCharacter",
-        connectrpc::Limits::default().with_max_message_size(48 * 1024 * 1024),
+        connectrpc::Limits::default()
+            .with_max_request_body_size(48 * 1024 * 1024)
+            .with_max_message_size(48 * 1024 * 1024),
     );
     axum::Router::new()
         .nest_service("/rpc", router.into_axum_router())
@@ -541,6 +543,8 @@ mod tests {
 
     async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
         let state = tempfile::tempdir()?;
+        // `server::run` creates the avatar directory before the actor starts.
+        std::fs::create_dir(state.path().join("avatars"))?;
         let (host, actor) = Actor::start(state.path().to_owned()).await?;
         let (endpoint, server) = crate::server::test_endpoint(host.clone()).await?;
         Ok((endpoint, async move {
@@ -550,6 +554,49 @@ mod tests {
             drop(state);
             Ok(())
         }))
+    }
+
+    /// A VRM whose binary chunk makes it larger than the default request body.
+    fn large_vrm(size: usize) -> Vec<u8> {
+        let json = br#"{"extensions":{"VRMC_vrm":{"meta":{"name":"large"}}}}  "#;
+        let total = 12 + 8 + json.len() + 8 + size;
+        let word = |value: usize| u32::try_from(value).unwrap_or_default().to_le_bytes();
+        let mut bytes = b"glTF\x02\x00\x00\x00".to_vec();
+        bytes.extend_from_slice(&word(total));
+        bytes.extend_from_slice(&word(json.len()));
+        bytes.extend_from_slice(b"JSON");
+        bytes.extend_from_slice(json);
+        bytes.extend_from_slice(&word(size));
+        bytes.extend_from_slice(b"BIN\0");
+        bytes.resize(total, 0);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_character_import_accepts_an_avatar_above_the_default_body_size() -> Result<()> {
+        let (endpoint, shutdown) = test_server().await?;
+        let (http, config) = w::connect(&endpoint, "test-token")?;
+        let client = w::HostServiceClient::new(http, config);
+        let character = client
+            .import_character(w::ImportRequest {
+                mutation: Some(w::Mutation {
+                    request_key: "import-large".into(),
+                    ..Default::default()
+                })
+                .into(),
+                package: Some(w::CharacterPackage {
+                    version: 1,
+                    avatar: large_vrm(8 * 1024 * 1024),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        assert!(character.avatar.ends_with(".vrm"));
+        shutdown.await?;
+        Ok(())
     }
 
     #[tokio::test]
