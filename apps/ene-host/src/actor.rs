@@ -215,12 +215,7 @@ impl Actor {
                 actor.jobs.shutdown().await;
             }
         });
-        if let Err(error) = async {
-            crate::plugins::catalog::ensure_bundled(&host).await?;
-            crate::configuration::providers::migrate(&host).await
-        }
-        .await
-        {
+        if let Err(error) = crate::plugins::catalog::ensure_bundled(&host).await {
             host.shutdown.cancel();
             running.await?;
             return Err(error);

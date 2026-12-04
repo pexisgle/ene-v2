@@ -113,33 +113,6 @@ pub(crate) async fn list(db: &SqlitePool) -> Result<w::ProviderList> {
     .map_err(Into::into)
 }
 
-/// Only an effective bundled registration may inherit an old native connection's receiver.
-pub(crate) async fn migration_presets(db: &SqlitePool) -> Result<Vec<(w::ProviderPreset, String)>> {
-    let registrations = store::list::<w::Plugin>(&mut *db.acquire().await?, "plugin").await?;
-    let roots = super::roots(db)?;
-    tokio::task::spawn_blocking(move || {
-        let mut result = Vec::new();
-        for plugin in registrations {
-            let path = std::path::Path::new(&plugin.path);
-            if path.parent() == Some(roots.bundled.as_path())
-                && let Ok(package) = roots.load(path)
-                && package.manifest.id == plugin.id
-                && package.revision == plugin.package_digest
-            {
-                let mut rows = Vec::new();
-                append(&package.manifest, &mut rows);
-                result.extend(
-                    rows.into_iter()
-                        .map(|(_, preset)| (preset, plugin.package_digest.clone())),
-                );
-            }
-        }
-        result
-    })
-    .await
-    .map_err(Into::into)
-}
-
 pub(crate) struct ResolvedProvider {
     pub package: Package,
     pub plugin: w::Plugin,
