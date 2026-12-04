@@ -110,10 +110,8 @@ pub(super) fn render(
             preview_reply(settings, None, &theme),
             gpui::ParentElement::child,
         )
-        .when_some(settings.form_error, |body, message| {
-            body.child(widgets::field_error(message))
-        })
-        .child(form_actions(settings, snapshot, cx))
+        .child(preview_action(settings, snapshot, cx))
+        .child(forms::footer(settings, Form::Character, cx))
         .into_any_element()
 }
 
@@ -330,7 +328,7 @@ pub(super) fn preview_reply(
     )
 }
 
-fn form_actions(settings: &Settings, snapshot: &w::Snapshot, cx: &Context<Window>) -> AnyElement {
+fn preview_action(settings: &Settings, snapshot: &w::Snapshot, cx: &Context<Window>) -> AnyElement {
     let model = snapshot
         .companions
         .first()
@@ -351,7 +349,6 @@ fn form_actions(settings: &Settings, snapshot: &w::Snapshot, cx: &Context<Window
     div()
         .w_full()
         .h_flex()
-        .gap(px(8.))
         .child(widgets::action_button(
             "character-preview",
             label,
@@ -366,30 +363,6 @@ fn form_actions(settings: &Settings, snapshot: &w::Snapshot, cx: &Context<Window
                     return;
                 }
                 window.preview_character(None, profile, model, cx);
-            },
-        ))
-        .child(div().flex_1())
-        .child(widgets::action_button(
-            "character-cancel",
-            "キャンセル",
-            ButtonStyle::new(Tone::Ghost),
-            cx,
-            move |window, _, cx| {
-                window.editor().close_form();
-                cx.notify();
-            },
-        ))
-        .child(widgets::action_button(
-            "character-save",
-            "保存",
-            ButtonStyle::new(Tone::Primary).icon(Icon::Check),
-            cx,
-            move |window, _, cx| {
-                if let Some(action) = save::save_form(window.editor(), Form::Character, cx) {
-                    window.apply_settings(action, cx);
-                } else {
-                    cx.notify();
-                }
             },
         ))
         .into_any_element()
