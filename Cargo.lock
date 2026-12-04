@@ -2619,6 +2619,7 @@ dependencies = [
  "anyhow",
  "globset",
  "hex",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
  "sha2 0.11.3",

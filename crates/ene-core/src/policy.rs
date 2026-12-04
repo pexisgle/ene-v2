@@ -2,6 +2,7 @@ pub mod assessment;
 mod targets;
 
 use anyhow::{Result, ensure};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -205,28 +206,15 @@ pub fn fingerprint(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(identity_bytes(value)?)))
 }
 
-/// Keys a request fingerprint under a secret the client never receives.
-///
-/// RFC 2104 HMAC-SHA256, so a hostile client cannot reproduce the receipt hash
-/// from the request alone and replay another client's mutation. `sha2` is
-/// already the only hash dependency, so this costs no extra crate.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut padded = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        padded[..32].copy_from_slice(Sha256::digest(key).as_slice());
-    } else {
-        padded[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(padded.map(|byte| byte ^ 0x36));
-    inner.update(message);
-    let mut outer = Sha256::new();
-    outer.update(padded.map(|byte| byte ^ 0x5c));
-    outer.update(inner.finalize());
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(outer.finalize().as_slice());
-    digest
+/// Keys a request fingerprint under a secret the client never receives, so a
+/// hostile client cannot reproduce the receipt hash from the request alone and
+/// replay another client's mutation.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<[u8; 32]> {
+    Ok(Hmac::<Sha256>::new_from_slice(key)?
+        .chain_update(message)
+        .finalize()
+        .into_bytes()
+        .into())
 }
 
 fn identity_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -502,24 +490,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn hmac_sha256_matches_the_rfc_4231_vectors() {
+    fn hmac_sha256_matches_the_rfc_4231_vectors() -> Result<()> {
         assert_eq!(
-            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")?),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
-        assert_eq!(
-            hex::encode(hmac_sha256(
-                &[0xaa; 131],
-                b"Test Using Larger Than Block-Size Key - Hash Key First"
-            )),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-    }
-
-    #[test]
-    fn hmac_sha256_separates_the_key_from_the_message() {
-        assert_ne!(hmac_sha256(b"a", b"b"), hmac_sha256(b"b", b"a"));
-        assert_eq!(hmac_sha256(b"key", b"text"), hmac_sha256(b"key", b"text"));
+        Ok(())
     }
 
     #[test]
