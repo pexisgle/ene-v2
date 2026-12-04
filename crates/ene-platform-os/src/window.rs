@@ -5,7 +5,7 @@
 
 #![cfg(windows)]
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::HasWindowHandle;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::{
@@ -31,10 +31,7 @@ pub struct PodWindow(HWND);
 
 impl PodWindow {
     pub fn for_window(window: &impl HasWindowHandle) -> Option<Self> {
-        match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Win32(raw) => Some(Self(HWND(raw.hwnd.get() as *mut _))),
-            _ => None,
-        }
+        crate::windows::hwnd(window).map(Self)
     }
 
     /// The outer rectangle in the same coordinates that SetWindowPos accepts.

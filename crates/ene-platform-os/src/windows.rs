@@ -29,7 +29,7 @@ use ::windows::Win32::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use std::num::NonZeroIsize;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[derive(Debug)]
 pub struct ForegroundMonitor {
@@ -215,8 +215,18 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((point.x, point.y))
 }
 
-pub fn set_non_activating(handle: NonZeroIsize) {
-    let hwnd = HWND(handle.get() as *mut _);
+/// The `HWND` behind a window, or `None` when it is not a Win32 window.
+pub(crate) fn hwnd(window: &impl HasWindowHandle) -> Option<HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(raw) => Some(HWND(raw.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+pub fn set_non_activating(window: &impl HasWindowHandle) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
     let mut pid = 0;
     // SAFETY: Windows validates HWND values. The process ID is a live output buffer.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -232,8 +242,10 @@ pub fn set_non_activating(handle: NonZeroIsize) {
     }
 }
 
-pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
-    let hwnd = HWND(handle.get() as *mut _);
+pub fn has_pointer_capture(window: &impl HasWindowHandle) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()

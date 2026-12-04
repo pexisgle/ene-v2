@@ -33,7 +33,6 @@ flume.workspace = true
 glam = "0.33"
 gpui.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-raw-window-handle = "0.6"
 rtrb.workspace = true
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 serde.workspace = true

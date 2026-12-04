@@ -2,9 +2,7 @@ use super::{Native, Run};
 use crate::overlay::{control::Control, desktop::Output};
 use anyhow::Result;
 use glam::Vec2;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    num::NonZeroIsize,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -82,9 +80,7 @@ impl Run {
             )?,
         );
         let hit_test = window.set_cursor_hittest(false).is_ok().then_some(false);
-        if let Some(handle) = hwnd(&window) {
-            ene_platform_os::windows::set_non_activating(handle);
-        }
+        ene_platform_os::windows::set_non_activating(&*window);
         let target = self.target(&window)?;
         self.scene.set_output(output.clone());
         self.windows.insert(
@@ -103,9 +99,10 @@ impl Run {
 
     pub(super) fn sync_capture(&mut self) {
         if self.scene.pointer.captured()
-            && !self.windows.values().any(|window| {
-                hwnd(&window.window).is_some_and(ene_platform_os::windows::has_pointer_capture)
-            })
+            && !self
+                .windows
+                .values()
+                .any(|window| ene_platform_os::windows::has_pointer_capture(&*window.window))
         {
             self.scene.cancel_pointer();
         }
@@ -126,9 +123,7 @@ impl Native {
                 .is_some_and(|regions| regions.contains(local));
         if self.hit_test != Some(hit) && self.window.set_cursor_hittest(hit).is_ok() {
             self.hit_test = Some(hit);
-            if let Some(handle) = hwnd(&self.window) {
-                ene_platform_os::windows::set_non_activating(handle);
-            }
+            ene_platform_os::windows::set_non_activating(&*self.window);
         }
     }
 }
@@ -158,11 +153,4 @@ fn physical_position(output: &Output) -> PhysicalPosition<i32> {
 pub(super) fn cursor_position() -> Option<Vec2> {
     let (x, y) = ene_platform_os::windows::cursor_position()?;
     Some(Vec2::new(x as f32, y as f32))
-}
-
-fn hwnd(window: &Window) -> Option<NonZeroIsize> {
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd),
-        _ => None,
-    }
 }

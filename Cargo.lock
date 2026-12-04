@@ -2589,7 +2589,6 @@ dependencies = [
  "jsonschema",
  "parking_lot 0.13.0",
  "private-fs",
- "raw-window-handle",
  "regex",
  "rtrb",
  "rustix 1.1.6",
