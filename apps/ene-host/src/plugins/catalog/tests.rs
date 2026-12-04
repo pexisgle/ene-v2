@@ -58,6 +58,18 @@ async fn bundled_operations_resolve_by_role_with_the_shipped_preset_counts() -> 
         tts.plugin.provider_auth_identities["models"]
     );
 
+    // Only a provider that accepts a custom endpoint may be pointed elsewhere.
+    let local = |plugin_id: &str| w::Connection {
+        enabled: true,
+        plugin_id: plugin_id.into(),
+        entrypoint: "models".into(),
+        endpoint: "http://127.0.0.1:1234/v1".into(),
+        ..Default::default()
+    };
+    let custom = resolve(&db, &local("openai-compatible"), None).await?;
+    assert_eq!(custom.endpoint, "http://127.0.0.1:1234/v1");
+    assert!(resolve(&db, &local("openai"), None).await.is_err());
+
     host.shutdown.cancel();
     running.await?;
     Ok(())
@@ -80,7 +92,7 @@ async fn bundled_provider_update_disable_and_removal_persist() -> Result<()> {
     old.version = "999.0.0".into();
     let revision = old.revision;
     let disabled = put_plugin(host.clone(), change(old, revision)).await?;
-    assert_eq!(disabled.version, "1.0.0");
+    assert_eq!(disabled.version, "1.1.0");
     assert_eq!(disabled.provider_auth_identities, original);
     assert!(
         !list(&db)
@@ -199,7 +211,9 @@ async fn a_changed_package_invalidates_only_its_connection_revisions() -> Result
     };
     let mut manual = w::Connection {
         id: "manual".into(),
-        kind: w::ProviderKind::OpenaiCompatible.into(),
+        kind: w::ProviderKind::Plugin.into(),
+        plugin_id: "openai-compatible".into(),
+        entrypoint: "models".into(),
         ..Default::default()
     };
     let mut tx = db.begin().await?;

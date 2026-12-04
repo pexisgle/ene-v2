@@ -2,10 +2,10 @@ pub(crate) mod agent_platform;
 pub(crate) mod catalog;
 mod endpoints;
 #[cfg(test)]
-mod plugin_tests;
+pub(crate) mod plugin_tests;
 pub(crate) mod presets;
 mod response;
-pub(crate) use endpoints::{check_endpoint, is_sakura, native_provider, receiver};
+pub(crate) use endpoints::{check_endpoint, native_provider, receiver};
 
 pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
 
@@ -17,6 +17,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use connectrpc::ErrorCode;
 use ene_core::mind::{Prompt, Role};
+use ene_plugin::ProviderRoute;
 use ene_rpc::{Connection, ModelSelection, ProviderKind};
 use futures_util::StreamExt as _;
 use rig_core::{
@@ -103,10 +104,6 @@ enum Adapter {
         client: Box<OpenAI>,
         provider: Box<PluginProvider>,
     },
-    Voicevox {
-        engine: crate::voice::voicevox::Engine,
-        secret: Option<String>,
-    },
     Google(agent_platform::AgentPlatform),
 }
 
@@ -116,7 +113,9 @@ struct Native {
     config: ProviderConfig,
 }
 
-fn compatible_config(endpoint: &str, secret: String, sakura: bool) -> OpenAIConfig {
+const PLACEHOLDER_KEY: &str = "package";
+
+fn compatible_config(endpoint: &str, sakura: bool) -> OpenAIConfig {
     if sakura {
         use rig_core::providers::openai::wire::{Dialect, DimensionsField, Quirks, Route};
         let mut quirks = Quirks::openai();
@@ -129,11 +128,11 @@ fn compatible_config(endpoint: &str, secret: String, sakura: bool) -> OpenAIConf
             "SAKURA_AI_API_KEY",
         )
         .with_quirks(quirks);
-        OpenAIConfig::with_key(&dialect, secret)
+        OpenAIConfig::with_key(&dialect, PLACEHOLDER_KEY)
             .with_base_url(endpoint)
             .with_route(Route::Chat)
     } else {
-        OpenAIConfig::new(secret).with_base_url(endpoint)
+        OpenAIConfig::new(PLACEHOLDER_KEY).with_base_url(endpoint)
     }
 }
 
@@ -152,24 +151,25 @@ fn package_endpoint(
     check_endpoint(endpoint)
 }
 
+/// The package's HTTP client adds the real credential, so the Rig clients
+/// carry a placeholder key.
 fn rig_adapter(
     id: &str,
-    secret: &str,
     endpoint: &str,
     connection: &Connection,
     http: DynHttpClient,
 ) -> Result<Adapter> {
     match id {
         "openai" | "sakura" | "raw" => Ok(Adapter::Compatible(Box::new(
-            compatible_config(endpoint, secret.into(), id == "sakura").connect(http),
+            compatible_config(endpoint, id == "sakura").connect(http),
         ))),
         ene_core::agent_platform::ADAPTER => Ok(Adapter::Google(
-            agent_platform::AgentPlatform::new(http, connection, Some(secret))?,
+            agent_platform::AgentPlatform::new(http, connection, Some(PLACEHOLDER_KEY))?,
         )),
         id => {
             let provider = native_provider(id)?;
             let config = provider
-                .config(secret)
+                .config(PLACEHOLDER_KEY)
                 .ok_or_else(|| invalid("unsupported provider adapter"))?
                 .with_base_url(endpoint);
             Ok(Adapter::Native(Box::new(Native { provider, config })))
@@ -261,96 +261,55 @@ impl Models {
         if !connection.enabled {
             return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
         }
+        if connection.kind != ProviderKind::Plugin {
+            return Err(invalid("connection cannot serve this model role"));
+        }
         check_endpoint(&connection.endpoint)?;
-        let endpoint = connection.endpoint.trim_end_matches('/');
-        let mut http = DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.http.clone()));
         let mut metadata = self.catalog.metadata(&connection, &selection.model);
-        let mut list_override = None;
-        let mut embedding_space = None;
-        let mut raw_transcription =
-            connection.kind != ProviderKind::Plugin && connection.adapter == "raw";
-        let mut effective_endpoint = endpoint.to_owned();
-        let adapter = match connection.kind.as_known() {
-            Some(ProviderKind::OpenaiCompatible)
-                if crate::voice::options::Options::parse(&connection)
-                    .is_ok_and(|options| options.is_sakura_voicevox()) =>
-            {
-                Adapter::Voicevox {
-                    engine: self.voicevox.clone(),
-                    secret: self.credential(&connection).await?,
-                }
-            }
-            Some(ProviderKind::OpenaiCompatible) => {
-                let secret = self.credential(&connection).await?.unwrap_or_default();
-                let config = compatible_config(endpoint, secret, is_sakura(&connection));
-                Adapter::Compatible(Box::new(config.connect(http.clone())))
-            }
-            Some(ProviderKind::Plugin) => {
-                use ene_plugin::ProviderRoute;
-                let resolved = crate::plugins::catalog::resolve(
-                    &self.db,
-                    &connection,
-                    selection.role.as_known(),
-                )
+        let resolved =
+            crate::plugins::catalog::resolve(&self.db, &connection, selection.role.as_known())
                 .await?;
-                metadata.embedding_dimensions = resolved.embedding_width(&selection.model);
-                let route = resolved.route.clone();
-                raw_transcription = matches!(&route, ProviderRoute::Rig(id) if id == "raw");
-                let wasm_list = resolved.wasm_list;
-                embedding_space = resolved.embedding_identity(&connection)?;
-                let endpoint = resolved.endpoint.trim_end_matches('/').to_owned();
-                effective_endpoint.clone_from(&endpoint);
-                let authorized = package_endpoint(&route, &endpoint, &connection)?;
-                let plugin = Box::pin(PluginProvider::bind(
-                    self.db.clone(),
-                    self,
-                    connection.clone(),
-                    resolved,
-                    authorized,
-                ))
-                .await?;
-                if wasm_list {
-                    list_override = Some(Box::new(plugin.clone()));
+        metadata.embedding_dimensions = resolved.embedding_width(&selection.model);
+        let route = resolved.route.clone();
+        let raw_transcription = matches!(&route, ProviderRoute::Rig(id) if id == "raw");
+        let wasm_list = resolved.wasm_list;
+        let embedding_space = resolved.embedding_identity(&connection)?;
+        let endpoint = resolved.endpoint.trim_end_matches('/').to_owned();
+        let authorized = package_endpoint(&route, &endpoint, &connection)?;
+        let plugin = Box::pin(PluginProvider::bind(
+            self.db.clone(),
+            self,
+            connection.clone(),
+            resolved,
+            authorized,
+        ))
+        .await?;
+        let list_override = wasm_list.then(|| Box::new(plugin.clone()));
+        let (adapter, http) = match route {
+            ProviderRoute::Wasm => {
+                if connection.plugin_id == "voicevox"
+                    && plugin.extension == ene_plugin::Extension::Tts
+                {
+                    self.voicevox.ensure_local(&connection).await?;
                 }
-                match route {
-                    ProviderRoute::Wasm => {
-                        if connection.plugin_id == "voicevox"
-                            && plugin.extension == ene_plugin::Extension::Tts
-                        {
-                            self.voicevox.ensure_local(&connection).await?;
-                        }
-                        let client = OpenAIConfig::new("plugin")
-                            .with_base_url(&endpoint)
-                            .connect(plugin.clone());
-                        Adapter::Plugin {
-                            client: Box::new(client),
-                            provider: Box::new(plugin),
-                        }
-                    }
-                    ProviderRoute::Rig(id) => {
-                        http = DynHttpClient::new(crate::plugins::provider::PackageHttp::new(
-                            plugin,
-                            self.http.clone(),
-                        ));
-                        rig_adapter(&id, "package", &endpoint, &connection, http.clone())?
-                    }
-                }
+                let client = OpenAIConfig::new("plugin")
+                    .with_base_url(&endpoint)
+                    .connect(plugin.clone());
+                let adapter = Adapter::Plugin {
+                    client: Box::new(client),
+                    provider: Box::new(plugin),
+                };
+                let http = DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.http.clone()));
+                (adapter, http)
             }
-            Some(ProviderKind::Native) => {
-                let secret = self.credential(&connection).await?.unwrap_or_default();
-                rig_adapter(
-                    &connection.adapter,
-                    &secret,
-                    endpoint,
-                    &connection,
-                    http.clone(),
-                )?
+            ProviderRoute::Rig(id) => {
+                let http = DynHttpClient::new(crate::plugins::provider::PackageHttp::new(
+                    plugin,
+                    self.http.clone(),
+                ));
+                let adapter = rig_adapter(&id, &endpoint, &connection, http.clone())?;
+                (adapter, http)
             }
-            Some(ProviderKind::Voicevox) => Adapter::Voicevox {
-                engine: self.voicevox.clone(),
-                secret: self.credential(&connection).await?,
-            },
-            _ => return Err(invalid("connection cannot serve this model role")),
         };
         if let Some(accepts_images) = selection
             .image_input
@@ -366,7 +325,7 @@ impl Models {
             input_limit,
             adapter,
             http,
-            endpoint: effective_endpoint,
+            endpoint,
             list_override,
             embedding_space,
             raw_transcription,
@@ -376,22 +335,13 @@ impl Models {
     pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
         use rig_core::http_client::HttpClientExt as _;
         let connection = &model.connection;
-        let mut request =
-            http::Request::get(format!("{}/key", model.endpoint.trim_end_matches('/')));
-        match connection.kind.as_known() {
-            Some(ProviderKind::Native) if connection.adapter == "openrouter" => {
-                let secret = self.credential(connection).await?.ok_or(ApiError(
-                    ErrorCode::Unauthenticated,
-                    "OpenRouter API key is missing",
-                ))?;
-                let mut key = http::HeaderValue::from_str(&format!("Bearer {secret}"))?;
-                key.set_sensitive(true);
-                request = request.header(http::header::AUTHORIZATION, key);
-            }
-            Some(ProviderKind::Plugin)
-                if connection.plugin_id == "openrouter" && model.plugin().is_none() => {}
-            _ => return Ok(()),
+        if connection.kind != ProviderKind::Plugin
+            || connection.plugin_id != "openrouter"
+            || model.plugin().is_some()
+        {
+            return Ok(());
         }
+        let request = http::Request::get(format!("{}/key", model.endpoint.trim_end_matches('/')));
         let response = tokio::time::timeout(
             Duration::from_secs(10),
             model.http.send(request.body(bytes::Bytes::new())?),
@@ -446,13 +396,6 @@ impl Model {
     pub(crate) fn plugin(&self) -> Option<&PluginProvider> {
         match &self.adapter {
             Adapter::Plugin { provider, .. } => Some(provider),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn voicevox(&self) -> Option<(&crate::voice::voicevox::Engine, Option<&str>)> {
-        match &self.adapter {
-            Adapter::Voicevox { engine, secret } => Some((engine, secret.as_deref())),
             _ => None,
         }
     }
@@ -520,9 +463,6 @@ impl Model {
                 return plugin.voices().await;
             }
             return plugin.models().await;
-        }
-        if let Some((engine, secret)) = self.voicevox() {
-            return engine.speakers(&self.connection, secret).await;
         }
         if let Adapter::Google(google) = &self.adapter {
             return google.models().await;

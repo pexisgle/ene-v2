@@ -1,5 +1,5 @@
-//! Manually configurable model connections and the built-in search presets.
-use ene_rpc::{ProviderKind, ProviderPreset, model_selection::Role};
+//! The built-in search presets. Model presets come from provider packages.
+use ene_rpc::{ProviderKind, ProviderPreset};
 
 fn preset(
     label: &str,
@@ -18,7 +18,7 @@ fn preset(
     }
 }
 
-fn search() -> Vec<ProviderPreset> {
+pub(crate) fn fallbacks() -> Vec<ProviderPreset> {
     [
         ("Mwmbl", "mwmbl", "https://api.mwmbl.org/api/v2/search/", ""),
         ("SearXNG", "searxng", "", ""),
@@ -48,24 +48,10 @@ fn search() -> Vec<ProviderPreset> {
     .collect()
 }
 
-pub(crate) fn fallbacks() -> Vec<ProviderPreset> {
-    let mut manual = preset("OpenAI 互換", ProviderKind::OpenaiCompatible, "", "", "");
-    manual.roles = [
-        Role::Dialogue,
-        Role::Work,
-        Role::Reflection,
-        Role::Perception,
-        Role::Policy,
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    std::iter::once(manual).chain(search()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ene_rpc::model_selection::Role;
 
     #[tokio::test]
     async fn host_advertises_role_presets_and_model_dimensions() -> anyhow::Result<()> {
@@ -93,17 +79,17 @@ mod tests {
                 Some("openrouter")
             );
         }
-        assert_eq!(for_role(Role::Synthesis).count(), 4);
+        assert_eq!(for_role(Role::Synthesis).count(), 5);
         assert_eq!(
             for_role(Role::Synthesis).next().map(|p| p.kind),
             Some(ProviderKind::Plugin.into())
         );
-        assert_eq!(for_role(Role::Transcription).count(), 4);
+        assert_eq!(for_role(Role::Transcription).count(), 5);
         assert!(for_role(Role::Transcription).any(|p| p.options_json.contains("raw")));
         let widths = for_role(Role::Embedding)
             .map(|p| (p.adapter.as_str(), p.embedding_dimensions))
             .collect::<Vec<_>>();
-        assert_eq!(widths, [("sakura", 1024), ("", 1536)]);
+        assert_eq!(widths, [("sakura", 1024), ("", 1536), ("", 0)]);
         assert!(
             for_role(Role::Embedding)
                 .any(|p| p.model_embedding_dimensions.get("qwen3-embedding-4b") == Some(&2560))

@@ -374,7 +374,7 @@ mod tests {
     use super::*;
     use crate::{actor::now, model::Models};
     use axum::{Json, Router, routing::post};
-    use ene_rpc::{Connection, ModelSelection, ProviderKind, model_selection::Role};
+    use ene_rpc::{Connection, ModelSelection, model_selection::Role};
     use serde_json::{Value, json};
 
     /// A local OpenAI-compatible embeddings endpoint. Text about tea lands on
@@ -421,16 +421,17 @@ mod tests {
         dimensions: u32,
     ) -> Result<Model> {
         let models = Models::new(db.clone(), state.to_owned())?;
-        let connection = Connection {
-            id: "embedding".into(),
-            name: "fixture".into(),
-            revision: 1,
-            endpoint: endpoint.into(),
-            adapter: "fixture".into(),
-            enabled: true,
-            kind: ProviderKind::OpenaiCompatible.into(),
-            ..Default::default()
-        };
+        let connection = crate::model::plugin_tests::compatible_fixture(
+            db,
+            state,
+            Connection {
+                id: "embedding".into(),
+                name: "fixture".into(),
+                endpoint: endpoint.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
         let selection = ModelSelection {
             role: Role::Embedding.into(),
             connection_id: connection.id.clone(),

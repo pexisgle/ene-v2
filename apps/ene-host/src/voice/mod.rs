@@ -106,16 +106,6 @@ impl Tuning {
         }
         self
     }
-
-    /// VOICEVOX reads tonal emphasis from a style that is a number; prose
-    /// styles are instructions for the TTS engines that accept them.
-    pub(crate) fn intonation(&self) -> Option<f32> {
-        self.style
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .map(|value| value.clamp(0.0, 2.0))
-    }
 }
 
 fn speech_settings(

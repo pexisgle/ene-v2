@@ -5,34 +5,74 @@ use ene_rpc::Plugin;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
+/// Registers the package at `path` once, then saves `connection` at its
+/// current revision so a bound provider sees it as current.
+pub(crate) async fn register_fixture(
+    db: &sqlx::SqlitePool,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    mut connection: Connection,
+) -> Result<Connection> {
+    let mut write = db.begin().await?;
+    if store::get::<Plugin>(&mut write, "plugin", &connection.plugin_id)
+        .await?
+        .is_none()
+    {
+        let package = crate::plugins::roots_for_data(root)?.import(path)?;
+        let mut plugin = Plugin {
+            id: package.manifest.id.clone(),
+            path: package.root.to_string_lossy().into_owned(),
+            enabled: true,
+            package_digest: package.revision.clone(),
+            ..Default::default()
+        };
+        store::put_setting(&mut write, 0, &mut plugin).await?;
+    }
+    let revision = store::get::<Connection>(&mut write, "connection", &connection.id)
+        .await?
+        .map_or(0, |saved| saved.revision);
+    store::put_setting(&mut write, revision, &mut connection).await?;
+    write.commit().await?;
+    Ok(connection)
+}
+
+/// A connection to the bundled OpenAI-compatible package at `endpoint`.
+pub(crate) async fn compatible_fixture(
+    db: &sqlx::SqlitePool,
+    root: &std::path::Path,
+    connection: Connection,
+) -> Result<Connection> {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/bundled/openai-compatible");
+    let connection = Connection {
+        kind: ProviderKind::Plugin.into(),
+        plugin_id: "openai-compatible".into(),
+        entrypoint: "models".into(),
+        enabled: true,
+        ..connection
+    };
+    register_fixture(db, root, &path, connection).await
+}
+
 async fn fixture_models(
     root: &std::path::Path,
     path: &std::path::Path,
     entry: &str,
     endpoint: String,
 ) -> Result<(Models, Connection)> {
-    let package = crate::plugins::roots_for_data(root)?.import(path)?;
-    let mut plugin = Plugin {
-        id: package.manifest.id.clone(),
-        path: package.root.to_string_lossy().into_owned(),
-        enabled: true,
-        package_digest: package.revision.clone(),
-        ..Default::default()
-    };
-    let mut connection = Connection {
+    let manifest: ene_plugin::Manifest =
+        serde_json::from_slice(&fs::read(path.join("manifest.json"))?)?;
+    let connection = Connection {
         id: "fixture".into(),
         endpoint,
-        plugin_id: plugin.id.clone(),
+        plugin_id: manifest.id,
         entrypoint: entry.into(),
         enabled: true,
         kind: ProviderKind::Plugin.into(),
         ..Default::default()
     };
     let db = store::open(root).await?;
-    let mut write = db.begin().await?;
-    store::put_setting(&mut write, 0, &mut plugin).await?;
-    store::put_setting(&mut write, 0, &mut connection).await?;
-    write.commit().await?;
+    let connection = register_fixture(&db, root, path, connection).await?;
     let models = Models::new(db, root.to_owned())?;
     Ok((models, connection))
 }

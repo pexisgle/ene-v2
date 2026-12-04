@@ -317,7 +317,9 @@ async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -
                     connection: Some(w::Connection {
                         id: "mock-llm".into(),
                         name: "Mock LLM".into(),
-                        kind: w::ProviderKind::OpenaiCompatible.into(),
+                        kind: w::ProviderKind::Plugin.into(),
+                        plugin_id: "openai-compatible".into(),
+                        entrypoint: "models".into(),
                         endpoint: "http://127.0.0.1:9999/v1".into(),
                         enabled: true,
                         ..Default::default()

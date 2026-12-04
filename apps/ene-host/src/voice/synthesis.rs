@@ -1,6 +1,6 @@
 //! Synthesis: one call per sentence, normalized to the wire rate.
 
-use super::{Tuning, options::Options};
+use super::Tuning;
 use crate::model::Model;
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -99,17 +99,6 @@ async fn buffered(
     tuning: &Tuning,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u32)> {
-    if let Some((engine, secret)) = model.voicevox() {
-        let style = if voice.trim().is_empty() {
-            &model.selection.model
-        } else {
-            &voice
-        };
-        return tokio::select! {
-            () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-            result = engine.synthesize(&model.connection, text, style, tuning, secret) => result,
-        };
-    }
     if let Some(provider) = model.gemini() {
         let voice = if voice.trim().is_empty() {
             "Kore"
@@ -238,7 +227,7 @@ impl PcmEvents {
     }
 }
 
-/// OpenAI-compatible speech, including the Sakura AI Engine's `/audio/speech`.
+/// OpenAI-compatible speech.
 async fn openai_speech(
     model: &Model,
     text: &str,
@@ -246,30 +235,20 @@ async fn openai_speech(
     tuning: &Tuning,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u32)> {
-    let options = Options::parse(&model.connection)?;
-    let sakura = crate::model::is_sakura(&model.connection) || options.is_sakura_voicevox();
-    let fallback = if sakura { "normal" } else { "alloy" };
     let voice = if voice.trim().is_empty() {
-        fallback
+        "alloy"
     } else {
         voice.trim()
     };
-    let (name, voice) = if sakura {
-        voice
-            .split_once('/')
-            .unwrap_or((&model.selection.model, voice))
-    } else {
-        (&*model.selection.model, voice)
-    };
-    let mut extra = json!({"response_format": if sakura { "wav" } else { "pcm" }});
+    let name = &*model.selection.model;
+    let mut extra = json!({"response_format": "pcm"});
     if !tuning.style().is_empty() {
         // The engines that accept a prose style read it as delivery instructions.
         extra["instructions"] = json!(tuning.style());
     }
-    let mut request = AudioGenerationRequestBuilder::new(text, voice).additional_params(extra);
-    if !sakura {
-        request = request.speed(tuning.speed());
-    }
+    let request = AudioGenerationRequestBuilder::new(text, voice)
+        .additional_params(extra)
+        .speed(tuning.speed());
     let provider = model.openai()?;
     let response = tokio::select! {
         () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),

@@ -152,24 +152,12 @@ impl Actor {
             return Ok(saved);
         }
         match value.kind.as_known() {
-            Some(
-                w::ProviderKind::OpenaiCompatible
-                | w::ProviderKind::McpHttp
-                | w::ProviderKind::Voicevox,
-            ) => {
+            Some(w::ProviderKind::McpHttp) => {
                 check_endpoint(&value.endpoint)?;
             }
             Some(w::ProviderKind::Search) => {
                 crate::web_search::Adapter::parse(&value.adapter)?;
                 check_endpoint(&value.endpoint)?;
-            }
-            Some(w::ProviderKind::Native) => {
-                if value.adapter == ene_core::agent_platform::ADAPTER {
-                    crate::model::agent_platform::publisher(&value)?;
-                } else {
-                    crate::model::native_provider(&value.adapter)?;
-                    check_endpoint(&value.endpoint)?;
-                }
             }
             Some(w::ProviderKind::Plugin)
                 if !value.plugin_id.is_empty() && !value.entrypoint.is_empty() =>

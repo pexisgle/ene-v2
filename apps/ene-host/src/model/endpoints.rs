@@ -1,16 +1,8 @@
 use super::{Connection, ProviderId, ProviderKind, Result, agent_platform, invalid, store};
 
-pub(crate) fn is_sakura(connection: &Connection) -> bool {
-    connection.kind == ProviderKind::OpenaiCompatible
-        && (connection.adapter == "sakura"
-            || crate::voice::voicevox::is_sakura_endpoint(&connection.endpoint))
-}
-
 pub(crate) fn receiver(connection: &Connection) -> Result<String> {
-    let effective_receiver = if (connection.kind == ProviderKind::Native
-        && connection.adapter == ene_core::agent_platform::ADAPTER)
-        || (connection.kind == ProviderKind::Plugin
-            && connection.plugin_id == "google-agent-platform")
+    let effective_receiver = if connection.kind == ProviderKind::Plugin
+        && connection.plugin_id == "google-agent-platform"
     {
         Some(agent_platform::publisher(connection)?)
     } else {

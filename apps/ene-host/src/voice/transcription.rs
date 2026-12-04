@@ -60,7 +60,7 @@ pub(crate) async fn transcribe(
         let reply: ene_plugin::TranscriptionResult = serde_json::from_value(reply)?;
         return Ok(reply.text);
     }
-    if is_raw(model, &options) {
+    if model.raw_transcription {
         return raw_stt(models, model, &pcm, &options, cancel).await;
     }
     let mut request = TranscriptionRequestBuilder::new(encode_wav_16k(pcm).await?)
@@ -138,91 +138,4 @@ async fn encode_wav_16k(pcm: Vec<u8>) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || encode_wav(TRANSCRIPTION_RATE, &pcm))
         .await
         .context("audio encoding task failed")?
-}
-
-fn is_raw(model: &Model, options: &Options) -> bool {
-    model.raw_transcription
-        || (model.connection.kind != ene_rpc::ProviderKind::Plugin && options.is_raw())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::Models;
-    use ene_rpc::{Connection, ModelSelection, ProviderKind, model_selection::Role};
-    use std::sync::Arc;
-    use tokio::sync::Mutex;
-
-    #[derive(Clone, Default)]
-    struct Seen(Arc<Mutex<(String, Vec<u8>)>>);
-
-    async fn stub(seen: Seen, reply: &'static str) -> Result<String> {
-        let router = axum::Router::new().route(
-            "/asr",
-            axum::routing::post(
-                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                    let seen = seen.clone();
-                    async move {
-                        let content_type = headers
-                            .get(axum::http::header::CONTENT_TYPE)
-                            .and_then(|value| value.to_str().ok())
-                            .unwrap_or_default()
-                            .to_owned();
-                        *seen.0.lock().await = (content_type, body.to_vec());
-                        reply
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let models = Models::new(
-            sqlx::SqlitePool::connect("sqlite::memory:").await?,
-            ".".into(),
-        )?;
-        let connection = Connection {
-            id: "asr".into(),
-            kind: ProviderKind::OpenaiCompatible.into(),
-            endpoint: format!("http://{address}"),
-            adapter: "raw".into(),
-            // The path option keeps the stub off the OpenAI default route.
-            options_json: r#"{"protocol":"raw","path":"asr"}"#.into(),
-            enabled: true,
-            ..Default::default()
-        };
-        let model = models
-            .model(
-                ModelSelection {
-                    model: "whisper-1".into(),
-                    role: Role::Transcription.into(),
-                    ..Default::default()
-                },
-                connection,
-            )
-            .await?;
-        let cancel = CancellationToken::new();
-        // 240 samples at 24 kHz become 160 samples at 16 kHz.
-        let text = transcribe(&models, &model, 24_000, vec![8; 480], &cancel).await?;
-        server.abort();
-        Ok(text)
-    }
-
-    #[tokio::test]
-    async fn raw_stt_posts_a_wav_and_reads_plain_text() -> Result<()> {
-        let seen = Seen::default();
-        let text = stub(seen.clone(), "  cleaned transcript \n").await?;
-        assert_eq!(text, "cleaned transcript");
-        let (content_type, body) = seen.0.lock().await.clone();
-        assert_eq!(content_type, "application/octet-stream");
-        assert_eq!(&body[0..4], b"RIFF");
-        const HEADER: usize = 44;
-        // 24 kHz mono became 16 kHz, and the WAV declares that rate.
-        assert_eq!(
-            u32::from_le_bytes([body[24], body[25], body[26], body[27]]),
-            16_000
-        );
-        assert_eq!(body.len() - HEADER, 160 * 2);
-        Ok(())
-    }
 }
