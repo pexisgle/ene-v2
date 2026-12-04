@@ -12,6 +12,31 @@ async fn start(path: &std::path::Path) -> Result<(Host, tokio::task::JoinHandle<
     Actor::start(path.to_owned()).await
 }
 
+/// Starts a host in a fresh state directory.
+async fn boot() -> Result<(tempfile::TempDir, Host, tokio::task::JoinHandle<()>)> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    Ok((root, host, running))
+}
+
+/// Serves `router` on a loopback port; answers the server task and its base URL.
+async fn serve(
+    router: axum::Router,
+) -> Result<(tokio::task::JoinHandle<std::io::Result<()>>, String)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    Ok((
+        tokio::spawn(async move { axum::serve(listener, router).await }),
+        base,
+    ))
+}
+
+async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
 pub(crate) fn body_operation_stream(
     actor: &mut Actor,
 ) -> Result<tokio::sync::broadcast::Receiver<w::DeviceOperation>> {
@@ -53,6 +78,37 @@ fn mutation(
     .into()
 }
 
+fn rule_change(key: &str, revision: i64, rule: w::Rule) -> w::RuleChange {
+    w::RuleChange {
+        mutation: mutation(key, revision),
+        rule: Some(rule).into(),
+        ..Default::default()
+    }
+}
+
+fn remember(key: &str, text: &str, importance: u32) -> w::MemoryChange {
+    w::MemoryChange {
+        mutation: mutation(key, 0),
+        operation: w::memory_change::Operation::Remember.into(),
+        memory: Some(w::Memory {
+            companion_id: "ene".into(),
+            text: text.into(),
+            importance,
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+fn device_change(key: &str, device: w::Device) -> w::DeviceChange {
+    w::DeviceChange {
+        mutation: mutation(key, 0),
+        device: Some(device).into(),
+        ..Default::default()
+    }
+}
+
 fn applied_memory(result: w::MemoryChangeResult) -> w::Memory {
     assert_eq!(result.status, w::memory_change_result::Status::Applied);
     result.memory.into_option().expect("applied memory")
@@ -71,8 +127,7 @@ async fn host_restarts_after_using_the_native_credential_store() -> Result<()> {
         move |actor| Box::pin(actor.models.write_credential(account, secret))
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
 
     let (host, running) = start(root.path()).await?;
     let value = tokio::task::spawn_blocking({
@@ -82,16 +137,14 @@ async fn host_restarts_after_using_the_native_credential_store() -> Result<()> {
     .await??;
     host.call(move |actor| Box::pin(actor.models.write_credential(account, None)))
         .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     assert_eq!(value, "fixture-secret");
     Ok(())
 }
 
 #[tokio::test]
 async fn accepted_chat_is_replayed_after_restart() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (root, host, running) = boot().await?;
     let request = w::SendRequest {
         companion_id: "ene".into(),
         text: "最初の発話".into(),
@@ -104,8 +157,7 @@ async fn accepted_chat_is_replayed_after_restart() -> Result<()> {
             move |actor| Box::pin(actor.send(request))
         })
         .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     let (host, running) = start(root.path()).await?;
     let replay = host
         .call({
@@ -138,31 +190,18 @@ async fn accepted_chat_is_replayed_after_restart() -> Result<()> {
         .await?;
     assert_eq!(history.messages.len(), 1);
     assert_eq!(history.messages[0].text, "最初の発話");
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     let memory = host
         .call(|actor| {
             Box::pin(crate::memory::change_memory(
                 actor,
-                w::MemoryChange {
-                    mutation: mutation("remember", 0),
-                    operation: w::memory_change::Operation::Remember.into(),
-                    memory: Some(w::Memory {
-                        companion_id: "ene".into(),
-                        text: "Hiking in alpine forests".into(),
-                        importance: 10,
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                },
+                remember("remember", "Hiking in alpine forests", 10),
             ))
         })
         .await?;
@@ -201,8 +240,7 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
     .await?;
     let explicit = search(&host, "alpine").await?;
     assert_eq!(explicit.items, [] as [ene_rpc::Memory; 0]);
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
@@ -211,20 +249,8 @@ async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result
     use w::memory_change::Operation;
     use w::memory_change_result::Status;
 
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
-    let remember = w::MemoryChange {
-        mutation: mutation("remember-erased", 0),
-        operation: Operation::Remember.into(),
-        memory: Some(w::Memory {
-            companion_id: "ene".into(),
-            text: "A private detail about wildflowers".into(),
-            importance: 6,
-            ..Default::default()
-        })
-        .into(),
-        ..Default::default()
-    };
+    let (root, host, running) = boot().await?;
+    let remember = remember("remember-erased", "A private detail about wildflowers", 6);
     host.call({
         let request = remember.clone();
         move |actor| {
@@ -247,8 +273,7 @@ async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result
         }
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
 
     let (host, running) = start(root.path()).await?;
     host.call(move |actor| Box::pin(async move {
@@ -267,29 +292,26 @@ async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result
         Ok(())
     })).await?;
     assert_eq!(search(&host, "wildflowers").await?.items, []);
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn assessed_approval_accepts_only_its_digest_and_a_one_time_choice() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     let mut events = host
         .call(|actor| {
             Box::pin(async {
                 actor
-                    .put_rule(w::RuleChange {
-                        mutation: mutation("assess-note", 0),
-                        rule: Some(w::Rule {
+                    .put_rule(rule_change(
+                        "assess-note",
+                        0,
+                        w::Rule {
                             operation: "write_note".into(),
                             effect_mode: w::RuleEffect::AskLlm.into(),
                             ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    })
+                        },
+                    ))
                     .await?;
                 Ok(actor.events.subscribe())
             })
@@ -372,26 +394,25 @@ async fn assessed_approval_accepts_only_its_digest_and_a_one_time_choice() -> Re
     host.call(move |actor| Box::pin(crate::approval::answer(actor, request)))
         .await?;
     assert_eq!(confirmation.await??.digest, digest);
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn recreated_rule_rejects_the_previous_revision_for_updates_and_deletes() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async {
-            let change = |key, revision, mode: w::RuleEffect| w::RuleChange {
-                mutation: mutation(key, revision),
-                rule: Some(w::Rule {
-                    operation: "work.read".into(),
-                    effect_mode: mode.into(),
-                    ..Default::default()
-                })
-                .into(),
-                ..Default::default()
+            let change = |key, revision, mode: w::RuleEffect| {
+                rule_change(
+                    key,
+                    revision,
+                    w::Rule {
+                        operation: "work.read".into(),
+                        effect_mode: mode.into(),
+                        ..Default::default()
+                    },
+                )
             };
             let old = actor
                 .put_rule(change("create", 0, w::RuleEffect::Allow))
@@ -426,30 +447,27 @@ async fn recreated_rule_rejects_the_previous_revision_for_updates_and_deletes() 
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     let (rule, action) = host
         .call(|actor| {
             Box::pin(async {
                 seed_dialogue_activation(actor).await?;
                 let rule = actor
-                    .put_rule(w::RuleChange {
-                        mutation: mutation("allow-before-dispatch", 0),
-                        rule: Some(w::Rule {
+                    .put_rule(rule_change(
+                        "allow-before-dispatch",
+                        0,
+                        w::Rule {
                             operation: "eye.watch".into(),
                             effect_mode: w::RuleEffect::RULE_EFFECT_ALLOW.into(),
                             ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    })
+                        },
+                    ))
                     .await?;
                 let action =
                     crate::device::prepare_device(actor, "ene", "eye.watch", Default::default())?;
@@ -467,15 +485,14 @@ async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch(
     host.call(move |actor| {
         Box::pin(async move {
             let rule = actor
-                .put_rule(w::RuleChange {
-                    mutation: mutation("confirm-before-dispatch", rule.revision),
-                    rule: Some(w::Rule {
+                .put_rule(rule_change(
+                    "confirm-before-dispatch",
+                    rule.revision,
+                    w::Rule {
                         effect_mode: w::RuleEffect::RULE_EFFECT_CONFIRM.into(),
                         ..rule
-                    })
-                    .into(),
-                    ..Default::default()
-                })
+                    },
+                ))
                 .await?;
             assert_eq!(
                 crate::approval::evaluate(&action, &w::Policy::default(), &[rule])?,
@@ -494,15 +511,13 @@ async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch(
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapshot() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| Box::pin(async {
         let generation = seed_dialogue_activation(actor).await?;
         let cancel = actor.host.shutdown.child_token();
@@ -542,8 +557,7 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
         }));
         Ok(())
     })).await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
@@ -619,22 +633,11 @@ async fn seed_models(
 
 /// Points the companion's dialogue model at the streaming fixture and pins one
 /// memory that must reach the prompt but never the journal.
-async fn seed_streamed_dialogue(actor: &mut Actor, endpoint: String) -> Result<()> {
-    seed_models(actor, endpoint, &[Role::Dialogue], None).await?;
+async fn seed_streamed_dialogue(actor: &mut Actor, base: String) -> Result<()> {
+    seed_models(actor, format!("{base}/v1"), &[Role::Dialogue], None).await?;
     crate::memory::change_memory(
         actor,
-        w::MemoryChange {
-            mutation: mutation("secret-memory", 0),
-            operation: w::memory_change::Operation::Remember.into(),
-            memory: Some(w::Memory {
-                companion_id: "ene".into(),
-                text: "pinned memory for this prompt only".into(),
-                importance: 10,
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        },
+        remember("secret-memory", "pinned memory for this prompt only", 10),
     )
     .await?;
     Ok(())
@@ -645,9 +648,9 @@ async fn seed_streamed_dialogue(actor: &mut Actor, endpoint: String) -> Result<(
 async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
     crate::device::register_device(
         actor,
-        w::DeviceChange {
-            mutation: mutation("dialogue-device", 0),
-            device: Some(w::Device {
+        device_change(
+            "dialogue-device",
+            w::Device {
                 id: "fixture-desktop".into(),
                 eyes_enabled: true,
                 capabilities: vec![w::Capability {
@@ -656,10 +659,8 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
                     ..Default::default()
                 }],
                 ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        },
+            },
+        ),
     )
     .await?;
     crate::device::grants::set(
@@ -745,15 +746,12 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
 
     let body = Arc::new(Mutex::new(serde_json::Value::Null));
     let router = streamed_reply_router(body.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let fixture = tokio::spawn(async move { axum::serve(listener, router).await });
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (fixture, base) = serve(router).await?;
+    let (_root, host, running) = boot().await?;
     let mut events = host
         .call(move |actor| {
             Box::pin(async move {
-                seed_streamed_dialogue(actor, endpoint).await?;
+                seed_streamed_dialogue(actor, base).await?;
                 Ok(actor.events.subscribe())
             })
         })
@@ -816,8 +814,7 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     fixture.abort();
     Ok(())
 }
@@ -832,6 +829,22 @@ fn reflection(
         facts,
         mind,
         cited_memories: Vec::new(),
+    }
+}
+
+fn progress(
+    through: u64,
+    mind_revision: i64,
+    provenance: &str,
+    reflection: ene_core::mind::Reflection,
+) -> crate::memory::ReflectionProgress {
+    crate::memory::ReflectionProgress {
+        through,
+        mind_revision,
+        reflection,
+        visible: Default::default(),
+        existing_revisions: Default::default(),
+        provenance: provenance.into(),
     }
 }
 
@@ -858,6 +871,42 @@ async fn search(host: &Host, text: &str) -> Result<w::Memories> {
         .await
 }
 
+/// Answers embeddings with 503, first holding the request for `input` until
+/// `release` is notified.
+fn blocking_embeddings(
+    input: &'static str,
+    started: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+) -> axum::routing::MethodRouter {
+    axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+        let (started, release) = (started.clone(), release.clone());
+        async move {
+            if request["input"] == input || request["input"][0] == input {
+                started.notify_one();
+                release.notified().await;
+            }
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        }
+    })
+}
+
+/// Gives the companion an embedding role on its dialogue connection.
+async fn seed_embedding_role(actor: &mut Actor) -> Result<()> {
+    let mut companion = actor.companion("ene").await?;
+    companion.models.push(w::ModelSelection {
+        role: Role::Embedding.into(),
+        ..companion.models[0].clone()
+    });
+    actor
+        .put_companion(w::CompanionChange {
+            mutation: mutation("embedding-role", companion.revision),
+            companion: Some(companion).into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Result<()> {
     use std::sync::{Arc, Mutex};
@@ -866,41 +915,15 @@ async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Resu
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let router = streamed_reply_router(body.clone()).route(
         "/v1/embeddings",
-        axum::routing::post({
-            let (started, release) = (started.clone(), release.clone());
-            move |axum::Json(request): axum::Json<serde_json::Value>| {
-                let (started, release) = (started.clone(), release.clone());
-                async move {
-                    if request["input"] == "Hello" || request["input"][0] == "Hello" {
-                        started.notify_one();
-                        release.notified().await;
-                    }
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE
-                }
-            }
-        }),
+        blocking_embeddings("Hello", started.clone(), release.clone()),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let fixture = tokio::spawn(async move { axum::serve(listener, router).await });
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (fixture, base) = serve(router).await?;
+    let (_root, host, running) = boot().await?;
     let mut events = host
         .call(move |actor| {
             Box::pin(async move {
-                seed_streamed_dialogue(actor, endpoint).await?;
-                let mut companion = actor.companion("ene").await?;
-                companion.models.push(w::ModelSelection {
-                    role: w::model_selection::Role::Embedding.into(),
-                    ..companion.models[0].clone()
-                });
-                actor
-                    .put_companion(w::CompanionChange {
-                        mutation: mutation("embedding-role", companion.revision),
-                        companion: Some(companion).into(),
-                        ..Default::default()
-                    })
-                    .await?;
+                seed_streamed_dialogue(actor, base).await?;
+                seed_embedding_role(actor).await?;
                 let events = actor.events.subscribe();
                 actor
                     .send(w::SendRequest {
@@ -940,15 +963,14 @@ async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Resu
     let prompt = body.lock().unwrap().to_string();
     assert!(prompt.contains("Hello"));
     assert!(!prompt.contains("pinned memory for this prompt only"));
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     fixture.abort();
     Ok(())
 }
 
 #[tokio::test]
 async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -> Result<()> {
-    use axum::{Json, Router, http::StatusCode, routing::post};
+    use axum::{Router, http::StatusCode, routing::post};
     use std::{sync::Arc, time::Duration};
     use tokio::sync::Notify;
 
@@ -957,47 +979,19 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
     let provider = Router::new()
         .route(
             "/v1/embeddings",
-            post({
-                let (started, release) = (started.clone(), release.clone());
-                move |Json(request): Json<serde_json::Value>| {
-                    let (started, release) = (started.clone(), release.clone());
-                    async move {
-                        if request["input"] == "pinned memory"
-                            || request["input"][0] == "pinned memory"
-                        {
-                            started.notify_one();
-                            release.notified().await;
-                        }
-                        StatusCode::SERVICE_UNAVAILABLE
-                    }
-                }
-            }),
+            blocking_embeddings("pinned memory", started.clone(), release.clone()),
         )
         .route(
             "/v1/chat/completions",
             post(std::future::pending::<StatusCode>),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let provider = tokio::spawn(async move { axum::serve(listener, provider).await });
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (provider, base) = serve(provider).await?;
+    let (_root, host, running) = boot().await?;
     let receipt = host
         .call(move |actor| {
             Box::pin(async move {
-                seed_streamed_dialogue(actor, endpoint).await?;
-                let mut companion = actor.companion("ene").await?;
-                companion.models.push(w::ModelSelection {
-                    role: w::model_selection::Role::Embedding.into(),
-                    ..companion.models[0].clone()
-                });
-                actor
-                    .put_companion(w::CompanionChange {
-                        mutation: mutation("embedding-companion", companion.revision),
-                        companion: Some(companion).into(),
-                        ..Default::default()
-                    })
-                    .await?;
+                seed_streamed_dialogue(actor, base).await?;
+                seed_embedding_role(actor).await?;
                 actor
                     .send_work(w::WorkInput {
                         companion_id: "ene".into(),
@@ -1047,8 +1041,7 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
     assert!(!search.is_finished());
     release.notify_one();
     assert_eq!(search.await??.items.len(), 1);
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     provider.abort();
     Ok(())
 }
@@ -1074,8 +1067,7 @@ async fn seed_journal(actor: &mut Actor, companion_id: &str, count: usize) -> Re
 
 #[tokio::test]
 async fn history_pages_cross_the_resident_boundary_without_skipping_positions() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async {
             seed_journal(actor, "ene", 150).await?;
@@ -1118,15 +1110,13 @@ async fn history_pages_cross_the_resident_boundary_without_skipping_positions() 
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn restart_replays_a_request_key_older_than_the_resident_history() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (root, host, running) = boot().await?;
     let request = w::SendRequest {
         companion_id: "ene".into(),
         text: "old request".into(),
@@ -1153,8 +1143,7 @@ async fn restart_replays_a_request_key_older_than_the_resident_history() -> Resu
             }
         })
         .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
 
     let (host, running) = start(root.path()).await?;
     host.call(move |actor| {
@@ -1176,15 +1165,13 @@ async fn restart_replays_a_request_key_older_than_the_resident_history() -> Resu
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, actor) = start(root.path()).await?;
+    let (_root, host, actor) = boot().await?;
     let (summary, emotion, revision) = host
         .call(|actor| {
             Box::pin(async move {
@@ -1208,10 +1195,11 @@ async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
                 crate::memory::commit_reflection(
                     actor,
                     "ene",
-                    crate::memory::ReflectionProgress {
-                        through: 2,
-                        mind_revision: stored.revision - 1,
-                        reflection: reflection(
+                    progress(
+                        2,
+                        stored.revision - 1,
+                        "conversation:1:2",
+                        reflection(
                             "Talked about tea.",
                             vec![fact("利用者は紅茶が好き", 5, None)],
                             Some(ene_core::mind::MindPatch {
@@ -1219,10 +1207,7 @@ async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
                                 ..Default::default()
                             }),
                         ),
-                        visible: Default::default(),
-                        existing_revisions: Default::default(),
-                        provenance: "conversation:1:2".into(),
-                    },
+                    ),
                 )
                 .await?;
                 let summary = actor
@@ -1244,15 +1229,13 @@ async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
     assert_eq!(summary, Some((2, "Talked about tea.".to_owned())));
     assert_eq!(emotion, "calm", "only the mind update is discarded");
     assert_eq!(revision, 1);
-    host.shutdown.cancel();
-    actor.await?;
+    stop(&host, actor).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, actor) = start(root.path()).await?;
+    let (_root, host, actor) = boot().await?;
     let (patched, unnamed) = host
         .call(|actor| {
             Box::pin(async move {
@@ -1277,10 +1260,11 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
                 crate::memory::commit_reflection(
                     actor,
                     "ene",
-                    crate::memory::ReflectionProgress {
-                        through: 1,
-                        mind_revision: stored.revision,
-                        reflection: reflection(
+                    progress(
+                        1,
+                        stored.revision,
+                        "conversation:1:1",
+                        reflection(
                             "A cheerful evening.",
                             Vec::new(),
                             Some(ene_core::mind::MindPatch {
@@ -1288,10 +1272,7 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
                                 ..Default::default()
                             }),
                         ),
-                        visible: Default::default(),
-                        existing_revisions: Default::default(),
-                        provenance: "conversation:1:1".into(),
-                    },
+                    ),
                 )
                 .await?;
                 let patched = crate::memory::mind(actor, "ene").await?;
@@ -1299,14 +1280,12 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
                 crate::memory::commit_reflection(
                     actor,
                     "ene",
-                    crate::memory::ReflectionProgress {
-                        through: 2,
-                        mind_revision: patched.revision,
-                        reflection: reflection("Nothing changed.", Vec::new(), None),
-                        visible: Default::default(),
-                        existing_revisions: Default::default(),
-                        provenance: "conversation:2:2".into(),
-                    },
+                    progress(
+                        2,
+                        patched.revision,
+                        "conversation:2:2",
+                        reflection("Nothing changed.", Vec::new(), None),
+                    ),
                 )
                 .await?;
                 let unnamed = crate::memory::mind(actor, "ene").await?;
@@ -1321,15 +1300,13 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
     assert_eq!(patched.interests, vec!["tea".to_owned()]);
     assert_eq!(unnamed.revision, 2, "an empty patch writes nothing");
     assert_eq!(unnamed.emotion, "cheerful");
-    host.shutdown.cancel();
-    actor.await?;
+    stop(&host, actor).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, actor) = start(root.path()).await?;
+    let (_root, host, actor) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
             seed_journal(actor, "ene", 2).await?;
@@ -1365,23 +1342,24 @@ async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
                 actor,
                 "ene",
                 crate::memory::ReflectionProgress {
-                    through: 1,
-                    mind_revision: 0,
-                    reflection: reflection(
-                        "Tea talk.",
-                        vec![
-                            // A paraphrase of the forgotten memory.
-                            fact("利用者は紅茶が好きです", 6, None),
-                            // Naming it as superseded must not revive it.
-                            fact("全く違う事実", 4, Some(&remembered.id)),
-                            // An unrelated fact still commits.
-                            fact("新しい事実", 3, None),
-                        ],
-                        None,
-                    ),
-                    visible: Default::default(),
                     existing_revisions: [(remembered.id.clone(), remembered.revision)].into(),
-                    provenance: "conversation:1:1".into(),
+                    ..progress(
+                        1,
+                        0,
+                        "conversation:1:1",
+                        reflection(
+                            "Tea talk.",
+                            vec![
+                                // A paraphrase of the forgotten memory.
+                                fact("利用者は紅茶が好きです", 6, None),
+                                // Naming it as superseded must not revive it.
+                                fact("全く違う事実", 4, Some(&remembered.id)),
+                                // An unrelated fact still commits.
+                                fact("新しい事実", 3, None),
+                            ],
+                            None,
+                        ),
+                    )
                 },
             )
             .await
@@ -1400,15 +1378,13 @@ async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
     );
     assert_eq!(search(&host, "新しい事実").await?.items.len(), 1);
     assert_eq!(search(&host, "全く違う事実").await?.items.len(), 0);
-    host.shutdown.cancel();
-    actor.await?;
+    stop(&host, actor).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, actor) = start(root.path()).await?;
+    let (_root, host, actor) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
             seed_journal(actor, "ene", 2).await?;
@@ -1434,16 +1410,17 @@ async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
                 actor,
                 "ene",
                 crate::memory::ReflectionProgress {
-                    through: 1,
-                    mind_revision: 0,
-                    reflection: reflection(
-                        "The user prefers green tea now.",
-                        vec![fact("利用者は緑茶が好き", 6, Some(&remembered.id))],
-                        None,
-                    ),
-                    visible: Default::default(),
                     existing_revisions: [(remembered.id.clone(), remembered.revision)].into(),
-                    provenance: "conversation:1:1".into(),
+                    ..progress(
+                        1,
+                        0,
+                        "conversation:1:1",
+                        reflection(
+                            "The user prefers green tea now.",
+                            vec![fact("利用者は緑茶が好き", 6, Some(&remembered.id))],
+                            None,
+                        ),
+                    )
                 },
             )
             .await
@@ -1466,8 +1443,7 @@ async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
     assert_eq!(old.superseded_by, new.id);
     assert_eq!(old.revision, 2);
     assert_eq!(new.text, "利用者は緑茶が好き");
-    host.shutdown.cancel();
-    actor.await?;
+    stop(&host, actor).await?;
     Ok(())
 }
 
@@ -1475,26 +1451,14 @@ async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
 async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
     use w::memory_change::Operation;
 
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
             seed_journal(actor, "ene", 2).await?;
             let original = applied_memory(
                 crate::memory::change_memory(
                     actor,
-                    w::MemoryChange {
-                        mutation: mutation("original-color", 0),
-                        operation: Operation::Remember.into(),
-                        memory: Some(w::Memory {
-                            companion_id: "ene".into(),
-                            text: "The favorite color is red.".into(),
-                            importance: 5,
-                            ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
+                    remember("original-color", "The favorite color is red.", 5),
                 )
                 .await?,
             );
@@ -1518,16 +1482,17 @@ async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
                 actor,
                 "ene",
                 crate::memory::ReflectionProgress {
-                    through: 1,
-                    mind_revision: 0,
-                    reflection: reflection(
-                        "Color discussion.",
-                        vec![fact("The favorite color is orange.", 5, Some(&original.id))],
-                        None,
-                    ),
-                    visible: Default::default(),
                     existing_revisions: [(original.id.clone(), original.revision)].into(),
-                    provenance: "conversation:1:1".into(),
+                    ..progress(
+                        1,
+                        0,
+                        "conversation:1:1",
+                        reflection(
+                            "Color discussion.",
+                            vec![fact("The favorite color is orange.", 5, Some(&original.id))],
+                            None,
+                        ),
+                    )
                 },
             )
             .await?;
@@ -1543,8 +1508,7 @@ async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
     })
     .await?;
     assert_eq!(search(&host, "orange").await?.items, []);
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 

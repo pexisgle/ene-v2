@@ -29,8 +29,7 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
             })
         })
         .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
 
     let (host, running) = start(root.path()).await?;
     host.call(move |actor| {
@@ -56,8 +55,7 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
 
     let (host, running) = start(root.path()).await?;
     host.call(|actor| {
@@ -77,15 +75,13 @@ async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn changing_one_companions_device_leaves_the_other_subscription_live() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
             let mut other = actor.companion("ene").await?;
@@ -100,15 +96,13 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
             for device in ["one", "two"] {
                 crate::device::register_device(
                     actor,
-                    w::DeviceChange {
-                        mutation: mutation(device, 0),
-                        device: Some(w::Device {
+                    device_change(
+                        device,
+                        w::Device {
                             id: device.into(),
                             ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
+                        },
+                    ),
                 )
                 .await?;
             }
@@ -129,8 +123,7 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     let (host, running) = start(root.path()).await?;
     let snapshot = host.call(|actor| Box::pin(actor.snapshot())).await?;
     assert_eq!(snapshot.activations.len(), 2);
@@ -140,8 +133,7 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
             .iter()
             .all(|entry| entry.device_id == "two")
     );
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
@@ -156,8 +148,7 @@ fn activation(companion: &str, device: &str, key: &str) -> w::ActivationRequest 
 
 #[tokio::test]
 async fn always_allow_matches_different_arguments_but_rejects_changed_revision() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     let action_a = Action::new(
         Target {
             receiver: "mcp/server-1".into(),
@@ -192,19 +183,18 @@ async fn always_allow_matches_different_arguments_but_rejects_changed_revision()
     host.call(move |actor| {
         Box::pin(async move {
             actor
-                .put_rule(w::RuleChange {
-                    mutation: mutation("always-rule", 0),
-                    rule: Some(w::Rule {
+                .put_rule(rule_change(
+                    "always-rule",
+                    0,
+                    w::Rule {
                         digest: rule_digest,
                         operation: "fetch".into(),
                         receiver: "mcp/server-1".into(),
                         effect: "send".into(),
                         effect_mode: w::RuleEffect::Allow.into(),
                         ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                })
+                    },
+                ))
                 .await?;
             let settings = actor.settings().await?;
             let policy = settings.policy.into_option().unwrap_or_default();
@@ -221,127 +211,22 @@ async fn always_allow_matches_different_arguments_but_rejects_changed_revision()
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn put_rule_enforces_wildcard_allow_and_explicit_deny_precedence() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
-    let read_action = Action::new(
-        Target {
-            receiver: "workspace/local".into(),
-            revision: "rev-1".into(),
-            operation: "work.read".into(),
-            effect: Effect::Read,
-            device: None,
-        },
-        serde_json::Map::from_iter([("path".into(), serde_json::json!("README.md"))]),
-    )?;
-    let write_action = Action::new(
-        Target {
-            receiver: "workspace/local".into(),
-            revision: "rev-1".into(),
-            operation: "work.write".into(),
-            effect: Effect::Write,
-            device: None,
-        },
-        serde_json::Map::from_iter([("path".into(), serde_json::json!("notes.txt"))]),
-    )?;
-    host.call(move |actor| {
-        Box::pin(async move {
-            actor
-                .put_rule(w::RuleChange {
-                    mutation: mutation("allow-work", 0),
-                    rule: Some(w::Rule {
-                        operation: "work.*".into(),
-                        effect_mode: w::RuleEffect::Allow.into(),
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            let settings = actor.settings().await?;
-            let policy = settings.policy.into_option().unwrap_or_default();
-            assert_eq!(
-                crate::approval::evaluate(&read_action, &policy, &settings.rules)?,
-                ene_core::policy::Gate::Allow
-            );
-            assert_eq!(
-                crate::approval::evaluate(&write_action, &policy, &settings.rules)?,
-                ene_core::policy::Gate::Allow
-            );
-            actor
-                .put_rule(w::RuleChange {
-                    mutation: mutation("deny-write", 0),
-                    rule: Some(w::Rule {
-                        operation: "work.write".into(),
-                        effect_mode: w::RuleEffect::Deny.into(),
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            let settings = actor.settings().await?;
-            let policy = settings.policy.into_option().unwrap_or_default();
-            assert_eq!(
-                crate::approval::evaluate(&write_action, &policy, &settings.rules)?,
-                ene_core::policy::Gate::Deny
-            );
-            assert_eq!(
-                crate::approval::evaluate(&read_action, &policy, &settings.rules)?,
-                ene_core::policy::Gate::Allow
-            );
-            Ok(())
-        })
-    })
-    .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
-            let conn = actor
-                .put_connection(w::ConnectionChange {
-                    mutation: mutation("conn-1", 0),
-                    connection: Some(w::Connection {
-                        id: "mock-llm".into(),
-                        name: "Mock LLM".into(),
-                        kind: w::ProviderKind::Plugin.into(),
-                        plugin_id: "openai-compatible".into(),
-                        entrypoint: "models".into(),
-                        endpoint: "http://127.0.0.1:9999/v1".into(),
-                        enabled: true,
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                })
-                .await?;
-            let mut companion = actor.companion("ene").await?;
-            companion.models = vec![w::ModelSelection {
-                role: w::model_selection::Role::Dialogue.into(),
-                connection_id: conn.id.clone(),
-                model: "dialogue-model".into(),
-                ..Default::default()
-            }];
-            let companion = actor
-                .put_companion(w::CompanionChange {
-                    mutation: mutation("comp-1", companion.revision),
-                    companion: Some(companion).into(),
-                    ..Default::default()
-                })
-                .await?;
+            let companion = seed_models(
+                actor,
+                "http://127.0.0.1:9999/v1".into(),
+                &[w::model_selection::Role::Dialogue],
+                None,
+            )
+            .await?;
             for role in [
                 w::model_selection::Role::Work,
                 w::model_selection::Role::Reflection,
@@ -349,12 +234,12 @@ async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -
                 w::model_selection::Role::Policy,
             ] {
                 let (sel, _) = actor.selection(&companion, role).await?;
-                assert_eq!(sel.model, "dialogue-model");
+                assert_eq!(sel.model, "fixture");
             }
             let mut companion = companion;
             companion.models.push(w::ModelSelection {
                 role: w::model_selection::Role::Work.into(),
-                connection_id: conn.id.clone(),
+                connection_id: companion.models[0].connection_id.clone(),
                 model: "work-model".into(),
                 ..Default::default()
             });
@@ -373,32 +258,19 @@ async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     let (old, updated) = host
         .call(|actor| {
             Box::pin(async move {
                 let old = crate::memory::change_memory(
                     actor,
-                    w::MemoryChange {
-                        mutation: mutation("mem-old", 0),
-                        operation: w::memory_change::Operation::Remember.into(),
-                        memory: Some(w::Memory {
-                            companion_id: "ene".into(),
-                            text: "旧好物はメロンソーダ".into(),
-                            importance: 5,
-                            ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
+                    remember("mem-old", "旧好物はメロンソーダ", 5),
                 )
                 .await?;
                 let old = applied_memory(old);
@@ -440,15 +312,13 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
     let new_hits = search(&host, "苺ミルクは好き？").await?;
     assert_eq!(new_hits.items.len(), 1);
     assert_eq!(new_hits.items[0].id, updated.id);
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| Box::pin(async {
         actor.conversations.turns.insert("busy".into(), crate::actor::Turn {
             id: "dialogue".into(),
@@ -470,15 +340,13 @@ async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
         assert_eq!(attempted, ["schedule-32"]);
         Ok(())
     })).await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn overdue_cron_schedule_advances_from_now_without_catchup_storm() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
             let two_hours_ago = now() - 7200;
@@ -499,15 +367,13 @@ async fn overdue_cron_schedule_advances_from_now_without_catchup_storm() -> Resu
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn subscribe_with_recent_cursor_replays_delta_events() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async move {
             let (initial, _) = actor.subscribe_since(None).await?;
@@ -526,15 +392,13 @@ async fn subscribe_with_recent_cursor_replays_delta_events() -> Result<()> {
         })
     })
     .await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     host.call(|actor| Box::pin(async {
         let (_, mut first) = actor.subscribe_since(None).await?;
         actor.conversations.turns.insert("ene".into(), crate::actor::Turn {
@@ -564,8 +428,7 @@ async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> R
         assert_eq!(actor.snapshot().await?.active_turns, []);
         Ok(())
     })).await?;
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     Ok(())
 }
 
@@ -573,12 +436,9 @@ async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> R
 async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Result<()> {
     let router =
         axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({"results": []})) });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let base = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let (server, base) = serve(router).await?;
 
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_root, host, running) = boot().await?;
     let cancel = host.shutdown.child_token();
     let base_clone = base.clone();
     let stdio_no_var = host
@@ -636,8 +496,7 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
         err.is_err(),
         "McpStdio without secret_env_var must reject credential"
     );
-    host.shutdown.cancel();
-    running.await?;
+    stop(&host, running).await?;
     server.abort();
     Ok(())
 }

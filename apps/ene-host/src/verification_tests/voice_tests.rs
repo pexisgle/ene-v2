@@ -57,15 +57,13 @@ async fn activate_audio_device(
 ) -> Result<u64> {
     crate::device::register_device(
         actor,
-        w::DeviceChange {
-            mutation: mutation(device_key, 0),
-            device: Some(w::Device {
+        device_change(
+            device_key,
+            w::Device {
                 id: "test-audio".into(),
                 ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        },
+            },
+        ),
     )
     .await?;
     let mut generation = 0;

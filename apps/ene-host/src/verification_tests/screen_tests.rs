@@ -42,21 +42,17 @@ async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
     use serde_json::json;
 
     seed_models(actor, endpoint, &[Role::Work], Some(true)).await?;
-    crate::device::register_device(actor, w::DeviceChange {
-            mutation: mutation("device", 0),
-            device: Some(w::Device {
-                id: "test-display".into(),
-                capabilities: vec![w::Capability {
-                    name: "desktop.input".into(),
-                    schema_json: json!({"type":"object","properties":{"action":{"const":"screenshot"}},"required":["action"],"additionalProperties":false}).to_string(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .into(),
+    let screenshot = json!({"type":"object","properties":{"action":{"const":"screenshot"}},"required":["action"],"additionalProperties":false});
+    let device = w::Device {
+        id: "test-display".into(),
+        capabilities: vec![w::Capability {
+            name: "desktop.input".into(),
+            schema_json: screenshot.to_string(),
             ..Default::default()
-        })
-        .await?;
+        }],
+        ..Default::default()
+    };
+    crate::device::register_device(actor, device_change("device", device)).await?;
     crate::device::grants::set(
         actor,
         w::DeviceCapabilityChange {
@@ -249,15 +245,13 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                 let generation = seed_screen_work(actor, endpoint).await?;
                 crate::device::register_device(
                     actor,
-                    w::DeviceChange {
-                        mutation: mutation("other-device", 0),
-                        device: Some(w::Device {
+                    device_change(
+                        "other-device",
+                        w::Device {
                             id: "other-device".into(),
                             ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
+                        },
+                    ),
                 )
                 .await?;
                 let (_, other) =
