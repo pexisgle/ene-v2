@@ -157,7 +157,7 @@ impl Actor {
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
         crate::mcp::validate_fields(&value)?;
         value.provider_auth_identity = providers::authority(&mut db, &value).await?;
-        providers::retain_credential(&mut db, &mut value).await?;
+        let rebind = providers::retain_credential(&mut db, &mut value).await?;
         if !value.options_json.is_empty()
             && !serde_json::from_str::<serde_json::Value>(&value.options_json)
                 .is_ok_and(|options| options.is_object())
@@ -176,6 +176,13 @@ impl Actor {
             }
         }
         store::put_setting(&mut tx, key.revision, &mut value).await?;
+        if rebind {
+            sqlx::query("UPDATE credentials SET destination=? WHERE connection_id=?")
+                .bind(crate::model::receiver(&value)?)
+                .bind(&value.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
         tx.commit().await?;
         self.models.mcp.evict(&value.id).await;
