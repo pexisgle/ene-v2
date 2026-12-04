@@ -179,9 +179,7 @@ fn rig_adapter(
 
 impl Models {
     pub(crate) fn new(db: sqlx::SqlitePool, state: std::path::PathBuf) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+        let http = crate::net::client_builder()
             .timeout(Duration::from_secs(90))
             .build()?;
         Ok(Self {

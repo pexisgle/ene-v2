@@ -239,9 +239,18 @@ impl Workspace {
     /// files only and never following a link out of the tree.
     pub fn search(&self, browse: &Browse, search: Search<'_>) -> Result<SearchOutput> {
         safe_path(&browse.path)?;
-        let base = if browse.path == Path::new(".") {
+        let base = if browse.path.components().all(|c| c == Component::CurDir) {
             self.root.clone()
         } else {
+            // The walker resolves its start by path, which follows links; open
+            // every component without following one first so a link in the
+            // start path cannot list a tree outside the workspace.
+            let (parent, name) = open_parent(&self.dir, &browse.path)?;
+            let meta = parent.symlink_metadata(&name)?;
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to search through a link"
+            );
             self.root.join(&browse.path)
         };
         let depth = match search {
@@ -895,6 +904,54 @@ mod tests {
         let found = workspace.search(&browse, Search::Find(&pattern))?;
         assert_eq!(found.entries.len(), 1);
         assert_eq!(found.entries[0].path, "src/main.rs");
+        Ok(())
+    }
+
+    #[test]
+    fn search_refuses_a_start_path_through_a_link_out_of_the_workspace() -> Result<()> {
+        let (directory, workspace) = workspace()?;
+        let outside = tempfile::tempdir()?;
+        std::fs::create_dir_all(outside.path().join("subdir"))?;
+        std::fs::write(outside.path().join("subdir").join("secret.txt"), "x")?;
+        std::fs::create_dir_all(directory.path().join("inside"))?;
+        std::fs::write(directory.path().join("inside").join("a.txt"), "a")?;
+        let link = directory.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link)?;
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(outside.path(), &link).is_err() {
+            // Creating a directory symlink needs Developer Mode or elevation.
+            return Ok(());
+        }
+        let pattern = glob("**/*")?;
+        for path in ["link", "link/subdir", "./link/subdir", "inside/../link"] {
+            let browse = Browse {
+                path: PathBuf::from(path),
+                limit: max_results(),
+            };
+            assert!(
+                workspace.search(&browse, Search::List).is_err(),
+                "ls {path} must be refused"
+            );
+            assert!(
+                workspace.search(&browse, Search::Find(&pattern)).is_err(),
+                "find {path} must be refused"
+            );
+        }
+        let browse = Browse {
+            path: PathBuf::from("inside"),
+            limit: max_results(),
+        };
+        let listed = workspace.search(&browse, Search::List)?;
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].path, "inside/a.txt");
+        // Listing the root never descends into the link either.
+        let root = Browse {
+            path: PathBuf::from("."),
+            limit: max_results(),
+        };
+        let found = workspace.search(&root, Search::Find(&pattern))?;
+        assert!(found.entries.iter().all(|e| !e.path.contains("secret")));
         Ok(())
     }
 

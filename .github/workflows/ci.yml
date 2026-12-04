@@ -69,6 +69,19 @@ jobs:
         run: |
           cargo build --release --locked -p sakura -p voicevox -p job-provider -p openrouter-wasm -p reference -p speech-fixture --target wasm32-unknown-unknown
 
+      # The committed provider.wasm files ship as-is; rebuild them with the
+      # reproducible script and fail when the source and binary disagree.
+      - name: Bundled Wasm matches its source
+        if: runner.os == 'Linux'
+        run: |
+          for provider in sakura voicevox; do
+            sh plugins/build-wasm.sh "$provider"
+          done
+          if ! git diff --exit-code --stat -- 'plugins/bundled/*/provider.wasm'; then
+            echo "::error::plugins/bundled/*/provider.wasm is stale; run plugins/build-wasm.sh <provider> on Linux and commit the result"
+            exit 1
+          fi
+
       - name: Clippy
         run: |
           cargo clippy --profile ci --workspace --all-targets --all-features --locked -- \

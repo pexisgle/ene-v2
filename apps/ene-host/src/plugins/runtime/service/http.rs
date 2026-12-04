@@ -50,10 +50,7 @@ fn client() -> Result<reqwest::Client, reqwest::Error> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()?;
+    let built = crate::net::client_builder().build()?;
     // A concurrent caller may have published its own client first; either one
     // is equivalent, so the loser's build is dropped.
     Ok(CLIENT.get_or_init(|| built).clone())

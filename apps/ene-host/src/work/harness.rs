@@ -80,11 +80,18 @@ pub(crate) async fn try_run(
     let _slot = Slot::acquire(binding.clone())?;
     let session_key =
         store::fingerprint(&(session_id, &binding, &connection.id, connection.revision))?;
+    // The approval names the exact connection revision whose cwd and env the
+    // harness will run with, not just the plugin entry.
     let permission = HarnessPermission {
         host: host.clone(),
         operation: operation.clone(),
         receiver: format!("plugin/{}/{}", plugin.id, entry.id),
-        revision: binding,
+        revision: store::fingerprint(&(&binding, &connection.id, connection.revision))?,
+    };
+    let receiver = Receiver {
+        connection: connection.clone(),
+        plugin_id: plugin.id.clone(),
+        plugin_revision: plugin.revision,
     };
     let action = permission.action(
         "harness.prompt",
@@ -126,7 +133,7 @@ pub(crate) async fn try_run(
                             store::get::<String>(&mut db, "acp_session", &key).await
                         })
                     }).await?;
-                    host.verify_authorization(operation.clone(), action, authorization).await?;
+                    receiver.verify(host, operation.clone(), action, authorization).await?;
                     let (report, resumable) = acp(permission, cwd, &entry.command, &env, prompt, saved.clone()).await?;
                     if saved.is_none() && let Some(resumable) = resumable {
                         host.call(move |actor| Box::pin(async move {
@@ -137,7 +144,7 @@ pub(crate) async fn try_run(
                     Ok(report)
                 },
                 ene_plugin::Target::Host => {
-                    host.verify_authorization(operation.clone(), action, authorization).await?;
+                    receiver.verify(host, operation.clone(), action, authorization).await?;
                     wasm(permission, package, entry.id, cwd, prompt).await
                 },
                 ene_plugin::Target::Client => Err(denied("harness is declared for a different target")),
@@ -145,6 +152,55 @@ pub(crate) async fn try_run(
         } => result?,
     };
     Ok(Some(result))
+}
+
+/// The connection and plugin revision a harness approval was granted for.
+struct Receiver {
+    connection: Connection,
+    plugin_id: String,
+    plugin_revision: i64,
+}
+
+impl Receiver {
+    /// Verify the approval and that neither the connection nor the plugin was
+    /// disabled or changed since, in one actor turn so nothing can change
+    /// between the two checks.
+    async fn verify(
+        &self,
+        host: &Host,
+        operation: Operation,
+        action: Action,
+        authorization: crate::approval::Authorization,
+    ) -> Result<()> {
+        let expected = self.connection.clone();
+        let plugin_id = self.plugin_id.clone();
+        let plugin_revision = self.plugin_revision;
+        host.call(move |actor| {
+            Box::pin(async move {
+                authorization.verify(actor, &operation, &action)?;
+                check_receiver(actor, &expected, &plugin_id, plugin_revision).await
+            })
+        })
+        .await
+    }
+}
+
+async fn check_receiver(
+    actor: &crate::actor::Actor,
+    expected: &Connection,
+    plugin_id: &str,
+    plugin_revision: i64,
+) -> Result<()> {
+    let connection = actor.connection(&expected.id).await?;
+    let mut db = actor.db.acquire().await?;
+    let plugin = store::get::<Plugin>(&mut db, "plugin", plugin_id).await?;
+    let unchanged = connection == *expected
+        && connection.enabled
+        && plugin.is_some_and(|plugin| plugin.enabled && plugin.revision == plugin_revision);
+    if !unchanged {
+        return Err(conflict("harness receiver changed"));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

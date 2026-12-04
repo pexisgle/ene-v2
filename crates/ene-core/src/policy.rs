@@ -1202,6 +1202,51 @@ mod tests {
         assert!(!matches("src/**", "src/../secret.txt", RuleEffect::Allow)?);
         assert!(matches("src/**", "src/../secret.txt", RuleEffect::Deny)?);
         assert!(matches("src/**", "src/a/b.rs", RuleEffect::Allow)?);
+        assert!(matches(
+            "secret/*",
+            "src/../secret/a.txt",
+            RuleEffect::Deny
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn non_workspace_path_aliases_cannot_avoid_deny_or_confirm() -> Result<()> {
+        let matches = |pattern: &str, path: &str, mode: RuleEffect| -> Result<bool> {
+            let mut action = for_operation("read_file", Effect::Read, json!({"path": path}))?;
+            action.target.receiver = "mcp:files".into();
+            Ok(pattern_matches(pattern, &action, mode))
+        };
+        for mode in [RuleEffect::Deny, RuleEffect::Confirm] {
+            for path in [
+                "/home/user/.ssh/id_rsa",
+                "/home/user//.ssh/id_rsa",
+                "/home/user/./.ssh/id_rsa",
+                "/home/user/docs/../.ssh/id_rsa",
+                r"\home\user\.ssh\id_rsa",
+            ] {
+                assert!(matches("/home/user/.ssh/*", path, mode)?, "{path}");
+            }
+            for path in ["/etc/passwd", "/tmp/../etc/passwd", "//etc/./passwd"] {
+                assert!(matches("/etc/passwd", path, mode)?, "{path}");
+            }
+            assert!(!matches("/etc/passwd", "/etc/hosts", mode)?);
+        }
+        assert!(matches(
+            "/srv/docs/*",
+            "/srv//docs/a.md",
+            RuleEffect::Allow
+        )?);
+        assert!(!matches(
+            "/srv/docs/*",
+            "/srv/docs/../../etc/passwd",
+            RuleEffect::Allow
+        )?);
+        assert!(!matches(
+            r"C:\docs\*",
+            r"C:\docs\..\secret.txt",
+            RuleEffect::Allow
+        )?);
         Ok(())
     }
 

@@ -15,6 +15,15 @@ fn allowed_v6(ip: Ipv6Addr) -> bool {
         && (ip.is_loopback() || ip.to_ipv4().is_none_or(allowed_v4))
 }
 
+/// Whether a resolved address may be contacted. Applied after DNS so a public
+/// name that resolves to a link-local or metadata address is refused too.
+pub fn allowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => allowed_v4(ip),
+        std::net::IpAddr::V6(ip) => allowed_v6(ip),
+    }
+}
+
 /// Whether an outbound HTTP destination may be contacted: plain http(s) without
 /// credentials, and not a link-local or cloud metadata address.
 pub fn safe_http_url(url: &url::Url) -> bool {
@@ -68,6 +77,24 @@ mod tests {
             "ftp://example.com/",
         ] {
             assert!(!safe(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn resolved_addresses_follow_the_same_rules() {
+        use super::allowed_ip;
+        for ip in ["93.184.216.34", "127.0.0.1", "10.0.0.5", "::1"] {
+            assert!(allowed_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+        ] {
+            assert!(!allowed_ip(ip.parse().unwrap()), "{ip}");
         }
     }
 }

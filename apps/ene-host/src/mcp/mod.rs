@@ -338,9 +338,7 @@ impl Mcp {
                             &mut default_headers,
                         )?;
                     }
-                    let http = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .no_proxy()
+                    let http = crate::net::client_builder()
                         .default_headers(default_headers)
                         .timeout(Duration::from_secs(60))
                         .build()?;

@@ -67,6 +67,71 @@ fn normalize_path(value: &str) -> String {
     out
 }
 
+/// Collapses repeated separators and `.` segments of a path whose syntax belongs
+/// to another receiver (an MCP server, a remote device). Only `/` separates
+/// unless `backslash` also folds `\`, which restrictive rules use so a Windows
+/// spelling of a denied path cannot slip past them.
+fn remote_path(value: &str, backslash: bool) -> String {
+    let value = if backslash {
+        value.replace('\\', "/")
+    } else {
+        value.to_owned()
+    };
+    let mut out = String::with_capacity(value.len());
+    if value.starts_with('/') {
+        out.push('/');
+    }
+    for part in value.split('/').filter(|part| !matches!(*part, "" | ".")) {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Lexically resolves `..` in a path already normalized to `/` separators.
+/// A `..` above a root is dropped; one above a relative start is kept.
+fn resolve_dots(normalized: &str) -> String {
+    let rooted = normalized.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized.split('/').filter(|part| !part.is_empty()) {
+        if part != ".." {
+            parts.push(part);
+        } else if parts.last().is_some_and(|last| *last != "..") {
+            parts.pop();
+        } else if !rooted {
+            parts.push(part);
+        }
+    }
+    let joined = parts.join("/");
+    if rooted { format!("/{joined}") } else { joined }
+}
+
+fn has_parent(normalized: &str) -> bool {
+    normalized.split('/').any(|part| part == "..")
+}
+
+/// Matches a path that is not inside a workspace. An allow covers only the
+/// normalized spelling and never a path that climbs with `..`; a deny or
+/// confirm matches every alias of the path (raw, normalized, `..` resolved,
+/// backslashes folded) so an equivalent spelling cannot avoid it.
+fn matches_remote_path(pattern: &str, value: &str, mode: RuleEffect) -> bool {
+    if mode == RuleEffect::Allow {
+        let normalized = remote_path(value, false);
+        return !has_parent(&normalized)
+            && !has_parent(&remote_path(value, true))
+            && text_matches(&remote_path(pattern, false), &normalized);
+    }
+    text_matches(pattern, value)
+        || [false, true].into_iter().any(|backslash| {
+            let pattern = remote_path(pattern, backslash);
+            let normalized = remote_path(value, backslash);
+            text_matches(&pattern, &normalized)
+                || text_matches(&pattern, &resolve_dots(&normalized))
+        })
+}
+
 // A command or URL component is text, including on Windows where a filesystem
 // glob would treat backslashes as path separators. Only '*' is a wildcard.
 fn text_matches(pattern: &str, value: &str) -> bool {
@@ -209,13 +274,20 @@ pub(super) fn pattern_matches(pattern: &str, action: &Action, mode: RuleEffect) 
     let matches = |&(kind, value): &(TargetKind, &str)| match kind {
         TargetKind::Path if workspace => {
             let value = normalize_path(value);
-            (mode != RuleEffect::Allow || !value.split('/').any(|part| part == ".."))
-                && path
-                    .get_or_init(|| path_glob(&normalize_path(pattern)))
-                    .as_ref()
-                    .is_some_and(|glob| glob.is_match(&value))
+            let Some(glob) = path
+                .get_or_init(|| path_glob(&normalize_path(pattern)))
+                .as_ref()
+            else {
+                return false;
+            };
+            if mode == RuleEffect::Allow {
+                !has_parent(&value) && glob.is_match(&value)
+            } else {
+                glob.is_match(&value) || glob.is_match(resolve_dots(&value))
+            }
         }
-        TargetKind::Path | TargetKind::Command => text_matches(pattern, value),
+        TargetKind::Path => matches_remote_path(pattern, value, mode),
+        TargetKind::Command => text_matches(pattern, value),
         TargetKind::Url => matches_url(pattern, value, mode),
     };
     if mode == RuleEffect::Allow {

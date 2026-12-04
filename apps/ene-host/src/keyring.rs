@@ -105,9 +105,20 @@ pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) 
     Ok(())
 }
 
+/// The directory holding the credential file; a bare file name such as
+/// `credentials.json` lives in the working directory.
+fn credential_parent(path: &Path) -> Result<&Path> {
+    let parent = path.parent().context("credential file parent missing")?;
+    Ok(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
+}
+
 fn read_headless_file(path: &Path) -> Result<HashMap<String, String>> {
     use private_fs::PrivateDir;
-    let parent = path.parent().context("credential file parent missing")?;
+    let parent = credential_parent(path)?;
     let name = path.file_name().context("credential file name missing")?;
     let dir = PrivateDir::open(parent)?;
     Ok(serde_json::from_reader(std::io::BufReader::new(
@@ -117,10 +128,27 @@ fn read_headless_file(path: &Path) -> Result<HashMap<String, String>> {
 
 fn write_headless_file(path: &Path, map: &HashMap<String, String>) -> Result<()> {
     use private_fs::PrivateDir;
-    let parent = path.parent().context("credential file parent missing")?;
+    let parent = credential_parent(path)?;
     let name = path.file_name().context("credential file name missing")?;
     let dir = PrivateDir::ensure(parent)?;
     let payload = serde_json::to_vec(map)?;
     dir.write_atomic_durable(name, &payload)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_credential_file_name_lives_in_the_working_directory() {
+        assert_eq!(
+            credential_parent(Path::new("credentials.json")).ok(),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            credential_parent(Path::new("dir/credentials.json")).ok(),
+            Some(Path::new("dir"))
+        );
+    }
 }

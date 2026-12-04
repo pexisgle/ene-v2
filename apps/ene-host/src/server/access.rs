@@ -16,20 +16,20 @@ use std::{
 use anyhow::Result;
 
 pub(super) struct Access {
-    _locks: [PrivateFile; 2],
+    _locks: Vec<PrivateFile>,
     directory: PrivateDir,
     pub(super) receipt_key: [u8; 32],
 }
 
 impl Access {
-    pub(super) fn acquire(state: &Path, runtime: &Path) -> Result<Self> {
-        for path in [state, runtime] {
+    pub(super) fn acquire(state_path: &Path, runtime_path: &Path) -> Result<Self> {
+        for path in [state_path, runtime_path] {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
         }
-        let state = PrivateDir::ensure(state)?;
-        let directory = PrivateDir::ensure(runtime)?;
+        let state = PrivateDir::ensure(state_path)?;
+        let directory = PrivateDir::ensure(runtime_path)?;
         let options = OpenOptions {
             access: FileAccess::ReadWrite,
             ..Default::default()
@@ -49,16 +49,18 @@ impl Access {
             }
             result => result?,
         };
-        let mut locks = [
-            state_lock,
-            directory.open_file_with(
+        // A directory serving both roles has one lock file; a second handle to
+        // it would always lose its own exclusive lock and refuse to start.
+        let mut locks = vec![state_lock];
+        if fs::canonicalize(state_path)? != fs::canonicalize(runtime_path)? {
+            locks.push(directory.open_file_with(
                 "host.lock",
                 OpenOptions {
                     creation: FileCreation::OpenOrCreate,
                     ..options
                 },
-            )?,
-        ];
+            )?);
+        }
         for lock in &locks {
             lock.as_filelike_view::<File>()
                 .try_lock()
@@ -132,5 +134,23 @@ mod tests {
         drop(second);
         fs::write(state.join("host.lock"), []).unwrap();
         assert!(Access::acquire(&state, &runtime).is_err());
+    }
+
+    #[test]
+    fn one_directory_can_serve_as_both_state_and_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = root.join("shared");
+        let first = Access::acquire(&shared, &shared).unwrap();
+        let receipt_key = first.receipt_key;
+        first.publish("http://127.0.0.1:1234/rpc").unwrap();
+        assert!(shared.join("connection.json").exists());
+        // The same directory spelled differently is still the same lock.
+        assert!(Access::acquire(&shared, &shared.join(".")).is_err());
+        assert!(Access::acquire(&shared, &root.join("other-runtime")).is_err());
+        assert!(Access::acquire(&root.join("other-state"), &shared).is_err());
+        drop(first);
+        let second = Access::acquire(&shared, &shared).unwrap();
+        assert_eq!(second.receipt_key, receipt_key);
     }
 }

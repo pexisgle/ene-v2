@@ -13,6 +13,7 @@ mod keyring;
 mod mcp;
 mod memory;
 mod model;
+mod net;
 mod plugins;
 mod process;
 mod schedule;
