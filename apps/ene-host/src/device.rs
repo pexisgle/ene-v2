@@ -98,7 +98,7 @@ pub(crate) async fn register_device(
     }
     let client =
         ClientId::try_from(device.id.clone()).map_err(|_| invalid("invalid device identifier"))?;
-    if device.capabilities.len() > 32 || device.label.len() > 256 {
+    if device.label.len() > 256 {
         return Err(invalid("invalid capability declaration"));
     }
     grants::validate(&device.capabilities)?;
@@ -385,18 +385,16 @@ pub(crate) fn complete_device(actor: &mut Actor, result: w::DeviceResult) -> Res
             &dispatch.operation.capability,
             &dispatch.operation.arguments_json,
         )?;
-    }
-    if dispatch.operation.capability == "desktop.input"
-        && let Some(frame) = result.frame.as_option()
-    {
-        actor.device_frames.insert(
-            result.generation,
-            CaptureReceipt {
-                run: dispatch.operation.run_id.clone(),
-                id: frame.id.clone(),
-                expires: Instant::now() + Duration::from_secs(60),
-            },
-        );
+        if dispatch.operation.capability == "desktop.input" {
+            actor.device_frames.insert(
+                result.generation,
+                CaptureReceipt {
+                    run: dispatch.operation.run_id.clone(),
+                    id: frame.id.clone(),
+                    expires: Instant::now() + Duration::from_secs(60),
+                },
+            );
+        }
     }
     if let Some(dispatch) = actor.device_ops.remove(&result.operation_id) {
         let _closed = dispatch.reply.send(result);
@@ -448,20 +446,13 @@ impl Host {
         crate::plugins::observe_tool(self, operation, &tool, None).await;
         let result = async {
             let operation = Operation {
-                companion: operation.companion.clone(),
-                run: operation.run.clone(),
                 brief: String::new(),
-                cancel: operation.cancel.clone(),
+                ..operation.clone()
             };
             let cancel = operation.cancel.clone();
             let result = self
                 .call(move |actor| {
-                    Box::pin(async move {
-                        if operation.cancel.is_cancelled() {
-                            return Err(denied("operation cancelled"));
-                        }
-                        dispatch(actor, &operation, &action, &authorization)
-                    })
+                    Box::pin(async move { dispatch(actor, &operation, &action, &authorization) })
                 })
                 .await?;
             let result = cancel

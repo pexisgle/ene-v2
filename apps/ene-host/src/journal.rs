@@ -9,7 +9,6 @@ use crate::error::conflict;
 use anyhow::{Result, bail, ensure};
 use ene_core::mind::{Message, Receipt, Record, Role, Summary};
 use sqlx::SqlitePool;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use tokio_util::sync::CancellationToken;
@@ -108,10 +107,11 @@ impl Journal {
         let mut history = Vec::new();
         while end > start {
             let first = start.max(end.saturating_sub(RECENT_PAGE));
-            for message in self.messages(first..end).await?.iter().rev() {
-                history.push(message.clone());
+            for message in self.messages(first..end).await?.into_iter().rev() {
+                let tokens = message.prompt_tokens();
+                history.push(message);
                 // Retain the first message past the cap so prompt fitting still detects truncation.
-                let Some(remaining) = budget.checked_sub(message.prompt_tokens()) else {
+                let Some(remaining) = budget.checked_sub(tokens) else {
                     history.reverse();
                     return Ok(history);
                 };
@@ -132,7 +132,7 @@ impl Journal {
             let page = self
                 .messages(position..(position + RECENT_PAGE).min(end + 1))
                 .await?;
-            for message in page.iter() {
+            for message in page {
                 if messages
                     .last()
                     .is_some_and(|previous| previous.turn_id != message.turn_id)
@@ -151,20 +151,20 @@ impl Journal {
                         return Ok(messages);
                     }
                 }
-                messages.push(message.clone());
+                messages.push(message);
                 position += 1;
             }
         }
         Ok(messages)
     }
 
-    pub(crate) async fn messages(&self, range: Range<usize>) -> Result<Cow<'_, [Message]>> {
+    pub(crate) async fn messages(&self, range: Range<usize>) -> Result<Vec<Message>> {
         ensure!(
             range.start <= range.end && range.end <= self.length,
             "invalid conversation page"
         );
         if range.is_empty() {
-            return Ok(Cow::Owned(Vec::new()));
+            return Ok(Vec::new());
         }
         let rows = sqlx::query_as::<_, (String, String, String, String, i64)>(
             "SELECT id,turn_id,role,text,time FROM conversation_messages
@@ -186,7 +186,7 @@ impl Journal {
                 time,
             });
         }
-        Ok(Cow::Owned(messages))
+        Ok(messages)
     }
 
     pub(crate) async fn receipt(&self, key: &str, fingerprint: &str) -> Result<Option<String>> {
@@ -258,11 +258,9 @@ impl Journal {
                 let through = i64::try_from(summary.through)?;
                 ensure!(through <= position, "invalid summary boundary");
                 ensure!(
-                    self.summary.is_none()
-                        || self
-                            .summary
-                            .as_ref()
-                            .is_some_and(|saved| summary.through > saved.through),
+                    self.summary
+                        .as_ref()
+                        .is_none_or(|saved| summary.through > saved.through),
                     "nonmonotonic summary"
                 );
                 sqlx::query(
@@ -389,7 +387,7 @@ mod tests {
             journal.append(entry(position, None)).await?;
         }
         assert_eq!(journal.len(), count);
-        // A page straddling the resident-window boundary keeps its order.
+        // A page keeps its order.
         let page = journal.messages(count - 10..count).await?;
         let expected: Vec<String> = (count - 10..count)
             .map(|position| format!("entry {position}"))
@@ -609,7 +607,7 @@ mod tests {
                 memories: vec![("memory-a".into(), 1)],
             })
             .await?;
-        let first = journal.messages(0..2).await?.to_vec();
+        let first = journal.messages(0..2).await?;
         assert_eq!(
             journal.injected_for(&first).await?,
             HashMap::from([("memory-a".to_owned(), 1)])
@@ -625,7 +623,7 @@ mod tests {
             HashMap::from([("memory-a".to_owned(), 2)]),
             "a corrected memory replaces the recorded revision"
         );
-        let second = journal.messages(1..2).await?.to_vec();
+        let second = journal.messages(1..2).await?;
         assert!(journal.injected_for(&second).await?.is_empty());
         Ok(())
     }

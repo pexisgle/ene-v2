@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use ene_core::policy::{Action, Effect, Target};
 use ene_rpc::Connection;
 use rig_core::{completion::ToolDefinition, message::ToolName};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::{sync::Mutex, time::Instant};
@@ -63,7 +63,7 @@ pub(crate) fn definition() -> Result<ToolDefinition> {
     ))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Search {
     query: String,
@@ -127,8 +127,7 @@ pub(crate) async fn invoke(
         host.call(move |actor| {
             Box::pin(async move {
                 authorization.verify(actor, &scope, &action)?;
-                if actor.connection(&admitted.id).await? != admitted || scope.cancel.is_cancelled()
-                {
+                if actor.connection(&admitted.id).await? != admitted {
                     return Err(conflict("search connection changed"));
                 }
                 Ok(())

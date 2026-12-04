@@ -16,6 +16,9 @@ pub(super) struct Grants {
 }
 
 pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
+    if capabilities.len() > 32 {
+        return Err(invalid("invalid capability declaration"));
+    }
     let mut names = HashSet::new();
     let mut aliases = HashSet::new();
     for capability in capabilities {

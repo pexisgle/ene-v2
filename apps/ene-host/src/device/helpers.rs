@@ -22,8 +22,7 @@ pub(super) fn effect(capability: &str, arguments: &serde_json::Map<String, Value
         "work.write" | "work.edit" => Effect::Write,
         "work.read" | "work.grep" | "work.find" | "work.ls" => Effect::Read,
         "work.bash" | "work.powershell" => Effect::Execute,
-        name if name.starts_with("eye.") => Effect::Read,
-        name if name.starts_with("body.") => Effect::Read,
+        name if name.starts_with("eye.") || name.starts_with("body.") => Effect::Read,
         _ => Effect::Execute,
     }
 }

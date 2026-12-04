@@ -1156,11 +1156,6 @@ async fn restart_replays_a_request_key_older_than_the_resident_history() -> Resu
     let (host, running) = start(root.path()).await?;
     host.call(move |actor| {
         Box::pin(async move {
-            let journal = actor.journal("ene").await?;
-            assert!(matches!(
-                journal.messages(0..1).await?,
-                std::borrow::Cow::Owned(_)
-            ));
             assert_eq!(actor.send(request.clone()).await?.id, receipt.id);
             let error = actor
                 .send(w::SendRequest {
