@@ -595,10 +595,13 @@ impl Window {
         }
         self.settings.voice.recording = recording;
         if let Some(capture) = self.capture.as_ref() {
-            capture.automatic.store(false, Ordering::Relaxed);
-            capture.diagnostic.store(recording, Ordering::Relaxed);
-            capture.held.store(recording, Ordering::Relaxed);
-            self.voice.muted = capture.muted.load(Ordering::Relaxed);
+            capture.signals.automatic.store(false, Ordering::Relaxed);
+            capture
+                .signals
+                .diagnostic
+                .store(recording, Ordering::Relaxed);
+            capture.signals.held.store(recording, Ordering::Relaxed);
+            self.voice.muted = capture.signals.muted.load(Ordering::Relaxed);
         }
         cx.notify();
     }
@@ -607,7 +610,7 @@ impl Window {
         let muted = !self.voice.muted;
         let _opened = voice::microphone(self);
         if let Some(capture) = self.capture.as_ref() {
-            capture.muted.store(muted, Ordering::Relaxed);
+            capture.signals.muted.store(muted, Ordering::Relaxed);
         }
         self.voice.muted = muted;
         cx.notify();

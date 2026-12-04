@@ -43,21 +43,16 @@ const IDLE: Duration = Duration::from_millis(2);
 pub(crate) struct Capture {
     stream: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
-    pub held: Signal,
-    pub automatic: Signal,
-    pub diagnostic: Signal,
-    pub muted: Signal,
-    cancelled: Signal,
+    pub signals: Signals,
     stopping: Signal,
-    events: mpsc::UnboundedSender<VoiceEvent>,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.held.store(false, Ordering::Relaxed);
-        self.automatic.store(false, Ordering::Relaxed);
-        self.diagnostic.store(false, Ordering::Relaxed);
-        self.cancelled.store(false, Ordering::Relaxed);
+        self.signals.held.store(false, Ordering::Relaxed);
+        self.signals.automatic.store(false, Ordering::Relaxed);
+        self.signals.diagnostic.store(false, Ordering::Relaxed);
+        self.signals.cancelled.store(false, Ordering::Relaxed);
         self.stopping.store(true, Ordering::Relaxed);
         // The callback owns the ring's producer, so the stream stops first and
         // the worker then drains what is left before it is joined.
@@ -67,7 +62,10 @@ impl Drop for Capture {
         {
             tracing::warn!("the microphone worker panicked");
         }
-        let _closed = self.events.send(VoiceEvent::State(Meter::default()));
+        let _closed = self
+            .signals
+            .events
+            .send(VoiceEvent::State(Meter::default()));
     }
 }
 
@@ -76,7 +74,6 @@ impl Capture {
         let device = cpal::default_host()
             .default_input_device()
             .context("no microphone")?;
-        let reporter = events.clone();
         let format = device.default_input_config()?;
         let config = format.config();
         let signals = Signals {
@@ -108,32 +105,27 @@ impl Capture {
             .name("ene-capture".into())
             .spawn(move || wire.run(consumer))?;
         stream.play()?;
-        let _closed = reporter.send(VoiceEvent::Ready);
+        let _closed = signals.events.send(VoiceEvent::Ready);
         Ok(Self {
             stream: Some(stream),
             worker: Some(worker),
-            held: signals.held,
-            automatic: signals.automatic,
-            diagnostic: signals.diagnostic,
-            muted: signals.muted,
-            cancelled: signals.cancelled,
+            signals,
             stopping,
-            events: reporter,
         })
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.held.store(false, Ordering::Relaxed);
+        self.signals.cancelled.store(true, Ordering::Relaxed);
+        self.signals.held.store(false, Ordering::Relaxed);
     }
 }
 
 #[derive(Clone)]
-struct Signals {
-    held: Signal,
-    automatic: Signal,
-    diagnostic: Signal,
-    muted: Signal,
+pub(crate) struct Signals {
+    pub held: Signal,
+    pub automatic: Signal,
+    pub diagnostic: Signal,
+    pub muted: Signal,
     cancelled: Signal,
     far: Amplitude,
     events: mpsc::UnboundedSender<VoiceEvent>,
@@ -263,22 +255,13 @@ impl Wire {
             Some(filter) => filter.push(&mono),
             None => Ok(mono),
         };
-        match wire {
-            Ok(samples) => {
-                if let Err(error) = self.gate.push(&samples, hold, auto, segments) {
-                    tracing::warn!(%error, "microphone conversion failed");
-                    segments.clear();
-                    self.gate.discard();
-                    self.reset();
-                    return 0;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "microphone conversion failed");
-                self.gate.discard();
-                self.reset();
-                return 0;
-            }
+        if let Err(error) = wire.and_then(|samples| self.gate.push(&samples, hold, auto, segments))
+        {
+            tracing::warn!(%error, "microphone conversion failed");
+            segments.clear();
+            self.gate.discard();
+            self.reset();
+            return 0;
         }
         meter(rms)
     }

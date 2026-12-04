@@ -140,7 +140,9 @@ impl Playback {
     fn ensure_stream(&mut self) -> Result<()> {
         if self.shared.failed.swap(false, Ordering::Relaxed) {
             tracing::warn!("reopening the audio output after a device error");
-            self.shutdown();
+            // The stream goes first so its callback releases the ring.
+            self.stream = None;
+            self.producer = None;
         }
         if self.stream.is_some() {
             return Ok(());
@@ -175,16 +177,6 @@ impl Playback {
         Ok(())
     }
 
-    /// Drops the stream so its callback releases the ring, and forgets the queue.
-    fn shutdown(&mut self) {
-        drop(self.stream.take());
-        drop(self.producer.take());
-        self.shared.flush.store(false, Ordering::Relaxed);
-        self.shared.ended.store(false, Ordering::Relaxed);
-        self.queued = 0;
-        self.starved = false;
-    }
-
     /// Lets go of an utterance whose audio has fully played, reporting whether
     /// it did so the caller can redraw.
     pub(crate) fn settle(&mut self) -> bool {
@@ -205,21 +197,17 @@ impl Playback {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.discard_queued();
+        // Asks the callback to drop what it has queued but not played yet.
+        self.shared.target.store(self.queued, Ordering::Relaxed);
+        self.shared.flush.store(true, Ordering::Release);
+        self.shared.ended.store(false, Ordering::Relaxed);
+        self.starved = false;
         self.frame.set_speaker("");
         if let Some(filter) = self.filter.as_mut() {
             filter.reset();
         }
         self.utterance.clear();
         self.companion.clear();
-    }
-
-    /// Asks the callback to drop what it has queued but not played yet.
-    fn discard_queued(&mut self) {
-        self.shared.target.store(self.queued, Ordering::Relaxed);
-        self.shared.flush.store(true, Ordering::Release);
-        self.shared.ended.store(false, Ordering::Relaxed);
-        self.starved = false;
     }
 
     pub(crate) fn amplitude(&self) -> Amplitude {

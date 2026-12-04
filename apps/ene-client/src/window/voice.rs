@@ -7,7 +7,7 @@ pub(super) fn auto_mic(window: &Window) -> bool {
     window
         .capture
         .as_ref()
-        .is_some_and(|capture| capture.automatic.load(Ordering::Relaxed))
+        .is_some_and(|capture| capture.signals.automatic.load(Ordering::Relaxed))
 }
 
 /// Whether the hold-to-talk pad is currently held down.
@@ -15,17 +15,14 @@ pub(super) fn holding_ptt(window: &Window) -> bool {
     window
         .capture
         .as_ref()
-        .is_some_and(|capture| capture.held.load(Ordering::Relaxed))
+        .is_some_and(|capture| capture.signals.held.load(Ordering::Relaxed))
 }
 
 pub(crate) fn toggle_auto_mic(window: &mut Window, cx: &mut Context<Window>) {
     if auto_mic(window) {
-        if let Some(capture) = &window.capture {
-            capture.automatic.store(false, Ordering::Relaxed);
-        }
         window.capture.take();
     } else if let Some(capture) = microphone(window) {
-        capture.automatic.store(true, Ordering::Relaxed);
+        capture.signals.automatic.store(true, Ordering::Relaxed);
     }
     cx.notify();
 }
@@ -94,7 +91,7 @@ pub(super) fn holding(window: &mut Window, value: bool, cx: &mut Context<Window>
         microphone(window);
     }
     if let Some(capture) = &window.capture {
-        capture.held.store(value, Ordering::Relaxed);
+        capture.signals.held.store(value, Ordering::Relaxed);
     }
     cx.notify();
 }
@@ -106,8 +103,8 @@ pub(crate) fn stop_voice_test(window: &mut Window) {
     }
     window.settings.voice.recording = false;
     if let Some(capture) = &window.capture {
-        capture.diagnostic.store(false, Ordering::Relaxed);
-        capture.held.store(false, Ordering::Relaxed);
+        capture.signals.diagnostic.store(false, Ordering::Relaxed);
+        capture.signals.held.store(false, Ordering::Relaxed);
     }
     window.playback.interrupt();
 }
