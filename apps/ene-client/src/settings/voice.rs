@@ -37,7 +37,6 @@ impl VoiceTest {
 
     pub(super) fn render(
         &self,
-        _settings: &Settings,
         voice: &VoiceDiagnostics,
         cx: &Context<Window>,
     ) -> impl IntoElement {
@@ -104,13 +103,6 @@ impl VoiceTest {
                     .h_flex()
                     .justify_end()
                     .gap(px(6.))
-                    .child(widgets::action_button(
-                        "voice-clear-transcript",
-                        "結果を消去",
-                        ButtonStyle::new(Tone::Ghost).icon(Icon::Trash),
-                        cx,
-                        |window, _, cx| window.clear_voice_history(cx),
-                    ))
                     .child(widgets::action_button(
                         "test-voice",
                         "テスト文を読み上げ",

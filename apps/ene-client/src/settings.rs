@@ -444,7 +444,7 @@ impl Settings {
                 companions::render(self, snapshot, studio.companion_id, cx).into_any_element()
             }
             Chapter::Connections => connections::render(self, snapshot, studio, cx),
-            Chapter::Voice => self.voice.render(self, voice, cx).into_any_element(),
+            Chapter::Voice => self.voice.render(voice, cx).into_any_element(),
             Chapter::Device => {
                 administration::device_chapter(self, snapshot, studio, cx).into_any_element()
             }
