@@ -272,7 +272,6 @@ impl Workspace {
             output_bytes: 0,
             remaining_bytes: GREP_BYTES,
             scanned_bytes: 0,
-            visited: 0,
             skipped: 0,
             truncated: false,
             entries: Vec::new(),
@@ -281,7 +280,11 @@ impl Workspace {
         walk.follow_links(false)
             .max_depth(Some(depth))
             .max_filesize(Some(FILE_LIMIT as u64));
-        for entry in walk.build().take(SCAN_LIMIT) {
+        for (visited, entry) in walk.build().enumerate() {
+            if visited == SCAN_LIMIT {
+                scanner.truncated = true;
+                break;
+            }
             let Ok(entry) = entry else {
                 // An unreadable directory is reported by the walker, never fatal.
                 scanner.skipped += 1;
@@ -533,7 +536,6 @@ struct Scanner<'a> {
     output_bytes: usize,
     remaining_bytes: usize,
     scanned_bytes: usize,
-    visited: usize,
     skipped: usize,
     truncated: bool,
 }
@@ -550,11 +552,6 @@ impl Scanner<'_> {
         let Ok(path) = entry.path().strip_prefix(self.root) else {
             return true;
         };
-        self.visited += 1;
-        if self.visited > SCAN_LIMIT {
-            self.truncated = true;
-            return false;
-        }
         if safe_path(path).is_err() {
             return true;
         }
@@ -1004,6 +1001,24 @@ mod tests {
         };
         let found = workspace.search(&root, Search::Find(&pattern))?;
         assert!(found.entries.iter().all(|e| !e.path.contains("secret")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_that_hits_the_scan_limit_reports_truncation() -> Result<()> {
+        let (directory, workspace) = workspace()?;
+        let browse = Browse {
+            path: PathBuf::from("."),
+            limit: max_results(),
+        };
+        let pattern = glob("no-match")?;
+        // The walker yields the root first, so this many files fill the limit.
+        for index in 1..SCAN_LIMIT {
+            std::fs::write(directory.path().join(format!("f{index}")), "")?;
+        }
+        assert!(!workspace.search(&browse, Search::Find(&pattern))?.truncated);
+        std::fs::write(directory.path().join("one-more"), "")?;
+        assert!(workspace.search(&browse, Search::Find(&pattern))?.truncated);
         Ok(())
     }
 
