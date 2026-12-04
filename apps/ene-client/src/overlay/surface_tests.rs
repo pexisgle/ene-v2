@@ -6,10 +6,10 @@
 use crate::overlay::{
     control::Control,
     core::{
-        avatar::{AvatarEvent, AvatarStatus, Command, Event, Request},
+        avatar::{AvatarEvent, AvatarStatus, CharacterConfig, Command, Event, Request},
         frame::AvatarFrameState,
     },
-    desktop::{Config, Output},
+    desktop::Output,
 };
 use anyhow::{Context, Result};
 use ene_vrm_wgpu::character::AvatarState;
@@ -23,11 +23,11 @@ use std::{
 #[test]
 fn draws_the_bundled_avatar_with_motion_expression_lipsync_and_transparency() -> Result<()> {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-    let mut scene = Scene::load(Config {
+    let mut scene = Scene::load(CharacterConfig {
         motion: Some(assets.join("vrma/idle-breath.vrma").display().to_string()),
         size_percent: 75.,
         position: Some([256., 480.]),
-        ..Config::for_model(assets.join("ENE.vrm").display().to_string())
+        ..CharacterConfig::for_model(assets.join("ENE.vrm").display().to_string())
     })?;
     let character = "test".to_owned();
     assert!(
@@ -125,7 +125,7 @@ fn outline_width_samples_the_animated_uv() -> Result<()> {
             }}}]
         }))?,
     )?;
-    let scene = Scene::load(Config::for_model(model.display().to_string()))?;
+    let scene = Scene::load(CharacterConfig::for_model(model.display().to_string()))?;
     let actor = &scene.control.characters[0];
     assert_eq!(actor.state, AvatarState::Ready);
     let placement = actor
@@ -145,7 +145,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn load(config: Config) -> Result<Self> {
+    fn load(config: CharacterConfig) -> Result<Self> {
         let (commands, inbox) = flume::unbounded();
         let (outbox, events) = flume::unbounded();
         let audio = Arc::new(AvatarFrameState::default());

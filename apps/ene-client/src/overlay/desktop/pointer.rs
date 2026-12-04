@@ -205,7 +205,7 @@ impl Drag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay::desktop::{Config, Rect};
+    use crate::overlay::{core::avatar::CharacterConfig, desktop::Rect};
 
     fn output(key: u64, x: f32, scale: f32) -> Output {
         Output {
@@ -242,9 +242,9 @@ mod tests {
         let mut actor = Character::new(
             1,
             "avatar".into(),
-            Config {
+            CharacterConfig {
                 position: Some([50., 50.]),
-                ..Config::default()
+                ..CharacterConfig::default()
             },
         );
         actor.state = AvatarState::Ready;
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn cancellation_discards_the_synthetic_release_and_file_drops_use_frontmost_actor() {
         let (mut pointer, outputs, mut regions, mut characters) = setup();
-        let mut other = Character::new(2, "front".into(), Config::default());
+        let mut other = Character::new(2, "front".into(), CharacterConfig::default());
         other.state = AvatarState::Ready;
         other.placement = characters[0].placement;
         characters.push(other);

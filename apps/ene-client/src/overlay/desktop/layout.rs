@@ -1,6 +1,6 @@
 //! Durable renderer placement, scoped to the Desktop client that owns it.
 
-use crate::overlay::core::avatar::{CharacterConfig as Config, PlacementChanges};
+use crate::overlay::core::avatar::{CharacterConfig, PlacementChanges};
 use ene_vrm_wgpu::character::valid_position;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,8 @@ struct Location {
     position: Option<[f32; 2]>,
 }
 
-impl From<&Config> for Location {
-    fn from(config: &Config) -> Self {
+impl From<&CharacterConfig> for Location {
+    fn from(config: &CharacterConfig) -> Self {
         Self {
             monitor: config.monitor.clone(),
             position: config.position,
@@ -114,7 +114,7 @@ impl Layout {
         })
     }
 
-    pub(crate) fn restore(&mut self, character: &str, config: &mut Config) {
+    pub(crate) fn restore(&mut self, character: &str, config: &mut CharacterConfig) {
         let binding = Location::from(&*config);
         if let Some(saved) = self.layouts.get(character)
             && saved.binding == binding
@@ -136,7 +136,12 @@ impl Layout {
     }
 
     /// An explicit binding change supersedes the saved local placement it changed.
-    pub(crate) fn rebind(&mut self, character: &str, update: PlacementChanges, applied: &Config) {
+    pub(crate) fn rebind(
+        &mut self,
+        character: &str,
+        update: PlacementChanges,
+        applied: &CharacterConfig,
+    ) {
         if let Some(saved) = self.layouts.get_mut(character) {
             let next = Saved {
                 binding: Location {
@@ -160,7 +165,7 @@ impl Layout {
         }
     }
 
-    pub(crate) fn moved(&mut self, character: &str, config: &Config) {
+    pub(crate) fn moved(&mut self, character: &str, config: &CharacterConfig) {
         if let Some(saved) = self.layouts.get_mut(character) {
             let location = Location::from(config);
             if saved.local != location {

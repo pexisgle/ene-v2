@@ -3,7 +3,7 @@
 mod layout;
 mod pointer;
 
-pub(crate) use crate::overlay::core::avatar::{CharacterConfig as Config, Output, Placement, Rect};
+pub(crate) use crate::overlay::core::avatar::{Output, Placement, Rect};
 pub(crate) use layout::Layout;
 pub(crate) use pointer::{Action, Input, Pointer};
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::overlay::{
-    core::avatar::{AvatarStatus, PlacementChanges},
-    desktop::{Config, Output, Placement},
+    core::avatar::{AvatarStatus, CharacterConfig, PlacementChanges},
+    desktop::{Output, Placement},
 };
 use std::{sync::Arc, time::Instant};
 
@@ -55,16 +55,16 @@ impl Harness {
 fn add() -> Command {
     Command::Add {
         character: "a".into(),
-        config: Config::for_model("a.vrm"),
+        config: CharacterConfig::for_model("a.vrm"),
     }
 }
 
 #[test]
 fn commands_are_ordered_and_invalid_changes_are_atomic() {
     let mut h = Harness::new();
-    let config = Config {
+    let config = CharacterConfig {
         playing: false,
-        ..Config::for_model("b.vrm")
+        ..CharacterConfig::for_model("b.vrm")
     };
     let replies = h.batch(vec![
         add(),
@@ -76,7 +76,7 @@ fn commands_are_ordered_and_invalid_changes_are_atomic() {
         Command::Update {
             placement: Default::default(),
             character: "a".into(),
-            config: Config::for_model("bad"),
+            config: CharacterConfig::for_model("bad"),
         },
     ]);
     assert!(matches!(
@@ -121,9 +121,9 @@ fn updating_size_keeps_the_last_renderer_placement() {
         },
         Command::Update {
             character: "a".into(),
-            config: Config {
+            config: CharacterConfig {
                 size_percent: 120.,
-                ..Config::for_model("a.vrm")
+                ..CharacterConfig::for_model("a.vrm")
             },
             placement: Default::default(),
         },
@@ -134,9 +134,9 @@ fn updating_size_keeps_the_last_renderer_placement() {
     for (position, expected) in [(Some([30., 40.]), [30., 40.]), (None, [50., 80.])] {
         h.batch(vec![Command::Update {
             character: "a".into(),
-            config: Config {
+            config: CharacterConfig {
                 position,
-                ..Config::for_model("a.vrm")
+                ..CharacterConfig::for_model("a.vrm")
             },
             placement: PlacementChanges {
                 position: true,
@@ -171,7 +171,7 @@ fn shared_audio_amplitude_updates_only_the_speaking_avatar() {
         add(),
         Command::Add {
             character: "b".into(),
-            config: Config::for_model("b.vrm"),
+            config: CharacterConfig::for_model("b.vrm"),
         },
     ]);
     assert_eq!(h.scene.characters[0].id, "a");

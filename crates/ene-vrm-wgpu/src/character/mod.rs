@@ -2,7 +2,7 @@ mod loader;
 mod motion;
 
 use crate::{
-    AvatarEvent, AvatarStatus, FrameOutput, Placement,
+    AvatarEvent, AvatarStatus, CharacterConfig, FrameOutput, Placement,
     asset::{Bounds, Clip, Face, Model, Transform},
     gpu::{GpuModel, Graphics},
     is_resting_motion,
@@ -16,7 +16,6 @@ use std::{
     sync::Arc,
 };
 
-pub use crate::CharacterConfig as Config;
 pub use loader::Loader;
 
 /// One animated character, driven by commands and polled for the frame it
@@ -28,7 +27,7 @@ pub use loader::Loader;
 pub struct Character {
     pub key: u64,
     pub id: String,
-    pub config: Config,
+    pub config: CharacterConfig,
     pub state: AvatarState,
     pub avatar: Option<Avatar>,
     pub placement: Option<Placement>,
@@ -111,7 +110,7 @@ impl AvatarState {
     }
 }
 
-pub fn validate_config(config: &Config) -> Result<()> {
+pub fn validate_config(config: &CharacterConfig) -> Result<()> {
     for path in std::iter::once(&config.model).chain(config.motion.iter()) {
         asset_path(path)?;
     }
@@ -150,7 +149,7 @@ fn has_extension(path: &str, extension: &str) -> bool {
 }
 
 impl Character {
-    pub fn new(key: u64, id: String, config: Config) -> Self {
+    pub fn new(key: u64, id: String, config: CharacterConfig) -> Self {
         Self {
             key,
             id,

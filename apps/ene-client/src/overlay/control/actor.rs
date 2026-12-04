@@ -1,10 +1,7 @@
 //! Applying ordered client commands to renderer state.
 
 use super::{Control, Reply};
-use crate::overlay::{
-    core::avatar::{Command, PlacementChanges},
-    desktop::Config,
-};
+use crate::overlay::core::avatar::{CharacterConfig, Command, PlacementChanges};
 use anyhow::{Context, Result, ensure};
 use ene_vrm_wgpu::character::{
     AvatarState, Character, valid_position, valid_size, validate_config,
@@ -29,7 +26,7 @@ impl Control {
             } => {
                 let index = self.index(&character)?;
                 let actor = &mut self.characters[index];
-                let config = Config {
+                let config = CharacterConfig {
                     motion,
                     looping,
                     ..actor.config.clone()
@@ -116,7 +113,7 @@ impl Control {
             .context("unknown character")
     }
 
-    fn add(&mut self, id: String, mut config: Config) -> Result<()> {
+    fn add(&mut self, id: String, mut config: CharacterConfig) -> Result<()> {
         validate_config(&config)?;
         ensure!(
             !id.is_empty() && id.len() <= 128 && self.index(&id).is_err(),
@@ -137,7 +134,7 @@ impl Control {
     fn update(
         &mut self,
         index: usize,
-        mut config: Config,
+        mut config: CharacterConfig,
         placement: PlacementChanges,
     ) -> Result<()> {
         let actor = &mut self.characters[index];
