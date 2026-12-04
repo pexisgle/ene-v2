@@ -1,9 +1,5 @@
 use crate::process::Child;
-use crate::{
-    error::invalid,
-    model::{Models, check_endpoint},
-    store,
-};
+use crate::{error::invalid, model::Models, store};
 use anyhow::{Result, ensure};
 use ene_rpc::{Connection, ProviderKind};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
@@ -270,7 +266,6 @@ impl Mcp {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         ensure!(connection.enabled, "MCP connection disabled");
-        validate_fields(&connection)?;
         let seconds = if npx::is_npx_command(&connection.command) {
             60
         } else {
@@ -306,7 +301,6 @@ impl Mcp {
                     Ok((service, Some(child)))
                 }
                 Some(ProviderKind::McpHttp) => {
-                    check_endpoint(&connection.endpoint)?;
                     let credential = models.credential(&connection).await?;
                     let mut default_headers = HeaderMap::new();
                     for (name, value) in &connection.headers {
