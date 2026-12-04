@@ -247,9 +247,6 @@ impl SearchCard {
         let connections = &settings.data.connections;
         let adapter = self.adapter(active(connections))?;
         let endpoint = self.inputs.endpoint.read(cx).value().trim().to_owned();
-        if endpoint.is_empty() {
-            return None;
-        }
         let mut connection = connections
             .iter()
             .find(|connection| {

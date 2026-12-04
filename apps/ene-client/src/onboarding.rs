@@ -209,15 +209,6 @@ impl Onboarding {
         )
     }
 
-    /// The dialogue model and companion name typed into step two.
-    fn pending_selection(&self, cx: &App) -> Option<(String, String)> {
-        let model = value(&self.model, cx);
-        if model.is_empty() {
-            return None;
-        }
-        Some((model, value(&self.name, cx)))
-    }
-
     pub(crate) fn render(
         &self,
         settings: &crate::settings::Settings,
@@ -577,9 +568,8 @@ impl Onboarding {
                     .enabled(!busy && !selected_model.is_empty()),
                 theme,
                 deferred(cx, move |pod, _, cx| {
-                    let Some((model, name)) = pod.onboarding.pending_selection(cx) else {
-                        return;
-                    };
+                    let model = value(&pod.onboarding.model, cx);
+                    let name = value(&pod.onboarding.name, cx);
                     let mut companion = companion.clone();
                     if !name.is_empty() {
                         companion.name = name;

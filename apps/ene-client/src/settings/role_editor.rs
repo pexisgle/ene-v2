@@ -300,12 +300,7 @@ fn connection_tools(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
                 .icon(Icon::RefreshCw)
                 .enabled(enabled),
             cx,
-            move |window, _, cx| {
-                if id.is_empty() {
-                    return;
-                }
-                window.apply_settings(Action::Models(id.clone(), role), cx);
-            },
+            move |window, _, cx| window.apply_settings(Action::Models(id.clone(), role), cx),
         ))
         .into_any_element()
 }

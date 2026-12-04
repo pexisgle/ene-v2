@@ -90,12 +90,7 @@ fn hardware_card(
                 .icon(Icon::Check)
                 .enabled(!target.is_empty()),
             cx,
-            move |window, _, cx| {
-                if target.is_empty() {
-                    return;
-                }
-                window.apply_settings(Action::Activate(target.clone()), cx);
-            },
+            move |window, _, cx| window.apply_settings(Action::Activate(target.clone()), cx),
         )
     };
     let mut card = widgets::card(theme)
