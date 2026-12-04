@@ -51,12 +51,6 @@ pub(crate) struct Theme {
     pub shadow_tint: Hsla,
 }
 
-impl Default for Theme {
-    fn default() -> Self {
-        Self::strawberry_milk()
-    }
-}
-
 impl Theme {
     /// The Strawberry Milk palette.
     ///

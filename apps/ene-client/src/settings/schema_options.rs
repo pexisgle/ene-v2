@@ -4,12 +4,9 @@
 //! the host denies unknown keys, so the studio edits the two values directly and
 //! only falls back to raw JSON when the user asks for it.
 
+use super::provider_form::{SCHEMA_LOCATION, SCHEMA_PROJECT};
 use super::*;
 
-/// Field index of the `project_id` input, appended after the provider fields.
-pub(super) const PROJECT: usize = provider_form::SCHEMA_PROJECT;
-/// Field index of the `location` input.
-pub(super) const LOCATION: usize = provider_form::SCHEMA_LOCATION;
 pub(super) use ene_core::agent_platform::Options;
 
 /// Whether an adapter names the Google Agent Platform.
@@ -59,12 +56,12 @@ pub(super) fn render(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
                     cx.notify();
                     return;
                 };
-                settings.set_field_value(PROJECT, options.project_id, gpui, cx);
-                settings.set_field_value(LOCATION, options.location, gpui, cx);
+                settings.set_field_value(SCHEMA_PROJECT, options.project_id, gpui, cx);
+                settings.set_field_value(SCHEMA_LOCATION, options.location, gpui, cx);
             } else {
                 let json = compose(
-                    &settings.fields[PROJECT].1.text(cx),
-                    &settings.fields[LOCATION].1.text(cx),
+                    &settings.fields[SCHEMA_PROJECT].1.text(cx),
+                    &settings.fields[SCHEMA_LOCATION].1.text(cx),
                 );
                 settings.set_field_value(raw, json, gpui, cx);
             }
@@ -86,8 +83,8 @@ pub(super) fn render(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
         )
         .when(!raw, |block| {
             block
-                .child(forms::plain_field(settings, PROJECT))
-                .child(forms::plain_field(settings, LOCATION))
+                .child(forms::plain_field(settings, SCHEMA_PROJECT))
+                .child(forms::plain_field(settings, SCHEMA_LOCATION))
         })
         .when(raw, |block| {
             block.child(forms::plain_field(settings, provider_form::OPTIONS_JSON))

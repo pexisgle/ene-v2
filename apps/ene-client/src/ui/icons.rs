@@ -25,7 +25,6 @@ gpui::assets::icon_assets!(
         Trash,
         Upload,
         Volume2,
-        VolumeX,
     ]
 );
 

@@ -406,19 +406,15 @@ impl Settings {
             .collect()
     }
 
-    /// Models offered by a connection, or its speakers when it is a voice one.
+    /// The ids a connection listed for the role being edited.
     pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
-        self.model_ids(connection, self.role)
-            .iter()
+        self.models
+            .get(&(connection.to_owned(), self.role as i32))
+            .into_iter()
+            .flatten()
             .cloned()
             .map(Choice::plain)
             .collect()
-    }
-
-    pub(crate) fn model_ids(&self, connection: &str, role: Role) -> &[String] {
-        self.models
-            .get(&(connection.to_owned(), role as i32))
-            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn render(
