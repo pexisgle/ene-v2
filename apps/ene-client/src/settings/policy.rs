@@ -56,14 +56,12 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
                 }),
         )
         .child(add_rule_button(add_open, cx))
-        .child(
-            widgets::card(theme).when(settings.creating(Form::Policy), |this| {
-                this.child(widgets::expansion_fence(
-                    theme,
-                    forms::form_body(settings, Form::Policy, cx),
-                ))
-            }),
-        )
+        .when(settings.creating(Form::Policy), |this| {
+            this.child(widgets::card(theme).child(widgets::expansion_fence(
+                theme,
+                forms::form_body(settings, Form::Policy, cx),
+            )))
+        })
         .into_any_element()
 }
 

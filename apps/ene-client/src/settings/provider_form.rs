@@ -127,10 +127,9 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .w_full()
         .v_flex()
         .gap(px(12.))
-        .when(
-            !is_mcp(Some(kind)) && kind != w::ProviderKind::Search,
-            |body| body.child(preset_picker(settings, &theme, cx)),
-        )
+        .when(kind == w::ProviderKind::Plugin, |body| {
+            body.child(preset_picker(settings, &theme, cx))
+        })
         .child(forms::plain_field(settings, NAME))
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
