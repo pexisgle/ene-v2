@@ -1,8 +1,8 @@
 {
-  "contract_version": 10,
+  "contract_version": 11,
   "id": "raw-stt",
   "name": "ローカル Raw STT",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "entrypoints": [
     {
       "id": "models",

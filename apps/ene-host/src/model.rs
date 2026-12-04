@@ -424,9 +424,6 @@ impl Model {
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
         // A Wasm-routed provider always lists through its package.
         if let Some(plugin) = self.list_override.as_deref() {
-            if plugin.extension == ene_plugin::Extension::Tts {
-                return plugin.voices().await;
-            }
             return plugin.models().await;
         }
         if let Adapter::Google(google) = &self.adapter {

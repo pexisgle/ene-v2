@@ -32,6 +32,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// The most choices one list may return.
+const MAX_LISTED_MODELS: usize = 32_768;
+
 #[derive(Clone)]
 pub(crate) struct PluginProvider {
     llm: Arc<tokio::sync::OnceCell<ene_plugin::LlmCapabilities>>,
@@ -198,61 +201,27 @@ impl PluginProvider {
         Ok((instance, services))
     }
 
-    pub(crate) async fn voices(&self) -> Result<Vec<String>> {
+    /// Lists the choices of this provider's operation: models, or voices for
+    /// speech synthesis.
+    pub(crate) async fn models(&self) -> Result<Vec<String>> {
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
         let (reply, _, _) = self
             .invoke(
-                Operation::ListVoices {
-                    endpoint: self.endpoint().to_owned(),
-                    options: self.options.clone(),
-                },
-                &cancel,
-            )
-            .await?;
-        let voices: Vec<ene_plugin::Model> = serde_json::from_value(reply)?;
-        ensure!(voices.len() <= 32_768, "plugin returned too many voices");
-        Ok(voices.into_iter().map(|voice| voice.id).collect())
-    }
-
-    pub(crate) async fn models(&self) -> Result<Vec<String>> {
-        let cancel = CancellationToken::new();
-        let _cancel = cancel.clone().drop_guard();
-        if matches!(
-            self.extension,
-            ene_plugin::Extension::Embedding | ene_plugin::Extension::Stt
-        ) {
-            let (reply, _, _) = self
-                .invoke(
-                    Operation::ListProviderModels {
-                        extension: self.extension,
-                        endpoint: self.endpoint().into(),
-                        options: self.options.clone(),
-                    },
-                    &cancel,
-                )
-                .await?;
-            let models: Vec<ene_plugin::Model> = serde_json::from_value(reply)?;
-            ensure!(models.len() <= 32_768, "plugin returned too many models");
-            return Ok(models.into_iter().map(|model| model.id).collect());
-        }
-        let (_, events, _) = self
-            .invoke(
                 Operation::ListModels {
+                    extension: self.extension,
                     endpoint: self.endpoint().to_owned(),
                     options: self.options.clone(),
                 },
                 &cancel,
             )
             .await?;
-        Ok(events
-            .into_iter()
-            .flat_map(|event| match event {
-                Event::Models { models } => models,
-                _ => Vec::new(),
-            })
-            .map(|model| model.id)
-            .collect())
+        let models: Vec<ene_plugin::Model> = serde_json::from_value(reply)?;
+        ensure!(
+            models.len() <= MAX_LISTED_MODELS,
+            "plugin returned too many models"
+        );
+        Ok(models.into_iter().map(|model| model.id).collect())
     }
 
     /// Applies the host's routing to a request the plugin opened itself.

@@ -58,7 +58,7 @@ pub enum AuthProfile {
     },
 }
 
-/// A model a provider offers.
+/// A model or voice a provider offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {

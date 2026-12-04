@@ -555,6 +555,11 @@ impl Instance {
         let extension = operation.extension();
         let accepted = match &operation {
             Operation::Generate { .. } => self.llm.is_some_and(|c| c.generate),
+            // Only model operations have choices to list.
+            Operation::ListModels { extension, .. } => matches!(
+                extension,
+                Extension::Llm | Extension::Embedding | Extension::Stt | Extension::Tts
+            ),
             _ => true,
         };
         if !accepted || !entry.provides.contains(&extension) {

@@ -33,8 +33,6 @@ enum Expected {
     Any,
     /// Normalized generation events terminated by Finish.
     Generation,
-    /// Exactly one model list.
-    Models,
     /// Audio chunks terminated by `done`, or one result carrying an audio
     /// handle instead of streaming.
     Audio,
@@ -69,7 +67,6 @@ impl Events {
             extension: operation.extension(),
             expected: match operation {
                 Operation::Generate { .. } => Expected::Generation,
-                Operation::ListModels { .. } => Expected::Models,
                 Operation::Synthesize { .. } => Expected::Audio,
                 Operation::Transcribe { .. } => Expected::Transcription,
                 Operation::Harness { .. } => Expected::Harness,
@@ -104,12 +101,6 @@ impl Events {
                 } else {
                     Progress::Streaming
                 }
-            }
-            (Expected::Models, Event::Models { models }) => {
-                if models.len() > 32_768 {
-                    bail!(ContractError);
-                }
-                Progress::Finished
             }
             (
                 Expected::Audio,
@@ -182,7 +173,7 @@ impl Events {
     pub fn finish(&self) -> Result<()> {
         let complete = match self.expected {
             Expected::Any => true,
-            Expected::Models | Expected::Generation => self.progress == Progress::Finished,
+            Expected::Generation => self.progress == Progress::Finished,
             Expected::Audio | Expected::Transcription => {
                 self.needs_result() || self.progress == Progress::Finished
             }
@@ -203,8 +194,32 @@ mod tests {
 
     fn models() -> Operation {
         Operation::ListModels {
+            extension: Extension::Llm,
             endpoint: String::new(),
             options: serde_json::json!({}),
+        }
+    }
+
+    fn generation() -> Operation {
+        Operation::Generate {
+            request: GenerationRequest {
+                endpoint: String::new(),
+                options: serde_json::json!({}),
+                model: "m".into(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                max_tokens: None,
+            },
+        }
+    }
+
+    fn finish() -> Event {
+        Event::Generation {
+            event: GenerationEvent::Finish {
+                reason: GenerationStop::Stop,
+                usage: GenerationUsage::default(),
+                context: None,
+            },
         }
     }
 
@@ -223,22 +238,34 @@ mod tests {
 
     #[test]
     fn operation_specific_results_require_the_correct_terminal_event() {
-        let mut events = Events::new(&models());
+        let mut events = Events::new(&generation());
         assert!(events.finish().is_err());
         assert!(
             events
-                .accept(&Event::Generation {
-                    event: GenerationEvent::Finish {
-                        reason: GenerationStop::Stop,
-                        usage: GenerationUsage::default(),
-                        context: None,
-                    },
+                .accept(&Event::Transcription {
+                    text: String::new(),
+                    is_final: true,
                 })
                 .is_err()
         );
-        events.accept(&Event::Models { models: vec![] }).unwrap();
+        events
+            .accept(&Event::Generation {
+                event: GenerationEvent::Text { text: "hi".into() },
+            })
+            .unwrap();
+        assert!(events.finish().is_err());
+        events.accept(&finish()).unwrap();
         events.finish().unwrap();
-        assert!(events.accept(&Event::Models { models: vec![] }).is_err());
+        assert!(events.accept(&finish()).is_err());
+    }
+
+    /// A list answers with its value alone, so any event it streams is refused.
+    #[test]
+    fn a_model_list_streams_no_events() {
+        let mut list = Events::new(&models());
+        assert!(list.needs_result());
+        list.finish().unwrap();
+        assert!(list.accept(&finish()).is_err());
     }
 
     #[test]
@@ -430,7 +457,5 @@ mod tests {
             })
             .is_err()
         );
-        assert!(list.accept(&Event::Models { models: vec![] }).is_ok());
-        assert!(list.accept(&Event::Models { models: vec![] }).is_err());
     }
 }

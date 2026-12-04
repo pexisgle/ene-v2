@@ -12,28 +12,16 @@ use serde_json::Value;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    /// Return the models this provider serves.
+    /// Return the choices one model operation offers: chat models for `llm`,
+    /// embedding or transcription models for `embedding` and `stt`, and voices
+    /// for `tts`. The guest answers with a JSON array of [`Model`](crate::Model)
+    /// as the invocation's value and emits no events.
     ListModels {
+        /// The model operation being listed.
+        extension: Extension,
         /// Provider endpoint from the connection; the host overwrites it.
         endpoint: String,
         /// Adapter options from the connection; the host overwrites them.
-        options: Value,
-    },
-    /// Return model identifiers for an embedding or transcription operation.
-    ListProviderModels {
-        /// The model operation selected in settings.
-        extension: Extension,
-        /// The approved base URL for the operation.
-        endpoint: String,
-        /// Nonsecret operation settings.
-        options: Value,
-    },
-    /// Return selectable voice/style identifiers for a synthesis provider.
-    /// The response is a JSON array of model identifiers and display names.
-    ListVoices {
-        /// Base URL selected by the host.
-        endpoint: String,
-        /// Settings for this connection.
         options: Value,
     },
     /// Run a turn using the normalized generation contract.
@@ -95,10 +83,10 @@ impl Operation {
     /// The extension this operation serves.
     pub fn extension(&self) -> Extension {
         match self {
-            Self::ListModels { .. } | Self::Generate { .. } => Extension::Llm,
-            Self::ListProviderModels { extension, .. } => *extension,
+            Self::ListModels { extension, .. } => *extension,
+            Self::Generate { .. } => Extension::Llm,
             Self::Embed { .. } => Extension::Embedding,
-            Self::ListVoices { .. } | Self::Synthesize { .. } => Extension::Tts,
+            Self::Synthesize { .. } => Extension::Tts,
             Self::Transcribe { .. } => Extension::Stt,
             Self::Character { .. } => Extension::Character,
             Self::Observe { .. } => Extension::Perception,
@@ -120,11 +108,6 @@ impl Operation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
-    /// The models this provider serves.
-    Models {
-        /// The model list.
-        models: Vec<crate::provider::Model>,
-    },
     /// Normalized output from a generation operation.
     Generation {
         /// Text, tool arguments or the final status.
@@ -167,7 +150,7 @@ impl Event {
     /// The extension this event comes from.
     pub fn extension(&self) -> Extension {
         match self {
-            Self::Models { .. } | Self::Generation { .. } => Extension::Llm,
+            Self::Generation { .. } => Extension::Llm,
             Self::Character { .. } => Extension::Character,
             Self::Harness { .. } => Extension::Harness,
             Self::Audio { .. } => Extension::Tts,

@@ -1,8 +1,8 @@
 {
-  "contract_version": 10,
+  "contract_version": 11,
   "id": "reference",
   "name": "ene reference extensions",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "entrypoints": [
     {
       "id": "behavior",

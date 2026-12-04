@@ -494,6 +494,8 @@ async fn a_finished_call_leaves_the_guest_reusable() {
     }
 }
 
+/// A list for an extension the entrypoint lacks is refused, and so is a list
+/// for an extension that has no models even when the entrypoint provides it.
 #[tokio::test]
 async fn an_operation_outside_the_entrypoints_extensions_is_refused() {
     let _guard = GLOBAL_TEST_LOCK.read().await;
@@ -502,20 +504,23 @@ async fn an_operation_outside_the_entrypoints_extensions_is_refused() {
     let mut instance = Instance::load(package, "main".into(), &cancel)
         .await
         .unwrap();
-    let (tx, _rx) = mpsc::channel(1);
-    let error = instance
-        .invoke(
-            Operation::ListModels {
-                endpoint: String::new(),
-                options: json!({}),
-            },
-            Arc::new(DenyServices),
-            tx,
-            &cancel,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "unsupported_capability");
+    for extension in [Extension::Llm, Extension::Character] {
+        let (tx, _rx) = mpsc::channel(1);
+        let error = instance
+            .invoke(
+                Operation::ListModels {
+                    extension,
+                    endpoint: String::new(),
+                    options: json!({}),
+                },
+                Arc::new(DenyServices),
+                tx,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unsupported_capability");
+    }
 }
 
 #[tokio::test]

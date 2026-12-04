@@ -37,7 +37,7 @@ mod guest {
         next_page: Option<u32>,
     }
 
-    fn list(endpoint: &str) -> Result<(), Failure> {
+    fn list(endpoint: &str) -> Result<Vec<Model>, Failure> {
         let base = endpoint.trim_end_matches('/');
         let mut models = Vec::new();
         let mut page = 1;
@@ -49,7 +49,7 @@ mod guest {
             }
             models.extend(response.models);
             match response.next_page {
-                None => return emit(Event::Models { models }),
+                None => return Ok(models),
                 Some(next) if next > page => page = next,
                 Some(_) => return Err(Failure::new("invalid_next_page")),
             }
@@ -120,11 +120,15 @@ mod guest {
     ene_plugin::export! {
         pub fn ene_invoke(operation: Operation) -> Result<Value, Failure> {
             match operation {
-                Operation::ListModels { endpoint, .. } => list(&endpoint)?,
-                Operation::Generate { request } => generate(&request)?,
-                _ => return Err(Failure::new("unsupported_operation")),
+                Operation::ListModels { extension: Extension::Llm, endpoint, .. } => {
+                    Ok(serde_json::to_value(list(&endpoint)?)?)
+                }
+                Operation::Generate { request } => {
+                    generate(&request)?;
+                    Ok(Value::Null)
+                }
+                _ => Err(Failure::new("unsupported_operation")),
             }
-            Ok(Value::Null)
         }
     }
 }
