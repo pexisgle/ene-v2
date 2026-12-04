@@ -33,12 +33,8 @@ pub(super) async fn request(
             let clients = live.clients.clone();
             let updates = live.state.updates.clone();
             let remote = network.remote_config.clone();
-            let setup = matches!(
-                action,
-                Action::SetupProvider(..) | Action::SetupModel(..) | Action::SetupVoice { .. }
-            );
             live.workers.spawn(async move {
-                forward(clients, updates, action, &remote, setup).await;
+                forward(clients, updates, action, &remote).await;
             });
             Ok(())
         }
@@ -46,13 +42,11 @@ pub(super) async fn request(
 }
 
 /// Runs one host round-trip off the connection loop and reports the outcome.
-async fn forward(
-    clients: Clients,
-    updates: mpsc::Sender<Update>,
-    action: Action,
-    config: &Path,
-    setup: bool,
-) {
+async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action, config: &Path) {
+    let setup = matches!(
+        action,
+        Action::SetupProvider(..) | Action::SetupModel(..) | Action::SetupVoice { .. }
+    );
     let saving_connection = matches!(
         &action,
         Action::PutConnection(_) | Action::SetupProvider(..) | Action::SetupSearch { .. }

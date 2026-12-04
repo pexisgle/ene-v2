@@ -164,7 +164,7 @@ async fn call_setup(
     }
 }
 
-async fn fetch_models(
+pub(super) async fn fetch_models(
     clients: &Clients,
     updates: &mpsc::Sender<Update>,
     id: String,

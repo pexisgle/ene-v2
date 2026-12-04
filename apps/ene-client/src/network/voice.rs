@@ -427,7 +427,7 @@ pub(super) async fn audio_worker(
         let yes = *enabled.borrow_and_update();
         if yes {
             let stream = async {
-                let mut stream = clients.voice.output(subscription(&device, 0)).await?;
+                let mut stream = clients.voice.output(subscription(&device)).await?;
                 while let Some(message) = stream.message::<w::AudioOutput>().await? {
                     if updates
                         .send(Update::Audio(message.to_owned_message()))

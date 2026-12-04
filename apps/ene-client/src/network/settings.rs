@@ -3,6 +3,7 @@
 //! The dispatcher in `actions` routes every settings action here; each one is
 //! one host round-trip plus the update it reports back.
 
+use super::actions::fetch_models;
 use super::*;
 
 /// Re-reads the settings the studio renders from the host.
@@ -99,34 +100,25 @@ pub(super) async fn setup_provider(
         return Err(error.into());
     }
     reload(clients, updates).await?;
-    let models = match clients
-        .settings
-        .models(w::ModelListRequest {
-            role: w::model_selection::Role::Dialogue.into(),
-            id: saved.id.clone(),
-            ..Default::default()
-        })
-        .await
+    if let Err(error) = fetch_models(
+        clients,
+        updates,
+        saved.id,
+        w::model_selection::Role::Dialogue,
+    )
+    .await
+        && error
+            .downcast_ref::<connectrpc::ConnectError>()
+            .is_some_and(|error| {
+                matches!(
+                    error.code,
+                    connectrpc::ErrorCode::Unauthenticated
+                        | connectrpc::ErrorCode::ResourceExhausted
+                )
+            })
     {
-        Ok(models) => models.into_owned(),
-        Err(error)
-            if matches!(
-                error.code,
-                connectrpc::ErrorCode::Unauthenticated | connectrpc::ErrorCode::ResourceExhausted
-            ) =>
-        {
-            return Err(error.into());
-        }
-        Err(_) => return Ok(()),
-    };
-    updates
-        .send(Update::Models {
-            connection: saved.id,
-            role: w::model_selection::Role::Dialogue,
-            revision: models.connection_revision,
-            ids: models.ids,
-        })
-        .await?;
+        return Err(error);
+    }
     Ok(())
 }
 

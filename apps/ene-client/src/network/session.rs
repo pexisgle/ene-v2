@@ -53,7 +53,7 @@ impl Network {
         let mut operations = live
             .clients
             .device
-            .operations(subscription(&live.device, 0))
+            .operations(subscription(&live.device))
             .await?;
         live.sync_avatar(snapshot);
         live.state.updates.send(Update::Connection(true)).await?;
@@ -464,11 +464,10 @@ pub(crate) fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// The audio subscription this device opens for one activation generation.
-pub(super) fn subscription(device_id: &str, generation: u64) -> w::AudioSubscription {
+/// The subscription this device opens for every activation.
+pub(super) fn subscription(device_id: &str) -> w::AudioSubscription {
     w::AudioSubscription {
         device_id: device_id.into(),
-        generation,
         ..Default::default()
     }
 }
