@@ -166,6 +166,8 @@ impl Network {
                 touches: self.perception.subscribe(),
                 plugins,
                 watch: self.watch.clone(),
+                #[cfg(target_os = "linux")]
+                screen_lock: self.screen_lock.clone(),
             },
             scope.clone(),
         ));

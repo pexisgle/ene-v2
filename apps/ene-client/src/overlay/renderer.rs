@@ -413,28 +413,51 @@ fn update_models(
     });
 }
 
+/// Hides the avatar while the shared lock watcher reports a locked desktop.
 #[cfg(target_os = "linux")]
-pub(crate) async fn watch_lock(
+pub(crate) async fn follow_lock(
     frame: Arc<crate::overlay::core::frame::AvatarFrameState>,
+    mut lock: crate::screen_lock::LockState,
     stop: CancellationToken,
 ) {
-    let lock = tokio::select! {
-        () = stop.cancelled() => return,
-        lock = tokio::time::timeout(Duration::from_secs(2), ene_platform_os::screen_lock::ScreenLock::open()) => match lock {
-            Ok(Some(lock)) => lock,
-            _ => return,
-        }
-    };
-    let mut polls = tokio::time::interval(Duration::from_millis(500));
-    polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            _ = polls.tick() => {
-                if let Ok(Some(locked)) = tokio::time::timeout(Duration::from_millis(400), lock.active()).await {
+            changed = lock.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                // An unknown state keeps the last answer.
+                if let Some(locked) = *lock.borrow_and_update() {
                     frame.set_locked(locked);
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_overlay_follows_the_shared_lock_state_and_keeps_it_when_unknown() -> Result<()> {
+        let frame = Arc::new(crate::overlay::core::frame::AvatarFrameState::default());
+        let (state, lock) = watch::channel(None);
+        let stop = CancellationToken::new();
+        let follower = tokio::spawn(follow_lock(frame.clone(), lock, stop.clone()));
+        let settle = || tokio::time::sleep(Duration::from_millis(20));
+        state.send_replace(Some(true));
+        settle().await;
+        assert!(frame.locked());
+        state.send_replace(None);
+        settle().await;
+        assert!(frame.locked());
+        state.send_replace(Some(false));
+        settle().await;
+        assert!(!frame.locked());
+        stop.cancel();
+        follower.await?;
+        Ok(())
     }
 }

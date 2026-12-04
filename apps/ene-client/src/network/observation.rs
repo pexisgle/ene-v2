@@ -12,9 +12,6 @@ const SAMPLE: Duration = Duration::from_secs(5);
 const SCREEN_SAMPLE: Duration = Duration::from_secs(20);
 /// Idle past this many seconds counts as away from the machine.
 const IDLE_THRESHOLD: u64 = 120;
-/// How long a lock probe may take before the screen counts as unreadable.
-#[cfg(target_os = "linux")]
-const LOCK_PROBE: Duration = Duration::from_secs(2);
 /// Interactions of one companion closer together than this are one report.
 const TOUCH_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -188,6 +185,9 @@ pub(super) struct Sources {
     pub(super) touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
     pub(super) plugins: watch::Receiver<Arc<[crate::plugins::ClientPlugin]>>,
     pub(super) watch: WatchState,
+    /// The desktop lock state the client's one lock watcher publishes.
+    #[cfg(target_os = "linux")]
+    pub(super) screen_lock: crate::screen_lock::LockState,
 }
 
 impl Sources {
@@ -202,6 +202,19 @@ impl Sources {
             .filter(|active| active.device_id == device)
             .map(|active| active.generation)
             .collect()
+    }
+
+    /// Whether the desktop is showing this session rather than a lock surface.
+    ///
+    /// A Wayland lock surface can leave the last toplevel marked as active, so
+    /// a portal session is asked about the lock before the observer is trusted,
+    /// and an unknown lock state counts as locked.
+    fn unlocked(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if crate::computer::portal_session() {
+            return shows_session(*self.screen_lock.borrow());
+        }
+        true
     }
 
     /// Whether the toggle or the activation list moved while a sample was out.
@@ -226,44 +239,24 @@ impl Sources {
     }
 }
 
+/// Whether a lock state read on a portal session lets the observer be
+/// trusted: only a lock service that answered "unlocked" does.
+#[cfg(target_os = "linux")]
+fn shows_session(locked: Option<bool>) -> bool {
+    locked == Some(false)
+}
+
 /// The screen handles one session keeps open.
 ///
 /// The sample and the interaction path both read the foreground window through
-/// this value, so a compositor lock is watched once instead of once per check.
+/// this value.
 #[derive(Default)]
 struct Screen {
     #[cfg(target_os = "linux")]
     observer: Option<ene_platform_os::observe_linux::Observer>,
-    #[cfg(target_os = "linux")]
-    lock: Option<ene_platform_os::screen_lock::ScreenLock>,
 }
 
 impl Screen {
-    /// Whether the desktop is showing this session rather than a lock surface.
-    ///
-    /// A Wayland lock surface can leave the last toplevel marked as active, so
-    /// a portal session is asked about the lock before the observer is trusted.
-    async fn unlocked(&mut self) -> bool {
-        #[cfg(target_os = "linux")]
-        if crate::computer::portal_session() {
-            return tokio::time::timeout(LOCK_PROBE, async {
-                if self.lock.is_none() {
-                    self.lock = ene_platform_os::screen_lock::ScreenLock::open().await;
-                }
-                if let Some(lock) = &self.lock {
-                    match lock.active().await {
-                        Some(locked) => return !locked,
-                        None => self.lock = None,
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
-        }
-        true
-    }
-
     /// Reads the foreground window through the channel this platform allows.
     fn observation(&mut self, unlocked: bool) -> ene_platform_os::Observation {
         if !unlocked {
@@ -384,7 +377,7 @@ pub(super) async fn observe_enabled(
                 progress.forget();
             }
             report = sources.touches.recv() => {
-                if let Ok(touch) = report && !sources.stale() && screen.unlocked().await {
+                if let Ok(touch) = report && !sources.stale() && sources.unlocked() {
                     report_touch(&clients, &device, &sources, touch, &mut last_touch).await;
                 }
             }
@@ -412,7 +405,7 @@ async fn sample_once(
     }
     // One screen read per round: the lock state, the window and the optional
     // frame all come from the same unlocked moment.
-    let unlocked = screen.unlocked().await;
+    let unlocked = sources.unlocked();
     let observation = screen.observation(unlocked);
     let ene_platform_os::ObservedWindow::Window(window) = observation.window else {
         // A locked or unreadable desktop stops the periodic reports; the host
@@ -524,9 +517,6 @@ async fn report_touch(
     touch: crate::overlay::renderer::AvatarTouch,
     last: &mut HashMap<String, tokio::time::Instant>,
 ) {
-    if sources.stale() {
-        return;
-    }
     let generation = sources
         .active
         .borrow()
@@ -582,6 +572,14 @@ mod tests {
         }))
         .expect("a parsed watch rule")
         .expect("an enabled rule")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_an_answered_unlock_shows_the_session() {
+        assert!(shows_session(Some(false)));
+        assert!(!shows_session(Some(true)));
+        assert!(!shows_session(None));
     }
 
     #[test]
@@ -753,6 +751,8 @@ mod tests {
             touches,
             plugins,
             watch: Default::default(),
+            #[cfg(target_os = "linux")]
+            screen_lock: watch::channel(None).1,
         };
         let touch = AvatarTouch {
             character: "ene".into(),

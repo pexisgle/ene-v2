@@ -9,6 +9,8 @@ mod network;
 mod onboarding;
 mod overlay;
 mod plugins;
+#[cfg(target_os = "linux")]
+mod screen_lock;
 mod settings;
 mod sound;
 mod ui;
@@ -259,10 +261,8 @@ fn launch_renderer(
     .ok()
 }
 
-fn main() -> Result<()> {
-    let mut args = Args::parse();
-    args.plugin.sort();
-    args.plugin.dedup();
+/// Logs to stderr, at `info` unless `RUST_LOG` says otherwise.
+fn init_tracing() {
     let _subscriber = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -270,6 +270,13 @@ fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+fn main() -> Result<()> {
+    let mut args = Args::parse();
+    args.plugin.sort();
+    args.plugin.dedup();
+    init_tracing();
     let dirs = ProjectDirs::from("", "", "ene").context("cannot locate user directories")?;
     let config = args
         .config_dir
@@ -288,7 +295,7 @@ fn main() -> Result<()> {
     let (interactions, _) = tokio::sync::broadcast::channel(32);
     let frame = std::sync::Arc::new(overlay::core::frame::AvatarFrameState::default());
     #[cfg(target_os = "linux")]
-    runtime.spawn(overlay::renderer::watch_lock(frame.clone(), stop.clone()));
+    let screen_lock = screen_lock::spawn(&runtime, &frame, &stop);
     let (renderer, overlay_joined) = launch_renderer(
         &runtime,
         (&config, &paths.assets),
@@ -349,6 +356,8 @@ fn main() -> Result<()> {
         voice: Some(voice_audio),
         perception: interactions,
         watch: network::WatchState::default(),
+        #[cfg(target_os = "linux")]
+        screen_lock,
     };
     let network_config = config.clone();
     let (network_finished, network_joined) = std::sync::mpsc::channel();

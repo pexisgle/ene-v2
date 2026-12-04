@@ -118,6 +118,9 @@ pub(crate) struct Network {
     pub perception: tokio::sync::broadcast::Sender<crate::overlay::renderer::AvatarTouch>,
     /// The `eye.watch` rule the host registered.
     pub watch: WatchState,
+    /// The desktop lock state the shared watcher publishes.
+    #[cfg(target_os = "linux")]
+    pub screen_lock: crate::screen_lock::LockState,
 }
 
 #[derive(Clone)]
