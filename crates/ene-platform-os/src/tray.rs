@@ -218,7 +218,7 @@ impl ksni::Tray for Linux {
 #[cfg(windows)]
 mod windows_tray {
     use super::{Action, MAX_ATTEMPTS, MENU, POLL, RETRY_INTERVAL, Sender, Stop, icon_rgba};
-    use crate::windows::MessagePump;
+    use crate::windows::messages::run_until;
     use std::{sync::Arc, time::Instant};
     use tray_icon::{
         MouseButton, MouseButtonState, TrayIcon, TrayIconEvent,
@@ -267,7 +267,7 @@ mod windows_tray {
             .build()?)
     }
 
-    fn run_tray(pump: &MessagePump, send: &Sender, stop: &Stop) -> anyhow::Result<()> {
+    fn run_tray(send: &Sender, stop: &Stop) -> anyhow::Result<()> {
         for attempt in 1..=MAX_ATTEMPTS {
             if stop.is_cancelled() {
                 break;
@@ -276,14 +276,14 @@ mod windows_tray {
                 Ok(icon) => {
                     tracing::debug!(shell_icon = icon.rect().is_some(), "system tray registered");
                     while !stop.is_cancelled() {
-                        pump.run_until(Some(Instant::now() + POLL))?;
+                        run_until(Instant::now() + POLL)?;
                     }
                     drop(icon);
                     break;
                 }
                 Err(error) if attempt < MAX_ATTEMPTS => {
                     tracing::debug!(%error, attempt, "system tray registration will retry");
-                    if !pump.run_until(Some(Instant::now() + RETRY_INTERVAL))? {
+                    if !run_until(Instant::now() + RETRY_INTERVAL)? {
                         break;
                     }
                 }
@@ -294,14 +294,7 @@ mod windows_tray {
     }
 
     pub(super) fn run(send: &Sender, stop: &Stop) {
-        let pump = match MessagePump::new() {
-            Ok(pump) => pump,
-            Err(error) => {
-                tracing::warn!(%error, "system tray message pump unavailable");
-                return;
-            }
-        };
-        if let Err(error) = run_tray(&pump, send, stop) {
+        if let Err(error) = run_tray(send, stop) {
             tracing::warn!(%error, "system tray stopped");
         }
     }

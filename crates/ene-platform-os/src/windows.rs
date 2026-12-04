@@ -260,8 +260,7 @@ pub fn has_pointer_capture(window: &impl HasWindowHandle) -> bool {
 }
 
 pub(crate) mod input;
-mod messages;
-pub use messages::MessagePump;
+pub(crate) mod messages;
 
 /// Stops the overlay while the shell reports a quiet desktop, or a visible
 /// application covers the whole monitor.
