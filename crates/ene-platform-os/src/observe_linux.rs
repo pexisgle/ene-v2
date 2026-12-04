@@ -71,7 +71,6 @@ struct ToplevelEntry {
 #[derive(Default)]
 struct WaylandState {
     toplevels: HashMap<ObjectId, ToplevelEntry>,
-    active_id: Option<ObjectId>,
     idled_at: Option<Instant>,
     finished: bool,
 }
@@ -79,15 +78,9 @@ struct WaylandState {
 impl WaylandState {
     fn active_window(&self) -> ObservedWindow {
         let Some(entry) = self
-            .active_id
-            .as_ref()
-            .and_then(|id| self.toplevels.get(id))
-            .filter(|entry| entry.committed.activated)
-            .or_else(|| {
-                self.toplevels
-                    .values()
-                    .find(|entry| entry.committed.activated)
-            })
+            .toplevels
+            .values()
+            .find(|entry| entry.committed.activated)
         else {
             return ObservedWindow::Empty;
         };
@@ -98,13 +91,6 @@ impl WaylandState {
             title: entry.committed.title.clone(),
             app_id: entry.committed.app_id.clone(),
         })
-    }
-
-    fn refresh_active(&mut self) {
-        self.active_id = self
-            .toplevels
-            .iter()
-            .find_map(|(id, entry)| entry.committed.activated.then(|| id.clone()));
     }
 }
 
@@ -254,7 +240,6 @@ impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()
                     entry.handle.destroy();
                 }
                 state.toplevels.clear();
-                state.active_id = None;
             }
             _ => {}
         }
@@ -299,20 +284,10 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
                 if let Some(entry) = state.toplevels.get_mut(&id) {
                     entry.committed = entry.pending.clone();
-                    if entry.committed.activated {
-                        state.active_id = Some(id);
-                    } else if state.active_id.as_ref() == Some(&id) {
-                        state.active_id = None;
-                        state.refresh_active();
-                    }
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::Closed => {
                 state.toplevels.remove(&id);
-                if state.active_id.as_ref() == Some(&id) {
-                    state.active_id = None;
-                    state.refresh_active();
-                }
                 proxy.destroy();
             }
             _ => {}
