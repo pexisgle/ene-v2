@@ -160,9 +160,8 @@ pub(crate) fn commands(
             let (yaw_deg, pitch_deg) = if args["reset"].as_bool() == Some(true) {
                 (None, None)
             } else {
+                // The host validates the declared schema, which bounds both angles.
                 let (yaw, pitch) = (number("yaw_deg")?, number("pitch_deg")?);
-                ensure!(YAW.contains(&yaw), "yaw_deg must be in [-90, 90]");
-                ensure!(PITCH.contains(&pitch), "pitch_deg must be in [-60, 60]");
                 (Some(yaw as f32), Some(pitch as f32))
             };
             Command::LookAt {
@@ -339,7 +338,11 @@ mod tests {
         let assets = Path::new("");
         let name = "body.look_at";
         assert!(commands(name, "ene", &json!({"yaw_deg": 30}), assets).is_err());
-        assert!(commands(name, "ene", &json!({"yaw_deg": 91, "pitch_deg": 0}), assets).is_err());
+        let schema: Value = serde_json::from_str(&look_at_capability().schema_json)?;
+        let schema = jsonschema::validator_for(&schema).expect("valid schema");
+        assert!(!schema.is_valid(&json!({"yaw_deg": 91, "pitch_deg": 0})));
+        assert!(!schema.is_valid(&json!({"yaw_deg": 0, "pitch_deg": -61})));
+        assert!(schema.is_valid(&json!({"yaw_deg": 90, "pitch_deg": -60})));
         for (input, yaw, pitch) in [
             (
                 json!({"yaw_deg": 90, "pitch_deg": -60}),

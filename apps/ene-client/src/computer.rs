@@ -89,22 +89,15 @@ enum Click {
 
 fn parse(args: Value) -> Result<Input> {
     let input = serde_json::from_value(args)?;
-    match &input {
-        Input::Scroll { steps, .. } => {
-            ensure!(
-                *steps != 0 && (-12..=12).contains(steps),
-                "invalid scroll distance"
-            );
-        }
-        Input::TypeText { text, .. } => {
-            ensure!(
-                !text.is_empty()
-                    && text.encode_utf16().count() <= 512
-                    && !text.chars().any(char::is_control),
-                "enter at most 512 units of plain text"
-            );
-        }
-        _ => {}
+    // The host validates the declared schema, which already bounds the scroll
+    // distance; the schema cannot express UTF-16 units or control characters.
+    if let Input::TypeText { text, .. } = &input {
+        ensure!(
+            !text.is_empty()
+                && text.encode_utf16().count() <= 512
+                && !text.chars().any(char::is_control),
+            "enter at most 512 units of plain text"
+        );
     }
     Ok(input)
 }
@@ -306,11 +299,6 @@ mod tests {
 
     #[test]
     fn invalid_input_is_rejected_before_native_dispatch() {
-        for steps in [-13, 0, 13] {
-            assert!(
-                parse(json!({"action":"scroll","frame_id":"f","x":0,"y":0,"steps":steps})).is_err()
-            );
-        }
         for text in [String::new(), "\n".into(), "😀".repeat(257)] {
             assert!(parse(json!({"action":"type_text","frame_id":"f","text":text})).is_err());
         }
@@ -345,6 +333,14 @@ mod tests {
             (
                 json!({"action":"scroll","frame_id":frame,"x":1,"y":2,"steps":-12}),
                 true,
+            ),
+            (
+                json!({"action":"scroll","frame_id":frame,"x":1,"y":2,"steps":13}),
+                false,
+            ),
+            (
+                json!({"action":"scroll","frame_id":frame,"x":1,"y":2,"steps":-13}),
+                false,
             ),
             (json!({"action":"key","frame_id":frame,"key":"Tab"}), true),
             (
