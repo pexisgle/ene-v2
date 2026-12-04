@@ -65,15 +65,10 @@ pub(super) fn toggle_speaker(window: &mut Window) {
 pub(super) fn microphone(window: &mut Window) -> Option<&Capture> {
     if window.capture.is_none() {
         match Capture::open(window.playback.amplitude(), window.events.clone()) {
-            Ok(capture) => {
-                window.capture = Some(capture);
-                window.voice.mic_error = None;
-            }
+            Ok(capture) => window.capture = Some(capture),
             Err(error) => {
                 window.notice = "マイクを開けません。".into();
-                window.voice.mic_ready = false;
                 let message = "マイクを開けません。".to_owned();
-                window.voice.mic_error = Some(message.clone());
                 let _closed = window.events.send(VoiceEvent::Failed(message));
                 tracing::warn!(%error, "the microphone could not be opened");
             }
