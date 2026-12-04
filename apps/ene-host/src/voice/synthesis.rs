@@ -106,10 +106,15 @@ async fn buffered(
             voice.trim()
         };
         let request = AudioGenerationRequestBuilder::new(text, voice).build();
-        let response = tokio::select! {
-            () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
-            result = provider.audio_generation(&model.selection.model).call(request) => result.map_err(crate::model::provider_error)?,
-        };
+        let response = cancel
+            .run_until_cancelled(
+                provider
+                    .audio_generation(&model.selection.model)
+                    .call(request),
+            )
+            .await
+            .ok_or_else(|| crate::error::denied("speech cancelled"))?
+            .map_err(crate::model::provider_error)?;
         return decode_wav_async(response.audio).await;
     }
     openai_speech(model, text, voice, tuning, cancel).await
@@ -250,10 +255,11 @@ async fn openai_speech(
         .additional_params(extra)
         .speed(tuning.speed);
     let provider = model.openai()?;
-    let response = tokio::select! {
-        () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
-        result = provider.audio_generation(name).call(request.build()) => result.map_err(crate::model::provider_error)?,
-    };
+    let response = cancel
+        .run_until_cancelled(provider.audio_generation(name).call(request.build()))
+        .await
+        .ok_or_else(|| crate::error::denied("speech cancelled"))?
+        .map_err(crate::model::provider_error)?;
     if response.audio.starts_with(b"RIFF") {
         decode_wav_async(response.audio).await
     } else {

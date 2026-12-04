@@ -496,10 +496,11 @@ impl Model {
                     .embedding(&self.selection.model, pinned)
                     .erase()
             };
-            let vectors = tokio::select! {
-                () = cancel.cancelled() => anyhow::bail!("embedding cancelled"),
-                reply = adapter.call(inputs) => reply.map_err(provider_error)?,
-            };
+            let vectors = cancel
+                .run_until_cancelled(adapter.call(inputs))
+                .await
+                .ok_or_else(|| anyhow::anyhow!("embedding cancelled"))?
+                .map_err(provider_error)?;
             vectors
                 .embeddings
                 .into_iter()

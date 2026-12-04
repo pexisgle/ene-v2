@@ -119,56 +119,32 @@ fn offers_mcp_tools(connection: &w::Connection) -> bool {
         )
 }
 
-/// Opens the connection's peer, or `None` when it cannot be reached. A
-/// cancelled run propagates instead, so the caller stops issuing tools.
-async fn open_peer(
-    models: &Models,
-    connection: &w::Connection,
-    lifetime: &tokio_util::sync::CancellationToken,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Option<Arc<Mcp>>> {
-    let peer = tokio::select! {
-        () = cancel.cancelled() => anyhow::bail!("work cancelled"),
-        peer = models.mcp.get_or_open(connection.clone(), models, lifetime) => peer,
-    };
-    Ok(peer.ok())
-}
-
-/// The peer's tool list, or `None` when the session did not answer in time.
-async fn list_tools(
-    peer: &Arc<Mcp>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Option<Vec<rmcp::model::Tool>>> {
-    let listed = tokio::select! {
-        () = cancel.cancelled() => anyhow::bail!("work cancelled"),
-        listed = peer.list_tools() => listed,
-    };
-    Ok(listed.ok())
-}
-
 /// The connection's tools, reconnecting once when the cached session turns out
-/// to be dead. `None` leaves the connection out of this run.
+/// to be dead. `None` leaves the connection out of this run; a cancelled run
+/// propagates instead, so the caller stops issuing tools.
 async fn reachable_tools(
     models: &Models,
     connection: &w::Connection,
     lifetime: &tokio_util::sync::CancellationToken,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<(Arc<Mcp>, Vec<rmcp::model::Tool>)>> {
-    let Some(peer) = open_peer(models, connection, lifetime, cancel).await? else {
-        return Ok(None);
-    };
-    if let Some(tools) = list_tools(&peer, cancel).await? {
-        return Ok(Some((peer, tools)));
-    }
-    models.mcp.evict(&connection.id).await;
-    let Some(peer) = open_peer(models, connection, lifetime, cancel).await? else {
-        return Ok(None);
-    };
-    let tools = list_tools(&peer, cancel).await?;
-    if tools.is_none() {
+    let cancelled = || anyhow::anyhow!("work cancelled");
+    for _ in 0..2 {
+        let opened = models.mcp.get_or_open(connection.clone(), models, lifetime);
+        let Ok(peer) = cancel
+            .run_until_cancelled(opened)
+            .await
+            .ok_or_else(cancelled)?
+        else {
+            return Ok(None);
+        };
+        let listed = cancel.run_until_cancelled(peer.list_tools()).await;
+        if let Ok(tools) = listed.ok_or_else(cancelled)? {
+            return Ok(Some((peer, tools)));
+        }
         models.mcp.evict(&connection.id).await;
     }
-    Ok(tools.map(|tools| (peer, tools)))
+    Ok(None)
 }
 
 /// The effect an MCP tool declares in its connection options, falling back to
@@ -417,11 +393,12 @@ async fn call_external(
     .await?;
     let params = rmcp::model::CallToolRequestParams::new(tool.spec.name.clone())
         .with_arguments(action.arguments().clone());
-    let result = tokio::select! {
-        biased;
-        () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
-        result = tokio::time::timeout(Duration::from_secs(90), tool.peer.service.call_tool(params)) => result,
-    };
+    let call = tokio::time::timeout(Duration::from_secs(90), tool.peer.service.call_tool(params));
+    let result = operation
+        .cancel
+        .run_until_cancelled(call)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("work cancelled"))?;
     let Ok(Ok(result)) = result else {
         context.uncertain.lock().insert(digest);
         return Err(unknown_effect());

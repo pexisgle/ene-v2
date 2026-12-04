@@ -71,10 +71,11 @@ async fn guarded<T: Send>(
     host: &Host,
     job: impl Future<Output = Result<T>> + Send,
 ) -> Result<T, ConnectError> {
-    tokio::select! {
-        () = host.shutdown.cancelled() => Err(ConnectError::unavailable("host is stopped")),
-        value = job => value.map_err(rpc),
-    }
+    host.shutdown
+        .run_until_cancelled(job)
+        .await
+        .ok_or_else(|| ConnectError::unavailable("host is stopped"))?
+        .map_err(rpc)
 }
 
 macro_rules! unary {

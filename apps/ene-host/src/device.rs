@@ -464,17 +464,18 @@ impl Host {
                     })
                 })
                 .await?;
-            let result = tokio::select! {
-                () = cancel.cancelled() => return Err(denied("operation cancelled")),
-                result = result => result.unwrap_or_else(|_| w::DeviceResult {
+            let result = cancel
+                .run_until_cancelled(result)
+                .await
+                .ok_or_else(|| denied("operation cancelled"))?
+                .unwrap_or_else(|_| w::DeviceResult {
                     outcome: w::Outcome::Unknown.into(),
                     result_json: serde_json::json!({
                         "status":"OUTCOME_UNCERTAIN",
                         "reason":"The device did not return a result. Verify the actual outcome before taking further action."
                     }).to_string(),
                     ..Default::default()
-                }),
-            };
+                });
             Ok::<w::DeviceResult, anyhow::Error>(result)
         }
         .await;

@@ -117,32 +117,39 @@ pub(crate) async fn invoke(
         } else {
             None
         };
-        tokio::select! {
-            biased;
-            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
-            () = wait_for_slot(adapter, &endpoint) => {}
-        }
+        operation
+            .cancel
+            .run_until_cancelled(wait_for_slot(adapter, &endpoint))
+            .await
+            .ok_or_else(|| denied("work stopped"))?;
         let admitted = connection.clone();
         let scope = operation.clone();
         host.call(move |actor| {
             Box::pin(async move {
                 authorization.verify(actor, &scope, &action)?;
-                if actor.connection(&admitted.id).await? != admitted || scope.cancel.is_cancelled() {
+                if actor.connection(&admitted.id).await? != admitted || scope.cancel.is_cancelled()
+                {
                     return Err(conflict("search connection changed"));
                 }
                 Ok(())
             })
         })
         .await?;
-        let bytes = tokio::select! {
-            biased;
-            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
-            result = fetch(&models.http, adapter, endpoint, &search.query, limit, key.as_deref()) => result?,
-        };
+        let fetched = fetch(
+            &models.http,
+            adapter,
+            endpoint,
+            &search.query,
+            limit,
+            key.as_deref(),
+        );
+        let bytes = operation
+            .cancel
+            .run_until_cancelled(fetched)
+            .await
+            .ok_or_else(|| denied("work stopped"))??;
         let body: Value = serde_json::from_slice(&bytes)?;
-        Ok::<String, anyhow::Error>(
-            parse_hits(adapter, &connection.name, &body, limit).to_string(),
-        )
+        Ok::<String, anyhow::Error>(parse_hits(adapter, &connection.name, &body, limit).to_string())
     }
     .await;
     crate::plugins::observe_tool(host, operation, "web_search", Some(result.is_err())).await;
@@ -169,16 +176,21 @@ pub(crate) async fn probe(
     } else {
         None
     };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(denied("probe cancelled")),
-        () = wait_for_slot(adapter, &endpoint) => {}
-    }
-    let bytes = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(denied("probe cancelled")),
-        result = fetch(&models.http, adapter, endpoint, "ene", 1, key.as_deref()) => result?,
-    };
+    cancel
+        .run_until_cancelled(wait_for_slot(adapter, &endpoint))
+        .await
+        .ok_or_else(|| denied("probe cancelled"))?;
+    let bytes = cancel
+        .run_until_cancelled(fetch(
+            &models.http,
+            adapter,
+            endpoint,
+            "ene",
+            1,
+            key.as_deref(),
+        ))
+        .await
+        .ok_or_else(|| denied("probe cancelled"))??;
     let _: Value = serde_json::from_slice(&bytes)?;
     Ok(())
 }

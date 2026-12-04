@@ -65,10 +65,10 @@ impl Model {
         let mut image_message: Option<usize> = None;
         let mut rounds = 0;
         loop {
-            let response = tokio::select! {
-                () = cancel.cancelled() => anyhow::bail!("turn cancelled"),
-                response = self.reply(&request, progress.as_ref()) => response?,
-            };
+            let response = cancel
+                .run_until_cancelled(self.reply(&request, progress.as_ref()))
+                .await
+                .ok_or_else(|| anyhow::anyhow!("turn cancelled"))??;
             let reported = response
                 .usage
                 .total_tokens
