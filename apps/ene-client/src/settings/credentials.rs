@@ -33,11 +33,9 @@ fn siblings(settings: &Settings) -> usize {
     if !is_sakura(&settings.connection) {
         return 0;
     }
-    settings
-        .data
-        .connections
+    sakura_connections(&settings.data.connections)
         .iter()
-        .filter(|connection| connection.id != settings.connection.id && is_sakura(connection))
+        .filter(|connection| connection.id != settings.connection.id)
         .count()
 }
 
