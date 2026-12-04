@@ -266,17 +266,26 @@ pub enum DialogueApproval {
     Unclear,
 }
 
+/// The form [`parse_dialogue_approval`] reads a direct user message in:
+/// trimmed, without trailing sentence punctuation, and lower-cased.
+pub fn normalize_dialogue_answer(direct: &str) -> String {
+    direct
+        .trim()
+        .trim_end_matches(['。', '!', '！', '.'])
+        .to_lowercase()
+}
+
 /// Reads a direct user message as an approval answer.
 ///
 /// A bare word approves or refuses whichever card the turn is about, while
 /// `approve <id>` and `承認 <id>` may only answer the card they name. Anything
 /// else is not an approval, which is what keeps an ambiguous sentence from
 /// standing in for a permission decision.
+///
+/// The named card must follow a single space exactly: padding around the id is
+/// not trimmed, so only the literal `approve <id>` form answers a card.
 pub fn parse_dialogue_approval(direct: &str, target: &str) -> DialogueApproval {
-    let normalized = direct
-        .trim()
-        .trim_end_matches(['。', '!', '！', '.'])
-        .to_lowercase();
+    let normalized = normalize_dialogue_answer(direct);
     match normalized.as_str() {
         "承認" | "いいよ" | "いいよ、進めて" | "進めて" | "approve" | "yes" | "go ahead" =>
         {
@@ -293,7 +302,7 @@ pub fn parse_dialogue_approval(direct: &str, target: &str) -> DialogueApproval {
         "deny" | "拒否" => false,
         _ => return DialogueApproval::Unclear,
     };
-    if named.trim() != target {
+    if named != target {
         return DialogueApproval::TargetMismatch;
     }
     if allow {
@@ -508,6 +517,31 @@ mod tests {
             parse_dialogue_approval("approve card-1 please", "card-1"),
             DialogueApproval::TargetMismatch
         );
+        assert_eq!(
+            parse_dialogue_approval("承認 card-1。", "card-1"),
+            DialogueApproval::Allow
+        );
+        assert_eq!(
+            parse_dialogue_approval("Deny card-1!", "card-1"),
+            DialogueApproval::Deny
+        );
+    }
+
+    #[test]
+    fn a_named_answer_is_not_trimmed_around_the_id() {
+        for direct in [
+            "approve  card-1",
+            "approve \tcard-1",
+            "approve \u{3000}card-1",
+            "approve card-1 .",
+            "deny  card-1",
+        ] {
+            assert_eq!(
+                parse_dialogue_approval(direct, "card-1"),
+                DialogueApproval::TargetMismatch,
+                "{direct:?}"
+            );
+        }
     }
 
     #[test]

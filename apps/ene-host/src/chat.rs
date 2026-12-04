@@ -32,6 +32,21 @@ pub(crate) struct Dialogue {
     deferred: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
+impl Dialogue {
+    /// A user turn whose direct message is `direct`.
+    pub(crate) fn typed(companion: &str, direct: &str) -> Self {
+        Self {
+            companion: companion.into(),
+            turn: "turn".into(),
+            direct: Some(direct.into()),
+            cancel: CancellationToken::new(),
+            trigger: Trigger::User,
+            deferred: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 struct Conversation {
     system: String,
     summary: String,

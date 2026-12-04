@@ -1,4 +1,5 @@
 use super::*;
+use ene_core::policy::{DialogueApproval, normalize_dialogue_answer, parse_dialogue_approval};
 
 pub(crate) async fn policy_tool(
     actor: &mut Actor,
@@ -73,28 +74,12 @@ pub(crate) async fn policy_tool(
         return Ok("Policy updated.".into());
     }
     let action = text("action");
-    let normalized = direct
-        .trim()
-        .trim_end_matches(['。', '!', '！', '.'])
-        .to_lowercase();
-    let direct_choice = match normalized.as_str() {
-        "承認" | "いいよ" | "いいよ、進めて" | "進めて" | "approve" | "yes" | "go ahead" => {
-            Choice::Allow
-        }
-        "拒否" | "やめて" | "deny" | "no" => Choice::Deny,
-        _ => {
-            let (prefix, target) = normalized
-                .split_once(' ')
-                .ok_or_else(|| denied("approval was not explicit"))?;
-            if target != text("id") {
-                return Err(denied("approval target is ambiguous"));
-            }
-            match prefix {
-                "approve" | "承認" => Choice::Allow,
-                "deny" | "拒否" => Choice::Deny,
-                _ => return Err(denied("approval was not explicit")),
-            }
-        }
+    let normalized = normalize_dialogue_answer(direct);
+    let direct_choice = match parse_dialogue_approval(direct, text("id")) {
+        DialogueApproval::Allow => Choice::Allow,
+        DialogueApproval::Deny => Choice::Deny,
+        DialogueApproval::TargetMismatch => return Err(denied("approval target is ambiguous")),
+        DialogueApproval::Unclear => return Err(denied("approval was not explicit")),
     };
     if !matches!(
         (action, direct_choice),
@@ -122,4 +107,89 @@ pub(crate) async fn policy_tool(
     )
     .await?;
     Ok("Approval recorded.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ene_core::policy::Target;
+    use serde_json::json;
+
+    fn pending(actor: &Actor, id: &str) -> Result<(Pending, oneshot::Receiver<Option<u64>>)> {
+        let action = Action::new(
+            Target {
+                receiver: "workspace/local".into(),
+                revision: "rev-1".into(),
+                operation: "work.write".into(),
+                effect: Effect::Write,
+                device: None,
+            },
+            serde_json::from_value(json!({"path": "notes.md"}))?,
+        )?;
+        let (response, answered) = oneshot::channel();
+        let card = w::Approval {
+            id: id.into(),
+            companion_id: "companion".into(),
+            digest: action.digest()?,
+            operation: "work.write".into(),
+            ..Default::default()
+        };
+        let pending = Pending {
+            card,
+            card_only: false,
+            action,
+            revision: actor.approvals.revision,
+            response,
+        };
+        Ok((pending, answered))
+    }
+
+    fn dialogue(direct: &str) -> Dialogue {
+        Dialogue::typed("companion", direct)
+    }
+
+    fn answer(direct: &str, id: &str) -> Map<String, Value> {
+        let mut args = Map::new();
+        args.insert("action".into(), json!("allow"));
+        args.insert("quote".into(), json!(direct.trim()));
+        args.insert("id".into(), json!(id));
+        args
+    }
+
+    #[tokio::test]
+    async fn a_dialogue_answer_only_approves_the_card_it_names() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let (first, mut first_answer) = pending(actor, "card-a")?;
+                let (second, _second_answer) = pending(actor, "card-b")?;
+                actor.approvals.pending.insert("card-a".into(), first);
+                actor.approvals.pending.insert("card-b".into(), second);
+                for refused in [
+                    "approve",
+                    "approve  card-a",
+                    "approve card-a .",
+                    "approve card-b",
+                    "deny card-a",
+                    "approve card-a please",
+                ] {
+                    let outcome =
+                        policy_tool(actor, &dialogue(refused), &answer(refused, "card-a")).await;
+                    assert!(outcome.is_err(), "{refused:?}");
+                }
+                assert!(actor.approvals.pending.contains_key("card-a"));
+                let direct = "Approve card-a。";
+                policy_tool(actor, &dialogue(direct), &answer(direct, "card-a")).await?;
+                assert!(!actor.approvals.pending.contains_key("card-a"));
+                assert!(actor.approvals.pending.contains_key("card-b"));
+                assert!(first_answer.try_recv()?.is_some());
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
 }
