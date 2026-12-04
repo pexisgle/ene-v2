@@ -1,7 +1,7 @@
 use crate::{actor::Host, approval::Operation, error::denied, model::truncate};
 use anyhow::{Context, Result, ensure};
 use ene_core::policy::{Action, Effect, Target};
-use ene_workspace::{Edit, EditArgs, ReadArgs, Workspace as Files, WriteArgs};
+use ene_workspace::{Browse, Edit, EditArgs, ReadArgs, Search, Workspace as Files, WriteArgs};
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -13,9 +13,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio_util::sync::CancellationToken;
 
 const TOOLS: &[&str] = &["read", "search", "edit", "write", "shell"];
+/// Most matching lines one workspace search reports.
+const SEARCH_RESULTS: NonZeroUsize = match NonZeroUsize::new(30) {
+    Some(limit) => limit,
+    None => NonZeroUsize::MIN,
+};
 
 pub(crate) struct Workspace {
     files: Arc<Files>,
@@ -216,7 +220,7 @@ impl Workspace {
             let cancel = cancel.clone();
             blocking(&self.files, move |files| {
                 ensure!(!cancel.is_cancelled(), "work stopped");
-                dispatch(files, request, previous.as_deref(), &cancel)
+                dispatch(files, request, previous.as_deref())
             })
             .await
         }
@@ -242,12 +246,7 @@ fn text(files: &Files, path: &Path) -> Result<String> {
     String::from_utf8(bytes).context("workspace file is not UTF-8")
 }
 
-fn dispatch(
-    files: &Files,
-    request: Request,
-    previous: Option<&str>,
-    cancel: &CancellationToken,
-) -> Result<String> {
+fn dispatch(files: &Files, request: Request, previous: Option<&str>) -> Result<String> {
     match request {
         Request::Read {
             path,
@@ -278,39 +277,19 @@ fn dispatch(
                 !query.is_empty() && query.len() <= 512,
                 "invalid search query"
             );
-            if let Some(path) = &path {
-                ene_workspace::safe_path(path)?;
-            }
-            let root = files.path();
-            let base = path.map_or_else(|| root.to_owned(), |path| root.join(path));
-            let mut matches = Vec::new();
-            for entry in ignore::WalkBuilder::new(base)
-                .follow_links(false)
-                .max_filesize(Some(ene_workspace::FILE_LIMIT as u64))
-                .build()
-                .take(10_000)
-            {
-                ensure!(!cancel.is_cancelled(), "work stopped");
-                let Ok(entry) = entry else { continue };
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
-                }
-                let path = entry.path().strip_prefix(root)?;
-                let Ok(contents) = text(files, path) else {
-                    continue;
-                };
-                for (line, text) in contents
-                    .lines()
-                    .enumerate()
-                    .filter(|(_, text)| text.contains(&query))
-                {
-                    matches.push(json!({"path":path,"line":line+1,"text":truncate(text,240)}));
-                    if matches.len() >= 30 {
-                        return Ok(json!({"matches":matches,"limit_reached":true}).to_string());
-                    }
-                }
-            }
-            Ok(json!({"matches":matches}).to_string())
+            let browse = Browse {
+                path: path.unwrap_or_else(|| PathBuf::from(".")),
+                limit: SEARCH_RESULTS,
+            };
+            let regex = regex::Regex::new(&regex::escape(&query))?;
+            let found = files.search(
+                &browse,
+                Search::Grep {
+                    regex: &regex,
+                    glob: None,
+                },
+            )?;
+            Ok(serde_json::to_string(&found)?)
         }
         Request::Edit { path, old, new } => {
             let previous = previous.context("approved file version missing")?;
@@ -333,5 +312,69 @@ fn dispatch(
             Ok(json!({"created":written.path}).to_string())
         }
         Request::Shell { .. } => anyhow::bail!("task execution uses the process runner"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search(files: &Files, query: &str, path: Option<&str>) -> Result<Value> {
+        let request = Request::Search {
+            query: query.to_owned(),
+            path: path.map(PathBuf::from),
+        };
+        Ok(serde_json::from_str(&dispatch(files, request, None)?)?)
+    }
+
+    #[test]
+    fn search_finds_literal_lines_through_the_shared_workspace_scanner() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(root.join("src/lib.rs"), "fn a() {}\nlet x = a.b;\naxb\n")?;
+        std::fs::write(root.join(".env"), "a.b secret\n")?;
+        std::fs::write(root.join("blob.bin"), b"a.b\0")?;
+        let files = Files::open(root)?;
+
+        // The query is literal: `.` matches only a dot, and protected or
+        // binary files never contribute a line.
+        let found = search(&files, "a.b", None)?;
+        let entries = found["entries"].as_array().context("entries")?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["path"], "src/lib.rs");
+        assert_eq!(entries[0]["line"], 2);
+        assert_eq!(entries[0]["text"], "let x = a.b;");
+        assert_eq!(found["truncated"], false);
+
+        let scoped = search(&files, "a.b", Some("src"))?;
+        assert_eq!(scoped["entries"], found["entries"]);
+        assert!(search(&files, "a.b", Some("..")).is_err());
+        assert!(search(&files, "", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn search_stops_at_the_result_limit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("many.txt"), "needle\n".repeat(40))?;
+        let files = Files::open(directory.path())?;
+        let found = search(&files, "needle", None)?;
+        let entries = found["entries"].as_array().context("entries")?;
+        assert_eq!(entries.len(), SEARCH_RESULTS.get());
+        assert_eq!(found["truncated"], true);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_refuses_a_start_path_through_a_link() -> Result<()> {
+        let outside = tempfile::tempdir()?;
+        std::fs::write(outside.path().join("secret.txt"), "needle\n")?;
+        let directory = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), directory.path().join("out"))?;
+        let files = Files::open(directory.path())?;
+        assert!(search(&files, "needle", Some("out")).is_err());
+        Ok(())
     }
 }

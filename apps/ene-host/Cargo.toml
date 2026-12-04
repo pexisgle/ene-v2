@@ -29,13 +29,13 @@ hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 io-lifetimes = "3"
-ignore = "0.4"
 jsonschema.workspace = true
 jiff.workspace = true
 keyring-core = "1"
 parking_lot.workspace = true
 private-fs = "0.2.1"
 process-wrap.workspace = true
+regex = "1"
 reqwest.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
@@ -72,8 +72,8 @@ serde_json.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+ignore = "0.4"
 tempfile.workspace = true
-regex = "1"
 tokio = { workspace = true, features = ["test-util"] }
 ene-rpc = { workspace = true, features = ["client"] }
 
