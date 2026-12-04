@@ -3,9 +3,9 @@
 use super::*;
 
 /// Width of the floating pod in every mode.
-pub(super) const POD_WIDTH: f32 = 444.;
+pub(crate) const POD_WIDTH: f32 = 444.;
 /// Shortest mini bubble: one speech line above the capsule composer.
-pub(super) const MINI_MIN_HEIGHT: f32 = 232.;
+pub(crate) const MINI_MIN_HEIGHT: f32 = 232.;
 /// Tallest the mini bubble grows before the transcript takes over.
 pub(super) const MINI_MAX_HEIGHT: f32 = 400.;
 /// Height reserved while approvals are pending; their buttons must never clip.
@@ -32,32 +32,25 @@ pub(super) enum PodState {
     Idle,
 }
 
-/// Every badge state in resolution order, so the word and the tint stay tied
-/// to the state instead of to a string compared at each site.
-const STATE_WORDS: [(PodState, &str); 10] = [
-    (PodState::Connecting, "接続中"),
-    (PodState::Offline, "未接続"),
-    (PodState::Approval, "確認待ち"),
-    (PodState::Onboarding, "初期設定"),
-    (PodState::Working, "作業中"),
-    (PodState::Speaking, "発話中"),
-    (PodState::Sending, "送信中"),
-    (PodState::Streaming, "返答を考え中"),
-    (PodState::Listening, "音声入力中"),
-    (PodState::Idle, "待機中"),
-];
-
 impl PodState {
     /// The status word this state shows on the badge.
-    fn word(self) -> &'static str {
-        STATE_WORDS
-            .iter()
-            .find(|(state, _)| *state == self)
-            .map_or("待機中", |(_, word)| word)
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Self::Connecting => "接続中",
+            Self::Offline => "未接続",
+            Self::Approval => "確認待ち",
+            Self::Onboarding => "初期設定",
+            Self::Working => "作業中",
+            Self::Speaking => "発話中",
+            Self::Sending => "送信中",
+            Self::Streaming => "返答を考え中",
+            Self::Listening => "音声入力中",
+            Self::Idle => "待機中",
+        }
     }
 
     /// The status dot tint paired with the word.
-    fn tint(self, theme: &Theme) -> gpui::Hsla {
+    pub(super) fn tint(self, theme: &Theme) -> gpui::Hsla {
         match self {
             PodState::Approval | PodState::Offline => theme.danger,
             PodState::Connecting | PodState::Sending | PodState::Streaming => theme.amber,
@@ -116,16 +109,6 @@ impl PodStatus {
             return PodState::Listening;
         }
         PodState::Idle
-    }
-
-    /// The granular state word, most urgent state first.
-    pub(super) fn label(self) -> &'static str {
-        self.state().word()
-    }
-
-    /// The status dot tint paired with the word.
-    pub(super) fn tint(self, theme: &Theme) -> gpui::Hsla {
-        self.state().tint(theme)
     }
 }
 
@@ -300,25 +283,38 @@ mod tests {
         }
     }
 
+    /// Every badge state in resolution order.
+    const STATES: [PodState; 10] = [
+        PodState::Connecting,
+        PodState::Offline,
+        PodState::Approval,
+        PodState::Onboarding,
+        PodState::Working,
+        PodState::Speaking,
+        PodState::Sending,
+        PodState::Streaming,
+        PodState::Listening,
+        PodState::Idle,
+    ];
+
     /// The badge must be able to say all ten states, each with its own word.
     #[test]
     fn every_pod_state_has_its_own_status_word() {
-        let mut words: Vec<&str> = STATE_WORDS.iter().map(|(_, word)| *word).collect();
+        let mut words: Vec<&str> = STATES.iter().map(|state| state.word()).collect();
         words.sort_unstable();
         words.dedup();
-        assert_eq!(words.len(), STATE_WORDS.len());
-        for (state, word) in STATE_WORDS {
+        assert_eq!(words.len(), STATES.len());
+        for state in STATES {
             assert_eq!(status_of(state).state(), state);
-            assert_eq!(status_of(state).label(), word);
         }
     }
 
     /// A state keeps the badge while every state below it is also true.
     #[test]
     fn a_state_outranks_every_state_below_it() {
-        for (index, (state, _)) in STATE_WORDS.iter().enumerate() {
+        for (index, state) in STATES.iter().enumerate() {
             let mut status = status_of(*state);
-            for (lower, _) in STATE_WORDS.iter().skip(index + 1) {
+            for lower in STATES.iter().skip(index + 1) {
                 status = with_live_flag(status, *lower);
             }
             assert_eq!(status.state(), *state);

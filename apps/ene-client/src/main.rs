@@ -341,12 +341,11 @@ fn main() -> Result<()> {
     };
     let (actions, requests) = mpsc::channel(64);
     let (voice_events, voice_audio) = mpsc::unbounded_channel();
-    let managed_host = paths.local_host.is_some();
     let network = Network {
         discovery: paths.discovery,
         connection_override: args.connection.is_some(),
         remote_config: network::remote_path(&config),
-        local_host: paths.local_host,
+        local_host: paths.local_host.clone(),
         assets: paths.assets,
         device,
         access: permissions,
@@ -370,15 +369,17 @@ fn main() -> Result<()> {
     });
     let tray = ene_platform_os::tray::start(runtime.handle(), desktop_events);
     desktop::open(desktop::DesktopInit {
-        actions,
-        access,
-        updates: incoming,
-        renderer,
-        config,
-        local,
-        managed_host,
-        events: voice_events,
-        frame,
+        window: window::WindowInit {
+            actions,
+            access,
+            updates: incoming,
+            renderer,
+            config,
+            local,
+            managed_host: paths.local_host.is_some(),
+            events: voice_events,
+            frame,
+        },
         tray_actions,
         open_settings: args.open_settings,
     });

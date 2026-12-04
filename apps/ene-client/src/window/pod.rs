@@ -44,7 +44,7 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
     let setup = layout::onboarding_companion(window).is_some();
     let approvals = layout::approvals_pending(window);
     let fill = window.expanded || setup || approvals;
-    let status = layout::pod_status(window);
+    let state = layout::pod_status(window).state();
     let bubble = div()
         .w_full()
         .when(fill, |this| this.flex_1().min_h_0())
@@ -81,7 +81,7 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .gap(px(4.))
         .child(bubble)
         .child(tail_dot(window.tail_left, &theme))
-        .child(badge(window, status, &theme))
+        .child(badge(window, state, &theme))
         .into_any_element()
 }
 
@@ -177,7 +177,7 @@ fn drag_strip(show_history: bool, theme: &Theme) -> gpui::Div {
 }
 
 /// The draggable berry badge overlapping the bubble's top-left corner.
-fn badge(window: &Window, status: layout::PodStatus, theme: &Theme) -> gpui::Div {
+fn badge(window: &Window, state: layout::PodState, theme: &Theme) -> gpui::Div {
     window_drag_area(
         div()
             .absolute()
@@ -195,11 +195,11 @@ fn badge(window: &Window, status: layout::PodStatus, theme: &Theme) -> gpui::Div
             .h_flex()
             .gap(px(5.))
             .child(icon(Icon::Sparkles, 12., theme.accent_fg))
-            .child(div().size(px(6.)).rounded_full().bg(status.tint(theme)))
+            .child(div().size(px(6.)).rounded_full().bg(state.tint(theme)))
             .child(format!(
                 "{} ・ {}",
                 layout::companion_name(window),
-                status.label()
+                state.word()
             )),
         false,
     )

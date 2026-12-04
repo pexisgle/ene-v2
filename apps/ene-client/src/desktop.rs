@@ -1,22 +1,21 @@
 //! Opening the frameless transparent `CompanionPod` window and its tray wiring.
 
-use crate::{Local, network, overlay::renderer::Renderer, ui, window};
+use crate::window::layout::{MINI_MIN_HEIGHT, POD_WIDTH};
+use crate::{ui, window};
 use ene_platform_os::tray;
 use gpui::{
     AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowKind, WindowOptions, point, px, size,
 };
-use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-/// The pod's opening size; the window then resizes itself as the bubble grows.
-const POD_SIZE: (f32, f32) = (444., 232.);
 /// The smallest frame the pod will accept, set on the window itself.
 const POD_MIN: (f32, f32) = (360., 188.);
 
-/// Bottom-right pod placement on the primary display.
-fn pod_bounds(cx: &gpui::App, pod: (f32, f32)) -> Bounds<gpui::Pixels> {
-    let pod = size(px(pod.0), px(pod.1));
+/// Bottom-right placement on the primary display for the pod's opening size;
+/// the window then resizes itself as the bubble grows.
+fn pod_bounds(cx: &gpui::App) -> Bounds<gpui::Pixels> {
+    let pod = size(px(POD_WIDTH), px(MINI_MIN_HEIGHT));
     if let Some(display) = cx.primary_display() {
         let screen = display.bounds();
         let x = (screen.right() - pod.width - px(28.)).max(screen.left() + px(16.));
@@ -29,30 +28,14 @@ fn pod_bounds(cx: &gpui::App, pod: (f32, f32)) -> Bounds<gpui::Pixels> {
 
 /// The window and tray wiring handed to the gpui event loop.
 pub(crate) struct DesktopInit {
-    pub(crate) access: tokio::sync::watch::Sender<network::DeviceAccess>,
-    pub(crate) actions: mpsc::Sender<network::Action>,
-    pub(crate) updates: mpsc::Receiver<network::Update>,
-    pub(crate) renderer: Option<Renderer>,
-    pub(crate) config: PathBuf,
-    pub(crate) local: Local,
-    pub(crate) managed_host: bool,
-    pub(crate) events: mpsc::UnboundedSender<crate::sound::VoiceEvent>,
-    pub(crate) frame: std::sync::Arc<crate::overlay::core::frame::AvatarFrameState>,
+    pub(crate) window: window::WindowInit,
     pub(crate) tray_actions: mpsc::Receiver<tray::Action>,
     pub(crate) open_settings: bool,
 }
 
 pub(crate) fn open(init: DesktopInit) {
     let DesktopInit {
-        actions,
-        access,
-        updates,
-        renderer,
-        config,
-        local,
-        managed_host,
-        events,
-        frame,
+        window: init,
         mut tray_actions,
         open_settings,
     } = init;
@@ -61,7 +44,7 @@ pub(crate) fn open(init: DesktopInit) {
         .run(move |cx| {
             ui::theme::init_components(cx);
             window::bind_keys(cx);
-            let bounds = pod_bounds(cx, POD_SIZE);
+            let bounds = pod_bounds(cx);
             let result = gpui::open_window(
                 WindowOptions {
                     #[cfg(windows)]
@@ -91,23 +74,7 @@ pub(crate) fn open(init: DesktopInit) {
                         cx.quit();
                         false
                     });
-                    cx.new(|cx| {
-                        window::Window::new(
-                            win,
-                            cx,
-                            window::WindowInit {
-                                actions,
-                                access,
-                                updates,
-                                renderer,
-                                config,
-                                local,
-                                managed_host,
-                                events,
-                                frame,
-                            },
-                        )
-                    })
+                    cx.new(|cx| window::Window::new(win, cx, init))
                 },
             );
             let Ok((handle, content)) = result else {

@@ -11,7 +11,7 @@ mod confirmation;
 pub(crate) use confirmation::Confirmation;
 mod conversations;
 mod events;
-mod layout;
+pub(crate) mod layout;
 mod menu;
 mod pod;
 mod voice;
