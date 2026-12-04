@@ -133,8 +133,10 @@ impl VoiceTest {
 /// The microphone state, its error and the mute toggle.
 fn mic_stage(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let muted = voice.muted;
-    stage_row(
+    widgets::row_frame(
+        false,
         "1. マイク",
+        None,
         div()
             .h_flex()
             .gap(px(8.))
@@ -160,15 +162,16 @@ fn mic_stage(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> A
             ))
             .into_any_element(),
         theme,
-        false,
     )
 }
 
 /// The live input level meter.
 fn level_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     let level = voice.input_level.min(100) as f32;
-    stage_row(
+    widgets::row_frame(
+        true,
         "2. 入力レベル",
+        None,
         div()
             .flex_1()
             .min_w_0()
@@ -183,7 +186,6 @@ fn level_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
             )
             .into_any_element(),
         theme,
-        true,
     )
 }
 
@@ -198,8 +200,10 @@ fn mode_stage(
     let select = widgets::deferred_value(cx, move |window, value: &String, _, cx| {
         window.set_auto_mic(value == modes[0], cx);
     });
-    stage_row(
+    widgets::row_frame(
+        true,
         "3. 入力モード",
+        None,
         div()
             .h_flex()
             .flex_wrap()
@@ -229,7 +233,6 @@ fn mode_stage(
             ))
             .into_any_element(),
         theme,
-        true,
     )
 }
 
@@ -240,14 +243,16 @@ fn gate_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     } else {
         StatusTone::Idle.pill("待機中", theme)
     };
-    stage_row("4. 発話の検出", pill, theme, true)
+    widgets::row_frame(true, "4. 発話の検出", None, pill, theme)
 }
 
 /// How many bytes reached the host.
 fn send_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     let sent = voice.bytes_sent > 0;
-    stage_row(
+    widgets::row_frame(
+        true,
         "5. ホストへの送信",
+        None,
         if sent {
             StatusTone::Ok
         } else {
@@ -255,17 +260,17 @@ fn send_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
         }
         .pill(format!("送信 {} バイト", voice.bytes_sent), theme),
         theme,
-        true,
     )
 }
 
 /// Which transcription connection the host answered with.
 fn connection_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    stage_row(
+    widgets::row_frame(
+        true,
         "6. 音声認識の接続",
+        None,
         StatusTone::Ok.pill(voice.stt_status.clone(), theme),
         theme,
-        true,
     )
 }
 
@@ -276,8 +281,10 @@ fn interim_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     } else {
         voice.interim_text.clone()
     };
-    stage_row(
+    widgets::row_frame(
+        true,
         "7. 聞き取り中",
+        None,
         div()
             .flex_1()
             .min_w_0()
@@ -287,7 +294,6 @@ fn interim_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
             .child(interim)
             .into_any_element(),
         theme,
-        true,
     )
 }
 
@@ -323,33 +329,6 @@ fn meter(level: f32, theme: &Theme) -> AnyElement {
                     theme.ink_placeholder
                 }),
         )
-        .into_any_element()
-}
-
-fn stage_row(
-    label: &'static str,
-    value: AnyElement,
-    theme: &Theme,
-    top_border: bool,
-) -> AnyElement {
-    div()
-        .w_full()
-        .when(top_border, |this| {
-            this.border_t_1().border_color(theme.border)
-        })
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .child(label),
-        )
-        .child(value)
         .into_any_element()
 }
 
