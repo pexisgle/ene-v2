@@ -1548,9 +1548,7 @@ async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
     Ok(())
 }
 
-#[path = "parity_tests.rs"]
-mod parity;
-
 mod mcp_tests;
+mod regression_tests;
 mod screen_tests;
 mod voice_tests;
