@@ -80,44 +80,6 @@ pub(super) enum Form {
     Package,
 }
 
-/// The editor that owns the studio, together with the row it was opened for.
-///
-/// Keeping the two together is what lets a caller ask "is this the key form for
-/// *this* connection?" without comparing a form tag and a target string that
-/// could drift apart.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ActiveEditor {
-    /// A row the host does not have yet, so there is nothing to name.
-    Creating(Form),
-    /// The saved row `target`.
-    Editing { form: Form, target: String },
-}
-
-impl ActiveEditor {
-    fn new(form: Form, target: String) -> Self {
-        if target.is_empty() {
-            Self::Creating(form)
-        } else {
-            Self::Editing { form, target }
-        }
-    }
-
-    /// The kind of row this editor writes.
-    fn form(&self) -> Form {
-        match self {
-            Self::Creating(form) | Self::Editing { form, .. } => *form,
-        }
-    }
-
-    /// The saved row this editor writes, empty while it is still creating one.
-    fn target(&self) -> &str {
-        match self {
-            Self::Creating(_) => "",
-            Self::Editing { target, .. } => target,
-        }
-    }
-}
-
 /// Collapsible panels that are not full editor forms.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Panels {
@@ -165,7 +127,8 @@ pub(crate) struct Settings {
     expanded_connection: Option<String>,
     provider_advanced: bool,
     pub(crate) pending_connection_write: Option<String>,
-    pub(super) editor: Option<ActiveEditor>,
+    /// The open form and the saved row it edits, empty while creating one.
+    pub(super) editor: Option<(Form, String)>,
     pub(super) form_error: Option<&'static str>,
     pub(in crate::settings) fields: Vec<(&'static str, FieldInput)>,
     /// Watchers that redraw the studio when a form input changes.
@@ -360,7 +323,7 @@ impl Settings {
         self.clear_editor_results();
         self.provider_advanced = false;
         self.panels.detail = None;
-        self.editor = Some(ActiveEditor::new(form, target));
+        self.editor = Some((form, target));
         self.form_error = None;
         self.fields = specs
             .into_iter()
@@ -419,21 +382,21 @@ impl Settings {
 
     /// The kind of editor the studio is showing, if any.
     pub(super) fn open_form(&self) -> Option<Form> {
-        self.editor.as_ref().map(ActiveEditor::form)
+        self.editor.as_ref().map(|(form, _)| *form)
     }
 
     /// True when the open form edits the row `target` of the given kind.
     pub(super) fn editing(&self, form: Form, target: &str) -> bool {
         self.editor
             .as_ref()
-            .is_some_and(|active| active.form() == form && active.target() == target)
+            .is_some_and(|(open, row)| *open == form && row == target)
     }
 
     /// True when the open form creates a new item of this kind.
     pub(super) fn creating(&self, form: Form) -> bool {
         self.editor
             .as_ref()
-            .is_some_and(|active| active.form() == form && active.target().is_empty())
+            .is_some_and(|(open, row)| *open == form && row.is_empty())
     }
 
     /// Speaker identifiers offered by the voice picker.

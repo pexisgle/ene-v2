@@ -4,7 +4,7 @@
 //! 164px milk sidebar with berry pills, cards with a single hairline border,
 //! and inline expansion fences so a row's editor never floats away from it.
 
-pub(super) use crate::ui::widgets::disclosure_row;
+pub(super) use crate::ui::widgets::{deferred, disclosure_row};
 use crate::ui::{
     icons::{Icon, icon},
     theme::Theme,
@@ -335,23 +335,6 @@ where
         &Theme::strawberry_milk(),
         deferred(cx, press),
     )
-}
-
-/// Turns an entity mutation into a plain element-level callback without
-/// touching the entity while it renders.
-pub(super) fn deferred<F>(
-    cx: &Context<AppWindow>,
-    run: F,
-) -> impl Fn(&mut Window, &mut App) + 'static
-where
-    F: Fn(&mut AppWindow, &mut Window, &mut Context<AppWindow>) + 'static,
-{
-    let listener = cx.listener(
-        move |window: &mut AppWindow, _: &(), gpui: &mut Window, cx: &mut Context<AppWindow>| {
-            run(window, gpui, cx);
-        },
-    );
-    move |gpui: &mut Window, cx: &mut App| listener(&(), gpui, cx)
 }
 
 /// The same as [`deferred`] with one borrowed value handed to the handler.

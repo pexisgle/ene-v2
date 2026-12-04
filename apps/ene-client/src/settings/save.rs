@@ -96,7 +96,7 @@ pub(super) fn save_form(
             Err("プラグインのフォルダーを選んでください。")
         }
         Form::Plugin => {
-            let target = settings.editor.as_ref().map_or("", ActiveEditor::target);
+            let target = settings.editor.as_ref().map_or("", |(_, row)| row.as_str());
             let installed = settings.data.plugins.iter().find(|p| p.id == target);
             if !target.is_empty() && installed.is_none() {
                 Err("更新対象のプラグインが見つかりません。")
