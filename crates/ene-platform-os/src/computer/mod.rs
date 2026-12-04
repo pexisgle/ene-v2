@@ -172,12 +172,7 @@ pub fn automatic_capture_available() -> bool {
 }
 
 /// Runs desktop work in the coordinate space the platform expects.
-#[cfg(target_os = "linux")]
-pub fn physical<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    native::physical(f)
-}
-
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 pub fn physical<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     native::physical(f)
 }
