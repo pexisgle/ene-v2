@@ -143,12 +143,31 @@ impl w::HostService for Api {
             .map_err(rpc)?;
         Response::ok(guarded(&self.0, async move { Ok(export.finish().await) }).await?)
     }
-    unary!(
-        import_character,
-        w::ImportRequest,
-        w::Character,
-        |actor, req| crate::character::import_character(actor, req).await
-    );
+    async fn import_character(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::ImportRequest>,
+    ) -> ServiceResult<w::Character> {
+        let request = request.to_owned_message();
+        let avatars = self
+            .0
+            .call(|actor| Box::pin(async { Ok(actor.state.join("avatars")) }))
+            .await
+            .map_err(rpc)?;
+        let import = guarded(&self.0, async move {
+            tokio::task::spawn_blocking(move || {
+                crate::character::CharacterImport::prepare(&avatars, request)
+            })
+            .await?
+        })
+        .await?;
+        let value = self
+            .0
+            .call(move |actor| Box::pin(crate::character::import_character(actor, import)))
+            .await
+            .map_err(rpc)?;
+        Response::ok(value)
+    }
     unary!(get_mind, w::Id, w::Mind, |actor, req| crate::memory::mind(
         actor, &req.id
     )

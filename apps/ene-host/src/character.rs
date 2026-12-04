@@ -80,24 +80,78 @@ pub(crate) async fn prepare_character_export(
     })
 }
 
+/// A validated character import whose avatar is already stored by content,
+/// so a large model is never hashed or written on the host actor.
+pub(crate) struct CharacterImport {
+    mutation: w::Mutation,
+    hash: String,
+    character_id: String,
+    package: w::CharacterPackage,
+    avatar: Option<PathBuf>,
+}
+
+impl CharacterImport {
+    /// Checks the package and stores its avatar under `avatars`. This blocks
+    /// on hashing and file IO, so it runs on a blocking thread.
+    pub(crate) fn prepare(avatars: &Path, mut request: w::ImportRequest) -> Result<Self> {
+        let mutation = store::key(request.mutation.as_option())?.clone();
+        let hash = store::fingerprint(&("import_character", &request))?;
+        let mut package = request
+            .package
+            .take()
+            .ok_or_else(|| invalid("character package required"))?;
+        if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
+            return Err(invalid("unsupported character package"));
+        }
+        if package.profile.is_set() {
+            validate_profile(&package.profile)?;
+        }
+        let avatar = std::mem::take(&mut package.avatar);
+        let avatar = if avatar.is_empty() {
+            None
+        } else {
+            Some(store_avatar(avatars, &avatar)?)
+        };
+        Ok(Self {
+            mutation,
+            hash,
+            character_id: request.character_id,
+            package,
+            avatar,
+        })
+    }
+}
+
+/// Writes a VRM under its content digest, once.
+fn store_avatar(avatars: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    if model_metadata(bytes).is_none() {
+        return Err(invalid("invalid VRM asset"));
+    }
+    let path = avatars.join(format!("{}.vrm", hex::encode(Sha256::digest(bytes))));
+    if !path.try_exists()? {
+        let staging = avatars.join(format!("{}.tmp", id()));
+        std::fs::write(&staging, bytes)?;
+        std::fs::rename(&staging, &path)?;
+    }
+    Ok(path)
+}
+
 pub(crate) async fn import_character(
     actor: &mut Actor,
-    request: w::ImportRequest,
+    import: CharacterImport,
 ) -> Result<w::Character> {
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("import_character", &request))?;
+    let CharacterImport {
+        mutation,
+        hash,
+        character_id,
+        package,
+        avatar,
+    } = import;
     let mut db = actor.db.acquire().await?;
-    if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
+    if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
         return Ok(saved);
     }
-    let package = request
-        .package
-        .into_option()
-        .ok_or_else(|| invalid("character package required"))?;
-    if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
-        return Err(invalid("unsupported character package"));
-    }
-    let mut character = if request.character_id.is_empty() {
+    let mut character = if character_id.is_empty() {
         w::Character {
             id: id(),
             profile: Some(w::Profile {
@@ -108,12 +162,11 @@ pub(crate) async fn import_character(
             ..Default::default()
         }
     } else {
-        store::get(&mut db, "character", &request.character_id)
+        store::get(&mut db, "character", &character_id)
             .await?
             .ok_or_else(|| missing("character not found"))?
     };
     if package.profile.is_set() {
-        validate_profile(&package.profile)?;
         character.profile = package.profile;
     }
     if let Some(voice) = package.voice {
@@ -122,23 +175,11 @@ pub(crate) async fn import_character(
     if package.voice_tuning.is_set() {
         character.voice_tuning = package.voice_tuning;
     }
-    if !package.avatar.is_empty() {
-        if model_metadata(&package.avatar).is_none() {
-            return Err(invalid("invalid VRM asset"));
-        }
-        let path = actor.state.join("avatars").join(format!(
-            "{}.vrm",
-            hex::encode(Sha256::digest(&package.avatar))
-        ));
-        if !tokio::fs::try_exists(&path).await? {
-            let staging = actor.state.join("avatars").join(format!("{}.tmp", id()));
-            tokio::fs::write(&staging, &package.avatar).await?;
-            tokio::fs::rename(&staging, &path).await?;
-        }
+    if let Some(path) = avatar {
         character.avatar = path.to_string_lossy().into_owned();
     }
     drop(db);
-    let saved = crate::configuration::save_setting(&actor.db, key, &hash, character).await?;
+    let saved = crate::configuration::save_setting(&actor.db, &mutation, &hash, character).await?;
     actor.announce_snapshot().await?;
     Ok(saved)
 }
@@ -307,26 +348,71 @@ mod tests {
             .await;
         assert!(profile.voice.is_none() && !profile.voice_tuning.is_set());
         assert_eq!(voice.voice.as_deref(), Some(character.voice.as_str()));
+        let import = CharacterImport::prepare(
+            &dir.path().join("avatars"),
+            w::ImportRequest {
+                mutation: Some(w::Mutation {
+                    request_key: "import-voice".into(),
+                    ..Default::default()
+                })
+                .into(),
+                package: Some(voice).into(),
+                ..Default::default()
+            },
+        )?;
         let imported = host
-            .call(move |actor| {
-                Box::pin(import_character(
-                    actor,
-                    w::ImportRequest {
-                        mutation: Some(w::Mutation {
-                            request_key: "import-voice".into(),
-                            ..Default::default()
-                        })
-                        .into(),
-                        package: Some(voice).into(),
-                        ..Default::default()
-                    },
-                ))
-            })
+            .call(move |actor| Box::pin(import_character(actor, import)))
             .await?;
         assert_eq!(imported.voice_tuning, character.voice_tuning);
         assert_eq!(imported.voice, character.voice);
         host.shutdown.cancel();
         running.await?;
+        Ok(())
+    }
+
+    fn vrm() -> Vec<u8> {
+        let json = br#"{"extensions":{"VRMC_vrm":{"meta":{"name":"test"}}}}"#;
+        let total = 20 + json.len();
+        let mut bytes = b"glTF\x02\x00\x00\x00".to_vec();
+        bytes.extend_from_slice(&u32::try_from(total).unwrap_or_default().to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(json.len()).unwrap_or_default().to_le_bytes());
+        bytes.extend_from_slice(b"JSON");
+        bytes.extend_from_slice(json);
+        bytes
+    }
+
+    fn avatar_import(avatar: Vec<u8>) -> w::ImportRequest {
+        w::ImportRequest {
+            mutation: Some(w::Mutation {
+                request_key: "import-avatar".into(),
+                ..Default::default()
+            })
+            .into(),
+            package: Some(w::CharacterPackage {
+                version: 1,
+                avatar,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_import_stores_its_avatar_by_content_before_reaching_the_actor() -> Result<()> {
+        let avatars = tempfile::tempdir()?;
+        let model = vrm();
+        let first = CharacterImport::prepare(avatars.path(), avatar_import(model.clone()))?;
+        let second = CharacterImport::prepare(avatars.path(), avatar_import(model.clone()))?;
+        let path = first.avatar.clone().unwrap_or_default();
+        assert_eq!(second.avatar, Some(path.clone()));
+        assert_eq!(std::fs::read(&path)?, model);
+        assert_eq!(first.package.avatar, Vec::<u8>::new());
+        assert_eq!(std::fs::read_dir(avatars.path())?.count(), 1);
+        let invalid =
+            CharacterImport::prepare(avatars.path(), avatar_import(b"not a model".to_vec()));
+        assert!(invalid.is_err());
+        assert_eq!(std::fs::read_dir(avatars.path())?.count(), 1);
         Ok(())
     }
 
