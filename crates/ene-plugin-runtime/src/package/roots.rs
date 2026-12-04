@@ -74,14 +74,8 @@ impl PluginRoots {
             ),
             _ => anyhow::bail!("invalid plugin path"),
         };
-        let legacy = !source.bundled()
-            && digest.is_none()
-            && Uuid::try_parse(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id);
         let package = Package::load_from(path, source)?;
-        ensure!(
-            id == package.manifest.id || legacy,
-            "plugin directory ID mismatch"
-        );
+        ensure!(id == package.manifest.id, "plugin directory ID mismatch");
         ensure!(
             digest.is_none_or(|value| value == package.revision),
             "plugin revision mismatch"
@@ -113,17 +107,11 @@ impl PluginRoots {
                     tracing::warn!(bundled, "plugin directory entry is unavailable");
                     continue;
                 };
-                let name = entry.file_name();
-                let Some(id) = name
-                    .to_str()
-                    .filter(|name| identifier(name) && relative(name))
-                else {
-                    continue;
-                };
-                // A version store may contain many revisions but has no direct manifest.
+                // `load` refuses a name that is not a plugin ID and a manifest
+                // whose ID differs. A version store may contain many revisions
+                // but has no direct manifest.
                 if entry.file_type().is_ok_and(|ty| ty.is_dir())
-                    && let Ok(package) = self.load(&path.join(id))
-                    && package.manifest.id == id
+                    && let Ok(package) = self.load(&path.join(entry.file_name()))
                 {
                     packages.push(package);
                 }

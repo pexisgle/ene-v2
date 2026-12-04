@@ -33,9 +33,10 @@ fn discovery_reads_only_complete_direct_packages_in_the_two_roots() -> Result<()
     fixture(&download, "sample", b"updated")?;
     assert!(roots.load(&download).is_err());
     assert!(roots.load(&roots.user.join("../plugins/sample")).is_err());
+    // A directory named by a UUID gets no exception from the ID check.
     let old = roots.user.join("1374b0ba-236c-4202-b77c-4a5664ac564b");
     fixture(&old, "legacy", b"x")?;
-    assert_eq!(roots.load(&old)?.manifest.id, "legacy");
+    assert!(roots.load(&old).is_err());
 
     let installed = roots.import(&download)?;
     assert_eq!(
