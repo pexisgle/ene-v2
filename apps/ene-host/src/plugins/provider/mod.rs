@@ -91,13 +91,6 @@ impl PluginProvider {
             ..
         } = resolved;
         crate::plugins::catalog::validate_auth(&provider)?;
-        let has_secret = connection.credential_configured || connection.credential_env.is_some();
-        if has_secret
-            && connection.provider_auth_identity
-                != crate::plugins::catalog::auth_identity(&provider)?
-        {
-            return Err(denied("provider credential permissions changed"));
-        }
         if let Err(reason) = routing::validate(&provider.routing, &endpoint) {
             return Err(denied(reason));
         }

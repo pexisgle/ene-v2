@@ -4,6 +4,7 @@ pub(crate) use auth::{validate_auth, validate_exchange};
 mod discovery;
 pub(crate) use discovery::ensure_bundled;
 mod permissions;
+#[cfg(test)]
 pub(crate) use permissions::auth_identity;
 pub(super) use permissions::{metadata, validate};
 #[cfg(test)]
