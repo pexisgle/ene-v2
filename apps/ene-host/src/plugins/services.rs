@@ -31,6 +31,13 @@ pub(crate) struct PluginServices {
     db: SqlitePool,
 }
 
+/// The host's own storage failed under a plugin call. The guest only learns
+/// the code; the database error stays in the host log.
+pub(crate) fn state_unavailable(error: impl std::fmt::Display) -> Failure {
+    tracing::warn!(%error, "plugin state unavailable");
+    Failure::new("state_unavailable")
+}
+
 impl PluginServices {
     pub(crate) fn new(plugin_id: impl Into<String>, db: SqlitePool) -> Arc<Self> {
         Arc::new(Self {
@@ -41,14 +48,10 @@ impl PluginServices {
 
     /// Reads the record at `id`, or `None` when nothing was written there.
     async fn read(&self, kind: &str, id: &str) -> Result<Option<Value>, Failure> {
-        let mut db = self
-            .db
-            .acquire()
-            .await
-            .map_err(|_| Failure::new("state_unavailable"))?;
+        let mut db = self.db.acquire().await.map_err(state_unavailable)?;
         store::get(&mut db, kind, id)
             .await
-            .map_err(|_| Failure::new("state_unavailable"))
+            .map_err(state_unavailable)
     }
 
     /// Stores `value` under `id`. A value over [`MAX_VALUE_BYTES`] is refused
@@ -58,11 +61,7 @@ impl PluginServices {
         if body.len() > MAX_VALUE_BYTES {
             return Err(Failure::new("invalid_value"));
         }
-        let mut db = self
-            .db
-            .acquire()
-            .await
-            .map_err(|_| Failure::new("state_unavailable"))?;
+        let mut db = self.db.acquire().await.map_err(state_unavailable)?;
         sqlx::query(
             "INSERT INTO records(kind,id,revision,body) VALUES(?,?,1,?)
              ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,revision=revision+1",
@@ -72,7 +71,7 @@ impl PluginServices {
         .bind(body)
         .execute(&mut *db)
         .await
-        .map_err(|_| Failure::new("state_unavailable"))?;
+        .map_err(state_unavailable)?;
         Ok(())
     }
 

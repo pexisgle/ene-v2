@@ -5,6 +5,7 @@ mod token;
 pub(crate) use native::PackageHttp;
 mod stream;
 
+use crate::plugins::services::state_unavailable;
 use crate::{
     error::{denied, invalid},
     model::Models,
@@ -50,17 +51,13 @@ pub(crate) struct PluginProvider {
 
 impl PluginProvider {
     pub(super) async fn check_current(&self) -> Result<(), Failure> {
-        let mut db = self
-            .db
-            .acquire()
-            .await
-            .map_err(|_| Failure::new("state_unavailable"))?;
+        let mut db = self.db.acquire().await.map_err(state_unavailable)?;
         let connection: Option<Connection> = store::get(&mut db, "connection", &self.connection.id)
             .await
-            .map_err(|_| Failure::new("state_unavailable"))?;
+            .map_err(state_unavailable)?;
         let plugin: Option<Plugin> = store::get(&mut db, "plugin", &self.plugin.id)
             .await
-            .map_err(|_| Failure::new("state_unavailable"))?;
+            .map_err(state_unavailable)?;
         if !connection.is_some_and(|selected| {
             selected.enabled && selected.revision == self.connection.revision
         }) || !plugin

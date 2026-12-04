@@ -33,15 +33,6 @@ pub(crate) async fn open(directory: &Path) -> Result<SqlitePool> {
     Ok(pool)
 }
 
-/// Starts the only write transaction the host opens.
-///
-/// `BEGIN IMMEDIATE` reserves the writer before the first read, so two writers
-/// queue instead of one failing on a lock upgrade after it already decided
-/// what to write. Every write path in the host goes through here.
-pub(crate) async fn write_tx(db: &SqlitePool) -> Result<sqlx::Transaction<'static, Sqlite>> {
-    Ok(db.begin_with("BEGIN IMMEDIATE").await?)
-}
-
 /// Truncates the WAL so erased rows leave the filesystem too.
 ///
 /// A checkpoint can fail while another connection still holds a read frame, so

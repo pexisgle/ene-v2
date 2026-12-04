@@ -278,7 +278,7 @@ async fn answer_from(
         .pending
         .get(&request.id)
         .ok_or_else(|| missing("approval no longer pending"))?;
-    if pending.card_only_for(source) {
+    if pending.card.card_only && source != "card" {
         return Err(denied("approval requires a card"));
     }
     check_operation(
@@ -379,12 +379,6 @@ fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -
         return Err(conflict("device activation changed"));
     }
     Ok(())
-}
-
-impl Pending {
-    fn card_only_for(&self, source: &str) -> bool {
-        self.card.card_only && source != "card"
-    }
 }
 
 pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -> Result<Gate> {

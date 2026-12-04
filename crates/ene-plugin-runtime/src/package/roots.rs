@@ -20,14 +20,10 @@ pub struct PluginRoots {
 }
 
 impl PluginRoots {
-    /// Directory distributed alongside the host or desktop executable.
-    pub fn bundled_dir() -> Result<PathBuf> {
-        Ok(std::env::current_exe()?.with_file_name("plugins"))
-    }
-
     pub fn for_data(data: &Path) -> Result<Self> {
         let roots = Self {
-            bundled: Self::bundled_dir()?,
+            // Distributed alongside the host or desktop executable.
+            bundled: std::env::current_exe()?.with_file_name("plugins"),
             user: std::path::absolute(data)?.join("plugins"),
         };
         roots.ensure_separate()?;

@@ -6,7 +6,6 @@
 //! committed rather than what a file happened to hold.
 
 use crate::error::conflict;
-use crate::store;
 use anyhow::{Result, bail, ensure};
 use ene_core::mind::{Message, Receipt, Record, Role, Summary};
 use sqlx::SqlitePool;
@@ -242,7 +241,7 @@ impl Journal {
         let position = i64::try_from(self.length)?;
         let mut next_length = self.length;
         let mut next_summary = self.summary.clone();
-        let mut tx = store::write_tx(&self.db).await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         match &record {
             Record::Entry { message, receipt } => {
                 insert_message(
