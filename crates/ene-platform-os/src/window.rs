@@ -5,6 +5,7 @@
 
 #![cfg(windows)]
 
+use crate::anchor::{Rect, anchored_origin};
 use raw_window_handle::HasWindowHandle;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -87,7 +88,11 @@ impl PodWindow {
         let Some(rect) = self.frame() else {
             return;
         };
-        let (left, top) = anchored_origin(rect, target_bottom, Self::work_area(&rect));
+        let frame = extent(rect);
+        let (left, top) = Self::work_area(&rect)
+            .map_or((frame.left, target_bottom - frame.height), |area| {
+                anchored_origin(frame, target_bottom, extent(area))
+            });
         // SAFETY: `self.0` came from a live window, so it stays a valid handle
         // for as long as the pod exists, and only its position changes.
         let _moved = unsafe {
@@ -177,39 +182,12 @@ impl PodWindow {
     }
 }
 
-fn anchored_origin(frame: RECT, bottom: i32, area: Option<RECT>) -> (i32, i32) {
-    let width = frame.right - frame.left;
-    let height = frame.bottom - frame.top;
-    let top = bottom - height;
-    area.map_or((frame.left, top), |area| {
-        (
-            frame
-                .left
-                .clamp(area.left, (area.right - width).max(area.left)),
-            top.clamp(area.top, (area.bottom - height).max(area.top)),
-        )
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn growing_pod_keeps_its_bottom_and_fits_the_work_area() {
-        let frame = RECT {
-            left: -470,
-            top: 780,
-            right: -10,
-            bottom: 1356,
-        };
-        let area = RECT {
-            left: -1920,
-            top: 0,
-            right: -30,
-            bottom: 1040,
-        };
-        assert_eq!(anchored_origin(frame, 1016, Some(area)), (-490, 440));
-        assert_eq!(anchored_origin(frame, 350, Some(area)), (-490, 0));
+/// `rect` as an origin and a size.
+fn extent(rect: RECT) -> Rect {
+    Rect {
+        left: rect.left,
+        top: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
     }
 }

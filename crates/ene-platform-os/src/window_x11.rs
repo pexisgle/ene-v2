@@ -5,18 +5,10 @@
 //! the bottom edge stays where it was and the window stays in the work area.
 //! Wayland does not let clients place their windows, so it has no handle here.
 
+use crate::anchor::{Rect, anchored_origin};
 use crate::computer::x11::{Display, display, screen};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _, Screen};
-
-/// A rectangle in root-window pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rect {
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-}
 
 /// The pod's X11 window.
 #[derive(Clone, Copy, Debug)]
@@ -115,61 +107,4 @@ fn work_area(display: &Display, screen: &Screen) -> Rect {
         })
         .filter(|area| area.width > 0 && area.height > 0);
     published.unwrap_or(whole)
-}
-
-/// Where the window goes so its bottom sits at `bottom` and it fits in `area`.
-fn anchored_origin(frame: Rect, bottom: i32, area: Rect) -> (i32, i32) {
-    let right = area.left + area.width;
-    let lowest = area.top + area.height;
-    (
-        frame
-            .left
-            .clamp(area.left, (right - frame.width).max(area.left)),
-        (bottom - frame.height).clamp(area.top, (lowest - frame.height).max(area.top)),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const AREA: Rect = Rect {
-        left: 0,
-        top: 0,
-        width: 1600,
-        height: 1000,
-    };
-
-    #[test]
-    fn a_taller_pod_keeps_its_bottom_edge() {
-        let grown = Rect {
-            left: 1092,
-            top: 704,
-            width: 444,
-            height: 560,
-        };
-        assert_eq!(anchored_origin(grown, 936, AREA), (1092, 376));
-    }
-
-    #[test]
-    fn a_pod_taller_than_the_screen_starts_at_the_top() {
-        let grown = Rect {
-            left: 1092,
-            top: 0,
-            width: 444,
-            height: 1200,
-        };
-        assert_eq!(anchored_origin(grown, 936, AREA), (1092, 0));
-    }
-
-    #[test]
-    fn a_pod_dragged_off_screen_comes_back_inside() {
-        let dragged = Rect {
-            left: 1400,
-            top: 900,
-            width: 444,
-            height: 232,
-        };
-        assert_eq!(anchored_origin(dragged, 1132, AREA), (1156, 768));
-    }
 }

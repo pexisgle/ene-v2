@@ -3,6 +3,8 @@
 //! Every adapter here exchanges plain data with its caller; no OS handle or
 //! pointer crosses this crate's boundary.
 
+#[cfg(any(windows, target_os = "linux"))]
+mod anchor;
 pub mod computer;
 mod observation;
 pub use observation::{Observation, ObservedWindow, Window};
