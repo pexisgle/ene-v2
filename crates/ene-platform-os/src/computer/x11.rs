@@ -20,15 +20,16 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-/// The process-wide X11 connection and the screen index it was opened for.
-struct Display {
-    connection: RustConnection,
+/// The process-wide X11 connection and the screen index it was opened for,
+/// shared with the pod window's anchoring.
+pub(crate) struct Display {
+    pub(crate) connection: RustConnection,
     screen: usize,
 }
 
 static DISPLAY: OnceLock<Option<Display>> = OnceLock::new();
 
-fn display() -> Result<&'static Display> {
+pub(crate) fn display() -> Result<&'static Display> {
     DISPLAY
         .get_or_init(|| {
             let (connection, screen) = x11rb::connect(None).ok()?;
@@ -38,7 +39,7 @@ fn display() -> Result<&'static Display> {
         .context("X11 display unavailable")
 }
 
-fn screen(display: &'static Display) -> Result<&'static Screen> {
+pub(crate) fn screen(display: &'static Display) -> Result<&'static Screen> {
     display
         .connection
         .setup()

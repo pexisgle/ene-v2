@@ -23,8 +23,6 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-const _: () = assert!(zwlr_foreign_toplevel_handle_v1::State::Activated as u32 == 2);
-
 /// Owns the native registration for one opted-in desktop observer.
 pub struct Observer(LinuxBackend);
 
@@ -64,11 +62,10 @@ struct ToplevelSnapshot {
     activated: bool,
 }
 
-#[derive(Default)]
 struct ToplevelEntry {
     pending: ToplevelSnapshot,
     committed: ToplevelSnapshot,
-    handle: Option<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1>,
+    handle: zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
 }
 
 #[derive(Default)]
@@ -104,13 +101,6 @@ impl WaylandState {
     }
 
     fn refresh_active(&mut self) {
-        if self.active_id.as_ref().is_some_and(|id| {
-            self.toplevels
-                .get(id)
-                .is_some_and(|e| e.committed.activated)
-        }) {
-            return;
-        }
         self.active_id = self
             .toplevels
             .iter()
@@ -254,16 +244,14 @@ impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()
                     ToplevelEntry {
                         pending: ToplevelSnapshot::default(),
                         committed: ToplevelSnapshot::default(),
-                        handle: Some(toplevel),
+                        handle: toplevel,
                     },
                 );
             }
             zwlr_foreign_toplevel_manager_v1::Event::Finished => {
                 state.finished = true;
                 for entry in state.toplevels.values() {
-                    if let Some(handle) = &entry.handle {
-                        handle.destroy();
-                    }
+                    entry.handle.destroy();
                 }
                 state.toplevels.clear();
                 state.active_id = None;

@@ -5,30 +5,9 @@
 //! the bottom edge stays where it was and the window stays in the work area.
 //! Wayland does not let clients place their windows, so it has no handle here.
 
+use crate::computer::x11::{Display, display, screen};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::OnceLock;
-use x11rb::{
-    connection::Connection as _,
-    protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _, Screen},
-    rust_connection::RustConnection,
-};
-
-/// The process-wide connection and the screen index it was opened for.
-struct Display {
-    connection: RustConnection,
-    screen: usize,
-}
-
-static DISPLAY: OnceLock<Option<Display>> = OnceLock::new();
-
-fn display() -> Option<&'static Display> {
-    DISPLAY
-        .get_or_init(|| {
-            let (connection, screen) = x11rb::connect(None).ok()?;
-            Some(Display { connection, screen })
-        })
-        .as_ref()
-}
+use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _, Screen};
 
 /// A rectangle in root-window pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +51,8 @@ impl PodWindow {
 
     /// The bottom edge, in root coordinates.
     pub fn bottom(self) -> Option<i32> {
-        let display = display()?;
-        let screen = display.connection.setup().roots.get(display.screen)?;
+        let display = display().ok()?;
+        let screen = screen(display).ok()?;
         self.frame(display, screen)
             .map(|frame| frame.top + frame.height)
     }
@@ -81,10 +60,10 @@ impl PodWindow {
     /// Moves the window so its bottom edge sits at `target_bottom`, inside the
     /// desktop's work area.
     pub fn anchor_bottom(self, target_bottom: i32) {
-        let Some(display) = display() else {
+        let Ok(display) = display() else {
             return;
         };
-        let Some(screen) = display.connection.setup().roots.get(display.screen) else {
+        let Ok(screen) = screen(display) else {
             return;
         };
         let Some(frame) = self.frame(display, screen) else {

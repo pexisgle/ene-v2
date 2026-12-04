@@ -1,3 +1,5 @@
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State;
+
 pub(super) fn parse_wm_class(bytes: &[u8]) -> String {
     let mut parts = bytes
         .split(|&byte| byte == 0)
@@ -8,7 +10,7 @@ pub(super) fn parse_wm_class(bytes: &[u8]) -> String {
 }
 
 pub(super) fn wayland_state_is_activated(bytes: &[u8]) -> bool {
-    const ACTIVATED: u32 = 2;
+    const ACTIVATED: u32 = State::Activated as u32;
     let (chunks, _) = bytes.as_chunks::<4>();
     chunks
         .iter()

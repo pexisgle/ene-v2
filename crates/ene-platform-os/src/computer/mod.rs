@@ -11,7 +11,7 @@ mod portal;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
-mod x11;
+pub(crate) mod x11;
 
 #[cfg(windows)]
 use self::windows as native;
@@ -197,17 +197,6 @@ pub async fn portal_capture() -> Result<RgbImage> {
 #[cfg(not(target_os = "linux"))]
 pub async fn portal_capture() -> Result<RgbImage> {
     anyhow::bail!("screen portal unavailable")
-}
-
-/// Verifies that a pointer coordinate lands inside the captured application.
-#[cfg(target_os = "linux")]
-pub fn check_target(point: Option<(i32, i32)>, focus: u64) -> Result<()> {
-    native::check_target(point, focus)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn check_target(_: Option<(i32, i32)>, _: u64) -> Result<()> {
-    anyhow::bail!("desktop capability unavailable")
 }
 
 /// Submits one input action against the desktop it was verified against.
