@@ -121,7 +121,8 @@ impl Placement {
     }
 }
 
-fn pick_output<'a>(config: &CharacterConfig, outputs: &'a [Output]) -> Option<&'a Output> {
+/// The output `config` names, or the first one when it names none that exists.
+pub fn pick_output<'a>(config: &CharacterConfig, outputs: &'a [Output]) -> Option<&'a Output> {
     outputs
         .iter()
         .find(|output| config.monitor.as_deref() == Some(output.name.as_str()))

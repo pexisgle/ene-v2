@@ -10,14 +10,6 @@ pub(crate) use pointer::{Action, Input, Pointer};
 use ene_vrm_wgpu::character::{AvatarState, Character};
 use glam::Vec2;
 
-#[cfg(windows)]
-pub(crate) fn pick_output<'a>(config: &Config, outputs: &'a [Output]) -> Option<&'a Output> {
-    outputs
-        .iter()
-        .find(|output| config.monitor.as_deref() == Some(output.name.as_str()))
-        .or(outputs.first())
-}
-
 #[derive(Default)]
 pub(crate) struct HitRegions(pub Vec<(u64, Rect)>);
 

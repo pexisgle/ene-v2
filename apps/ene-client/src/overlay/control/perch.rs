@@ -1,8 +1,9 @@
 //! Keeps a seated avatar on the top edge of a native window.
 
 use super::Control;
-use crate::overlay::{core::avatar::Event, desktop::pick_output};
+use crate::overlay::core::avatar::Event;
 use ene_platform_os::perch::ForegroundWindow;
+use ene_vrm_wgpu::pick_output;
 use glam::Vec2;
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ impl Control {
         let key = actor.key;
         let left = left as f32;
         let width = (right as f32 - left).max(1.);
-        let x = output.origin.x + position[0] * output.units_per_logical_pixel;
+        let x = output.desktop_position(Vec2::from(position)).x;
         self.perches.insert(
             key,
             Perched {
@@ -61,12 +62,8 @@ impl Control {
             return;
         }
         self.last_perch = Some(now);
-        let perched: Vec<u64> = self.perches.keys().copied().collect();
         let mut lost = Vec::new();
-        for key in perched {
-            let Some(perch) = self.perches.get(&key) else {
-                continue;
-            };
+        for (&key, perch) in &self.perches {
             let Some([left, top, right, _]) = perch.window.bounds() else {
                 lost.push(key);
                 continue;
