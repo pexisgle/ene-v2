@@ -50,15 +50,6 @@ impl From<MemoryRow> for w::Memory {
     }
 }
 
-/// Characters that end a token. They are all ASCII or full-width punctuation,
-/// so no word boundary is lost when a query mixes Japanese and Latin text.
-const SEPARATORS: [char; 28] = [
-    ',', '.', '、', '。', '!', '?', '！', '？', ':', ';', '「', '」', '(', ')', '（', '）', '[',
-    ']', '【', '】', '・', '…', '/', '\\', '"', '\'', '“', '”',
-];
-
-const TERM_LIMIT: usize = 16;
-
 /// Characters of pinned memory a single recall may carry. Counting characters
 /// rather than UTF-8 bytes keeps a Japanese fact from costing three times the
 /// budget of the same fact in Latin script.
@@ -66,46 +57,6 @@ const PINNED_CHARS: usize = 3000;
 
 /// How often the host embeds memories the current model has not seen yet.
 const BACKFILL_INTERVAL: Duration = Duration::from_secs(30);
-
-fn wide(character: char) -> bool {
-    let code = u32::from(character);
-    (0x3000..=0x30FF).contains(&code)
-        || (0x3400..=0x4DBF).contains(&code)
-        || (0x4E00..=0x9FFF).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0xFF00..=0xFFEF).contains(&code)
-}
-
-fn quoted(term: &str) -> String {
-    format!("\"{}\"", term.replace('"', "\"\""))
-}
-
-/// Terms for the `trigram` FTS5 index. ASCII words stay whole, while CJK runs
-/// become overlapping three-character windows: a spaced query such as
-/// `苺ミルクは好き` then still matches a stored `苺ミルクが好き` through `ミルク`,
-/// where a single phrase would fail on the differing particle.
-fn fts_terms(query: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    for token in
-        query.split(|character: char| character.is_whitespace() || SEPARATORS.contains(&character))
-    {
-        if terms.len() >= TERM_LIMIT {
-            break;
-        }
-        if token.chars().nth(2).is_none() {
-            continue;
-        }
-        if token.chars().any(wide) {
-            let characters: Vec<char> = token.chars().take(TERM_LIMIT - terms.len() + 2).collect();
-            for window in characters.windows(3) {
-                terms.push(quoted(&window.iter().collect::<String>()));
-            }
-        } else {
-            terms.push(quoted(token));
-        }
-    }
-    terms
-}
 
 async fn search(
     db: &mut SqliteConnection,
@@ -116,7 +67,7 @@ async fn search(
     include_superseded: bool,
 ) -> Result<Vec<MemoryRow>> {
     let query = query.trim();
-    let terms = fts_terms(query);
+    let terms = ene_core::mind::fts_terms(query);
     if !terms.is_empty() {
         // `?` binds `include_superseded`: corrected memories stay reachable for
         // explicit search while automatic recall only sees current ones.
