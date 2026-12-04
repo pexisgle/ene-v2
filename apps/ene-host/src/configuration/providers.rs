@@ -4,8 +4,6 @@ use anyhow::Result;
 use ene_rpc::{Connection, Plugin, ProviderKind, ProviderPreset};
 use sqlx::SqliteConnection;
 
-mod rename_openai;
-pub(crate) use rename_openai::rename_openai;
 const OPENAI_GRANT: &str = "f4ae513d01c3e4b879205e7e398e63806abfc850dd7e1a1105eb654ea879dcc8";
 
 pub(crate) async fn authority(

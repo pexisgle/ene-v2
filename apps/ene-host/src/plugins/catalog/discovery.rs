@@ -1,5 +1,5 @@
 //! Resolve each host plugin ID from its bundled version and its installed user release.
-use super::{Package, legacy};
+use super::Package;
 use crate::{actor::Host, plugins::registration, store};
 use anyhow::Result;
 use ene_plugin_runtime::PluginRoots;
@@ -15,12 +15,6 @@ pub(crate) async fn ensure_bundled(host: &Host) -> Result<()> {
     let roots = crate::plugins::roots(&db)?;
     let scan = roots.clone();
     let packages = tokio::task::spawn_blocking(move || scan.discover()).await??;
-    legacy::upgrade(host, &db, &roots, &packages).await?;
-    if let Some(old) =
-        crate::configuration::providers::rename_openai(host, &roots, &packages).await?
-    {
-        super::super::installation::retire_legacy(&roots, &old).await?;
-    }
     reconcile(host, &db, &roots, packages).await
 }
 
@@ -115,9 +109,6 @@ async fn select(
             None,
         )
         .await?;
-        if let Some(old) = old.filter(|p| Path::new(&p.path) != package.root) {
-            super::super::installation::retire_legacy(roots, old).await?;
-        }
         return Ok(true);
     }
     Ok(false)
@@ -189,86 +180,6 @@ mod tests {
         PrivateDir::ensure(root)?
             .ensure_dir("example")?
             .write_atomic_durable("manifest.json", &serde_json::to_vec(&manifest)?)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn upgrading_the_bundled_layout_distinguishes_shipped_bytes_from_user_releases()
-    -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let install = tempfile::tempdir()?;
-        let roots = PluginRoots {
-            bundled: install.path().join("plugins"),
-            user: state.path().join("plugins"),
-        };
-        let (host, running) = Actor::start(state.path().into()).await?;
-        let db = host
-            .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
-            .await?;
-        let distribution = crate::plugins::roots(&db)?;
-        let mut tx = db.begin().await?;
-        sqlx::query("DELETE FROM records WHERE kind='plugin' OR (kind='migration' AND id='two-plugin-roots-v1')").execute(&mut *tx).await?;
-        drop(PrivateDir::ensure(&roots.user)?);
-        drop(PrivateDir::ensure(&roots.bundled)?);
-        let mut old_folders = Vec::new();
-        for id in ["anthropic", "gemini"] {
-            let former = roots.user.join(uuid::Uuid::new_v4().to_string());
-            let staged = PrivateDir::ensure(&former)?;
-            let bundled = distribution.load(&distribution.bundled.join(id))?;
-            let raw = bundled.code("manifest.json")?;
-            let mut descriptor: serde_json::Value = serde_json::from_slice(raw)?;
-            if id == "anthropic" {
-                staged.write_atomic_durable("manifest.json", raw)?;
-                staged.write_atomic_durable("operator-notes.txt", b"keep")?;
-            } else {
-                descriptor["version"] = json!("0.9.0");
-                staged.write_atomic_durable("manifest.json", &serde_json::to_vec(&descriptor)?)?;
-            }
-            drop(staged);
-            let former_package = roots.load(&former)?;
-            let mut registered = super::super::metadata(&former_package, false)?;
-            registered.path = former.to_str().unwrap().to_owned();
-            store::put_setting(&mut tx, 0, &mut registered).await?;
-            descriptor["version"] = json!("1.1.0");
-            PrivateDir::ensure(roots.bundled.join(id))?
-                .write_atomic_durable("manifest.json", &serde_json::to_vec(&descriptor)?)?;
-            old_folders.push(former);
-        }
-        tx.commit().await?;
-        let packages = roots.discover()?;
-        legacy::upgrade(&host, &db, &roots, &packages).await?;
-        reconcile(&host, &db, &roots, packages).await?;
-        let mut read = db.acquire().await?;
-        for id in ["anthropic", "gemini"] {
-            let active: w::Plugin = store::get(&mut read, "plugin", id).await?.unwrap();
-            assert_eq!(Path::new(&active.path), roots.bundled.join(id));
-            assert_eq!(active.version, "1.1.0");
-            assert!(!active.enabled);
-        }
-        assert!(
-            store::get::<String>(&mut read, "user_plugin_release", "anthropic")
-                .await?
-                .is_none()
-        );
-        let custom = store::get::<String>(&mut read, "user_plugin_release", "gemini")
-            .await?
-            .unwrap();
-        assert_eq!(
-            roots
-                .load(&roots.user.join("gemini").join(custom))?
-                .manifest
-                .version,
-            "0.9.0"
-        );
-        assert_eq!(
-            std::fs::read(old_folders[0].join("operator-notes.txt"))?,
-            b"keep"
-        );
-        assert!(!old_folders[0].join("manifest.json").exists());
-        assert!(!old_folders[1].exists());
-        drop(read);
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 

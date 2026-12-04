@@ -3,8 +3,6 @@ mod auth;
 pub(crate) use auth::{validate_auth, validate_exchange};
 mod discovery;
 pub(crate) use discovery::ensure_bundled;
-mod legacy;
-pub(crate) use legacy::OLD_OPENAI_DIGEST;
 mod permissions;
 pub(crate) use permissions::auth_identity;
 pub(super) use permissions::{metadata, validate};
@@ -179,8 +177,7 @@ impl ResolvedProvider {
             .unwrap_or(&self.package.revision);
         // The two original Rig spaces already have stored vectors under their connection fingerprint.
         let legacy = matches!((connection.plugin_id.as_str(), &self.route, version),
-            ("openai", ProviderRoute::Rig(id), "openai-v1")
-            | ("ene-openai", ProviderRoute::Rig(id), "ene-openai-v1") if id == "openai")
+            ("openai", ProviderRoute::Rig(id), "openai-v1") if id == "openai")
             || matches!((connection.plugin_id.as_str(), &self.route, version),
             ("sakura", ProviderRoute::Rig(id), "sakura-v1") if id == "sakura");
         let endpoint = self.endpoint.trim_end_matches('/');

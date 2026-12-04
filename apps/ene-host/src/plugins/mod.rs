@@ -1,6 +1,7 @@
 pub(crate) mod catalog;
-mod installation;
 mod registration;
+#[cfg(test)]
+mod registration_tests;
 pub(crate) use registration::put_plugin;
 pub(crate) mod provider;
 pub mod runtime;
