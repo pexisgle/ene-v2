@@ -416,8 +416,7 @@ impl HttpGrants for PluginProvider {
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             self.check_current().await?;
-            self.grant.authorize_async(provider, headers).await?;
-            self.check_current().await
+            self.grant.authorize_async(provider, headers).await
         })
     }
 }
@@ -436,10 +435,7 @@ impl ProviderServices {
 
 impl Services for ProviderServices {
     fn check(&self) -> BoxFuture<'_, Result<(), Failure>> {
-        Box::pin(async move {
-            self.provider.check_current().await?;
-            self.broker.check()
-        })
+        Box::pin(async move { self.broker.check() })
     }
 
     fn handle(&self, request: ServiceRequest) -> BoxFuture<'_, Result<Value, Failure>> {
@@ -452,6 +448,9 @@ impl Services for ProviderServices {
                     return Ok(Value::Null);
                 }
                 ServiceRequest::HttpOpen { request } => {
+                    // A request opened after the connection or package changed
+                    // would carry a stale grant; reads of an open one need no check.
+                    self.provider.check_current().await?;
                     self.broker
                         .open(&self.provider.grant.provider, self.provider.route(request))
                         .await?

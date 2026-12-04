@@ -44,17 +44,6 @@ impl PackageHttp {
         Ok(request)
     }
 
-    fn verified(&self, response: Response<LazyBody>) -> Response<LazyBody> {
-        let provider = self.provider.clone();
-        response.map(move |body| {
-            Box::pin(async move {
-                let bytes = body.await?;
-                provider.check_current().await.map_err(|_| plugin_error())?;
-                Ok(bytes)
-            }) as LazyBody
-        })
-    }
-
     fn route(&self, mut request: Request<Bytes>) -> Request<Bytes> {
         *request.body_mut() =
             routing::apply(&self.provider.routing, std::mem::take(request.body_mut()));
@@ -76,7 +65,6 @@ impl HttpClientExt for PackageHttp {
                         .map_err(|_| plugin_error())?,
                 )
                 .await
-                .map(|response| this.verified(response))
         }
     }
 
@@ -89,7 +77,6 @@ impl HttpClientExt for PackageHttp {
             this.transport
                 .send_multipart(this.prepare(request).await.map_err(|_| plugin_error())?)
                 .await
-                .map(|response| this.verified(response))
         }
     }
 
@@ -97,24 +84,12 @@ impl HttpClientExt for PackageHttp {
         &self,
         request: Request<Bytes>,
     ) -> http_client::Result<StreamingResponse> {
-        use futures_util::StreamExt as _;
-        let response = self
-            .transport
+        self.transport
             .send_streaming(
                 self.prepare(self.route(request))
                     .await
                     .map_err(|_| plugin_error())?,
             )
-            .await?;
-        let provider = self.provider.clone();
-        Ok(response.map(move |mut body| {
-            Box::pin(async_stream::try_stream! {
-                while let Some(chunk) = body.next().await {
-                    provider.check_current().await.map_err(|_| plugin_error())?;
-                    yield chunk?;
-                }
-                provider.check_current().await.map_err(|_| plugin_error())?;
-            }) as rig_core::http_client::BoxedStream
-        }))
+            .await
     }
 }
