@@ -6,7 +6,9 @@ use crate::overlay::{
     desktop::Config,
 };
 use anyhow::{Context, Result, ensure};
-use ene_vrm_wgpu::character::{AvatarState, Character, validate_config};
+use ene_vrm_wgpu::character::{
+    AvatarState, Character, valid_position, valid_size, validate_config,
+};
 
 impl Control {
     pub(super) fn command(&mut self, command: Command, request: Option<u64>) -> Result<Reply> {
@@ -65,10 +67,7 @@ impl Control {
                 character,
                 size_percent,
             } => {
-                ensure!(
-                    (50. ..=200.).contains(&size_percent),
-                    "invalid avatar scale"
-                );
+                ensure!(valid_size(size_percent), "invalid avatar scale");
                 let index = self.index(&character)?;
                 self.characters[index].config.size_percent = size_percent;
             }
@@ -180,9 +179,7 @@ impl Control {
         position: Option<[f32; 2]>,
     ) -> Result<()> {
         ensure!(
-            position.is_none_or(|point| point
-                .into_iter()
-                .all(|v| v.is_finite() && v.abs() <= 1_000_000.)),
+            valid_position(position),
             "place requires finite logical coordinates"
         );
         let actor = &mut self.characters[index];

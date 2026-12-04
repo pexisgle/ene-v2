@@ -69,6 +69,16 @@ impl Output {
         (desktop - self.origin) / self.units_per_logical_pixel
     }
 
+    /// Clamps a desktop-space rectangle, padded by two pixels, into this
+    /// output's logical pixels.
+    pub fn clip(&self, desktop: Rect) -> Option<Rect> {
+        let padding = Vec2::splat(2.);
+        let min = (self.logical_position(desktop.min) - padding).max(Vec2::ZERO);
+        let max = (self.logical_position(desktop.max) + padding)
+            .min(self.size / self.units_per_logical_pixel);
+        (min.is_finite() && max.is_finite() && min.cmplt(max).all()).then_some(Rect { min, max })
+    }
+
     pub fn buffer_size(&self) -> Option<[u32; 2]> {
         let size = (self.size * self.buffer_scale).round();
         size.cmpgt(Vec2::ZERO)
@@ -104,16 +114,10 @@ impl Placement {
     }
 
     pub(crate) fn region(self, output: &Output, bounds: Bounds) -> Option<Rect> {
-        let padding = Vec2::splat(2.);
-        let min =
-            (output.logical_position(self.project(Vec3::new(bounds.min.x, bounds.max.y, 0.)))
-                - padding)
-                .max(Vec2::ZERO);
-        let max =
-            (output.logical_position(self.project(Vec3::new(bounds.max.x, bounds.min.y, 0.)))
-                + padding)
-                .min(output.size / output.units_per_logical_pixel);
-        (min.is_finite() && max.is_finite() && min.cmplt(max).all()).then_some(Rect { min, max })
+        output.clip(Rect {
+            min: self.project(Vec3::new(bounds.min.x, bounds.max.y, 0.)),
+            max: self.project(Vec3::new(bounds.max.x, bounds.min.y, 0.)),
+        })
     }
 }
 
@@ -182,7 +186,6 @@ pub enum AvatarEvent {
     State {
         character: String,
         status: AvatarStatus,
-        error: Option<String>,
         expressions: Vec<String>,
     },
     Finished {
@@ -196,16 +199,6 @@ pub enum AvatarEvent {
     },
 }
 
-impl AvatarEvent {
-    pub fn character(&self) -> &str {
-        match self {
-            Self::State { character, .. }
-            | Self::Finished { character, .. }
-            | Self::Head { character, .. } => character,
-        }
-    }
-}
-
 /// One entry of the output a character frame produced.
 #[derive(Debug)]
 pub enum FrameOutput {
@@ -214,8 +207,9 @@ pub enum FrameOutput {
     Event(AvatarEvent),
 }
 
-/// Preset motions that rest in place instead of gesturing.
-const RESTING_MOTIONS: &[&str] = &[
+/// Preset motions that rest in place instead of gesturing, and loop while
+/// they do.
+pub const RESTING_MOTIONS: &[&str] = &[
     "idle-breath",
     "idle-sway",
     "idle-hands-behind",

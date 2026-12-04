@@ -53,11 +53,13 @@ pub fn instance() -> Instance {
 
 impl Graphics {
     pub fn open(instance: &Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
-        let adapter = native_result(instance.request_adapter(&RequestAdapterOptions {
+        // Vulkan and DX12 resolve wgpu's initialization and error scopes during
+        // the native call, so blocking on these futures returns at once.
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
             compatible_surface: surface,
             power_preference: PowerPreference::LowPower,
             ..Default::default()
-        }))?
+        }))
         .context("no wgpu adapter for the avatar overlay")?;
         let available = adapter.limits();
         let limits = Limits {
@@ -70,12 +72,12 @@ impl Graphics {
         };
         // Some adapters expose a smaller 3D/array texture budget than the
         // defaults. This renderer only creates 2D textures.
-        let (device, queue) = native_result(adapter.request_device(&DeviceDescriptor {
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             label: Some("avatar"),
             required_limits: limits,
             memory_hints: MemoryHints::MemoryUsage,
             ..Default::default()
-        }))??;
+        }))?;
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
         device.set_device_lost_callback(move |reason, message| {
@@ -139,7 +141,7 @@ impl Graphics {
             source: ShaderSource::Wgsl(include_str!("gpu/shader.wgsl").into()),
         });
         let white = model::texture(&device, &queue, 1, 1, &[255; 4]);
-        if let Some(error) = native_result(scope.pop())? {
+        if let Some(error) = pollster::block_on(scope.pop()) {
             anyhow::bail!("{error}");
         }
         Ok(Self {
@@ -204,10 +206,4 @@ fn binding(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
         binding,
         resource: buffer.as_entire_binding(),
     }
-}
-
-/// Vulkan and DX12 resolve wgpu's initialization and error scopes during the
-/// native call, so blocking on the future returns an already-settled result.
-fn native_result<T>(future: impl std::future::Future<Output = T>) -> Result<T> {
-    Ok(pollster::block_on(future))
 }

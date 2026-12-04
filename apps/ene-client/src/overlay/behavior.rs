@@ -3,10 +3,11 @@
 use crate::overlay::{
     core::{
         avatar::{Command, Request},
-        behavior::{Activity, BehaviorArbiter, Motion, Selection, is_resting_motion},
+        behavior::{Activity, BehaviorArbiter, Motion, Selection},
     },
     renderer::motion_path,
 };
+use ene_vrm_wgpu::is_resting_motion;
 use std::{collections::HashMap, path::Path};
 
 #[derive(Default)]

@@ -1,6 +1,7 @@
 //! Durable renderer placement, scoped to the Desktop client that owns it.
 
 use crate::overlay::core::avatar::{CharacterConfig as Config, PlacementChanges};
+use ene_vrm_wgpu::character::valid_position;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -198,13 +199,7 @@ fn read(path: &Path) -> io::Result<Layouts> {
         ));
     }
     let mut layouts: Layouts = serde_json::from_slice(&bytes)?;
-    layouts.retain(|_, saved| {
-        saved.local.position.is_none_or(|position| {
-            position
-                .iter()
-                .all(|value| value.is_finite() && value.abs() <= 1_000_000.)
-        })
-    });
+    layouts.retain(|_, saved| valid_position(saved.local.position));
     Ok(layouts)
 }
 

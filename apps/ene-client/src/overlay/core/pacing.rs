@@ -47,6 +47,5 @@ mod tests {
         assert_eq!(FrameRate::select(true, false, false), FrameRate::Idle);
         assert_eq!(FrameRate::select(true, true, false), FrameRate::Active);
         assert_eq!(FrameRate::select(true, true, true), FrameRate::Paused);
-        assert_eq!(FrameRate::select(true, false, false), FrameRate::Idle);
     }
 }

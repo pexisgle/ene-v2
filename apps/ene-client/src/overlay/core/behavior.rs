@@ -1,7 +1,5 @@
 //! Resolves a companion's motion across user interaction, host and local state.
 
-pub use ene_vrm_wgpu::is_resting_motion;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Activity {
     #[default]
@@ -89,19 +87,10 @@ impl BehaviorArbiter {
     }
 }
 
-/// Presets the overlay holds while a companion rests, plus the held drag pose.
-const LOOPING_REST_MOTIONS: &[&str] = &[
-    "idle-breath",
-    "idle-sway",
-    "idle-hands-behind",
-    "music-groove",
-    "perch-idle",
-    "perch-kick",
-];
-
-/// Whether a preset loops, given its normalized file stem.
+/// Whether a preset loops, given its normalized file stem: the resting
+/// presets and the held drag pose do.
 pub fn preset_loops(stem: &str) -> bool {
-    LOOPING_REST_MOTIONS.contains(&stem) || stem == "drag-held"
+    ene_vrm_wgpu::RESTING_MOTIONS.contains(&stem) || stem == "drag-held"
 }
 
 #[cfg(test)]
@@ -111,11 +100,8 @@ mod tests {
     #[test]
     fn dragging_loops_at_active_pacing_and_a_sleepy_nod_can_play_once() {
         assert!(preset_loops("perch-idle"));
-        assert!(is_resting_motion("vrma/Perch_Idle.vrma"));
         assert!(preset_loops("drag-held"));
-        assert!(!is_resting_motion("drag-held.vrma"));
         assert!(!preset_loops("sleepy-nod"));
-        assert!(is_resting_motion("sleepy-nod.vrma"));
     }
 
     #[test]

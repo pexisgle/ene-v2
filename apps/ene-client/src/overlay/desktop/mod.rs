@@ -31,7 +31,7 @@ impl HitRegions {
             if let Some(placement) = character.placement
                 && let Some(head) = character.head()
                 && let Some(footprint) = footprint(head, placement)
-                && let Some(rect) = region(output, footprint)
+                && let Some(rect) = output.clip(footprint)
             {
                 self.0.push((character.key, rect));
             }
@@ -69,13 +69,4 @@ fn footprint(head: Vec2, placement: Placement) -> Option<Rect> {
         max: Vec2::new(head.x.max(placement.origin.x) + reach, placement.origin.y),
     };
     (rect.min.is_finite() && rect.max.is_finite() && rect.min.cmplt(rect.max).all()).then_some(rect)
-}
-
-/// Clamps one desktop-space footprint into the logical pixels of an output.
-fn region(output: &Output, desktop: Rect) -> Option<Rect> {
-    let padding = Vec2::splat(2.);
-    let min = (output.logical_position(desktop.min) - padding).max(Vec2::ZERO);
-    let max = (output.logical_position(desktop.max) + padding)
-        .min(output.size / output.units_per_logical_pixel);
-    (min.is_finite() && max.is_finite() && min.cmplt(max).all()).then_some(Rect { min, max })
 }

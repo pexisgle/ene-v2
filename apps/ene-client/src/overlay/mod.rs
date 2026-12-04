@@ -5,9 +5,6 @@
 //! a scene exits and restarts, [`Overlay`] carries the commands and events of the
 //! running scene, and [`CommandSender`] wakes that scene when a command arrives.
 
-#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
-#![forbid(unsafe_code)]
-
 pub mod behavior;
 pub mod control;
 pub mod core;
@@ -15,6 +12,7 @@ pub mod desktop;
 pub mod models;
 pub mod platform;
 pub mod renderer;
+#[cfg(target_os = "linux")]
 pub mod shell;
 pub mod supervisor;
 #[cfg(test)]

@@ -149,8 +149,8 @@ impl GpuModel {
             .iter()
             .map(|material| GpuMaterial::upload(gpu, material, &textures))
             .collect();
-        let out_of_memory = super::native_result(oom.pop())?;
-        let invalid = super::native_result(scope.pop())?;
+        let out_of_memory = pollster::block_on(oom.pop());
+        let invalid = pollster::block_on(scope.pop());
         if let Some(error) = out_of_memory.or(invalid) {
             anyhow::bail!("{error}");
         }

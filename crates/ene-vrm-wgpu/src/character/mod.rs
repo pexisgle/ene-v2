@@ -101,12 +101,12 @@ pub enum AvatarState {
 }
 
 impl AvatarState {
-    pub fn status(&self) -> (AvatarStatus, Option<String>) {
+    pub fn status(&self) -> AvatarStatus {
         match self {
-            Self::Loading => (AvatarStatus::Loading, None),
-            Self::Ready => (AvatarStatus::Ready, None),
-            Self::Suspended => (AvatarStatus::Suspended, None),
-            Self::Error(error) => (AvatarStatus::Error, Some(error.clone())),
+            Self::Loading => AvatarStatus::Loading,
+            Self::Ready => AvatarStatus::Ready,
+            Self::Suspended => AvatarStatus::Suspended,
+            Self::Error(_) => AvatarStatus::Error,
         }
     }
 }
@@ -116,10 +116,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
         asset_path(path)?;
     }
     anyhow::ensure!(
-        (50. ..=200.).contains(&config.size_percent)
-            && config.position.is_none_or(|p| p
-                .into_iter()
-                .all(|v| v.is_finite() && v.abs() <= 1_000_000.)),
+        valid_size(config.size_percent) && valid_position(config.position),
         "invalid size or position"
     );
     anyhow::ensure!(
@@ -131,6 +128,20 @@ pub fn validate_config(config: &Config) -> Result<()> {
         "expected .vrm or .vrma path"
     );
     Ok(())
+}
+
+/// Whether a size percentage is one a character may be drawn at.
+pub fn valid_size(size_percent: f32) -> bool {
+    (50. ..=200.).contains(&size_percent)
+}
+
+/// Whether a foot position is absent or finite logical pixels within reach.
+pub fn valid_position(position: Option<[f32; 2]>) -> bool {
+    position.is_none_or(|point| {
+        point
+            .into_iter()
+            .all(|v| v.is_finite() && v.abs() <= 1_000_000.)
+    })
 }
 
 fn has_extension(path: &str, extension: &str) -> bool {
@@ -173,11 +184,6 @@ impl Character {
                 .motion
                 .as_deref()
                 .is_some_and(|path| !is_resting_motion(path))
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn times(&self) -> Vec<f32> {
-        self.playback.times()
     }
 
     pub fn reload(&mut self, loader: &Loader, request: Option<u64>, output: &mut Vec<FrameOutput>) {
@@ -235,15 +241,13 @@ impl Character {
     }
 
     fn notify(&self, output: &mut Vec<FrameOutput>) {
-        let (status, error) = self.state.status();
         let expressions = self
             .avatar
             .as_ref()
             .map_or_else(Vec::new, |avatar| avatar.model.expressions.names());
         output.push(FrameOutput::Event(AvatarEvent::State {
             character: self.id.clone(),
-            status,
-            error,
+            status: self.state.status(),
             expressions,
         }));
     }
