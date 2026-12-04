@@ -19,8 +19,9 @@ use windows::Win32::{
         Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromRect},
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SET_WINDOW_POS_FLAGS,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
     },
 };
 
@@ -62,6 +63,13 @@ impl PodWindow {
         };
     }
 
+    /// Moves the window to `left`, `top` as the topmost window, as `flags` allow.
+    fn place(self, left: i32, top: i32, flags: SET_WINDOW_POS_FLAGS) -> windows::core::Result<()> {
+        // SAFETY: `self.0` came from a live window, so it stays a valid handle
+        // for as long as the pod exists, and only its position and z-order change.
+        unsafe { SetWindowPos(self.0, Some(HWND_TOPMOST), left, top, 0, 0, flags) }
+    }
+
     /// The window's bottom edge, in virtual-screen pixels.
     pub fn bottom(&self) -> Option<i32> {
         self.frame().map(|rect| rect.bottom)
@@ -83,35 +91,12 @@ impl PodWindow {
             .map_or((frame.left, target_bottom - frame.height), |area| {
                 anchored_origin(frame, target_bottom, extent(area))
             });
-        // SAFETY: `self.0` came from a live window, so it stays a valid handle
-        // for as long as the pod exists, and only its position changes.
-        let _moved = unsafe {
-            SetWindowPos(
-                self.0,
-                Some(HWND_TOPMOST),
-                left,
-                top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
+        let _moved = self.place(left, top, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     /// Keeps the pod above other windows without activating it.
     pub fn keep_topmost(self) {
-        // SAFETY: `self.0` is a live window handle (see `for_window`).
-        let _moved = unsafe {
-            SetWindowPos(
-                self.0,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
+        let _moved = self.place(0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     /// Drops the DWM frame, rounding and border so the pod looks frameless.
@@ -147,19 +132,7 @@ impl PodWindow {
         };
         let left = left.clamp(area.left, (area.right - width).max(area.left));
         let top = (y - height + 48).clamp(area.top, (area.bottom - height).max(area.top));
-        // SAFETY: this only changes the position of the live pod window.
-        unsafe {
-            SetWindowPos(
-                self.0,
-                Some(HWND_TOPMOST),
-                left,
-                top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        }
-        .ok()?;
+        self.place(left, top, SWP_NOSIZE | SWP_NOACTIVATE).ok()?;
         Some(x <= left + width / 2)
     }
 }
