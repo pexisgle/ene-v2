@@ -44,6 +44,23 @@ pub(crate) fn entry(account: &str) -> Result<Entry, Error> {
     PlatformStore::new()?.build("ene-host", account, None)
 }
 
+/// Reports a missing or locked system keychain as such, so the owner learns
+/// why a key could not be saved instead of seeing a generic failure.
+fn native(error: Error) -> anyhow::Error {
+    match error {
+        Error::NoStorageAccess(_) | Error::PlatformFailure(_) | Error::NoDefaultStore => {
+            crate::error::ApiError(
+                connectrpc::ErrorCode::FailedPrecondition,
+                KEYCHAIN_UNAVAILABLE,
+            )
+            .into()
+        }
+        other => other.into(),
+    }
+}
+
+pub(crate) const KEYCHAIN_UNAVAILABLE: &str = "system keychain unavailable";
+
 pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
     if env_truthy("ENE_HOST_SESSION_CREDENTIALS") {
         return SESSION_SECRETS
@@ -60,7 +77,9 @@ pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("headless credential not found"));
     }
-    Ok(entry(account)?.get_password()?)
+    entry(account)
+        .and_then(|entry| entry.get_password())
+        .map_err(native)
 }
 
 pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) -> Result<()> {
@@ -94,13 +113,13 @@ pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) 
         write_headless_file(&path, &map)?;
         return Ok(());
     }
-    let entry = entry(account)?;
+    let entry = entry(account).map_err(native)?;
     if let Some(secret) = secret {
-        entry.set_password(secret)?;
+        entry.set_password(secret).map_err(native)?;
     } else if let Err(error) = entry.delete_credential()
         && !matches!(error, Error::NoEntry)
     {
-        return Err(error.into());
+        return Err(native(error));
     }
     Ok(())
 }

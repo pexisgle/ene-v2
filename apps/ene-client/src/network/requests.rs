@@ -72,14 +72,31 @@ async fn forward(
         .unwrap_or("操作に失敗しました。");
     let message = if saving_connection {
         match message {
-            "invalid provider endpoint" | "provider endpoint requires HTTPS or local HTTP" =>
-                "URL を確認してください。HTTPS またはローカルの HTTP を指定し、クエリや # 以降は除いてください。",
-            "unknown native provider" => "専用 API のアダプターが見つかりません。サービスを選び直すか、詳細設定を確認してください。",
+            "invalid provider endpoint" | "provider endpoint requires HTTPS or local HTTP" => {
+                "URL を確認してください。HTTPS またはローカルの HTTP を指定し、クエリや # 以降は除いてください。"
+            }
+            "unknown native provider" => {
+                "専用 API のアダプターが見つかりません。サービスを選び直すか、詳細設定を確認してください。"
+            }
+            "connection endpoint is outside the plugin's declared destinations" => {
+                "このサービスはこの URL に接続できません。URL を確認するか、「OpenAI 互換」を選んでください。"
+            }
             "unsupported provider configuration" => "接続方式に必要な項目を入力してください。",
-            "provider options must be a JSON object" => "詳細設定には JSON オブジェクトを入力してください。",
+            "provider options must be a JSON object" => {
+                "詳細設定には JSON オブジェクトを入力してください。"
+            }
             _ => message,
         }
-    } else { message }.to_owned();
+    } else {
+        message
+    };
+    let message = match message {
+        "system keychain unavailable" =>
+            "OS のキーチェーンを使えないため API キーを保存できません。キーチェーンを有効にするか、環境変数で指定してください。",
+        "host operation failed" => "操作に失敗しました。",
+        _ => message,
+    }
+    .to_owned();
     let update = if setup {
         Update::SetupFailed(message)
     } else if conflict {
