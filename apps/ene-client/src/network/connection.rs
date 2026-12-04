@@ -219,7 +219,7 @@ mod tests {
             explicit.as_os_str(),
         ])?;
         let dirs = directories::ProjectDirs::from("", "", "ene").context("project directories")?;
-        let paths = crate::Paths::resolve(&args, &crate::Overrides::new(&args), &dirs)?;
+        let paths = crate::Paths::resolve(&args, &dirs)?;
         let remote = remote_path(&root.path().join("desktop-v2.json"));
         save_remote_host(
             &remote,

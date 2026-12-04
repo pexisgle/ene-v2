@@ -337,40 +337,26 @@ async fn export(
     } else {
         package.warnings.join("\n")
     };
-    tokio::task::spawn_blocking(move || save_new(&path, &package)).await??;
+    let created =
+        tokio::task::spawn_blocking(move || crate::create_json_atomic(&path, &package)).await??;
+    ensure!(created, "export target already exists");
     updates.send(Update::Notice(notice)).await?;
-    Ok(())
-}
-
-fn save_new(path: &Path, package: &impl Serialize) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    let mut writer = std::io::BufWriter::new(file.as_file_mut());
-    serde_json::to_writer(&mut writer, package)?;
-    writer
-        .into_inner()
-        .map_err(std::io::IntoInnerError::into_error)?
-        .sync_all()?;
-    file.persist_noclobber(path)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::create_json_atomic;
 
     #[test]
-    fn export_publishes_only_complete_new_files() -> Result<()> {
+    fn export_publishes_only_complete_new_files() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("character.json");
         let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
-        assert!(save_new(&path, &invalid).is_err());
+        assert!(create_json_atomic(&path, &invalid).is_err());
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
-        save_new(&path, &"first")?;
-        assert!(save_new(&path, &"second").is_err());
+        assert!(create_json_atomic(&path, &"first")?);
+        assert!(!create_json_atomic(&path, &"second")?);
         assert_eq!(std::fs::read_to_string(path)?, r#""first""#);
         Ok(())
     }

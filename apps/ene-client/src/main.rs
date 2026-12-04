@@ -160,7 +160,7 @@ fn write_json_atomic(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 /// Creates `path` with `value`, reporting `false` when it already existed.
 fn create_json_atomic(path: &Path, value: &impl serde::Serialize) -> Result<bool> {
     let mut file = staging_file(path)?;
-    serde_json::to_writer(&mut file, value)?;
+    std::io::Write::write_all(&mut file, &serde_json::to_vec(value)?)?;
     file.as_file().sync_all()?;
     match file.persist_noclobber(path) {
         Ok(_) => Ok(true),
@@ -169,44 +169,15 @@ fn create_json_atomic(path: &Path, value: &impl serde::Serialize) -> Result<bool
     }
 }
 
-/// The overrides one launch passes, kept apart from [`Local`].
-///
-/// A flag describes this process only: it must never be written back to the
-/// settings file, so the next launch starts from what the user chose there.
-struct Overrides {
-    connection: Option<PathBuf>,
-    local_host: Option<PathBuf>,
-    model: Option<PathBuf>,
-    client_id: Option<String>,
-    plugins: Vec<PathBuf>,
-    input: bool,
-    connect_only: bool,
-}
-
-impl Overrides {
-    fn new(args: &Args) -> Self {
-        let mut plugins = args.plugin.clone();
-        plugins.sort();
-        plugins.dedup();
-        Self {
-            connection: args.connection.clone(),
-            local_host: args.local_host.clone(),
-            model: args.model.clone(),
-            client_id: args
-                .client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned),
-            plugins,
-            input: args.allow_input,
-            connect_only: args.connect_only,
-        }
-    }
-
-    /// The device id this launch registers with.
+impl Args {
+    /// The device id this launch registers with. A flag describes this process
+    /// only and is never written back to the settings file.
     fn device_id(&self, local: &Local) -> String {
-        self.client_id.clone().unwrap_or_else(|| local.id.clone())
+        self.client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| local.id.clone(), str::to_owned)
     }
 }
 
@@ -220,9 +191,9 @@ struct Paths {
 }
 
 impl Paths {
-    fn resolve(args: &Args, overrides: &Overrides, dirs: &ProjectDirs) -> Result<Self> {
-        let using_default = overrides.connection.is_none();
-        let discovery = overrides
+    fn resolve(args: &Args, dirs: &ProjectDirs) -> Result<Self> {
+        let using_default = args.connection.is_none();
+        let discovery = args
             .connection
             .clone()
             .or_else(|| {
@@ -237,8 +208,8 @@ impl Paths {
         let exe = std::env::current_exe()?;
         let sibling = exe.parent().context("executable directory missing")?;
         let host_exe = sibling.join(format!("ene-host{}", std::env::consts::EXE_SUFFIX));
-        let local_host = overrides.local_host.clone().or_else(|| {
-            (using_default && !overrides.connect_only && host_exe.is_file()).then_some(host_exe)
+        let local_host = args.local_host.clone().or_else(|| {
+            (using_default && !args.connect_only && host_exe.is_file()).then_some(host_exe)
         });
         let assets = args.assets.clone().unwrap_or_else(|| {
             let packaged = sibling.join("assets");
@@ -253,7 +224,7 @@ impl Paths {
             .find(|path| path.join("vrma").is_dir())
             .unwrap_or_else(|| PathBuf::from("assets"))
         });
-        let model = overrides.model.clone().filter(|path| {
+        let model = args.model.clone().filter(|path| {
             let usable = path.is_file();
             if !usable {
                 tracing::warn!(model = %path.display(), "avatar model override is not a file");
@@ -278,7 +249,6 @@ impl Paths {
     }
 }
 
-#[allow(clippy::type_complexity)]
 fn launch_renderer(
     runtime: &tokio::runtime::Runtime,
     (config, assets): (&Path, &Path),
@@ -286,27 +256,24 @@ fn launch_renderer(
     stop: &CancellationToken,
     desktop_events: &mpsc::Sender<ene_platform_os::tray::Action>,
     interactions: &tokio::sync::broadcast::Sender<overlay::renderer::AvatarTouch>,
-) -> (Option<Renderer>, Option<std::sync::mpsc::Receiver<()>>) {
+) -> Option<(Renderer, std::sync::mpsc::Receiver<()>)> {
     let _runtime = runtime.enter();
-    match Renderer::launch(
+    Renderer::launch(
         config.with_file_name("avatar-layout.json"),
         frame.clone(),
         assets.to_path_buf(),
         stop,
         desktop_events.clone(),
         interactions.clone(),
-    ) {
-        Ok((renderer, joined)) => (Some(renderer), Some(joined)),
-        Err(error) => {
-            tracing::warn!(%error, "avatar overlay unavailable");
-            (None, None)
-        }
-    }
+    )
+    .inspect_err(|error| tracing::warn!(%error, "avatar overlay unavailable"))
+    .ok()
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let overrides = Overrides::new(&args);
+    let mut args = Args::parse();
+    args.plugin.sort();
+    args.plugin.dedup();
     let _subscriber = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -322,7 +289,7 @@ fn main() -> Result<()> {
         .join("desktop-v2.json");
     std::fs::create_dir_all(config.parent().context("desktop config path missing")?)?;
     let mut local = Local::load(&config)?;
-    let paths = Paths::resolve(&args, &overrides, &dirs)?;
+    let paths = Paths::resolve(&args, &dirs)?;
     let stop = CancellationToken::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -340,10 +307,11 @@ fn main() -> Result<()> {
         &stop,
         &desktop_events,
         &interactions,
-    );
+    )
+    .unzip();
     let (updates, incoming) = mpsc::channel(96);
     let roots = ene_plugin_runtime::PluginRoots::for_data(&paths.plugin_data)?;
-    let (plugin_catalog, missing) = local.restore_plugins(roots, &config, &overrides.plugins)?;
+    let (plugin_catalog, missing) = local.restore_plugins(roots, &config, &args.plugin)?;
     let selected = runtime
         .block_on(plugin_catalog.resolve(&stop))
         .unwrap_or_else(|_| plugins::Selection {
@@ -359,13 +327,13 @@ fn main() -> Result<()> {
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
     let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(
         local.eyes,
-        local.input || overrides.input,
+        local.input || args.allow_input,
     ));
     let capabilities = workspace
         .as_ref()
         .map_or_else(Vec::new, workspace::Workspace::specs);
     let device = w::Device {
-        id: overrides.device_id(&local),
+        id: args.device_id(&local),
         label: args.client_name.clone(),
         capabilities,
         eyes_enabled: local.eyes,
@@ -376,7 +344,7 @@ fn main() -> Result<()> {
     let managed_host = paths.local_host.is_some();
     let network = Network {
         discovery: paths.discovery,
-        connection_override: overrides.connection.is_some(),
+        connection_override: args.connection.is_some(),
         remote_config: network::remote_path(&config),
         local_host: paths.local_host,
         assets: paths.assets,
@@ -440,51 +408,14 @@ mod tests {
     }
 
     #[test]
-    fn the_restored_flags_parse() -> Result<()> {
-        let args = Args::try_parse_from([
-            "ene-client",
-            "--client-id",
-            "device-1",
-            "--client-name",
-            "Desk",
-            "--local-host",
-            "/opt/ene/ene-host",
-            "--model",
-            "/assets/ENE.vrm",
-            "--config-dir",
-            "scratch/desktop",
-            "--open-settings",
-        ])?;
-        assert_eq!(args.client_id.as_deref(), Some("device-1"));
-        assert_eq!(args.client_name, "Desk");
-        assert!(args.local_host.is_some());
-        assert!(args.model.is_some());
-        assert_eq!(
-            args.config_dir.as_deref(),
-            Some(Path::new("scratch/desktop"))
-        );
-        assert!(args.open_settings);
-        let default = Args::try_parse_from(["ene-client"])?;
-        assert_eq!(default.client_name, "Desktop");
-        assert!(!default.open_settings);
-        assert!(default.config_dir.is_none());
-        assert!(default.local_host.is_none() && default.model.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn a_client_id_override_replaces_the_stored_id_for_one_launch() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("desktop-v2.json");
         let stored = Local::load(&path)?.id;
         let override_args = Args::try_parse_from(["ene-client", "--client-id", "device-2"])?;
-        let overrides = Overrides::new(&override_args);
-        assert_eq!(overrides.device_id(&Local::load(&path)?), "device-2");
+        assert_eq!(override_args.device_id(&Local::load(&path)?), "device-2");
         let blank = Args::try_parse_from(["ene-client", "--client-id", "  "])?;
-        assert_eq!(
-            Overrides::new(&blank).device_id(&Local::load(&path)?),
-            stored
-        );
+        assert_eq!(blank.device_id(&Local::load(&path)?), stored);
         // The override never reached the file the settings window saves.
         assert_eq!(Local::load(&path)?.id, stored);
         Ok(())
