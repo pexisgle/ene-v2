@@ -262,7 +262,7 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
                     if !actor.touch_work(&context.operation.run) {
                         return Err(denied("work run no longer active"));
                     }
-                    actor.report(
+                    actor.conversations.report(
                         context.operation.companion.clone(),
                         format!("[Work progress] {text}"),
                     );

@@ -200,7 +200,6 @@ impl Actor {
                     }
                 }
             }
-            receive.close();
             drop(receive);
             actor.approvals.retire_all();
             actor.device_ops.clear();
@@ -435,10 +434,6 @@ impl Actor {
         Ok(())
     }
 
-    pub(crate) fn report(&mut self, companion: String, message: String) {
-        self.conversations.report(companion, message);
-    }
-
     /// Tells the client something without asking the companion to answer it.
     pub(crate) fn notice(&mut self, companion_id: String, text: String) {
         self.conversations.queue_notice(&companion_id, text.clone());
@@ -456,7 +451,9 @@ impl Actor {
         }
         crate::schedule::tick_schedule(self).await?;
         crate::device::expire_dispatches(self);
-        crate::device::perception::expire(&mut self.observations);
+        let now = tokio::time::Instant::now();
+        self.observations
+            .retain(|_, observation| observation.expires > now);
         Ok(())
     }
 }

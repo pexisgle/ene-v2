@@ -1023,11 +1023,14 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
                 assert_eq!(active[0].runs[0].outcome, w::Outcome::Running);
                 assert_eq!(active[0].runs[0].instruction, "");
                 actor
-                    .stop_work(w::StopRequest {
-                        id: receipt.session_id.clone(),
-                        mutation: mutation("emergency-stop", 0),
-                        ..Default::default()
-                    })
+                    .end_work(
+                        w::StopRequest {
+                            id: receipt.session_id.clone(),
+                            mutation: mutation("emergency-stop", 0),
+                            ..Default::default()
+                        },
+                        false,
+                    )
                     .await?;
                 assert_eq!(actor.snapshot().await?.work, []);
                 let mut db = actor.db.acquire().await?;

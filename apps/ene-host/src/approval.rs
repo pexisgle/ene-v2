@@ -248,7 +248,7 @@ pub(crate) async fn approval_stage(
                     response,
                 },
             );
-            actor.report(
+            actor.conversations.report(
                 card.companion_id.clone(),
                 format!("[Approval pending] {}", card.operation),
             );

@@ -188,18 +188,18 @@ impl Workspace {
         } else {
             None
         };
+        let tool = format!("work.{name}");
         let action = Action::new(
             Target {
                 receiver: format!("workspace/{}", self.files.path().display()),
                 revision: self.revision.clone(),
-                operation: format!("work.{name}"),
+                operation: tool.clone(),
                 effect,
                 device: None,
             },
             arguments,
         )?;
         let authorization = host.authorize(operation, action.clone()).await?;
-        let tool = format!("work.{name}");
         crate::plugins::observe_tool(host, operation, &tool, None).await;
         let result = async {
             host.verify_authorization(operation.clone(), action, authorization)

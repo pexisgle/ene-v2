@@ -310,7 +310,8 @@ async fn acp(
                     .send_request(LoadSessionRequest::new(session.clone(), cwd))
                     .block_task()
                     .await?;
-                current_report.lock().clear();
+                // Forget replayed output; keep the tool names the session already reported.
+                current_report.lock().report.clear();
                 (session, next_instruction)
             } else {
                 let session = client
@@ -450,11 +451,6 @@ impl Progress {
         }
     }
 
-    /// Forgets replayed output while keeping the tool names the session already reported.
-    fn clear(&mut self) {
-        self.report.clear();
-    }
-
     fn remember(&mut self, id: &ToolCallId, name: Option<&str>) {
         if let Some(name) = name {
             self.names.insert(id.to_string(), name.to_owned());
@@ -552,7 +548,7 @@ mod progress_tests {
                 .report
                 .ends_with("[作業報告] 計画:\n- 調査（進行中）\n")
         );
-        progress.clear();
+        progress.report.clear();
         assert_eq!(progress.report, "");
     }
 

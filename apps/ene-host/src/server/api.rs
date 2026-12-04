@@ -275,10 +275,10 @@ impl w::WorkService for Api {
         .send_work(req)
         .await);
     unary!(stop, w::StopRequest, w::Empty, |actor, req| actor
-        .stop_work(req)
+        .end_work(req, false)
         .await);
     unary!(close, w::StopRequest, w::Empty, |actor, req| actor
-        .close_work(req)
+        .end_work(req, true)
         .await);
 }
 

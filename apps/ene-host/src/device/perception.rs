@@ -9,7 +9,7 @@ pub(crate) struct Observation {
     generation: u64,
     pub value: Option<(String, String)>,
     frame: Option<w::ScreenFrame>,
-    expires: Instant,
+    pub expires: Instant,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -19,10 +19,6 @@ impl Drop for Observation {
         // report, an expired one, a revoked eye, or an ended activation.
         self.cancel.cancel();
     }
-}
-
-pub(crate) fn expire(observations: &mut std::collections::HashMap<String, Observation>) {
-    observations.retain(|_, observation| observation.expires > Instant::now());
 }
 
 pub(crate) async fn perception(actor: &mut Actor, request: w::Perception) -> Result<w::Empty> {

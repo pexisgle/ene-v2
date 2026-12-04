@@ -27,7 +27,11 @@ use rig_core::{
     message::{ToolCall, ToolName},
 };
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, hash_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::Instant;
 
 pub(crate) struct Work {
@@ -52,6 +56,18 @@ struct WorkContext {
     tools: BTreeMap<String, Tool>,
     plugin_tools: BTreeMap<String, crate::plugins::tools::PluginTool>,
     uncertain: parking_lot::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Work {
+    fn new(session: w::WorkSession, revision: i64) -> Self {
+        Self {
+            session,
+            active: None,
+            revision,
+            last_activity: Instant::now(),
+            warned: false,
+        }
+    }
 }
 
 /// Records the device that owns a work session the first time it starts.
@@ -93,16 +109,7 @@ impl Actor {
                     .iter()
                     .any(|run| run.outcome == w::Outcome::Unspecified)
             {
-                self.work.insert(
-                    id,
-                    Work {
-                        session,
-                        active: None,
-                        revision,
-                        last_activity: Instant::now(),
-                        warned: false,
-                    },
-                );
+                self.work.insert(id, Work::new(session, revision));
             }
         }
         Ok(())
@@ -199,16 +206,19 @@ impl Actor {
         store::put(&mut tx, "work", &session_id, revision, &session).await?;
         store::acknowledge(&mut tx, &key.request_key, &hash, &receipt).await?;
         tx.commit().await?;
-        let work = self.work.entry(session_id.clone()).or_insert_with(|| Work {
-            session: session.clone(),
-            active: None,
-            revision: 0,
-            last_activity: Instant::now(),
-            warned: false,
-        });
-        work.session = session;
-        work.revision = revision + 1;
-        if work.active.is_none() {
+        let idle = match self.work.entry(session_id.clone()) {
+            Entry::Occupied(mut entry) => {
+                let work = entry.get_mut();
+                work.session = session;
+                work.revision = revision + 1;
+                work.active.is_none()
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(Work::new(session, revision + 1));
+                true
+            }
+        };
+        if idle {
             // The queue and its receipt are durable. The next tick retries a failed start.
             let _queued = self.start_work(&session_id).await;
         }
@@ -338,17 +348,15 @@ impl Actor {
                 run.report.clone_from(report);
             }
             Err(error) => {
-                run.outcome = if error
-                    .downcast_ref::<crate::error::ApiError>()
-                    .is_some_and(|error| error.0 == connectrpc::ErrorCode::Unknown)
-                {
-                    w::Outcome::Unknown
-                } else {
-                    w::Outcome::Failed
-                }
-                .into();
+                let error = error.downcast_ref::<crate::error::ApiError>();
+                run.outcome =
+                    if error.is_some_and(|error| error.0 == connectrpc::ErrorCode::Unknown) {
+                        w::Outcome::Unknown
+                    } else {
+                        w::Outcome::Failed
+                    }
+                    .into();
                 run.report = error
-                    .downcast_ref::<crate::error::ApiError>()
                     .map_or(
                         "作業を完了できませんでした。外部操作の結果を確認してください。",
                         |error| error.1,
@@ -377,18 +385,29 @@ impl Actor {
             .pending
             .retain(|_, pending| pending.card.run_id != run_id);
         self.emit(Payload::Work(Box::new(status)));
-        self.report(companion, format!("[Work outcome] {report}"));
+        self.conversations
+            .report(companion, format!("[Work outcome] {report}"));
         Ok(())
     }
 
-    pub(crate) async fn stop_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
+    /// Stops a work session's runs, or closes the session when `close` is set.
+    pub(crate) async fn end_work(
+        &mut self,
+        request: w::StopRequest,
+        close: bool,
+    ) -> Result<w::Empty> {
         let mutation = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("stop_work", &request))?;
+        let kind = if close { "close_work" } else { "stop_work" };
+        let hash = store::fingerprint(&(kind, &request))?;
         let mut db = self.db.acquire().await?;
         if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
             return Ok(saved);
         }
-        self.stop_session(&request.id, None).await?;
+        if close {
+            self.close_session(&request.id).await?;
+        } else {
+            self.stop_session(&request.id, None).await?;
+        }
         let reply = w::Empty::default();
         store::acknowledge(&mut db, &mutation.request_key, &hash, &reply).await?;
         Ok(reply)
@@ -402,19 +421,6 @@ impl Actor {
             return Err(denied("work belongs to another companion"));
         }
         halt_session(self, session, false).await
-    }
-
-    pub(crate) async fn close_work(&mut self, request: w::StopRequest) -> Result<w::Empty> {
-        let mutation = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("close_work", &request))?;
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        self.close_session(&request.id).await?;
-        let reply = w::Empty::default();
-        store::acknowledge(&mut db, &mutation.request_key, &hash, &reply).await?;
-        Ok(reply)
     }
 
     async fn close_session(&mut self, session: &str) -> Result<()> {
@@ -679,15 +685,12 @@ mod tests {
                 actor.work.insert(
                     session.id.clone(),
                     Work {
-                        session,
                         active: Some(Turn {
                             id: "active".into(),
                             cancel: cancel.clone(),
                             partial_text: String::new(),
                         }),
-                        revision: 1,
-                        last_activity: Instant::now(),
-                        warned: false,
+                        ..Work::new(session, 1)
                     },
                 );
                 sqlx::query(
@@ -705,7 +708,7 @@ mod tests {
                     .into(),
                     ..Default::default()
                 };
-                assert!(actor.stop_work(request.clone()).await.is_err());
+                assert!(actor.end_work(request.clone(), false).await.is_err());
                 assert!(cancel.is_cancelled());
                 assert!(actor.work["session"].active.is_none());
                 assert!(
@@ -719,7 +722,7 @@ mod tests {
                 sqlx::query("DROP TRIGGER fail_stop")
                     .execute(&actor.db)
                     .await?;
-                actor.stop_work(request).await?;
+                actor.end_work(request, false).await?;
                 assert!(!actor.work.contains_key("session"));
                 let mut db = actor.db.acquire().await?;
                 let saved: w::WorkSession = store::get(&mut db, "work", "session")
