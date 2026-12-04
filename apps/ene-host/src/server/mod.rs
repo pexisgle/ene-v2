@@ -3,7 +3,7 @@ mod api;
 mod auth;
 mod history;
 
-use crate::{actor::Actor, config::HostArgs};
+use crate::{actor::Actor, cli::HostArgs};
 use anyhow::Result;
 
 #[cfg(test)]
@@ -61,7 +61,7 @@ pub async fn run(args: HostArgs) -> Result<()> {
                  checks stay mandatory, so put your own access control in front of this port"
             );
         }
-        let token = access.publish(&format!("http://{}/rpc", crate::config::advertise(address)))?;
+        let token = access.publish(&format!("http://{}/rpc", crate::cli::advertise(address)))?;
         let guard = auth::Guard::with_allowed_hosts(token, &args.allowed_hosts);
         tracing::info!(%address, "host ready");
         let shutdown = host.shutdown.clone();

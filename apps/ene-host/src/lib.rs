@@ -4,7 +4,7 @@ mod actor;
 mod approval;
 mod character;
 mod chat;
-mod config;
+mod cli;
 mod configuration;
 mod device;
 mod error;
@@ -26,7 +26,7 @@ mod web_search;
 mod work;
 mod workspace;
 
-pub use config::HostArgs;
+pub use cli::HostArgs;
 pub use plugins::runtime as plugin_runtime;
 pub use server::run;
 
