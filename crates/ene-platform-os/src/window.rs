@@ -6,6 +6,7 @@
 #![cfg(windows)]
 
 use crate::anchor::{Rect, anchored_origin};
+use crate::windows::monitor_info;
 use raw_window_handle::HasWindowHandle;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -15,10 +16,7 @@ use windows::Win32::{
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
             DwmSetWindowAttribute,
         },
-        Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-            MonitorFromRect,
-        },
+        Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromRect},
     },
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -47,15 +45,7 @@ impl PodWindow {
     fn work_area(frame: &RECT) -> Option<RECT> {
         // SAFETY: `frame` is a live rectangle and the nearest monitor is requested.
         let monitor = unsafe { MonitorFromRect(frame, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the monitor came from Windows and `info` is initialized with its size.
-        if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            return None;
-        }
-        Some(info.rcWork)
+        monitor_info(monitor).map(|info| info.rcWork)
     }
 
     /// Writes one DWM attribute whose value lives in `value`.
@@ -147,15 +137,7 @@ impl PodWindow {
         let rect = self.frame()?;
         // SAFETY: the desktop point is passed by value.
         let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the monitor came from Windows and the MONITORINFO buffer is initialized.
-        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            return None;
-        }
-        let area = info.rcWork;
+        let area = monitor_info(monitor)?.rcWork;
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         let left = if x + 16 + width <= area.right {

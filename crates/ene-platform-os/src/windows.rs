@@ -2,7 +2,7 @@ use ::windows::Win32::{
     Foundation::{HANDLE, HWND, POINT, RECT},
     Graphics::{
         Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
+        Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
     },
     System::StationsAndDesktops::{
         DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop,
@@ -87,6 +87,21 @@ pub(crate) fn unlocked() -> Result<()> {
     Ok(())
 }
 
+/// The bounds and work area of `monitor`, or `None` when there is no such monitor.
+pub(crate) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `monitor` came from Windows and `info` is a live MONITORINFO with cbSize set.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info)
+}
+
 /// The visible frame of a window in physical desktop coordinates.
 ///
 /// `GetWindowRect` includes the invisible resize border DWM draws around a
@@ -130,14 +145,7 @@ pub fn foreground_monitor() -> Result<ForegroundMonitor> {
     ensure!(!window.is_invalid(), "no focused application");
     // SAFETY: `window` is a valid HWND returned by GetForegroundWindow.
     let display = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `display` is an HMONITOR and `info` is a live MONITORINFO with cbSize set.
-    let got_info =
-        !display.is_invalid() && unsafe { GetMonitorInfoW(display, &mut info) }.as_bool();
-    ensure!(got_info, "foreground monitor unavailable");
+    let info = monitor_info(display).context("foreground monitor unavailable")?;
     let mut pid = 0;
     // SAFETY: `window` is a valid HWND and `pid` is a live output buffer.
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
@@ -284,14 +292,9 @@ pub fn avatar_obscured() -> bool {
     }
     // SAFETY: requests the monitor for the foreground HWND returned by Windows.
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the returned monitor and initialized info buffer are valid for this call.
-    if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+    let Some(info) = monitor_info(monitor) else {
         return false;
-    }
+    };
     let area = info.rcMonitor;
     frame_bounds(window).is_some_and(|frame| {
         frame.left <= area.left
