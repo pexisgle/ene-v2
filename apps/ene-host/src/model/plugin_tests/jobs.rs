@@ -108,7 +108,7 @@ async fn fixture(
     let provider = &mut manifest["entrypoints"][0]["provider"];
     provider["destinations"] = json!([endpoint]);
     if hybrid {
-        provider["operations"] = json!({"llm":{"route":{"rig":"sakura"}, "wasm_list":true}});
+        provider["operations"] = json!({"llm":{"route":{"rig":"sakura"}}});
         provider["auth"] = json!({"type":"header","name":"x-test-token"});
     }
     fs::write(path.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
@@ -213,7 +213,7 @@ async fn job_provider_round_trips_tool_results_and_cancels_polling() -> Result<(
 
 #[tokio::test]
 #[ignore = "requires the built job_provider Wasm example"]
-async fn job_provider_round_trips_a_rig_request_with_guest_discovery() -> Result<()> {
+async fn job_provider_round_trips_a_rig_request_through_its_grant() -> Result<()> {
     let (_root, models, connection, jobs, _server) = fixture(true).await?;
     let model = models
         .model(
@@ -224,10 +224,11 @@ async fn job_provider_round_trips_a_rig_request_with_guest_discovery() -> Result
             connection,
         )
         .await?;
-    assert_eq!(model.models().await?, ["jobs", "jobs-2"]);
+    // A Rig route never runs the guest, so the request goes through the
+    // package's grant without touching the job API.
     assert_eq!(model.text("system", "hello").await?, "from Rig");
     let received = jobs.received.lock();
-    assert_eq!(received.len(), 3);
+    assert_eq!(received.len(), 1);
     let credential = std::env::var("ENE_TEST_JOB_PROVIDER_WASM")?;
     for headers in received.iter() {
         assert_eq!(headers["x-organization"], "jobs-example");

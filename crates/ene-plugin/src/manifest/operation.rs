@@ -20,9 +20,6 @@ pub enum ProviderRoute {
 pub struct ProviderOperation {
     /// Generation, transcription, synthesis or embedding implementation.
     pub route: ProviderRoute,
-    /// Run the guest for discovery while keeping the declared generation route.
-    #[serde(default)]
-    pub wasm_list: bool,
     /// Absolute path on the approved origin, for a modality with a separate API.
     #[serde(default)]
     pub path: Option<String>,

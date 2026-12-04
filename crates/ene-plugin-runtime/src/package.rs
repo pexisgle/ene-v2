@@ -158,7 +158,7 @@ impl Package {
                             && e.provider.as_ref().is_some_and(|provider| {
                                 e.provides.iter().all(|ext| {
                                     provider.operations.get(ext).is_some_and(|op| {
-                                        matches!(&op.route, ProviderRoute::Rig(_)) && !op.wasm_list
+                                        matches!(&op.route, ProviderRoute::Rig(_))
                                     })
                                 })
                             })))

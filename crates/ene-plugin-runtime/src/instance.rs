@@ -506,10 +506,10 @@ impl Instance {
             .provider
             .as_ref()
             .and_then(|p| p.operations.get(&Extension::Llm));
-        // An LLM entrypoint without a declared route runs generation in Wasm.
-        let generate = declared.is_none_or(|op| op.route == ProviderRoute::Wasm);
-        let list = declared.is_some_and(|op| op.wasm_list);
-        let provider = entry.provides.contains(&Extension::Llm) && (generate || list);
+        // An LLM entrypoint without a declared route runs generation in Wasm;
+        // a Rig route never runs the guest for this extension.
+        let provider = entry.provides.contains(&Extension::Llm)
+            && declared.is_none_or(|op| op.route == ProviderRoute::Wasm);
         let budget = Budget {
             cancel,
             events: None,
@@ -520,11 +520,8 @@ impl Instance {
             let capabilities = self
                 .call::<LlmCapabilities>(Function::Initialize, b"{}", None, budget)
                 .await?;
-            if list && !capabilities.model_list {
-                return Err(anyhow::anyhow!("model discovery is unavailable"));
-            }
             // Generate is the only way a guest serves a turn.
-            if generate && !capabilities.generate {
+            if !capabilities.generate {
                 return Err(anyhow::anyhow!("model generation is unavailable"));
             }
             self.llm = Some(capabilities);
@@ -555,11 +552,18 @@ impl Instance {
         let extension = operation.extension();
         let accepted = match &operation {
             Operation::Generate { .. } => self.llm.is_some_and(|c| c.generate),
-            // Only model operations have choices to list.
-            Operation::ListModels { extension, .. } => matches!(
-                extension,
-                Extension::Llm | Extension::Embedding | Extension::Stt | Extension::Tts
-            ),
+            // Only model operations have choices to list, and an LLM guest
+            // lists only when it says it can.
+            Operation::ListModels {
+                extension: Extension::Llm,
+                ..
+            } => self.llm.is_some_and(|c| c.model_list),
+            Operation::ListModels { extension, .. } => {
+                matches!(
+                    extension,
+                    Extension::Embedding | Extension::Stt | Extension::Tts
+                )
+            }
             _ => true,
         };
         if !accepted || !entry.provides.contains(&extension) {

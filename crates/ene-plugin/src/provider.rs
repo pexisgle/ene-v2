@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmCapabilities {
-    /// Whether the provider can list the models it serves.
+    /// Whether the provider can list the models it serves. The runtime
+    /// refuses an LLM `ListModels` to a guest that does not set it.
     #[serde(default)]
     pub model_list: bool,
     /// Whether the plugin can ask for tool calls. A plugin that cannot is

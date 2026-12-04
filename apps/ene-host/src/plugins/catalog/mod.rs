@@ -113,7 +113,6 @@ pub(crate) struct ResolvedProvider {
     pub provider: ProviderConfiguration,
     pub extension: Extension,
     pub route: ProviderRoute,
-    pub wasm_list: bool,
     pub endpoint: String,
     pub embedding_space: Option<String>,
 }
@@ -252,7 +251,6 @@ pub(crate) async fn resolve(
         plugin,
         provider,
         extension,
-        wasm_list: op.wasm_list || op.route == ProviderRoute::Wasm,
         route: op.route,
         endpoint: endpoint.to_string(),
         embedding_space: op.embedding_space,

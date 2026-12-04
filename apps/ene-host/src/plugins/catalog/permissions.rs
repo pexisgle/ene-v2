@@ -11,7 +11,9 @@ pub(crate) fn auth_identity(provider: &ProviderConfiguration) -> Result<String> 
         .iter()
         .map(|kind| {
             let op = provider.operations.get(kind).cloned().unwrap_or_default();
-            (kind, (op.route, op.path, op.wasm_list))
+            // The third field was a retired discovery flag that no package
+            // set; it stays `false` so stored credentials keep their binding.
+            (kind, (op.route, op.path, false))
         })
         .collect();
     let mut destinations = provider.destinations.clone();

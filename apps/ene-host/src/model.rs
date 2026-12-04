@@ -91,7 +91,6 @@ pub(crate) struct Model {
     input_limit: Option<u32>,
     pub(crate) http: DynHttpClient,
     pub(crate) endpoint: String,
-    list_override: Option<Box<PluginProvider>>,
     pub(crate) embedding_space: Option<String>,
     pub(crate) raw_transcription: bool,
 }
@@ -265,7 +264,6 @@ impl Models {
         metadata.embedding_dimensions = resolved.embedding_width(&selection.model);
         let route = resolved.route.clone();
         let raw_transcription = matches!(&route, ProviderRoute::Rig(id) if id == "raw");
-        let wasm_list = resolved.wasm_list;
         let embedding_space = resolved.embedding_identity(&connection)?;
         let endpoint = resolved.endpoint.trim_end_matches('/').to_owned();
         let authorized = package_endpoint(&route, &endpoint, &connection)?;
@@ -276,7 +274,6 @@ impl Models {
             authorized,
         ))
         .await?;
-        let list_override = wasm_list.then(|| Box::new(plugin.clone()));
         let http = DynHttpClient::new(crate::plugins::provider::PackageHttp::new(
             plugin.clone(),
             self.http.clone(),
@@ -307,7 +304,6 @@ impl Models {
             adapter,
             http,
             endpoint,
-            list_override,
             embedding_space,
             raw_transcription,
         })
@@ -422,8 +418,9 @@ impl Model {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
-        // A Wasm-routed provider always lists through its package.
-        if let Some(plugin) = self.list_override.as_deref() {
+        // A Wasm-routed provider lists through its guest; a Rig route lists
+        // through its adapter.
+        if let Some(plugin) = self.plugin() {
             return plugin.models().await;
         }
         if let Adapter::Google(google) = &self.adapter {
