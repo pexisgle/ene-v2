@@ -249,7 +249,7 @@ impl Settings {
             connection: w::Connection::default(),
             character: w::Character::default(),
             companion: w::Companion::default(),
-            provider: w::ProviderKind::OpenaiCompatible,
+            provider: w::ProviderKind::Plugin,
             all_mcp_tools: false,
             role: Role::Dialogue,
             rule_allow: true,
@@ -334,9 +334,7 @@ impl Settings {
             .connections
             .iter()
             .find(|connection| connection.id == id)
-            .is_some_and(|connection| {
-                connection.kind == w::ProviderKind::Voicevox || connection.plugin_id == "voicevox"
-            })
+            .is_some_and(|connection| connection.plugin_id == "voicevox")
     }
 
     pub(crate) fn show_connections(&mut self, page: ConnectionPage) {

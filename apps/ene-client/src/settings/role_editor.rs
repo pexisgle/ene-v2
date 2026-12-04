@@ -31,8 +31,6 @@ pub(super) fn available(
             advertised.clone().next().is_none()
                 || advertised.any(|preset| preset.roles.contains(&role.into()))
         }
-        Some(w::ProviderKind::Voicevox) => role == Role::Synthesis,
-        Some(w::ProviderKind::OpenaiCompatible | w::ProviderKind::Native) => true,
         _ => false,
     }
 }
@@ -318,47 +316,56 @@ mod tests {
 
     #[test]
     fn only_model_connections_can_be_assigned_and_voicevox_only_serves_synthesis() {
-        for (kind, dialogue, synthesis) in [
-            (w::ProviderKind::Search, false, false),
-            (w::ProviderKind::McpStdio, false, false),
-            (w::ProviderKind::McpHttp, false, false),
-            (w::ProviderKind::Voicevox, false, true),
-            (w::ProviderKind::OpenaiCompatible, true, true),
-            (w::ProviderKind::Plugin, true, true),
-            (w::ProviderKind::Native, true, true),
+        let installed = [w::Plugin {
+            id: "voicevox".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let voice = [w::ProviderPreset {
+            plugin_id: "voicevox".into(),
+            entrypoint: "tts".into(),
+            roles: vec![Role::Synthesis.into()],
+            ..Default::default()
+        }];
+        for (kind, plugin_id, dialogue, synthesis) in [
+            (w::ProviderKind::Search, "", false, false),
+            (w::ProviderKind::McpStdio, "", false, false),
+            (w::ProviderKind::McpHttp, "", false, false),
+            (w::ProviderKind::Plugin, "voicevox", false, true),
+            (w::ProviderKind::Plugin, "missing", false, false),
         ] {
             let mut connection = w::Connection {
                 kind: kind.into(),
+                plugin_id: plugin_id.into(),
+                entrypoint: "tts".into(),
                 enabled: true,
                 ..Default::default()
             };
-            let installed = [w::Plugin {
-                enabled: true,
-                ..Default::default()
-            }];
             assert_eq!(
-                available(&[], &installed, &connection, Role::Dialogue),
+                available(&voice, &installed, &connection, Role::Dialogue),
                 dialogue
             );
             assert_eq!(
-                available(&[], &installed, &connection, Role::Synthesis),
+                available(&voice, &installed, &connection, Role::Synthesis),
                 synthesis
             );
             connection.enabled = false;
-            assert!(!available(&[], &installed, &connection, Role::Synthesis));
+            assert!(!available(&voice, &installed, &connection, Role::Synthesis));
         }
     }
 
     #[test]
     fn compatible_servers_only_inherit_dimensions_for_their_own_endpoint() {
         let presets = [w::ProviderPreset {
-            kind: w::ProviderKind::OpenaiCompatible.into(),
+            kind: w::ProviderKind::Plugin.into(),
+            plugin_id: "openai-compatible".into(),
             endpoint: "https://provider.example/v1".into(),
             roles: vec![Role::Embedding.into()],
             ..Default::default()
         }];
         let mut connection = w::Connection {
-            kind: w::ProviderKind::OpenaiCompatible.into(),
+            kind: w::ProviderKind::Plugin.into(),
+            plugin_id: "openai-compatible".into(),
             endpoint: "http://localhost:11434/v1".into(),
             ..Default::default()
         };

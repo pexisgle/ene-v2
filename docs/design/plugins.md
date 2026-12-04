@@ -29,11 +29,11 @@ ene は [deepseek-harness](../references.md#deepseek-harness) に倣って本体
 
 ## プロバイダーのプラグイン化と通信仲介
 
-LLM・埋め込み・音声合成・音声認識の標準候補は [同梱パッケージ](../../plugins/bundled/) のマニフェストで定義します。ホストは有効なパッケージから設定画面の候補を組み立てます。接続はパッケージ ID とエントリーポイント ID を保持し、用途ごとに実行経路を選びます。同じ接続に対話モデルと読み上げ話者を別々に割り当てられます。任意の OpenAI 互換 URL は設定画面から手動登録できます。
+LLM・埋め込み・音声合成・音声認識の標準候補は [同梱パッケージ](../../plugins/bundled/) のマニフェストで定義します。ホストは有効なパッケージから設定画面の候補を組み立てます。接続はパッケージ ID とエントリーポイント ID を保持し、用途ごとに実行経路を選びます。同じ接続に対話モデルと読み上げ話者を別々に割り当てられます。モデルの接続はすべてこの経路を通ります。任意の OpenAI 互換サーバーには [同梱の OpenAI 互換パッケージ](../../plugins/bundled/openai-compatible/manifest.json) を使います。
 
 ### プロバイダーを追加する
 
-Rig で扱える API は `operations` に用途とアダプターを宣言します。たとえば [Anthropic のパッケージ](../../plugins/bundled/anthropic/manifest.json) は `"route": {"rig": "anthropic"}` とキーを載せるヘッダー名を指定します。メッセージの変換、逐次テキスト、ツール呼び出しと結果の再送はホストの Rig に任せられます。独自の固定ヘッダーには `provider.headers` を使います。
+Rig で扱える API は `operations` に用途とアダプターを宣言します。たとえば [Anthropic のパッケージ](../../plugins/bundled/anthropic/manifest.json) は `"route": {"rig": "anthropic"}` とキーを載せるヘッダー名を指定します。メッセージの変換、逐次テキスト、ツール呼び出しと結果の再送はホストの Rig に任せられます。独自の固定ヘッダーには `provider.headers` を使います。接続ごとに送信先を変えられるサービス（自前のサーバーやプロキシ）は `provider.custom_endpoint: true` を宣言します。ホストは接続の URL だけに送信し、API キーもその URL に結び付けます。この宣言を追加した利用者パッケージは、更新時に再度の有効化が必要です。
 
 一覧の形式だけが異なる場合は、対象の用途に `wasm_list: true` を指定します。生成には引き続き Rig を使い、同じエントリーポイントの Wasm に一覧を問い合わせます。`ListModels` は LLM、`ListVoices` は話者、`ListProviderModels` は埋め込み・音声認識のモデルを扱います。
 

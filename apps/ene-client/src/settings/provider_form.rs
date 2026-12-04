@@ -1,5 +1,5 @@
-//! The provider editor: kind tabs, categorized presets and only the fields the
-//! chosen kind uses.
+//! The provider editor: categorized presets, the MCP transport and only the
+//! fields the chosen kind uses.
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
@@ -24,15 +24,10 @@ pub(super) const HEADERS: usize = 14;
 pub(super) const SCHEMA_PROJECT: usize = 15;
 pub(super) const SCHEMA_LOCATION: usize = 16;
 
-/// Provider kinds the editor offers as tabs.
-const KINDS: [(w::ProviderKind, &str); 7] = [
-    (w::ProviderKind::OpenaiCompatible, "OpenAI 互換"),
-    (w::ProviderKind::Native, "専用 API"),
-    (w::ProviderKind::Voicevox, "VOICEVOX"),
-    (w::ProviderKind::Search, "Web 検索"),
+/// The two MCP transports; model and search connections have one kind each.
+const MCP_KINDS: [(w::ProviderKind, &str); 2] = [
     (w::ProviderKind::McpHttp, "MCP HTTP"),
     (w::ProviderKind::McpStdio, "MCP stdio"),
-    (w::ProviderKind::Plugin, "プラグイン"),
 ];
 
 /// The provider editor's field specs, in the order `save` reads them.
@@ -163,7 +158,9 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                     .bg(theme.bg_blush)
                     .rounded(px(10.))
                     .p(px(12.))
-                    .child(kind_picker(settings, &theme, cx))
+                    .when(is_mcp(Some(kind)), |body| {
+                        body.child(kind_picker(settings, &theme, cx))
+                    })
                     .child(enabled_row(settings, &theme, cx))
                     .children(fields(extra))
                     .when(!google, |body| {
@@ -178,7 +175,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let current = settings.provider;
     let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
-        if let Some((kind, _)) = KINDS.iter().find(|(_, label)| *label == value) {
+        if let Some((kind, _)) = MCP_KINDS.iter().find(|(_, label)| *label == value) {
             window.editor().provider = *kind;
             cx.notify();
         }
@@ -187,18 +184,13 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
         "接続方式",
         Picker {
             id: "provider-kind",
-            selected: KINDS
+            selected: MCP_KINDS
                 .iter()
                 .find(|(k, _)| *k == current)
                 .map_or("", |(_, label)| *label)
                 .to_owned(),
-            choices: KINDS
+            choices: MCP_KINDS
                 .iter()
-                .filter(|(kind, _)| {
-                    is_mcp(Some(*kind)) == is_mcp(Some(current))
-                        && (*kind == w::ProviderKind::Search)
-                            == (current == w::ProviderKind::Search)
-                })
                 .map(|(_, label)| Choice::plain((*label).to_owned()))
                 .collect(),
             placeholder: "方式を選択",

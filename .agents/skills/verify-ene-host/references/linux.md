@@ -77,7 +77,8 @@ Use the URL printed by the fixture for `endpoint` below.
 endpoint=http://127.0.0.1:12345/v1
 jq -n --arg endpoint "$endpoint" '{
     mutation:{requestKey:"verify-provider-add",revision:"0"},
-    connection:{id:"verify-provider",kind:"PROVIDER_KIND_OPENAI_COMPATIBLE",
+    connection:{id:"verify-provider",kind:"PROVIDER_KIND_PLUGIN",
+        pluginId:"openai-compatible",entrypoint:"models",
         name:"Verification Provider",endpoint:$endpoint,enabled:true}
 }' > "$evidence/provider-add-request.json"
 capture provider-add rpc "$ns.SettingsService/PutConnection" "@$evidence/provider-add-request.json"

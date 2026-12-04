@@ -36,7 +36,8 @@ Use a scratch host with no connection named `verify-provider`. Start
   @{
     mutation = @{ requestKey = 'verify-provider-add'; revision = 0 }
     connection = @{
-      id = 'verify-provider'; kind = 'PROVIDER_KIND_OPENAI_COMPATIBLE'
+      id = 'verify-provider'; kind = 'PROVIDER_KIND_PLUGIN'
+      pluginId = 'openai-compatible'; entrypoint = 'models'
       name = 'Verification Provider'; endpoint = $env:ENE_VERIFY_MODEL_ENDPOINT; enabled = $true
     }
   } | ConvertTo-Json | Set-Content -Encoding utf8 "$evidence/provider-add.json"

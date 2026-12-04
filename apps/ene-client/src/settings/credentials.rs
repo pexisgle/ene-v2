@@ -8,7 +8,8 @@ use super::*;
 
 /// Whether a connection speaks to the Sakura AI Engine.
 pub(super) fn is_sakura(connection: &w::Connection) -> bool {
-    connection.kind == w::ProviderKind::OpenaiCompatible
+    connection.kind == w::ProviderKind::Plugin
+        && connection.plugin_id == "sakura"
         && url::Url::parse(&connection.endpoint).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.host_str() == Some("api.ai.sakura.ad.jp")
@@ -96,10 +97,10 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
 mod tests {
     use super::*;
 
-    fn connection(adapter: &str, endpoint: &str) -> w::Connection {
+    fn connection(plugin_id: &str, endpoint: &str) -> w::Connection {
         w::Connection {
-            kind: w::ProviderKind::OpenaiCompatible.into(),
-            adapter: adapter.into(),
+            kind: w::ProviderKind::Plugin.into(),
+            plugin_id: plugin_id.into(),
             endpoint: endpoint.into(),
             ..Default::default()
         }
@@ -119,16 +120,22 @@ mod tests {
         let mut stdio = connection("sakura", "https://api.ai.sakura.ad.jp/v1");
         stdio.kind = w::ProviderKind::McpStdio.into();
         assert!(!is_sakura(&stdio));
-        assert!(is_sakura(&connection("", "https://api.ai.sakura.ad.jp/v1")));
-        assert!(!is_sakura(&connection("", "https://api.openai.com/v1")));
+        assert!(is_sakura(&connection(
+            "sakura",
+            "https://api.ai.sakura.ad.jp/v1"
+        )));
+        assert!(!is_sakura(&connection(
+            "openai",
+            "https://api.ai.sakura.ad.jp/v1"
+        )));
     }
 
     #[test]
     fn only_the_sakura_family_is_collected_for_a_bulk_key() {
         let connections = vec![
             connection("sakura", "https://api.ai.sakura.ad.jp:443/v1"),
-            connection("", "https://api.ai.sakura.ad.jp/v1"),
-            connection("", "https://api.openai.com/v1"),
+            connection("sakura", "https://api.ai.sakura.ad.jp/v1"),
+            connection("openai", "https://api.openai.com/v1"),
         ];
         assert_eq!(sakura_connections(&connections).len(), 2);
     }

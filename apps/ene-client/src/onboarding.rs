@@ -254,9 +254,7 @@ impl Onboarding {
                                 ),
                             )
                             .child(self.voice_step(
-                                settings.presets.iter().find(|p| {
-                                    p.kind == w::ProviderKind::Voicevox || p.plugin_id == "voicevox"
-                                }),
+                                settings.presets.iter().find(|p| p.plugin_id == "voicevox"),
                                 companion.models.iter().any(|m| m.role == Role::Synthesis),
                                 &theme,
                                 cx,
@@ -828,14 +826,14 @@ mod tests {
     #[test]
     fn setup_uses_the_saved_receiver_until_the_user_edits_its_endpoint() {
         let preset = w::ProviderPreset {
-            kind: w::ProviderKind::Native.into(),
+            kind: w::ProviderKind::Plugin.into(),
             adapter: "first".into(),
             endpoint: "https://catalog.example".into(),
             ..Default::default()
         };
         let saved = w::Connection {
             id: "saved".into(),
-            kind: w::ProviderKind::OpenaiCompatible.into(),
+            kind: w::ProviderKind::Plugin.into(),
             endpoint: "https://saved.example/custom".into(),
             revision: 7,
             ..Default::default()

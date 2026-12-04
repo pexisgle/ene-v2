@@ -102,9 +102,7 @@ pub(super) fn row(
                             } as i32,
                         )),
                         |body, models| {
-                            let message = if connection.kind == w::ProviderKind::Voicevox
-                                || connection.plugin_id == "voicevox"
-                            {
+                            let message = if connection.plugin_id == "voicevox" {
                                 if models.is_empty() {
                                     "話者が見つかりませんでした。".to_owned()
                                 } else {
@@ -145,7 +143,7 @@ fn row_description(connection: &w::Connection) -> String {
 
 fn row_actions(connection: &w::Connection, editing: bool, cx: &Context<Window>) -> AnyElement {
     let id = connection.id.clone();
-    let voice = connection.kind == w::ProviderKind::Voicevox || connection.plugin_id == "voicevox";
+    let voice = connection.plugin_id == "voicevox";
     let offers_models =
         !is_mcp(connection.kind.as_known()) && connection.kind != w::ProviderKind::Search;
     let mut commands = vec![edit_cell(connection, editing, cx)];
@@ -320,7 +318,7 @@ fn edit_cell(
                 .kind
                 .as_known()
                 .filter(|kind| *kind != w::ProviderKind::Unspecified)
-                .unwrap_or(w::ProviderKind::OpenaiCompatible);
+                .unwrap_or(w::ProviderKind::Plugin);
             settings.all_mcp_tools = draft.mcp_tools.all;
             settings.schema_raw = schema_options::is_agent_platform(&draft.adapter)
                 && schema_options::Options::parse(&draft.options_json).is_none();

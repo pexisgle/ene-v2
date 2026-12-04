@@ -257,13 +257,13 @@ message History {
   uint64 next_before = 2;
 }
 enum ProviderKind {
+  // Model connections all go through a provider package (PLUGIN).
+  reserved 1, 5, 6;
+  reserved "PROVIDER_KIND_OPENAI_COMPATIBLE", "PROVIDER_KIND_NATIVE", "PROVIDER_KIND_VOICEVOX";
   PROVIDER_KIND_UNSPECIFIED = 0;
-  PROVIDER_KIND_OPENAI_COMPATIBLE = 1;
   PROVIDER_KIND_MCP_HTTP = 2;
   PROVIDER_KIND_MCP_STDIO = 3;
   PROVIDER_KIND_PLUGIN = 4;
-  PROVIDER_KIND_NATIVE = 5;
-  PROVIDER_KIND_VOICEVOX = 6;
   PROVIDER_KIND_SEARCH = 7;
 }
 message Connection {
