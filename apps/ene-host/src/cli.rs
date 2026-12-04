@@ -40,7 +40,7 @@ pub struct HostArgs {
 
 impl HostArgs {
     pub(crate) fn paths(&self) -> Result<(PathBuf, PathBuf)> {
-        let defaults = ProjectDirs::from("", "", "ene");
+        let defaults = ProjectDirs::from("", "", "ene-host");
         let state = self
             .state_dir
             .clone()

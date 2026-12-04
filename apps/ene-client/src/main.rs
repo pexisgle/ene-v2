@@ -191,11 +191,16 @@ impl Paths {
                 std::env::var_os("ENE_DEV_HOST_DIR")
                     .map(|dir| PathBuf::from(dir).join("runtime/connection.json"))
             })
-            .unwrap_or_else(|| {
-                dirs.runtime_dir()
-                    .map_or_else(|| dirs.cache_dir().join("runtime"), PathBuf::from)
-                    .join("connection.json")
-            });
+            .or_else(|| {
+                // The local host's own runtime folder, where it publishes how to reach it.
+                let host = ProjectDirs::from("", "", "ene-host")?;
+                Some(
+                    host.runtime_dir()
+                        .map_or_else(|| host.cache_dir().join("runtime"), PathBuf::from)
+                        .join("connection.json"),
+                )
+            })
+            .context("cannot locate the host's runtime folder")?;
         let exe = std::env::current_exe()?;
         let sibling = exe.parent().context("executable directory missing")?;
         let host_exe = sibling.join(format!("ene-host{}", std::env::consts::EXE_SUFFIX));
@@ -225,11 +230,7 @@ impl Paths {
         let plugin_data = args
             .config_dir
             .clone()
-            .or_else(|| std::env::var_os("ENE_HOST_STATE_DIR").map(PathBuf::from))
-            .or_else(|| {
-                std::env::var_os("ENE_DEV_HOST_DIR").map(|p| PathBuf::from(p).join("state"))
-            })
-            .unwrap_or_else(|| dirs.state_dir().unwrap_or(dirs.data_local_dir()).to_owned());
+            .unwrap_or_else(|| dirs.data_local_dir().to_owned());
         Ok(Self {
             discovery,
             plugin_data,
