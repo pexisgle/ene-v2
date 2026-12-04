@@ -238,6 +238,38 @@ impl Model {
     }
 }
 
+impl Model {
+    /// A plain glTF model shown beside a character: no humanoid, expressions
+    /// or physics, only its meshes and materials.
+    pub fn load_prop(path: &Path) -> Result<Self> {
+        ensure!(
+            ensure_extension(path, "glb").is_ok() || ensure_extension(path, "gltf").is_ok(),
+            "expected a .glb or .gltf path"
+        );
+        let gltf = Gltf::load(path, MODEL_FILE_BYTES)?;
+        let rig = Rig::read(&gltf.doc, Bones::new())?;
+        let (meshes, joints) = geometry::read(&gltf)?;
+        let materials = material::read(&gltf.doc)?;
+        let expressions = Expressions::new(
+            expressions::Definitions::default(),
+            None,
+            &rig,
+            &meshes,
+            materials.len() - 1,
+        )?;
+        Ok(Self {
+            constraints: Constraints::read(&gltf.doc, &rig)?,
+            springs: Springs::read(&gltf.doc, &rig)?,
+            rig,
+            meshes,
+            joints,
+            materials,
+            images: gltf.images(MODEL_TEXTURE_BYTES)?,
+            expressions,
+        })
+    }
+}
+
 struct Gltf {
     doc: gltf::Document,
     buffers: Vec<Vec<u8>>,
@@ -425,6 +457,44 @@ fn version(version: &str, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_gltf_loads_as_a_prop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut bin = Vec::new();
+        for value in [0f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+            bin.extend(value.to_le_bytes());
+        }
+        for index in [0u16, 1, 2, 0] {
+            bin.extend(index.to_le_bytes());
+        }
+        std::fs::write(dir.path().join("prop.bin"), &bin)?;
+        let gltf = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0, "translation": [0.0, 0.5, 0.0]}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+            "buffers": [{"uri": "prop.bin", "byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ]
+        });
+        let path = dir.path().join("prop.gltf");
+        std::fs::write(&path, gltf.to_string())?;
+        let model = Model::load_prop(&path)?;
+        assert_eq!(model.meshes.len(), 1);
+        assert_eq!(model.rig.rest[0].w_axis.y, 0.5);
+        assert!(model.rig.bone("head").is_none());
+        assert!(Model::load_prop(&dir.path().join("prop.vrm")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn validates_gltf_with_required_vrm_extensions() {

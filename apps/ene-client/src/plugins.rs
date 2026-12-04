@@ -36,6 +36,11 @@ pub(crate) enum Action {
         yaw: Option<f32>,
         pitch: Option<f32>,
     },
+    /// Shows, moves or (with `None`) removes the scene object `id`.
+    Prop {
+        id: String,
+        prop: Option<ene_vrm_wgpu::PropConfig>,
+    },
 }
 
 #[derive(Debug)]
@@ -98,6 +103,11 @@ fn command(action: &Action, character: String, assets: &std::path::Path) -> Opti
             character,
             yaw_deg: *yaw,
             pitch_deg: *pitch,
+        },
+        Action::Prop { id, prop } => Command::Prop {
+            character,
+            id: id.clone(),
+            prop: prop.clone(),
         },
     })
 }

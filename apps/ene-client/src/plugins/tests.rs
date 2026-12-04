@@ -225,3 +225,50 @@ async fn javascript_awaits_native_calls_and_hears_native_events() -> Result<()> 
     let _stopped = inbox.send(js::Message::Stop);
     Ok(())
 }
+
+#[tokio::test]
+async fn scene_objects_are_added_moved_removed_and_cleared_on_stop() -> Result<()> {
+    let (plugin, mut shown, dir) = started(
+        r#"
+        export function start(ene) {
+            ene.tools.register({
+                name: "hat",
+                run: (args, ctx) => {
+                    const hat = ene.scene.add("hat.glb", { bone: "head", offset: [0, 0.1, 0], character: ctx.companion });
+                    ene.scene.set(hat, { scale: 2 });
+                    const spare = ene.scene.add("hat.glb");
+                    ene.scene.remove(spare);
+                    try { ene.scene.add("../outside.glb"); } catch (error) { return { hat, refused: true }; }
+                    return { hat, refused: false };
+                },
+            });
+        }
+        "#,
+    )
+    .await?;
+    std::fs::write(dir.path().join("hat.glb"), b"glTF")?;
+    let cancel = CancellationToken::new();
+    let value = plugin
+        .run_tool("body.plugin.party.hat", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!({"hat": "party/1", "refused": true}));
+    let mut next = async || shown.recv().await.context("effect");
+    let added = next().await?;
+    assert_eq!(added.character.as_deref(), Some("ene"));
+    assert!(
+        matches!(&added.action, Action::Prop { id, prop: Some(prop) }
+        if id == "party/1" && prop.bone.as_deref() == Some("head") && prop.offset == [0., 0.1, 0.])
+    );
+    assert!(
+        matches!(next().await?.action, Action::Prop { prop: Some(ref prop), .. } if prop.scale == 2.)
+    );
+    assert!(
+        matches!(next().await?.action, Action::Prop { ref id, prop: Some(_) } if id == "party/2")
+    );
+    assert!(matches!(next().await?.action, Action::Prop { ref id, prop: None } if id == "party/2"));
+    drop(plugin);
+    let cleared = next().await?;
+    assert_eq!(cleared.character.as_deref(), Some("ene"));
+    assert!(matches!(cleared.action, Action::Prop { ref id, prop: None } if id == "party/1"));
+    Ok(())
+}

@@ -77,6 +77,15 @@ impl Control {
                 let index = self.index(&character)?;
                 self.characters[index].expression = name;
             }
+            Command::Prop {
+                character,
+                id,
+                prop,
+            } => {
+                ensure!(!id.is_empty() && id.len() <= 128, "invalid prop id");
+                let index = self.index(&character)?;
+                self.characters[index].set_prop(&self.loader, id, prop)?;
+            }
             Command::LookAt {
                 character,
                 yaw_deg,

@@ -168,7 +168,7 @@ export function start(ene) {
 | 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
 | イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）。毎フレーム・ポインター・前面ウィンドウ・画面ロックは今後追加する | 一部 |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
-| シーン | `ene.scene` | 3D オブジェクト（glTF）の追加と骨への取り付け、パーティクル、独自シェーダー（WGSL）、移動・回転・拡大縮小のアニメーション | 未実装 |
+| シーン | `ene.scene.add(model, {bone, offset, rotation, scale, character})`・`set(id, options)`・`remove(id)` | プラグインのフォルダーにある glTF（`.glb`/`.gltf`）をキャラクターの骨（`head`・`rightHand` など VRM の骨名、省くと足元）に取り付ける。`offset` は骨からの位置（m）、`rotation` は XYZ の角度（度）。`add` は ID を返し、プラグインが止まると消える。1 キャラクターに 32 個まで。パーティクル・独自シェーダー（WGSL）・アニメーションは今後追加する | 一部 |
 | 発話 | `ene.speak` | キャラクターに話させる（読み上げはホスト経由） | 未実装 |
 | ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 

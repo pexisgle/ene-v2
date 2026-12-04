@@ -42,6 +42,10 @@ impl Loader {
         self.start(move || Model::load(&path))
     }
 
+    pub(super) fn prop(&self, path: PathBuf) -> Result<Load<Model>> {
+        self.start(move || Model::load_prop(&path))
+    }
+
     pub(super) fn motion(&self, path: PathBuf) -> Result<Load<Arc<Clip>>> {
         self.start(move || Clip::load(&path).map(Arc::new))
     }

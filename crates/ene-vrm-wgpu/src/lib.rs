@@ -166,6 +166,41 @@ impl CharacterConfig {
     }
 }
 
+/// A static glTF model shown with a character, such as a hat on its head.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropConfig {
+    pub model: String,
+    /// A VRM humanoid bone such as `head`; `None` follows the character's root.
+    pub bone: Option<String>,
+    /// Meters, in the bone's space.
+    pub offset: [f32; 3],
+    /// Degrees around X, then Y, then Z.
+    pub rotation: [f32; 3],
+    pub scale: f32,
+}
+
+impl PropConfig {
+    pub(crate) fn transform(&self) -> glam::Mat4 {
+        let [x, y, z] = self.rotation.map(f32::to_radians);
+        glam::Mat4::from_scale_rotation_translation(
+            Vec3::splat(self.scale),
+            glam::Quat::from_euler(glam::EulerRot::XYZ, x, y, z),
+            Vec3::from_array(self.offset),
+        )
+    }
+
+    pub fn valid(&self) -> bool {
+        self.scale.is_finite()
+            && self.scale > 0.
+            && self.scale <= 100.
+            && self
+                .offset
+                .iter()
+                .chain(&self.rotation)
+                .all(|v| v.is_finite() && v.abs() <= 1e4)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarStatus {
     Loading,

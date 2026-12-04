@@ -1,5 +1,6 @@
 mod loader;
 mod motion;
+mod prop;
 
 use crate::{
     AvatarEvent, AvatarStatus, CharacterConfig, FrameOutput, Placement,
@@ -17,6 +18,7 @@ use std::{
 };
 
 pub use loader::Loader;
+pub use prop::{MAX_PROPS, Prop};
 
 /// One animated character, driven by commands and polled for the frame it
 /// should draw next.
@@ -36,6 +38,8 @@ pub struct Character {
     pub lip: f32,
     pub lip_level: f32,
     pub gaze: Option<(f32, f32)>,
+    /// Models shown with the character, in the order they were added.
+    pub props: Vec<Prop>,
     last_head: Option<glam::IVec2>,
     fade_expression: Option<String>,
     loading: Option<Loading>,
@@ -162,6 +166,7 @@ impl Character {
             lip: 0.,
             lip_level: 0.,
             gaze: None,
+            props: Vec::new(),
             last_head: None,
             fade_expression: None,
             loading: None,
@@ -219,6 +224,35 @@ impl Character {
         }
     }
 
+    /// Shows, moves or (with `None`) removes the prop `id`. A changed model
+    /// loads in the background; the old one stays until it is ready.
+    pub fn set_prop(
+        &mut self,
+        loader: &Loader,
+        id: String,
+        config: Option<crate::PropConfig>,
+    ) -> Result<()> {
+        let index = self.props.iter().position(|prop| prop.id == id);
+        let Some(config) = config else {
+            if let Some(index) = index {
+                self.props.remove(index);
+            }
+            return Ok(());
+        };
+        anyhow::ensure!(config.valid(), "invalid prop placement");
+        match index {
+            Some(index) if self.props[index].config.model == config.model => {
+                self.props[index].config = config;
+            }
+            Some(index) => self.props[index] = Prop::load(loader, id, config)?,
+            None => {
+                anyhow::ensure!(self.props.len() < MAX_PROPS, "too many props");
+                self.props.push(Prop::load(loader, id, config)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn queue_motion(
         &mut self,
         loader: &Loader,
@@ -260,6 +294,13 @@ impl Character {
     }
 
     pub fn poll(&mut self, has_output: bool, output: &mut Vec<FrameOutput>) {
+        self.props.retain_mut(|prop| match prop.poll() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(prop = %prop.id, %error, "the prop did not load");
+                false
+            }
+        });
         if let Some(loading) = self.loading.as_mut()
             && loading.loaded.is_none()
             && let Some(result) = poll(&loading.model)
@@ -360,6 +401,18 @@ impl Character {
         if let Err(error) = avatar.update(pose, self.gaze, spring_delta, gpu) {
             self.fail(&error, output);
             return;
+        }
+        for prop in &mut self.props {
+            let bone = prop
+                .config
+                .bone
+                .as_deref()
+                .and_then(|bone| avatar.model.rig.bone(bone))
+                .map_or(Mat4::IDENTITY, |node| avatar.world[node]);
+            if let Err(error) = prop.update(bone, gpu) {
+                tracing::warn!(prop = %prop.id, %error, "the prop cannot be drawn");
+                prop.model = None;
+            }
         }
         if let Some(point) = self.head() {
             let point = point.round().as_ivec2();

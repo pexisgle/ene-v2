@@ -317,6 +317,31 @@ impl<'a> Frame<'a> {
         if self.draws.len() != previous {
             self.placements.push((gpu, placement));
         }
+        for prop in &character.props {
+            let (Some(model), Some(gpu)) = (&prop.model, &prop.gpu) else {
+                continue;
+            };
+            let previous = self.draws.len();
+            for (index, (mesh, bounds)) in model.meshes.iter().zip(&prop.bounds).enumerate() {
+                if placement.region(self.output, *bounds).is_none() {
+                    continue;
+                }
+                let material = &model.materials[mesh.material];
+                self.draws.push(Draw {
+                    actor: prop.key,
+                    index,
+                    slot: mesh.material,
+                    material,
+                    gpu,
+                    blend: material.alpha == AlphaMode::Blend,
+                    queue: material.queue,
+                    z: placement.depth + (bounds.min.z + bounds.max.z) * 0.5 * placement.scale,
+                });
+            }
+            if self.draws.len() != previous {
+                self.placements.push((gpu, placement));
+            }
+        }
     }
 }
 

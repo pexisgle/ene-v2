@@ -101,6 +101,9 @@ struct State {
     native: Option<UnboundedSender<super::native::Request>>,
     native_calls: HashMap<u64, (Persistent<Function<'static>>, Persistent<Function<'static>>)>,
     next_native: u64,
+    /// Scene objects this plugin shows, with the character they belong to.
+    props: HashMap<String, (Option<String>, ene_vrm_wgpu::PropConfig)>,
+    next_prop: u32,
     pending: Vec<(
         Persistent<Promise<'static>>,
         oneshot::Sender<Result<serde_json::Value>>,
@@ -133,6 +136,14 @@ fn run(
     });
     if ready.send(Ok(started)).is_ok() {
         serve(&context, &state, &deadline, messages, &setup.id);
+    }
+    // A stopped plugin takes its scene objects with it.
+    for (id, (character, _)) in state.borrow_mut().props.drain() {
+        let _closed = setup.effects.send(Effect {
+            plugin: setup.id.clone(),
+            character,
+            action: Action::Prop { id, prop: None },
+        });
     }
     // Persistent handles must go before the runtime that owns them.
     context.with(|_| drop(state.take()));
@@ -499,6 +510,7 @@ fn install<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Resu
     ene.set("perception", perception)?;
 
     ene.set("avatar", avatar(ctx, setup)?)?;
+    ene.set("scene", scene(ctx, state, setup)?)?;
     if state.borrow().native.is_some() {
         ene.set("native", native(ctx, state)?)?;
     }
@@ -637,6 +649,131 @@ fn avatar<'js>(ctx: &Ctx<'js>, setup: &Setup) -> rquickjs::Result<Object<'js>> {
         )?,
     )?;
     Ok(avatar)
+}
+
+/// Reads `bone`, `offset`, `rotation` and `scale` from scene options.
+fn place(
+    options: Option<&Object<'_>>,
+    prop: &mut ene_vrm_wgpu::PropConfig,
+) -> rquickjs::Result<()> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    if let Some(bone) = options.get::<_, Option<String>>("bone")? {
+        prop.bone = Some(bone).filter(|bone| bone != "root");
+    }
+    let vector = |key: &str| -> rquickjs::Result<Option<[f32; 3]>> {
+        let Some(values) = options.get::<_, Option<Vec<f32>>>(key)? else {
+            return Ok(None);
+        };
+        <[f32; 3]>::try_from(values)
+            .map(Some)
+            .map_err(|_| Exception::throw_message(&options.ctx().clone(), "expected [x, y, z]"))
+    };
+    if let Some(offset) = vector("offset")? {
+        prop.offset = offset;
+    }
+    if let Some(rotation) = vector("rotation")? {
+        prop.rotation = rotation;
+    }
+    if let Some(scale) = options.get::<_, Option<f32>>("scale")? {
+        prop.scale = scale;
+    }
+    Ok(())
+}
+
+/// `ene.scene`: glTF objects attached to a character's bones. `add` returns
+/// an id that `set` moves and `remove` takes away.
+fn scene<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Result<Object<'js>> {
+    let scene = Object::new(ctx.clone())?;
+    let show = {
+        let (effects, plugin) = (setup.effects.clone(), setup.id.clone());
+        move |id: &str, character: Option<String>, prop: Option<ene_vrm_wgpu::PropConfig>| {
+            let _closed = effects.send(Effect {
+                plugin: plugin.clone(),
+                character,
+                action: Action::Prop {
+                    id: id.to_owned(),
+                    prop,
+                },
+            });
+        }
+    };
+    let (props, dir, plugin, send) = (
+        state.clone(),
+        setup.dir.clone(),
+        setup.id.clone(),
+        show.clone(),
+    );
+    scene.set(
+        "add",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  model: String,
+                  options: Opt<Object<'js>>|
+                  -> rquickjs::Result<String> {
+                let path = super::manifest::inside(&dir, &model)
+                    .ok()
+                    .filter(|path| path.is_file())
+                    .ok_or_else(|| {
+                        Exception::throw_message(&ctx, "the model is not in the plugin folder")
+                    })?;
+                let mut prop = ene_vrm_wgpu::PropConfig {
+                    model: path.to_string_lossy().into_owned(),
+                    bone: None,
+                    offset: [0.; 3],
+                    rotation: [0.; 3],
+                    scale: 1.,
+                };
+                place(options.0.as_ref(), &mut prop)?;
+                if !prop.valid() {
+                    return Err(Exception::throw_message(&ctx, "invalid placement"));
+                }
+                let character = options
+                    .0
+                    .as_ref()
+                    .map_or(Ok(None), |options| options.get("character"))?;
+                let mut state = props.borrow_mut();
+                state.next_prop += 1;
+                let id = format!("{plugin}/{}", state.next_prop);
+                send(&id, character.clone(), Some(prop.clone()));
+                state.props.insert(id.clone(), (character, prop));
+                Ok(id)
+            },
+        )?,
+    )?;
+    let (props, send) = (state.clone(), show.clone());
+    scene.set(
+        "set",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: String, options: Object<'js>| -> rquickjs::Result<()> {
+                let mut state = props.borrow_mut();
+                let Some((character, prop)) = state.props.get_mut(&id) else {
+                    return Err(Exception::throw_message(&ctx, "unknown scene object"));
+                };
+                let mut moved = prop.clone();
+                place(Some(&options), &mut moved)?;
+                if !moved.valid() {
+                    return Err(Exception::throw_message(&ctx, "invalid placement"));
+                }
+                *prop = moved;
+                send(&id, character.clone(), Some(prop.clone()));
+                Ok(())
+            },
+        )?,
+    )?;
+    let props = state.clone();
+    scene.set(
+        "remove",
+        Function::new(ctx.clone(), move |id: String| {
+            if let Some((character, _)) = props.borrow_mut().props.remove(&id) {
+                show(&id, character, None);
+            }
+        })?,
+    )?;
+    Ok(scene)
 }
 
 /// `ene.native`: `call(name, args)` resolves with the extension's answer and
