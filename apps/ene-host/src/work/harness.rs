@@ -76,6 +76,9 @@ pub(crate) async fn try_run(
     if !entry.provides.contains(&Extension::Harness) {
         return Ok(None);
     }
+    if entry.target == ene_plugin::Target::Client {
+        return Err(denied("harness is declared for a different target"));
+    }
     let binding = store::fingerprint(&(&plugin.id, plugin.revision, &package.revision, &entry.id))?;
     let _slot = Slot::acquire(binding.clone())?;
     let session_key =
@@ -88,22 +91,15 @@ pub(crate) async fn try_run(
         receiver: format!("plugin/{}/{}", plugin.id, entry.id),
         revision: store::fingerprint(&(&binding, &connection.id, connection.revision))?,
     };
-    let receiver = Receiver {
-        connection: connection.clone(),
-        plugin_id: plugin.id.clone(),
-        plugin_revision: plugin.revision,
-    };
     let action = permission.action(
         "harness.prompt",
         serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
     )?;
     let authorization = host.authorize(operation, action.clone()).await?;
-    let cwd = if connection.cwd.trim().is_empty() {
-        tokio::fs::create_dir_all(&cwd).await?;
-        cwd
-    } else if entry.target == ene_plugin::Target::Acp {
+    let cwd = if entry.target == ene_plugin::Target::Acp && !connection.cwd.trim().is_empty() {
         PathBuf::from(connection.cwd.trim())
     } else {
+        tokio::fs::create_dir_all(&cwd).await?;
         cwd
     };
     let cwd = tokio::fs::canonicalize(cwd).await?;
@@ -120,69 +116,54 @@ pub(crate) async fn try_run(
             operation.brief
         )
     };
-    let result = tokio::select! {
-        biased;
-        () = operation.cancel.cancelled() => return Err(denied("harness cancelled")),
-        result = async {
-            match entry.target {
-                ene_plugin::Target::Acp => {
-                    let saved = host.call({
-                        let key = session_key.clone();
-                        move |actor| Box::pin(async move {
-                            let mut db = actor.db.acquire().await?;
-                            store::get::<String>(&mut db, "acp_session", &key).await
-                        })
-                    }).await?;
-                    receiver.verify(host, operation.clone(), action, authorization).await?;
-                    let (report, resumable) = acp(permission, cwd, &entry.command, &env, prompt, saved.clone()).await?;
-                    if saved.is_none() && let Some(resumable) = resumable {
-                        host.call(move |actor| Box::pin(async move {
-                            let mut db = actor.db.acquire().await?;
-                            store::put(&mut db, "acp_session", &session_key, 0, &resumable).await
-                        })).await?;
-                    }
-                    Ok(report)
-                },
-                ene_plugin::Target::Host => {
-                    receiver.verify(host, operation.clone(), action, authorization).await?;
-                    wasm(permission, package, entry.id, cwd, prompt).await
-                },
-                ene_plugin::Target::Client => Err(denied("harness is declared for a different target")),
-            }
-        } => result?,
-    };
-    Ok(Some(result))
-}
-
-/// The connection and plugin revision a harness approval was granted for.
-struct Receiver {
-    connection: Connection,
-    plugin_id: String,
-    plugin_revision: i64,
-}
-
-impl Receiver {
-    /// Verify the approval and that neither the connection nor the plugin was
-    /// disabled or changed since, in one actor turn so nothing can change
-    /// between the two checks.
-    async fn verify(
-        &self,
-        host: &Host,
-        operation: Operation,
-        action: Action,
-        authorization: crate::approval::Authorization,
-    ) -> Result<()> {
-        let expected = self.connection.clone();
-        let plugin_id = self.plugin_id.clone();
-        let plugin_revision = self.plugin_revision;
+    let run = async {
+        // Verify the approval and that neither the connection nor the plugin
+        // was disabled or changed since, in one actor turn so nothing can
+        // change between the two checks.
+        let (scope, expected, plugin_id) =
+            (operation.clone(), connection.clone(), plugin.id.clone());
         host.call(move |actor| {
             Box::pin(async move {
-                authorization.verify(actor, &operation, &action)?;
-                check_receiver(actor, &expected, &plugin_id, plugin_revision).await
+                authorization.verify(actor, &scope, &action)?;
+                check_receiver(actor, &expected, &plugin_id, plugin.revision).await
             })
         })
+        .await?;
+        if entry.target != ene_plugin::Target::Acp {
+            return wasm(permission, package, entry.id, cwd, prompt).await;
+        }
+        let saved = host
+            .call({
+                let key = session_key.clone();
+                move |actor| {
+                    Box::pin(async move {
+                        let mut db = actor.db.acquire().await?;
+                        store::get::<String>(&mut db, "acp_session", &key).await
+                    })
+                }
+            })
+            .await?;
+        let (report, resumable) =
+            acp(permission, cwd, &entry.command, &env, prompt, saved.clone()).await?;
+        if saved.is_none()
+            && let Some(resumable) = resumable
+        {
+            host.call(move |actor| {
+                Box::pin(async move {
+                    let mut db = actor.db.acquire().await?;
+                    store::put(&mut db, "acp_session", &session_key, 0, &resumable).await
+                })
+            })
+            .await?;
+        }
+        Ok(report)
+    };
+    let result = operation
+        .cancel
+        .run_until_cancelled(run)
         .await
-    }
+        .ok_or_else(|| denied("harness cancelled"))??;
+    Ok(Some(result))
 }
 
 async fn check_receiver(
