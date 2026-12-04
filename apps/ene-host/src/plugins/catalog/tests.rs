@@ -391,8 +391,12 @@ fn credential_profiles_are_validated_at_registration_and_display_the_exchange_de
         descriptor["entrypoints"][0]["provider"]["auth"] = invalid;
         assert!(validate(&load(&descriptor)?).is_err(), "{field}");
     }
+    descriptor["entrypoints"][0]["provider"]["auth"] = json!({"type":"query","name":"key"});
+    assert!(
+        load(&descriptor).is_err(),
+        "query credentials are not a profile"
+    );
     for auth in [
-        json!({"type":"query","name":"key"}),
         json!({"type":"header","name":"invalid header"}),
         json!({"type":"header","name":"Host"}),
     ] {

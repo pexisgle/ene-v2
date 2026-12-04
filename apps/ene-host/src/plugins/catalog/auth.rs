@@ -32,7 +32,6 @@ pub(crate) fn validate_auth(provider: &ProviderConfiguration) -> Result<()> {
             )?;
             Some(http::header::AUTHORIZATION)
         }
-        AuthProfile::Query { .. } => return Err(invalid("query credentials are unsupported")),
         AuthProfile::Bearer => Some(http::header::AUTHORIZATION),
         AuthProfile::None => None,
     };

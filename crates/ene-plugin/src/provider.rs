@@ -48,15 +48,6 @@ pub enum AuthProfile {
         #[serde(default)]
         access_token_pointer: Option<String>,
     },
-    /// A query parameter the provider names.
-    ///
-    /// The host refuses it: a credential in a URL reaches access logs the
-    /// plugin cannot clear. The variant stays so a manifest that asks for it is
-    /// rejected with a reason instead of failing to parse.
-    Query {
-        /// Parameter name the credential is sent in.
-        name: String,
-    },
 }
 
 /// A model or voice a provider offers.
