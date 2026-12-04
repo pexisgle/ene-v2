@@ -277,7 +277,7 @@ impl Network {
                 capabilities.extend(
                     self.plugins
                         .iter()
-                        .filter_map(crate::plugins::ClientPlugin::capability),
+                        .flat_map(crate::plugins::ClientPlugin::capabilities),
                 );
             }
         }

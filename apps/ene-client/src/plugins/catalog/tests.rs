@@ -1,85 +1,63 @@
 use super::*;
-use std::{fs, path::Path};
+use crate::plugins::tests::write_plugin;
 
-fn write_package(root: &Path, version: &str, valid: bool) -> Result<()> {
-    fs::create_dir_all(root)?;
-    fs::write(
-        root.join("manifest.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "contract_version": ene_plugin::CONTRACT_VERSION, "id":"desk", "name":"Desk", "version":version,
-            "entrypoints":[{"id":"avatar","target":"client","file":"plugin.wasm","provides":["character"]}]
-        }))?,
-    )?;
-    let wasm = root.join("plugin.wasm");
-    if valid {
-        // This shipped guest initializes without host services. These tests exercise the loader.
-        let built = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins/bundled/voicevox/provider.wasm");
-        fs::copy(built, wasm)?;
-    } else {
-        fs::write(wasm, b"\0asm\x01\0\0\0")?;
-    }
-    Ok(())
-}
-
-fn directories(temp: &Path) -> PluginRoots {
-    PluginRoots {
-        bundled: temp.join("app/plugins"),
-        user: temp.join("data/plugins"),
-    }
-}
+const MAIN: &str =
+    "export function start(ene) { ene.tools.register({ name: 'hi', run: () => 'hi' }); }";
 
 #[tokio::test]
-async fn imports_and_launch_overrides_select_the_newest_usable_release_and_keep_the_id_disabled()
--> Result<()> {
+async fn bundled_plugins_run_until_turned_off_and_added_ones_once_enabled() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let roots = directories(temp.path());
-    let bundled = roots.bundled.join("desk");
-    let source = temp.path().join("download");
-    let cli = temp.path().join("launch");
-    write_package(&bundled, "1.0.0", true)?;
-    write_package(&source, "1.2.0", true)?;
-    write_package(&cli, "1.3.0", true)?;
-    let mut catalog = Catalog::new(roots, Preferences::default());
-    let cancel = CancellationToken::new();
-    let selected = catalog.resolve(&cancel).await?;
-    assert_eq!(selected.plugins.len(), 1);
-    assert!(selected.rows[0].bundled);
-    catalog
-        .change(Change::Install(source.clone()), &cancel)
-        .await?;
-    fs::remove_dir_all(source)?;
-    assert_eq!(
-        catalog.restore(std::slice::from_ref(&cli)),
-        Vec::<PathBuf>::new()
+    let (effects, _shown) = tokio::sync::mpsc::unbounded_channel();
+    let mut catalog = Catalog::with_roots(
+        temp.path().join("app"),
+        temp.path().join("data"),
+        Preferences::default(),
+        effects,
     );
-    fs::remove_dir_all(cli)?;
-    let session = catalog.resolve(&cancel).await?;
-    assert_eq!(session.rows[0].version, "1.3.0");
+    write_plugin(&temp.path().join("app/desk"), "desk", MAIN)?;
+    write_plugin(&temp.path().join("data/found"), "found", MAIN)?;
+    let selected = catalog.resolve().await;
+    let active: Vec<_> = selected
+        .rows
+        .iter()
+        .map(|row| (row.id.as_str(), row.active))
+        .collect();
+    assert_eq!(active, [("desk", true), ("found", false)]);
 
-    let mut restarted = Catalog::new(directories(temp.path()), catalog.preferences.clone());
-    let selected = restarted.resolve(&cancel).await?;
-    assert_eq!(selected.rows[0].version, "1.2.0");
+    let source = temp.path().join("source");
+    write_plugin(&source, "party", MAIN)?;
+    let selected = catalog.change(Change::Install(source)).await?;
     assert!(
-        selected.plugins[0]
-            .package
-            .root
-            .starts_with(temp.path().join("data/plugins/desk"))
+        selected
+            .rows
+            .iter()
+            .any(|row| row.id == "party" && row.active && row.removable)
     );
-    write_package(&bundled, "1.4.0", false)?;
-    assert_eq!(restarted.resolve(&cancel).await?.rows[0].version, "1.2.0");
-    let disabled = restarted
-        .change(Change::Enable("desk".into(), false), &cancel)
-        .await?;
-    assert!(disabled.plugins.is_empty());
-    write_package(&bundled, "1.5.0", true)?;
-    let mut restarted = Catalog::new(directories(temp.path()), restarted.preferences);
-    let selected = restarted.resolve(&cancel).await?;
-    assert!(selected.plugins.is_empty());
-    assert!(!selected.rows[0].enabled);
-    let enabled = restarted
-        .change(Change::Enable("desk".into(), true), &cancel)
-        .await?;
-    assert_eq!(enabled.plugins[0].package.root, bundled);
+    let first = selected
+        .plugins
+        .iter()
+        .find(|p| p.0.id == "party")
+        .cloned()
+        .context("party")?;
+
+    // Resolving again keeps the running plugin; a changed folder restarts it.
+    let again = catalog.resolve().await;
+    let same = again
+        .plugins
+        .iter()
+        .find(|p| p.0.id == "party")
+        .context("party")?;
+    assert!(Arc::ptr_eq(&first.0, &same.0));
+
+    let selected = catalog.change(Change::Enable("desk".into(), false)).await?;
+    assert!(
+        selected
+            .rows
+            .iter()
+            .any(|row| row.id == "desk" && !row.active)
+    );
+    assert!(catalog.change(Change::Remove("desk".into())).await.is_err());
+    let selected = catalog.change(Change::Remove("party".into())).await?;
+    assert!(selected.rows.iter().all(|row| row.id != "party"));
     Ok(())
 }

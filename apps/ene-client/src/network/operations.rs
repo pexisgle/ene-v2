@@ -34,6 +34,13 @@ impl Executor {
         if command.capability.starts_with(crate::workspace::PREFIX) {
             return self.execute_file(command, device).await;
         }
+        if let Some(plugin) = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.serves(&command.capability))
+        {
+            return self.execute_plugin(plugin, command, device).await;
+        }
         let result = async {
             let args: Value = serde_json::from_str(&command.arguments_json)?;
             if command.capability == "eye.watch" {
@@ -51,20 +58,7 @@ impl Executor {
                 &args,
                 &self.assets,
             )?;
-            let commands = if let Some(commands) = commands {
-                commands
-            } else {
-                let plugin = self
-                    .plugins
-                    .iter()
-                    .find(|plugin| plugin.serves_body(&command.capability))
-                    .context("capability unsupported")?;
-                vec![
-                    plugin
-                        .body(&command, device, args, &self.assets, &self.stop)
-                        .await?,
-                ]
-            };
+            let commands = commands.context("capability unsupported")?;
             for body in commands {
                 ensure!(
                     renderer.command(body).await?,
@@ -75,6 +69,31 @@ impl Executor {
         }
         .await;
         device_result(command, device, result)
+    }
+
+    /// Runs a plugin tool; its result is what the plugin returned.
+    async fn execute_plugin(
+        &self,
+        plugin: &crate::plugins::ClientPlugin,
+        command: w::DeviceOperation,
+        device: &str,
+    ) -> w::DeviceResult {
+        let result = async {
+            let args: Value = serde_json::from_str(&command.arguments_json)?;
+            plugin
+                .run_tool(&command.capability, args, &command.companion_id, &self.stop)
+                .await
+        }
+        .await;
+        let value = match &result {
+            Ok(value) => Some(value.to_string()),
+            Err(_) => None,
+        };
+        let mut reply = device_result(command, device, result.map(|_| None));
+        if let Some(value) = value {
+            reply.result_json = value;
+        }
+        reply
     }
 
     async fn execute_file(&self, command: w::DeviceOperation, device: &str) -> w::DeviceResult {

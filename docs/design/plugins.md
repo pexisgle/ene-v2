@@ -127,21 +127,21 @@
 
 ## クライアントプラグイン
 
-クライアントの設定フォルダー（既定は OS 標準の領域の `ene/`、`--config-dir` で変更）の `plugins/<id>/` に置くか、設定画面から取り込みます。
+設定画面から取り込むと、デスクトップのデータフォルダー（既定は OS 標準のローカルデータ領域の `ene/`、`--config-dir` で変更）の `plugins/<id>/` に複写され、有効になります。そこへ直接置いたフォルダーは、設定画面で有効にするまで動きません。
+実行ファイルと同じ場所の `plugins/` に置いたものは同梱扱いで、無効にするまで動きます。`ene-client --plugin <フォルダー>` はその起動の間だけ、複写せずにそのフォルダーを動かします（開発用）。
 クライアントは組み込みの JavaScript エンジン（QuickJS）でプラグインを動かすため、同じプラグインが Windows と Linux で同じように動きます。
 スマホは別のクライアントとして作るため、このプラグインの対象外です。
 
 ```jsonc
 // plugins/party/plugin.json
 {
-  "id": "party",
+  "id": "party",               // 英小文字・数字・ハイフン
   "name": "パーティー",
   "version": "1.0.0",
-  "main": "main.js",
+  "main": "main.js",           // 既定は main.js
   // 任意：OS 機能を足すネイティブ拡張
   "native": { "windows": "native/party.dll", "linux": "native/libparty.so" },
-  "motions": { "wave": "motions/wave.vrma" },
-  "assets": ["paper.png", "hat.glb", "sparkle.wgsl"]
+  "motions": { "wave": "motions/wave.vrma" }
 }
 ```
 
@@ -149,29 +149,34 @@
 // plugins/party/main.js
 export function start(ene) {
   ene.tools.register({
-    name: "confetti",
-    description: "紙吹雪を降らせる",
-    run: async () => {
-      const fx = await ene.scene.particles({ texture: "paper.png", count: 200, attach: "avatar.head" });
-      setTimeout(() => fx.remove(), 3000);
+    name: "celebrate",
+    description: "手を振ってお祝いする",
+    run: async (args, { companion }) => {
+      ene.avatar.motion("wave", { character: companion });
+      ene.avatar.expression("happy", { character: companion });
+      return { done: true };
     },
   });
-  ene.on("pointer", (p) => ene.avatar.lookAt(p));
+  ene.on("touch", ({ character }) => ene.avatar.expression("surprised", { character }));
 }
 ```
 
-| 領域 | API | 内容 |
-| --- | --- | --- |
-| アバター | `ene.avatar` | モーション・表情・視線・位置・窓の上に座る |
-| シーン | `ene.scene` | 3D オブジェクト（glTF）の追加と骨への取り付け、パーティクル、独自シェーダー（WGSL）、移動・回転・拡大縮小のアニメーション |
-| 発話 | `ene.speak` | キャラクターに話させる（読み上げはホスト経由） |
-| ツール | `ene.tools.register` | コンパニオンが使えるツールを `端末能力` として申告する |
-| 目 | `ene.on("observation")`・`ene.perception.report` | 端末の観測を受け取って解釈し、要約だけをホストへ送る |
-| イベント | `ene.on(...)` | 毎フレーム・ポインター・前面ウィンドウ・アイドル・画面ロックなど |
-| ネイティブ拡張 | `ene.native` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る |
+| 領域 | API | 内容 | 状態 |
+| --- | --- | --- | --- |
+| アバター | `ene.avatar.expression(name)`・`motion(name, {loop})`・`lookAt({yaw, pitch})` | 表情・モーション（`motions` に宣言したもの、または同梱のもの）・視線。どれも `{character}` で対象を選び、省くとこの端末の全キャラクター | 実装済み |
+| ツール | `ene.tools.register({name, description, parameters, confirm, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる | 実装済み |
+| 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
+| イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）。毎フレーム・ポインター・前面ウィンドウ・画面ロックは今後追加する | 一部 |
+| その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
+| シーン | `ene.scene` | 3D オブジェクト（glTF）の追加と骨への取り付け、パーティクル、独自シェーダー（WGSL）、移動・回転・拡大縮小のアニメーション | 未実装 |
+| 発話 | `ene.speak` | キャラクターに話させる（読み上げはホスト経由） | 未実装 |
+| ネイティブ拡張 | `ene.native` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る | 未実装 |
+
+`main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。
+`端末能力` の名前は `body.plugin.<プラグイン ID>.<ツール名>` で、スキーマにはプラグインのフォルダー全体のダイジェストが入ります。プラグインを書き換えると別の受け手になり、承認はやり直しになります。
 
 描画はすべて ene のレンダラー（wgpu）が行い、プラグインは素材と命令を渡すだけなので、OS による違いはありません。重い計算はシェーダーで行います。
-JavaScript は本体のプロセスで動きます。例外や無限ループは QuickJS の中で捕まえて止めるので、プラグインの誤りで本体が落ちることはありません。
+JavaScript は本体のプロセスで、プラグインごとのスレッドと QuickJS のランタイム（メモリ上限 64 MiB）で動きます。1 回の同期的な実行が 1 秒を超えると例外で止め、呼び出しは失敗として扱うので、プラグインの誤りで本体が落ちたり固まったりすることはありません。
 
 ### ネイティブ拡張
 
@@ -187,5 +192,5 @@ const EneExtension *ene_extension_init(const EneHost *host);
 
 OS ごとの違いは拡張の中で吸収します。Rust なら入力イベントやウィンドウ操作の各 OS 対応をまとめたクレートを使い、同じソースを OS ごとにビルドするのが簡単です。
 
-プラグインが自分の判断で行う演出には承認をかけません。コンパニオンがツールとして呼ぶ場合も既定では自動で許可し、プラグインが `confirm: true` を宣言したツール（キー入力やファイル削除など）だけを [操作の確認](work.md#操作の確認) の対象にします。
+プラグインが自分の判断で行う演出には承認をかけません。コンパニオンがツールとして呼ぶ場合はほかの体の能力と同じ扱いで、プラグインが `confirm: true` を宣言したツール（キー入力やファイル削除など）は毎回 [操作の確認](work.md#操作の確認) の対象にします。
 今の OS 用のネイティブ拡張がないプラグインでは `ene.native` が使えず、それを使うツールは申告されません。

@@ -165,7 +165,7 @@ async fn set_plugin(
     live: &Session<'_>,
 ) -> Result<()> {
     let mut catalog = network.plugin_catalog.clone();
-    let Ok(selected) = catalog.change(change, &network.stop).await else {
+    let Ok(selected) = catalog.change(change).await else {
         live.state
             .updates
             .send(Update::Notice(

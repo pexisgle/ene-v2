@@ -110,18 +110,6 @@ impl Local {
         }
     }
 
-    /// The desktop plugin catalog, with this launch's flags applied, and
-    /// whether any flagged package could not be used.
-    fn restore_plugins(
-        &self,
-        roots: ene_plugin_runtime::PluginRoots,
-        launch: &[PathBuf],
-    ) -> (plugins::Catalog, bool) {
-        let mut catalog = plugins::Catalog::new(roots, self.desktop_plugins.clone());
-        let missing = !catalog.restore(launch).is_empty();
-        (catalog, missing)
-    }
-
     fn parse(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes).context("invalid desktop settings")
     }
@@ -307,14 +295,18 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
-    let roots = ene_plugin_runtime::PluginRoots::for_data(&paths.plugin_data)?;
-    let (plugin_catalog, missing) = local.restore_plugins(roots, &args.plugin);
-    let selected = runtime
-        .block_on(plugin_catalog.resolve(&stop))
-        .unwrap_or_else(|_| plugins::Selection {
-            unavailable: true,
-            ..Default::default()
-        });
+    let (effects, shown) = mpsc::unbounded_channel();
+    if let Some(renderer) = renderer.clone() {
+        runtime.spawn(plugins::show(shown, renderer, paths.assets.clone()));
+    }
+    let mut plugin_catalog =
+        plugins::Catalog::new(&paths.plugin_data, local.desktop_plugins.clone(), effects)?;
+    let missing = !plugin_catalog.restore(&args.plugin).is_empty();
+    let selected = runtime.block_on(plugin_catalog.resolve());
+    runtime.spawn(plugins::forward_touches(
+        plugin_catalog.clone(),
+        interactions.subscribe(),
+    ));
     if missing || selected.unavailable {
         let _sent = updates.try_send(network::Update::Notice(
             "一部の端末プラグインを読み込めません。設定を確認してください。".into(),

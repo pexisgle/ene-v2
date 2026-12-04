@@ -6,7 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-semver = "1"
 url.workspace = true
 anyhow.workspace = true
 buffa.workspace = true
@@ -22,11 +21,8 @@ directories = "6"
 earshot = "1.2.2"
 private-fs = "0.2.1"
 dunce = "1"
-ene-core.workspace = true
 ene-vrm-wgpu = { path = "../../crates/ene-vrm-wgpu" }
 ene-platform-os.workspace = true
-ene-plugin.workspace = true
-ene-plugin-runtime.workspace = true
 ene-rpc = { workspace = true, features = ["client-tls"] }
 ene-workspace = { workspace = true, features = ["image"] }
 flume.workspace = true
@@ -44,6 +40,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
+rquickjs = { version = "0.15", features = ["loader"] }
 
 [lints]
 workspace = true
@@ -54,9 +51,6 @@ connectrpc = { workspace = true, features = ["server"] }
 futures-util.workspace = true
 
 [build-dependencies]
-serde.workspace = true
-serde_json.workspace = true
-tempfile.workspace = true
 embed-resource = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]

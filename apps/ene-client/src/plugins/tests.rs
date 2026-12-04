@@ -1,0 +1,181 @@
+use super::*;
+use std::path::Path;
+
+pub(super) fn write_plugin(dir: &Path, id: &str, main: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({"id": id, "name": id, "version": "1.0.0", "motions": {"wave": "wave.vrma"}})
+            .to_string(),
+    )?;
+    std::fs::write(dir.join("main.js"), main)?;
+    Ok(())
+}
+
+async fn started(
+    main: &str,
+) -> Result<(
+    ClientPlugin,
+    mpsc::UnboundedReceiver<Effect>,
+    tempfile::TempDir,
+)> {
+    let dir = tempfile::tempdir()?;
+    write_plugin(dir.path(), "party", main)?;
+    std::fs::write(
+        dir.path().join("helper.js"),
+        "export const twice = (n) => n * 2;",
+    )?;
+    let (effects, shown) = mpsc::unbounded_channel();
+    let plugin = ClientPlugin::start(dir.path().to_owned(), effects).await?;
+    Ok((plugin, shown, dir))
+}
+
+#[tokio::test]
+async fn tools_run_with_their_arguments_and_move_the_avatar() -> Result<()> {
+    let (plugin, mut shown, _dir) = started(
+        r#"
+        import { twice } from "./helper.js";
+        export function start(ene) {
+            ene.tools.register({
+                name: "double",
+                description: "doubles a number",
+                parameters: { type: "object", properties: { n: { type: "number" } } },
+                run: (args, ctx) => {
+                    ene.avatar.expression("happy", { character: ctx.companion });
+                    return { value: twice(args.n), companion: ctx.companion };
+                },
+            });
+            ene.tools.register({
+                name: "later",
+                confirm: true,
+                run: () => new Promise((done) => setTimeout(() => {
+                    ene.avatar.motion("wave");
+                    done("waved");
+                }, 10)),
+            });
+        }
+        "#,
+    )
+    .await?;
+    let capabilities = plugin.capabilities();
+    assert_eq!(capabilities[0].name, "body.plugin.party.double");
+    assert!(capabilities[0].schema_json.contains("$comment"));
+    assert_eq!(capabilities[1].approval, Approval::AlwaysConfirm);
+    let cancel = CancellationToken::new();
+    let value = plugin
+        .run_tool("body.plugin.party.double", json!({"n": 21}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!({"value": 42, "companion": "ene"}));
+    let effect = shown.recv().await.context("expression")?;
+    assert_eq!(effect.character.as_deref(), Some("ene"));
+    assert!(matches!(effect.action, Action::Expression(Some(ref name)) if name == "happy"));
+
+    let value = plugin
+        .run_tool("body.plugin.party.later", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!("waved"));
+    let effect = shown.recv().await.context("motion")?;
+    assert!(effect.character.is_none());
+    assert!(
+        matches!(effect.action, Action::Motion(Motion::File(ref path), false) if path.ends_with("wave.vrma"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_runaway_or_failing_call_is_stopped_and_the_plugin_keeps_serving() -> Result<()> {
+    let (plugin, _shown, _dir) = started(
+        r#"
+        export function start(ene) {
+            ene.tools.register({ name: "spin", run: () => { for (;;) {} } });
+            ene.tools.register({ name: "fail", run: async () => { throw new Error("broken"); } });
+            ene.perception.interpret((sample) => ({
+                observation: sample.application,
+                interpretation: sample.idle ? "away" : "working",
+            }));
+        }
+        "#,
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    assert!(
+        plugin
+            .run_tool("body.plugin.party.spin", json!({}), "ene", &cancel)
+            .await
+            .is_err()
+    );
+    let error = plugin
+        .run_tool("body.plugin.party.fail", json!({}), "ene", &cancel)
+        .await
+        .expect_err("rejected");
+    assert!(error.to_string().contains("broken"));
+    assert!(plugin.serves_perception());
+    let (observation, interpretation) = plugin
+        .observe("editor", "secret.txt", Some(true), &cancel)
+        .await?;
+    assert_eq!(
+        (observation.as_str(), interpretation.as_str()),
+        ("editor", "away")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plugin_without_start_or_with_a_late_tool_fails_to_load() -> Result<()> {
+    assert!(started("export const nothing = 1;").await.is_err());
+    assert!(started("throw new Error('boom');").await.is_err());
+    let (plugin, _shown, _dir) = started(
+        r#"
+        export function start(ene) {
+            ene.on("ping", () => {
+                try { ene.tools.register({ name: "late", run: () => 1 }); }
+                catch (error) { console.log("refused:", error.message); }
+            });
+        }
+        "#,
+    )
+    .await?;
+    plugin.emit("ping", json!({}));
+    assert_eq!(plugin.capabilities().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn effects_become_renderer_commands() {
+    let assets = Path::new("/missing-assets");
+    assert!(matches!(
+        command(
+            &Action::Expression(Some("neutral".into())),
+            "ene".into(),
+            assets
+        ),
+        Some(Command::Expression { name: None, .. })
+    ));
+    assert!(
+        command(
+            &Action::Motion(Motion::Preset("wave".into()), false),
+            "ene".into(),
+            assets
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_reference_example_cheers_and_interprets() -> Result<()> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/examples/reference");
+    let (effects, mut shown) = mpsc::unbounded_channel();
+    let plugin = ClientPlugin::start(dir, effects).await?;
+    let cancel = CancellationToken::new();
+    let value = plugin
+        .run_tool("body.plugin.reference.cheer", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!({"cheered": true}));
+    assert!(matches!(
+        shown.recv().await.map(|e| e.action),
+        Some(Action::Expression(Some(_)))
+    ));
+    let (observation, _) = plugin.observe("editor", "private", None, &cancel).await?;
+    assert_eq!(observation, "editor");
+    Ok(())
+}

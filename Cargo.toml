@@ -3,18 +3,10 @@ members = [
     "apps/ene-client",
     "apps/ene-host",
     "crates/ene-core",
-    "crates/ene-plugin",
-    "crates/ene-plugin-runtime",
     "crates/ene-platform-os",
     "crates/ene-rpc",
     "crates/ene-vrm-wgpu",
     "crates/ene-workspace",
-    "crates/ene-plugin/tests/fixtures/speech",
-    "plugins/bundled/sakura",
-    "plugins/bundled/voicevox",
-    "plugins/shared/voicevox-api",
-    "plugins/examples/job-provider",
-    "plugins/examples/reference",
 ]
 resolver = "3"
 
@@ -61,7 +53,6 @@ inefficient_to_string = "warn"
 needless_pass_by_value = "warn"
 
 [workspace.dependencies]
-agent-client-protocol-schema = { version = "1.22.0", default-features = false }
 anyhow = "1"
 async-stream = "0.3"
 axum = "0.8"
@@ -77,8 +68,6 @@ croner = { version = "5", default-features = false, features = ["jiff"] }
 data-url = "0.3"
 ene-core = { path = "crates/ene-core" }
 ene-platform-os = { path = "crates/ene-platform-os" }
-ene-plugin = { path = "crates/ene-plugin" }
-ene-plugin-runtime = { path = "crates/ene-plugin-runtime" }
 ene-rpc = { path = "crates/ene-rpc" }
 ene-workspace = { path = "crates/ene-workspace" }
 flume = { version = "0.12", default-features = false, features = ["async"] }
@@ -129,33 +118,3 @@ debug = "line-tables-only"
 [profile.ci.package."*"]
 opt-level = 0
 debug = false
-
-# Unoptimized Cranelift takes tens of seconds to compile one bundled plugin,
-# which pushed the plugin loader tests past the nextest timeout. Optimizing the
-# compiler alone keeps the rest of the CI build fast.
-[profile.ci.package.cranelift-assembler-x64]
-opt-level = 3
-
-[profile.ci.package.cranelift-bforest]
-opt-level = 3
-
-[profile.ci.package.cranelift-codegen]
-opt-level = 3
-
-[profile.ci.package.cranelift-entity]
-opt-level = 3
-
-[profile.ci.package.cranelift-frontend]
-opt-level = 3
-
-[profile.ci.package.regalloc2]
-opt-level = 3
-
-[profile.ci.package.wasmparser]
-opt-level = 3
-
-[profile.ci.package.wasmtime-environ]
-opt-level = 3
-
-[profile.ci.package.wasmtime-internal-cranelift]
-opt-level = 3

@@ -1,113 +1,268 @@
+//! Desktop plugins: a folder with `plugin.json` and JavaScript that the
+//! desktop runs in QuickJS. A plugin moves the avatar, registers tools the
+//! companion can call as device capabilities, and interprets what the eyes
+//! see before it leaves this computer.
 mod catalog;
-pub(crate) use catalog::{Catalog, Change, Preferences, Row, Selection};
+mod js;
+mod manifest;
+pub(crate) use catalog::{Catalog, Change, Preferences, Row};
 
-use crate::overlay::core::avatar::Command;
-use anyhow::{Result, ensure};
-use ene_plugin::{
-    CharacterAction, CharacterEvent, CharacterTarget, Event, Extension, Operation, Target,
-};
-use ene_plugin_runtime::{
-    Package,
-    instance::{DenyServices, Instance},
-};
-use ene_rpc::{Capability, DeviceOperation};
+use crate::overlay::{core::avatar::Command, renderer::Renderer};
+use anyhow::{Context as _, Result, ensure};
+use ene_rpc::{Capability, capability::Approval};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
-use tokio::sync::mpsc;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) struct ClientPlugin {
-    package: Package,
-    entry: String,
-    name: String,
-    body: bool,
-    perception: bool,
+const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Something a plugin asked the desktop to show.
+#[derive(Debug)]
+pub(crate) struct Effect {
+    pub plugin: String,
+    /// `None` moves every character on this desktop.
+    pub character: Option<String>,
+    pub action: Action,
+}
+
+#[derive(Debug)]
+pub(crate) enum Action {
+    Expression(Option<String>),
+    Motion(Motion, bool),
+    LookAt {
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum Motion {
+    /// A motion the plugin ships.
+    File(PathBuf),
+    /// One of the desktop's bundled motions, by name.
+    Preset(String),
+}
+
+pub(crate) type Effects = mpsc::UnboundedSender<Effect>;
+
+/// Shows plugin effects on the renderer until every plugin has stopped.
+pub(crate) async fn show(
+    mut effects: mpsc::UnboundedReceiver<Effect>,
+    renderer: Renderer,
+    assets: PathBuf,
+) {
+    while let Some(effect) = effects.recv().await {
+        let characters = effect.character.map_or_else(
+            || {
+                renderer
+                    .status()
+                    .borrow()
+                    .expressions
+                    .keys()
+                    .cloned()
+                    .collect()
+            },
+            |character| vec![character],
+        );
+        for character in characters {
+            let Some(command) = command(&effect.action, character, &assets) else {
+                tracing::warn!(plugin = effect.plugin, "plugin asked for a missing motion");
+                break;
+            };
+            if let Err(error) = renderer.command(command).await {
+                tracing::warn!(plugin = effect.plugin, %error, "plugin effect failed");
+            }
+        }
+    }
+}
+
+fn command(action: &Action, character: String, assets: &std::path::Path) -> Option<Command> {
+    use crate::overlay::renderer::{motion_path, normalize_path};
+    Some(match action {
+        Action::Expression(name) => Command::Expression {
+            character,
+            name: name.clone().filter(|name| name != "neutral"),
+        },
+        Action::Motion(motion, looping) => Command::Motion {
+            character,
+            motion: Some(match motion {
+                Motion::File(path) => normalize_path(path)?,
+                Motion::Preset(name) => motion_path(assets, &format!("{name}.vrma"))?,
+            }),
+            looping: *looping,
+        },
+        Action::LookAt { yaw, pitch } => Command::LookAt {
+            character,
+            yaw_deg: *yaw,
+            pitch_deg: *pitch,
+        },
+    })
+}
+
+/// Tells plugins when a character on this desktop is touched.
+pub(crate) async fn forward_touches(
+    catalog: Catalog,
+    mut touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match touches.recv().await {
+            Ok(touch) => {
+                let region = touch.region.map(|region| match region {
+                    ene_vrm_wgpu::TouchRegion::Head => "head",
+                    ene_vrm_wgpu::TouchRegion::Body => "body",
+                });
+                catalog
+                    .emit(
+                        "touch",
+                        &json!({"character": touch.character, "region": region}),
+                    )
+                    .await;
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// A running plugin. Its thread stops when the last clone is dropped.
+#[derive(Clone)]
+pub(crate) struct ClientPlugin(Arc<Inner>);
+
+struct Inner {
+    id: String,
+    revision: String,
+    dir: PathBuf,
+    tools: Vec<js::Tool>,
+    interprets: bool,
+    inbox: std::sync::mpsc::Sender<js::Message>,
 }
 
 impl ClientPlugin {
-    async fn entries(package: &Package, cancel: &CancellationToken) -> Result<Vec<Self>> {
-        let mut plugins = Vec::new();
-        for entry in package
-            .manifest
-            .entrypoints
-            .iter()
-            .filter(|entry| entry.target == Target::Client)
-        {
-            Instance::load_for_target(package.clone(), entry.id.clone(), Target::Client, cancel)
-                .await?;
-            plugins.push(Self {
-                package: package.clone(),
-                entry: entry.id.clone(),
-                name: format!("body.plugin.{}.{}", package.manifest.id, entry.id),
-                body: entry.provides.contains(&Extension::Character),
-                perception: entry.provides.contains(&Extension::Perception),
-            });
-        }
-        ensure!(!plugins.is_empty(), "package has no desktop entrypoints");
-        Ok(plugins)
-    }
-
-    fn can_add(current: &[Self], added: &[Self]) -> bool {
-        current.len() + added.len() <= 16
-            && current
-                .iter()
-                .chain(added)
-                .filter(|p| p.perception)
-                .take(2)
-                .count()
-                <= 1
-    }
-
-    pub(crate) fn capability(&self) -> Option<Capability> {
-        self.body.then(|| Capability {
-            name: self.name.clone(),
-            schema_json: json!({
-                "$comment": self.package.revision,
-                "type":"object",
-                "properties":{"name":{"type":"string","minLength":1,"maxLength":128}},
-                "required":["name"],
-                "additionalProperties":false
+    async fn start(dir: PathBuf, effects: Effects) -> Result<Self> {
+        let (manifest, revision) = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || {
+                anyhow::Ok((manifest::Manifest::read(&dir)?, manifest::revision(&dir)?))
             })
-            .to_string(),
-            ..Default::default()
+            .await??
+        };
+        let motions = manifest
+            .motions
+            .iter()
+            .map(|(name, file)| Ok((name.clone(), manifest::inside(&dir, file)?)))
+            .collect::<Result<_>>()?;
+        let (inbox, started) = js::spawn(js::Setup {
+            id: manifest.id.clone(),
+            dir: dir.clone(),
+            main: manifest::inside(&dir, &manifest.main)?,
+            motions,
+            effects,
         })
+        .await?;
+        Ok(Self(Arc::new(Inner {
+            id: manifest.id,
+            revision,
+            dir,
+            tools: started.tools,
+            interprets: started.interprets,
+            inbox,
+        })))
     }
 
-    pub(crate) fn serves_body(&self, capability: &str) -> bool {
-        self.body && self.name == capability
+    fn capability_name(&self, tool: &str) -> String {
+        format!("body.plugin.{}.{tool}", self.0.id)
+    }
+
+    /// The tools this plugin registered, as device capabilities. The schema
+    /// carries the plugin's revision, so an edited plugin needs approval anew.
+    pub(crate) fn capabilities(&self) -> Vec<Capability> {
+        self.0
+            .tools
+            .iter()
+            .map(|tool| {
+                let mut schema = tool.parameters.clone();
+                if let Some(object) = schema.as_object_mut() {
+                    object.insert("$comment".into(), json!(self.0.revision));
+                }
+                Capability {
+                    name: self.capability_name(&tool.name),
+                    schema_json: schema.to_string(),
+                    description: tool.description.clone(),
+                    approval: if tool.confirm {
+                        Approval::AlwaysConfirm
+                    } else {
+                        Approval::Standard
+                    }
+                    .into(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn serves(&self, capability: &str) -> bool {
+        self.0
+            .tools
+            .iter()
+            .any(|tool| self.capability_name(&tool.name) == capability)
     }
 
     pub(crate) fn serves_perception(&self) -> bool {
-        self.perception
+        self.0.interprets
     }
 
-    async fn invoke(
+    async fn call(
         &self,
-        operation: Operation,
+        tool: Option<String>,
+        input: Vec<Value>,
+        limit: Duration,
         cancel: &CancellationToken,
-    ) -> Result<(Value, Option<Event>)> {
-        let mut instance = Instance::load_for_target(
-            self.package.clone(),
-            self.entry.clone(),
-            Target::Client,
+    ) -> Result<Value> {
+        let (reply, answer) = oneshot::channel();
+        self.0
+            .inbox
+            .send(js::Message::Call { tool, input, reply })
+            .ok()
+            .context("the plugin has stopped")?;
+        tokio::select! {
+            answer = tokio::time::timeout(limit, answer) => {
+                answer.context("the plugin did not answer in time")?
+                    .context("the plugin has stopped")?
+            }
+            () = cancel.cancelled() => anyhow::bail!("cancelled"),
+        }
+    }
+
+    /// Runs the tool behind `capability` for `companion` and returns what it
+    /// resolved to.
+    pub(crate) async fn run_tool(
+        &self,
+        capability: &str,
+        arguments: Value,
+        companion: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let tool = self
+            .0
+            .tools
+            .iter()
+            .find(|tool| self.capability_name(&tool.name) == capability)
+            .context("capability unsupported")?;
+        let context = json!({"companion": companion});
+        self.call(
+            Some(tool.name.clone()),
+            vec![arguments, context],
+            TOOL_TIMEOUT,
             cancel,
         )
-        .await?;
-        let (send, mut receive) = mpsc::channel(2);
-        let (value, event) = tokio::try_join!(
-            instance.invoke(operation, Arc::new(DenyServices), send, cancel),
-            async {
-                let first = receive.recv().await;
-                ensure!(
-                    receive.recv().await.is_none(),
-                    "one desktop effect was expected"
-                );
-                Ok(first)
-            }
-        )?;
-        Ok((value, event))
+        .await
     }
 
+    /// Asks the plugin to describe the front window; it answers with
+    /// `{observation, interpretation}`.
     pub(crate) async fn observe(
         &self,
         application: &str,
@@ -116,15 +271,10 @@ impl ClientPlugin {
         cancel: &CancellationToken,
     ) -> Result<(String, String)> {
         let input = |text: &str| text[..text.floor_char_boundary(text.len().min(1024))].to_owned();
-        let (value, _) = self
-            .invoke(
-                Operation::Observe {
-                    application: input(application),
-                    title: input(title),
-                    idle,
-                },
-                cancel,
-            )
+        let sample =
+            json!({"application": input(application), "title": input(title), "idle": idle});
+        let value = self
+            .call(None, vec![sample], OBSERVE_TIMEOUT, cancel)
             .await?;
         let text = |key| -> Result<String> {
             let field = value.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -137,109 +287,14 @@ impl ClientPlugin {
         Ok((text("observation")?, text("interpretation")?))
     }
 
-    pub(crate) async fn body(
-        &self,
-        operation: &DeviceOperation,
-        device: &str,
-        data: Value,
-        assets: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<Command> {
-        let character = operation.companion_id.clone();
-        let (_, effect) = self
-            .invoke(
-                Operation::Character {
-                    target: CharacterTarget {
-                        device_id: device.into(),
-                        character_id: character.clone(),
-                    },
-                    event: CharacterEvent::Custom {
-                        name: operation.capability.clone(),
-                        data,
-                    },
-                },
-                cancel,
-            )
-            .await?;
-        match effect {
-            Some(Event::Character {
-                action: CharacterAction::Expression { name, .. },
-                ..
-            }) => Ok(Command::Expression {
-                character,
-                name: (name != "neutral").then_some(name),
-            }),
-            Some(Event::Character {
-                action: CharacterAction::Motion { asset, .. },
-                ..
-            }) => {
-                ensure!(
-                    !asset.is_empty()
-                        && asset
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                    "invalid motion preset"
-                );
-                let directory = assets.join("vrma").canonicalize()?;
-                let path = directory.join(format!("{asset}.vrma")).canonicalize()?;
-                ensure!(
-                    path.starts_with(directory),
-                    "motion outside installed presets"
-                );
-                Ok(Command::Motion {
-                    character,
-                    motion: Some(path.to_string_lossy().into_owned()),
-                    looping: false,
-                })
-            }
-            _ => anyhow::bail!("the plugin returned no permitted visual action"),
-        }
+    /// Passes a desktop event to the plugin's `ene.on` handlers.
+    pub(crate) fn emit(&self, name: &str, data: Value) {
+        let _stopped = self.0.inbox.send(js::Message::Event {
+            name: name.to_owned(),
+            data,
+        });
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires the compiled reference plugin at ENE_TEST_DESKTOP_PLUGIN"]
-    async fn sandboxed_desktop_plugin_interprets_an_observation_and_renders_an_effect() -> Result<()>
-    {
-        let path = std::env::var_os("ENE_TEST_DESKTOP_PLUGIN").expect("reference plugin path");
-        let data = tempfile::tempdir()?;
-        let roots = ene_plugin_runtime::PluginRoots::for_data(data.path())?;
-        let mut catalog = Catalog::new(roots, Preferences::default());
-        let cancel = CancellationToken::new();
-        let plugins = catalog
-            .change(Change::Install(path.into()), &cancel)
-            .await?
-            .plugins;
-        let plugin = &plugins[0];
-        let (fact, interpretation) = plugin
-            .observe("test-editor", "private buffer", None, &cancel)
-            .await?;
-        assert_eq!(fact, "test-editor");
-        assert_eq!(interpretation, "前面アプリを検出");
-        let capability = plugin.capability().expect("visual capability");
-        assert_eq!(capability.name, "body.plugin.reference.desktop");
-        assert!(capability.schema_json.contains(&plugin.package.revision));
-        let command = plugin
-            .body(
-                &DeviceOperation {
-                    capability: capability.name,
-                    companion_id: "ene".into(),
-                    ..Default::default()
-                },
-                "active-desktop",
-                json!({"name":"happy"}),
-                Path::new("."),
-                &cancel,
-            )
-            .await?;
-        assert!(
-            matches!(command, Command::Expression { character, name: Some(name) }
-            if character == "ene" && name == "happy")
-        );
-        Ok(())
-    }
-}
+mod tests;

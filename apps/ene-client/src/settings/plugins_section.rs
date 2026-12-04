@@ -1,4 +1,4 @@
-//! Host and client (Wasm) plugin management plus the destructive data reset.
+//! Host and desktop plugin management plus the destructive data reset.
 //!
 //! Plugins toggle with animated switches; adding one opens a panel above the
 //! list so the new row stays where the user clicked.
@@ -229,7 +229,7 @@ fn client_plugins_header(
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme.ink)
-                        .child("端末プラグイン（Wasm）"),
+                        .child("端末プラグイン"),
                 )
                 .child(div().text_xs().text_color(theme.ink_muted).child(format!(
                     "{} 件が有効",
