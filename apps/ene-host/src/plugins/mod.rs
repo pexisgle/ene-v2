@@ -64,9 +64,13 @@ pub(crate) async fn load_registered(
     let roots = roots(db)?;
     let path = PathBuf::from(&plugin.path);
     let loaded = tokio::task::spawn_blocking(move || roots.load(&path)).await?;
-    Ok(loaded.ok().filter(|package| {
+    let package = loaded.ok().filter(|package| {
         package.manifest.id == plugin.id && package.revision == plugin.package_digest
-    }))
+    });
+    if package.is_none() {
+        tracing::warn!(plugin_id = %plugin.id, "registered plugin package no longer loads");
+    }
+    Ok(package)
 }
 
 pub(crate) fn host_entrypoints(
@@ -91,7 +95,7 @@ pub(crate) async fn hooks(
             let Ok(Some(package)) = load_registered(db, &plugin).await else {
                 continue;
             };
-            let services = PluginServices::new(plugin.id, db.clone());
+            let services = PluginServices::new(plugin.id.clone(), db.clone());
             for entry in host_entrypoints(&package, Extension::Hook) {
                 let reply = crate::plugins::tools::invoke(
                     &package,
@@ -103,10 +107,11 @@ pub(crate) async fn hooks(
                     cancel,
                 )
                 .await;
-                if let Ok((value, _)) = reply
-                    && let Ok(decision) = serde_json::from_value(value)
-                {
-                    replies.push(decision);
+                match reply.map(|(value, _)| serde_json::from_value(value)) {
+                    Ok(Ok(decision)) => replies.push(decision),
+                    _ => {
+                        tracing::warn!(plugin_id = %plugin.id, entrypoint = %entry.id, "plugin hook failed")
+                    }
                 }
             }
         }
@@ -152,6 +157,7 @@ pub(crate) async fn character(
                 )
                 .await;
                 let Ok((_, events)) = reply else {
+                    tracing::warn!(plugin_id = %plugin.id, entrypoint = %entry.id, "character plugin failed");
                     continue;
                 };
                 actions.extend(events.into_iter().filter_map(|event| match event {

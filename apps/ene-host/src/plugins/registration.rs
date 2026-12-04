@@ -39,7 +39,10 @@ pub(crate) async fn put_plugin(host: Host, request: w::PluginChange) -> Result<w
         }
     })
     .await?
-    .map_err(|_| invalid("invalid or incompatible plugin package"))?;
+    .map_err(|error| {
+        tracing::warn!(%error, "plugin package rejected");
+        invalid("invalid or incompatible plugin package")
+    })?;
     if !supplied.id.is_empty() && supplied.id != package.manifest.id {
         return Err(invalid("plugin package ID differs from its registration"));
     }
@@ -131,7 +134,10 @@ pub(super) async fn inspect(
                 &host.shutdown,
             )
             .await
-            .map_err(|_| invalid("invalid host module or ABI"))?;
+            .map_err(|error| {
+                tracing::warn!(plugin_id = %package.manifest.id, %error, "host module rejected");
+                invalid("invalid host module or ABI")
+            })?;
         }
     }
     let mut plugin = catalog::metadata(package, enabled)?;

@@ -54,10 +54,10 @@ pub(crate) async fn list_tools(host: &Host, cancel: &CancellationToken) -> Resul
                 cancel,
             )
             .await;
-            let Ok((reply, _)) = result else {
-                continue;
-            };
-            let Ok(definitions) = serde_json::from_value::<Vec<PluginToolDefinition>>(reply) else {
+            let Ok(Ok(definitions)) =
+                result.map(|(reply, _)| serde_json::from_value::<Vec<PluginToolDefinition>>(reply))
+            else {
+                tracing::warn!(plugin_id = %plugin.id, entrypoint = %entry.id, "plugin tool listing failed");
                 continue;
             };
             for definition in definitions.into_iter().take(24) {

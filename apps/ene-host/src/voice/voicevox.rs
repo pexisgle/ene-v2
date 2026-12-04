@@ -297,7 +297,7 @@ impl Engine {
         let audio = bounded(response, 12 * 1024 * 1024).await?;
         tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&audio))
             .await
-            .map_err(|_| anyhow::anyhow!("audio decoding task failed"))?
+            .context("audio decoding task failed")?
     }
 }
 

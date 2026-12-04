@@ -2,7 +2,7 @@
 
 use super::{Tuning, options::Options};
 use crate::model::Model;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{Stream, StreamExt};
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
@@ -131,7 +131,7 @@ async fn buffered(
 async fn decode_wav_async(data: Vec<u8>) -> Result<(Vec<u8>, u32)> {
     tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&data))
         .await
-        .map_err(|_| anyhow::anyhow!("audio decoding task failed"))?
+        .context("audio decoding task failed")?
 }
 
 /// Decodes a base64 audio chunk off the async runtime; a plugin clip can reach
@@ -140,7 +140,7 @@ async fn decode_wav_async(data: Vec<u8>) -> Result<(Vec<u8>, u32)> {
 async fn decode_base64(data: impl AsRef<[u8]> + Send + 'static) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || STANDARD.decode(&data))
         .await
-        .map_err(|_| anyhow::anyhow!("audio decoding task failed"))?
+        .context("audio decoding task failed")?
         .map_err(Into::into)
 }
 
