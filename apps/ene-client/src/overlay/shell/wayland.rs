@@ -32,6 +32,23 @@ pub struct LayerShell {
     pub events: Option<WaylandEvents>,
 }
 
+/// Whether the session's Wayland compositor offers the layer shell that both
+/// the avatar overlay and the pod need. False without a Wayland session.
+pub(crate) fn layer_shell_available() -> bool {
+    Connection::connect_to_env()
+        .ok()
+        .and_then(|connection| registry_queue_init::<Registry>(&connection).ok())
+        .is_some_and(|(globals, _)| has_layer_shell(&globals))
+}
+
+fn has_layer_shell(globals: &wayland_client::globals::GlobalList) -> bool {
+    globals.contents().with_list(|items| {
+        items
+            .iter()
+            .any(|global| global.interface == "zwlr_layer_shell_v1" && global.version >= 3)
+    })
+}
+
 /// Returns a layer shell where the compositor supports it. A regular
 /// toplevel is used when the Wayland connection has no layer-shell global.
 pub(crate) fn open() -> Result<Option<LayerShell>> {
@@ -39,11 +56,7 @@ pub(crate) fn open() -> Result<Option<LayerShell>> {
     // The data device and the fullscreen watcher read the same registry, so
     // one roundtrip covers the whole overlay connection.
     let (globals, _) = registry_queue_init::<Registry>(&connection)?;
-    if !globals.contents().with_list(|items| {
-        items
-            .iter()
-            .any(|global| global.interface == "zwlr_layer_shell_v1" && global.version >= 3)
-    }) {
+    if !has_layer_shell(&globals) {
         return Ok(None);
     }
     let events = Some(wayland_events::WaylandEvents::open(&connection, &globals));

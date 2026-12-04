@@ -229,6 +229,8 @@ pub(super) fn apply_size(
         return;
     }
     if window.last_size == desired {
+        #[cfg(target_os = "linux")]
+        retry_layer_resize(window, desired, gpui_window, cx);
         // GPUI resizes asynchronously on Windows and X11. The resize event redraws
         // us with the actual viewport, which may be a frame later than the request.
         #[cfg(any(windows, target_os = "linux"))]
@@ -245,6 +247,10 @@ pub(super) fn apply_size(
         return;
     }
     window.last_size = desired;
+    #[cfg(target_os = "linux")]
+    if window.layer_resizes_left.is_some() {
+        window.layer_resizes_left = Some(LAYER_RESIZE_RETRIES);
+    }
     let requested = gpui_window.display(cx).map_or(desired, |display| {
         desired.min(&display.visible_bounds().size)
     });
@@ -262,6 +268,37 @@ pub(super) fn apply_size(
     gpui_window.defer(cx, move |window, _| window.resize(requested));
     #[cfg(not(target_os = "linux"))]
     gpui_window.resize(requested);
+}
+
+/// How often one size is requested again for a pod on the layer shell.
+#[cfg(target_os = "linux")]
+pub(super) const LAYER_RESIZE_RETRIES: u8 = 3;
+
+/// Requests `desired` again when a layer surface came back at another size.
+///
+/// GPUI applies every layer-surface configure as the window size, so the
+/// compositor's answer to an earlier `set_size` that arrives after a resize
+/// request puts the pod back at its old size. The compositor echoes the latest
+/// request, so asking again settles it; the bound stops a compositor that
+/// insists on its own size from turning this into a resize loop.
+#[cfg(target_os = "linux")]
+fn retry_layer_resize(
+    window: &mut Window,
+    desired: gpui::Size<gpui::Pixels>,
+    gpui_window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
+    let Some(left) = window.layer_resizes_left.filter(|left| *left > 0) else {
+        return;
+    };
+    let requested = gpui_window.display(cx).map_or(desired, |display| {
+        desired.min(&display.visible_bounds().size)
+    });
+    if gpui_window.viewport_size() == requested {
+        return;
+    }
+    window.layer_resizes_left = Some(left - 1);
+    gpui_window.defer(cx, move |window, _| window.resize(requested));
 }
 
 #[cfg(test)]
