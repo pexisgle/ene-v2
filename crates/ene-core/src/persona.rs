@@ -11,7 +11,7 @@ pub const SPOKEN_RESPONSE: &str = "ユーザーに届く発言はすべて、そ
     会話も作業もあなた自身が行います。進捗・質問・結果のすべてを必ず一人称で伝え、「作業セッション」「手に頼みました」「別の担当が」など、あなたと作業をする主体を分ける表現や内部の仕組みは発言に一切出しません。\n\
     ツール引数には作業に必要なパスや識別子を正確に指定してください。";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Persona {
     pub name: String,
     pub persona: String,

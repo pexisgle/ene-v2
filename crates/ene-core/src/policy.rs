@@ -103,10 +103,8 @@ pub enum RuleEffect {
     Deny,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
-    #[default]
     Standard,
     FullAccess,
 }
@@ -650,36 +648,20 @@ mod tests {
     #[test]
     fn always_allow_rule_applies_across_arguments_but_stays_bound_to_receiver_revision()
     -> Result<()> {
-        let first = Action::new(
-            Target {
-                receiver: "workspace/demo".into(),
-                revision: "rev-1".into(),
-                operation: "work.write".into(),
-                effect: Effect::Write,
-                device: Some(("dev-1".into(), 1)),
-            },
-            serde_json::from_value(json!({"path": "a.txt", "text": "hello"}))?,
+        let mut first = for_operation(
+            "work.write",
+            Effect::Write,
+            json!({"path": "a.txt", "text": "hello"}),
         )?;
-        let second = Action::new(
-            Target {
-                receiver: "workspace/demo".into(),
-                revision: "rev-1".into(),
-                operation: "work.write".into(),
-                effect: Effect::Write,
-                device: Some(("dev-1".into(), 5)),
-            },
-            serde_json::from_value(json!({"path": "b.txt", "text": "world"}))?,
+        first.target.device = Some(("dev-1".into(), 1));
+        let mut second = for_operation(
+            "work.write",
+            Effect::Write,
+            json!({"path": "b.txt", "text": "world"}),
         )?;
-        let changed_rev = Action::new(
-            Target {
-                receiver: "workspace/demo".into(),
-                revision: "rev-2".into(),
-                operation: "work.write".into(),
-                effect: Effect::Write,
-                device: Some(("dev-1".into(), 5)),
-            },
-            serde_json::from_value(json!({"path": "b.txt", "text": "world"}))?,
-        )?;
+        second.target.device = Some(("dev-1".into(), 5));
+        let mut changed_rev = second.clone();
+        changed_rev.target.revision = "rev-2".into();
         let digest = first.rule_digest()?;
         let rules = vec![Rule {
             digest: &digest,
@@ -703,28 +685,10 @@ mod tests {
 
     #[test]
     fn structured_operation_rule_and_read_command_arg_safety() -> Result<()> {
-        let read_cmd = Action::new(
-            Target {
-                receiver: "mcp:docs".into(),
-                revision: "rev-1".into(),
-                operation: "work.read".into(),
-                effect: Effect::Read,
-                device: None,
-            },
-            serde_json::from_value(json!({"command": "git status"}))?,
-        )?;
+        let read_cmd = for_operation("work.read", Effect::Read, json!({"command": "git status"}))?;
         assert!(!hard_denied(&read_cmd));
 
-        let exec_cmd = Action::new(
-            Target {
-                receiver: "mcp:shell".into(),
-                revision: "rev-1".into(),
-                operation: "exec".into(),
-                effect: Effect::Execute,
-                device: None,
-            },
-            serde_json::from_value(json!({"command": "rm -rf /"}))?,
-        )?;
+        let exec_cmd = for_operation("exec", Effect::Execute, json!({"command": "rm -rf /"}))?;
         assert!(hard_denied(&exec_cmd));
 
         let rules = vec![operation_rule("work.*", None)];

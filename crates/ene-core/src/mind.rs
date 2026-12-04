@@ -12,7 +12,7 @@ pub struct Mind {
     pub observed_at: i64,
 }
 
-pub const EMOTION_TTL: i64 = 6 * 3600;
+const EMOTION_TTL: i64 = 6 * 3600;
 
 /// Clears an emotion that was last observed at least [`EMOTION_TTL`] ago.
 pub fn expire_emotion(emotion: &mut String, observed_at: i64, now: i64) {
@@ -534,17 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn reflection_json_without_a_fence_or_with_crlf_still_parses() -> Result<()> {
-        let plain = "{\"summary\":\"we talked\",\"facts\":[]}";
-        assert!(Reflection::parse_reply(plain)?.mind.is_none());
-        let fenced = "```JSON\r\n{\"summary\":\"we talked\",\"facts\":[]}\r\n```";
-        assert_eq!(Reflection::parse_reply(fenced)?.summary, "we talked");
-        let unclosed = "```json\n{\"summary\":\"we talked\",\"facts\":[]}";
-        assert_eq!(Reflection::parse_reply(unclosed)?.summary, "we talked");
-        Ok(())
-    }
-
-    #[test]
     fn reflection_accepts_a_missing_mind_and_a_missing_supersedes() -> Result<()> {
         let reflection: Reflection = serde_json::from_str(
             r#"{"summary":"we talked","facts":[{"text":"likes tea","importance":4,"shared":false}]}"#,
@@ -651,10 +640,11 @@ mod tests {
     }
 
     #[test]
-    fn single_line_fences_are_unwrapped() {
+    fn single_line_crlf_and_unclosed_fences_are_unwrapped() {
         assert_eq!(strip_fence("```{\"a\":1}```"), "{\"a\":1}");
         assert_eq!(strip_fence("```json{\"a\":1}```"), "{\"a\":1}");
         assert_eq!(strip_fence("```JSON\r\n{\"a\":1}\r\n```"), "{\"a\":1}");
+        assert_eq!(strip_fence("```json\n{\"a\":1}"), "{\"a\":1}");
         assert_eq!(strip_fence(" {\"a\":1} "), "{\"a\":1}");
     }
 
