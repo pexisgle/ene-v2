@@ -46,7 +46,7 @@ pub(super) fn can_send(window: &Window) -> bool {
 }
 
 pub(super) fn send_text(window: &mut Window, cx: &mut Context<Window>) {
-    let text = window.input.read(cx).value().trim().to_owned();
+    let text = value(&window.input, cx);
     send_with(window, &text, cx);
 }
 

@@ -103,7 +103,7 @@ pub(super) fn apply_update(
                     this.notice = error;
                 } else {
                     if this.companion == draft.request.companion_id
-                        && this.input.read(cx).value().trim() == draft.input
+                        && value(&this.input, cx) == draft.input
                     {
                         this.input
                             .update(cx, |input, cx| input.set_value("", window, cx));

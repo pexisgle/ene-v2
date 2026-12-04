@@ -95,10 +95,7 @@ fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
                     "読み上げ",
                     window.local.speaker,
                     theme,
-                    deferred(cx, |this, _, cx| {
-                        voice::toggle_speaker(this);
-                        cx.notify();
-                    }),
+                    deferred(cx, |this, _, cx| this.toggle_speaker_with(cx)),
                 )),
         )
         .children(avatar_controls(window, theme, cx))

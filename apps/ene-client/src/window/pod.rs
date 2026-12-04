@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ui::widgets::{
-    ButtonStyle, CircleButtonStyle, circle_icon_button, pill_button, window_drag_area,
+    ButtonStyle, CircleButtonStyle, circle_icon_button, deferred, pill_button, window_drag_area,
 };
 use gpui::AnyElement;
 
@@ -255,26 +255,20 @@ fn notice_strip(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
 
 /// A failed send, with retry and dismiss, above the composer.
 fn failed_draft_banner(text: &str, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let retry = cx.entity();
-    let discard = cx.entity();
     banner(format!("未送信: {text}"), true, theme)
         .child(pill_button(
             "retry-draft",
             "再送信",
             ButtonStyle::new(Tone::Primary).icon(Icon::RefreshCw),
             theme,
-            move |_, cx| {
-                retry.update(cx, chat::retry_draft);
-            },
+            deferred(cx, |this, _, cx| chat::retry_draft(this, cx)),
         ))
         .child(pill_button(
             "dismiss-draft",
             "破棄",
             ButtonStyle::new(Tone::Ghost),
             theme,
-            move |_, cx| {
-                discard.update(cx, chat::dismiss_draft);
-            },
+            deferred(cx, |this, _, cx| chat::dismiss_draft(this, cx)),
         ))
         .into_any_element()
 }
