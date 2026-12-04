@@ -180,22 +180,11 @@ async fn set_plugin(
             .await?;
         return Ok(());
     };
-    let mut device = network.device.clone();
-    device
-        .capabilities
-        .retain(|cap| !cap.name.starts_with("body.plugin."));
-    if network.renderer.as_ref().is_some_and(Renderer::available) {
-        device.capabilities.extend(
-            selected
-                .plugins
-                .iter()
-                .filter_map(crate::plugins::ClientPlugin::capability),
-        );
-    }
-    live.clients.register_device(device.clone()).await?;
-    network.device = device;
     network.plugin_catalog = catalog;
     network.plugins = selected.plugins.into();
+    if network.refresh_body_capabilities() {
+        live.publish_device(&network.device);
+    }
     live.plugins_changed.send_replace(network.plugins.clone());
     live.state
         .updates
@@ -216,13 +205,10 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Session<'_>
             .await?;
         return Ok(());
     };
-    let mut device = network.device.clone();
-    device
-        .capabilities
-        .retain(|cap| !cap.name.starts_with(crate::workspace::PREFIX));
-    device.capabilities.extend(workspace.specs());
-    live.clients.register_device(device.clone()).await?;
-    network.device = device;
+    let capabilities = &mut network.device.capabilities;
+    capabilities.retain(|cap| !cap.name.starts_with(crate::workspace::PREFIX));
+    capabilities.extend(workspace.specs());
+    live.publish_device(&network.device);
     live.state
         .updates
         .send(Update::Workspace(workspace.path().to_owned()))

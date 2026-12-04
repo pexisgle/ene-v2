@@ -260,7 +260,7 @@ impl Network {
         });
     }
 
-    fn refresh_body_capabilities(&mut self) -> bool {
+    pub(super) fn refresh_body_capabilities(&mut self) -> bool {
         let mut capabilities: Vec<_> = self
             .device
             .capabilities
@@ -306,7 +306,7 @@ fn input_permit(
 
 impl Session<'_> {
     /// Hands the newest device snapshot to the registration worker.
-    fn publish_device(&self, device: &w::Device) {
+    pub(super) fn publish_device(&self, device: &w::Device) {
         self.device_sync.send_replace(Some(device.clone()));
     }
 
