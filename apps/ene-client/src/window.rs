@@ -678,20 +678,20 @@ impl Window {
         .detach();
     }
 
+    /// Asks before clearing the history; the request itself is refused unless
+    /// this client manages a local host.
     pub(crate) fn confirm_reset(&self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
-        if self.managed_host {
-            self.confirm_action(
-                Confirmation::new(
-                    "会話・作業履歴と記憶を消去しますか？",
-                    "消去する",
-                    Icon::Trash,
-                )
-                .detail("実行中の作業は終了します。消去した履歴と記憶は復元できません。"),
-                Action::ResetHistory,
-                window,
-                cx,
-            );
-        }
+        self.confirm_action(
+            Confirmation::new(
+                "会話・作業履歴と記憶を消去しますか？",
+                "消去する",
+                Icon::Trash,
+            )
+            .detail("実行中の作業は終了します。消去した履歴と記憶は復元できません。"),
+            Action::ResetHistory,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
