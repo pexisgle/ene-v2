@@ -376,36 +376,34 @@ message ProbeRequest {
   string voice = 3;
 }
 message Policy {
+  reserved 3, 4, 5;
   int64 revision = 1;
   string text = 2;
-  bool full_access = 3;
-  repeated string always_confirm = 4;
-  repeated PolicyEntry entries = 5;
+  ApprovalMode mode = 6;
 }
-message PolicyEntry {
-  string id = 1;
-  string text = 2;
+enum ApprovalMode {
+  APPROVAL_MODE_STANDARD = 0;
+  APPROVAL_MODE_AUTO = 1;
+  APPROVAL_MODE_FULL = 2;
 }
 message PolicyChange {
   Mutation mutation = 1;
   Policy policy = 2;
 }
 message Rule {
-  string digest = 1;
+  reserved 1, 3, 4;
   string operation = 2;
-  string receiver = 3;
-  string effect = 4;
   string pattern = 5;
-  RuleEffect effect_mode = 6;
+  RuleEffect effect = 6;
   string id = 7;
   int64 revision = 8;
 }
 enum RuleEffect {
+  reserved 4;
   RULE_EFFECT_UNSPECIFIED = 0;
   RULE_EFFECT_ALLOW = 1;
   RULE_EFFECT_DENY = 2;
-  RULE_EFFECT_CONFIRM = 3;
-  RULE_EFFECT_ASK_LLM = 4;
+  RULE_EFFECT_ASK = 3;
 }
 message RuleChange {
   Mutation mutation = 1;
@@ -426,23 +424,18 @@ message Audit {
   repeated AuditEntry items = 1;
 }
 message Approval {
-  reserved 9;
-  reserved "card_only";
+  reserved 6, 8, 9, 11;
   string id = 1;
   string companion_id = 2;
   string run_id = 3;
   string operation = 4;
   string receiver = 5;
-  string effect = 6;
   string arguments_json = 7;
-  string digest = 8;
   string device_id = 10;
-  bool standing_allowed = 11;
 }
 message ApprovalAnswer {
-  Mutation mutation = 1;
+  reserved 1, 3;
   string id = 2;
-  string digest = 3;
   enum Choice {
     CHOICE_UNSPECIFIED = 0;
     CHOICE_ALLOW = 1;

@@ -76,7 +76,6 @@ pub(super) async fn run_work(
         operation: operation.clone(),
         tools,
         plugin_tools,
-        uncertain: Default::default(),
         image_input: model.metadata.image_input,
     };
     let shared = Arc::new(context);
@@ -100,9 +99,6 @@ pub(super) async fn run_work(
             |call| invoke(host.clone(), shared.clone(), call),
         )
         .await;
-    if !shared.uncertain.lock().is_empty() {
-        return Err(unknown_effect());
-    }
     reply.map(|reply| reply.text)
 }
 
@@ -148,35 +144,6 @@ async fn reachable_tools(
     Ok(None)
 }
 
-/// The effect an MCP tool declares in its connection options, falling back to
-/// the words in its name when the connection declares none.
-fn tool_effect(options: &Value, name: &str) -> Result<Effect> {
-    match options["tool_effects"].get(name) {
-        None => Ok(guessed_effect(name)),
-        Some(declared) => declared
-            .as_str()
-            .and_then(|name| name.trim().parse().ok())
-            .ok_or_else(|| crate::error::invalid("invalid MCP tool effect")),
-    }
-}
-
-fn guessed_effect(name: &str) -> Effect {
-    let name = name.to_ascii_lowercase();
-    if ["shell", "exec", "command", "terminal"]
-        .iter()
-        .any(|word| name.contains(word))
-    {
-        Effect::Execute
-    } else if ["delete", "erase", "remove"]
-        .iter()
-        .any(|word| name.contains(word))
-    {
-        Effect::Delete
-    } else {
-        Effect::Send
-    }
-}
-
 async fn mcp_tools(
     connections: Vec<w::Connection>,
     models: &Models,
@@ -191,11 +158,6 @@ async fn mcp_tools(
         else {
             continue;
         };
-        let options: Value = if peer.connection.options_json.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&peer.connection.options_json)?
-        };
         for spec in listed
             .into_iter()
             .filter(|spec| crate::mcp::permits(&peer.connection, &spec.name))
@@ -206,8 +168,11 @@ async fn mcp_tools(
             if serde_json::to_vec(&schema)?.len() > 12_000 {
                 continue;
             }
-            let effect = tool_effect(&options, &spec.name)?;
-            let revision = peer.receiver_revision(&spec)?;
+            let read_only = spec
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+                .unwrap_or(false);
             definitions.push(ToolDefinition::new(
                 ToolName::new(&name)?,
                 format!(
@@ -222,8 +187,7 @@ async fn mcp_tools(
                 Tool {
                     peer: peer.clone(),
                     spec,
-                    revision,
-                    effect,
+                    read_only,
                 },
             );
         }
@@ -356,19 +320,11 @@ async fn call_external(
         "tool arguments do not match the schema"
     );
     let action = Action::new(
-        Target {
-            receiver: format!("mcp/{}", tool.peer.connection.id),
-            operation: tool.spec.name.to_string(),
-            revision: tool.revision.clone(),
-            effect: tool.effect,
-            device: None,
-        },
+        format!("mcp/{}", tool.peer.connection.id),
+        tool.spec.name.to_string(),
         args,
-    )?;
-    let digest = action.digest()?;
-    if context.uncertain.lock().contains(&digest) {
-        return Err(unknown_effect());
-    }
+    )?
+    .read_only(tool.read_only);
     let expected = tool.peer.connection.clone();
     let name = tool.spec.name.clone();
     host.call(move |actor| {
@@ -397,8 +353,7 @@ async fn call_external(
         result = call => result,
     };
     let Ok(Ok(result)) = result else {
-        context.uncertain.lock().insert(digest);
-        return Err(unknown_effect());
+        anyhow::bail!("external operation did not finish; check its result before retrying");
     };
     crate::plugins::observe_tool(
         host,
@@ -409,14 +364,6 @@ async fn call_external(
     .await;
     ensure!(result.is_error != Some(true), "external operation failed");
     Ok(serde_json::to_string(&result)?)
-}
-
-pub(super) fn unknown_effect() -> anyhow::Error {
-    crate::error::ApiError(
-        connectrpc::ErrorCode::Unknown,
-        "外部操作の成否を確認できません。自動再送を停止しました。",
-    )
-    .into()
 }
 
 async fn check_mcp_receiver(actor: &Actor, expected: &w::Connection, name: &str) -> Result<()> {
@@ -478,29 +425,5 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
     .await?;
     host.shutdown.cancel();
     running.await?;
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn declared_execute_uses_the_execution_approval_gate() -> Result<()> {
-    assert!(tool_effect(&json!({"tool_effects":{"build":"unknown"}}), "build").is_err());
-    let effect = tool_effect(&json!({"tool_effects":{"build":"Execute"}}), "build")?;
-    let action = Action::new(
-        Target {
-            receiver: "mcp/local".into(),
-            revision: "1".into(),
-            operation: "build".into(),
-            effect,
-            device: None,
-        },
-        Map::new(),
-    )?;
-    assert_eq!(
-        crate::approval::evaluate(&action, &w::Policy::default(), &[])?,
-        ene_core::policy::Gate::Card {
-            standing_allowed: true
-        }
-    );
     Ok(())
 }

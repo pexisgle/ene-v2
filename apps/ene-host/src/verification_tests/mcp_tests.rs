@@ -34,7 +34,7 @@ async fn register_echo_tool(
             mutation: mutation("confirm", 0),
             rule: Some(w::Rule {
                 operation: "echo".into(),
-                effect_mode: w::RuleEffect::RULE_EFFECT_CONFIRM.into(),
+                effect: w::RuleEffect::Ask.into(),
                 ..Default::default()
             })
             .into(),
@@ -93,9 +93,7 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
                     Box::pin(crate::approval::answer(
                         actor,
                         w::ApprovalAnswer {
-                            mutation: mutation("answer", 0),
                             id: card.id,
-                            digest: card.digest,
                             choice: w::approval_answer::Choice::Allow.into(),
                             ..Default::default()
                         },

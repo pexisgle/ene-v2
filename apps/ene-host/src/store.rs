@@ -1,6 +1,6 @@
 use crate::error::{conflict, invalid};
 use anyhow::Result;
-pub(crate) use ene_core::policy::fingerprint;
+pub(crate) use ene_core::digest::fingerprint;
 use ene_rpc::{AuditEntry, Mutation};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{

@@ -1,5 +1,5 @@
 use crate::process::Child;
-use crate::{error::invalid, model::Models, store};
+use crate::{error::invalid, model::Models};
 use anyhow::{Result, ensure};
 use ene_rpc::{Connection, ProviderKind};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
@@ -342,17 +342,6 @@ impl Mcp {
 
     pub(crate) async fn list_tools(&self) -> Result<Vec<rmcp::model::Tool>> {
         Ok(tokio::time::timeout(Duration::from_secs(10), self.service.list_all_tools()).await??)
-    }
-
-    pub(crate) fn receiver_revision(&self, tool: &rmcp::model::Tool) -> Result<String> {
-        store::fingerprint(&(
-            "mcp-connection-revision",
-            crate::model::receiver(&self.connection)?,
-            &self.connection.id,
-            self.connection.revision,
-            tool.name.as_ref(),
-            &tool.input_schema,
-        ))
     }
 }
 

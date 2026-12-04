@@ -11,7 +11,7 @@ use crate::{
     store,
 };
 use anyhow::{Result, ensure};
-use ene_core::policy::{Action, Effect, Target};
+use ene_core::policy::Action;
 use ene_plugin::{Event, Extension, PluginToolDefinition, ToolInvokeRequest, ToolInvokeResult};
 use ene_rpc::Plugin;
 use rig_core::{completion::ToolDefinition, message::ToolName};
@@ -89,23 +89,11 @@ impl PluginTool {
             "plugin arguments do not match schema"
         );
         let action = Action::new(
-            Target {
-                receiver: format!("plugin/{}/{}", self.plugin.id, self.entrypoint),
-                revision: store::fingerprint(&(
-                    &self.plugin.package_digest,
-                    self.plugin.revision,
-                    &self.definition,
-                ))?,
-                operation: self.definition.name.clone(),
-                effect: if self.definition.read_only {
-                    Effect::Read
-                } else {
-                    Effect::Execute
-                },
-                device: None,
-            },
+            format!("plugin/{}/{}", self.plugin.id, self.entrypoint),
+            self.definition.name.clone(),
             arguments,
-        )?;
+        )?
+        .read_only(self.definition.read_only);
         crate::plugins::observe_tool(host, operation, &self.definition.name, None).await;
         let outcome = self.exchange(host, operation, action).await;
         // The finish is reported whatever the call did, so a plugin sees every

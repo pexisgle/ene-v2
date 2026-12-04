@@ -32,21 +32,6 @@ pub(crate) struct Dialogue {
     deferred: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(test)]
-impl Dialogue {
-    /// A user turn whose direct message is `direct`.
-    pub(crate) fn typed(companion: &str, direct: &str) -> Self {
-        Self {
-            companion: companion.into(),
-            turn: "turn".into(),
-            direct: Some(direct.into()),
-            cancel: CancellationToken::new(),
-            trigger: Trigger::User,
-            deferred: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-}
-
 struct Conversation {
     system: String,
     summary: String,
@@ -91,6 +76,7 @@ impl Actor {
             }),
         )
         .await?;
+        crate::approval::answer_in_conversation(self, &companion.id, &request.text).await?;
         dialogue::start_dialogue(self, companion, turn.clone(), request.text, Trigger::User)
             .await?;
         Ok(w::Receipt {
@@ -140,6 +126,7 @@ impl Actor {
                     time: now(),
                 };
                 self.append_message(&companion.id, message, None).await?;
+                crate::approval::answer_in_conversation(self, &companion.id, &text).await?;
                 dialogue::start_dialogue(
                     self,
                     companion,

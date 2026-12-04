@@ -3,27 +3,16 @@
 
 use crate::error::invalid;
 use anyhow::Result;
-use ene_core::policy::Effect;
 use ene_rpc as w;
 use serde_json::Value;
 
-/// The effect a granted capability declares.
-///
-/// Shell commands are execution whatever the platform calls them, so the
-/// approval gate and the destructive-command hard deny always see them.
-/// Watching a window is read-only perception.
-pub(super) fn effect(capability: &str, arguments: &serde_json::Map<String, Value>) -> Effect {
+/// Whether a capability call changes nothing on the device, so it needs no
+/// approval: reads, screenshots, perception and the avatar's own gestures.
+pub(super) fn read_only(capability: &str, arguments: &serde_json::Map<String, Value>) -> bool {
     match capability {
-        "desktop.input"
-            if arguments.get("action").and_then(Value::as_str) == Some("screenshot") =>
-        {
-            Effect::Read
-        }
-        "work.write" | "work.edit" => Effect::Write,
-        "work.read" | "work.grep" | "work.find" | "work.ls" => Effect::Read,
-        "work.bash" | "work.powershell" => Effect::Execute,
-        name if name.starts_with("eye.") || name.starts_with("body.") => Effect::Read,
-        _ => Effect::Execute,
+        "desktop.input" => arguments.get("action").and_then(Value::as_str) == Some("screenshot"),
+        "work.read" | "work.grep" | "work.find" | "work.ls" => true,
+        name => name.starts_with("eye.") || name.starts_with("body."),
     }
 }
 

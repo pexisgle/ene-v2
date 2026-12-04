@@ -338,7 +338,6 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
     let settings = drafts.settings;
     let mut policy = (*settings.data.policy).clone();
     policy.text = drafts.text(0);
-    policy.always_confirm = split_list(&drafts.text(1), ',');
     Action::Policy(w::PolicyChange {
         mutation: mutation(policy.revision),
         policy: Some(policy).into(),
@@ -347,18 +346,12 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
 }
 
 fn rule_action(drafts: &Drafts<'_>) -> Action {
-    let operation = drafts.text(0);
-    let mode = if drafts.settings.rule_allow {
-        w::RuleEffect::Allow
-    } else {
-        w::RuleEffect::Deny
-    };
     Action::PutRule(w::RuleChange {
         mutation: mutation(0),
         rule: Some(w::Rule {
-            operation,
-            receiver: drafts.text(1),
-            effect_mode: mode.into(),
+            operation: drafts.text(0),
+            pattern: drafts.text(1),
+            effect: drafts.settings.rule_effect.into(),
             ..Default::default()
         })
         .into(),

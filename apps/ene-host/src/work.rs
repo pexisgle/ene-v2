@@ -17,10 +17,7 @@ use crate::{
     store,
 };
 use anyhow::{Context, Result, ensure};
-use ene_core::{
-    mind::Prompt,
-    policy::{Action, Effect, Target},
-};
+use ene_core::{mind::Prompt, policy::Action};
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
 use rig_core::{
     completion::ToolDefinition,
@@ -45,8 +42,7 @@ pub(crate) struct Work {
 struct Tool {
     peer: Arc<Mcp>,
     spec: rmcp::model::Tool,
-    effect: Effect,
-    revision: String,
+    read_only: bool,
 }
 
 struct WorkContext {
@@ -55,7 +51,6 @@ struct WorkContext {
     operation: Operation,
     tools: BTreeMap<String, Tool>,
     plugin_tools: BTreeMap<String, crate::plugins::tools::PluginTool>,
-    uncertain: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Work {

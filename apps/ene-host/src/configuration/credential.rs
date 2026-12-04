@@ -31,7 +31,7 @@ async fn set_with(
     {
         return Err(invalid("invalid credential length"));
     }
-    let hash = hex::encode(ene_core::policy::hmac_sha256(
+    let hash = hex::encode(ene_core::digest::hmac_sha256(
         &receipt_key,
         &serde_json::to_vec(&("set_credential", &request))?,
     )?);

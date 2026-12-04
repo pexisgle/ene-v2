@@ -157,29 +157,7 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
             }))
         })
         .await?;
-    let approval = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(Payload::Approval(card)) = events.recv().await?.payload {
-                return Ok::<_, anyhow::Error>(card);
-            }
-        }
-    })
-    .await??;
-    assert_eq!(approval.run_id, receipt.id);
-    assert!(operations.try_recv().is_err());
-    host.call(move |actor| {
-        Box::pin(crate::approval::answer(
-            actor,
-            w::ApprovalAnswer {
-                mutation: mutation("allow-screen", 0),
-                id: approval.id,
-                digest: approval.digest,
-                choice: w::approval_answer::Choice::Allow.into(),
-                ..Default::default()
-            },
-        ))
-    })
-    .await?;
+    // A screenshot changes nothing, so it reaches the device without a card.
     let command = tokio::time::timeout(Duration::from_secs(5), operations.recv()).await??;
     assert_eq!(command.run_id, receipt.id);
     assert!(
@@ -261,7 +239,7 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                         mutation: mutation("allow-capture", 0),
                         rule: Some(w::Rule {
                             operation: "desktop.input".into(),
-                            effect_mode: w::RuleEffect::RULE_EFFECT_ALLOW.into(),
+                            effect: w::RuleEffect::Allow.into(),
                             ..Default::default()
                         })
                         .into(),

@@ -202,7 +202,7 @@ impl Actor {
                 }
             }
             drop(receive);
-            actor.approvals.retire_all();
+            actor.approvals.pending.clear();
             actor.device_ops.clear();
             actor.models.mcp.clear().await;
             if tokio::time::timeout(Duration::from_secs(5), async {
@@ -415,15 +415,6 @@ impl Actor {
             active_turns: self.active_turns(),
             ..Default::default()
         })
-    }
-
-    pub(crate) async fn authorization_changed(&mut self) -> Result<()> {
-        self.approvals.revision += 1;
-        if !self.approvals.pending.is_empty() {
-            self.approvals.retire_all();
-            self.announce_snapshot().await?;
-        }
-        Ok(())
     }
 
     pub(crate) async fn announce_snapshot(&mut self) -> Result<()> {

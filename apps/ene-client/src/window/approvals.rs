@@ -38,16 +38,6 @@ impl Risk {
     }
 }
 
-/// The effect the policy engine reported, falling back to the tool's own risk.
-fn risk_from_effect(effect: &str, fallback: Risk) -> Risk {
-    match effect.to_ascii_lowercase().as_str() {
-        "read" => Risk::Low,
-        "write" | "send" => Risk::Medium,
-        "execute" | "delete" | "system" | "payment" => Risk::High,
-        _ => fallback,
-    }
-}
-
 fn pretty_json(raw: &str) -> String {
     serde_json::from_str::<serde_json::Value>(raw)
         .and_then(|value| serde_json::to_string_pretty(&value))
@@ -77,8 +67,7 @@ pub(super) fn render_approval_cards(
 
 fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpui::AnyElement {
     let theme = Theme::strawberry_milk();
-    let (op_title, fallback_risk) = operation_label(&card.operation);
-    let risk = risk_from_effect(&card.effect, fallback_risk);
+    let (op_title, risk) = operation_label(&card.operation);
     let (badge_bg, badge_fg, border) = risk_colors(risk, &theme);
     let expanded = window.expanded_approvals.contains(&card.id);
     let companion = window
@@ -122,9 +111,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .child(arguments_toggle(card, expanded, &theme, cx))
         .when(expanded, |this| this.child(arguments_block(card, &theme)))
         .child(answers(card, window, &theme, cx))
-        .when(card.standing_allowed, |this| {
-            this.child(standing_answer(card, window, &theme, cx))
-        })
+        .child(standing_answer(card, window, &theme, cx))
         .into_any_element()
 }
 
@@ -266,7 +253,7 @@ fn standing_answer(
             div()
                 .text_xs()
                 .text_color(theme.ink_muted)
-                .child("同じ接続先・同じ操作に適用"),
+                .child("同じ操作名に「許可」ルールを保存します"),
         )
         .into_any_element()
 }
@@ -281,7 +268,6 @@ fn answer_button(
 ) -> gpui::AnyElement {
     let pod = cx.entity();
     let id = card.id.clone();
-    let digest = card.digest.clone();
     let minimize = local_screen(card, window)
         && !crate::computer::portal_session()
         && choice != w::approval_answer::Choice::Deny;
@@ -295,19 +281,16 @@ fn answer_button(
                 window.minimize_window();
             }
             pod.update(cx, |this, cx| {
-                answer(this, &id, digest.clone(), choice);
+                answer(this, &id, choice);
                 cx.notify();
             });
         },
     )
 }
 
-/// Binds one approval answer to the exact receiver and argument digest.
-fn answer(window: &mut Window, id: &str, digest: String, choice: w::approval_answer::Choice) {
+fn answer(window: &mut Window, id: &str, choice: w::approval_answer::Choice) {
     if !window.submit(Action::Answer(w::ApprovalAnswer {
-        mutation: mutation(0),
         id: id.to_owned(),
-        digest,
         choice: choice.into(),
         ..Default::default()
     })) {

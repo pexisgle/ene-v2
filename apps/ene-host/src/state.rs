@@ -104,21 +104,13 @@ impl Conversations {
     }
 }
 
-/// The approval cards a client may still answer, with the revision of the
-/// authorization state they were issued under. Retiring every card on one
-/// revision change keeps the two from drifting apart.
+/// The approval cards a person may still answer.
 #[derive(Default)]
 pub(crate) struct Approvals {
     pub pending: BTreeMap<String, Pending>,
-    pub revision: u64,
 }
 
 impl Approvals {
-    /// Retires every card because the authorization state changed.
-    pub(crate) fn retire_all(&mut self) {
-        self.pending.clear();
-    }
-
     /// Withdraws the cards of one run and returns how many were withdrawn.
     pub(crate) fn revoke(&mut self, companion: &str, run: &str) -> usize {
         let before = self.pending.len();

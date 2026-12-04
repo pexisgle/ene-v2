@@ -196,31 +196,11 @@ impl Actor {
             .policy
             .into_option()
             .ok_or_else(|| invalid("policy required"))?;
-        let mut ids = std::collections::HashSet::new();
-        if value.entries.len() > 100
-            || value.entries.iter().any(|entry| {
-                uuid::Uuid::parse_str(&entry.id).is_err()
-                    || entry.text.trim().is_empty()
-                    || !ids.insert(&entry.id)
-            })
-            || value
-                .text
-                .len()
-                .saturating_add(value.entries.iter().map(|entry| entry.text.len()).sum())
-                > 12_000
-            || value.always_confirm.len() > 100
-        {
+        if value.text.len() > 12_000 {
             return Err(invalid("policy exceeds size limit"));
         }
         value.revision = key.revision + 1;
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        drop(db);
-        let saved = save(&self.db, "policy", key, "owner", &hash, value).await?;
-        self.authorization_changed().await?;
-        Ok(saved)
+        save(&self.db, "policy", key, "owner", &hash, value).await
     }
 
     pub(crate) async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule> {
@@ -230,32 +210,20 @@ impl Actor {
             .rule
             .into_option()
             .ok_or_else(|| invalid("rule required"))?;
-        let operation = value.operation.trim().to_owned();
-        if operation.is_empty() || operation.len() > 128 || operation.contains(char::is_whitespace)
-        {
-            return Err(invalid("valid rule operation pattern required"));
-        }
-        value.operation = operation;
+        value.operation = value.operation.trim().to_owned();
         value.pattern = value.pattern.trim().to_owned();
-        if value.pattern.len() > 256 {
-            return Err(invalid("rule pattern exceeds limit"));
-        }
-        value.effect = value.effect.trim().to_ascii_lowercase();
-        crate::approval::parse_effect(&value.effect)?;
-        value.receiver = value.receiver.trim().to_owned();
-        if value.receiver.len() > 256 {
-            return Err(invalid("rule receiver exceeds limit"));
-        }
-        value.digest.make_ascii_lowercase();
-        if !value.digest.is_empty()
-            && (value.digest.len() != 64 || !value.digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        if value.operation.is_empty()
+            || value.operation.len() > 128
+            || value.operation.contains(char::is_whitespace)
+            || value.pattern.len() > 256
+            || !ene_core::policy::valid_pattern(&value.pattern)
         {
-            return Err(invalid("invalid rule binding digest"));
+            return Err(invalid("valid rule operation and pattern required"));
         }
         if value
-            .effect_mode
+            .effect
             .as_known()
-            .is_none_or(|mode| mode == w::RuleEffect::Unspecified)
+            .is_none_or(|effect| effect == w::RuleEffect::Unspecified)
         {
             return Err(invalid("rule decision required"));
         }
@@ -264,15 +232,7 @@ impl Actor {
             return Err(invalid("rule scope differs from its ID"));
         }
         value.id = rule_id;
-        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        store::put_setting(&mut tx, key.revision, &mut value).await?;
-        store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
-        tx.commit().await?;
-        self.authorization_changed().await?;
-        Ok(value)
+        save_setting(&self.db, key, &hash, value).await
     }
 
     pub(crate) async fn delete_record(
@@ -307,7 +267,6 @@ impl Actor {
         tx.commit().await?;
         match kind {
             "connection" => self.models.mcp.evict(&request.id).await,
-            "rule" => self.authorization_changed().await?,
             "character" => self.announce_snapshot().await?,
             "companion" => {
                 crate::voice::stop_speech(self, &request.id);

@@ -1,463 +1,264 @@
+//! Approval rules: modes, allow/ask/deny rules and the answers a person may
+//! give in conversation. The host binds an approval to the exact [`Action`].
 pub mod assessment;
-mod targets;
 
 use anyhow::{Result, ensure};
-use hmac::{Hmac, KeyInit, Mac};
-use serde::{Deserialize, Serialize};
+use globset::GlobBuilder;
+use serde::Serialize;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-use std::{fmt, str::FromStr};
-use targets::{TargetKind, action_targets, pattern_matches};
-use url::Url;
 
-const PATH_KEYS: &[&str] = &["path", "file", "file_path", "directory", "dir"];
-const COMMAND_KEYS: &[&str] = &["command", "cmd", "script"];
-const URL_KEYS: &[&str] = &["url", "uri", "endpoint"];
-
-/// Destructive shell patterns the host blocks outright, before saved rules.
-/// `rm` on the filesystem root is tokenized separately in `denies_root_removal`.
-const DESTRUCTIVE_COMMANDS: &[&str] = &[
-    "mkfs.",
-    ":(){ :|:& };:",
-    "format c:",
-    "diskpart",
-    "bcdedit /delete",
-    "del /f /s /q c:\\windows",
-    "del /f /s /q c:/windows",
-    "remove-item -recurse -force c:\\windows",
-    "remove-item -recurse -force c:/windows",
+/// Argument keys whose values a rule pattern is matched against.
+const TARGET_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "file_path",
+    "directory",
+    "dir",
+    "command",
+    "cmd",
+    "script",
+    "url",
+    "uri",
+    "endpoint",
 ];
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Effect {
-    Read,
-    Write,
-    Execute,
-    Send,
-    Delete,
-    Payment,
-    System,
-}
-
-impl Effect {
-    const ALL: [Self; 7] = [
-        Self::Read,
-        Self::Write,
-        Self::Execute,
-        Self::Send,
-        Self::Delete,
-        Self::Payment,
-        Self::System,
-    ];
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Execute => "execute",
-            Self::Send => "send",
-            Self::Delete => "delete",
-            Self::Payment => "payment",
-            Self::System => "system",
-        }
-    }
-}
-
-impl fmt::Display for Effect {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl FromStr for Effect {
-    type Err = ();
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|effect| effect.name().eq_ignore_ascii_case(text))
-            .ok_or(())
-    }
-}
-
-/// Ordered by precedence when several saved rules match.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+/// Ordered by precedence when several rules match.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleEffect {
     Allow,
-    AskLlm,
-    Confirm,
-    #[default]
+    Ask,
     Deny,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
+    /// Ask before anything that is not read-only.
+    #[default]
     Standard,
-    FullAccess,
+    /// Let the policy model decide, asking only when it refuses.
+    Auto,
+    /// Run without asking.
+    Full,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Target {
-    pub receiver: String,
-    pub revision: String,
-    pub operation: String,
-    pub effect: Effect,
-    pub device: Option<(String, u64)>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// One call a companion wants to make, as it will be executed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Action {
-    target: Target,
+    receiver: String,
+    operation: String,
     arguments: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    confirmation: bool,
+    read_only: bool,
+    device: Option<(String, u64)>,
 }
 
 impl Action {
-    pub fn new(target: Target, arguments: Map<String, Value>) -> Result<Self> {
-        ensure!(
-            !target.receiver.is_empty()
-                && !target.revision.is_empty()
-                && !target.operation.is_empty(),
-            "incomplete operation identity"
-        );
+    pub fn new(
+        receiver: impl Into<String>,
+        operation: impl Into<String>,
+        arguments: Map<String, Value>,
+    ) -> Result<Self> {
         let action = Self {
-            target,
+            receiver: receiver.into(),
+            operation: operation.into(),
             arguments,
-            confirmation: false,
+            read_only: false,
+            device: None,
         };
         ensure!(
-            identity_bytes(&action)?.len() <= 64 * 1024,
+            !action.receiver.is_empty() && !action.operation.is_empty(),
+            "incomplete operation identity"
+        );
+        ensure!(
+            serde_json::to_vec(&action.arguments)?.len() <= 64 * 1024,
             "operation arguments exceed limit"
         );
         Ok(action)
     }
 
-    pub fn with_confirmation(mut self, required: bool) -> Self {
-        self.confirmation = required;
+    /// Marks a call that changes nothing, which needs no approval.
+    #[must_use]
+    pub const fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
-    pub const fn requires_confirmation(&self) -> bool {
-        self.confirmation
+    /// Binds the call to one activation of a device.
+    #[must_use]
+    pub fn on_device(mut self, device: impl Into<String>, generation: u64) -> Self {
+        self.device = Some((device.into(), generation));
+        self
     }
 
-    pub const fn target(&self) -> &Target {
-        &self.target
+    pub fn receiver(&self) -> &str {
+        &self.receiver
+    }
+
+    pub fn operation(&self) -> &str {
+        &self.operation
     }
 
     pub const fn arguments(&self) -> &Map<String, Value> {
         &self.arguments
     }
 
-    pub fn digest(&self) -> Result<String> {
-        fingerprint(self)
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
-    /// Returns the reusable rule digest bound to the exact receiver, revision,
-    /// operation, effect, and device identifier (without per-call arguments or
-    /// ephemeral device generation). One-shot approval verification still uses
-    /// [`Self::digest`], which binds the exact normalized arguments and generation.
-    pub fn rule_digest(&self) -> Result<String> {
-        let mut target = self.target.clone();
-        if let Some((_, generation)) = &mut target.device {
-            *generation = 0;
+    pub const fn device(&self) -> Option<&(String, u64)> {
+        self.device.as_ref()
+    }
+
+    /// Paths, commands and URLs in the arguments, with `\` folded to `/`.
+    fn targets(&self) -> Vec<String> {
+        fn collect(key: Option<&str>, value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(entries) => {
+                    for (name, value) in entries {
+                        collect(Some(name), value, out);
+                    }
+                }
+                Value::Array(values) => values.iter().for_each(|value| collect(key, value, out)),
+                Value::String(text)
+                    if !text.is_empty()
+                        && key.is_some_and(|key| {
+                            TARGET_KEYS
+                                .iter()
+                                .any(|known| known.eq_ignore_ascii_case(key))
+                        }) =>
+                {
+                    let text = text.replace('\\', "/");
+                    out.push(text.strip_prefix("./").unwrap_or(&text).to_owned());
+                }
+                _ => {}
+            }
         }
-        fingerprint(&target)
-    }
-
-    pub fn verify(&self, expected: &str) -> Result<()> {
-        ensure!(
-            self.digest()? == expected,
-            "operation changed after approval"
-        );
-        Ok(())
-    }
-
-    fn matching_rules<'a>(
-        &'a self,
-        rules: &'a [Rule<'a>],
-    ) -> Result<impl Iterator<Item = &'a Rule<'a>>> {
-        let scope = self.rule_digest()?;
-        let exact = self.digest()?;
-        Ok(rules
-            .iter()
-            .filter(move |rule| rule.matches(self, &scope, &exact)))
+        let mut out = Vec::new();
+        for (key, value) in &self.arguments {
+            collect(Some(key), value, &mut out);
+        }
+        out
     }
 }
 
-/// Identifies an approved action or a durable request, independent of JSON key order.
-pub fn fingerprint(value: &impl Serialize) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(identity_bytes(value)?)))
-}
-
-/// Keys a request fingerprint under a secret the client never receives, so a
-/// hostile client cannot reproduce the receipt hash from the request alone and
-/// replay another client's mutation.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<[u8; 32]> {
-    Ok(Hmac::<Sha256>::new_from_slice(key)?
-        .chain_update(message)
-        .finalize()
-        .into_bytes()
-        .into())
-}
-
-fn identity_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
-    let mut value = serde_json::to_value(value)?;
-    value.sort_all_objects();
-    Ok(serde_json::to_vec(&value)?)
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+/// A saved rule: `operation(pattern)` with an effect.
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct Rule<'a> {
-    pub digest: &'a str,
     pub operation: &'a str,
-    pub receiver: &'a str,
-    pub effect: Option<Effect>,
     pub pattern: &'a str,
-    pub mode: RuleEffect,
+    pub effect: RuleEffect,
 }
 
 impl Rule<'_> {
-    fn matches(&self, action: &Action, scope_digest: &str, exact_digest: &str) -> bool {
-        operation_matches(self.operation, &action.target.operation)
-            && (self.receiver.is_empty() || self.receiver == action.target.receiver)
-            && self
-                .effect
-                .is_none_or(|effect| effect == action.target.effect)
-            && (self.digest.is_empty()
-                || self.digest == scope_digest
-                || self.digest == exact_digest)
-            && (self.pattern.is_empty() || pattern_matches(self.pattern, action, self.mode))
+    /// Whether this rule covers `action`. An allow pattern must cover every
+    /// target and never one that climbs out with `..`; an ask or deny pattern
+    /// needs only one, so a call cannot hide a target from it.
+    pub fn matches(&self, action: &Action) -> bool {
+        if !operation_matches(self.operation, &action.operation) {
+            return false;
+        }
+        if self.pattern.is_empty() {
+            return true;
+        }
+        let targets = action.targets();
+        let Ok(glob) = GlobBuilder::new(self.pattern).build() else {
+            return self.effect != RuleEffect::Allow;
+        };
+        let glob = glob.compile_matcher();
+        match self.effect {
+            RuleEffect::Allow => {
+                !targets.is_empty()
+                    && targets.iter().all(|target| {
+                        !target.split('/').any(|part| part == "..") && glob.is_match(target)
+                    })
+            }
+            RuleEffect::Ask | RuleEffect::Deny => {
+                targets.iter().any(|target| glob.is_match(target))
+            }
+        }
     }
 }
 
+/// Whether a rule pattern is well formed.
+pub fn valid_pattern(pattern: &str) -> bool {
+    pattern.is_empty() || GlobBuilder::new(pattern).build().is_ok()
+}
+
 fn operation_matches(pattern: &str, operation: &str) -> bool {
-    let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return false;
+    match pattern.trim().strip_suffix('*') {
+        Some(prefix) => operation.starts_with(prefix),
+        None => !pattern.is_empty() && pattern == operation,
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return operation.starts_with(prefix);
-    }
-    pattern == operation
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gate {
-    Deny,
-    Card { standing_allowed: bool },
-    Assess { standing_allowed: bool },
     Allow,
+    /// Ask the policy model, then a person if it refuses.
+    Assess,
+    /// Ask a person.
+    Ask,
+    Deny,
 }
 
-/// What a direct user message asks an approval card to do. Dialogue may only
-/// answer a card the user actually typed an answer for, so the wording rule is
-/// pure and lives beside the gate that produced the card.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DialogueApproval {
-    Allow,
-    Deny,
-    /// The answer named a card, but not the one the request is about.
-    TargetMismatch,
-    /// The message is not an explicit approval or refusal.
-    Unclear,
+pub fn gate(action: &Action, rules: &[Rule<'_>], mode: Mode) -> Gate {
+    let strongest = rules
+        .iter()
+        .filter(|rule| rule.matches(action))
+        .map(|rule| rule.effect)
+        .max();
+    match strongest {
+        Some(RuleEffect::Deny) => Gate::Deny,
+        Some(RuleEffect::Ask) => Gate::Ask,
+        Some(RuleEffect::Allow) => Gate::Allow,
+        None if action.read_only || mode == Mode::Full => Gate::Allow,
+        None if mode == Mode::Auto => Gate::Assess,
+        None => Gate::Ask,
+    }
 }
 
-/// The form [`parse_dialogue_approval`] reads a direct user message in:
-/// trimmed, without trailing sentence punctuation, and lower-cased.
-pub fn normalize_dialogue_answer(direct: &str) -> String {
-    direct
+/// A person's answer to a pending approval, typed or spoken.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DialogueAnswer {
+    pub allow: bool,
+    /// The card the answer names; `None` answers the only pending card.
+    pub id: Option<String>,
+}
+
+/// Reads a direct message as an approval answer. Only a bare word or
+/// `承認 <id>` / `拒否 <id>` counts, so an ordinary sentence never stands in for
+/// a permission decision.
+pub fn dialogue_answer(text: &str) -> Option<DialogueAnswer> {
+    let normalized = text
         .trim()
         .trim_end_matches(['。', '!', '！', '.'])
-        .to_lowercase()
-}
-
-/// Reads a direct user message as an approval answer.
-///
-/// A bare word approves or refuses whichever card the turn is about, while
-/// `approve <id>` and `承認 <id>` may only answer the card they name. Anything
-/// else is not an approval, which is what keeps an ambiguous sentence from
-/// standing in for a permission decision.
-///
-/// The named card must follow a single space exactly: padding around the id is
-/// not trimmed, so only the literal `approve <id>` form answers a card.
-pub fn parse_dialogue_approval(direct: &str, target: &str) -> DialogueApproval {
-    let normalized = normalize_dialogue_answer(direct);
+        .to_lowercase();
+    let bare = |allow| Some(DialogueAnswer { allow, id: None });
     match normalized.as_str() {
-        "承認" | "いいよ" | "いいよ、進めて" | "進めて" | "approve" | "yes" | "go ahead" =>
-        {
-            return DialogueApproval::Allow;
+        "承認"
+        | "いいよ"
+        | "いいよ、進めて"
+        | "進めて"
+        | "許可"
+        | "approve"
+        | "yes"
+        | "go ahead" => {
+            return bare(true);
         }
-        "拒否" | "やめて" | "deny" | "no" => return DialogueApproval::Deny,
+        "拒否" | "やめて" | "だめ" | "deny" | "no" => return bare(false),
         _ => {}
     }
-    let Some((prefix, named)) = normalized.split_once(' ') else {
-        return DialogueApproval::Unclear;
-    };
+    let (prefix, id) = normalized.split_once(' ')?;
     let allow = match prefix {
-        "approve" | "承認" => true,
+        "approve" | "承認" | "許可" => true,
         "deny" | "拒否" => false,
-        _ => return DialogueApproval::Unclear,
+        _ => return None,
     };
-    if named != target {
-        return DialogueApproval::TargetMismatch;
-    }
-    if allow {
-        DialogueApproval::Allow
-    } else {
-        DialogueApproval::Deny
-    }
-}
-
-pub fn gate(
-    action: &Action,
-    rules: &[Rule],
-    mode: Mode,
-    require_confirmation: bool,
-) -> Result<Gate> {
-    if hard_denied(action) {
-        return Ok(Gate::Deny);
-    }
-    let strongest = action.matching_rules(rules)?.map(|rule| rule.mode).max();
-    let standing_allowed = strongest.is_none();
-    Ok(match strongest {
-        Some(RuleEffect::Deny) => Gate::Deny,
-        _ if mode == Mode::FullAccess => Gate::Allow,
-        Some(RuleEffect::Confirm) => Gate::Card {
-            standing_allowed: false,
-        },
-        _ if require_confirmation => Gate::Card {
-            standing_allowed: false,
-        },
-        Some(RuleEffect::Allow) => Gate::Allow,
-        _ if matches!(action.target.effect, Effect::Delete | Effect::Execute) => {
-            Gate::Card { standing_allowed }
-        }
-        None if default_avatar_gesture(&action.target) => Gate::Allow,
-        _ if action.target.operation == "desktop.input" => Gate::Card { standing_allowed },
-        _ => Gate::Assess { standing_allowed },
+    (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| DialogueAnswer {
+        allow,
+        id: Some(id.to_owned()),
     })
-}
-
-fn default_avatar_gesture(target: &Target) -> bool {
-    target.device.is_some()
-        && matches!(
-            target.operation.as_str(),
-            "body.motion" | "body.expression" | "body.look_at" | "body.perch"
-        )
-}
-
-fn hard_denied(action: &Action) -> bool {
-    let effect = action.target.effect;
-    if matches!(effect, Effect::Payment | Effect::System) {
-        return true;
-    }
-    let mut name = action.target.operation.replace(['.', '-', '/'], "_");
-    name.make_ascii_lowercase();
-    if [
-        "payment",
-        "banking",
-        "securities",
-        "crypto_transfer",
-        "wire_transfer",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
-    {
-        return true;
-    }
-    action_targets(action)
-        .into_iter()
-        .any(|(kind, value)| match kind {
-            TargetKind::Url => Url::parse(value).is_ok_and(|url| !crate::net::safe_http_url(&url)),
-            // Only destructive shell arguments are hard-blocked; everything else
-            // stays subject to the normal effect gating and approval.
-            TargetKind::Command => denied_command(value),
-            TargetKind::Path => effect != Effect::Read && protected_path(value),
-        })
-}
-
-fn is_key(keys: &[&str], key: &str) -> bool {
-    keys.iter().any(|known| known.eq_ignore_ascii_case(key))
-}
-
-/// Whether a path escapes upward or names a protected system location, after
-/// the aliases Windows and POSIX accept for it (`//?/`, `//`, `/./`) are folded.
-fn protected_path(value: &str) -> bool {
-    const POSIX: [&str; 4] = ["etc", "boot", "dev", "system"];
-    let value = value.replace('\\', "/");
-    let mut rest = value.as_str();
-    let mut rooted = rest.starts_with('/');
-    for prefix in ["//?/unc/", "//./unc/", "//?/", "//./"] {
-        if rest
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        {
-            rest = &rest[prefix.len()..];
-            rooted = true;
-            break;
-        }
-    }
-    let mut segments = rest.split('/').filter(|part| !matches!(*part, "" | "."));
-    let first = segments.next();
-    if first == Some("..") || segments.clone().any(|part| part == "..") {
-        return true;
-    }
-    first.is_some_and(|first| {
-        (rooted && POSIX.iter().any(|base| base.eq_ignore_ascii_case(first)))
-            || (first.eq_ignore_ascii_case("c:")
-                && segments
-                    .next()
-                    .is_some_and(|next| next.eq_ignore_ascii_case("windows")))
-    })
-}
-
-/// Whether the host blocks a shell command outright, case- and
-/// whitespace-insensitively.
-fn denied_command(command: &str) -> bool {
-    let mut collapsed = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.make_ascii_lowercase();
-    DESTRUCTIVE_COMMANDS
-        .iter()
-        .any(|pattern| collapsed.contains(pattern))
-        || (collapsed.contains("dd ") && collapsed.contains(" of=/dev/"))
-        || command
-            .to_ascii_lowercase()
-            .split([';', '&', '|', '\n'])
-            .any(denies_root_removal)
-}
-
-/// `rm` with recursive and force flags (possibly split or long-form) aimed at
-/// `/` or `/*`, behind any `sudo`, `env` or `doas` prefix.
-fn denies_root_removal(segment: &str) -> bool {
-    let mut tokens = segment.split_whitespace().skip_while(|token| {
-        matches!(*token, "sudo" | "env" | "doas")
-            || (token.contains('=') && !token.starts_with('-'))
-    });
-    if tokens
-        .next()
-        .is_none_or(|program| program.rsplit('/').next() != Some("rm"))
-    {
-        return false;
-    }
-    let (mut recursive, mut force, mut root) = (false, false, false);
-    for token in tokens {
-        match token {
-            "--recursive" => recursive = true,
-            "--force" => force = true,
-            "/" => root = true,
-            _ if token.starts_with("/*") => root = true,
-            _ if token.starts_with('-') && !token.starts_with("--") => {
-                recursive |= token.contains('r');
-                force |= token.contains('f');
-            }
-            _ => {}
-        }
-    }
-    recursive && force && root
 }
 
 #[cfg(test)]
@@ -465,779 +266,125 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn hmac_sha256_matches_the_rfc_4231_vectors() -> Result<()> {
-        assert_eq!(
-            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")?),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        Ok(())
+    fn action(operation: &str, arguments: Value) -> Result<Action> {
+        let Value::Object(arguments) = arguments else {
+            anyhow::bail!("object required");
+        };
+        Action::new("workspace/local", operation, arguments)
     }
 
-    #[test]
-    fn a_bare_answer_approves_the_card_the_turn_is_about() {
-        for direct in [
-            "承認",
-            "いいよ",
-            "進めて",
-            "approve",
-            "Yes。",
-            " go ahead. ",
-        ] {
-            assert_eq!(
-                parse_dialogue_approval(direct, "card-1"),
-                DialogueApproval::Allow,
-                "{direct}"
-            );
-        }
-        for direct in ["拒否", "やめて", "deny", "no"] {
-            assert_eq!(
-                parse_dialogue_approval(direct, "card-1"),
-                DialogueApproval::Deny,
-                "{direct}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_named_answer_only_answers_the_card_it_names() {
-        assert_eq!(
-            parse_dialogue_approval("approve card-1", "card-1"),
-            DialogueApproval::Allow
-        );
-        assert_eq!(
-            parse_dialogue_approval("deny card-1", "card-1"),
-            DialogueApproval::Deny
-        );
-        assert_eq!(
-            parse_dialogue_approval("approve card-2", "card-1"),
-            DialogueApproval::TargetMismatch
-        );
-        assert_eq!(
-            parse_dialogue_approval("approve card-1 please", "card-1"),
-            DialogueApproval::TargetMismatch
-        );
-        assert_eq!(
-            parse_dialogue_approval("承認 card-1。", "card-1"),
-            DialogueApproval::Allow
-        );
-        assert_eq!(
-            parse_dialogue_approval("Deny card-1!", "card-1"),
-            DialogueApproval::Deny
-        );
-    }
-
-    #[test]
-    fn a_named_answer_is_not_trimmed_around_the_id() {
-        for direct in [
-            "approve  card-1",
-            "approve \tcard-1",
-            "approve \u{3000}card-1",
-            "approve card-1 .",
-            "deny  card-1",
-        ] {
-            assert_eq!(
-                parse_dialogue_approval(direct, "card-1"),
-                DialogueApproval::TargetMismatch,
-                "{direct:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn anything_else_is_not_an_approval() {
-        for direct in ["", "maybe", "could you approve this?", "card-1"] {
-            assert_eq!(
-                parse_dialogue_approval(direct, "card-1"),
-                DialogueApproval::Unclear,
-                "{direct}"
-            );
-        }
-    }
-
-    fn action(effect: Effect) -> Result<Action> {
-        Action::new(
-            Target {
-                receiver: "mail".into(),
-                revision: "revision".into(),
-                operation: "send_message".into(),
-                effect,
-                device: None,
-            },
-            serde_json::from_value(
-                json!({"recipient": "someone@example.org", "subject": "Report"}),
-            )?,
-        )
-    }
-
-    fn for_operation(operation: &str, effect: Effect, arguments: Value) -> Result<Action> {
-        Action::new(
-            Target {
-                receiver: "workspace/local".into(),
-                revision: "rev-1".into(),
-                operation: operation.into(),
-                effect,
-                device: None,
-            },
-            serde_json::from_value(arguments)?,
-        )
-    }
-
-    fn operation_rule(operation: &str, effect: Option<Effect>) -> Rule<'_> {
+    fn rule<'a>(operation: &'a str, pattern: &'a str, effect: RuleEffect) -> Rule<'a> {
         Rule {
             operation,
+            pattern,
             effect,
-            mode: RuleEffect::Allow,
-            ..Default::default()
         }
     }
 
     #[test]
-    fn identity_sorts_nested_keys_and_preserves_exact_integers() -> Result<()> {
-        let large = 1_u64 << 53;
-        let a = for_operation("lookup", Effect::Read, json!({"id": [large]}))?;
-        let b = for_operation("lookup", Effect::Read, json!({"id": [large + 1]}))?;
-        assert!(b.verify(&a.digest()?).is_err());
-        assert_eq!(
-            fingerprint(&json!({"first": [{"id": large, "z": 1}], "last": 0}))?,
-            fingerprint(&json!({"last": 0, "first": [{"z": 1, "id": large}]}))?
-        );
+    fn modes_decide_only_where_no_rule_matches() -> Result<()> {
+        let write = action("work.write", json!({"path": "a.md"}))?;
+        let read = action("work.read", json!({"path": "a.md"}))?.read_only(true);
+        assert_eq!(gate(&write, &[], Mode::Standard), Gate::Ask);
+        assert_eq!(gate(&write, &[], Mode::Auto), Gate::Assess);
+        assert_eq!(gate(&write, &[], Mode::Full), Gate::Allow);
+        assert_eq!(gate(&read, &[], Mode::Standard), Gate::Allow);
+        let deny = [rule("work.*", "", RuleEffect::Deny)];
+        let ask = [rule("work.read", "", RuleEffect::Ask)];
+        assert_eq!(gate(&write, &deny, Mode::Full), Gate::Deny);
+        assert_eq!(gate(&read, &ask, Mode::Full), Gate::Ask);
         Ok(())
     }
 
     #[test]
-    fn binding_covers_destination_and_arguments() -> Result<()> {
-        let original = action(Effect::Send)?;
-        let digest = original.digest()?;
-        let mut changed = original.clone();
-        changed.target.device = Some(("device".into(), 2));
-        assert!(changed.verify(&digest).is_err());
-        changed.target.device = None;
-        changed.arguments.insert("subject".into(), json!("Changed"));
-        assert!(changed.verify(&digest).is_err());
-        original.verify(&digest)
-    }
-
-    #[test]
-    fn rule_cannot_override_deny_or_required_card() -> Result<()> {
-        let action = action(Effect::Send)?;
-        let digest = action.digest()?;
-        let mut rules = vec![Rule {
-            digest: &digest,
-            operation: "send_message",
-            mode: RuleEffect::Allow,
-            ..Default::default()
-        }];
+    fn deny_beats_ask_beats_allow() -> Result<()> {
+        let write = action("work.write", json!({"path": "src/main.rs"}))?;
+        let allow = rule("work.write", "", RuleEffect::Allow);
+        let ask = rule("work.*", "", RuleEffect::Ask);
+        let deny = rule("work.write", "src/*", RuleEffect::Deny);
+        assert_eq!(gate(&write, &[allow], Mode::Standard), Gate::Allow);
+        assert_eq!(gate(&write, &[allow, ask], Mode::Standard), Gate::Ask);
         assert_eq!(
-            gate(&action, &rules, Mode::Standard, true)?,
-            Gate::Card {
-                standing_allowed: false
-            }
-        );
-        assert_eq!(gate(&action, &rules, Mode::Standard, false)?, Gate::Allow);
-        rules.push(Rule {
-            digest: &digest,
-            operation: "send_message",
-            mode: RuleEffect::Deny,
-            ..Default::default()
-        });
-        assert_eq!(gate(&action, &rules, Mode::FullAccess, false)?, Gate::Deny);
-        let mut payment = action;
-        payment.target.effect = Effect::Payment;
-        assert_eq!(gate(&payment, &[], Mode::FullAccess, false)?, Gate::Deny);
-        Ok(())
-    }
-
-    #[test]
-    fn always_allow_rule_applies_across_arguments_but_stays_bound_to_receiver_revision()
-    -> Result<()> {
-        let mut first = for_operation(
-            "work.write",
-            Effect::Write,
-            json!({"path": "a.txt", "text": "hello"}),
-        )?;
-        first.target.device = Some(("dev-1".into(), 1));
-        let mut second = for_operation(
-            "work.write",
-            Effect::Write,
-            json!({"path": "b.txt", "text": "world"}),
-        )?;
-        second.target.device = Some(("dev-1".into(), 5));
-        let mut changed_rev = second.clone();
-        changed_rev.target.revision = "rev-2".into();
-        let digest = first.rule_digest()?;
-        let rules = vec![Rule {
-            digest: &digest,
-            operation: "work.write",
-            mode: RuleEffect::Allow,
-            ..Default::default()
-        }];
-        // One-shot verification still rejects different arguments
-        assert!(second.verify(&first.digest()?).is_err());
-        // Reusable AlwaysAllow rule matches different arguments on same receiver/revision
-        assert_eq!(gate(&second, &rules, Mode::Standard, false)?, Gate::Allow);
-        // Changing receiver revision invalidates the reusable rule
-        assert_eq!(
-            gate(&changed_rev, &rules, Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: true
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn structured_operation_rule_and_read_command_arg_safety() -> Result<()> {
-        let read_cmd = for_operation("work.read", Effect::Read, json!({"command": "git status"}))?;
-        assert!(!hard_denied(&read_cmd));
-
-        let exec_cmd = for_operation("exec", Effect::Execute, json!({"command": "rm -rf /"}))?;
-        assert!(hard_denied(&exec_cmd));
-
-        let rules = vec![operation_rule("work.*", None)];
-        assert_eq!(gate(&read_cmd, &rules, Mode::Standard, false)?, Gate::Allow);
-        let deny_rules = vec![Rule {
-            mode: RuleEffect::Deny,
-            ..operation_rule("work.read", None)
-        }];
-        assert_eq!(
-            gate(&read_cmd, &deny_rules, Mode::FullAccess, false)?,
+            gate(&write, &[allow, ask, deny], Mode::Standard),
             Gate::Deny
         );
         Ok(())
     }
 
     #[test]
-    fn ordinary_commands_pass_while_destructive_commands_stay_hard_denied() -> Result<()> {
-        for ordinary in [
-            "cargo test",
-            "ls -la",
-            "git status",
-            "dd if=/dev/zero count=1",
+    fn allow_patterns_cover_every_target_and_never_climb_out() -> Result<()> {
+        let allow = [rule("work.*", "src/**", RuleEffect::Allow)];
+        let inside = action("work.write", json!({"path": "./src\\lib.rs"}))?;
+        let escape = action("work.write", json!({"path": "src/../.env"}))?;
+        let mixed = action(
+            "work.move",
+            json!({"from": {"path": "src/a"}, "to": {"path": "b"}}),
+        )?;
+        let none = action("work.write", json!({"text": "hi"}))?;
+        assert_eq!(gate(&inside, &allow, Mode::Standard), Gate::Allow);
+        for call in [escape, mixed, none] {
+            assert_eq!(gate(&call, &allow, Mode::Standard), Gate::Ask);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deny_patterns_catch_any_target() -> Result<()> {
+        let deny = [rule("work.*", "*.env", RuleEffect::Deny)];
+        let mixed = action(
+            "work.move",
+            json!({"from": {"path": "a"}, "to": {"path": ".env"}}),
+        )?;
+        let command = action("work.bash", json!({"command": "cat .env"}))?;
+        assert_eq!(gate(&mixed, &deny, Mode::Full), Gate::Deny);
+        assert_eq!(gate(&command, &deny, Mode::Full), Gate::Deny);
+        let broken = [rule("work.*", "[", RuleEffect::Deny)];
+        assert_eq!(gate(&command, &broken, Mode::Full), Gate::Deny);
+        assert!(!valid_pattern("["));
+        Ok(())
+    }
+
+    #[test]
+    fn operation_names_match_exactly_or_by_prefix() -> Result<()> {
+        let call = action("mcp.github.create_issue", json!({}))?;
+        for (pattern, expected) in [
+            ("mcp.github.*", Gate::Allow),
+            ("mcp.*", Gate::Allow),
+            ("mcp.github.create_issue", Gate::Allow),
+            ("mcp.github", Gate::Ask),
+            ("", Gate::Ask),
         ] {
-            let action =
-                for_operation("work.shell", Effect::Execute, json!({"command": ordinary}))?;
-            assert!(!hard_denied(&action), "{ordinary} must not be hard-denied");
+            let rules = [rule(pattern, "", RuleEffect::Allow)];
+            assert_eq!(gate(&call, &rules, Mode::Standard), expected, "{pattern}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dialogue_answers_are_bare_words_or_name_a_card() {
+        for text in ["承認", "いいよ", "進めて", "Yes。", " go ahead. "] {
             assert_eq!(
-                gate(&action, &[], Mode::Standard, false)?,
-                Gate::Card {
-                    standing_allowed: true
-                }
+                dialogue_answer(text),
+                Some(DialogueAnswer {
+                    allow: true,
+                    id: None
+                }),
+                "{text}"
             );
         }
-        for destructive in [
-            "rm -rf /",
-            "rm -fr / --no-preserve-root",
-            "sudo mkfs.ext4 /dev/sda",
-            ":(){ :|:& };:",
-            "format c: /q",
-            "diskpart",
-            "bcdedit /delete {current}",
-            "del /f /s /q c:\\windows",
-            "Remove-Item -Recurse -Force C:/Windows",
-            "dd if=/dev/zero of=/dev/sda",
-        ] {
-            let action = for_operation(
-                "work.shell",
-                Effect::Execute,
-                json!({"command": destructive}),
-            )?;
-            assert!(hard_denied(&action), "{destructive} must be hard-denied");
-            assert_eq!(gate(&action, &[], Mode::FullAccess, false)?, Gate::Deny);
+        assert_eq!(
+            dialogue_answer("やめて").map(|answer| answer.allow),
+            Some(false)
+        );
+        assert_eq!(
+            dialogue_answer("承認 card-1"),
+            Some(DialogueAnswer {
+                allow: true,
+                id: Some("card-1".into())
+            })
+        );
+        for text in ["いいよ、ついでにメールも", "approve card-1 please", "ok"] {
+            assert_eq!(dialogue_answer(text), None, "{text}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn operation_rules_cannot_escalate_across_effects_or_receivers() -> Result<()> {
-        let read = for_operation("work.read", Effect::Read, json!({"path": "src/main.rs"}))?;
-        let write = for_operation("work.write", Effect::Write, json!({"path": "src/main.rs"}))?;
-        let exec = for_operation("work.shell", Effect::Execute, json!({"task": "test"}))?;
-        let read_only = vec![operation_rule("work.*", Some(Effect::Read))];
-        assert_eq!(gate(&read, &read_only, Mode::Standard, false)?, Gate::Allow);
-        assert_eq!(
-            gate(&write, &read_only, Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: true
-            }
-        );
-        // A read-only rule cannot authorize an execution.
-        let rule = &read_only[0];
-        assert!(!rule.matches(&exec, &exec.rule_digest()?, &exec.digest()?));
-        assert_eq!(
-            gate(&exec, &read_only, Mode::Standard, false)?,
-            Gate::Card {
-                standing_allowed: true
-            }
-        );
-        // Without the effect restriction the same rule covers every effect.
-        let open = vec![operation_rule("work.*", None)];
-        assert_eq!(gate(&write, &open, Mode::Standard, false)?, Gate::Allow);
-        assert!(open[0].matches(&exec, &exec.rule_digest()?, &exec.digest()?));
-        // A rule saved for another receiver does not apply either.
-        let scoped = vec![Rule {
-            receiver: "workspace/other",
-            ..operation_rule("work.*", None)
-        }];
-        assert_eq!(
-            gate(&write, &scoped, Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: true
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn operation_names_are_matched_literally_even_with_id_delimiters() -> Result<()> {
-        let rule = operation_rule("report#daily@work", None);
-        for (name, expected) in [
-            (
-                "report",
-                Gate::Assess {
-                    standing_allowed: true,
-                },
-            ),
-            ("report#daily@work", Gate::Allow),
-        ] {
-            let action = for_operation(name, Effect::Read, json!({}))?;
-            assert_eq!(gate(&action, &[rule], Mode::Standard, false)?, expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn target_patterns_preserve_case_outside_url_hosts() -> Result<()> {
-        let with_query = "https://*.EXAMPLE.com/A?Q=X";
-        let subdomain = "https://*.Example.com/A";
-        for (key, pattern, value, expected) in [
-            (
-                "url",
-                "HTTPS://*.EXAMPLE.com/A?Q=X",
-                "https://Sub.Example.com/A?Q=X",
-                true,
-            ),
-            ("url", with_query, "https://sub.example.com/a?Q=X", false),
-            ("url", with_query, "https://sub.example.com/A?Q=x", false),
-            ("url", "*.EXAMPLE.COM", "https://sub.example.com/a", true),
-            (
-                "url",
-                subdomain,
-                "https://other.test/sub.example.com/A",
-                false,
-            ),
-            (
-                "url",
-                subdomain,
-                "https://other.test/?sub.example.com/A",
-                false,
-            ),
-            ("url", subdomain, "https://user@sub.example.com/A", false),
-            ("url", subdomain, "https://sub.example.com:444/A", false),
-            ("url", subdomain, "https://sub.example.com:443/A", true),
-            (
-                "url",
-                "HTTPS://*.Example.com/A",
-                r"https://sub.example.com\a",
-                false,
-            ),
-            (
-                "url",
-                "https://user:Secret@example.com/A",
-                "https://user:secret@example.com/A",
-                false,
-            ),
-            (
-                "url",
-                "https://example.com/*/Notes",
-                "https://example.com/?doc=/Notes",
-                false,
-            ),
-            (
-                "url",
-                "https://example.com/*",
-                "https://example.com/Notes?Doc=X#Part",
-                true,
-            ),
-            (
-                "url",
-                "https://example.com/A?Q=*X",
-                "https://example.com/A?Q=y#X",
-                false,
-            ),
-            (
-                "url",
-                "https://example.com/A#Part",
-                "https://example.com/A#part",
-                false,
-            ),
-            ("url", "*.EXAMPLE.COM", "unparsed.example.com", false),
-            (
-                "url",
-                "*://*.EXAMPLE.com/A",
-                "https://sub.example.com/A",
-                true,
-            ),
-            (
-                "url",
-                "https://example.com:8*/A",
-                "https://example.com:8443/A",
-                true,
-            ),
-            (
-                "url",
-                "https://example.com:8*/A",
-                "https://example.com:443/A",
-                false,
-            ),
-            ("url", "*/Notes", "https://example.com/Notes", false),
-            ("command", r"Read A\File", "Read A/File", false),
-            ("command", r"Read A\*", r"Read A\File", true),
-            ("command", "run *A*B", "run A B", true),
-            ("command", "run *A*B", "run B A", false),
-            ("path", "Docs/*", "docs/index", false),
-            ("command", "Show *", "show entry", false),
-        ] {
-            let action = for_operation("read", Effect::Read, json!({(key): value}))?;
-            assert_eq!(
-                pattern_matches(pattern, &action, RuleEffect::Allow),
-                expected,
-                "{value}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ambiguous_url_globs_preserve_restrictions_and_remote_paths_use_literal_separators()
-    -> Result<()> {
-        let action = for_operation(
-            "fetch",
-            Effect::Read,
-            json!({"url":"https://example.com/Notes"}),
-        )?;
-        for mode in [RuleEffect::Confirm, RuleEffect::Deny] {
-            for pattern in ["*/Notes", "/Notes", "*://EXAMPLE.com/*"] {
-                assert!(pattern_matches(pattern, &action, mode));
-            }
-        }
-        let mut remote = for_operation("read", Effect::Read, json!({"path":r"Notes\File.txt"}))?;
-        remote.target.receiver = "device/remote".into();
-        assert!(!pattern_matches("Notes/*.txt", &remote, RuleEffect::Allow));
-        assert!(pattern_matches(r"Notes\*.txt", &remote, RuleEffect::Allow));
-        Ok(())
-    }
-
-    #[test]
-    fn typed_pattern_rules_match_extracted_targets() -> Result<()> {
-        let path_rule = Rule {
-            pattern: "src/*.rs",
-            ..operation_rule("work.write", None)
-        };
-        let inside = for_operation("work.write", Effect::Write, json!({"path": "src/main.rs"}))?;
-        let outside = for_operation("work.write", Effect::Write, json!({"path": "src/main.md"}))?;
-        assert_eq!(
-            gate(
-                &inside,
-                std::slice::from_ref(&path_rule),
-                Mode::Standard,
-                false
-            )?,
-            Gate::Allow
-        );
-        assert_eq!(
-            gate(&outside, &[path_rule], Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: true
-            }
-        );
-
-        let command_rule = Rule {
-            pattern: "git *",
-            ..operation_rule("work.read", None)
-        };
-        let matching = for_operation("work.read", Effect::Read, json!({"command": "git status"}))?;
-        let other = for_operation(
-            "work.read",
-            Effect::Read,
-            json!({"command": "rm notes.txt"}),
-        )?;
-        assert_eq!(
-            gate(
-                &matching,
-                std::slice::from_ref(&command_rule),
-                Mode::Standard,
-                false
-            )?,
-            Gate::Allow
-        );
-        assert_eq!(
-            gate(&other, &[command_rule], Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: true
-            }
-        );
-
-        let url_rule = Rule {
-            pattern: "*.example.com",
-            ..operation_rule("web_search", None)
-        };
-        let matching = for_operation(
-            "web_search",
-            Effect::Send,
-            json!({"url": "https://docs.example.com/guide"}),
-        )?;
-        let other = for_operation(
-            "web_search",
-            Effect::Send,
-            json!({"url": "https://docs.example.org/guide"}),
-        )?;
-        assert_eq!(
-            gate(
-                &matching,
-                std::slice::from_ref(&url_rule),
-                Mode::Standard,
-                false
-            )?,
-            Gate::Allow
-        );
-        assert_eq!(
-            gate(&other, &[url_rule], Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: true
-            }
-        );
-
-        // A local workspace follows its own OS when interpreting path separators.
-        let windows_rule = Rule {
-            pattern: "notes/*.txt",
-            ..operation_rule("work.write", None)
-        };
-        let windows = for_operation(
-            "work.write",
-            Effect::Write,
-            json!({"path": "notes\\todo.txt"}),
-        )?;
-        assert_eq!(
-            gate(&windows, &[windows_rule], Mode::Standard, false)?,
-            if cfg!(windows) {
-                Gate::Allow
-            } else {
-                Gate::Assess {
-                    standing_allowed: true,
-                }
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn wildcard_and_literal_scope_do_not_bypass_confirmation_or_denial() -> Result<()> {
-        let no_target = for_operation("body.motion", Effect::Read, json!({"name": "wave"}))?;
-        let wildcard = Rule {
-            pattern: "*",
-            ..operation_rule("body.motion", Some(Effect::Read))
-        };
-        assert_eq!(
-            gate(&no_target, &[wildcard], Mode::Standard, false)?,
-            Gate::Allow
-        );
-        let rule = Rule {
-            pattern: "./notes/[draft]{1}?.txt",
-            ..operation_rule("work.delete", Some(Effect::Delete))
-        };
-        let exact = for_operation(
-            "work.delete",
-            Effect::Delete,
-            json!({"path": "notes/[draft]{1}?.txt"}),
-        )?;
-        assert_eq!(
-            gate(&exact, std::slice::from_ref(&rule), Mode::Standard, false)?,
-            Gate::Allow
-        );
-        assert_eq!(
-            gate(&exact, std::slice::from_ref(&rule), Mode::Standard, true)?,
-            Gate::Card {
-                standing_allowed: false
-            }
-        );
-        let multiple = for_operation(
-            "work.delete",
-            Effect::Delete,
-            json!({"path": ["notes/[draft]{1}?.txt", "other.txt"]}),
-        )?;
-        assert_eq!(
-            gate(&multiple, &[rule], Mode::Standard, false)?,
-            Gate::Card {
-                standing_allowed: true
-            }
-        );
-        let transfer = for_operation("crypto.transfer.send", Effect::Send, json!({}))?;
-        assert_eq!(gate(&transfer, &[], Mode::FullAccess, false)?, Gate::Deny);
-        Ok(())
-    }
-
-    #[test]
-    fn path_aliases_of_protected_locations_are_hard_denied() -> Result<()> {
-        for path in [
-            "//etc/passwd",
-            "/./etc/shadow",
-            r"\\?\C:\Windows\System32\cmd.exe",
-            "c://windows/system32",
-            "//?/unc/etc/passwd",
-            "src/../secret",
-        ] {
-            let action = for_operation("work.write", Effect::Write, json!({"path": path}))?;
-            assert!(hard_denied(&action), "{path} must be hard-denied");
-        }
-        for path in ["src/main.rs", "/home/user/etc/passwd", "./notes/a.txt"] {
-            let action = for_operation("work.write", Effect::Write, json!({"path": path}))?;
-            assert!(!hard_denied(&action), "{path} must pass");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn destructive_commands_are_found_behind_wrappers_and_separators() {
-        for command in [
-            "sudo rm -rf /",
-            "a;rm -rf /",
-            "a&&rm -rf /",
-            "a || rm -rf /",
-            "rm -r -f /",
-            "rm --recursive --force /",
-            "env FOO=1 rm -fr /*",
-            "echo hi\nrm -rf /",
-        ] {
-            assert!(denied_command(command), "{command}");
-        }
-        for command in [
-            "cd build && rm -rf /tmp/build",
-            "rm -rf build",
-            "rm -r /",
-            "echo rm -rf /",
-        ] {
-            assert!(!denied_command(command), "{command}");
-        }
-    }
-
-    #[test]
-    fn effects_round_trip_through_text() {
-        for effect in Effect::ALL {
-            assert_eq!(effect.to_string().parse::<Effect>().ok(), Some(effect));
-        }
-        assert_eq!("EXECUTE".parse::<Effect>().ok(), Some(Effect::Execute));
-        assert!("other".parse::<Effect>().is_err());
-    }
-
-    #[test]
-    fn allow_patterns_normalize_paths_and_do_not_cross_directories() -> Result<()> {
-        let matches = |pattern: &str, path: &str, mode: RuleEffect| -> Result<bool> {
-            let action = for_operation("work.write", Effect::Write, json!({"path": path}))?;
-            Ok(pattern_matches(pattern, &action, mode))
-        };
-        assert!(matches("src/*.rs", "src//main.rs", RuleEffect::Allow)?);
-        assert!(!matches(
-            "src/*.rs",
-            "src/nested/main.rs",
-            RuleEffect::Allow
-        )?);
-        assert!(!matches("src/**", "src/../secret.txt", RuleEffect::Allow)?);
-        assert!(matches("src/**", "src/../secret.txt", RuleEffect::Deny)?);
-        assert!(matches("src/**", "src/a/b.rs", RuleEffect::Allow)?);
-        assert!(matches(
-            "secret/*",
-            "src/../secret/a.txt",
-            RuleEffect::Deny
-        )?);
-        Ok(())
-    }
-
-    #[test]
-    fn non_workspace_path_aliases_cannot_avoid_deny_or_confirm() -> Result<()> {
-        let matches = |pattern: &str, path: &str, mode: RuleEffect| -> Result<bool> {
-            let mut action = for_operation("read_file", Effect::Read, json!({"path": path}))?;
-            action.target.receiver = "mcp:files".into();
-            Ok(pattern_matches(pattern, &action, mode))
-        };
-        for mode in [RuleEffect::Deny, RuleEffect::Confirm] {
-            for path in [
-                "/home/user/.ssh/id_rsa",
-                "/home/user//.ssh/id_rsa",
-                "/home/user/./.ssh/id_rsa",
-                "/home/user/docs/../.ssh/id_rsa",
-                r"\home\user\.ssh\id_rsa",
-            ] {
-                assert!(matches("/home/user/.ssh/*", path, mode)?, "{path}");
-            }
-            for path in ["/etc/passwd", "/tmp/../etc/passwd", "//etc/./passwd"] {
-                assert!(matches("/etc/passwd", path, mode)?, "{path}");
-            }
-            assert!(!matches("/etc/passwd", "/etc/hosts", mode)?);
-        }
-        assert!(matches(
-            "/srv/docs/*",
-            "/srv//docs/a.md",
-            RuleEffect::Allow
-        )?);
-        assert!(!matches(
-            "/srv/docs/*",
-            "/srv/docs/../../etc/passwd",
-            RuleEffect::Allow
-        )?);
-        assert!(!matches(
-            r"C:\docs\*",
-            r"C:\docs\..\secret.txt",
-            RuleEffect::Allow
-        )?);
-        Ok(())
-    }
-
-    #[test]
-    fn rule_precedence_is_deny_then_confirm_then_assess_then_allow() -> Result<()> {
-        let action = for_operation("work.write", Effect::Write, json!({"path": "notes/a.txt"}))?;
-        let allow = operation_rule("work.*", None);
-        let confirm = Rule {
-            mode: RuleEffect::Confirm,
-            ..operation_rule("work.*", None)
-        };
-        let ask = Rule {
-            mode: RuleEffect::AskLlm,
-            ..operation_rule("work.*", None)
-        };
-        let explicit_deny = Rule {
-            mode: RuleEffect::Deny,
-            ..operation_rule("work.*", None)
-        };
-        assert_eq!(
-            gate(&action, std::slice::from_ref(&allow), Mode::Standard, false)?,
-            Gate::Allow
-        );
-        assert_eq!(
-            gate(&action, &[allow, ask], Mode::Standard, false)?,
-            Gate::Assess {
-                standing_allowed: false
-            }
-        );
-        assert_eq!(
-            gate(&action, &[allow, confirm], Mode::Standard, false)?,
-            Gate::Card {
-                standing_allowed: false
-            }
-        );
-        assert_eq!(
-            gate(
-                &action,
-                &[allow, confirm, explicit_deny],
-                Mode::Standard,
-                false
-            )?,
-            Gate::Deny
-        );
-        assert_eq!(
-            gate(&action, &[explicit_deny], Mode::FullAccess, false)?,
-            Gate::Deny
-        );
-        Ok(())
     }
 }

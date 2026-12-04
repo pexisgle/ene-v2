@@ -58,12 +58,8 @@ pub(super) async fn invoke(
                     .ok_or_else(|| missing("device capability no longer available"))?;
                 let action =
                     crate::device::prepare_device(actor, &companion, &capability.name, input)?;
-                super::tools::check_tool(
-                    actor,
-                    &dialogue,
-                    action.target().operation.starts_with("body."),
-                )
-                .await?;
+                super::tools::check_tool(actor, &dialogue, action.operation().starts_with("body."))
+                    .await?;
                 Ok(action)
             })
         })

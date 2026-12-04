@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_platform;
+pub mod digest;
 pub mod id;
 pub mod mind;
 pub mod net;

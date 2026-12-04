@@ -3,10 +3,9 @@ use crate::{
     approval::Operation,
     error::{conflict, denied, invalid},
     model::truncate,
-    store,
 };
 use anyhow::{Result, ensure};
-use ene_core::policy::{Action, Effect, Target};
+use ene_core::policy::Action;
 use ene_rpc::Connection;
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
@@ -86,17 +85,8 @@ pub(crate) async fn invoke(
     let adapter = Adapter::parse(&connection.adapter)?;
     let endpoint = crate::model::check_endpoint(&connection.endpoint)?;
     let action = Action::new(
-        Target {
-            receiver: format!("web-search/{}", endpoint.origin().ascii_serialization()),
-            revision: store::fingerprint(&(
-                connection.id.as_str(),
-                connection.revision,
-                endpoint.as_str(),
-            ))?,
-            operation: "web_search".into(),
-            effect: Effect::Send,
-            device: None,
-        },
+        format!("web-search/{}", endpoint.origin().ascii_serialization()),
+        "web_search",
         Map::from_iter([
             ("query".into(), json!(&search.query)),
             ("limit".into(), json!(limit)),

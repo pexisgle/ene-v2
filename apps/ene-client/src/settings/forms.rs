@@ -110,24 +110,31 @@ fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
     let block = div().w_full().v_flex().gap(px(8.));
     match form {
         Form::Rule => {
-            let on = settings.rule_allow;
-            block
-                .child(widgets::row_frame(
-                    true,
-                    "許可（Allow）",
-                    None,
-                    crate::ui::widgets::toggle_switch(
-                        "rule-allow",
-                        on,
-                        true,
-                        &theme,
-                        widgets::deferred(cx, move |window, _, cx| {
-                            window.editor().rule_allow = !on;
-                            cx.notify();
-                        }),
-                    ),
+            let current = settings.rule_effect;
+            let choices = [
+                (w::RuleEffect::Allow, "許可"),
+                (w::RuleEffect::Ask, "確認"),
+                (w::RuleEffect::Deny, "拒否"),
+            ]
+            .into_iter()
+            .map(|(effect, label)| {
+                crate::ui::widgets::pill_button(
+                    format!("rule-effect-{label}"),
+                    label,
+                    crate::ui::widgets::ButtonStyle::new(if effect == current {
+                        Tone::Primary
+                    } else {
+                        Tone::Ghost
+                    }),
                     &theme,
-                ))
+                    widgets::deferred(cx, move |window, _, cx| {
+                        window.editor().rule_effect = effect;
+                        cx.notify();
+                    }),
+                )
+            });
+            block
+                .child(div().h_flex().gap(px(4.)).children(choices))
                 .into_any_element()
         }
         Form::Package if !settings.character.id.is_empty() => export_scope(settings, cx),

@@ -18,12 +18,13 @@ fn localize_source(source: &str) -> &str {
         "rule" => "保存ルール",
         "policy" => "安全判定",
         "hard" => "安全ガード",
-        "full_access" => "FullAccess",
+        "assessment" => "安全判定",
+        "conversation" => "会話での回答",
         other => other,
     }
 }
 
-/// The whole block: FullAccess, the `work.*` shortcut, the rules and the editor.
+/// The whole block: the mode, the `work.*` shortcut, the policy and the rules.
 pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let policy = (*settings.data.policy).clone();
     let add_open = settings.creating(Form::Rule);
@@ -31,22 +32,12 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         .w_full()
         .v_flex()
         .gap(px(4.))
-        .child(widgets::section_heading(
-            "許可ルールとポリシー",
-            None,
-            theme,
-        ))
+        .child(widgets::section_heading("操作の確認", None, theme))
         .child(
             widgets::card(theme)
-                .child(full_access_row(&policy, theme, cx))
+                .child(mode_row(&policy, theme, cx))
                 .child(work_shortcut_row(settings, theme, cx))
                 .child(policy_text_row(&policy, theme, cx))
-                .children(
-                    policy
-                        .entries
-                        .iter()
-                        .map(|entry| policy_entry(&policy, entry, theme, cx)),
-                )
                 .children(rules(settings, theme, cx))
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
@@ -65,18 +56,36 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         .into_any_element()
 }
 
-fn full_access_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let full_access = policy.full_access;
-    let mut changed = policy.clone();
-    changed.full_access = !full_access;
-    widgets::row_frame(
-        false,
-        "FullAccess（高リスクも自動許可）",
-        None,
-        crate::ui::widgets::toggle_switch(
-            "policy-full-access",
-            full_access,
-            true,
+fn mode_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let current = policy.mode.as_known().unwrap_or_default();
+    let modes = [
+        (
+            w::ApprovalMode::Standard,
+            "標準",
+            "読み取り以外を確認します",
+        ),
+        (
+            w::ApprovalMode::Auto,
+            "自動",
+            "安全判定のモデルが止めた操作だけ確認します",
+        ),
+        (
+            w::ApprovalMode::Full,
+            "全承認",
+            "確認せずに実行します（拒否ルールは有効）",
+        ),
+    ];
+    let detail = modes
+        .iter()
+        .find(|(mode, ..)| *mode == current)
+        .map_or("", |(_, _, detail)| detail);
+    let buttons = modes.into_iter().map(|(mode, label, _)| {
+        let mut changed = policy.clone();
+        changed.mode = mode.into();
+        crate::ui::widgets::pill_button(
+            format!("policy-mode-{label}"),
+            label,
+            ButtonStyle::new(if mode == current { Tone::Primary } else { Tone::Ghost }),
             theme,
             widgets::deferred(cx, move |window, gpui, cx| {
                 let action = Action::Policy(w::PolicyChange {
@@ -84,33 +93,48 @@ fn full_access_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
                     policy: Some(changed.clone()).into(),
                     ..Default::default()
                 });
-                if full_access {
-                    window.apply_settings(action, cx);
-                } else {
+                if mode == w::ApprovalMode::Full {
                     window.confirm_action(
-                        Confirmation::new("FullAccess を有効にしますか？", "有効にする", Icon::Shield)
-                            .detail("高リスクの操作でも実行前の確認を省略します。禁止されている操作と保存済みの拒否ルールは引き続き適用されます。"),
+                        Confirmation::new("全承認にしますか？", "全承認にする", Icon::Shield)
+                            .detail("確認せずに操作を実行します。拒否ルールと「確認」ルールは引き続き適用されます。"),
                         action, gpui, cx,
                     );
+                } else {
+                    window.apply_settings(action, cx);
                 }
             }),
+        )
+    });
+    widgets::row_frame(
+        false,
+        "モード",
+        Some(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(detail)
+                .into_any_element(),
         ),
+        div()
+            .h_flex()
+            .gap(px(4.))
+            .children(buttons)
+            .into_any_element(),
         theme,
     )
 }
 
 fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let saved = settings.data.rules.iter().find(|rule| {
-        rule.operation == "work.*"
-            && rule.digest.is_empty()
-            && rule.receiver.is_empty()
-            && rule.effect.is_empty()
-            && rule.pattern.is_empty()
-    });
-    let allowed = saved
-        .filter(|rule| rule.effect_mode == w::RuleEffect::Allow)
+    let allowed = settings
+        .data
+        .rules
+        .iter()
+        .find(|rule| {
+            rule.operation == "work.*"
+                && rule.pattern.is_empty()
+                && rule.effect == w::RuleEffect::Allow
+        })
         .map(|rule| (rule.id.clone(), rule.revision));
-    let enabled = saved.is_none() || allowed.is_some();
     widgets::row_frame(
         true,
         "作業フォルダーの確認を省略",
@@ -118,17 +142,13 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
             div()
                 .text_xs()
                 .text_color(theme.ink_muted)
-                .child(if enabled {
-                    "work.*（読み取り・検索・編集・コマンド実行）を自動許可"
-                } else {
-                    "同じ範囲のルールが設定されています。自動許可に切り替えるには下の一覧でそのルールを解除してください。"
-                })
+                .child("work.*（読み取り・検索・編集・コマンド実行）を許可")
                 .into_any_element(),
         ),
         crate::ui::widgets::toggle_switch(
             "toggle-work-auto",
             allowed.is_some(),
-            enabled,
+            true,
             theme,
             widgets::deferred(cx, move |window, _, cx| {
                 let action = match &allowed {
@@ -141,7 +161,7 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
                         mutation: mutation(0),
                         rule: Some(w::Rule {
                             operation: "work.*".into(),
-                            effect_mode: w::RuleEffect::Allow.into(),
+                            effect: w::RuleEffect::Allow.into(),
                             ..Default::default()
                         })
                         .into(),
@@ -172,7 +192,7 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
                 .text_xs()
                 .text_color(theme.ink_muted)
                 .child(if policy.text.is_empty() {
-                    "自由文ポリシー: 未設定".to_owned()
+                    "自由文ポリシー（自動モードの判定基準）: 未設定".to_owned()
                 } else {
                     policy.text.clone()
                 }),
@@ -183,15 +203,9 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
             ButtonStyle::new(Tone::Ghost).icon(Icon::Shield),
             cx,
             {
-                let policy = policy.clone();
+                let text = policy.text.clone();
                 move |window, gpui, cx| {
-                    let specs = [
-                        FieldSpec::multi("自由文ポリシー", policy.text.clone(), 4),
-                        FieldSpec::line(
-                            "毎回確認する操作名（カンマ区切り）",
-                            policy.always_confirm.join(", "),
-                        ),
-                    ];
+                    let specs = [FieldSpec::multi("自由文ポリシー", text.clone(), 4)];
                     let settings = window.editor();
                     settings.open(Form::Policy, String::new(), specs, gpui, cx);
                     cx.notify();
@@ -199,6 +213,15 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
             },
         ))
         .into_any_element()
+}
+
+/// How a rule reads in the list: `operation(pattern)`.
+fn rule_label(rule: &w::Rule) -> String {
+    if rule.pattern.is_empty() {
+        rule.operation.clone()
+    } else {
+        format!("{}({})", rule.operation, rule.pattern)
+    }
 }
 
 fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
@@ -209,18 +232,7 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
         .map(|rule| {
             let id = rule.id.clone();
             let revision = rule.revision;
-            let operation = rule.operation.clone();
-            let details = [
-                ("実行先", &rule.receiver),
-                ("権限", &rule.effect),
-                ("対象", &rule.pattern),
-                ("束縛", &rule.digest),
-            ]
-            .into_iter()
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(label, value)| format!("{label} {value}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
+            let label = rule_label(rule);
             div()
                 .w_full()
                 .border_t_1()
@@ -238,14 +250,10 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                         .child(rule_badge(rule, theme))
                         .child(
                             div()
-                                .v_flex()
-                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme.ink)
-                                .child(operation.clone())
-                                .when(!details.is_empty(), |row| {
-                                    row.child(div().truncate().child(details.clone()))
-                                }),
+                                .child(label.clone()),
                         ),
                 )
                 .child(widgets::action_button(
@@ -256,8 +264,7 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                     move |window, gpui, cx| {
                         window.confirm_action(
                             Confirmation::new("ルールを解除しますか？", "解除する", Icon::Shield)
-                                .subject(operation.clone())
-                                .detail(details.clone()),
+                                .subject(label.clone()),
                             Action::DeleteRule(w::DeleteRequest {
                                 mutation: mutation(revision),
                                 id: id.clone(),
@@ -289,10 +296,10 @@ fn add_rule_button(add_open: bool, cx: &Context<Window>) -> AnyElement {
                 cx.notify();
                 return;
             }
-            window.editor().rule_allow = true;
+            window.editor().rule_effect = w::RuleEffect::Allow;
             let specs = [
-                FieldSpec::line("操作パターン（例: work.* / web_search）", String::new()),
-                FieldSpec::line("接続先フィルター（任意）", String::new()),
+                FieldSpec::line("操作名（例: work.* / web_search）", String::new()),
+                FieldSpec::line("対象のパターン（任意。例: src/** / *.env）", String::new()),
             ];
             let settings = window.editor();
             settings.open(Form::Rule, String::new(), specs, gpui, cx);
@@ -360,43 +367,10 @@ pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) ->
 }
 
 fn rule_badge(rule: &w::Rule, theme: &Theme) -> gpui::AnyElement {
-    let (label, bg, fg) = match rule.effect_mode.as_known() {
+    let (label, bg, fg) = match rule.effect.as_known() {
         Some(w::RuleEffect::Allow) => ("許可", theme.mint_soft, theme.mint_fg),
-        Some(w::RuleEffect::Confirm) => ("毎回確認", theme.amber_soft, theme.amber_fg),
-        Some(w::RuleEffect::AskLlm) => ("モデル判定", theme.amber_soft, theme.amber_fg),
+        Some(w::RuleEffect::Ask) => ("確認", theme.amber_soft, theme.amber_fg),
         _ => ("拒否", theme.danger_soft, theme.danger_fg),
     };
     crate::ui::widgets::status_pill(label, None, bg, fg).into_any_element()
-}
-
-fn policy_entry(
-    policy: &w::Policy,
-    entry: &w::PolicyEntry,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let mut next = policy.clone();
-    next.entries.retain(|item| item.id != entry.id);
-    widgets::row_frame(
-        true,
-        "対話からの追加",
-        Some(div().text_xs().child(entry.text.clone()).into_any_element()),
-        widgets::action_button(
-            format!("policy-remove-{}", entry.id),
-            "取り消す",
-            ButtonStyle::new(Tone::Ghost),
-            cx,
-            move |window, _, cx| {
-                window.apply_settings(
-                    Action::Policy(w::PolicyChange {
-                        mutation: mutation(next.revision),
-                        policy: Some(next.clone()).into(),
-                        ..Default::default()
-                    }),
-                    cx,
-                )
-            },
-        ),
-        theme,
-    )
 }

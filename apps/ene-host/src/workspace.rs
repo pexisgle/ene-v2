@@ -1,6 +1,6 @@
 use crate::{actor::Host, approval::Operation, error::denied, model::truncate};
 use anyhow::{Context, Result, ensure};
-use ene_core::policy::{Action, Effect, Target};
+use ene_core::policy::Action;
 use ene_workspace::{Browse, Edit, EditArgs, ReadArgs, Search, Workspace as Files, WriteArgs};
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
@@ -24,7 +24,6 @@ const SEARCH_RESULTS: NonZeroUsize = match NonZeroUsize::new(30) {
 pub(crate) struct Workspace {
     files: Arc<Files>,
     tasks: BTreeMap<String, Vec<String>>,
-    revision: String,
 }
 
 #[derive(Deserialize)]
@@ -97,11 +96,9 @@ impl Workspace {
         {
             anyhow::bail!("invalid workspace task configuration");
         }
-        let revision = crate::store::fingerprint(&(files.path(), &tasks))?;
         Ok(Self {
             files: Arc::new(files),
             tasks,
-            revision,
         })
     }
 
@@ -167,11 +164,7 @@ impl Workspace {
         let mut request = arguments.clone();
         request.insert("operation".into(), json!(name));
         let request: Request = serde_json::from_value(Value::Object(request))?;
-        let effect = match request {
-            Request::Read { .. } | Request::Search { .. } => Effect::Read,
-            Request::Edit { .. } | Request::Write { .. } => Effect::Write,
-            Request::Shell { .. } => Effect::Execute,
-        };
+        let read_only = matches!(request, Request::Read { .. } | Request::Search { .. });
         let mut argv = None;
         let mut arguments = arguments;
         if let Request::Shell { task } = &request {
@@ -194,15 +187,11 @@ impl Workspace {
         };
         let tool = format!("work.{name}");
         let action = Action::new(
-            Target {
-                receiver: format!("workspace/{}", self.files.path().display()),
-                revision: self.revision.clone(),
-                operation: tool.clone(),
-                effect,
-                device: None,
-            },
+            format!("workspace/{}", self.files.path().display()),
+            tool.clone(),
             arguments,
-        )?;
+        )?
+        .read_only(read_only);
         let authorization = host.authorize(operation, action.clone()).await?;
         crate::plugins::observe_tool(host, operation, &tool, None).await;
         let result = async {

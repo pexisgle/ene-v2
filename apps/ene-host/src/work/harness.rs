@@ -15,7 +15,7 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema::*},
 };
 use anyhow::{Context, Result, ensure};
-use ene_core::policy::{Action, Effect, Target};
+use ene_core::policy::Action;
 use ene_plugin::{Event, Extension, HarnessEvent, HarnessInput};
 use ene_rpc::{Connection, Plugin};
 use parking_lot::Mutex;
@@ -83,13 +83,10 @@ pub(crate) async fn try_run(
     let _slot = Slot::acquire(binding.clone())?;
     let session_key =
         store::fingerprint(&(session_id, &binding, &connection.id, connection.revision))?;
-    // The approval names the exact connection revision whose cwd and env the
-    // harness will run with, not just the plugin entry.
     let permission = HarnessPermission {
         host: host.clone(),
         operation: operation.clone(),
         receiver: format!("plugin/{}/{}", plugin.id, entry.id),
-        revision: store::fingerprint(&(&binding, &connection.id, connection.revision))?,
     };
     let action = permission.action(
         "harness.prompt",
@@ -189,21 +186,11 @@ struct HarnessPermission {
     host: Host,
     operation: Operation,
     receiver: String,
-    revision: String,
 }
 
 impl HarnessPermission {
     fn action(&self, name: &str, arguments: Map<String, Value>) -> Result<Action> {
-        Action::new(
-            Target {
-                receiver: self.receiver.clone(),
-                revision: self.revision.clone(),
-                operation: name.into(),
-                effect: Effect::Execute,
-                device: None,
-            },
-            arguments,
-        )
+        Action::new(self.receiver.clone(), name, arguments)
     }
 
     /// Keeps the stall timer of the running work fresh while the harness streams updates.
@@ -639,7 +626,6 @@ for line in sys.stdin:
                 cancel: CancellationToken::new(),
             },
             receiver: "fixture".into(),
-            revision: "1".into(),
         };
         let cwd = home.path().canonicalize()?;
         let (first, saved) = acp(

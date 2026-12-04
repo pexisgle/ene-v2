@@ -50,16 +50,6 @@ pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
             }),
         )?,
         define(
-            "policy",
-            "List pending cards or resolve a directly stated approval. Include exact words from the latest user input.",
-            json!({
-                "action": {"enum": ["list", "allow", "deny", "add_text"]},
-                "id": {"type": "string"},
-                "quote": {"type": "string"},
-                "text": {"type": "string"},
-            }),
-        )?,
-        define(
             "skill",
             "List reusable skills, read one, or record a proven procedure",
             json!({
@@ -134,7 +124,6 @@ async fn dispatch(
         "work" => start_work(actor, dialogue, input).await,
         "schedule" => crate::schedule::schedule_tool(actor, &dialogue.companion, input).await,
         "memory" => memory_tool(actor, dialogue, input).await,
-        "policy" => crate::approval::policy_tool(actor, dialogue, input).await,
         "skill" => crate::skills::skill(actor, &dialogue.companion, input).await,
         _ => Err(invalid("unknown dialogue tool")),
     }

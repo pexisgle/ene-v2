@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use connectrpc::ErrorCode;
-use ene_core::policy::{Action, Effect, Target};
+use ene_core::policy::Action;
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
 
 async fn start(path: &std::path::Path) -> Result<(Host, tokio::task::JoinHandle<()>)> {
@@ -297,49 +297,27 @@ async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result
 }
 
 #[tokio::test]
-async fn assessed_approval_accepts_only_its_digest_and_a_one_time_choice() -> Result<()> {
+async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
     let (_root, host, running) = boot().await?;
     let mut events = host
-        .call(|actor| {
-            Box::pin(async {
-                actor
-                    .put_rule(rule_change(
-                        "assess-note",
-                        0,
-                        w::Rule {
-                            operation: "write_note".into(),
-                            effect_mode: w::RuleEffect::AskLlm.into(),
-                            ..Default::default()
-                        },
-                    ))
-                    .await?;
-                Ok(actor.events.subscribe())
-            })
-        })
+        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
         .await?;
-    let target = Target {
-        receiver: "fixture".into(),
-        revision: "rev1".into(),
-        operation: "write_note".into(),
-        effect: Effect::Write,
-        device: None,
-    };
     let action = Action::new(
-        target,
+        "fixture",
+        "write_note",
         serde_json::from_value(serde_json::json!({"text":"a note"}))?,
     )?;
-    let digest = action.digest()?;
+    let operation = Operation {
+        companion: "ene".into(),
+        run: String::new(),
+        brief: "write a note".into(),
+        cancel: host.shutdown.child_token(),
+    };
     let confirmation = tokio::spawn({
         let host = host.clone();
-        async move {
-            let run = Operation {
-                companion: "ene".into(),
-                run: String::new(),
-                brief: "write a note".into(),
-                cancel: host.shutdown.child_token(),
-            };
-            host.authorize(&run, action).await
-        }
+        let operation = operation.clone();
+        let action = action.clone();
+        async move { host.authorize(&operation, action).await }
     });
     let card = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
@@ -350,50 +328,33 @@ async fn assessed_approval_accepts_only_its_digest_and_a_one_time_choice() -> Re
         }
     })
     .await??;
-    assert_eq!(card.digest, digest);
-    assert!(!card.standing_allowed);
-    let request = w::ApprovalAnswer {
-        mutation: mutation("answer", 0),
+    assert_eq!(card.operation, "write_note");
+    let answer = w::ApprovalAnswer {
         id: card.id,
-        choice: w::approval_answer::Choice::Allow.into(),
-        digest: digest.clone(),
+        choice: w::approval_answer::Choice::AlwaysAllow.into(),
         ..Default::default()
     };
-    let error = host
-        .call({
-            let request = request.clone();
-            move |actor| {
-                Box::pin(crate::approval::answer(
-                    actor,
-                    w::ApprovalAnswer {
-                        digest: "modified".into(),
-                        ..request
-                    },
-                ))
-            }
-        })
+    host.call({
+        let answer = answer.clone();
+        move |actor| Box::pin(crate::approval::answer(actor, answer))
+    })
+    .await?;
+    confirmation.await??;
+    let again = host
+        .call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
         .await
-        .expect_err("the changed digest must not consume the card");
+        .expect_err("a card is answered once");
     assert_eq!(
-        error.downcast_ref::<ApiError>().map(|error| error.0),
-        Some(ErrorCode::Aborted)
+        again.downcast_ref::<ApiError>().map(|error| error.0),
+        Some(ErrorCode::NotFound)
     );
-    assert!(!confirmation.is_finished());
-    let standing = w::ApprovalAnswer {
-        choice: w::approval_answer::Choice::AlwaysAllow.into(),
-        ..request.clone()
-    };
-    let refused = host
-        .call(move |actor| Box::pin(crate::approval::answer(actor, standing)))
-        .await
-        .expect_err("a standing allow cannot override a saved assessment rule");
-    assert_eq!(
-        refused.downcast_ref::<ApiError>().map(|error| error.0),
-        Some(ErrorCode::PermissionDenied)
-    );
-    host.call(move |actor| Box::pin(crate::approval::answer(actor, request)))
+    // The saved rule lets the next identical operation through without a card.
+    host.authorize(&operation, action).await?;
+    let rules = host
+        .call(|actor| Box::pin(async { Ok(actor.settings().await?.rules) }))
         .await?;
-    assert_eq!(confirmation.await??.digest, digest);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].effect, w::RuleEffect::Allow);
     stop(&host, running).await?;
     Ok(())
 }
@@ -409,7 +370,7 @@ async fn recreated_rule_rejects_the_previous_revision_for_updates_and_deletes() 
                     revision,
                     w::Rule {
                         operation: "work.read".into(),
-                        effect_mode: mode.into(),
+                        effect: mode.into(),
                         ..Default::default()
                     },
                 )
@@ -452,26 +413,18 @@ async fn recreated_rule_rejects_the_previous_revision_for_updates_and_deletes() 
 }
 
 #[tokio::test]
-async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch() -> Result<()> {
+async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
     let (_root, host, running) = boot().await?;
-    let (rule, action) = host
+    let (approved, changed) = host
         .call(|actor| {
             Box::pin(async {
                 seed_dialogue_activation(actor).await?;
-                let rule = actor
-                    .put_rule(rule_change(
-                        "allow-before-dispatch",
-                        0,
-                        w::Rule {
-                            operation: "eye.watch".into(),
-                            effect_mode: w::RuleEffect::RULE_EFFECT_ALLOW.into(),
-                            ..Default::default()
-                        },
-                    ))
-                    .await?;
-                let action =
+                let approved =
                     crate::device::prepare_device(actor, "ene", "eye.watch", Default::default())?;
-                Ok((rule, action))
+                let mut arguments = serde_json::Map::new();
+                arguments.insert("window".into(), serde_json::json!("other"));
+                let changed = crate::device::prepare_device(actor, "ene", "eye.watch", arguments);
+                Ok((approved, changed.ok()))
             })
         })
         .await?;
@@ -481,31 +434,16 @@ async fn a_saved_confirmation_rule_rejects_an_earlier_authorization_at_dispatch(
         brief: "watch the active window".into(),
         cancel: host.shutdown.child_token(),
     };
-    let authorization = host.authorize(&operation, action.clone()).await?;
+    let authorization = host.authorize(&operation, approved.clone()).await?;
     host.call(move |actor| {
         Box::pin(async move {
-            let rule = actor
-                .put_rule(rule_change(
-                    "confirm-before-dispatch",
-                    rule.revision,
-                    w::Rule {
-                        effect_mode: w::RuleEffect::RULE_EFFECT_CONFIRM.into(),
-                        ..rule
-                    },
-                ))
-                .await?;
-            assert_eq!(
-                crate::approval::evaluate(&action, &w::Policy::default(), &[rule])?,
-                ene_core::policy::Gate::Card {
-                    standing_allowed: false
-                }
-            );
-            let error = crate::device::dispatch(actor, &operation, &action, &authorization)
-                .expect_err("the new rule requires a card");
-            assert_eq!(
-                error.downcast_ref::<ApiError>().map(|error| error.0),
-                Some(ErrorCode::Aborted)
-            );
+            if let Some(changed) = changed {
+                assert!(
+                    crate::device::dispatch(actor, &operation, &changed, &authorization).is_err()
+                );
+            }
+            operation.cancel.cancel();
+            assert!(crate::device::dispatch(actor, &operation, &approved, &authorization).is_err());
             assert!(actor.device_ops.is_empty());
             Ok(())
         })
@@ -526,19 +464,14 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
             cancel: cancel.clone(),
             partial_text: String::new(),
         });
-        let action = Action::new(Target {
-            receiver: "fixture-desktop".into(),
-            revision: "fixture".into(),
-            operation: "body.plugin.fixture".into(),
-            effect: Effect::Execute,
-            device: Some(("fixture-desktop".into(), generation)),
-        }, Default::default())?;
-        let (pending, _) = crate::approval::approval_stage(actor, Operation {
+        let action = Action::new("fixture-desktop", "body.plugin.fixture", Default::default())?
+            .on_device("fixture-desktop", generation);
+        let mut pending = crate::approval::ask(actor, &Operation {
             companion: "ene".into(),
             run: "dialogue".into(),
             brief: "play a gesture".into(),
             cancel: cancel.clone(),
-        }, action, 0, false).await?;
+        }, action).await?;
         assert_eq!(actor.snapshot().await?.approvals.len(), 1);
         let mut events = actor.events.subscribe();
         actor.stop_chat(w::StopRequest {
@@ -549,7 +482,7 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
         assert!(cancel.is_cancelled());
         assert!(actor.approvals.pending.is_empty());
         assert!(matches!(
-            pending.expect("approval receiver").try_recv(),
+            pending.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
         assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {

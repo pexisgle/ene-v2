@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ene_core::id::{ClientId, CompanionId};
-use ene_core::policy::{Action, Target};
+use ene_core::policy::Action;
 use ene_rpc::{self as w, event::Payload};
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -29,7 +29,6 @@ pub(crate) struct Dispatch {
     pub operation: w::DeviceOperation,
     deadline: Instant,
     claimed: bool,
-    authorization_revision: u64,
     cancel: tokio_util::sync::CancellationToken,
     reply: oneshot::Sender<w::DeviceResult>,
 }
@@ -60,7 +59,6 @@ pub(crate) fn subscribe_operations(
             operation.device_id == device
                 && (generation == 0 || operation.generation == generation)
                 && operation.capability != "desktop.input"
-                && dispatch.authorization_revision == actor.approvals.revision
                 && !dispatch.claimed
                 && !dispatch.cancel.is_cancelled()
                 && dispatch.deadline > Instant::now()
@@ -226,19 +224,13 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    Action::new(
-        Target {
-            receiver: format!("device/{}", device.id),
-            revision: store::fingerprint(declared)?,
-            operation: capability.into(),
-            effect: helpers::effect(capability, &args),
-            device: Some((device.id.clone(), active.generation)),
-        },
-        args,
+    let read_only = helpers::read_only(capability, &args)
+        && declared.approval != w::capability::Approval::AlwaysConfirm;
+    Ok(
+        Action::new(format!("device/{}", device.id), capability, args)?
+            .read_only(read_only)
+            .on_device(device.id.clone(), active.generation),
     )
-    .map(|action| {
-        action.with_confirmation(declared.approval == w::capability::Approval::AlwaysConfirm)
-    })
 }
 
 pub(crate) fn dispatch(
@@ -248,17 +240,20 @@ pub(crate) fn dispatch(
     authorization: &Authorization,
 ) -> Result<oneshot::Receiver<w::DeviceResult>> {
     authorization.verify(actor, operation, action)?;
-    let candidate = prepare_device(
+    // The device must still offer the capability the call was approved for.
+    if prepare_device(
         actor,
         &operation.companion,
-        &action.target().operation,
+        action.operation(),
         action.arguments().clone(),
-    )?;
-    candidate.verify(&authorization.digest)?;
-    let Some((device, generation)) = &action.target().device else {
+    )? != *action
+    {
+        return Err(conflict("device capability changed after approval"));
+    }
+    let Some((device, generation)) = action.device() else {
         return Err(invalid("device binding required"));
     };
-    let interactive = action.target().operation == "desktop.input";
+    let interactive = action.operation() == "desktop.input";
     if interactive {
         if operation.run.is_empty()
             || actor.device_ops.values().any(|pending| {
@@ -284,7 +279,7 @@ pub(crate) fn dispatch(
     let operation = w::DeviceOperation {
         id: id(),
         device_id: device.clone(),
-        capability: action.target().operation.clone(),
+        capability: action.operation().to_owned(),
         arguments_json: serde_json::to_string(action.arguments())?,
         generation: *generation,
         companion_id: operation.companion.clone(),
@@ -311,7 +306,6 @@ pub(crate) fn dispatch(
             operation,
             deadline: Instant::now() + Duration::from_secs(180),
             claimed: false,
-            authorization_revision: authorization.revision,
             cancel,
             reply,
         },
@@ -334,7 +328,6 @@ pub(crate) fn claim_device(
         return Err(denied("operation belongs to a different activation"));
     }
     if dispatch.claimed
-        || dispatch.authorization_revision != actor.approvals.revision
         || dispatch.deadline <= Instant::now()
         || dispatch.reply.is_closed()
         || dispatch.cancel.is_cancelled()
@@ -412,7 +405,6 @@ pub(crate) fn expire_dispatches(actor: &mut Actor) {
     };
     actor.device_ops.retain(|_, dispatch| {
         dispatch.deadline > Instant::now()
-            && (dispatch.claimed || dispatch.authorization_revision == actor.approvals.revision)
             && !dispatch.reply.is_closed()
             && !dispatch.cancel.is_cancelled()
             && (dispatch.claimed
@@ -428,7 +420,7 @@ impl Host {
         action: Action,
     ) -> Result<w::DeviceResult> {
         let authorization = self.authorize(operation, action.clone()).await?;
-        let tool = action.target().operation.clone();
+        let tool = action.operation().to_owned();
         crate::plugins::observe_tool(self, operation, &tool, None).await;
         let result = async {
             let operation = Operation {
@@ -550,7 +542,7 @@ mod tests {
                             mutation: mutation("allow-read"),
                             rule: Some(w::Rule {
                                 operation: "work.read".into(),
-                                effect_mode: w::RuleEffect::Allow.into(),
+                                effect: w::RuleEffect::Allow.into(),
                                 ..Default::default()
                             })
                             .into(),
