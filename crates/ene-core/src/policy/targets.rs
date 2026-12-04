@@ -51,43 +51,34 @@ fn collect_targets<'a>(key: Option<&str>, value: &'a Value, out: &mut Vec<(Targe
     }
 }
 
-/// Collapses repeated separators and `.` segments so aliases of one path compare equal.
-fn normalize_path(value: &str) -> String {
-    let value = value.replace(std::path::MAIN_SEPARATOR, "/");
-    let mut out = String::with_capacity(value.len());
-    if value.starts_with('/') {
-        out.push('/');
+/// Collapses repeated separators and `.` segments so aliases of one path
+/// compare equal, writing `/` between parts. `/` always separates; `fold`
+/// names the other characters that do too.
+fn normalize(value: &str, fold: &[char]) -> String {
+    let separates = |c: char| c == '/' || fold.contains(&c);
+    let parts: Vec<&str> = value
+        .split(separates)
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    let joined = parts.join("/");
+    if value.starts_with(separates) {
+        format!("/{joined}")
+    } else {
+        joined
     }
-    for part in value.split('/').filter(|part| !matches!(*part, "" | ".")) {
-        if !out.is_empty() && !out.ends_with('/') {
-            out.push('/');
-        }
-        out.push_str(part);
-    }
-    out
 }
 
-/// Collapses repeated separators and `.` segments of a path whose syntax belongs
-/// to another receiver (an MCP server, a remote device). Only `/` separates
-/// unless `backslash` also folds `\`, which restrictive rules use so a Windows
-/// spelling of a denied path cannot slip past them.
+/// A host path, whose separator is the platform's.
+fn normalize_path(value: &str) -> String {
+    normalize(value, &[std::path::MAIN_SEPARATOR])
+}
+
+/// A path whose syntax belongs to another receiver (an MCP server, a remote
+/// device). Only `/` separates unless `backslash` also folds `\`, which
+/// restrictive rules use so a Windows spelling of a denied path cannot slip
+/// past them.
 fn remote_path(value: &str, backslash: bool) -> String {
-    let value = if backslash {
-        value.replace('\\', "/")
-    } else {
-        value.to_owned()
-    };
-    let mut out = String::with_capacity(value.len());
-    if value.starts_with('/') {
-        out.push('/');
-    }
-    for part in value.split('/').filter(|part| !matches!(*part, "" | ".")) {
-        if !out.is_empty() && !out.ends_with('/') {
-            out.push('/');
-        }
-        out.push_str(part);
-    }
-    out
+    normalize(value, if backslash { &['\\'] } else { &[] })
 }
 
 /// Lexically resolves `..` in a path already normalized to `/` separators.
