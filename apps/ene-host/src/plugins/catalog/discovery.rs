@@ -97,7 +97,8 @@ async fn select(
             continue;
         };
         let enabled = old.is_none_or(|old| old.enabled);
-        let Ok(plugin) = registration::inspect(host, &package, old, enabled).await else {
+        let shipped = package.root.starts_with(&roots.bundled);
+        let Ok(plugin) = registration::inspect(host, &package, old, enabled, shipped).await else {
             tracing::warn!(plugin_id = %package_id, "incompatible discovered plugin");
             continue;
         };

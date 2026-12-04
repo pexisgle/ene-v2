@@ -2,7 +2,7 @@
   "contract_version": 9,
   "id": "gemini",
   "name": "Google Gemini",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entrypoints": [
     {
       "id": "models",
@@ -21,6 +21,7 @@
         "destinations": [
           "https://generativelanguage.googleapis.com"
         ],
+        "custom_endpoint": true,
         "operations": {
           "llm": {
             "route": {

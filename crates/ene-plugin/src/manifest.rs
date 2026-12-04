@@ -133,6 +133,11 @@ pub struct ProviderConfiguration {
     pub headers: BTreeMap<String, String>,
     /// Destinations the provider may reach.
     pub destinations: Vec<String>,
+    /// Whether a connection may name its own HTTPS or loopback endpoint, such
+    /// as a self-hosted OpenAI-compatible server. The host still sends to
+    /// that one origin only, and the credential stays bound to it.
+    #[serde(default)]
+    pub custom_endpoint: bool,
     /// Which extensions this one provider serves. A provider that answers for
     /// several modalities (an OpenAI-compatible endpoint serving chat,
     /// embeddings and speech) names all of them. Empty means the entrypoint's

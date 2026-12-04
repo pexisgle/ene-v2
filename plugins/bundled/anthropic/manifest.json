@@ -2,7 +2,7 @@
   "contract_version": 9,
   "id": "anthropic",
   "name": "Anthropic",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entrypoints": [
     {
       "id": "models",
@@ -19,6 +19,7 @@
         "destinations": [
           "https://api.anthropic.com"
         ],
+        "custom_endpoint": true,
         "operations": {
           "llm": {
             "route": {

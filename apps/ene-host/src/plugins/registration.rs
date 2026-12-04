@@ -80,7 +80,7 @@ pub(crate) async fn put_plugin(host: Host, request: w::PluginChange) -> Result<w
         .as_ref()
         .filter(|_| updating)
         .map_or(supplied.enabled, |old| old.enabled);
-    let plugin = inspect(&host, &package, previous.as_ref(), enabled).await?;
+    let plugin = inspect(&host, &package, previous.as_ref(), enabled, false).await?;
     let user = package.root.starts_with(super::roots(&db)?.user);
     publish(
         &host,
@@ -105,6 +105,7 @@ pub(super) async fn inspect(
     package: &Package,
     old: Option<&w::Plugin>,
     enabled: bool,
+    shipped: bool,
 ) -> Result<w::Plugin> {
     if package
         .manifest
@@ -146,7 +147,10 @@ pub(super) async fn inspect(
         .to_str()
         .ok_or_else(|| invalid("invalid installation path"))?
         .to_owned();
-    if let Some(old) = old
+    // A package shipped beside the host is as trusted as the host itself, so
+    // only an imported package needs fresh consent for new reach.
+    if !shipped
+        && let Some(old) = old
         && old.package_digest != plugin.package_digest
         && (plugin
             .capabilities

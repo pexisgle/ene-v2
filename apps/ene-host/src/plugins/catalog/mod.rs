@@ -216,11 +216,12 @@ pub(crate) async fn resolve(
         .cloned()
         .unwrap_or_default();
     let mut endpoint = check_endpoint(&connection.endpoint)?;
-    if !provider
-        .destinations
-        .iter()
-        .filter_map(|dest| check_endpoint(dest).ok())
-        .any(|dest| dest.origin() == endpoint.origin())
+    if !provider.custom_endpoint
+        && !provider
+            .destinations
+            .iter()
+            .filter_map(|dest| check_endpoint(dest).ok())
+            .any(|dest| dest.origin() == endpoint.origin())
     {
         return Err(denied(
             "connection endpoint is outside the plugin's declared destinations",

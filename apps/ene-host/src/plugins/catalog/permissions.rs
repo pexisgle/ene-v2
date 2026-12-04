@@ -3,6 +3,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 /// Changes when a package can use a connection's secret for a different authority or modality.
+/// `custom_endpoint` is left out: the credential is already bound to the
+/// connection's own endpoint, and moving that endpoint drops it.
 pub(crate) fn auth_identity(provider: &ProviderConfiguration) -> Result<String> {
     let routes: BTreeMap<_, _> = provider
         .extensions
@@ -123,6 +125,9 @@ pub(in crate::plugins) fn metadata(package: &Package, enabled: bool) -> Result<w
             &provider.auth
         {
             plugin.destinations.push(token_endpoint.clone());
+        }
+        if provider.custom_endpoint {
+            plugin.capabilities.push("custom endpoint".into());
         }
         plugin
             .provider_auth_identities
