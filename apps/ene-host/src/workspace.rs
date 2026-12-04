@@ -208,10 +208,10 @@ impl Workspace {
             if let Some(argv) = argv {
                 let (program, args) = argv.split_first().context("workspace task is empty")?;
                 let task = crate::process::run_task(program, args, self.files.path());
-                return cancel
-                    .run_until_cancelled(tokio::time::timeout(Duration::from_secs(60), task))
-                    .await
-                    .ok_or_else(|| denied("work stopped"))??;
+                return tokio::select! {
+                    () = cancel.cancelled() => Err(denied("work stopped")),
+                    result = tokio::time::timeout(Duration::from_secs(60), task) => result?,
+                };
             }
             let cancel = cancel.clone();
             blocking(&self.files, move |files| {

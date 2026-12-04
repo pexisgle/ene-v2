@@ -158,11 +158,11 @@ pub(crate) async fn try_run(
         }
         Ok(report)
     };
-    let result = operation
-        .cancel
-        .run_until_cancelled(run)
-        .await
-        .ok_or_else(|| denied("harness cancelled"))??;
+    let result = tokio::select! {
+        biased;
+        () = operation.cancel.cancelled() => return Err(denied("harness cancelled")),
+        result = run => result?,
+    };
     Ok(Some(result))
 }
 

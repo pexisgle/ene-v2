@@ -117,11 +117,11 @@ pub(crate) async fn invoke(
         } else {
             None
         };
-        operation
-            .cancel
-            .run_until_cancelled(wait_for_slot(adapter, &endpoint))
-            .await
-            .ok_or_else(|| denied("work stopped"))?;
+        tokio::select! {
+            biased;
+            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
+            () = wait_for_slot(adapter, &endpoint) => {}
+        }
         let admitted = connection.clone();
         let scope = operation.clone();
         host.call(move |actor| {
@@ -142,11 +142,11 @@ pub(crate) async fn invoke(
             limit,
             key.as_deref(),
         );
-        let bytes = operation
-            .cancel
-            .run_until_cancelled(fetched)
-            .await
-            .ok_or_else(|| denied("work stopped"))??;
+        let bytes = tokio::select! {
+            biased;
+            () = operation.cancel.cancelled() => return Err(denied("work stopped")),
+            result = fetched => result?,
+        };
         let body: Value = serde_json::from_slice(&bytes)?;
         Ok::<String, anyhow::Error>(parse_hits(adapter, &connection.name, &body, limit).to_string())
     }
@@ -175,21 +175,17 @@ pub(crate) async fn probe(
     } else {
         None
     };
-    cancel
-        .run_until_cancelled(wait_for_slot(adapter, &endpoint))
-        .await
-        .ok_or_else(|| denied("probe cancelled"))?;
-    let bytes = cancel
-        .run_until_cancelled(fetch(
-            &models.http,
-            adapter,
-            endpoint,
-            "ene",
-            1,
-            key.as_deref(),
-        ))
-        .await
-        .ok_or_else(|| denied("probe cancelled"))??;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(denied("probe cancelled")),
+        () = wait_for_slot(adapter, &endpoint) => {}
+    }
+    let fetched = fetch(&models.http, adapter, endpoint, "ene", 1, key.as_deref());
+    let bytes = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(denied("probe cancelled")),
+        result = fetched => result?,
+    };
     let _: Value = serde_json::from_slice(&bytes)?;
     Ok(())
 }

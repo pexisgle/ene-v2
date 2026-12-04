@@ -76,11 +76,10 @@ pub(crate) async fn transcribe(
             .transcription(&model.selection.model)
             .erase()
     };
-    let reply = cancel
-        .run_until_cancelled(transcript.call(request))
-        .await
-        .ok_or_else(|| crate::error::denied("transcription cancelled"))?
-        .map_err(crate::model::provider_error)?;
+    let reply = tokio::select! {
+        () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
+        result = transcript.call(request) => result.map_err(crate::model::provider_error)?,
+    };
     Ok(reply.text)
 }
 
@@ -116,10 +115,10 @@ async fn raw_stt(
         );
         crate::model::read_stream(response, MAX_TEXT_BYTES).await
     };
-    let body = cancel
-        .run_until_cancelled(tokio::time::timeout(Duration::from_secs(60), read))
-        .await
-        .ok_or_else(|| crate::error::denied("transcription cancelled"))???;
+    let body = tokio::select! {
+        () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
+        result = tokio::time::timeout(Duration::from_secs(60), read) => result??,
+    };
     let text = std::str::from_utf8(&body).context("the transcript is not UTF-8")?;
     Ok(text.trim().to_owned())
 }

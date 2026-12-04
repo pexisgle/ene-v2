@@ -80,10 +80,11 @@ impl Host {
             })
             .await
         };
-        cancel
-            .run_until_cancelled(search)
-            .await
-            .unwrap_or_else(|| Err(denied("memory search cancelled")))
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(denied("memory search cancelled")),
+            result = search => result,
+        }
     }
 }
 
