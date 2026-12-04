@@ -1,6 +1,7 @@
 //! Discovery and resolution of installed provider packages.
 mod auth;
-pub(crate) use auth::{validate_auth, validate_exchange};
+pub(crate) use auth::access_token_pointer;
+use auth::validate_auth;
 mod discovery;
 pub(crate) use discovery::ensure_bundled;
 mod permissions;

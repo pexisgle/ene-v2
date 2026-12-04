@@ -27,10 +27,10 @@ impl Exchange {
         pointer: Option<&str>,
         secret: &str,
     ) -> Result<Self> {
-        let endpoint =
-            crate::plugins::catalog::validate_exchange(endpoint, field, parameters, pointer)?;
+        // Registration validated the exchange configuration.
+        let endpoint = Url::parse(endpoint)?;
         ensure!(!secret.is_empty(), "missing token grant credential");
-        let pointer = pointer.unwrap_or("/access_token");
+        let pointer = crate::plugins::catalog::access_token_pointer(pointer);
         let form = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(parameters)
             .append_pair(field, secret)

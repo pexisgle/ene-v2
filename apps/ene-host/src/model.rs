@@ -77,7 +77,7 @@ pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
     pub(crate) catalog: catalog::ModelCatalog,
     voicevox: crate::voice::voicevox::Engine,
-    db: sqlx::SqlitePool,
+    pub(crate) db: sqlx::SqlitePool,
     state: std::path::PathBuf,
     pub mcp: crate::mcp::Pool,
 }
@@ -277,7 +277,6 @@ impl Models {
         let endpoint = resolved.endpoint.trim_end_matches('/').to_owned();
         let authorized = package_endpoint(&route, &endpoint, &connection)?;
         let plugin = Box::pin(PluginProvider::bind(
-            self.db.clone(),
             self,
             connection.clone(),
             resolved,

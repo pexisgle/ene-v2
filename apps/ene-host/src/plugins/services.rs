@@ -117,8 +117,7 @@ impl Services for PluginServices {
                 ServiceRequest::HttpOpen { .. }
                 | ServiceRequest::HttpWait { .. }
                 | ServiceRequest::HttpRead { .. }
-                | ServiceRequest::HttpClose { .. }
-                | ServiceRequest::AudioRead { .. } => Err(Failure::new("undeclared_service")),
+                | ServiceRequest::HttpClose { .. } => Err(Failure::new("undeclared_service")),
                 // A host tool is published only with an approval bound to its
                 // exact receiver, normalized arguments and device, and a
                 // plugin request carries none of them. The `uses: ["tools"]`
@@ -249,10 +248,6 @@ mod tests {
         let refused = [
             (
                 ServiceRequest::HttpClose { handle: "h".into() },
-                "undeclared_service",
-            ),
-            (
-                ServiceRequest::AudioRead { handle: "h".into() },
                 "undeclared_service",
             ),
             (

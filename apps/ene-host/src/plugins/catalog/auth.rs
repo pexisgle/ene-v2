@@ -1,5 +1,7 @@
 //! Validate declared credential destinations and headers before a package receives a grant.
-use crate::{error::invalid, model::check_endpoint, plugins::provider::is_host_owned};
+use crate::{
+    error::invalid, model::check_endpoint, plugins::runtime::service::http::is_host_owned,
+};
 use anyhow::Result;
 use ene_plugin::{
     MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_FIELDS, ProviderConfiguration, provider::AuthProfile,
@@ -63,7 +65,7 @@ fn header(name: &str) -> Result<HeaderName> {
 }
 
 fn protected(name: &HeaderName) -> bool {
-    is_host_owned(name.as_str())
+    is_host_owned(name)
         || matches!(
             name.as_str(),
             "connection"
@@ -83,12 +85,17 @@ fn form_field(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub(crate) fn validate_exchange(
+/// The JSON pointer that selects the access token from a token response.
+pub(crate) fn access_token_pointer(pointer: Option<&str>) -> &str {
+    pointer.unwrap_or("/access_token")
+}
+
+fn validate_exchange(
     endpoint: &str,
     field: &str,
     parameters: &BTreeMap<String, String>,
     pointer: Option<&str>,
-) -> Result<url::Url> {
+) -> Result<()> {
     if endpoint.len() > 4096
         || !form_field(field)
         || parameters.contains_key(field)
@@ -104,7 +111,7 @@ pub(crate) fn validate_exchange(
     {
         return Err(invalid("invalid token exchange configuration"));
     }
-    let pointer = pointer.unwrap_or("/access_token");
+    let pointer = access_token_pointer(pointer);
     let mut bytes = pointer.bytes();
     if !pointer.starts_with('/') || pointer.len() > 512 || pointer.chars().any(char::is_control) {
         return Err(invalid("invalid access token selector"));
@@ -114,5 +121,6 @@ pub(crate) fn validate_exchange(
             return Err(invalid("invalid access token selector"));
         }
     }
-    check_endpoint(endpoint)
+    check_endpoint(endpoint)?;
+    Ok(())
 }

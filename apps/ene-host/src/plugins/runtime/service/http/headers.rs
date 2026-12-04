@@ -3,11 +3,18 @@ use ene_plugin::{Failure, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_FIELDS};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::BTreeMap;
 
-fn is_host_owned(name: &HeaderName) -> bool {
+/// Whether the host owns `name`. A parsed name is already lowercase.
+pub(crate) fn is_host_owned(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "authorization" | "proxy-authorization" | "cookie" | "host" | "content-length"
     )
+}
+
+/// Whether a reply header must not reach the plugin or the caller: the host's
+/// own credential and transport details.
+pub(crate) fn is_protected_reply(name: &HeaderName) -> bool {
+    is_host_owned(name) || matches!(name.as_str(), "set-cookie" | "transfer-encoding")
 }
 
 pub(super) fn request_headers(input: &BTreeMap<String, String>) -> Result<HeaderMap, Failure> {
@@ -33,12 +40,7 @@ pub(super) fn copy_headers(
     let mut copied = BTreeMap::new();
     let mut total = 0usize;
     for (name, value) in headers {
-        // The host's own credential and transport details stay out of the
-        // plugin's view.
-        if private.contains(name)
-            || is_host_owned(name)
-            || matches!(name.as_str(), "set-cookie" | "transfer-encoding")
-        {
+        if private.contains(name) || is_protected_reply(name) {
             continue;
         }
         let Ok(value) = value.to_str() else {

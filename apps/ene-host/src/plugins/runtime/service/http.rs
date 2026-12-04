@@ -17,6 +17,7 @@ use bytes::Bytes;
 use ene_plugin::{Failure, HttpChunk, HttpRequest};
 use futures_util::StreamExt as _;
 use headers::{copy_headers, request_headers};
+pub(crate) use headers::{is_host_owned, is_protected_reply};
 use http_body_util::{BodyDataStream, BodyExt, Limited};
 use parking_lot::Mutex;
 use reqwest::header::HeaderMap;
@@ -56,40 +57,19 @@ fn client() -> Result<reqwest::Client, reqwest::Error> {
     Ok(CLIENT.get_or_init(|| built).clone())
 }
 
-/// What the host lets one provider do over HTTP.
+/// What the host lets the provider a plugin was loaded for do over HTTP.
 ///
-/// The host implements this; a plugin cannot. `provider` is the provider the
-/// plugin was loaded for, so a plugin serving one provider cannot borrow
-/// another's destinations or credential.
+/// The host implements this; a plugin cannot.
 pub trait HttpGrants: Send + Sync {
-    /// Whether `provider` may send to `url`. The host compares origins against
-    /// the destinations its manifest declared.
-    fn allows(&self, provider: &str, url: &Url) -> bool;
-    /// The headers `provider` sends with. The host attaches its credential
+    /// Whether the provider may send to `url`. The host compares origins
+    /// against the destinations its manifest declared.
+    fn allows(&self, url: &Url) -> bool;
+    /// The headers the provider sends with. The host attaches its credential
     /// here, so the value never reaches the plugin.
-    fn authorize(&self, _provider: &str, _headers: &mut HeaderMap) -> Result<(), Failure> {
-        Err(Failure::new("http_denied"))
-    }
-
-    fn authorize_async<'a>(
+    fn authorize<'a>(
         &'a self,
-        provider: &'a str,
         headers: &'a mut HeaderMap,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(std::future::ready(self.authorize(provider, headers)))
-    }
-}
-
-/// Refuses every exchange. The default for a host that has not opted in.
-#[derive(Debug)]
-pub struct DenyHttp;
-impl HttpGrants for DenyHttp {
-    fn allows(&self, _: &str, _: &Url) -> bool {
-        false
-    }
-    fn authorize(&self, _: &str, _: &mut HeaderMap) -> Result<(), Failure> {
-        Err(Failure::new("http_denied"))
-    }
+    ) -> futures_util::future::BoxFuture<'a, Result<(), Failure>>;
 }
 
 /// One reply. Buffered replies hold all their bytes; streamed replies retain
@@ -132,26 +112,11 @@ impl std::fmt::Debug for HttpBroker {
 }
 
 impl HttpBroker {
-    /// A broker that authorizes through `grants`. Redirects stay off so a
-    /// checked destination cannot bounce the request elsewhere.
-    pub fn new(grants: Arc<dyn HttpGrants>) -> Result<Self, reqwest::Error> {
-        Self::with_deadline(grants, HTTP_TIMEOUT)
-    }
-
-    /// [`Self::new`] with a whole-exchange budget of `deadline`. A streamed
-    /// generation may legitimately outlast the short transport budget, while
-    /// every exchange still has a bound.
-    pub fn with_deadline(
+    /// A broker that authorizes through `grants` and whose exchanges end when
+    /// `lifetime`, its admission, is revoked. Redirects stay off so a checked
+    /// destination cannot bounce the request elsewhere.
+    pub fn new(
         grants: Arc<dyn HttpGrants>,
-        deadline: Duration,
-    ) -> Result<Self, reqwest::Error> {
-        Self::with_lifetime(grants, Some(deadline), CancellationToken::new())
-    }
-
-    /// Creates a broker whose exchanges end when its admission is revoked.
-    pub fn with_lifetime(
-        grants: Arc<dyn HttpGrants>,
-        deadline: Option<Duration>,
         lifetime: CancellationToken,
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
@@ -160,20 +125,15 @@ impl HttpBroker {
             open: Mutex::new(HashMap::new()),
             next: Arc::new(AtomicU64::new(1)),
             lifetime,
-            deadline: deadline.unwrap_or(HTTP_TIMEOUT),
+            deadline: HTTP_TIMEOUT,
         })
     }
 
-    /// Shares the client and grants, with replies private to this invocation.
-    pub fn for_invocation(&self) -> Self {
-        Self {
-            grants: Arc::clone(&self.grants),
-            client: self.client.clone(),
-            open: Mutex::default(),
-            next: Arc::clone(&self.next),
-            lifetime: self.lifetime.child_token(),
-            deadline: self.deadline,
-        }
+    /// Sets the whole-exchange budget.
+    #[cfg(test)]
+    fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Rejects work and drops retained replies after the admission ends.
@@ -202,24 +162,24 @@ impl HttpBroker {
     /// the exchange deadline before returning; a streaming request returns as
     /// soon as the headers arrive and hands out chunks as the network delivers
     /// them, under the same deadline and body cap.
-    pub async fn open(&self, provider: &str, request: HttpRequest) -> Result<HttpChunk, Failure> {
-        self.while_live(self.open_reply(provider, request)).await
+    pub async fn open(&self, request: HttpRequest) -> Result<HttpChunk, Failure> {
+        self.while_live(self.open_reply(request)).await
     }
 
-    async fn open_reply(&self, provider: &str, request: HttpRequest) -> Result<HttpChunk, Failure> {
+    async fn open_reply(&self, request: HttpRequest) -> Result<HttpChunk, Failure> {
         // Refuse before the network work when the broker is already holding as
         // many replies as one invocation may keep open.
         if self.open.lock().len() >= MAX_OPEN_REPLIES {
             return Err(Failure::new("too_many_handles"));
         }
         let url = Url::parse(&request.url).map_err(|_| Failure::new("invalid_url"))?;
-        if !self.grants.allows(provider, &url) {
+        if !self.grants.allows(&url) {
             return Err(Failure::new("destination_denied"));
         }
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| Failure::new("invalid_method"))?;
         let mut headers = request_headers(&request.headers)?;
-        self.grants.authorize_async(provider, &mut headers).await?;
+        self.grants.authorize(&mut headers).await?;
         let private_headers: Vec<_> = headers
             .iter()
             .filter(|(_, value)| value.is_sensitive())
@@ -425,15 +385,18 @@ mod tests {
     /// Grants that allow one origin and attach one bearer.
     struct Allow(String);
     impl HttpGrants for Allow {
-        fn allows(&self, _: &str, url: &Url) -> bool {
+        fn allows(&self, url: &Url) -> bool {
             url.origin().ascii_serialization() == self.0
         }
-        fn authorize(&self, _: &str, headers: &mut HeaderMap) -> Result<(), Failure> {
+        fn authorize<'a>(
+            &'a self,
+            headers: &'a mut HeaderMap,
+        ) -> futures_util::future::BoxFuture<'a, Result<(), Failure>> {
             headers.insert(
                 reqwest::header::AUTHORIZATION,
                 HeaderValue::from_static("Bearer host-secret"),
             );
-            Ok(())
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 
@@ -485,9 +448,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_destination_the_grant_refuses_never_reaches_the_network() {
-        let broker = HttpBroker::new(Arc::new(Allow("http://allowed.test".into()))).unwrap();
+        let broker = HttpBroker::new(
+            Arc::new(Allow("http://allowed.test".into())),
+            CancellationToken::new(),
+        )
+        .unwrap();
         let error = broker
-            .open("provider", request("http://denied.test/x".into()))
+            .open(request("http://denied.test/x".into()))
             .await
             .unwrap_err();
         assert_eq!(error.code, "destination_denied");
@@ -517,9 +484,13 @@ mod tests {
             }
             String::from_utf8_lossy(&head).into_owned()
         });
-        let broker = HttpBroker::new(Arc::new(Allow(format!("http://{address}")))).unwrap();
+        let broker = HttpBroker::new(
+            Arc::new(Allow(format!("http://{address}"))),
+            CancellationToken::new(),
+        )
+        .unwrap();
         broker
-            .open("provider", request(format!("http://{address}/x")))
+            .open(request(format!("http://{address}/x")))
             .await
             .unwrap();
         let head = seen.await.unwrap();
@@ -532,12 +503,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_plugin_cannot_set_a_header_the_host_owns() {
-        let broker = HttpBroker::new(Arc::new(Allow("http://allowed.test".into()))).unwrap();
+        let broker = HttpBroker::new(
+            Arc::new(Allow("http://allowed.test".into())),
+            CancellationToken::new(),
+        )
+        .unwrap();
         let mut headers = BTreeMap::new();
         headers.insert("AuThOrIzAtIoN".into(), "Bearer plugin-chosen".into());
         let mut call = request("http://allowed.test/x".into());
         call.headers = headers;
-        let error = broker.open("provider", call).await.unwrap_err();
+        let error = broker.open(call).await.unwrap_err();
         assert_eq!(error.code, "reserved_header");
     }
 
@@ -545,11 +520,12 @@ mod tests {
     async fn a_reply_is_read_back_in_bounded_chunks() {
         static BODY: [u8; 3 * MAX_HTTP_CHUNK + 17] = [b'x'; 3 * MAX_HTTP_CHUNK + 17];
         let (url, server) = serve(&BODY).await;
-        let broker = HttpBroker::new(Arc::new(Allow(url.clone()))).unwrap();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(url.clone())), CancellationToken::new()).unwrap();
         for stream in [false, true] {
             let mut call = request(format!("{url}/x"));
             call.stream = stream;
-            let first = broker.open("provider", call).await.unwrap();
+            let first = broker.open(call).await.unwrap();
             assert!(!first.done && first.data_base64.is_empty());
             assert_eq!(first.headers.contains_key("content-type"), stream);
             let mut read = Vec::new();
@@ -580,11 +556,9 @@ mod tests {
     async fn a_reply_larger_than_the_cap_is_refused() {
         let big: &'static [u8] = Box::leak(vec![b'x'; MAX_HTTP_BODY + 1].into_boxed_slice());
         let (url, server) = serve(big).await;
-        let broker = HttpBroker::new(Arc::new(Allow(url.clone()))).unwrap();
-        let error = broker
-            .open("provider", request(format!("{url}/x")))
-            .await
-            .unwrap_err();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(url.clone())), CancellationToken::new()).unwrap();
+        let error = broker.open(request(format!("{url}/x"))).await.unwrap_err();
         assert_eq!(error.code, "http_body_too_large");
         server.abort();
     }
@@ -592,11 +566,9 @@ mod tests {
     #[tokio::test]
     async fn closing_a_handle_drops_it_without_reading_the_rest() {
         let (url, server) = serve(b"unread").await;
-        let broker = HttpBroker::new(Arc::new(Allow(url.clone()))).unwrap();
-        let opened = broker
-            .open("provider", request(format!("{url}/x")))
-            .await
-            .unwrap();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(url.clone())), CancellationToken::new()).unwrap();
+        let opened = broker.open(request(format!("{url}/x"))).await.unwrap();
         broker.close(&opened.handle).unwrap();
         assert_eq!(
             broker.read(&opened.handle).await.unwrap_err().code,
@@ -608,16 +580,14 @@ mod tests {
     #[tokio::test]
     async fn the_open_handle_cap_bounds_what_one_invocation_holds() {
         let (url, server) = serve(b"held").await;
-        let broker = HttpBroker::new(Arc::new(Allow(url.clone()))).unwrap();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(url.clone())), CancellationToken::new()).unwrap();
         for _ in 0..MAX_OPEN_REPLIES {
-            broker
-                .open("provider", request(format!("{url}/x")))
-                .await
-                .unwrap();
+            broker.open(request(format!("{url}/x"))).await.unwrap();
         }
         assert_eq!(
             broker
-                .open("provider", request(format!("{url}/x")))
+                .open(request(format!("{url}/x")))
                 .await
                 .unwrap_err()
                 .code,
@@ -650,12 +620,12 @@ mod tests {
     #[tokio::test]
     async fn a_stream_deadline_closes_the_peer_without_a_reader() {
         let (origin, peer) = held_reply().await;
-        let broker =
-            HttpBroker::with_deadline(Arc::new(Allow(origin.clone())), Duration::from_millis(300))
-                .unwrap();
+        let broker = HttpBroker::new(Arc::new(Allow(origin.clone())), CancellationToken::new())
+            .unwrap()
+            .with_deadline(Duration::from_millis(300));
         let mut call = request(origin);
         call.stream = true;
-        let reply = broker.open("provider", call).await.unwrap();
+        let reply = broker.open(call).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), peer)
             .await
             .unwrap()
@@ -671,10 +641,11 @@ mod tests {
     async fn closing_or_abandoning_a_read_retires_the_reply() {
         for close in [true, false] {
             let (origin, peer) = held_reply().await;
-            let broker = HttpBroker::new(Arc::new(Allow(origin.clone()))).unwrap();
+            let broker =
+                HttpBroker::new(Arc::new(Allow(origin.clone())), CancellationToken::new()).unwrap();
             let mut call = request(origin);
             call.stream = true;
-            let reply = broker.open("provider", call).await.unwrap();
+            let reply = broker.open(call).await.unwrap();
             let mut read = Box::pin(broker.read(&reply.handle));
             assert!(futures_util::poll!(&mut read).is_pending());
             if close {
@@ -711,8 +682,9 @@ mod tests {
             assert_ne!(socket.read(&mut request).await.unwrap(), 0);
             socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{target}/secret\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
         });
-        let broker = HttpBroker::new(Arc::new(Allow(origin.clone()))).unwrap();
-        let opened = broker.open("provider", request(origin)).await.unwrap();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(origin.clone())), CancellationToken::new()).unwrap();
+        let opened = broker.open(request(origin)).await.unwrap();
         assert_eq!(opened.status, 302);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), forbidden.accept())
@@ -742,10 +714,11 @@ mod tests {
     #[tokio::test]
     async fn prompt_headers_do_not_leave_body_reads_unbounded() {
         let (origin, server) = stalled_response().await;
-        let broker = HttpBroker::new(Arc::new(Allow(origin.clone()))).unwrap();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(origin.clone())), CancellationToken::new()).unwrap();
         let result = tokio::time::timeout(
             HTTP_TIMEOUT + std::time::Duration::from_secs(2),
-            broker.open("provider", request(origin)),
+            broker.open(request(origin)),
         )
         .await;
         server.abort();
@@ -757,12 +730,10 @@ mod tests {
     async fn revocation_ends_a_stream_waiting_for_the_upstream() {
         let (origin, server) = stalled_response().await;
         let lifetime = CancellationToken::new();
-        let broker =
-            HttpBroker::with_lifetime(Arc::new(Allow(origin.clone())), None, lifetime.clone())
-                .unwrap();
+        let broker = HttpBroker::new(Arc::new(Allow(origin.clone())), lifetime.clone()).unwrap();
         let mut request = request(origin);
         request.stream = true;
-        let reply = broker.open("provider", request).await.unwrap();
+        let reply = broker.open(request).await.unwrap();
         let read = broker.read(&reply.handle);
         tokio::pin!(read);
         assert!(futures_util::poll!(&mut read).is_pending());
@@ -777,15 +748,12 @@ mod tests {
     #[tokio::test]
     async fn a_caller_can_set_the_exchange_budget() {
         let (origin, server) = stalled_response().await;
-        let broker =
-            HttpBroker::with_deadline(Arc::new(Allow(origin.clone())), Duration::from_millis(100))
-                .unwrap();
+        let broker = HttpBroker::new(Arc::new(Allow(origin.clone())), CancellationToken::new())
+            .unwrap()
+            .with_deadline(Duration::from_millis(100));
         let started = Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            broker.open("provider", request(origin)),
-        )
-        .await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), broker.open(request(origin))).await;
         server.abort();
         assert_eq!(result.unwrap().unwrap_err().code, "http_timeout");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -811,18 +779,15 @@ mod tests {
                 }
             }
         });
-        let broker = HttpBroker::new(Arc::new(Allow(origin.clone()))).unwrap();
+        let broker =
+            HttpBroker::new(Arc::new(Allow(origin.clone())), CancellationToken::new()).unwrap();
         assert_eq!(
-            broker
-                .open("provider", request(origin.clone()))
-                .await
-                .unwrap_err()
-                .code,
+            broker.open(request(origin.clone())).await.unwrap_err().code,
             "http_body_too_large"
         );
         let mut call = request(origin);
         call.stream = true;
-        let opened = broker.open("provider", call).await.unwrap();
+        let opened = broker.open(call).await.unwrap();
         loop {
             match broker.read(&opened.handle).await {
                 Ok(chunk) => assert!(!chunk.done),
@@ -860,15 +825,5 @@ mod tests {
             copy_headers(&headers, &[custom]),
             BTreeMap::from([("content-type".into(), "application/json".into())])
         );
-    }
-
-    #[tokio::test]
-    async fn the_denying_broker_refuses_every_exchange() {
-        let broker = HttpBroker::new(Arc::new(DenyHttp)).unwrap();
-        let error = broker
-            .open("provider", request("http://127.0.0.1:1/x".into()))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "destination_denied");
     }
 }

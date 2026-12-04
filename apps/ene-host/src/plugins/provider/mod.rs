@@ -12,7 +12,10 @@ use crate::{
     plugins::runtime::{
         Package,
         instance::{Instance, Services},
-        service::{HttpBroker, HttpGrants},
+        service::{
+            HttpBroker, HttpGrants,
+            http::{is_host_owned, is_protected_reply},
+        },
     },
     store,
 };
@@ -77,7 +80,6 @@ impl PluginProvider {
     }
 
     pub(crate) async fn bind(
-        db: SqlitePool,
         models: &Models,
         connection: Connection,
         resolved: crate::plugins::catalog::ResolvedProvider,
@@ -90,18 +92,18 @@ impl PluginProvider {
             extension,
             ..
         } = resolved;
-        crate::plugins::catalog::validate_auth(&provider)?;
+        // Registration validated this package digest's auth profile and
+        // headers, so only the connection's own endpoint is checked here.
         if let Err(reason) = routing::validate(&provider.routing, &endpoint) {
             return Err(denied(reason));
         }
         let credential = models.credential(&connection).await?;
         let mut headers = HeaderMap::new();
         for (name, value) in &provider.headers {
-            let name = HeaderName::from_bytes(name.as_bytes())?;
-            if is_host_owned(name.as_str()) {
-                return Err(invalid("plugin contains a protected HTTP header"));
-            }
-            headers.insert(name, HeaderValue::from_str(value)?);
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes())?,
+                HeaderValue::from_str(value)?,
+            );
         }
         let mut exchange = None;
         match (&provider.auth, credential) {
@@ -136,9 +138,6 @@ impl PluginProvider {
             (AuthProfile::TokenExchange { .. }, None) => {
                 return Err(invalid("token exchange requires a credential"));
             }
-            (AuthProfile::Query { .. }, _) => {
-                return Err(invalid("query credentials are unsupported"));
-            }
             _ => {}
         }
         let mut options = provider.options.as_object().cloned().unwrap_or_default();
@@ -151,12 +150,11 @@ impl PluginProvider {
         let grant = Arc::new(Grant {
             endpoint,
             headers,
-            provider: provider.id.clone(),
             exchange,
         });
         Ok(Self {
             llm: Arc::default(),
-            db,
+            db: models.db.clone(),
             package,
             plugin,
             connection,
@@ -172,17 +170,10 @@ impl PluginProvider {
         operation: Operation,
         cancel: &CancellationToken,
     ) -> Result<(Value, Vec<Event>, Arc<ProviderServices>)> {
-        let (sender, mut receiver) = mpsc::channel(32);
-        let result = self.invoke_events(operation, cancel, sender);
-        let collect = async {
-            let mut events = Vec::new();
-            while let Some(event) = receiver.recv().await {
-                events.push(event);
-            }
-            events
-        };
-        let (result, events) = tokio::join!(result, collect);
-        let (reply, services) = result?;
+        let (mut instance, services) = self.load(cancel).await?;
+        let (reply, events) = instance
+            .invoke_collect(operation, services.clone(), cancel)
+            .await?;
         Ok((reply, events, services))
     }
 
@@ -192,7 +183,16 @@ impl PluginProvider {
         cancel: &CancellationToken,
         sender: mpsc::Sender<Event>,
     ) -> Result<(Value, Arc<ProviderServices>)> {
-        let mut instance = Instance::load(
+        let (mut instance, services) = self.load(cancel).await?;
+        let reply = instance
+            .invoke(operation, services.clone(), sender, cancel)
+            .await?;
+        Ok((reply, services))
+    }
+
+    /// Loads the entrypoint with services whose exchanges end with `cancel`.
+    async fn load(&self, cancel: &CancellationToken) -> Result<(Instance, Arc<ProviderServices>)> {
+        let instance = Instance::load(
             self.package.clone(),
             self.connection.entrypoint.clone(),
             cancel,
@@ -200,12 +200,9 @@ impl PluginProvider {
         .await?;
         let services = Arc::new(ProviderServices {
             provider: self.clone(),
-            broker: HttpBroker::with_lifetime(Arc::new(self.clone()), None, cancel.child_token())?,
+            broker: HttpBroker::new(Arc::new(self.clone()), cancel.child_token())?,
         });
-        let reply = instance
-            .invoke(operation, services.clone(), sender, cancel)
-            .await?;
-        Ok((reply, services))
+        Ok((instance, services))
     }
 
     pub(crate) async fn voices(&self) -> Result<Vec<String>> {
@@ -278,9 +275,7 @@ impl PluginProvider {
         let headers = parts
             .headers
             .iter()
-            .filter(|(key, _)| {
-                !is_host_owned(key.as_str()) && !self.grant.headers.contains_key(*key)
-            })
+            .filter(|(key, _)| !is_host_owned(key) && !self.grant.headers.contains_key(*key))
             .filter_map(|(key, value)| Some((key.as_str().into(), value.to_str().ok()?.into())))
             .collect::<BTreeMap<_, _>>();
         // The upstream restriction is written after the plugin built the body,
@@ -355,10 +350,18 @@ struct Grant {
     endpoint: Url,
     headers: HeaderMap,
     exchange: Option<token::Exchange>,
-    provider: String,
 }
 
 impl Grant {
+    fn allows(&self, url: &Url) -> bool {
+        ene_core::net::safe_http_url(url)
+            && url.origin() == self.endpoint.origin()
+            && url
+                .path()
+                .strip_prefix(self.endpoint.path().trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
     async fn apply(&self, headers: &mut HeaderMap) -> Result<(), Failure> {
         headers.extend(self.headers.clone());
         if let Some(exchange) = &self.exchange {
@@ -372,44 +375,18 @@ impl Grant {
     }
 }
 
-impl HttpGrants for Grant {
-    fn allows(&self, provider: &str, url: &Url) -> bool {
-        provider == self.provider
-            && ene_core::net::safe_http_url(url)
-            && url.origin() == self.endpoint.origin()
-            && url
-                .path()
-                .strip_prefix(self.endpoint.path().trim_end_matches('/'))
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    }
-
-    fn authorize_async<'a>(
-        &'a self,
-        provider: &'a str,
-        headers: &'a mut HeaderMap,
-    ) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async move {
-            if provider != self.provider {
-                return Err(Failure::new("wrong_provider"));
-            }
-            self.apply(headers).await
-        })
-    }
-}
-
 impl HttpGrants for PluginProvider {
-    fn allows(&self, provider: &str, url: &Url) -> bool {
-        self.grant.allows(provider, url)
+    fn allows(&self, url: &Url) -> bool {
+        self.grant.allows(url)
     }
 
-    fn authorize_async<'a>(
-        &'a self,
-        provider: &'a str,
-        headers: &'a mut HeaderMap,
-    ) -> BoxFuture<'a, Result<(), Failure>> {
+    /// Runs the once-per-request current-state check before attaching the
+    /// credential, so a request opened after the connection or package
+    /// changed never carries a stale grant.
+    fn authorize<'a>(&'a self, headers: &'a mut HeaderMap) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             self.check_current().await?;
-            self.grant.authorize_async(provider, headers).await
+            self.grant.apply(headers).await
         })
     }
 }
@@ -433,24 +410,18 @@ impl Services for ProviderServices {
 
     fn handle(&self, request: ServiceRequest) -> BoxFuture<'_, Result<Value, Failure>> {
         Box::pin(async move {
-            self.check().await?;
             let chunk = match request {
                 ServiceRequest::Configuration => return Ok(self.provider.options.clone()),
                 ServiceRequest::HttpWait { millis } => {
                     tokio::time::sleep(std::time::Duration::from_millis(u64::from(millis))).await;
                     return Ok(Value::Null);
                 }
+                // Authorizing the open runs the current-state check; reads of an
+                // open reply need none.
                 ServiceRequest::HttpOpen { request } => {
-                    // A request opened after the connection or package changed
-                    // would carry a stale grant; reads of an open one need no check.
-                    self.provider.check_current().await?;
-                    self.broker
-                        .open(&self.provider.grant.provider, self.provider.route(request))
-                        .await?
+                    self.broker.open(self.provider.route(request)).await?
                 }
-                ServiceRequest::HttpRead { handle } | ServiceRequest::AudioRead { handle } => {
-                    self.broker.read(&handle).await?
-                }
+                ServiceRequest::HttpRead { handle } => self.broker.read(&handle).await?,
                 ServiceRequest::HttpClose { handle } => {
                     self.broker.close(&handle)?;
                     return Ok(Value::Null);
@@ -504,30 +475,6 @@ impl HttpClientExt for PluginProvider {
     }
 }
 
-/// Whether the host owns `name`, whatever case the plugin wrote it in.
-///
-/// A plugin names headers in its own casing, so the comparison is
-/// case-insensitive rather than relying on the name having been normalized.
-pub(in crate::plugins) fn is_host_owned(name: &str) -> bool {
-    [
-        "host",
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "content-length",
-    ]
-    .iter()
-    .any(|owned| name.eq_ignore_ascii_case(owned))
-}
-
-/// Whether a reply header must not reach the caller.
-fn is_protected_reply(name: &HeaderName) -> bool {
-    is_host_owned(name.as_str())
-        || ["set-cookie", "transfer-encoding"]
-            .iter()
-            .any(|protected| name.as_str().eq_ignore_ascii_case(protected))
-}
-
 fn response_headers(raw: BTreeMap<String, String>) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     for (name, value) in raw {
@@ -549,7 +496,6 @@ fn provider_grant_keeps_requests_under_the_configured_path() -> Result<()> {
     let grant = Grant {
         endpoint: Url::parse("https://example.org/v1/")?,
         headers: HeaderMap::new(),
-        provider: "fixture".into(),
         exchange: None,
     };
     for (path, allowed) in [
@@ -558,10 +504,7 @@ fn provider_grant_keeps_requests_under_the_configured_path() -> Result<()> {
         ("/v10", false),
         ("/v1-copy", false),
     ] {
-        assert_eq!(
-            grant.allows("fixture", &grant.endpoint.join(path)?),
-            allowed
-        );
+        assert_eq!(grant.allows(&grant.endpoint.join(path)?), allowed);
     }
     Ok(())
 }

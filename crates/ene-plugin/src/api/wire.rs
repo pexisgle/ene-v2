@@ -233,14 +233,6 @@ pub enum ServiceRequest {
         /// Handle to release.
         handle: String,
     },
-    /// The next chunk of a synthesis answer, read back like an HTTP reply.
-    ///
-    /// Synthesised audio opens a broker response like any other exchange, so a
-    /// provider that serves audio over HTTP reads it with this request.
-    AudioRead {
-        /// Handle the synthesis answer was opened with.
-        handle: String,
-    },
     /// Call one of the host's own tools.
     Tool {
         /// The tool to call.
@@ -261,7 +253,6 @@ impl ServiceRequest {
             | Self::HttpRead { .. }
             | Self::HttpClose { .. }
             | Self::HttpWait { .. } => Service::Http,
-            Self::AudioRead { .. } => Service::Http,
             Self::Tool { .. } => Service::Tools,
         }
     }

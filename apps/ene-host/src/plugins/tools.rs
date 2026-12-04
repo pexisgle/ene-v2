@@ -18,7 +18,6 @@ use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde_json::{Map, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct PluginTool {
@@ -191,16 +190,8 @@ pub(crate) async fn invoke(
     services: Arc<dyn Services>,
     cancel: &CancellationToken,
 ) -> Result<(Value, Vec<Event>)> {
-    let mut instance = Instance::load(package.clone(), entrypoint.to_owned(), cancel).await?;
-    let (send, mut events) = mpsc::channel(16);
-    let call = instance.invoke(operation, services, send, cancel);
-    let receive = async {
-        let mut values = Vec::new();
-        while let Some(event) = events.recv().await {
-            values.push(event);
-        }
-        values
-    };
-    let (result, events) = tokio::join!(call, receive);
-    Ok((result?, events))
+    Instance::load(package.clone(), entrypoint.to_owned(), cancel)
+        .await?
+        .invoke_collect(operation, services, cancel)
+        .await
 }

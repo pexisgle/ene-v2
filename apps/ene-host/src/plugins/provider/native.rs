@@ -22,8 +22,7 @@ impl PackageHttp {
     async fn prepare<T>(&self, mut request: Request<T>) -> Result<Request<T>, ene_plugin::Failure> {
         let url = url::Url::parse(&request.uri().to_string())
             .map_err(|_| ene_plugin::Failure::new("invalid_url"))?;
-        let grant = &self.provider.grant;
-        if !grant.allows(&grant.provider, &url) {
+        if !self.provider.allows(&url) {
             return Err(ene_plugin::Failure::new("destination_denied"));
         }
         // Rig uses a placeholder key to build native wire requests. Only this host
@@ -38,9 +37,7 @@ impl PackageHttp {
         ] {
             request.headers_mut().remove(name);
         }
-        self.provider
-            .authorize_async(&grant.provider, request.headers_mut())
-            .await?;
+        self.provider.authorize(request.headers_mut()).await?;
         Ok(request)
     }
 

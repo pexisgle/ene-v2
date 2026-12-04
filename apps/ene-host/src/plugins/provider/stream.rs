@@ -31,7 +31,7 @@ impl PluginProvider {
         .await?;
         let services = ProviderServices {
             provider: self.clone(),
-            broker: HttpBroker::with_lifetime(Arc::new(self.clone()), None, cancel.child_token())?,
+            broker: HttpBroker::new(Arc::new(self.clone()), cancel.child_token())?,
         };
         let (sender, mut receiver) = mpsc::channel(32);
         let task_cancel = cancel.clone();
