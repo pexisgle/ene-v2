@@ -12,22 +12,6 @@ use std::time::{Duration, Instant};
 
 const EDGE: u32 = 1280;
 const MAX_JPEG: usize = 512 * 1024;
-const KEYS: &[&str] = &[
-    "Enter",
-    "Tab",
-    "Escape",
-    "Backspace",
-    "Delete",
-    "Home",
-    "End",
-    "PageUp",
-    "PageDown",
-    "ArrowUp",
-    "ArrowDown",
-    "ArrowLeft",
-    "ArrowRight",
-    "Space",
-];
 
 pub(crate) fn capability() -> w::Capability {
     w::Capability {
@@ -89,7 +73,7 @@ enum InputSchema {
     Key {
         #[schemars(extend("format" = "uuid"))]
         frame_id: String,
-        #[schemars(extend("enum" = KEYS))]
+        #[schemars(extend("enum" = native::KEYS))]
         key: String,
     },
 }

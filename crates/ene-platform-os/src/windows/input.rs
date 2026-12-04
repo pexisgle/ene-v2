@@ -1,94 +1,89 @@
 //! Maps desktop input actions to a single Windows input batch.
 use super::{check_target, foreground_monitor};
+use crate::computer::{Click, Input, UncertainInput};
+use anyhow::{Context as _, Result, bail, ensure};
 use windows::Win32::UI::Input::KeyboardAndMouse as input;
 use windows::Win32::UI::WindowsAndMessaging as window;
 
-/// A desktop point in physical pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Point {
-    pub x: i32,
-    pub y: i32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Button {
-    Left,
-    Right,
-    Double,
-}
-
-/// The key list is shared with the other desktop adapters.
-pub use crate::Key;
-
-fn virtual_key(key: Key) -> input::VIRTUAL_KEY {
-    match key {
-        Key::Enter => input::VK_RETURN,
-        Key::Tab => input::VK_TAB,
-        Key::Escape => input::VK_ESCAPE,
-        Key::Backspace => input::VK_BACK,
-        Key::Delete => input::VK_DELETE,
-        Key::Home => input::VK_HOME,
-        Key::End => input::VK_END,
-        Key::PageUp => input::VK_PRIOR,
-        Key::PageDown => input::VK_NEXT,
-        Key::ArrowUp => input::VK_UP,
-        Key::ArrowDown => input::VK_DOWN,
-        Key::ArrowLeft => input::VK_LEFT,
-        Key::ArrowRight => input::VK_RIGHT,
-        Key::Space => input::VK_SPACE,
-    }
-}
-
-/// Input to apply after observing the current desktop.
-#[derive(Clone, Copy, Debug)]
-pub enum Input<'a> {
-    Move(Point),
-    Click { point: Point, button: Button },
-    Scroll { point: Point, steps: i32 },
-    Text(&'a str),
-    Key(Key),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum InputError {
-    #[error("screen focus or user activity changed; take a new screenshot")]
-    Changed,
-    #[error("the pointer position cannot be addressed on the current desktop")]
-    PointerUnavailable,
-    #[error("Windows rejected the input")]
-    Rejected,
-    #[error("Windows accepted only part of the input; outcome unknown, do not retry it")]
-    Partial,
+fn virtual_key(name: &str) -> Option<input::VIRTUAL_KEY> {
+    Some(match name {
+        "Enter" => input::VK_RETURN,
+        "Tab" => input::VK_TAB,
+        "Escape" => input::VK_ESCAPE,
+        "Backspace" => input::VK_BACK,
+        "Delete" => input::VK_DELETE,
+        "Home" => input::VK_HOME,
+        "End" => input::VK_END,
+        "PageUp" => input::VK_PRIOR,
+        "PageDown" => input::VK_NEXT,
+        "ArrowUp" => input::VK_UP,
+        "ArrowDown" => input::VK_DOWN,
+        "ArrowLeft" => input::VK_LEFT,
+        "ArrowRight" => input::VK_RIGHT,
+        "Space" => input::VK_SPACE,
+        _ => return None,
+    })
 }
 
 /// Applies a batch after checking that the captured desktop and target are still current.
-pub fn apply_input(
+pub(crate) fn apply_input(
     focus: u64,
     tick: u32,
-    action: Input<'_>,
+    action: &Input,
+    coordinates: Option<(i32, i32)>,
     permitted: impl FnOnce() -> bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let mut events = Vec::new();
-    let target = match action {
-        Input::Move(point) => {
+    let target = batch(action, coordinates, &mut events)?;
+    check_target(target, focus)?;
+    let current = foreground_monitor()?;
+    ensure!(
+        current.focus == focus && current.input_tick == tick,
+        "screen focus or user activity changed; take a new screenshot"
+    );
+    ensure!(permitted(), "desktop input permission expired");
+    let sent = send_input(&events);
+    if sent == events.len() {
+        return Ok(());
+    }
+    ensure!(sent != 0, "Windows rejected the input");
+    // Each press is immediately paired with its release.
+    if let Some(release) = events.get(sent).filter(|event| is_release(event)) {
+        send_input(std::slice::from_ref(release));
+    }
+    Err(UncertainInput.into())
+}
+
+/// Appends the events for `action` and returns the point it targets, if any.
+fn batch(
+    action: &Input,
+    coordinates: Option<(i32, i32)>,
+    events: &mut Vec<input::INPUT>,
+) -> Result<Option<(i32, i32)>> {
+    let point = || coordinates.context("point is missing");
+    Ok(match action {
+        Input::Move { .. } => {
+            let point = point()?;
             events.push(movement(point)?);
             Some(point)
         }
-        Input::Click { point, button } => {
+        Input::Click { button, .. } => {
+            let point = point()?;
             let (down, up) = match button {
-                Button::Left | Button::Double => {
+                Click::Left | Click::Double => {
                     (input::MOUSEEVENTF_LEFTDOWN, input::MOUSEEVENTF_LEFTUP)
                 }
-                Button::Right => (input::MOUSEEVENTF_RIGHTDOWN, input::MOUSEEVENTF_RIGHTUP),
+                Click::Right => (input::MOUSEEVENTF_RIGHTDOWN, input::MOUSEEVENTF_RIGHTUP),
             };
             events.push(movement(point)?);
             events.extend([mouse(down, 0, 0, 0), mouse(up, 0, 0, 0)]);
-            if matches!(button, Button::Double) {
+            if matches!(button, Click::Double) {
                 events.extend([mouse(down, 0, 0, 0), mouse(up, 0, 0, 0)]);
             }
             Some(point)
         }
-        Input::Scroll { point, steps } => {
+        Input::Scroll { steps, .. } => {
+            let point = point()?;
             events.push(movement(point)?);
             events.push(mouse(
                 input::MOUSEEVENTF_WHEEL,
@@ -98,14 +93,14 @@ pub fn apply_input(
             ));
             Some(point)
         }
-        Input::Text(text) => {
+        Input::TypeText { text, .. } => {
             for code in text.encode_utf16() {
                 events.extend(pair(input::VIRTUAL_KEY(0), code, input::KEYEVENTF_UNICODE));
             }
             None
         }
-        Input::Key(key) => {
-            let key = virtual_key(key);
+        Input::Key { key, .. } => {
+            let key = virtual_key(key).context("unsupported key")?;
             let flags = match key {
                 input::VK_LEFT
                 | input::VK_RIGHT
@@ -121,44 +116,28 @@ pub fn apply_input(
             events.extend(pair(key, 0, flags));
             None
         }
-    };
-    check_target(target.map(|point| (point.x, point.y)), focus)?;
-    let current = foreground_monitor()?;
-    if current.focus != focus || current.input_tick != tick {
-        return Err(InputError::Changed.into());
-    }
-    anyhow::ensure!(permitted(), "desktop input permission expired");
-    let sent = send_input(&events);
-    if sent == events.len() {
-        return Ok(());
-    }
-    if sent == 0 {
-        return Err(InputError::Rejected.into());
-    }
-    // Each press is immediately paired with its release.
-    if let Some(release) = events.get(sent).filter(|event| is_release(event)) {
-        send_input(std::slice::from_ref(release));
-    }
-    Err(InputError::Partial.into())
+        Input::Screenshot => bail!("screenshot is not an input action"),
+    })
 }
 
-fn movement(point: Point) -> Result<input::INPUT, InputError> {
+fn movement((x, y): (i32, i32)) -> Result<input::INPUT> {
     // SAFETY: each metric is queried by its system-defined integer identifier.
     let metric = |id| unsafe { window::GetSystemMetrics(id) };
     let left = metric(window::SM_XVIRTUALSCREEN);
     let top = metric(window::SM_YVIRTUALSCREEN);
     let width = metric(window::SM_CXVIRTUALSCREEN);
     let height = metric(window::SM_CYVIRTUALSCREEN);
-    let axis = |position, start, end| -> Result<i32, InputError> {
-        if !(start..end).contains(&position) || end - start > 65536 {
-            return Err(InputError::PointerUnavailable);
-        }
+    let axis = |position, start, end| -> Result<i32> {
+        ensure!(
+            (start..end).contains(&position) && end - start <= 65536,
+            "the pointer position cannot be addressed on the current desktop"
+        );
         Ok(((2 * i64::from(position - start) + 1) * 65536 / (2 * i64::from(end - start))) as i32)
     };
     Ok(mouse(
         input::MOUSEEVENTF_MOVE | input::MOUSEEVENTF_ABSOLUTE | input::MOUSEEVENTF_VIRTUALDESK,
-        axis(point.x, left, left.saturating_add(width))?,
-        axis(point.y, top, top.saturating_add(height))?,
+        axis(x, left, left.saturating_add(width))?,
+        axis(y, top, top.saturating_add(height))?,
         0,
     ))
 }
@@ -213,5 +192,16 @@ fn is_release(event: &input::INPUT) -> bool {
             )
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_key_name_has_a_virtual_key() {
+        for name in crate::computer::KEYS {
+            assert!(super::virtual_key(name).is_some(), "{name}");
+        }
+        assert!(super::virtual_key("F13").is_none());
     }
 }

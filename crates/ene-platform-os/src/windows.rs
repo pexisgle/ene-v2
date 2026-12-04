@@ -247,7 +247,7 @@ pub fn has_pointer_capture(handle: NonZeroIsize) -> bool {
     unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.hwndCapture == hwnd
 }
 
-pub mod input;
+pub(crate) mod input;
 mod messages;
 pub use messages::MessagePump;
 

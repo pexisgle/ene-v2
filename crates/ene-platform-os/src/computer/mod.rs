@@ -99,6 +99,27 @@ pub enum Input {
     },
 }
 
+/// The key names [`Input::Key`] accepts, the ones the model uses.
+///
+/// The set is closed so a typo is reported instead of pressed; every backend
+/// maps each of these names.
+pub const KEYS: [&str; 14] = [
+    "Enter",
+    "Tab",
+    "Escape",
+    "Backspace",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Space",
+];
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Click {

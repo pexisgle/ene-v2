@@ -301,6 +301,14 @@ mod tests {
         protocol::xproto::{CreateWindowAux, EventMask, InputFocus, WindowClass},
     };
 
+    #[test]
+    fn every_key_name_has_a_key() {
+        for name in crate::computer::KEYS {
+            assert!(key(name).is_some(), "{name}");
+        }
+        assert!(key("F13").is_none());
+    }
+
     fn image(data: &[u8], order: ImageOrder) -> Image<'_> {
         let image = Image::new(
             2,

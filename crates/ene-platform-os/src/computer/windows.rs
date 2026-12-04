@@ -33,41 +33,11 @@ pub(super) fn send(
     desktop: Desktop,
     permitted: &impl Fn() -> bool,
 ) -> Result<()> {
-    use crate::windows::input::{self, Button, Input as Native, InputError, Key, Point};
-    let point = || {
-        coordinates
-            .map(|(x, y)| Point { x, y })
-            .context("point is missing")
-    };
-    let native = match action {
-        Input::Move { .. } => Native::Move(point()?),
-        Input::Click { button, .. } => Native::Click {
-            point: point()?,
-            button: match button {
-                Click::Left => Button::Left,
-                Click::Right => Button::Right,
-                Click::Double => Button::Double,
-            },
-        },
-        Input::Scroll { steps, .. } => Native::Scroll {
-            point: point()?,
-            steps: *steps,
-        },
-        Input::TypeText { text, .. } => Native::Text(text),
-        Input::Key { key, .. } => Native::Key(Key::parse(key).context("unsupported key")?),
-        Input::Screenshot => anyhow::bail!("screenshot is not an input action"),
-    };
-    input::apply_input(
+    crate::windows::input::apply_input(
         desktop.focus,
         desktop.tick.context("input activity unavailable")?,
-        native,
+        action,
+        coordinates,
         permitted,
     )
-    .map_err(|error| {
-        if matches!(error.downcast_ref(), Some(InputError::Partial)) {
-            UncertainInput.into()
-        } else {
-            error
-        }
-    })
 }
