@@ -563,13 +563,22 @@ impl Scanner<'_> {
             }
         }
         match self.search {
-            Search::List | Search::Find(_) => self.push(SearchEntry {
-                path: display(path),
-                line: None,
-                text: None,
-                directory: kind.is_dir(),
-                clipped: false,
-            }),
+            Search::List | Search::Find(_) => {
+                // The walker descends by path, so a directory swapped for a
+                // link after the start check could still be listed; report a
+                // name only when it is reachable from the root without a link.
+                if !reachable(self.dir, path) {
+                    self.skipped += 1;
+                    return true;
+                }
+                self.push(SearchEntry {
+                    path: display(path),
+                    line: None,
+                    text: None,
+                    directory: kind.is_dir(),
+                    clipped: false,
+                })
+            }
             Search::Grep { regex, .. } => {
                 if !kind.is_file() {
                     return true;
@@ -643,6 +652,12 @@ impl Scanner<'_> {
 
 /// Read a file for grep: the header decides text or binary before any byte is
 /// charged to the caller's budget.
+/// Whether `path` names an entry reached from the workspace root without
+/// following a single link.
+fn reachable(dir: &Dir, path: &Path) -> bool {
+    open_parent(dir, path).is_ok_and(|(parent, name)| parent.symlink_metadata(name).is_ok())
+}
+
 fn read_grep_file(dir: &Dir, path: &Path) -> Result<Option<Vec<u8>>> {
     let (parent, name) = open_parent(dir, path)?;
     let mut options = OpenOptions::new();
@@ -904,6 +919,24 @@ mod tests {
         let found = workspace.search(&browse, Search::Find(&pattern))?;
         assert_eq!(found.entries.len(), 1);
         assert_eq!(found.entries[0].path, "src/main.rs");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_name_behind_a_link_is_not_reachable() -> Result<()> {
+        let (directory, workspace) = workspace()?;
+        let outside = tempfile::tempdir()?;
+        std::fs::write(outside.path().join("secret.txt"), "x")?;
+        std::fs::create_dir_all(directory.path().join("inside"))?;
+        std::fs::write(directory.path().join("inside").join("a.txt"), "a")?;
+        std::os::unix::fs::symlink(outside.path(), directory.path().join("link"))?;
+        assert!(reachable(&workspace.dir, Path::new("inside/a.txt")));
+        assert!(!reachable(&workspace.dir, Path::new("link/secret.txt")));
+        // A directory swapped for a link after the walk began is refused too.
+        std::fs::remove_dir_all(directory.path().join("inside"))?;
+        std::os::unix::fs::symlink(outside.path(), directory.path().join("inside"))?;
+        assert!(!reachable(&workspace.dir, Path::new("inside/secret.txt")));
         Ok(())
     }
 
