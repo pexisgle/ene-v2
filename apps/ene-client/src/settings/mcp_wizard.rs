@@ -5,7 +5,7 @@
 //! and the environment, headers and working directory hide behind one
 //! disclosure line.
 
-use super::save::parse_kv_lines;
+use super::save::{parse_kv_lines, split_list};
 use super::*;
 use crate::ui::widgets::ButtonStyle;
 use gpui::component::input::Textarea;
@@ -309,15 +309,9 @@ impl McpWizard {
         }
         connection.cwd = self.cwd.read(cx).value().trim().to_owned();
         connection.env = parse_kv_lines(&self.env.read(cx).value(), '=')?;
-        connection.args.extend(
-            self.args
-                .read(cx)
-                .value()
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned),
-        );
+        connection
+            .args
+            .extend(split_list(&self.args.read(cx).value(), '\n'));
         Ok(connection)
     }
 }

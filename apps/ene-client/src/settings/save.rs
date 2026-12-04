@@ -36,7 +36,7 @@ impl Drafts<'_> {
     }
 }
 
-fn split_list(raw: &str, separator: char) -> Vec<String> {
+pub(super) fn split_list(raw: &str, separator: char) -> Vec<String> {
     raw.split(separator)
         .map(str::trim)
         .filter(|item| !item.is_empty())

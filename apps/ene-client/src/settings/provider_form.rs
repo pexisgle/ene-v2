@@ -1,6 +1,7 @@
 //! The provider editor: categorized presets, the MCP transport and only the
 //! fields the chosen kind uses.
 
+use super::save::split_list;
 use super::*;
 use crate::ui::widgets::ButtonStyle;
 
@@ -383,13 +384,7 @@ fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> A
                 let Some((_, field)) = window.editor().fields.get(TOOLS) else {
                     return;
                 };
-                let current = field.text(cx);
-                let mut list: Vec<String> = current
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                let mut list = split_list(&field.text(cx), ',');
                 if let Some(position) = list.iter().position(|item| item == &id) {
                     list.remove(position);
                 } else {

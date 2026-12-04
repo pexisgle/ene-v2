@@ -287,15 +287,6 @@ impl Settings {
         role_editor::available(&self.presets, &self.data.plugins, connection, role)
     }
 
-    /// Whether a connection serves speech, so its model list is a speaker list.
-    pub(crate) fn is_voice_connection(&self, id: &str) -> bool {
-        self.data
-            .connections
-            .iter()
-            .find(|connection| connection.id == id)
-            .is_some_and(|connection| connection.plugin_id == "voicevox")
-    }
-
     pub(crate) fn show_connections(&mut self, page: ConnectionPage) {
         self.set_chapter(Chapter::Connections);
         self.connection_page = page;

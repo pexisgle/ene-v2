@@ -13,6 +13,8 @@ pub(super) fn row(
     let id = connection.id.clone();
     let editing = settings.editing(Form::Provider, &id);
     let keying = settings.editing(Form::Credential, &id);
+    // A speech connection's model list is a speaker list.
+    let voice = connection.plugin_id == "voicevox";
     let description = row_description(connection);
     let open = settings.expanded_connection.as_deref() == Some(id.as_str());
     let target = id.clone();
@@ -95,14 +97,14 @@ pub(super) fn row(
                     .when_some(
                         settings.models.get(&(
                             id.clone(),
-                            if settings.is_voice_connection(&id) {
+                            if voice {
                                 Role::Synthesis
                             } else {
                                 Role::Unspecified
                             } as i32,
                         )),
                         |body, models| {
-                            let message = if connection.plugin_id == "voicevox" {
+                            let message = if voice {
                                 if models.is_empty() {
                                     "話者が見つかりませんでした。".to_owned()
                                 } else {
