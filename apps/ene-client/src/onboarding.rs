@@ -172,10 +172,6 @@ impl Onboarding {
         self.busy = true;
     }
 
-    pub(crate) fn secret_handle(&self) -> Entity<InputState> {
-        self.inputs.secret.clone()
-    }
-
     /// The first enabled chat connection, or the one this setup created.
     fn selected<'a>(&self, settings: &'a crate::settings::Settings) -> Option<&'a w::Connection> {
         let mut candidates = settings
@@ -285,14 +281,6 @@ impl Onboarding {
             ))
     }
 
-    fn step_title(label: &'static str, theme: &Theme) -> gpui::Div {
-        div()
-            .text_sm()
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(theme.accent_soft_fg)
-            .child(label)
-    }
-
     /// Step heading with the state this step is in on the trailing edge.
     fn step_header(
         label: &'static str,
@@ -304,7 +292,13 @@ impl Onboarding {
             .h_flex()
             .justify_between()
             .gap(px(6.))
-            .child(Self::step_title(label, theme))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme.accent_soft_fg)
+                    .child(label),
+            )
             .child(status.pill(status_label, theme))
     }
 
@@ -323,18 +317,20 @@ impl Onboarding {
             .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
         let busy = self.busy;
         let existing = selected.cloned();
+        let (tone, status) = if existing.is_some() {
+            (StatusTone::Ok, "保存済み")
+        } else if preset.is_some() {
+            (StatusTone::Neutral, "未保存")
+        } else {
+            (StatusTone::Warn, "候補なし")
+        };
         let mut section = div()
             .v_flex()
             .gap(px(6.))
             .pt(px(8.))
             .border_t_1()
             .border_color(theme.border)
-            .child(Self::step_header(
-                "1. 接続先を選ぶ",
-                connection_tone(existing.is_some(), preset.is_some()),
-                connection_label(existing.is_some(), preset.is_some()),
-                theme,
-            ));
+            .child(Self::step_header("1. 接続先を選ぶ", tone, status, theme));
         if let Some(connection) = selected {
             section = section.child(div().h_flex().child(disclosure_row(
                 "onboard-edit-provider",
@@ -411,8 +407,7 @@ impl Onboarding {
                         else {
                             return;
                         };
-                        let secret = pod.onboarding.secret_handle();
-                        let credential = take_secret(&secret, window, cx);
+                        let credential = take_secret(&pod.onboarding.inputs.secret, window, cx);
                         pod.start_setup(Action::SetupProvider(connection, credential), cx);
                     }),
                 )),
@@ -742,28 +737,6 @@ fn speaker_choice(speaker: &str) -> Choice {
         value: speaker.to_owned(),
         label: label.to_owned(),
         detail: None,
-    }
-}
-
-/// The status tone of the provider step: saved, waiting or without candidates.
-fn connection_tone(saved: bool, preset: bool) -> StatusTone {
-    if saved {
-        StatusTone::Ok
-    } else if preset {
-        StatusTone::Neutral
-    } else {
-        StatusTone::Warn
-    }
-}
-
-/// The label that matches [`connection_tone`].
-fn connection_label(saved: bool, preset: bool) -> &'static str {
-    if saved {
-        "保存済み"
-    } else if preset {
-        "未保存"
-    } else {
-        "候補なし"
     }
 }
 
