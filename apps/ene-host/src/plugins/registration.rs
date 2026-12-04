@@ -29,6 +29,7 @@ pub(crate) async fn put_plugin(host: Host, request: w::PluginChange) -> Result<w
     }
 
     let roots = super::roots(&db)?;
+    let user_root = roots.user.clone();
     let source = PathBuf::from(&supplied.path);
     let package = tokio::task::spawn_blocking(move || {
         if source.starts_with(&roots.bundled) || source.starts_with(&roots.user) {
@@ -81,7 +82,7 @@ pub(crate) async fn put_plugin(host: Host, request: w::PluginChange) -> Result<w
         .filter(|_| updating)
         .map_or(supplied.enabled, |old| old.enabled);
     let plugin = inspect(&host, &package, previous.as_ref(), enabled, false).await?;
-    let user = package.root.starts_with(super::roots(&db)?.user);
+    let user = package.root.starts_with(&user_root);
     publish(
         &host,
         plugin,
@@ -214,8 +215,4 @@ async fn known(db: &mut SqliteConnection, id: &str) -> Result<Option<w::Plugin>>
         Some(plugin) => Ok(Some(plugin)),
         None => store::get(db, "unavailable_plugin", id).await,
     }
-}
-
-pub(super) fn managed_path(roots: &PluginRoots, id: &str, digest: &str) -> PathBuf {
-    roots.user.join(id).join(digest)
 }

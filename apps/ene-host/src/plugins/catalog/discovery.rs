@@ -48,7 +48,7 @@ async fn reconcile(
                 .await?;
         let choices = candidates.entry(plugin.id.clone()).or_default();
         if let Some(digest) = digest {
-            let path = registration::managed_path(roots, &plugin.id, &digest);
+            let path = roots.release(&plugin.id, &digest);
             let scan = roots.clone();
             let package = tokio::task::spawn_blocking(move || scan.load(&path)).await?;
             if let Ok(package) = package

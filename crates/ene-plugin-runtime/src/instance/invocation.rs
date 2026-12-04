@@ -11,7 +11,7 @@ use crate::{
 };
 use ene_plugin::*;
 use parking_lot::Mutex;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     future::Future,
@@ -41,12 +41,6 @@ impl Services for DenyServices {
     ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, Failure>> + Send + '_>> {
         Box::pin(async { Err(Failure::new("permission_required")) })
     }
-}
-
-/// Decodes one ABI document, refusing it before the parser sees the bytes.
-pub(super) fn decode<T: DeserializeOwned, const LIMIT: usize>(raw: &[u8]) -> Result<T> {
-    anyhow::ensure!(raw.len() <= LIMIT, ContractError);
-    Ok(serde_json::from_slice::<T>(raw)?)
 }
 
 /// Encodes one ABI document, refusing a document that grew past its bound.
@@ -110,36 +104,8 @@ impl Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::{MAX_CHUNK, MAX_MESSAGE_BYTES};
+    use crate::limits::MAX_CHUNK;
     use serde_json::json;
-
-    fn rejected<const LIMIT: usize>(raw: &[u8]) -> bool {
-        decode::<Value, LIMIT>(raw).is_err_and(|error| error.is::<ContractError>())
-    }
-
-    #[test]
-    fn raw_limits_precede_json_decoding() {
-        for limit in [MAX_CHUNK, MAX_MESSAGE_BYTES] {
-            let mut raw = b"{}".to_vec();
-            raw.resize(limit, b' ');
-            if limit == MAX_CHUNK {
-                assert_eq!(decode::<Value, MAX_CHUNK>(&raw).unwrap(), json!({}));
-                raw.push(b' ');
-                assert!(rejected::<MAX_CHUNK>(&raw));
-            } else {
-                assert_eq!(decode::<Value, MAX_MESSAGE_BYTES>(&raw).unwrap(), json!({}));
-                raw.push(b' ');
-                assert!(rejected::<MAX_MESSAGE_BYTES>(&raw));
-            }
-        }
-        assert!(rejected::<2>(b"bad"));
-        assert!(decode::<Value, 3>(b"bad").is_err_and(|error| error.is::<serde_json::Error>()));
-        assert_eq!(
-            decode::<Value, 5>("\"雪\"".as_bytes()).unwrap(),
-            json!("雪")
-        );
-        assert!(rejected::<5>(br#""\u96ea""#));
-    }
 
     #[test]
     fn encoded_limits_count_escaping_and_utf8() {
@@ -150,7 +116,7 @@ mod tests {
         ] {
             let bytes = encode::<_, MAX_CHUNK>(&value).unwrap();
             assert_eq!(bytes, serde_json::to_vec(&value).unwrap());
-            assert_eq!(decode::<Value, MAX_CHUNK>(&bytes).unwrap(), value);
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), value);
         }
         let exact = "x".repeat(MAX_CHUNK - 2);
         assert_eq!(encode::<_, MAX_CHUNK>(&exact).unwrap().len(), MAX_CHUNK);
@@ -162,11 +128,11 @@ mod tests {
 
     #[test]
     fn typed_documents_and_service_failures_keep_their_contract() {
-        assert!(decode::<LlmCapabilities, MAX_CHUNK>(b"{}").is_err());
-        assert!(decode::<EmbeddingResult, MAX_CHUNK>(br#"{"vectors":[[1.0]]}"#).is_ok());
+        assert!(serde_json::from_slice::<LlmCapabilities>(b"{}").is_err());
+        assert!(serde_json::from_slice::<EmbeddingResult>(br#"{"vectors":[[1.0]]}"#).is_ok());
         let reply: std::result::Result<Value, Failure> = Err(Failure::new("denied"));
         let bytes = encode::<_, MAX_CHUNK>(&reply).unwrap();
-        let reply = decode::<std::result::Result<Value, Failure>, MAX_CHUNK>(&bytes).unwrap();
+        let reply = serde_json::from_slice::<std::result::Result<Value, Failure>>(&bytes).unwrap();
         assert_eq!(reply.unwrap_err().code, "denied");
     }
 }

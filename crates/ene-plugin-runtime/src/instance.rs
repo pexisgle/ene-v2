@@ -18,7 +18,7 @@ use crate::{
     limits::*,
 };
 use ene_plugin::*;
-use invocation::{Invocation, decode, encode};
+use invocation::{Invocation, encode};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -296,7 +296,7 @@ async fn service(
             MAX_MESSAGE_BYTES,
         )?;
         invocation.charge(&invocation.bytes, raw.len(), MAX_SERVICE_BYTES)?;
-        let request = decode::<ServiceRequest, MAX_MESSAGE_BYTES>(&raw)?;
+        let request = serde_json::from_slice::<ServiceRequest>(&raw)?;
         // The reply is the guest-visible half: a denied service still answers,
         // so the guest decides what to do about it.
         let document = encode::<_, MAX_CHUNK>(&invocation.service(request).await?)?;
@@ -316,7 +316,7 @@ async fn emit(mut caller: Caller<'_, State>, event_ptr: u32, event_len: u32) -> 
         let invocation = live(&caller)?;
         let raw = read(&mut caller, event_ptr, event_len as usize, MAX_CHUNK)?;
         invocation.charge(&invocation.stream_bytes, raw.len(), MAX_STREAM_BYTES)?;
-        let event = decode::<Event, MAX_CHUNK>(&raw)?;
+        let event = serde_json::from_slice::<Event>(&raw)?;
         invocation.emit(event).await?;
         Ok(0)
     }
@@ -464,7 +464,7 @@ impl Instance {
             return Err(anyhow::anyhow!("cancelled"));
         }
         let entry = package.entry(&entrypoint)?;
-        if entry.target != expected_target || entry.target == Target::Acp {
+        if entry.target != expected_target {
             return Err(anyhow::anyhow!("unsupported_capability"));
         }
         let file = entry.file.clone();
@@ -706,7 +706,6 @@ async fn call_guest<T: DeserializeOwned>(
     if budget.cancel.is_cancelled() {
         return Err(anyhow::anyhow!("cancelled"));
     }
-    anyhow::ensure!(input.len() <= MAX_MESSAGE_BYTES, ContractError);
     let exports = exports
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("plugin_unavailable"))?
@@ -733,7 +732,7 @@ async fn call_guest<T: DeserializeOwned>(
     if let Some(fault) = fault {
         return Err(fault);
     }
-    match decode::<std::result::Result<T, Failure>, MAX_MESSAGE_BYTES>(&reply)? {
+    match serde_json::from_slice::<std::result::Result<T, Failure>>(&reply)? {
         Ok(value) => Ok(value),
         Err(failure) => Err(failure.into()),
     }

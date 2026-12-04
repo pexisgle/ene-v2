@@ -98,21 +98,13 @@ fn finish(mut rows: Vec<(u16, w::ProviderPreset)>) -> w::ProviderList {
 /// Effective presets backed by the package digest actually present in an allowed root.
 pub(crate) async fn list(db: &SqlitePool) -> Result<w::ProviderList> {
     let plugins = store::list::<w::Plugin>(&mut *db.acquire().await?, "plugin").await?;
-    let roots = super::roots(db)?;
-    tokio::task::spawn_blocking(move || {
-        let mut rows = Vec::new();
-        for plugin in plugins.into_iter().filter(|plugin| plugin.enabled) {
-            if let Ok(package) = roots.load(std::path::Path::new(&plugin.path))
-                && package.manifest.id == plugin.id
-                && package.revision == plugin.package_digest
-            {
-                append(&package.manifest, &mut rows);
-            }
+    let mut rows = Vec::new();
+    for plugin in plugins.iter().filter(|plugin| plugin.enabled) {
+        if let Some(package) = super::load_registered(db, plugin).await? {
+            append(&package.manifest, &mut rows);
         }
-        finish(rows)
-    })
-    .await
-    .map_err(Into::into)
+    }
+    Ok(finish(rows))
 }
 
 pub(crate) struct ResolvedProvider {
@@ -226,25 +218,21 @@ pub(crate) async fn resolve(
         .ok_or_else(|| missing("provider plugin disabled or missing"))?;
     let package = super::load_registered(db, &plugin)
         .await?
-        .filter(|package| package.manifest.id == plugin.id)
         .ok_or_else(|| conflict("provider package changed"))?;
-    let entry = package.entry(&connection.entrypoint)?;
-    let provider = entry
+    let provider = package
+        .entry(&connection.entrypoint)?
         .provider
         .clone()
         .ok_or_else(|| invalid("entrypoint has no provider"))?;
-    let declared = if provider.extensions.is_empty() {
-        &entry.provides
-    } else {
-        &provider.extensions
-    };
+    // Package::load fills `extensions` with the entry's provider modalities.
+    let declared = &provider.extensions;
     let extension = match role {
         Some(role) if role != Role::Unspecified => declared
             .iter()
             .copied()
             .find(|kind| roles(*kind).contains(&role)),
         _ if declared.contains(&Extension::Llm) => Some(Extension::Llm),
-        _ => declared.iter().copied().find(|kind| kind.serves_provider()),
+        _ => declared.first().copied(),
     }
     .ok_or_else(|| invalid("provider does not support the requested modality"))?;
     let op = provider

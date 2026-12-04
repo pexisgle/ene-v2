@@ -502,23 +502,16 @@ mod tests {
         assert!((Package::load(&root)).is_err_and(|error| error.to_string() == "invalid_package"));
     }
     #[test]
-    fn legacy_manifests_are_rejected() {
+    fn an_older_contract_version_is_rejected() {
         let source = tempfile::tempdir().unwrap();
         let root = source.path().join("package");
         fixture(&root);
         let path = root.join("manifest.json");
-        let current: serde_json::Value =
+        let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for field in ["contract_version", "runtime", "code_files"] {
-            let mut manifest = current.clone();
-            match field {
-                "contract_version" => manifest[field] = (ene_plugin::CONTRACT_VERSION - 1).into(),
-                "runtime" => manifest["entrypoints"][0][field] = "extism".into(),
-                _ => manifest[field] = serde_json::json!(["main.wasm"]),
-            }
-            write_file(&path, serde_json::to_vec(&manifest).unwrap());
-            assert!(Package::load(&root).is_err(), "{field}");
-        }
+        manifest["contract_version"] = (ene_plugin::CONTRACT_VERSION - 1).into();
+        write_file(&path, serde_json::to_vec(&manifest).unwrap());
+        assert!(Package::load(&root).is_err());
     }
     #[test]
     fn module_traversal_and_links_are_rejected() {

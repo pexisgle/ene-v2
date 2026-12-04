@@ -30,6 +30,11 @@ impl PluginRoots {
         Ok(roots)
     }
 
+    /// Where the imported release `digest` of plugin `id` is kept.
+    pub fn release(&self, id: &str, digest: &str) -> PathBuf {
+        self.user.join(id).join(digest)
+    }
+
     fn ensure_separate(&self) -> Result<()> {
         let bundled = destination(&self.bundled)?;
         let user = destination(&self.user)?;
@@ -142,10 +147,9 @@ impl PluginRoots {
     pub fn import_package(&self, package: &Package) -> Result<Package> {
         self.ensure_separate()?;
         let id = &package.manifest.id;
-        ensure!(identifier(id) && relative(id), "invalid plugin ID");
-        ensure!(is_digest(&package.revision), "invalid plugin revision");
+        ensure!(relative(id), "invalid plugin ID");
         let parent = self.user.join(id);
-        let target = parent.join(&package.revision);
+        let target = self.release(id, &package.revision);
         if let Ok(existing) = self.load(&target) {
             return Ok(existing);
         }
