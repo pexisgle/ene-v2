@@ -199,15 +199,11 @@ impl Run {
 
     fn target(&mut self, window: &Arc<Window>) -> Result<Target> {
         let surface = self.instance.create_surface(window.clone())?;
-        if self.gpu.is_none() {
-            self.gpu = Some(Graphics::open(&self.instance, Some(&surface))?);
-        }
-        Target::new(
-            self.gpu
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("avatar GPU unavailable"))?,
-            surface,
-        )
+        let gpu = match &mut self.gpu {
+            Some(gpu) => gpu,
+            slot => slot.insert(Graphics::open(&self.instance, Some(&surface))?),
+        };
+        Target::new(gpu, surface)
     }
 
     #[cfg(target_os = "linux")]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::overlay::renderer::{
+use crate::overlay::models::{
     AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled,
 };
 use connectrpc::ErrorCode;

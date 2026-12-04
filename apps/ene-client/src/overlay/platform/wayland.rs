@@ -157,15 +157,11 @@ impl Renderer {
             buffer_scale: surface_scale(unit, width, height),
         };
         let surface = self.instance.create_surface(unit.gen_wrapper())?;
-        if self.gpu.is_none() {
-            self.gpu = Some(Graphics::open(&self.instance, Some(&surface))?);
-        }
-        let target = Target::new(
-            self.gpu
-                .as_ref()
-                .ok_or_else(|| anyhow!("avatar GPU unavailable"))?,
-            surface,
-        )?;
+        let gpu = match &mut self.gpu {
+            Some(gpu) => gpu,
+            slot => slot.insert(Graphics::open(&self.instance, Some(&surface))?),
+        };
+        let target = Target::new(gpu, surface)?;
         tracing::debug!(width, height, "Wayland overlay surface created");
         self.scene.set_output(output);
         self.windows.insert(

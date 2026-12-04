@@ -62,27 +62,31 @@ struct Scene {
 }
 
 pub(crate) struct CommandSender {
-    input: Option<flume::Sender<avatar::Request>>,
+    // Fields drop in order, so the scene finds the channel closed when the
+    // waker's drop wakes it.
+    input: flume::Sender<avatar::Request>,
+    waker: Waker,
+}
+
+impl CommandSender {
+    pub async fn send(&self, request: avatar::Request) -> std::io::Result<()> {
+        self.input
+            .send_async(request)
+            .await
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        self.waker.wake();
+        Ok(())
+    }
+}
+
+struct Waker {
     #[cfg(any(windows, target_os = "linux"))]
     native_wake: Arc<NativeWake>,
     #[cfg(target_os = "linux")]
     wake: exwlshellev::calloop::channel::Sender<()>,
 }
 
-impl CommandSender {
-    pub async fn send(&self, request: avatar::Request) -> std::io::Result<()> {
-        // `input` can only be taken by Drop, which requires exclusive access.
-        let Some(input) = self.input.as_ref() else {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        };
-        input
-            .send_async(request)
-            .await
-            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
-        self.wake();
-        Ok(())
-    }
-
+impl Waker {
     fn wake(&self) {
         #[cfg(target_os = "linux")]
         if !self.native_wake.notify() {
@@ -93,9 +97,8 @@ impl CommandSender {
     }
 }
 
-impl Drop for CommandSender {
+impl Drop for Waker {
     fn drop(&mut self) {
-        drop(self.input.take());
         self.wake();
     }
 }
@@ -146,11 +149,13 @@ impl OverlayThread {
         Ok((
             Overlay {
                 commands: CommandSender {
-                    input: Some(input),
-                    #[cfg(any(windows, target_os = "linux"))]
-                    native_wake,
-                    #[cfg(target_os = "linux")]
-                    wake,
+                    input,
+                    waker: Waker {
+                        #[cfg(any(windows, target_os = "linux"))]
+                        native_wake,
+                        #[cfg(target_os = "linux")]
+                        wake,
+                    },
                 },
                 events,
             },

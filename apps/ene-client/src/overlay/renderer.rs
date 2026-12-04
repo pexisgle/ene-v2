@@ -29,10 +29,6 @@ pub(crate) struct AvatarTouch {
     pub(crate) region: Option<TouchRegion>,
 }
 
-pub(crate) use crate::overlay::models::{
-    AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled,
-};
-
 #[derive(Clone)]
 pub(crate) struct Renderer {
     pub(super) runtime: tokio::runtime::Handle,
@@ -205,14 +201,8 @@ impl Bridge {
 
     /// Delivers an action now, keeping it queued when the UI is behind.
     fn notify(&mut self, action: tray::Action) {
-        if self.tray.is_empty() {
-            match self.desktop_events.try_send(action) {
-                Ok(()) => return,
-                Err(mpsc::error::TrySendError::Full(action)) => return self.queue(action),
-                Err(mpsc::error::TrySendError::Closed(_)) => return,
-            }
-        }
         self.queue(action);
+        self.flush();
     }
 
     fn queue(&mut self, action: tray::Action) {
