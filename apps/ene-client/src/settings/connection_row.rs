@@ -1,7 +1,7 @@
 //! One connection row: its badges and the pills that act on it.
 
 use super::*;
-use crate::ui::widgets::ButtonStyle;
+use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 /// One connection card with probe/credential badges and its inline editors.
 pub(super) fn row(
@@ -46,7 +46,7 @@ pub(super) fn row(
         .child(if connection.enabled {
             probe_pill(settings, connection, theme)
         } else {
-            crate::ui::widgets::StatusTone::Neutral.pill("無効", theme)
+            StatusTone::Neutral.pill("無効", theme)
         })
         .child(widgets::disclosure_row(
             format!("details-{id}"),
@@ -359,13 +359,8 @@ fn delete_cell(connection: &w::Connection, cx: &Context<Window>) -> action_menu:
 /// The probe outcome of one connection as an explicit state word.
 fn probe_pill(settings: &Settings, connection: &w::Connection, theme: &Theme) -> AnyElement {
     match settings.probe_result(connection) {
-        Some(w::probe_result::Status::Ok) => crate::ui::widgets::status_pill(
-            "確認済み",
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        ),
-        Some(status) => crate::ui::widgets::status_pill(
+        Some(w::probe_result::Status::Ok) => StatusTone::Ok.pill("確認済み", theme),
+        Some(status) => StatusTone::Danger.pill(
             match status {
                 w::probe_result::Status::Authentication => "認証エラー",
                 w::probe_result::Status::Access => "アクセス拒否",
@@ -373,16 +368,9 @@ fn probe_pill(settings: &Settings, connection: &w::Connection, theme: &Theme) ->
                 w::probe_result::Status::Configuration => "設定エラー",
                 _ => "接続エラー",
             },
-            Some(theme.danger),
-            theme.danger_soft,
-            theme.danger_fg,
+            theme,
         ),
-        None => crate::ui::widgets::status_pill(
-            "未確認",
-            Some(theme.ink_placeholder),
-            theme.bg_blush,
-            theme.ink_muted,
-        ),
+        None => StatusTone::Idle.pill("未確認", theme),
     }
 }
 
@@ -396,6 +384,6 @@ fn credential_pill(connection: &w::Connection, theme: &Theme) -> AnyElement {
     {
         crate::ui::widgets::status_pill("環境変数", None, theme.accent_soft, theme.accent_soft_fg)
     } else {
-        crate::ui::widgets::status_pill("未登録", None, theme.bg_blush, theme.ink_muted)
+        StatusTone::Neutral.pill("未登録", theme)
     }
 }

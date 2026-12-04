@@ -5,7 +5,7 @@
 //! spell out exactly what leaves the machine.
 
 use super::*;
-use crate::ui::widgets::ButtonStyle;
+use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 /// The device this desktop is registered as, when the snapshot knows it.
 fn this_device<'a>(snapshot: &'a w::Snapshot, id: &str) -> Option<&'a w::Device> {
@@ -62,16 +62,11 @@ fn hardware_card(
     let local = studio.local;
     let version = snapshot.host_version.clone();
     let link = if !studio.connected {
-        crate::ui::widgets::StatusTone::Warn.pill("未接続", theme)
+        StatusTone::Warn.pill("未接続", theme)
     } else if version.is_empty() {
-        crate::ui::widgets::status_pill("接続中", Some(theme.mint), theme.mint_soft, theme.mint_fg)
+        StatusTone::Ok.pill("接続中", theme)
     } else {
-        crate::ui::widgets::status_pill(
-            format!("接続中 (v{version})"),
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        )
+        StatusTone::Ok.pill(format!("接続中 (v{version})"), theme)
     };
     let activation = if !studio.connected {
         widgets::action_button(
@@ -85,12 +80,7 @@ fn hardware_card(
             },
         )
     } else if active {
-        crate::ui::widgets::status_pill(
-            "この端末で対話中",
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        )
+        StatusTone::Ok.pill("この端末で対話中", theme)
     } else {
         let target = studio.companion_id.to_owned();
         widgets::action_button(
@@ -271,21 +261,19 @@ fn switch_row(
     on_click: impl Fn(&mut GpuiWindow, &mut App) + 'static,
     theme: &Theme,
 ) -> AnyElement {
-    use crate::ui::widgets::{status_pill, toggle_switch};
+    use crate::ui::widgets::toggle_switch;
 
-    let (dot, bg, fg) = if switch.on {
-        (Some(theme.mint), theme.mint_soft, theme.mint_fg)
+    let tone = if switch.on {
+        StatusTone::Ok
+    } else if switch.off_dot {
+        StatusTone::Idle
     } else {
-        (
-            switch.off_dot.then_some(theme.ink_placeholder),
-            theme.bg_blush,
-            theme.ink_muted,
-        )
+        StatusTone::Neutral
     };
     widgets::row_frame(
         true,
         title,
-        Some(status_pill(switch.status, dot, bg, fg)),
+        Some(tone.pill(switch.status, theme)),
         toggle_switch(id, switch.on, switch.enabled, theme, on_click),
         theme,
     )

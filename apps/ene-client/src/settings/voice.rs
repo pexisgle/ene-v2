@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::sound::VoiceDiagnostics;
-use crate::ui::widgets::ButtonStyle;
+use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 const DEFAULT_PHRASE: &str = "こんにちは。音声をテストしています。";
 const PHRASE_PLACEHOLDER: &str = "読み上げテストの文章を入力";
@@ -244,14 +244,9 @@ fn mode_stage(
 /// Whether voice activity detection currently holds the gate open.
 fn gate_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     let pill = if voice.gate_open {
-        crate::ui::widgets::status_pill("検出中", Some(theme.mint), theme.mint_soft, theme.mint_fg)
+        StatusTone::Ok.pill("検出中", theme)
     } else {
-        crate::ui::widgets::status_pill(
-            "待機中",
-            Some(theme.ink_placeholder),
-            theme.bg_blush,
-            theme.ink_muted,
-        )
+        StatusTone::Idle.pill("待機中", theme)
     };
     stage_row("4. 発話の検出", pill, theme, true)
 }
@@ -261,20 +256,12 @@ fn send_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     let sent = voice.bytes_sent > 0;
     stage_row(
         "5. ホストへの送信",
-        crate::ui::widgets::status_pill(
-            format!("送信 {} バイト", voice.bytes_sent),
-            Some(if sent {
-                theme.mint
-            } else {
-                theme.ink_placeholder
-            }),
-            if sent {
-                theme.mint_soft
-            } else {
-                theme.bg_blush
-            },
-            if sent { theme.mint_fg } else { theme.ink_muted },
-        ),
+        if sent {
+            StatusTone::Ok
+        } else {
+            StatusTone::Idle
+        }
+        .pill(format!("送信 {} バイト", voice.bytes_sent), theme),
         theme,
         true,
     )
@@ -284,12 +271,7 @@ fn send_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
 fn connection_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     stage_row(
         "6. 音声認識の接続",
-        crate::ui::widgets::status_pill(
-            voice.stt_status.clone(),
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        ),
+        StatusTone::Ok.pill(voice.stt_status.clone(), theme),
         theme,
         true,
     )
@@ -319,35 +301,15 @@ fn interim_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
 
 fn mic_pill(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
     if voice.mic_error.is_some() {
-        return crate::ui::widgets::status_pill(
-            "デバイスエラー",
-            Some(theme.danger),
-            theme.danger_soft,
-            theme.danger_fg,
-        );
+        return StatusTone::Danger.pill("デバイスエラー", theme);
     }
     if voice.muted {
-        return crate::ui::widgets::status_pill(
-            "ミュート中",
-            Some(theme.amber),
-            theme.amber_soft,
-            theme.amber_fg,
-        );
+        return StatusTone::Warn.pill("ミュート中", theme);
     }
     if voice.mic_ready {
-        crate::ui::widgets::status_pill(
-            "準備完了",
-            Some(theme.mint),
-            theme.mint_soft,
-            theme.mint_fg,
-        )
+        StatusTone::Ok.pill("準備完了", theme)
     } else {
-        crate::ui::widgets::status_pill(
-            "未接続",
-            Some(theme.ink_placeholder),
-            theme.bg_blush,
-            theme.ink_muted,
-        )
+        StatusTone::Idle.pill("未接続", theme)
     }
 }
 

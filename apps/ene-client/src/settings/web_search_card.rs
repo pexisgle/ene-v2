@@ -5,7 +5,7 @@
 //! press away instead of buried inside the provider form.
 
 use super::*;
-use crate::ui::widgets::ButtonStyle;
+use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 const ENDPOINT: &str = "検索エンドポイント URL";
 const API_KEY: &str = "API キー（不要なエンジンは空欄）";
@@ -91,18 +91,10 @@ impl SearchCard {
         let active = active(&settings.data.connections);
         let chosen = self.adapter(active);
         let pill = match active {
-            Some(connection) => crate::ui::widgets::status_pill(
-                engine_label(&settings.presets, &connection.adapter),
-                Some(theme.mint),
-                theme.mint_soft,
-                theme.mint_fg,
-            ),
-            None => crate::ui::widgets::status_pill(
-                "未設定",
-                Some(theme.ink_placeholder),
-                theme.bg_blush,
-                theme.ink_muted,
-            ),
+            Some(connection) => {
+                StatusTone::Ok.pill(engine_label(&settings.presets, &connection.adapter), &theme)
+            }
+            None => StatusTone::Idle.pill("未設定", &theme),
         };
         let engines = settings
             .presets

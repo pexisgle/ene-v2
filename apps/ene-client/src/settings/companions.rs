@@ -6,7 +6,7 @@
 //! its own row, and new items open where the `+` was pressed.
 
 use super::{character_form, *};
-use crate::ui::widgets::ButtonStyle;
+use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 /// The chapter body: header, collapsible create/import panels, then the lists.
 pub(super) fn render(
@@ -299,12 +299,7 @@ fn identity(
                         .child(companion.name.clone()),
                 )
                 .when(is_current, |line| {
-                    line.child(crate::ui::widgets::status_pill(
-                        "表示中",
-                        Some(theme.mint),
-                        theme.mint_soft,
-                        theme.mint_fg,
-                    ))
+                    line.child(StatusTone::Ok.pill("表示中", theme))
                 }),
         )
         .child(

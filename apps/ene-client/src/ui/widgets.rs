@@ -303,9 +303,8 @@ where
 
 /// Semantic state a [`status_pill`] reports.
 ///
-/// Settings rows still hand `status_pill` their own palette colors, so a pill
-/// that reports state from the UI layer picks a tone instead and the pastel
-/// vocabulary stays in one place.
+/// A pill that reports state picks a tone, so the pastel vocabulary stays in
+/// one place; only badges with their own palette call `status_pill` directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusTone {
     /// Working, connected or otherwise fine.
@@ -314,6 +313,10 @@ pub(crate) enum StatusTone {
     Neutral,
     /// Present but incomplete, e.g. no candidate to connect to.
     Warn,
+    /// Failed, e.g. a device or authentication error.
+    Danger,
+    /// Inactive, with a muted live dot.
+    Idle,
 }
 
 impl StatusTone {
@@ -323,6 +326,8 @@ impl StatusTone {
             Self::Ok => (Some(theme.mint), theme.mint_soft, theme.mint_fg),
             Self::Neutral => (None, theme.bg_blush, theme.ink_muted),
             Self::Warn => (Some(theme.amber), theme.amber_soft, theme.amber_fg),
+            Self::Danger => (Some(theme.danger), theme.danger_soft, theme.danger_fg),
+            Self::Idle => (Some(theme.ink_placeholder), theme.bg_blush, theme.ink_muted),
         }
     }
 
