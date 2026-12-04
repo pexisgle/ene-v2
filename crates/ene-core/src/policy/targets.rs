@@ -6,7 +6,7 @@ use url::{Host, Url};
 
 /// The kind of typed target a pattern is compared against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TargetKind {
+pub(super) enum TargetKind {
     Path,
     Command,
     Url,
@@ -49,6 +49,15 @@ fn collect_targets<'a>(key: Option<&str>, value: &'a Value, out: &mut Vec<(Targe
         }
         _ => {}
     }
+}
+
+/// Every typed target in an action's arguments, at any depth.
+pub(super) fn action_targets(action: &Action) -> Vec<(TargetKind, &str)> {
+    let mut targets = Vec::new();
+    for (key, value) in &action.arguments {
+        collect_targets(Some(key), value, &mut targets);
+    }
+    targets
 }
 
 /// Collapses repeated separators and `.` segments so aliases of one path
@@ -253,10 +262,7 @@ pub(super) fn pattern_matches(pattern: &str, action: &Action, mode: RuleEffect) 
     if pattern == "*" {
         return true;
     }
-    let mut candidates = Vec::new();
-    for (key, value) in &action.arguments {
-        collect_targets(Some(key), value, &mut candidates);
-    }
+    let candidates = action_targets(action);
     if candidates.is_empty() {
         return false;
     }

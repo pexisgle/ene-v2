@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
-use targets::pattern_matches;
+use targets::{TargetKind, action_targets, pattern_matches};
 use url::Url;
 
 const PATH_KEYS: &[&str] = &["path", "file", "file_path", "directory", "dir"];
@@ -70,25 +70,14 @@ impl fmt::Display for Effect {
     }
 }
 
-#[derive(Debug)]
-pub struct UnknownEffect;
-
-impl fmt::Display for UnknownEffect {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("unknown effect")
-    }
-}
-
-impl std::error::Error for UnknownEffect {}
-
 impl FromStr for Effect {
-    type Err = UnknownEffect;
+    type Err = ();
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|effect| effect.name().eq_ignore_ascii_case(text))
-            .ok_or(UnknownEffect)
+            .ok_or(())
     }
 }
 
@@ -371,39 +360,19 @@ fn hard_denied(action: &Action) -> bool {
     {
         return true;
     }
-    action
-        .arguments
-        .iter()
-        .any(|(key, value)| prohibited_argument(key, value, effect))
+    action_targets(action)
+        .into_iter()
+        .any(|(kind, value)| match kind {
+            TargetKind::Url => Url::parse(value).is_ok_and(|url| !crate::net::safe_http_url(&url)),
+            // Only destructive shell arguments are hard-blocked; everything else
+            // stays subject to the normal effect gating and approval.
+            TargetKind::Command => denied_command(value),
+            TargetKind::Path => effect != Effect::Read && protected_path(value),
+        })
 }
 
 fn is_key(keys: &[&str], key: &str) -> bool {
     keys.iter().any(|known| known.eq_ignore_ascii_case(key))
-}
-
-fn prohibited_argument(key: &str, value: &Value, effect: Effect) -> bool {
-    match value {
-        Value::Object(entries) => entries
-            .iter()
-            .any(|(name, value)| prohibited_argument(name, value, effect)),
-        Value::Array(values) => values
-            .iter()
-            .any(|value| prohibited_argument(key, value, effect)),
-        Value::String(value) => {
-            if is_key(URL_KEYS, key)
-                && Url::parse(value).is_ok_and(|url| !crate::net::safe_http_url(&url))
-            {
-                return true;
-            }
-            if effect != Effect::Read && is_key(PATH_KEYS, key) {
-                return protected_path(value);
-            }
-            // Only destructive shell arguments are hard-blocked; everything else
-            // stays subject to the normal effect gating and approval.
-            is_key(COMMAND_KEYS, key) && denied_command(value)
-        }
-        _ => false,
-    }
 }
 
 /// Whether a path escapes upward or names a protected system location, after
