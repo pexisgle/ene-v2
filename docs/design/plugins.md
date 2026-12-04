@@ -166,7 +166,7 @@ export function start(ene) {
 | アバター | `ene.avatar.expression(name)`・`motion(name, {loop})`・`lookAt({yaw, pitch})` | 表情・モーション（`motions` に宣言したもの、または同梱のもの）・視線。どれも `{character}` で対象を選び、省くとこの端末の全キャラクター | 実装済み |
 | ツール | `ene.tools.register({name, description, parameters, confirm, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる | 実装済み |
 | 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
-| イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）。毎フレーム・ポインター・前面ウィンドウ・画面ロックは今後追加する | 一部 |
+| イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）と `lock`（`{locked}`、Linux）。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く。毎フレーム・ポインターは今後追加する | 一部 |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
 | シーン | `ene.scene.add(model, {bone, offset, rotation, scale, character})`・`set(id, options)`・`remove(id)` | プラグインのフォルダーにある glTF（`.glb`/`.gltf`）をキャラクターの骨（`head`・`rightHand` など VRM の骨名、省くと足元）に取り付ける。`offset` は骨からの位置（m）、`rotation` は XYZ の角度（度）。`add` は ID を返し、プラグインが止まると消える。1 キャラクターに 32 個まで。パーティクル・独自シェーダー（WGSL）・アニメーションは今後追加する | 一部 |
 | 発話 | `ene.speak` | キャラクターに話させる（読み上げはホスト経由） | 未実装 |

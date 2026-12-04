@@ -264,6 +264,18 @@ fn init_tracing() {
         .try_init();
 }
 
+/// The desktop settings file and what it holds.
+fn load_local(args: &Args, dirs: &ProjectDirs) -> Result<(PathBuf, Local)> {
+    let config = args
+        .config_dir
+        .as_deref()
+        .unwrap_or_else(|| dirs.config_local_dir())
+        .join("desktop-v2.json");
+    std::fs::create_dir_all(config.parent().context("desktop config path missing")?)?;
+    let local = Local::load(&config)?;
+    Ok((config, local))
+}
+
 fn main() -> Result<()> {
     let mut args = Args::parse();
     args.plugin.sort();
@@ -273,13 +285,7 @@ fn main() -> Result<()> {
         return plugins::native::serve(library);
     }
     let dirs = ProjectDirs::from("", "", "ene").context("cannot locate user directories")?;
-    let config = args
-        .config_dir
-        .as_deref()
-        .unwrap_or_else(|| dirs.config_local_dir())
-        .join("desktop-v2.json");
-    std::fs::create_dir_all(config.parent().context("desktop config path missing")?)?;
-    let mut local = Local::load(&config)?;
+    let (config, mut local) = load_local(&args, &dirs)?;
     let paths = Paths::resolve(&args, &dirs)?;
     let stop = CancellationToken::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -301,13 +307,18 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
+    let desktop = plugins::Desktop {
+        renderer: renderer.clone(),
+        touches: interactions.subscribe(),
+        #[cfg(target_os = "linux")]
+        lock: screen_lock.clone(),
+    };
     let (plugin_catalog, selected, missing) = plugins::launch(
         &runtime,
-        renderer.clone(),
+        desktop,
         &paths,
         local.desktop_plugins.clone(),
         &args.plugin,
-        interactions.subscribe(),
     )?;
     if missing || selected.unavailable {
         let _sent = updates.try_send(network::Update::Notice(

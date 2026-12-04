@@ -61,3 +61,42 @@ async fn bundled_plugins_run_until_turned_off_and_added_ones_once_enabled() -> R
     assert!(selected.rows.iter().all(|row| row.id != "party"));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn plugins_hear_when_the_desktop_locks() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (effects, mut shown) = tokio::sync::mpsc::unbounded_channel();
+    let catalog = Catalog::with_roots(
+        temp.path().join("app"),
+        temp.path().join("data"),
+        Preferences::default(),
+        effects,
+    );
+    write_plugin(
+        &temp.path().join("app/guard"),
+        "guard",
+        "export function start(ene) {
+            ene.on('lock', ({ locked }) => ene.avatar.expression(locked ? 'sleepy' : 'happy'));
+        }",
+    )?;
+    catalog.resolve().await;
+    let (state, lock) = tokio::sync::watch::channel(None);
+    tokio::spawn(crate::plugins::forward_lock(catalog.clone(), lock));
+    for locked in [Some(true), Some(true), None, Some(false)] {
+        state.send(locked)?;
+        tokio::task::yield_now().await;
+    }
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let effect = tokio::time::timeout(std::time::Duration::from_secs(5), shown.recv())
+            .await?
+            .context("effect")?;
+        if let crate::plugins::Action::Expression(name) = effect.action {
+            seen.extend(name);
+        }
+    }
+    assert_eq!(seen, ["sleepy", "happy"]);
+    assert!(shown.try_recv().is_err());
+    Ok(())
+}

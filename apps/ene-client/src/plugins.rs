@@ -112,24 +112,33 @@ fn command(action: &Action, character: String, assets: &std::path::Path) -> Opti
     })
 }
 
+/// What plugins see of this desktop.
+pub(crate) struct Desktop {
+    pub renderer: Option<Renderer>,
+    pub touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
+    #[cfg(target_os = "linux")]
+    pub lock: crate::screen_lock::LockState,
+}
+
 /// Starts this launch's plugins: the catalog, what it started, and whether
 /// a `--plugin` folder could not be read.
 pub(crate) fn launch(
     runtime: &tokio::runtime::Runtime,
-    renderer: Option<Renderer>,
+    desktop: Desktop,
     paths: &crate::Paths,
     preferences: Preferences,
     folders: &[PathBuf],
-    touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
 ) -> Result<(Catalog, catalog::Selection, bool)> {
     let (effects, shown) = mpsc::unbounded_channel();
-    if let Some(renderer) = renderer {
+    if let Some(renderer) = desktop.renderer {
         runtime.spawn(show(shown, renderer, paths.assets.clone()));
     }
     let mut catalog = Catalog::new(&paths.plugin_data, preferences, effects)?;
     let missing = !catalog.restore(folders).is_empty();
     let selected = runtime.block_on(catalog.resolve());
-    runtime.spawn(forward_touches(catalog.clone(), touches));
+    runtime.spawn(forward_touches(catalog.clone(), desktop.touches));
+    #[cfg(target_os = "linux")]
+    runtime.spawn(forward_lock(catalog.clone(), desktop.lock));
     Ok((catalog, selected, missing))
 }
 
@@ -155,6 +164,21 @@ pub(crate) async fn forward_touches(
             }
             Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Tells plugins when the desktop is locked or unlocked.
+#[cfg(target_os = "linux")]
+pub(super) async fn forward_lock(catalog: Catalog, mut lock: crate::screen_lock::LockState) {
+    let mut last = None;
+    while lock.changed().await.is_ok() {
+        let locked = *lock.borrow_and_update();
+        if let Some(locked) = locked
+            && last != Some(locked)
+        {
+            last = Some(locked);
+            catalog.emit("lock", &json!({"locked": locked})).await;
         }
     }
 }
