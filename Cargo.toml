@@ -129,3 +129,33 @@ debug = "line-tables-only"
 [profile.ci.package."*"]
 opt-level = 0
 debug = false
+
+# Unoptimized Cranelift takes tens of seconds to compile one bundled plugin,
+# which pushed the plugin loader tests past the nextest timeout. Optimizing the
+# compiler alone keeps the rest of the CI build fast.
+[profile.ci.package.cranelift-assembler-x64]
+opt-level = 3
+
+[profile.ci.package.cranelift-bforest]
+opt-level = 3
+
+[profile.ci.package.cranelift-codegen]
+opt-level = 3
+
+[profile.ci.package.cranelift-entity]
+opt-level = 3
+
+[profile.ci.package.cranelift-frontend]
+opt-level = 3
+
+[profile.ci.package.regalloc2]
+opt-level = 3
+
+[profile.ci.package.wasmparser]
+opt-level = 3
+
+[profile.ci.package.wasmtime-environ]
+opt-level = 3
+
+[profile.ci.package.wasmtime-internal-cranelift]
+opt-level = 3
