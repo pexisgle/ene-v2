@@ -92,7 +92,7 @@ pub(crate) async fn memories(
     let mut seen: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
     if rows.len() < CONTEXT_LIMIT {
         let recent: Vec<super::MemoryRow> = sqlx::query_as(
-            "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m
+            "SELECT m.* FROM memories m
              WHERE (m.companion_id=? OR m.shared=1) ORDER BY (m.importance<=1) DESC,m.updated_at DESC LIMIT 40",
         ).bind(companion).fetch_all(&mut *db).await?;
         for row in recent {

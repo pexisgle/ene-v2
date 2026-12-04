@@ -82,11 +82,9 @@ impl TurnRunner {
             crate::memory::vectors::recall(
                 &self.db,
                 &model,
-                crate::memory::vectors::Recall {
-                    companion: &dialogue.companion,
-                    question: &context.input,
-                    memories: &context.memories,
-                },
+                &dialogue.companion,
+                &context.input,
+                &context.memories,
                 &dialogue.cancel,
             )
             .await

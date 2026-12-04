@@ -99,12 +99,12 @@ async fn embed_isolated(
 
 async fn embed_one(model: &Model, row: &MemoryRow, cancel: &CancellationToken) -> Result<Vec<f64>> {
     let input = vec![truncate(&row.text, 1500).to_owned()];
-    let vectors = model.embed(input, cancel).await?;
-    anyhow::ensure!(vectors.len() == 1, "provider returned no embedding");
-    vectors
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("provider returned no embedding"))
+    let [vector]: [Vec<f64>; 1] = model
+        .embed(input, cancel)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("provider returned no embedding"))?;
+    Ok(vector)
 }
 
 /// Retries a rejected batch one memory at a time. Returns what succeeded, and

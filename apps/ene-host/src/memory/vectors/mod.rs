@@ -219,14 +219,11 @@ async fn persist(
 pub(crate) async fn recall(
     db: &SqlitePool,
     model: &Model,
-    parameters: Recall<'_>,
+    companion: &str,
+    question: &str,
+    memories: &[Memory],
     cancel: &CancellationToken,
 ) -> Result<Vec<Memory>> {
-    let Recall {
-        companion,
-        question,
-        memories,
-    } = parameters;
     let (space, query) = embedding_of(db, model, question, cancel).await?;
     let rows = candidates(db, companion, 2, false, None, CANDIDATES).await?;
     let semantic = similarities(db, model, &space, &query, &rows, cancel).await?;
@@ -290,41 +287,38 @@ pub(crate) async fn search_hybrid(
         let ranked = similarities(db, model, &space, &query, &rows, cancel).await?;
         Ok::<_, anyhow::Error>((rows, ranked))
     };
-    let (rows, ranked) = match tokio::time::timeout(SEARCH_TIMEOUT, vector).await {
-        Ok(Ok(vector)) => vector,
-        Ok(Err(error)) => {
+    let vector = tokio::time::timeout(SEARCH_TIMEOUT, vector)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+    let (rows, ranked) = match vector {
+        Ok(vector) => vector,
+        Err(error) => {
             tracing::debug!(%error, "vector search unavailable; keeping lexical hits");
-            return lexical.into_iter().map(|(memory, _)| memory).collect();
-        }
-        Err(_) => {
-            tracing::debug!("vector search timed out; keeping lexical hits");
-            return lexical.into_iter().map(|(memory, _)| memory).collect();
+            return lexical.into_iter().map(Memory::from).collect();
         }
     };
-    let lexical_ids: Vec<&String> = lexical.iter().map(|(memory, _)| &memory.id).collect();
+    let lexical_ids: Vec<&String> = lexical.iter().map(|row| &row.id).collect();
     let ranked = ranked.into_iter().take(SEMANTIC_HITS).collect::<Vec<_>>();
     let semantic_ids: Vec<&String> = ranked.iter().map(|(index, _)| &rows[*index].id).collect();
     let ranks: HashMap<String, f64> = recall_rank([lexical_ids, semantic_ids])
         .into_iter()
         .map(|(id, rank)| (id.to_owned(), rank))
         .collect();
-    let mut found: HashMap<String, (Memory, i64)> = lexical
+    let mut found: HashMap<String, MemoryRow> = lexical
         .into_iter()
-        .map(|(memory, last_used)| (memory.id.clone(), (memory, last_used)))
+        .map(|row| (row.id.clone(), row))
         .collect();
     for (index, _) in &ranked {
         let row = &rows[*index];
-        found
-            .entry(row.id.clone())
-            .or_insert_with(|| (Memory::from(row.clone()), row.last_used));
+        found.entry(row.id.clone()).or_insert_with(|| row.clone());
     }
     let now = crate::actor::now();
-    let mut scored: Vec<(Memory, f64)> = found
+    let mut scored: Vec<(MemoryRow, f64)> = found
         .into_values()
-        .filter_map(|(memory, last_used)| {
-            let relevance = *ranks.get(&memory.id)?;
-            let importance = u8::try_from(memory.importance).unwrap_or(u8::MAX);
-            Some((memory, recall_score(relevance, importance, last_used, now)))
+        .filter_map(|row| {
+            let relevance = *ranks.get(&row.id)?;
+            let score = recall_score(relevance, row.importance, row.last_used, now);
+            Some((row, score))
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -333,22 +327,14 @@ pub(crate) async fn search_hybrid(
             .then_with(|| a.0.id.cmp(&b.0.id))
     });
     scored.truncate(limit);
-    scored.into_iter().map(|(memory, _)| memory).collect()
+    scored.into_iter().map(|(row, _)| row.into()).collect()
 }
 
-/// What one dialogue turn recalls.
-pub(crate) struct Recall<'a> {
-    pub companion: &'a str,
-    pub question: &'a str,
-    pub memories: &'a [Memory],
-}
-
-/// What one explicit search fuses: the lexical hits already found, each with
-/// the `last_used` its relevance score decays from.
+/// What one explicit search fuses: the lexical hits already found.
 pub(crate) struct Hybrid<'a> {
     pub companion: &'a str,
     pub question: &'a str,
-    pub lexical: Vec<(Memory, i64)>,
+    pub lexical: Vec<MemoryRow>,
     pub limit: usize,
 }
 
@@ -455,6 +441,18 @@ mod tests {
         Ok(())
     }
 
+    fn row(id: &str) -> MemoryRow {
+        MemoryRow {
+            id: id.into(),
+            companion_id: "ene".into(),
+            revision: 1,
+            text: "紅茶が好き".into(),
+            importance: 6,
+            last_used: now(),
+            ..Default::default()
+        }
+    }
+
     fn memory(id: &str) -> Memory {
         Memory {
             id: id.into(),
@@ -495,7 +493,7 @@ mod tests {
         let model = embedding_model(&db, state.path(), &endpoint, 3).await?;
         remember(&db, "tea", "紅茶が好き").await?;
         remember(&db, "drinks", "温かい飲み物が好み").await?;
-        let lexical = vec![(memory("tea"), now())];
+        let lexical = vec![row("tea")];
         let hits = search_hybrid(
             &db,
             &model,
@@ -515,7 +513,7 @@ mod tests {
         );
         // A provider that cannot answer leaves the lexical hits standing.
         let offline = embedding_model(&db, state.path(), "http://127.0.0.1:1", 0).await?;
-        let lexical = vec![(memory("tea"), now())];
+        let lexical = vec![row("tea")];
         let hits = search_hybrid(
             &db,
             &offline,
@@ -582,11 +580,9 @@ mod tests {
         let hits = recall(
             &db,
             &model,
-            Recall {
-                companion: "ene",
-                question: "original lexical match",
-                memories: &[memory("oldest")],
-            },
+            "ene",
+            "original lexical match",
+            &[memory("oldest")],
             &cancel,
         )
         .await?;

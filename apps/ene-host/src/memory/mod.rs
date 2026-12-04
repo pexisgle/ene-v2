@@ -21,7 +21,7 @@ pub(crate) use reflection::{
     ReflectionProgress, commit_reflection, memories as reflection_memories,
 };
 
-#[derive(Clone, FromRow)]
+#[derive(Clone, Default, FromRow)]
 pub(crate) struct MemoryRow {
     pub(crate) id: String,
     companion_id: String,
@@ -72,7 +72,7 @@ async fn search(
         // `?` binds `include_superseded`: corrected memories stay reachable for
         // explicit search while automatic recall only sees current ones.
         let rows: Vec<MemoryRow> = sqlx::query_as(
-            "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid
+            "SELECT m.* FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid
              WHERE memory_fts MATCH ? AND (m.companion_id=? OR m.shared=1) AND m.importance>=? AND (m.superseded_by IS NULL OR ?)
              ORDER BY rank,m.id LIMIT ?",
         )
@@ -83,7 +83,7 @@ async fn search(
         }
     }
     Ok(sqlx::query_as(
-        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (m.companion_id=? OR m.shared=1) AND m.importance>=? AND (m.superseded_by IS NULL OR ?)
+        "SELECT m.* FROM memories m WHERE (m.companion_id=? OR m.shared=1) AND m.importance>=? AND (m.superseded_by IS NULL OR ?)
          AND instr(lower(m.text), lower(?))>0 ORDER BY m.importance DESC,m.last_used DESC,m.id LIMIT ?",
     )
     .bind(companion).bind(minimum).bind(include_superseded).bind(query).bind(limit)
@@ -130,7 +130,7 @@ pub(crate) async fn put_mind(actor: &mut Actor, request: w::MindChange) -> Resul
 pub(crate) async fn recall(actor: &Actor, companion: &str, query: &str) -> Result<Vec<w::Memory>> {
     let mut db = actor.db.acquire().await?;
     let pinned: Vec<MemoryRow> = sqlx::query_as(
-        "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10 AND superseded_by IS NULL
+        "SELECT m.* FROM memories m WHERE (companion_id=? OR shared=1) AND importance=10 AND superseded_by IS NULL
          ORDER BY max(last_used,updated_at) DESC,id LIMIT 64",
     ).bind(companion).fetch_all(&mut *db).await?;
     let selected = pinned_within(pinned);
@@ -206,13 +206,7 @@ pub(crate) async fn search_memories(
     let lexical = {
         let mut read = db.acquire().await?;
         search(&mut read, companion, query, 0, limit, true).await?
-    }
-    .into_iter()
-    .map(|row| {
-        let last_used = row.last_used;
-        (row.into(), last_used)
-    })
-    .collect::<Vec<_>>();
+    };
     Ok(match embedding_model(models, db, companion).await {
         Some(model) => {
             let hybrid = crate::memory::vectors::Hybrid {
@@ -223,7 +217,7 @@ pub(crate) async fn search_memories(
             };
             crate::memory::vectors::search_hybrid(db, &model, hybrid, cancel).await
         }
-        None => lexical.into_iter().map(|(memory, _)| memory).collect(),
+        None => lexical.into_iter().map(Into::into).collect(),
     })
 }
 

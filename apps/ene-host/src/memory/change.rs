@@ -53,9 +53,13 @@ pub(crate) async fn change_memory(
         insert(&mut tx, &value, None).await?;
     } else {
         let previous = sqlx::query_as::<_, MemoryRow>(
-            "SELECT m.id,m.companion_id,m.revision,m.shared,m.text,m.importance,m.provenance,m.superseded_by,m.last_used FROM memories m WHERE id=? AND (companion_id=? OR shared=1)"
-        ).bind(&value.id).bind(&value.companion_id).fetch_optional(&mut *tx).await?
-            .ok_or_else(|| missing("memory not found"))?;
+            "SELECT m.* FROM memories m WHERE id=? AND (companion_id=? OR shared=1)",
+        )
+        .bind(&value.id)
+        .bind(&value.companion_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| missing("memory not found"))?;
         if previous.revision != key.revision {
             return Err(conflict("memory changed"));
         }
