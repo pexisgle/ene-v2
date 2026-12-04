@@ -114,7 +114,8 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let extra: &[usize] = match kind {
         w::ProviderKind::McpStdio => &[CWD, ENV, SECRET_ENV],
         w::ProviderKind::McpHttp => &[CREDENTIAL_ENV, AUTH_HEADER, HEADERS],
-        w::ProviderKind::Plugin => &[CREDENTIAL_ENV],
+        // The service picker fills in the package; its IDs are for hand edits.
+        w::ProviderKind::Plugin => &[PLUGIN_ID, ENTRYPOINT, CREDENTIAL_ENV],
         _ => &[ADAPTER, CREDENTIAL_ENV],
     };
     div()
@@ -130,9 +131,6 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
         .when(stdio, |body| body.children(fields(&[COMMAND, ARGS])))
-        .when(kind == w::ProviderKind::Plugin, |body| {
-            body.children(fields(&[PLUGIN_ID, ENTRYPOINT]))
-        })
         .when(google, |body| {
             body.child(schema_options::render(settings, &theme, cx))
         })
