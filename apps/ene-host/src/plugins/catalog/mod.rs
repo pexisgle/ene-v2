@@ -176,6 +176,41 @@ impl ResolvedProvider {
     }
 }
 
+const OUTSIDE_DESTINATIONS: &str =
+    "connection endpoint is outside the plugin's declared destinations";
+
+fn reaches(provider: &ProviderConfiguration, endpoint: &url::Url) -> bool {
+    provider.custom_endpoint
+        || provider
+            .destinations
+            .iter()
+            .filter_map(|dest| check_endpoint(dest).ok())
+            .any(|dest| dest.origin() == endpoint.origin())
+}
+
+/// Refuses, when a connection is saved, a URL its package would never send to,
+/// so the mistake shows in the form rather than on the first request.
+pub(crate) async fn check_destination(db: &SqlitePool, connection: &w::Connection) -> Result<()> {
+    let plugin =
+        store::get::<w::Plugin>(&mut *db.acquire().await?, "plugin", &connection.plugin_id).await?;
+    let Some(plugin) = plugin else {
+        return Ok(());
+    };
+    let Some(package) = super::load_registered(db, &plugin).await? else {
+        return Ok(());
+    };
+    let provider = package
+        .entry(&connection.entrypoint)
+        .ok()
+        .and_then(|entry| entry.provider.as_ref());
+    match provider {
+        Some(provider) if !reaches(provider, &check_endpoint(&connection.endpoint)?) => {
+            Err(invalid(OUTSIDE_DESTINATIONS))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) async fn resolve(
     db: &SqlitePool,
     connection: &w::Connection,
@@ -217,16 +252,8 @@ pub(crate) async fn resolve(
         .cloned()
         .unwrap_or_default();
     let mut endpoint = check_endpoint(&connection.endpoint)?;
-    if !provider.custom_endpoint
-        && !provider
-            .destinations
-            .iter()
-            .filter_map(|dest| check_endpoint(dest).ok())
-            .any(|dest| dest.origin() == endpoint.origin())
-    {
-        return Err(denied(
-            "connection endpoint is outside the plugin's declared destinations",
-        ));
+    if !reaches(&provider, &endpoint) {
+        return Err(denied(OUTSIDE_DESTINATIONS));
     }
     if let Some(path) = &op.path {
         endpoint.set_path(path);

@@ -69,6 +69,9 @@ async fn bundled_operations_resolve_by_role_with_the_shipped_preset_counts() -> 
     let custom = resolve(&db, &local("openai-compatible"), None).await?;
     assert_eq!(custom.endpoint, "http://127.0.0.1:1234/v1");
     assert!(resolve(&db, &local("openai"), None).await.is_err());
+    // The same mistake is refused when the connection is saved.
+    check_destination(&db, &local("openai-compatible")).await?;
+    assert!(check_destination(&db, &local("openai")).await.is_err());
 
     host.shutdown.cancel();
     running.await?;
