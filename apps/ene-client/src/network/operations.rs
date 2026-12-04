@@ -37,13 +37,9 @@ impl Executor {
         let result = async {
             let args: Value = serde_json::from_str(&command.arguments_json)?;
             if command.capability == "eye.watch" {
-                ensure!(self.device.eyes_enabled, "the eyes are off");
                 ensure!(
-                    self.device
-                        .capabilities
-                        .iter()
-                        .any(|cap| cap.name == "eye.watch"),
-                    "this platform cannot watch windows"
+                    super::session::device_can_watch(&self.device),
+                    "the eyes are off or this platform cannot watch windows"
                 );
                 *self.watch.lock() = super::observation::Watch::parse(args)?;
                 return Ok(None);
