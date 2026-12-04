@@ -5,7 +5,7 @@
 //! press away instead of buried inside the provider form.
 
 use super::*;
-use crate::ui::widgets::{ButtonStyle, StatusTone};
+use crate::ui::widgets::{ButtonStyle, StatusTone, take_secret};
 
 const ENDPOINT: &str = "検索エンドポイント URL";
 const API_KEY: &str = "API キー（不要なエンジンは空欄）";
@@ -231,9 +231,11 @@ impl SearchCard {
                         cx,
                         |window, gpui, cx| {
                             let settings = window.editor();
-                            let action = settings.search.action(settings, cx);
-                            let Some(action) = action else { return };
-                            settings.search.inputs.clear_key(gpui, cx);
+                            let secret = take_secret(&settings.search.inputs.secret, gpui, cx)
+                                .filter(|value| !value.trim().is_empty());
+                            let Some(action) = settings.search.action(settings, secret, cx) else {
+                                return;
+                            };
                             settings.search.open = false;
                             window.apply_settings(action, cx);
                         },
@@ -243,7 +245,7 @@ impl SearchCard {
     }
 
     /// The connection the card saves: the saved engine updated, or a new one.
-    fn action(&self, settings: &Settings, cx: &App) -> Option<Action> {
+    fn action(&self, settings: &Settings, secret: Option<String>, cx: &App) -> Option<Action> {
         let connections = &settings.data.connections;
         let adapter = self.adapter(active(connections))?;
         let endpoint = self.inputs.endpoint.read(cx).value().trim().to_owned();
@@ -261,11 +263,7 @@ impl SearchCard {
             });
         connection.endpoint = endpoint;
         connection.enabled = true;
-        Some(Action::SetupSearch {
-            connection,
-            secret: Some(self.inputs.secret.read(cx).unmask_value().to_string())
-                .filter(|value| !value.trim().is_empty()),
-        })
+        Some(Action::SetupSearch { connection, secret })
     }
 }
 

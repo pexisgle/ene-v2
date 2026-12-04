@@ -4,7 +4,7 @@
 //! client prefers it over local discovery on the next launch.
 
 use super::*;
-use crate::ui::widgets::ButtonStyle;
+use crate::ui::widgets::{ButtonStyle, take_secret};
 
 /// The whole `ホスト接続先` block: heading, mode row and the collapsible form.
 pub(super) fn card(settings: &Settings, connected: bool, cx: &Context<Window>) -> AnyElement {
@@ -112,20 +112,12 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                     cx,
                     |window, gpui, cx| {
                         let settings = window.editor();
-                        let endpoint = settings.remote_endpoint.read(cx).value().trim().to_owned();
-                        let token = settings
-                            .remote_token
-                            .read(cx)
-                            .unmask_value()
-                            .trim()
-                            .to_owned();
-                        settings
-                            .remote_token
-                            .update(cx, |input, cx| input.set_value("", gpui, cx));
+                        let endpoint = settings.remote_endpoint.read(cx).value().to_string();
+                        let token = take_secret(&settings.remote_token, gpui, cx);
                         window.apply_settings(
                             Action::RemoteHost(Some(crate::network::HostTarget {
                                 endpoint,
-                                token,
+                                token: token.unwrap_or_default(),
                             })),
                             cx,
                         );
