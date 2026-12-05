@@ -177,16 +177,14 @@ pub struct PropConfig {
     /// Degrees around X, then Y, then Z.
     pub rotation: [f32; 3],
     pub scale: f32,
+    /// Degrees per second the model turns around its own X, Y and Z axes.
+    pub spin: [f32; 3],
 }
 
 impl PropConfig {
-    pub(crate) fn transform(&self) -> glam::Mat4 {
+    pub(crate) fn rotation(&self) -> glam::Quat {
         let [x, y, z] = self.rotation.map(f32::to_radians);
-        glam::Mat4::from_scale_rotation_translation(
-            Vec3::splat(self.scale),
-            glam::Quat::from_euler(glam::EulerRot::XYZ, x, y, z),
-            Vec3::from_array(self.offset),
-        )
+        glam::Quat::from_euler(glam::EulerRot::XYZ, x, y, z)
     }
 
     pub fn valid(&self) -> bool {
@@ -197,6 +195,7 @@ impl PropConfig {
                 .offset
                 .iter()
                 .chain(&self.rotation)
+                .chain(&self.spin)
                 .all(|v| v.is_finite() && v.abs() <= 1e4)
     }
 }

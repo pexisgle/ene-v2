@@ -23,10 +23,19 @@ use tokio_util::sync::CancellationToken;
 /// Desktop actions that may wait for a busy UI before the newest is shed.
 const MAX_PENDING_ACTIONS: usize = 32;
 
+/// Something the pointer did to a character on this desktop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AvatarTouch {
     pub(crate) character: String,
-    pub(crate) region: Option<TouchRegion>,
+    pub(crate) gesture: Gesture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    /// A click, on the part of the character it landed on.
+    Click(Option<TouchRegion>),
+    /// The character was picked up (`true`) or put down.
+    Drag(bool),
 }
 
 #[derive(Clone)]
@@ -314,6 +323,10 @@ impl Bridge {
                 position,
             }),
             Event::Drag { character, active } => {
+                let _unobserved = self.perception.send(AvatarTouch {
+                    character: character.clone(),
+                    gesture: Gesture::Drag(active),
+                });
                 let reselected = self.behavior.drag(&character, active);
                 if !active
                     && let Some(PendingCommand { request, reply, .. }) =
@@ -342,7 +355,7 @@ impl Bridge {
     ) -> Option<Request> {
         let _unobserved = self.perception.send(AvatarTouch {
             character: character.clone(),
-            region: touch,
+            gesture: Gesture::Click(touch),
         });
         let motion = touch.and_then(|region| {
             let id = self.next.fetch_add(1, Ordering::Relaxed);

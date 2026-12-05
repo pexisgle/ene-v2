@@ -228,13 +228,15 @@ impl Character {
         }
     }
 
-    /// Shows, moves or (with `None`) removes the prop `id`. A changed model
-    /// loads in the background; the old one stays until it is ready.
+    /// Shows, moves or (with `None`) removes the prop `id`. A move takes
+    /// `duration` seconds. A changed model loads in the background; the old
+    /// one stays until it is ready.
     pub fn set_prop(
         &mut self,
         loader: &Loader,
         id: String,
         config: Option<crate::PropConfig>,
+        duration: f32,
     ) -> Result<()> {
         let index = self.props.iter().position(|prop| prop.id == id);
         let Some(config) = config else {
@@ -244,9 +246,13 @@ impl Character {
             return Ok(());
         };
         anyhow::ensure!(config.valid(), "invalid prop placement");
+        anyhow::ensure!(
+            duration.is_finite() && (0.0..=600.).contains(&duration),
+            "invalid move duration"
+        );
         match index {
-            Some(index) if self.props[index].config.model == config.model => {
-                self.props[index].config = config;
+            Some(index) if self.props[index].config().model == config.model => {
+                self.props[index].retarget(config, duration);
             }
             Some(index) => self.props[index] = Prop::load(loader, id, config)?,
             None => {
@@ -432,7 +438,8 @@ impl Character {
                 .map_or(Mat4::IDENTITY, |node| avatar.world[node])
         };
         for prop in &mut self.props {
-            if let Err(error) = prop.update(bone(prop.config.bone.as_deref()), gpu) {
+            let attached = bone(prop.config().bone.as_deref());
+            if let Err(error) = prop.update(dt, attached, gpu) {
                 tracing::warn!(prop = %prop.id, %error, "the prop cannot be drawn");
                 prop.model = None;
             }

@@ -79,7 +79,7 @@ impl Catalog {
         ))
     }
 
-    fn with_roots(
+    pub(in crate::plugins) fn with_roots(
         bundled: PathBuf,
         user: PathBuf,
         preferences: Preferences,

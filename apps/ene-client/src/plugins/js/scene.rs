@@ -14,11 +14,13 @@ pub(super) enum Object {
 }
 
 impl Object {
-    fn action(&self, id: String) -> Action {
+    /// The action that shows this object, moving there over `duration` seconds.
+    fn action(&self, id: String, duration: f32) -> Action {
         match self {
             Self::Prop(prop) => Action::Prop {
                 id,
                 prop: Some(prop.clone()),
+                duration,
             },
             Self::Emitter(emitter) => Action::Emitter {
                 id,
@@ -30,7 +32,11 @@ impl Object {
     /// The action that takes this object away.
     pub(super) fn removal(&self, id: String) -> Action {
         match self {
-            Self::Prop(_) => Action::Prop { id, prop: None },
+            Self::Prop(_) => Action::Prop {
+                id,
+                prop: None,
+                duration: 0.,
+            },
             Self::Emitter(_) => Action::Emitter { id, emitter: None },
         }
     }
@@ -45,6 +51,9 @@ struct Options {
     offset: Option<[f32; 3]>,
     rotation: Option<[f32; 3]>,
     scale: Option<f32>,
+    spin: Option<[f32; 3]>,
+    /// Seconds a `set` takes to move an object to its new place.
+    duration: Option<f32>,
     rate: Option<f32>,
     burst: Option<u32>,
     lifetime: Option<f32>,
@@ -123,12 +132,17 @@ impl Options {
                 set(&mut prop.offset, self.offset);
                 set(&mut prop.rotation, self.rotation);
                 set(&mut prop.scale, self.scale);
+                set(&mut prop.spin, self.spin);
                 if !prop.valid() {
                     return Err(throw(ctx, "invalid placement"));
                 }
             }
             Object::Emitter(emitter) => {
-                if self.rotation.is_some() || self.scale.is_some() {
+                if self.rotation.is_some()
+                    || self.scale.is_some()
+                    || self.spin.is_some()
+                    || self.duration.is_some()
+                {
                     return Err(throw(ctx, "that option is for objects"));
                 }
                 set(&mut emitter.bone, bone);
@@ -189,12 +203,15 @@ pub(super) fn api<'js>(
             show.clone(),
         );
         move |ctx: &Ctx<'_>, mut object: Object, options: Options| -> rquickjs::Result<String> {
+            if options.duration.is_some() {
+                return Err(throw(ctx, "duration is for set"));
+            }
             let character = options.character.clone();
             options.apply(ctx, &dir, &mut object)?;
             let mut state = state.borrow_mut();
             state.next_scene += 1;
             let id = format!("{plugin}/{}", state.next_scene);
-            show(character.clone(), object.action(id.clone()));
+            show(character.clone(), object.action(id.clone(), 0.));
             state.scene.insert(id.clone(), (character, object));
             Ok(id)
         }
@@ -214,6 +231,7 @@ pub(super) fn api<'js>(
                     offset: [0.; 3],
                     rotation: [0.; 3],
                     scale: 1.,
+                    spin: [0.; 3],
                 };
                 add(&ctx, Object::Prop(prop), read(&ctx, options.0)?)
             },
@@ -239,6 +257,10 @@ pub(super) fn api<'js>(
                 if options.character.is_some() {
                     return Err(throw(&ctx, "an object cannot move to another character"));
                 }
+                let duration = options.duration.unwrap_or(0.);
+                if !(0.0..=600.).contains(&duration) {
+                    return Err(throw(&ctx, "duration must be 0 to 600 seconds"));
+                }
                 let mut state = objects.borrow_mut();
                 let Some((character, object)) = state.scene.get_mut(&id) else {
                     return Err(throw(&ctx, "unknown scene object"));
@@ -246,7 +268,7 @@ pub(super) fn api<'js>(
                 let mut changed = object.clone();
                 options.apply(&ctx, &dir, &mut changed)?;
                 *object = changed;
-                send(character.clone(), object.action(id));
+                send(character.clone(), object.action(id, duration));
                 Ok(())
             },
         )?,

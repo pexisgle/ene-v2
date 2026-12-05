@@ -36,10 +36,12 @@ pub(crate) enum Action {
         yaw: Option<f32>,
         pitch: Option<f32>,
     },
-    /// Shows, moves or (with `None`) removes the scene object `id`.
+    /// Shows, moves over `duration` seconds or (with `None`) removes the
+    /// scene object `id`.
     Prop {
         id: String,
         prop: Option<ene_vrm_wgpu::PropConfig>,
+        duration: f32,
     },
     /// Starts, changes or (with `None`) stops the particle emitter `id`.
     Emitter {
@@ -139,10 +141,11 @@ fn command(action: &Action, character: String, assets: &std::path::Path) -> Opti
             yaw_deg: *yaw,
             pitch_deg: *pitch,
         },
-        Action::Prop { id, prop } => Command::Prop {
+        Action::Prop { id, prop, duration } => Command::Prop {
             character,
             id: id.clone(),
             prop: prop.clone(),
+            duration: *duration,
         },
         Action::Emitter { id, emitter } => Command::Emitter {
             character,
@@ -188,29 +191,32 @@ pub(crate) fn launch(
     Ok((catalog, selected, missing))
 }
 
-/// Tells plugins when a character on this desktop is touched.
+/// Tells plugins when a character on this desktop is clicked (`touch`) or
+/// picked up and put down (`drag`).
 pub(crate) async fn forward_touches(
     catalog: Catalog,
     mut touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
 ) {
+    use crate::overlay::renderer::Gesture;
     use tokio::sync::broadcast::error::RecvError;
     loop {
-        match touches.recv().await {
-            Ok(touch) => {
-                let region = touch.region.map(|region| match region {
+        let touch = match touches.recv().await {
+            Ok(touch) => touch,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        let character = touch.character;
+        let (name, data) = match touch.gesture {
+            Gesture::Click(region) => {
+                let region = region.map(|region| match region {
                     ene_vrm_wgpu::TouchRegion::Head => "head",
                     ene_vrm_wgpu::TouchRegion::Body => "body",
                 });
-                catalog
-                    .emit(
-                        "touch",
-                        &json!({"character": touch.character, "region": region}),
-                    )
-                    .await;
+                ("touch", json!({"character": character, "region": region}))
             }
-            Err(RecvError::Lagged(_)) => {}
-            Err(RecvError::Closed) => return,
-        }
+            Gesture::Drag(active) => ("drag", json!({"character": character, "active": active})),
+        };
+        catalog.emit(name, &data).await;
     }
 }
 

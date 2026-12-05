@@ -517,6 +517,10 @@ async fn report_touch(
     touch: crate::overlay::renderer::AvatarTouch,
     last: &mut HashMap<String, tokio::time::Instant>,
 ) {
+    // Only clicks reach the companion; picking a character up does not.
+    let crate::overlay::renderer::Gesture::Click(region) = touch.gesture else {
+        return;
+    };
     let generation = sources
         .active
         .borrow()
@@ -532,7 +536,7 @@ async fn report_touch(
         return;
     }
     let mut report = json!({"interaction":"click", "character":touch.character});
-    if let Some(region) = touch.region {
+    if let Some(region) = region {
         use crate::overlay::core::avatar::TouchRegion;
         report["target"] = match region {
             TouchRegion::Head => "head",
@@ -756,7 +760,9 @@ mod tests {
         };
         let touch = AvatarTouch {
             character: "ene".into(),
-            region: Some(crate::overlay::core::avatar::TouchRegion::Body),
+            gesture: crate::overlay::renderer::Gesture::Click(Some(
+                crate::overlay::core::avatar::TouchRegion::Body,
+            )),
         };
         for (local, grant) in [(false, true), (true, false), (true, true)] {
             ui.send_modify(|access| access.set(local, false));

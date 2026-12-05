@@ -234,7 +234,7 @@ mod tests {
             reports.try_recv().unwrap(),
             AvatarTouch {
                 character: "companion".into(),
-                region: None
+                gesture: crate::overlay::renderer::Gesture::Click(None)
             }
         );
         assert!(matches!(actions.try_recv(), Ok(tray::Action::Select(id)) if id == "companion"));

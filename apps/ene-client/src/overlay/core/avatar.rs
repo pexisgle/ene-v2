@@ -65,11 +65,13 @@ pub enum Command {
         position: [f32; 2],
         follow_foreground: bool,
     },
-    /// Shows, moves or (with `prop: None`) removes a model attached to the character.
+    /// Shows, moves over `duration` seconds or (with `prop: None`) removes a
+    /// model attached to the character.
     Prop {
         character: String,
         id: String,
         prop: Option<PropConfig>,
+        duration: f32,
     },
     /// Starts, changes or (with `emitter: None`) stops particles on the character.
     Emitter {

@@ -28,6 +28,8 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 /// How long one synchronous run of plugin code may take.
 const BUDGET: Duration = Duration::from_secs(1);
+/// How often `frame` handlers run.
+const FRAME: Duration = Duration::from_micros(33_333);
 const MEMORY: usize = 64 << 20;
 
 pub(super) enum Message {
@@ -94,10 +96,14 @@ pub(super) async fn spawn(setup: Setup) -> Result<(Sender<Message>, Started)> {
 
 #[derive(Default)]
 struct State {
-    handlers: HashMap<String, Vec<Persistent<Function<'static>>>>,
+    /// Event handlers by event name, each with the id that unsubscribes it.
+    handlers: HashMap<String, Vec<(u32, Persistent<Function<'static>>)>>,
+    next_handler: u32,
     tools: Vec<(Tool, Persistent<Function<'static>>)>,
     interpreter: Option<Persistent<Function<'static>>>,
     timers: BTreeMap<(Instant, u32), Persistent<Function<'static>>>,
+    /// When `frame` handlers last ran.
+    last_frame: Option<Instant>,
     next_timer: u32,
     started: bool,
     native: Option<UnboundedSender<super::native::Request>>,
@@ -206,7 +212,16 @@ fn serve(
     id: &str,
 ) {
     loop {
-        let next = state.borrow().timers.keys().next().map(|(at, _)| *at);
+        let next = {
+            let state = state.borrow();
+            let timer = state.timers.keys().next().map(|(at, _)| *at);
+            let frame = state.handlers.contains_key("frame").then(|| {
+                state
+                    .last_frame
+                    .map_or_else(Instant::now, |last| last + FRAME)
+            });
+            timer.into_iter().chain(frame).min()
+        };
         let message = match next {
             Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())),
             None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -222,6 +237,8 @@ fn serve(
                 handle(&ctx, state, message);
             }
             fire_timers(&ctx, state, deadline, id);
+            deadline.set(Instant::now() + BUDGET);
+            fire_frame(&ctx, state);
             deadline.set(Instant::now() + BUDGET);
             if let Err(error) = ctx.drain_jobs() {
                 tracing::warn!(plugin = id, %error, "plugin job failed");
@@ -269,7 +286,7 @@ fn dispatch(ctx: &Ctx<'_>, state: &Shared, name: &str, data: &serde_json::Value)
         .get(name)
         .into_iter()
         .flatten()
-        .cloned()
+        .map(|(_, handler)| handler.clone())
         .collect();
     for handler in handlers {
         let called = handler
@@ -280,6 +297,56 @@ fn dispatch(ctx: &Ctx<'_>, state: &Shared, name: &str, data: &serde_json::Value)
             tracing::warn!(event = name, %error, "plugin event handler failed");
         }
     }
+}
+
+/// Adds `handler` for `event` and returns a function that removes it.
+fn subscribe<'js>(
+    ctx: &Ctx<'js>,
+    state: &Shared,
+    event: String,
+    handler: Function<'js>,
+) -> rquickjs::Result<Function<'js>> {
+    let id = {
+        let mut state = state.borrow_mut();
+        state.next_handler += 1;
+        let id = state.next_handler;
+        state
+            .handlers
+            .entry(event.clone())
+            .or_default()
+            .push((id, Persistent::save(ctx, handler)));
+        id
+    };
+    let state = state.clone();
+    Function::new(ctx.clone(), move || {
+        let mut state = state.borrow_mut();
+        if let Some(handlers) = state.handlers.get_mut(&event) {
+            handlers.retain(|(other, _)| *other != id);
+            if handlers.is_empty() {
+                state.handlers.remove(&event);
+            }
+        }
+    })
+}
+
+/// Runs `frame` handlers with the seconds since the last frame, once a
+/// frame is due.
+fn fire_frame(ctx: &Ctx<'_>, state: &Shared) {
+    let now = Instant::now();
+    let dt = {
+        let mut state = state.borrow_mut();
+        if !state.handlers.contains_key("frame") {
+            state.last_frame = None;
+            return;
+        }
+        match state.last_frame {
+            Some(last) if now < last + FRAME => return,
+            Some(last) => (now - last).as_secs_f32().min(1.),
+            None => 0.,
+        }
+    };
+    state.borrow_mut().last_frame = Some(now);
+    dispatch(ctx, state, "frame", &serde_json::json!({ "dt": dt }));
 }
 
 fn call(
@@ -481,12 +548,7 @@ fn install<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Resu
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, event: String, handler: Function<'js>| {
-                handlers
-                    .borrow_mut()
-                    .handlers
-                    .entry(event)
-                    .or_default()
-                    .push(Persistent::save(&ctx, handler));
+                subscribe(&ctx, &handlers, event, handler)
             },
         )?,
     )?;
@@ -732,12 +794,7 @@ fn native<'js>(ctx: &Ctx<'js>, state: &Shared) -> rquickjs::Result<Object<'js>> 
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, event: String, handler: Function<'js>| {
-                handlers
-                    .borrow_mut()
-                    .handlers
-                    .entry(format!("native:{event}"))
-                    .or_default()
-                    .push(Persistent::save(&ctx, handler));
+                subscribe(&ctx, &handlers, format!("native:{event}"), handler)
             },
         )?,
     )?;

@@ -238,7 +238,7 @@ async fn scene_objects_are_added_moved_removed_and_cleared_on_stop() -> Result<(
                 name: "hat",
                 run: (args, ctx) => {
                     const hat = ene.scene.add("hat.glb", { bone: "head", offset: [0, 0.1, 0], character: ctx.companion });
-                    ene.scene.set(hat, { scale: 2 });
+                    ene.scene.set(hat, { scale: 2, spin: [0, 45, 0], duration: 0.5 });
                     const spare = ene.scene.add("hat.glb");
                     ene.scene.remove(spare);
                     try { ene.scene.add("../outside.glb"); } catch (error) { return { hat, refused: true }; }
@@ -259,20 +259,23 @@ async fn scene_objects_are_added_moved_removed_and_cleared_on_stop() -> Result<(
     let added = next().await?;
     assert_eq!(added.character.as_deref(), Some("ene"));
     assert!(
-        matches!(&added.action, Action::Prop { id, prop: Some(prop) }
+        matches!(&added.action, Action::Prop { id, prop: Some(prop), .. }
         if id == "party/1" && prop.bone.as_deref() == Some("head") && prop.offset == [0., 0.1, 0.])
     );
     assert!(
-        matches!(next().await?.action, Action::Prop { prop: Some(ref prop), .. } if prop.scale == 2.)
+        matches!(next().await?.action, Action::Prop { prop: Some(ref prop), duration, .. }
+            if prop.scale == 2. && prop.spin == [0., 45., 0.] && duration == 0.5)
     );
     assert!(
-        matches!(next().await?.action, Action::Prop { ref id, prop: Some(_) } if id == "party/2")
+        matches!(next().await?.action, Action::Prop { ref id, prop: Some(_), .. } if id == "party/2")
     );
-    assert!(matches!(next().await?.action, Action::Prop { ref id, prop: None } if id == "party/2"));
+    assert!(
+        matches!(next().await?.action, Action::Prop { ref id, prop: None, .. } if id == "party/2")
+    );
     drop(plugin);
     let cleared = next().await?;
     assert_eq!(cleared.character.as_deref(), Some("ene"));
-    assert!(matches!(cleared.action, Action::Prop { ref id, prop: None } if id == "party/1"));
+    assert!(matches!(cleared.action, Action::Prop { ref id, prop: None, .. } if id == "party/1"));
     Ok(())
 }
 
@@ -383,5 +386,88 @@ async fn particles_take_options_and_a_shader_from_the_plugin_folder() -> Result<
         next().await?.action,
         Action::Emitter { emitter: None, .. }
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn frame_handlers_run_until_they_unsubscribe() -> Result<()> {
+    let (plugin, _shown, _dir) = started(
+        r#"
+        export function start(ene) {
+            let frames = 0, total = 0;
+            const stop = ene.on("frame", ({ dt }) => {
+                frames += 1;
+                total += dt;
+                if (frames === 3) stop();
+            });
+            ene.tools.register({
+                name: "count",
+                run: () => new Promise((done) => setTimeout(() => done({ frames, total }), 300)),
+            });
+        }
+        "#,
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    let value = plugin
+        .run_tool("body.plugin.party.count", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(value["frames"], 3);
+    let total = value["total"].as_f64().context("total")?;
+    assert!(
+        (0.05..0.5).contains(&total),
+        "two frame steps took {total}s"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugins_hear_clicks_and_drags() -> Result<()> {
+    use crate::overlay::renderer::{AvatarTouch, Gesture};
+    let temp = tempfile::tempdir()?;
+    let (effects, mut shown) = mpsc::unbounded_channel();
+    let catalog = super::Catalog::with_roots(
+        temp.path().join("app"),
+        temp.path().join("data"),
+        super::Preferences::default(),
+        effects,
+    );
+    write_plugin(
+        &temp.path().join("app/held"),
+        "held",
+        r#"
+        export function start(ene) {
+            ene.on("touch", ({ character, region }) => ene.avatar.expression(region, { character }));
+            ene.on("drag", ({ character, active }) =>
+                ene.avatar.expression(active ? "surprised" : "relaxed", { character }));
+        }
+        "#,
+    )?;
+    catalog.resolve().await;
+    let (touches, receiver) = tokio::sync::broadcast::channel(8);
+    let forwarding = tokio::spawn(super::forward_touches(catalog.clone(), receiver));
+    for gesture in [
+        Gesture::Click(Some(ene_vrm_wgpu::TouchRegion::Head)),
+        Gesture::Drag(true),
+        Gesture::Drag(false),
+    ] {
+        touches.send(AvatarTouch {
+            character: "ene".into(),
+            gesture,
+        })?;
+    }
+    drop(touches);
+    forwarding.await?;
+    let mut faces = Vec::new();
+    for _ in 0..3 {
+        let effect = tokio::time::timeout(Duration::from_secs(5), shown.recv())
+            .await?
+            .context("effect")?;
+        assert_eq!(effect.character.as_deref(), Some("ene"));
+        if let Action::Expression(face) = effect.action {
+            faces.extend(face);
+        }
+    }
+    assert_eq!(faces, ["head", "surprised", "relaxed"]);
     Ok(())
 }

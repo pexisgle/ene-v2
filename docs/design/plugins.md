@@ -166,7 +166,7 @@ export function start(ene) {
 | アバター | `ene.avatar.expression(name)`・`motion(name, {loop})`・`lookAt({yaw, pitch})` | 表情・モーション（`motions` に宣言したもの、または同梱のもの）・視線。どれも `{character}` で対象を選び、省くとこの端末の全キャラクター | 実装済み |
 | ツール | `ene.tools.register({name, description, parameters, confirm, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる | 実装済み |
 | 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
-| イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）と `lock`（`{locked}`、Linux）。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く。毎フレーム・ポインターは今後追加する | 一部 |
+| イベント | `ene.on(name, fn)` | `touch`（クリック。`{character, region}`）・`drag`（持ち上げと着地。`{character, active}`）・`frame`（毎秒 30 回。`{dt}`）・`lock`（`{locked}`、Linux）。戻り値の関数を呼ぶと止まる。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く | 実装済み |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
 | シーン | `ene.scene.add(model, options)`・`emit(options)`・`set(id, options)`・`remove(id)` | `add` はプラグインのフォルダーにある glTF（`.glb`/`.gltf`）を、`emit` はパーティクルをキャラクターの骨に付け、ID を返す（下記）。プラグインが止まると消える | 実装済み |
 | 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
@@ -180,11 +180,11 @@ JavaScript は本体のプロセスで、プラグインごとのスレッドと
 
 ### シーン
 
-どちらも `{character, bone, offset}` で場所を選びます。`bone` は `head`・`rightHand` などの VRM の骨名で、省くと足元です。`offset` は骨からの位置（m）です。`set` は指定した項目だけを変えます。
+どちらも `{character, bone, offset}` で場所を選びます。`bone` は `head`・`rightHand` などの VRM の骨名で、省くと足元です。`offset` は骨からの位置（m）です。`set` は指定した項目だけを変え、`duration`（秒）を付けると今の場所からなめらかに動きます（別の骨へはすぐに移ります）。毎フレームの細かい動きは `ene.on("frame")` で書けます。
 
 | 項目 | `add`（glTF） | `emit`（パーティクル） |
 | --- | --- | --- |
-| 形 | `rotation`（XYZ の角度、度）・`scale` | `size`（直径 m。数か `[生まれたとき, 消えるとき]`）・`color`（0〜1 の `[r, g, b, a]` か、その組） |
+| 形 | `rotation`（XYZ の角度、度）・`scale`・`spin`（XYZ の毎秒の回転、度） | `size`（直径 m。数か `[生まれたとき, 消えるとき]`）・`color`（0〜1 の `[r, g, b, a]` か、その組） |
 | 動き | 骨に付いて動く | `rate`（毎秒の数）・`burst`（最初にまとめて出す数）・`lifetime`（秒）・`speed`（m/秒）・`direction`・`spread`（度）・`gravity`（m/秒²） |
 | 上限 | 1 キャラクターに 32 個 | 1 キャラクターに 16 個、1 つにつき 512 粒 |
 

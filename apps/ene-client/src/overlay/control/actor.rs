@@ -81,10 +81,11 @@ impl Control {
                 character,
                 id,
                 prop,
+                duration,
             } => {
                 ensure!(!id.is_empty() && id.len() <= 128, "invalid prop id");
                 let index = self.index(&character)?;
-                self.characters[index].set_prop(&self.loader, id, prop)?;
+                self.characters[index].set_prop(&self.loader, id, prop, duration)?;
             }
             Command::Emitter {
                 character,
