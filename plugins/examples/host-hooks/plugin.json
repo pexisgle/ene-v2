@@ -1,0 +1,10 @@
+{
+  "id": "host-hooks",
+  "name": "フックの例",
+  "version": "1.0.0",
+  "description": "知覚からメールアドレスを消し、ツールの利用を記録する",
+  "hooks": {
+    "perception": [{ "windows": ["python", "./mask.py"], "linux": ["python3", "./mask.py"], "macos": ["python3", "./mask.py"] }],
+    "after_tool": [{ "windows": ["python", "./log.py"], "linux": ["python3", "./log.py"], "macos": ["python3", "./log.py"] }]
+  }
+}

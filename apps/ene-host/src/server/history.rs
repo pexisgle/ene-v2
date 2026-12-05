@@ -1,100 +1,115 @@
-//! Offline reset of learned state, serialized by the host's state lock.
-use ene_store::Store;
-use std::{error::Error, fs, io, path::Path};
+use crate::store;
+use anyhow::Result;
+use std::{fs, path::Path};
 
-pub(super) fn reset(state: &Path, requested: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let pending = state.join("rig-reset-pending");
-    let already_pending = directory_exists(&pending)?;
-    if !requested && !already_pending {
-        return Ok(());
-    }
+const MARKER: &str = "reset-history";
 
-    let store = Store::open(&state.join("host.sqlite3"))?;
-    let active = state.join("rig");
-    let active_exists = directory_exists(&active)?;
-    if already_pending && active_exists {
-        return Err(io::Error::other("active and pending history directories both exist").into());
-    }
-    if !already_pending {
-        // A restart completes the reset before any agent opens a new log.
-        if active_exists {
-            fs::rename(&active, &pending)?;
-        } else {
-            fs::create_dir(&pending)?;
-        }
-    }
-
-    store.reset_learned_state()?;
-    fs::remove_dir_all(pending)?;
+pub(crate) fn request(state: &Path) -> Result<()> {
+    let marker = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(state.join(MARKER))?;
+    marker.sync_all()?;
     Ok(())
 }
 
-fn directory_exists(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::other(format!(
-            "expected a directory at {}",
-            path.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+pub(super) async fn reset_pending(state: &Path, requested: bool) -> Result<()> {
+    let marker = state.join(MARKER);
+    if !requested && !marker.try_exists()? {
+        return Ok(());
     }
+    let db = store::open(state).await?;
+    if requested {
+        request(state)?;
+    }
+
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql(
+        "DELETE FROM records WHERE kind IN ('work','mind','acp_session');
+         DELETE FROM memory_embeddings;
+         DELETE FROM memories;
+         DELETE FROM skills;
+         DELETE FROM reflection_checkpoints;
+         DELETE FROM conversation_injections;
+         DELETE FROM conversation_messages;
+         DELETE FROM conversation_summaries;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    store::flush_erasure(&db).await?;
+    db.close().await;
+
+    fs::remove_file(marker)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn interrupted_history_reset_keeps_connections_and_policies() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = temp.path();
-        let db = state.join("host.sqlite3");
-        let store = Store::open(&db).unwrap();
-        store.companion_repo().seed_initial_companion().unwrap();
-        store
-            .conn()
-            .execute_batch(
-                "INSERT INTO memories (id, scope, content, importance, recorded_at)
-                 VALUES ('memory', 'ene', 'remembered detail', 5, '');
-             INSERT INTO policy_rules VALUES ('policy', 'work.write', '*', 'deny', '');
-             INSERT INTO connections (id, name, enabled, kind, config, credential_state, updated_at)
-                 VALUES ('connection', 'Existing connection', 1, 'llm', '{}', 'registered', '');",
-            )
-            .unwrap();
-        drop(store);
+    #[tokio::test]
+    async fn an_incompatible_database_cannot_stage_a_reset() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let path = state.path();
+        let db = store::open(path).await?;
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00'")
+            .execute(&db)
+            .await?;
+        db.close().await;
+        assert!(reset_pending(path, true).await.is_err());
+        assert!(!path.join(MARKER).exists());
+        Ok(())
+    }
 
-        let pending = state.join("rig-reset-pending");
-        fs::create_dir(&pending).unwrap();
-        fs::write(pending.join("old-log"), b"conversation history").unwrap();
-        reset(state, false).unwrap();
-        assert!(!pending.exists());
+    #[tokio::test]
+    async fn history_reset_removes_learned_data_and_leaves_settings() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let path = state.path();
+        let db = store::open(path).await?;
+        sqlx::raw_sql(
+            "INSERT INTO records VALUES('mind','ene',1,'{}');
+             INSERT INTO records VALUES('acp_session','resume-key',1,'\"old-session\"');
+             INSERT INTO records VALUES('companion','ene',1,'{}');
+             INSERT INTO conversation_summaries VALUES('ene',10,'summary');
+             INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');
+             INSERT INTO schedules VALUES('keep','ene','queued work',NULL,'UTC',1),('future','ene','future schedule',NULL,'UTC',2);
+             INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at,work_started) VALUES('keep',1,'started',1,1),('future',2,'pending',2,0);
+             INSERT INTO records VALUES('work','w',1,'{\"companionId\":\"ene\",\"runs\":[{\"id\":\"r\"}]}');",
+        )
+        .execute(&db)
+        .await?;
+        db.close().await;
+        request(path)?;
+        reset_pending(path, false).await?;
+        reset_pending(path, false).await?;
 
-        let store = Store::open(&db).unwrap();
-        let connection = store.conn();
-        let memories: i64 = connection
-            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
-            .unwrap();
-        let settings: (String, String) = connection
-            .query_row(
-                "SELECT name, credential_state FROM connections WHERE id = 'connection'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(memories, 0);
+        let db = store::open(path).await?;
+        let records = sqlx::query_scalar::<_, String>("SELECT kind FROM records")
+            .fetch_all(&db)
+            .await?;
+        assert_eq!(records, ["companion"]);
+        let indexed = sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM conversation_summaries) + (SELECT count(*) FROM conversation_messages) + (SELECT count(*) FROM conversation_injections)",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(indexed, 0);
+        let deliveries: Vec<(String, bool)> =
+            sqlx::query_as("SELECT turn_id,work_started FROM schedule_deliveries ORDER BY turn_id")
+                .fetch_all(&db)
+                .await?;
         assert_eq!(
-            settings,
-            ("Existing connection".into(), "registered".into())
+            deliveries,
+            [("pending".into(), false), ("started".into(), true)]
         );
         assert_eq!(
-            connection
-                .query_row("SELECT id FROM policy_rules", [], |row| row
-                    .get::<_, String>(0))
-                .unwrap(),
-            "policy"
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM schedules")
+                .fetch_one(&db)
+                .await?,
+            2
         );
-        drop(connection);
-        assert_eq!(store.companion_repo().companions().unwrap()[0].id, "ene");
+        Ok(())
     }
 }

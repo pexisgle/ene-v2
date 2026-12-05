@@ -1,136 +1,147 @@
-//! Process startup, private discovery and graceful shutdown of the host API.
 mod access;
+mod api;
 mod auth;
 mod history;
-pub(crate) mod rpc;
 
-use self::rpc::router;
-use crate::{config::HostArgs, host::Runtime};
-use std::error::Error;
-use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
+use crate::{actor::Actor, cli::HostArgs};
+use anyhow::Result;
 
-pub fn reset_history(args: &HostArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (state, runtime) = args.paths()?;
-    let _access = access::Access::acquire(&state, &runtime)?;
-    history::reset(&state, true)
+#[cfg(test)]
+pub(crate) async fn test_endpoint(
+    host: crate::actor::Host,
+) -> Result<(
+    String,
+    tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
+)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/rpc", listener.local_addr()?);
+    let shutdown = host.shutdown.clone();
+    let router = api::router(
+        host,
+        auth::Guard::with_allowed_hosts("test-token".into(), ""),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+    Ok((endpoint, tokio_util::task::AbortOnDropHandle::new(server)))
 }
 
-#[tokio::main(flavor = "multi_thread")]
-pub async fn run(config: &HostArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (state, runtime_path) = config.paths()?;
-    // The host runs for one desktop: its log goes to stderr, warnings and
-    // above unless `RUST_LOG` asks for more.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
+pub async fn run(args: HostArgs) -> Result<()> {
+    use tracing_subscriber::{EnvFilter, filter::filter_fn, prelude::*};
+    let events = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .init();
-    // The directories are the first thing the host touches, and a profile that
-    // refuses them otherwise fails with a bare `PermissionDenied`.
-    let access = access::Access::acquire(&state, &runtime_path).map_err(|error| {
-        std::io::Error::other(format!(
-            "cannot use the state directory {} or the runtime directory {} ({error}); \
-             set ENE_HOST_STATE_DIR and ENE_HOST_RUNTIME_DIR to writable directories",
-            state.display(),
-            runtime_path.display()
-        ))
-    })?;
-    history::reset(&state, false)?;
-    let runtime = Runtime::start(&state).await?;
-    // Access control is delegated to the OS or a fronting service
-    // (docs/design/host-access.md): the bind address is explicit, and the
-    // Owner Bearer stays mandatory even on a non-loopback listener.
-    let listener = TcpListener::bind(config.bind).await?;
-    let local = listener.local_addr()?;
-    if !local.ip().is_loopback() {
-        tracing::warn!(
-            %local,
-            "listening on non-loopback address; Owner Bearer remains required; \
-             do not expose this port without the external access control described in docs/design/host-access.md"
-        );
+        .with_filter(filter_fn(|metadata| {
+            metadata.target().starts_with("ene_host")
+        }));
+    let _subscriber = tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "ene_host=info".into()))
+        .with(events)
+        .try_init();
+    let (state, runtime) = args.paths()?;
+    let access = access::Access::acquire(&state, &runtime)?;
+    history::reset_pending(&state, args.reset_history).await?;
+    if args.reset_history {
+        return Ok(());
     }
-    access.publish(&format!("http://{local}/rpc"))?;
-    let guard = auth::Guard::with_allowed_hosts(access.token.clone(), &config.allowed_hosts);
-    if !guard.allowed().is_empty() {
-        let allowed = guard
-            .allowed()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        tracing::warn!(
-            %allowed,
-            "trusting Host/Origin authorities besides loopback; the Owner Bearer is still required"
-        );
+    std::fs::create_dir_all(state.join("avatars"))?;
+    let (host, actor) = Actor::start(state.clone()).await?;
+    let result = async {
+        let listener = tokio::net::TcpListener::bind(args.bind).await?;
+        let address = listener.local_addr()?;
+        // Access control is delegated to the OS or a fronting service: the bind
+        // address is explicit, and the Owner Bearer stays mandatory even on a
+        // non-loopback listener.
+        if !address.ip().is_loopback() {
+            tracing::warn!(
+                %address,
+                "listening on a non-loopback address; the Owner Bearer and the Host/Origin \
+                 checks stay mandatory, so put your own access control in front of this port"
+            );
+        }
+        let token = access.publish(&format!("http://{}/rpc", crate::cli::advertise(address)))?;
+        let guard = auth::Guard::with_allowed_hosts(token, &args.allowed_hosts);
+        tracing::info!(%address, "host ready");
+        let shutdown = host.shutdown.clone();
+        let exit_on_stdin_eof = args.exit_on_stdin_eof;
+        let desktop_parent = args.desktop_parent;
+        axum::serve(listener, api::router(host.clone(), guard))
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    () = wait_for_shutdown(exit_on_stdin_eof, desktop_parent) => shutdown.cancel(),
+                    () = shutdown.cancelled() => {},
+                }
+            })
+            .await?;
+        Ok(())
     }
-    tracing::info!(%local, "authenticated service ready");
-    let shutdown = CancellationToken::new();
-    let app = router(runtime.clone(), guard, shutdown.clone());
-    let running = runtime.clone();
-    // `axum::serve` drives each connection through `hyper_util`'s
-    // `server::conn::auto::Builder`, so it accepts HTTP/2 prior knowledge on a
-    // plain socket as well as HTTP/1.1 (tech-stack §G, h2c). That is what the
-    // bidirectional VoiceService streams need, and why this does not pin the
-    // listener to HTTP/1.1.
-    let exit_on_stdin_eof = config.exit_on_stdin_eof;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown(exit_on_stdin_eof).await;
-            shutdown.cancel();
-            running.begin_shutdown().await;
-        })
-        .await?;
-    let result = runtime.shutdown().await;
-    drop(access);
-    result.map_err(Into::into)
+    .await;
+    host.shutdown.cancel();
+    actor.await?;
+    history::reset_pending(&state, false).await?;
+    result
 }
 
-async fn wait_for_shutdown(exit_on_stdin_eof: bool) {
-    if !exit_on_stdin_eof {
-        wait_for_signal().await;
+async fn wait_for_shutdown(exit_on_stdin_eof: bool, desktop_parent: bool) {
+    if !exit_on_stdin_eof && !desktop_parent {
+        shutdown_signal().await;
         return;
     }
-
-    // The desktop holds the write end until it exits, including on a crash.
+    // A caller supervising a short-lived host can close its input to request shutdown.
     let (closed, wait) = tokio::sync::oneshot::channel();
     // Named so a thread dump during a hung shutdown points at this wait. If the
     // OS refuses the thread, the host falls back to signal shutdown rather than
-    // hanging forever on a wait nothing will satisfy.
+    // waiting forever on something nothing will satisfy.
     let spawned = std::thread::Builder::new()
         .name("ene-host-stdin-eof".into())
         .spawn(move || {
-            // Draining stdin blocks until the desktop closes the pipe; the byte
-            // count and any I/O error are both expected to be uninteresting.
-            let _drained = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            // The receiver stops listening once the host is already closing.
-            let _signalled = closed.send(());
+            let should_stop = stdin_requests_shutdown(std::io::stdin().lock(), desktop_parent);
+            let _signalled = closed.send(should_stop);
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "cannot watch stdin; falling back to signal shutdown");
-        wait_for_signal().await;
+        shutdown_signal().await;
         return;
     }
-    // This wait ends by design when the pipe closes.
-    let _closed = wait.await;
+    tokio::select! {
+        () = async {
+            if !matches!(wait.await, Ok(true)) {
+                std::future::pending().await
+            }
+        } => {}
+        () = shutdown_signal() => {}
+    }
 }
 
-async fn wait_for_signal() {
-    #[cfg(unix)]
-    {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-            return;
-        }
+fn stdin_requests_shutdown(mut stdin: impl std::io::Read, desktop_parent: bool) -> bool {
+    const DETACH: &[u8] = b"detach\n";
+    let mut command = [0; DETACH.len()];
+    if desktop_parent && stdin.read_exact(&mut command).is_ok() && &command[..] == DETACH {
+        return false;
     }
-    // A signal handler that cannot be installed leaves the host running
-    // until the pipe closes, which is the non-unix fallback anyway.
+    let _drained = std::io::copy(&mut stdin, &mut std::io::sink());
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_desktop_parent_can_detach_from_stdin_shutdown() {
+    assert!(!stdin_requests_shutdown(&b"detach\n"[..], true));
+    assert!(stdin_requests_shutdown(&b""[..], true));
+    assert!(stdin_requests_shutdown(&b"detach\n"[..], false));
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        return;
+    }
     let _signal = tokio::signal::ctrl_c().await;
 }

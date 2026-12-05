@@ -1,10 +1,9 @@
 mod protocol;
 
 use self::protocol::{parse_wm_class, wayland_state_is_activated};
-use crate::{Observation, Window};
-use parking_lot::Mutex;
-use std::{collections::HashMap, sync::LazyLock, time::Instant};
-use wayland_client::backend::ObjectId;
+use crate::{Observation, ObservedWindow, Window};
+use std::{collections::HashMap, time::Instant};
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::{
     Connection as WaylandConnection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     event_created_child,
@@ -24,51 +23,36 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-const _: () = assert!(zwlr_foreign_toplevel_handle_v1::State::Activated as u32 == 2);
+/// Owns the native registration for one opted-in desktop observer.
+pub struct Observer(LinuxBackend);
 
-static BACKEND: LazyLock<Mutex<LinuxBackend>> = LazyLock::new(|| Mutex::new(init()));
+impl std::fmt::Debug for Observer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Observer").finish_non_exhaustive()
+    }
+}
 
 enum LinuxBackend {
     Wayland(Box<WaylandBackend>),
     X11(Box<X11Backend>),
-    Unsupported,
 }
 
-pub fn supported() -> bool {
-    let backend = BACKEND.lock();
-    !matches!(*backend, LinuxBackend::Unsupported)
-}
+impl Observer {
+    pub fn open() -> Option<Self> {
+        // XWayland cannot observe native Wayland surfaces.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()) {
+            return WaylandBackend::connect()
+                .map(|backend| Self(LinuxBackend::Wayland(Box::new(backend))));
+        }
+        X11Backend::connect().map(|backend| Self(LinuxBackend::X11(Box::new(backend))))
+    }
 
-pub fn observe() -> Observation {
-    let mut backend = BACKEND.lock();
-    match &mut *backend {
-        LinuxBackend::Wayland(wayland) => wayland.observe(),
-        LinuxBackend::X11(x11) => x11.observe(),
-        LinuxBackend::Unsupported => empty(),
+    pub fn observe(&mut self) -> Observation {
+        match &mut self.0 {
+            LinuxBackend::Wayland(wayland) => wayland.observe(),
+            LinuxBackend::X11(x11) => x11.observe(),
+        }
     }
-}
-
-fn empty() -> Observation {
-    Observation {
-        window: None,
-        idle_seconds: 0,
-    }
-}
-
-fn init() -> LinuxBackend {
-    // Under Wayland, never fall back to XWayland's `_NET_ACTIVE_WINDOW`:
-    // it cannot observe native Wayland surfaces.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|val| !val.is_empty()) {
-        return WaylandBackend::connect().map_or(LinuxBackend::Unsupported, |backend| {
-            LinuxBackend::Wayland(Box::new(backend))
-        });
-    }
-    if std::env::var_os("DISPLAY").is_some_and(|val| !val.is_empty()) {
-        return X11Backend::connect().map_or(LinuxBackend::Unsupported, |backend| {
-            LinuxBackend::X11(Box::new(backend))
-        });
-    }
-    LinuxBackend::Unsupported
 }
 
 #[derive(Clone, Default)]
@@ -78,54 +62,35 @@ struct ToplevelSnapshot {
     activated: bool,
 }
 
-#[derive(Default)]
 struct ToplevelEntry {
     pending: ToplevelSnapshot,
     committed: ToplevelSnapshot,
-    handle: Option<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1>,
+    handle: zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
 }
 
 #[derive(Default)]
 struct WaylandState {
     toplevels: HashMap<ObjectId, ToplevelEntry>,
-    active_id: Option<ObjectId>,
     idled_at: Option<Instant>,
     finished: bool,
 }
 
 impl WaylandState {
-    fn active_window(&self) -> Option<Window> {
-        let entry = self
-            .active_id
-            .as_ref()
-            .and_then(|id| self.toplevels.get(id))
-            .filter(|entry| entry.committed.activated)
-            .or_else(|| {
-                self.toplevels
-                    .values()
-                    .find(|entry| entry.committed.activated)
-            })?;
+    fn active_window(&self) -> ObservedWindow {
+        let Some(entry) = self
+            .toplevels
+            .values()
+            .find(|entry| entry.committed.activated)
+        else {
+            return ObservedWindow::Empty;
+        };
         if entry.committed.title.is_empty() && entry.committed.app_id.is_empty() {
-            return None;
+            return ObservedWindow::Unavailable;
         }
-        Some(Window {
+        ObservedWindow::Window(Window {
             title: entry.committed.title.clone(),
             app_id: entry.committed.app_id.clone(),
         })
-    }
-
-    fn refresh_active(&mut self) {
-        if self.active_id.as_ref().is_some_and(|id| {
-            self.toplevels
-                .get(id)
-                .is_some_and(|e| e.committed.activated)
-        }) {
-            return;
-        }
-        self.active_id = self
-            .toplevels
-            .iter()
-            .find_map(|(id, entry)| entry.committed.activated.then(|| id.clone()));
     }
 }
 
@@ -135,7 +100,7 @@ struct WaylandBackend {
     _manager: zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
     _seat: Option<wl_seat::WlSeat>,
     _idle_notifier: Option<ext_idle_notifier_v1::ExtIdleNotifierV1>,
-    _idle_notification: Option<ext_idle_notification_v1::ExtIdleNotificationV1>,
+    idle_notification: Option<ext_idle_notification_v1::ExtIdleNotificationV1>,
 }
 
 impl WaylandBackend {
@@ -171,39 +136,44 @@ impl WaylandBackend {
             _manager: manager,
             _seat: seat,
             _idle_notifier: idle_notifier,
-            _idle_notification: idle_notification,
+            idle_notification,
         })
     }
 
     fn observe(&mut self) -> Observation {
-        self.pump();
+        if !self.state.finished && !self.pump() {
+            self.state.finished = true;
+        }
         if self.state.finished {
-            return empty();
+            return Observation::default();
         }
         Observation {
             window: self.state.active_window(),
-            idle_seconds: self
-                .state
-                .idled_at
-                .map_or(0, |at| 1 + at.elapsed().as_secs()),
+            idle_seconds: self.idle_notification.as_ref().map(|_| {
+                self.state
+                    .idled_at
+                    .map_or(0, |at| 1 + at.elapsed().as_secs())
+            }),
         }
     }
 
-    fn pump(&mut self) {
-        let _flushed = self.queue.flush();
-        let _dispatched = self.queue.dispatch_pending(&mut self.state);
-        if let Some(guard) = self.queue.prepare_read() {
-            match guard.read() {
-                Ok(_) => {
-                    let _dispatched = self.queue.dispatch_pending(&mut self.state);
-                }
-                Err(wayland_client::backend::WaylandError::Io(err))
-                    if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {}
-            }
-        } else {
-            let _dispatched = self.queue.dispatch_pending(&mut self.state);
+    fn pump(&mut self) -> bool {
+        if !nonblocking(self.queue.flush()) || self.queue.dispatch_pending(&mut self.state).is_err()
+        {
+            return false;
         }
+        self.queue
+            .prepare_read()
+            .is_none_or(|guard| nonblocking(guard.read()))
+            && self.queue.dispatch_pending(&mut self.state).is_ok()
+    }
+}
+
+fn nonblocking<T>(result: Result<T, WaylandError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(WaylandError::Io(error)) => error.kind() == std::io::ErrorKind::WouldBlock,
+        Err(_) => false,
     }
 }
 
@@ -260,19 +230,16 @@ impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()
                     ToplevelEntry {
                         pending: ToplevelSnapshot::default(),
                         committed: ToplevelSnapshot::default(),
-                        handle: Some(toplevel),
+                        handle: toplevel,
                     },
                 );
             }
             zwlr_foreign_toplevel_manager_v1::Event::Finished => {
                 state.finished = true;
                 for entry in state.toplevels.values() {
-                    if let Some(handle) = &entry.handle {
-                        handle.destroy();
-                    }
+                    entry.handle.destroy();
                 }
                 state.toplevels.clear();
-                state.active_id = None;
             }
             _ => {}
         }
@@ -317,20 +284,10 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
                 if let Some(entry) = state.toplevels.get_mut(&id) {
                     entry.committed = entry.pending.clone();
-                    if entry.committed.activated {
-                        state.active_id = Some(id);
-                    } else if state.active_id.as_ref() == Some(&id) {
-                        state.active_id = None;
-                        state.refresh_active();
-                    }
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::Closed => {
                 state.toplevels.remove(&id);
-                if state.active_id.as_ref() == Some(&id) {
-                    state.active_id = None;
-                    state.refresh_active();
-                }
                 proxy.destroy();
             }
             _ => {}
@@ -338,48 +295,32 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
     }
 }
 
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        _NET_SUPPORTED,
+        _NET_ACTIVE_WINDOW,
+        _NET_WM_NAME,
+        UTF8_STRING,
+    }
+}
+
 struct X11Backend {
     conn: RustConnection,
     root: xproto::Window,
-    net_active_window: xproto::Atom,
-    net_wm_name: xproto::Atom,
-    utf8_string: xproto::Atom,
+    atoms: Atoms,
 }
 
 impl X11Backend {
     fn connect() -> Option<Self> {
         let (conn, screen_num) = RustConnection::connect(None).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
-        let net_supported = conn
-            .intern_atom(false, b"_NET_SUPPORTED")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let net_active_window = conn
-            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let net_wm_name = conn
-            .intern_atom(false, b"_NET_WM_NAME")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let utf8_string = conn
-            .intern_atom(false, b"UTF8_STRING")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
+        let atoms = Atoms::new(&conn).ok()?.reply().ok()?;
 
         let supported = conn
             .get_property(
                 false,
                 root,
-                net_supported,
+                atoms._NET_SUPPORTED,
                 xproto::AtomEnum::ATOM,
                 0,
                 u32::MAX,
@@ -389,38 +330,34 @@ impl X11Backend {
             .ok()?;
         let supports_active = supported
             .value32()
-            .is_some_and(|mut atoms| atoms.any(|atom| atom == net_active_window));
+            .is_some_and(|mut ids| ids.any(|id| id == atoms._NET_ACTIVE_WINDOW));
         if !supports_active {
             return None;
         }
-        Some(Self {
-            conn,
-            root,
-            net_active_window,
-            net_wm_name,
-            utf8_string,
-        })
+        Some(Self { conn, root, atoms })
     }
 
     fn observe(&self) -> Observation {
-        let window = self.foreground();
-        let idle_seconds = screensaver::query_info(&self.conn, self.root)
+        let screen = screensaver::query_info(&self.conn, self.root)
             .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map_or(0, |info| u64::from(info.ms_since_user_input) / 1000);
+            .and_then(|query| query.reply().ok());
+        let Some(screen) = screen.filter(|info| info.state == u8::from(screensaver::State::OFF))
+        else {
+            return Observation::default();
+        };
         Observation {
-            window,
-            idle_seconds,
+            window: self.foreground().unwrap_or_default(),
+            idle_seconds: Some(u64::from(screen.ms_since_user_input) / 1000),
         }
     }
 
-    fn foreground(&self) -> Option<Window> {
+    fn foreground(&self) -> Option<ObservedWindow> {
         let reply = self
             .conn
             .get_property(
                 false,
                 self.root,
-                self.net_active_window,
+                self.atoms._NET_ACTIVE_WINDOW,
                 xproto::AtomEnum::WINDOW,
                 0,
                 1,
@@ -428,43 +365,58 @@ impl X11Backend {
             .ok()?
             .reply()
             .ok()?;
-        let active = reply.value32().and_then(|mut it| it.next()).unwrap_or(0);
+        if reply.type_ == u32::from(xproto::AtomEnum::NONE) {
+            return Some(ObservedWindow::Empty);
+        }
+        let active = reply.value32()?.next()?;
         if active == 0 {
-            return None;
+            return Some(ObservedWindow::Empty);
         }
         let title = self.window_title(active);
         let app_id = self.window_class(active);
         if title.is_empty() && app_id.is_empty() {
             return None;
         }
-        Some(Window { title, app_id })
+        Some(ObservedWindow::Window(Window { title, app_id }))
     }
 
     fn window_title(&self, window: xproto::Window) -> String {
-        if let Ok(cookie) =
-            self.conn
-                .get_property(false, window, self.net_wm_name, self.utf8_string, 0, 1024)
-            && let Ok(reply) = cookie.reply()
+        if let Ok(cookie) = self.conn.get_property(
+            false,
+            window,
+            self.atoms._NET_WM_NAME,
+            self.atoms.UTF8_STRING,
+            0,
+            1024,
+        ) && let Ok(reply) = cookie.reply()
             && !reply.value.is_empty()
             && let Ok(text) = std::str::from_utf8(&reply.value)
         {
             return text.trim_end_matches('\0').to_owned();
         }
-        if let Ok(cookie) = self.conn.get_property(
-            false,
-            window,
-            xproto::AtomEnum::WM_NAME,
-            xproto::AtomEnum::ANY,
-            0,
-            1024,
-        ) && let Ok(reply) = cookie.reply()
-            && !reply.value.is_empty()
-        {
-            return String::from_utf8_lossy(&reply.value)
-                .trim_end_matches('\0')
-                .to_owned();
-        }
-        String::new()
+        self.conn
+            .get_property(
+                false,
+                window,
+                xproto::AtomEnum::WM_NAME,
+                xproto::AtomEnum::ANY,
+                0,
+                1024,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map_or_else(String::new, |reply| match reply.type_ {
+                kind if kind == u32::from(xproto::AtomEnum::STRING) => {
+                    let mut title: String = reply.value.into_iter().map(char::from).collect();
+                    title.truncate(title.trim_end_matches('\0').len());
+                    title
+                }
+                kind if kind == self.atoms.UTF8_STRING => std::str::from_utf8(&reply.value)
+                    .unwrap_or_default()
+                    .trim_end_matches('\0')
+                    .to_owned(),
+                _ => String::new(),
+            })
     }
 
     fn window_class(&self, window: xproto::Window) -> String {

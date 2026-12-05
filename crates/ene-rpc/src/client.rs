@@ -5,35 +5,36 @@ use connectrpc::{
     client::{ClientConfig, HttpClient},
 };
 use http::header::{AUTHORIZATION, HeaderValue};
+#[cfg(feature = "client-tls")]
+use rustls_platform_verifier::ConfigVerifierExt;
 use url::Url;
+
+/// One message for every rejected endpoint or token, so the error never says
+/// which of the two was wrong.
+fn invalid() -> ConnectError {
+    ConnectError::invalid_argument("invalid API endpoint or Bearer token")
+}
 
 fn parse_bearer(token: &str) -> Result<HeaderValue, ConnectError> {
     if token.is_empty() || token.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
-        return Err(ConnectError::invalid_argument(
-            "invalid API endpoint or Bearer token",
-        ));
+        return Err(invalid());
     }
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token))
-        .map_err(|_| ConnectError::invalid_argument("invalid API endpoint or Bearer token"))?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token)).map_err(|_| invalid())?;
     bearer.set_sensitive(true);
     Ok(bearer)
 }
 
 fn build_client_config(endpoint: &Url, bearer: HeaderValue) -> Result<ClientConfig, ConnectError> {
-    Ok(ClientConfig::new(
-        endpoint
-            .as_str()
-            .parse()
-            .map_err(|_| ConnectError::invalid_argument("invalid API endpoint or Bearer token"))?,
+    Ok(
+        ClientConfig::new(endpoint.as_str().parse().map_err(|_| invalid())?)
+            .with_default_header(AUTHORIZATION, bearer),
     )
-    .with_default_header(AUTHORIZATION, bearer))
 }
 
 /// HTTP on a literal loopback address, and nothing else. Credentials never
 /// follow redirects.
 pub fn connect(endpoint: &str, token: &str) -> Result<(HttpClient, ClientConfig), ConnectError> {
-    let endpoint = Url::parse(endpoint)
-        .map_err(|_| ConnectError::invalid_argument("invalid API endpoint or Bearer token"))?;
+    let endpoint = Url::parse(endpoint).map_err(|_| invalid())?;
     let loopback = match endpoint.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -47,13 +48,11 @@ pub fn connect(endpoint: &str, token: &str) -> Result<(HttpClient, ClientConfig)
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
     {
-        return Err(ConnectError::invalid_argument(
-            "invalid API endpoint or Bearer token",
-        ));
+        return Err(invalid());
     }
     let bearer = parse_bearer(token)?;
     // The contract puts the full-duplex voice stream on HTTP/2
-    // (docs/api.md §6), and the host's plain listener accepts h2c prior
+    // (docs/architecture.md), and the host's plain listener accepts h2c prior
     // knowledge. `plaintext()` would negotiate HTTP/1.1, which the contract
     // does not name for that path and which a proxy may buffer until the
     // input ends.
@@ -70,49 +69,14 @@ pub fn validate_remote_endpoint(endpoint: &str) -> Result<Url, ConnectError> {
     let parsed = Url::parse(endpoint)
         .map_err(|_| ConnectError::invalid_argument("invalid remote API endpoint"))?;
     if parsed.scheme() != "https"
+        || !ene_core::net::safe_http_url(&parsed)
         || parsed.path() != "/rpc"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
         return Err(ConnectError::invalid_argument(
-            "remote API endpoint must be https://<host>/rpc without credentials, query, or fragment",
+            "invalid remote API endpoint",
         ));
-    }
-    match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            if ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() {
-                return Err(ConnectError::invalid_argument(
-                    "remote API endpoint IP address is not allowed",
-                ));
-            }
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
-            if ip.is_unspecified() || is_link_local || ip.is_multicast() {
-                return Err(ConnectError::invalid_argument(
-                    "remote API endpoint IPv6 address is not allowed",
-                ));
-            }
-        }
-        Some(url::Host::Domain(domain)) => {
-            let lower = domain.to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "metadata.google.internal"
-                || lower.ends_with(".metadata.google.internal")
-                || lower == "metadata.azure.com"
-            {
-                return Err(ConnectError::invalid_argument(
-                    "remote API endpoint host is not allowed",
-                ));
-            }
-        }
-        None => {
-            return Err(ConnectError::invalid_argument(
-                "remote API endpoint is missing a host",
-            ));
-        }
     }
     Ok(parsed)
 }
@@ -126,25 +90,9 @@ pub fn connect_remote(
 ) -> Result<(HttpClient, ClientConfig), ConnectError> {
     let parsed = validate_remote_endpoint(endpoint)?;
     let bearer = parse_bearer(token)?;
-    let mut roots = connectrpc::rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    let (added, _) = roots.add_parsable_certificates(native.certs);
-    if added == 0 && !native.errors.is_empty() {
-        return Err(ConnectError::internal(format!(
-            "failed to load system root certificates: {}",
-            native.errors[0]
-        )));
-    }
-    let provider = connectrpc::rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| {
-            std::sync::Arc::new(connectrpc::rustls::crypto::aws_lc_rs::default_provider())
-        });
-    let tls = connectrpc::rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| ConnectError::internal(format!("TLS protocol setup failed: {error}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls = connectrpc::rustls::ClientConfig::with_platform_verifier().map_err(|_| {
+        ConnectError::internal("could not initialize platform certificate verification")
+    })?;
     let transport = HttpClient::with_tls(std::sync::Arc::new(tls));
     let config = build_client_config(&parsed, bearer)?;
     Ok((transport, config))
@@ -204,6 +152,10 @@ mod tests {
             "https://0.0.0.0/rpc",
             "https://[::]/rpc",
             "https://metadata.google.internal/rpc",
+            "https://metadata.google.internal./rpc",
+            "https://./rpc",
+            "https://[::ffff:169.254.169.254]/rpc",
+            "https://255.255.255.255/rpc",
             "file:///rpc",
         ] {
             assert!(

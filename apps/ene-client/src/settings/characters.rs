@@ -1,0 +1,209 @@
+//! The character list of `コンパニオン`: identity, actions and the inline
+//! persona editor.
+
+use super::*;
+use crate::ui::widgets::ButtonStyle;
+
+/// One character card: identity, actions and the inline persona editor.
+pub(super) fn row(
+    settings: &Settings,
+    snapshot: &w::Snapshot,
+    character: &w::Character,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let id = character.id.clone();
+    let editing = settings.editing(Form::Character, &id);
+    let row = div()
+        .w_full()
+        .px(px(16.))
+        .py(px(12.))
+        .h_flex()
+        .gap(px(12.))
+        .child(div().flex_1().min_w_0().child(identity(character, theme)))
+        .child(actions(snapshot, character, editing, cx));
+    let editor = editing.then(|| character_form::render(settings, snapshot, cx));
+    widgets::card(theme)
+        .child(row)
+        .children(character_form::preview_reply(settings, Some(&id), theme))
+        .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
+        .when(settings.editing(Form::Package, &id), |card| {
+            card.child(widgets::expansion_fence(
+                theme,
+                forms::form_body(settings, Form::Package, cx),
+            ))
+        })
+        .into_any_element()
+}
+
+/// The name above the persona and avatar summary.
+fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
+    let avatar = if character.avatar.is_empty() {
+        "アバター未設定".to_owned()
+    } else {
+        format!("VRM: {}", character.avatar)
+    };
+    let persona = character.profile.persona.clone();
+    let summary = if persona.is_empty() {
+        avatar
+    } else {
+        format!("{persona} ・ {avatar}")
+    };
+    div()
+        .min_w_0()
+        .v_flex()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme.ink)
+                .truncate()
+                .child(character.profile.name.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .truncate()
+                .child(summary),
+        )
+        .into_any_element()
+}
+
+/// Keep editing on the row and occasional operations in its menu.
+fn actions(
+    snapshot: &w::Snapshot,
+    character: &w::Character,
+    editing: bool,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let in_use = snapshot
+        .companions
+        .iter()
+        .any(|companion| companion.character_id == character.id);
+    let mut commands = Vec::new();
+    if let Some(model) = dialogue_model(snapshot, character) {
+        commands.push(preview_button(character, &model, cx));
+    }
+    commands.push(export_button(character, cx));
+    commands.push(delete_button(character, in_use, cx));
+    div()
+        .flex_none()
+        .h_flex()
+        .gap(px(6.))
+        .child(edit_button(character, editing, cx))
+        .child(action_menu::menu(
+            format!("character-actions-{}", character.id),
+            format!("{}の操作", character.profile.name),
+            commands,
+        ))
+        .into_any_element()
+}
+
+/// Opens and closes the inline persona editor of this character.
+fn edit_button(character: &w::Character, editing: bool, cx: &Context<Window>) -> AnyElement {
+    let id = character.id.clone();
+    widgets::action_button(
+        format!("{id}-character"),
+        if editing { "閉じる" } else { "編集" },
+        ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost }),
+        cx,
+        {
+            let target = id;
+            let character = character.clone();
+            move |window, gpui, cx| {
+                if window.editor().editing(Form::Character, &target) {
+                    window.editor().close_form();
+                } else {
+                    character_form::open(window, character.clone(), gpui, cx);
+                }
+                cx.notify();
+            }
+        },
+    )
+}
+
+/// Opens the package form that writes this character out to disk.
+fn export_button(character: &w::Character, cx: &Context<Window>) -> action_menu::Command {
+    action_menu::Command::new("書き出し", Icon::Download, cx, {
+        let character = character.clone();
+        move |window, gpui, cx| {
+            let subject = character.id.clone();
+            let settings = window.editor();
+            settings.character = character.clone();
+            settings.export_profile = true;
+            settings.export_avatar = true;
+            settings.export_voice = true;
+            let specs = [FieldSpec::line("保存先ファイルパス", String::new())];
+            settings.open(Form::Package, subject, specs, gpui, cx);
+            cx.notify();
+        }
+    })
+}
+
+/// Asks the host for one reply from the companion's dialogue model.
+fn preview_button(
+    character: &w::Character,
+    model: &w::ModelSelection,
+    cx: &Context<Window>,
+) -> action_menu::Command {
+    let id = character.id.clone();
+    let profile = (*character.profile).clone();
+    let model = model.clone();
+    action_menu::Command::new(
+        "応答を試す",
+        Icon::Sparkles,
+        cx,
+        move |window, _, cx| {
+            window.preview_character(Some(id.clone()), profile.clone(), model.clone(), cx);
+        },
+    )
+}
+
+/// Deletes the character once the confirmation card is answered.
+fn delete_button(
+    character: &w::Character,
+    in_use: bool,
+    cx: &Context<Window>,
+) -> action_menu::Command {
+    let id = character.id.clone();
+    let name = character.profile.name.clone();
+    action_menu::Command::new(
+        if in_use {
+            "使用中のため削除不可"
+        } else {
+            "キャラクターを削除"
+        },
+        Icon::Trash,
+        cx,
+        move |window, gpui, cx| {
+            window.confirm_action(
+                Confirmation::delete("キャラクターを削除しますか？", name.clone()),
+                Action::DeleteCharacter(w::DeleteRequest {
+                    id: id.clone(),
+                    ..Default::default()
+                }),
+                gpui,
+                cx,
+            );
+        },
+    )
+    .enabled(!in_use)
+}
+
+/// The dialogue model of the companion standing in for this character.
+fn dialogue_model(snapshot: &w::Snapshot, character: &w::Character) -> Option<w::ModelSelection> {
+    snapshot
+        .companions
+        .iter()
+        .find(|companion| companion.character_id == character.id)
+        .or_else(|| snapshot.companions.first())
+        .and_then(|companion| {
+            companion
+                .models
+                .iter()
+                .find(|model| model.role == Role::Dialogue)
+        })
+        .cloned()
+}

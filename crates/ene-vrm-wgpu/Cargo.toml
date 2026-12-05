@@ -1,0 +1,35 @@
+[package]
+name = "ene-vrm-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+cap-std.workspace = true
+data-url.workspace = true
+glam = "0.33"
+gltf = { version = "1.4", default-features = false, features = ["utils", "extensions", "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+percent-encoding = "2"
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
+petgraph = { version = "0.8.3", default-features = false, features = ["graphmap", "std"] }
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12", "static-dxc"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }

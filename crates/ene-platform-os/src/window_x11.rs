@@ -1,0 +1,110 @@
+//! Keeps the X11 pod window on screen while it grows.
+//!
+//! X11 resizes a window from its top-left corner, so a pod that gets taller
+//! would run off the bottom of the screen. This mirrors the Windows anchor:
+//! the bottom edge stays where it was and the window stays in the work area.
+//! Wayland does not let clients place their windows, so it has no handle here.
+
+use crate::anchor::{Rect, anchored_origin};
+use crate::computer::x11::{Display, display, screen};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _, Screen};
+
+/// The pod's X11 window.
+#[derive(Clone, Copy, Debug)]
+pub struct PodWindow(u32);
+
+impl PodWindow {
+    /// The X11 window behind `window`, or `None` on Wayland or another platform.
+    pub fn for_window(window: &impl HasWindowHandle) -> Option<Self> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Xlib(raw) => u32::try_from(raw.window).ok().map(Self),
+            RawWindowHandle::Xcb(raw) => Some(Self(raw.window.get())),
+            _ => None,
+        }
+    }
+
+    /// The window's rectangle in root coordinates.
+    fn frame(self, display: &Display, screen: &Screen) -> Option<Rect> {
+        let connection = &display.connection;
+        let geometry = connection.get_geometry(self.0).ok()?.reply().ok()?;
+        let origin = connection
+            .translate_coordinates(self.0, screen.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(Rect {
+            left: origin.dst_x.into(),
+            top: origin.dst_y.into(),
+            width: geometry.width.into(),
+            height: geometry.height.into(),
+        })
+    }
+
+    /// The bottom edge, in root coordinates.
+    pub fn bottom(self) -> Option<i32> {
+        let display = display().ok()?;
+        let screen = screen(display).ok()?;
+        self.frame(display, screen)
+            .map(|frame| frame.top + frame.height)
+    }
+
+    /// Moves the window so its bottom edge sits at `target_bottom`, inside the
+    /// desktop's work area.
+    pub fn anchor_bottom(self, target_bottom: i32) {
+        let Ok(display) = display() else {
+            return;
+        };
+        let Ok(screen) = screen(display) else {
+            return;
+        };
+        let Some(frame) = self.frame(display, screen) else {
+            return;
+        };
+        let (left, top) = anchored_origin(frame, target_bottom, work_area(display, screen));
+        if (left, top) == (frame.left, frame.top) {
+            return;
+        }
+        let position = ConfigureWindowAux::new().x(left).y(top);
+        let _moved = display
+            .connection
+            .configure_window(self.0, &position)
+            .ok()
+            .and_then(|cookie| cookie.check().ok());
+    }
+}
+
+/// The work area the window manager publishes, or the whole screen.
+fn work_area(display: &Display, screen: &Screen) -> Rect {
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        width: screen.width_in_pixels.into(),
+        height: screen.height_in_pixels.into(),
+    };
+    let connection = &display.connection;
+    let published = connection
+        .intern_atom(true, b"_NET_WORKAREA")
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .filter(|reply| reply.atom != x11rb::NONE)
+        .and_then(|reply| {
+            connection
+                .get_property(false, screen.root, reply.atom, AtomEnum::CARDINAL, 0, 4)
+                .ok()?
+                .reply()
+                .ok()
+        })
+        .and_then(|reply| {
+            let values = reply.value32()?.collect::<Vec<_>>();
+            let [left, top, width, height] = values.get(..4)?.try_into().ok()?;
+            Some(Rect {
+                left: i32::try_from(left).ok()?,
+                top: i32::try_from(top).ok()?,
+                width: i32::try_from(width).ok()?,
+                height: i32::try_from(height).ok()?,
+            })
+        })
+        .filter(|area| area.width > 0 && area.height > 0);
+    published.unwrap_or(whole)
+}

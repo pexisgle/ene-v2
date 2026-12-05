@@ -29,8 +29,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: bufbuild/buf-setup-action@v1
+      - uses: bufbuild/buf-action@v1
         with:
+          setup_only: true
           version: "1.73.0"
           github_token: ${{ github.token }}
 
@@ -44,11 +45,10 @@ jobs:
         run: |
           sudo apt-get update
           # clang and lld are required by .cargo/config.toml's Linux linker.
-          # libasound2-dev is required by cpal, which ene-desktop uses for audio.
-          sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev
+          # libasound2-dev is required by cpal, which ene-client uses for audio.
+          sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev xvfb xauth
           cargo fmt --all -- --check
-          cargo clippy --profile ci --locked -p ene-plugin -p ene-openrouter-wasm -p ene-reference-wasm --target wasm32-unknown-unknown -- -D warnings
-          cargo check --profile ci --locked -p ene-rpc --target wasm32-unknown-unknown --all-features
+          buf lint
 
       - uses: taiki-e/install-action@v2
         if: runner.os == 'Linux'
@@ -65,30 +65,19 @@ jobs:
         with:
           tool: nextest
 
-      - name: Build test Wasm plugin
-        run: |
-          cargo build --release --locked -p ene-openrouter-wasm -p ene-reference-wasm --target wasm32-unknown-unknown
-
       - name: Clippy
         run: |
-          # The workspace denies these lints in Cargo.toml, so CI must not
-          # re-enable them with a later `-A` flag.
           cargo clippy --profile ci --workspace --all-targets --all-features --locked -- \
             -D warnings
 
-      # Windows spent 42 minutes inside one combined clippy-and-test step and hit
-      # the 45 minute job limit, so these are separate steps now: the failure
-      # says which half ran out of time, and the job can be re-run from Clippy.
       - name: Tests
-        run: |
-          # Cargo 1.100 reports example-only dev-dependencies as unused with implicit target selection.
-          cargo nextest run --profile ci --workspace --tests --examples --all-features --locked --no-fail-fast
+        run: cargo nextest run --profile ci --cargo-profile ci --workspace --locked
 
-      - name: Native Wasm tool-call regressions
+      - name: Exercise stdio MCP and the native extension process
         run: |
-          cargo test --profile ci --locked -p ene-host --lib host::model::plugin_tests -- --test-threads=1
+          cargo build --profile ci --locked -p native-echo
+          cargo nextest run --profile ci --cargo-profile ci -p ene-host -p ene-client --locked --run-ignored only -E 'test(approved_stdio_mcp) | binary(native_extension)'
 
-      - name: GPU tests
+      - name: X11 input and capture
         if: runner.os == 'Linux'
-        run: |
-          WGPU_BACKEND=vulkan cargo test --profile ci -p ene-vrm --locked --lib material::tests -- --ignored --nocapture --test-threads=1
+        run: xvfb-run -a cargo nextest run --profile ci --cargo-profile ci -p ene-platform-os --locked --run-ignored only -E 'test(captures_the_focused_window)'

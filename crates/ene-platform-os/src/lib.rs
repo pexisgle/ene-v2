@@ -1,38 +1,33 @@
-//! OS integration behind safe abstractions.
+//! Operating-system integration: desktop observation, tray icon, and native input.
 //!
-//! The host and desktop crates forbid `unsafe`; every platform call they need
-//! lives here instead, wrapped so the caller never sees a raw handle, pointer
-//! or `unsafe` block.
-//!
-//! Each module states the invariant its `unsafe` relies on in a `SAFETY:`
-//! comment, and exposes only safe methods over owned values.
+//! Every adapter here exchanges plain data with its caller; no OS handle or
+//! pointer crosses this crate's boundary.
 
-// Enforced here first: this crate is free of the lint while the app crates still
-// have sites. Add this attribute to a crate only once `cargo clippy -p <crate>`
-// reports zero for it. The workspace cannot enable it centrally yet, because a
-// crate cannot override `[lints] workspace = true`.
-#[cfg(windows)]
-pub mod capture;
-#[cfg(windows)]
-pub mod input;
-#[cfg(windows)]
-pub mod observe;
-#[cfg(target_os = "linux")]
-mod observe_linux;
-pub mod observe_types;
+#[cfg(any(windows, target_os = "linux"))]
+mod anchor;
+pub mod computer;
+pub mod extension;
+mod observation;
+pub use observation::{Observation, ObservedWindow, Window};
 pub mod tray;
+
+#[cfg(target_os = "linux")]
+pub mod observe_linux;
+#[cfg(target_os = "linux")]
+pub mod screen_lock;
+
+#[cfg(windows)]
+#[path = "observe_windows.rs"]
+mod sensor;
+#[cfg(windows)]
+pub use sensor::observe;
+
+#[cfg(windows)]
+pub mod perch;
 #[cfg(windows)]
 pub mod window;
-
-#[cfg(windows)]
-pub use capture::{CapturedFrame, Foreground, MAX_FRAME_EDGE, MAX_JPEG_BYTES};
-#[cfg(windows)]
-pub use input::{Desktop, Point, Rect};
-#[cfg(windows)]
-pub use observe::observe;
 #[cfg(target_os = "linux")]
-pub use observe_linux::{observe, supported as observation_supported};
-pub use observe_types::{Observation, Window};
-pub use tray::{Tray, TrayAction, TrayHandle, TrayMode, TraySection, TrayState};
+#[path = "window_x11.rs"]
+pub mod window;
 #[cfg(windows)]
-pub use window::PodWindow;
+pub mod windows;
