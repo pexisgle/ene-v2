@@ -618,7 +618,7 @@ impl Window {
 
     pub(crate) fn test_speech(&mut self, text: String, cx: &mut Context<Self>) {
         if !text.is_empty() && !self.companion.is_empty() {
-            self.submit(Action::TestSpeech(self.companion.clone(), text));
+            self.submit(Action::Speak(self.companion.clone(), text));
         }
         cx.notify();
     }

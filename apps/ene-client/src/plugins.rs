@@ -41,6 +41,8 @@ pub(crate) enum Action {
         id: String,
         prop: Option<ene_vrm_wgpu::PropConfig>,
     },
+    /// Has the host read this aloud without adding it to the conversation.
+    Speak(String),
 }
 
 #[derive(Debug)]
@@ -53,33 +55,61 @@ pub(crate) enum Motion {
 
 pub(crate) type Effects = mpsc::UnboundedSender<Effect>;
 
-/// Shows plugin effects on the renderer until every plugin has stopped.
+/// Carries out plugin effects until every plugin has stopped: speech goes to
+/// the host, everything else to the renderer.
 pub(crate) async fn show(
     mut effects: mpsc::UnboundedReceiver<Effect>,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     assets: PathBuf,
+    speech: mpsc::Sender<crate::network::Action>,
 ) {
     while let Some(effect) = effects.recv().await {
-        let characters = effect.character.map_or_else(
-            || {
-                renderer
-                    .status()
-                    .borrow()
-                    .expressions
-                    .keys()
-                    .cloned()
-                    .collect()
-            },
-            |character| vec![character],
-        );
-        for character in characters {
-            let Some(command) = command(&effect.action, character, &assets) else {
-                tracing::warn!(plugin = effect.plugin, "plugin asked for a missing motion");
-                break;
-            };
-            if let Err(error) = renderer.command(command).await {
-                tracing::warn!(plugin = effect.plugin, %error, "plugin effect failed");
+        let shown: Vec<String> = renderer.as_ref().map_or_else(Vec::new, |renderer| {
+            renderer
+                .status()
+                .borrow()
+                .expressions
+                .keys()
+                .cloned()
+                .collect()
+        });
+        match (effect.action, &renderer) {
+            (Action::Speak(text), _) => {
+                // Characters on this desktop are keyed by their companion.
+                let companion = effect
+                    .character
+                    .or_else(|| (shown.len() == 1).then(|| shown[0].clone()));
+                let Some(companion) = companion else {
+                    tracing::warn!(plugin = effect.plugin, "plugin speech names no character");
+                    continue;
+                };
+                let _closed = speech
+                    .send(crate::network::Action::Speak(companion, text))
+                    .await;
             }
+            (action, Some(renderer)) => {
+                let characters = effect.character.map_or(shown, |character| vec![character]);
+                display(renderer, &effect.plugin, &action, characters, &assets).await;
+            }
+            (_, None) => {}
+        }
+    }
+}
+
+async fn display(
+    renderer: &Renderer,
+    plugin: &str,
+    action: &Action,
+    characters: Vec<String>,
+    assets: &std::path::Path,
+) {
+    for character in characters {
+        let Some(command) = command(action, character, assets) else {
+            tracing::warn!(plugin, "plugin asked for a missing motion");
+            return;
+        };
+        if let Err(error) = renderer.command(command).await {
+            tracing::warn!(plugin, %error, "plugin effect failed");
         }
     }
 }
@@ -109,6 +139,7 @@ fn command(action: &Action, character: String, assets: &std::path::Path) -> Opti
             id: id.clone(),
             prop: prop.clone(),
         },
+        Action::Speak(_) => return None,
     })
 }
 
@@ -118,6 +149,8 @@ pub(crate) struct Desktop {
     pub touches: tokio::sync::broadcast::Receiver<crate::overlay::renderer::AvatarTouch>,
     #[cfg(target_os = "linux")]
     pub lock: crate::screen_lock::LockState,
+    /// Where `ene.speak` sends speech for the host.
+    pub speech: mpsc::Sender<crate::network::Action>,
 }
 
 /// Starts this launch's plugins: the catalog, what it started, and whether
@@ -130,9 +163,12 @@ pub(crate) fn launch(
     folders: &[PathBuf],
 ) -> Result<(Catalog, catalog::Selection, bool)> {
     let (effects, shown) = mpsc::unbounded_channel();
-    if let Some(renderer) = desktop.renderer {
-        runtime.spawn(show(shown, renderer, paths.assets.clone()));
-    }
+    runtime.spawn(show(
+        shown,
+        desktop.renderer,
+        paths.assets.clone(),
+        desktop.speech,
+    ));
     let mut catalog = Catalog::new(&paths.plugin_data, preferences, effects)?;
     let missing = !catalog.restore(folders).is_empty();
     let selected = runtime.block_on(catalog.resolve());

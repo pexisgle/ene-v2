@@ -164,7 +164,7 @@ pub(crate) enum Action {
     DeleteCompanion(w::DeleteRequest),
     ResetHistory,
     AvatarScale(f32),
-    TestSpeech(String, String),
+    Speak(String, String),
     Preview(uuid::Uuid, w::PreviewRequest),
     Import(PathBuf),
     Export(w::ExportRequest, PathBuf),

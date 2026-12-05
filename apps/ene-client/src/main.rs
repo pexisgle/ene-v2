@@ -307,11 +307,13 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
+    let (actions, requests) = mpsc::channel(64);
     let desktop = plugins::Desktop {
         renderer: renderer.clone(),
         touches: interactions.subscribe(),
         #[cfg(target_os = "linux")]
         lock: screen_lock.clone(),
+        speech: actions.clone(),
     };
     let (plugin_catalog, selected, missing) = plugins::launch(
         &runtime,
@@ -341,7 +343,6 @@ fn main() -> Result<()> {
         eyes_enabled: local.eyes,
         ..Default::default()
     };
-    let (actions, requests) = mpsc::channel(64);
     let (voice_events, voice_audio) = mpsc::unbounded_channel();
     let network = Network {
         discovery: paths.discovery,

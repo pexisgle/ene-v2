@@ -510,6 +510,7 @@ fn install<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Resu
     ene.set("perception", perception)?;
 
     ene.set("avatar", avatar(ctx, setup)?)?;
+    ene.set("speak", speak(ctx, setup)?)?;
     ene.set("scene", scene(ctx, state, setup)?)?;
     if state.borrow().native.is_some() {
         ene.set("native", native(ctx, state)?)?;
@@ -564,6 +565,32 @@ fn register<'js>(ctx: &Ctx<'js>, state: &Shared, spec: &Object<'js>) -> rquickjs
 
 /// `ene.avatar`: each call names its character in `{character}`, or else
 /// moves every character on this desktop.
+/// `ene.speak(text, {character})`: the host reads it aloud and keeps it out
+/// of the conversation.
+fn speak<'js>(ctx: &Ctx<'js>, setup: &Setup) -> rquickjs::Result<Function<'js>> {
+    let (effects, plugin) = (setup.effects.clone(), setup.id.clone());
+    Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, text: String, options: Opt<Object<'js>>| -> rquickjs::Result<()> {
+            if text.trim().is_empty() || text.len() > 4096 {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    "speech must be 1 to 4096 bytes",
+                ));
+            }
+            let character = options
+                .0
+                .map_or(Ok(None), |options| options.get("character"))?;
+            let _closed = effects.send(Effect {
+                plugin: plugin.clone(),
+                character,
+                action: Action::Speak(text),
+            });
+            Ok(())
+        },
+    )
+}
+
 fn avatar<'js>(ctx: &Ctx<'js>, setup: &Setup) -> rquickjs::Result<Object<'js>> {
     fn target(options: Opt<Object<'_>>) -> rquickjs::Result<Option<String>> {
         options

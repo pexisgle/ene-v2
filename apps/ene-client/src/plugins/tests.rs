@@ -272,3 +272,48 @@ async fn scene_objects_are_added_moved_removed_and_cleared_on_stop() -> Result<(
     assert!(matches!(cleared.action, Action::Prop { ref id, prop: None } if id == "party/1"));
     Ok(())
 }
+
+#[tokio::test]
+async fn speech_goes_to_the_host_for_the_named_character() -> Result<()> {
+    let (plugin, mut shown, _dir) = started(
+        r#"
+        export function start(ene) {
+            ene.tools.register({
+                name: "greet",
+                run: (args, ctx) => {
+                    ene.speak("こんにちは", { character: ctx.companion });
+                    try { ene.speak("  "); } catch (error) { return "refused"; }
+                    return "spoke";
+                },
+            });
+        }
+        "#,
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    let value = plugin
+        .run_tool("body.plugin.party.greet", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!("refused"));
+    let effect = shown.recv().await.context("effect")?;
+    assert!(matches!(&effect.action, Action::Speak(text) if text == "こんにちは"));
+
+    let (effects, receiver) = mpsc::unbounded_channel();
+    let (speech, mut heard) = mpsc::channel(4);
+    let shown = tokio::spawn(super::show(receiver, None, "assets".into(), speech));
+    effects.send(effect)?;
+    effects.send(Effect {
+        plugin: "party".into(),
+        character: None,
+        action: Action::Speak("誰に？".into()),
+    })?;
+    drop(effects);
+    shown.await?;
+    assert!(matches!(
+        heard.recv().await,
+        Some(crate::network::Action::Speak(ref companion, ref text))
+            if companion == "ene" && text == "こんにちは"
+    ));
+    assert!(heard.recv().await.is_none());
+    Ok(())
+}

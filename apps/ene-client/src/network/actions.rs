@@ -119,7 +119,7 @@ async fn call_custom(
         }
         Action::Import(path) => import(clients, path).await,
         Action::Export(request, path) => export(clients, updates, request, path).await,
-        Action::TestSpeech(companion, text) => speak(clients, companion, text).await,
+        Action::Speak(companion, text) => speak(clients, companion, text).await,
         Action::RemoteHost(target) => {
             let saved = save_remote_host(path, target).await?;
             updates.send(Update::RemoteHost(saved)).await?;

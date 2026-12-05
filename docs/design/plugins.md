@@ -169,7 +169,7 @@ export function start(ene) {
 | イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）と `lock`（`{locked}`、Linux）。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く。毎フレーム・ポインターは今後追加する | 一部 |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
 | シーン | `ene.scene.add(model, {bone, offset, rotation, scale, character})`・`set(id, options)`・`remove(id)` | プラグインのフォルダーにある glTF（`.glb`/`.gltf`）をキャラクターの骨（`head`・`rightHand` など VRM の骨名、省くと足元）に取り付ける。`offset` は骨からの位置（m）、`rotation` は XYZ の角度（度）。`add` は ID を返し、プラグインが止まると消える。1 キャラクターに 32 個まで。パーティクル・独自シェーダー（WGSL）・アニメーションは今後追加する | 一部 |
-| 発話 | `ene.speak` | キャラクターに話させる（読み上げはホスト経由） | 未実装 |
+| 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
 | ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 
 `main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。
