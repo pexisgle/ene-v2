@@ -28,6 +28,9 @@ just run
 | `ENE_VOICEVOX_ENGINE` | ホストから自動起動するローカル VOICEVOX Engine の実行ファイル |
 | `ENE_HOST_DEVICE_CAPABILITIES` | ホスト側で許可する端末能力。カンマ区切り |
 | `ENE_DESKTOP_ASSETS` / `ENE_DESKTOP_MODEL` | アバターのアセットディレクトリと VRM の上書き |
+| `ENE_HOST_ASSETS` | ホストが既定キャラクターを読むアセットディレクトリ |
+
+既定キャラクターはコードではなく `assets/characters/<id>/` で管理します。`character.toml` に人格・話し方・会話例・コンパニオン名を、同じフォルダーにアバターの VRM を置きます。ホストは状態が空のとき、ここにあるキャラクターとコンパニオンを作成します（作成済みの状態には反映されないため、変更を試すときは新しい状態ディレクトリで起動します）。モーションは全キャラクター共通で、`assets/motions/motions.toml` に名前・ファイル・ループ・待機姿勢かどうか・各状態で使うモーションを記載します（[モーションカタログ](docs/design/client.md#モーションカタログ)）。開発時はリポジトリの `assets/` を直接読み、配布物は `assets/` をそのまま実行ファイルの隣に同梱します。
 
 遠隔接続は、[接続保護の設計](docs/design/work.md#ホスト接続とアクセス保護境界)の認証済み HTTPS 経路を用意し、接続情報の `endpoint` にその `/rpc` URL を指定します。SQLite データベースを含む状態ディレクトリのバックアップは、ホストを停止してディレクトリごと取得します。
 

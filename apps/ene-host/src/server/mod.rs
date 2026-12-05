@@ -46,7 +46,9 @@ pub async fn run(args: HostArgs) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(state.join("avatars"))?;
-    let (host, actor) = Actor::start(state.clone()).await?;
+    let seeds = crate::character::bundled::assets_dir(args.assets_dir.as_deref())
+        .map_or_else(Vec::new, |assets| crate::character::bundled::load(&assets));
+    let (host, actor) = Actor::start_with(state.clone(), seeds).await?;
     let result = async {
         let listener = tokio::net::TcpListener::bind(args.bind).await?;
         let address = listener.local_addr()?;

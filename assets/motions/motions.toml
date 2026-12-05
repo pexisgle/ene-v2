@@ -1,0 +1,180 @@
+# 全キャラクター共通のモーション一覧。
+#
+# [[motion]] は AI が body.motion で選べるモーション（この順で提示）。
+#   name    : AI とプラグインが使う名前（英小文字・数字・_）
+#   file    : このフォルダーからの相対パスの .vrma
+#   loop    : 繰り返し再生するか（既定 false）
+#   resting : その場で休む姿勢か。true ならジェスチャー扱いせず、
+#             ループ再生中は次の待機姿勢として残る（既定 false）
+#   perch   : body.perch で座る姿勢として選べるか（既定 false）
+#   aliases : name 以外に受け付ける別名
+#
+# [roles] はアプリの状態ごとに自動で再生するモーションの name。
+# ファイル名（拡張子なし）でも指定できるのは旧来の呼び方との互換のため。
+
+[roles]
+idle = "idle"
+drag = "drag_held"
+listening = "listen"
+thinking = "tilt_head"
+offline = "sleepy_nod"
+head_pat = "head_pat"
+tap = "surprised"
+
+[[motion]]
+name = "idle"
+file = "idle-breath.vrma"
+loop = true
+resting = true
+perch = true
+
+[[motion]]
+name = "idle_sway"
+file = "idle-sway.vrma"
+loop = true
+resting = true
+
+[[motion]]
+name = "idle_hands_behind"
+file = "idle-hands-behind.vrma"
+loop = true
+resting = true
+
+[[motion]]
+name = "look_around"
+file = "idle-look-around.vrma"
+
+[[motion]]
+name = "adjust_posture"
+file = "guarded-idle.vrma"
+
+[[motion]]
+name = "sleepy_nod"
+file = "sleepy-nod.vrma"
+resting = true
+
+[[motion]]
+name = "nod"
+file = "acknowledge.vrma"
+
+[[motion]]
+name = "tilt_head"
+file = "task-think.vrma"
+
+[[motion]]
+name = "stretch"
+file = "break-stretch.vrma"
+
+[[motion]]
+name = "wave"
+file = "welcome-back.vrma"
+
+[[motion]]
+name = "ask_question"
+file = "ask-question.vrma"
+
+[[motion]]
+name = "task_complete"
+file = "task-complete.vrma"
+
+[[motion]]
+name = "apologize"
+file = "apologize.vrma"
+
+[[motion]]
+name = "yawn"
+file = "yawn.vrma"
+
+[[motion]]
+name = "deep_breath"
+file = "deep-breath.vrma"
+
+[[motion]]
+name = "shrug"
+file = "shrug.vrma"
+
+[[motion]]
+name = "bow"
+file = "polite-bow.vrma"
+
+[[motion]]
+name = "goodbye"
+file = "goodbye-wave.vrma"
+
+[[motion]]
+name = "peek"
+file = "peek-curious.vrma"
+
+[[motion]]
+name = "beckon"
+file = "beckon.vrma"
+
+[[motion]]
+name = "head_pat"
+file = "head-pat.vrma"
+
+[[motion]]
+name = "surprised"
+file = "tap-surprise.vrma"
+
+[[motion]]
+name = "shy"
+file = "shy-fidget.vrma"
+
+[[motion]]
+name = "happy_bounce"
+file = "happy-bounce.vrma"
+
+[[motion]]
+name = "clap"
+file = "clap.vrma"
+
+[[motion]]
+name = "cheer"
+file = "cheer-encourage.vrma"
+
+[[motion]]
+name = "music_groove"
+file = "music-groove.vrma"
+loop = true
+resting = true
+
+[[motion]]
+name = "sit_idle"
+file = "perch-idle.vrma"
+loop = true
+resting = true
+perch = true
+aliases = ["sit"]
+
+[[motion]]
+name = "sit_swing_legs"
+file = "perch-kick.vrma"
+loop = true
+resting = true
+perch = true
+
+[[motion]]
+name = "sit_wave"
+file = "perch-greet.vrma"
+
+[[motion]]
+name = "drag_held"
+file = "drag-held.vrma"
+loop = true
+
+[[motion]]
+name = "listen"
+file = "listen-active.vrma"
+
+[[motion]]
+name = "explain"
+file = "speak-explain.vrma"
+
+[[motion]]
+name = "shake_head"
+file = "disagree.vrma"
+
+[[motion]]
+name = "aha"
+file = "aha.vrma"

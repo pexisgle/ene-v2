@@ -1,0 +1,151 @@
+//! Characters shipped under `assets/characters/<folder>/character.toml`.
+
+use ene_core::bundled_character::{BundledCharacter, MANIFEST};
+use ene_rpc as w;
+use std::path::Path;
+
+/// A bundled character ready to seed an empty state.
+#[derive(Clone, Debug)]
+pub(crate) struct Seed {
+    pub(crate) character: w::Character,
+    pub(crate) companion: Option<w::Companion>,
+}
+
+/// Reads every `characters/*/character.toml` below `assets`, in folder order.
+/// A definition that cannot be read is skipped with a warning, so one broken
+/// folder does not keep the others from being offered.
+pub(crate) fn load(assets: &Path) -> Vec<Seed> {
+    let Ok(entries) = std::fs::read_dir(assets.join("characters")) else {
+        return Vec::new();
+    };
+    let mut folders: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    folders.sort_unstable();
+    folders
+        .into_iter()
+        .filter_map(|folder| {
+            let path = assets.join("characters").join(&folder).join(MANIFEST);
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| BundledCharacter::parse(&text));
+            match parsed {
+                Ok(bundled) => Some(seed(&folder, bundled)),
+                Err(error) => {
+                    tracing::warn!(%folder, %error, "skipping a bundled character");
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+fn seed(folder: &str, bundled: BundledCharacter) -> Seed {
+    let BundledCharacter {
+        id,
+        avatar,
+        companion,
+        profile,
+    } = bundled;
+    let character = w::Character {
+        id: id.clone(),
+        profile: Some(crate::character::profile(profile)).into(),
+        // The host may serve a remote desktop, so the avatar is named relative
+        // to the assets folder and each desktop resolves it in its own copy.
+        avatar: format!("assets/characters/{folder}/{}", avatar.replace('\\', "/")),
+        ..Default::default()
+    };
+    let companion = companion.map(|companion| w::Companion {
+        id,
+        character_id: character.id.clone(),
+        name: companion.name,
+        ..Default::default()
+    });
+    Seed {
+        character,
+        companion,
+    }
+}
+
+/// The assets folder the host reads bundled characters from: the explicit
+/// setting, else the first folder with a `characters` directory among the
+/// installed locations and, in a debug build, this repository's `assets`.
+pub(crate) fn assets_dir(explicit: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_owned());
+    }
+    let exe = std::env::current_exe().ok();
+    let sibling = exe.as_deref().and_then(Path::parent);
+    let mut candidates = Vec::new();
+    if let Some(sibling) = sibling {
+        candidates.push(sibling.join("assets"));
+        candidates.push(sibling.join("../share/ene/assets"));
+    }
+    candidates.extend([
+        "/usr/local/share/ene/assets".into(),
+        "/usr/share/ene/assets".into(),
+        "assets".into(),
+    ]);
+    if cfg!(debug_assertions) {
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.join("characters").is_dir())
+}
+
+/// This repository's assets, for tests that start a host.
+#[cfg(test)]
+pub(crate) fn repository() -> Vec<Seed> {
+    load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_repository_ships_the_default_character() {
+        let seeds = repository();
+        let ene = seeds
+            .iter()
+            .find(|seed| seed.character.id == "ene")
+            .expect("assets/characters/ene");
+        assert_eq!(ene.character.avatar, "assets/characters/ene/ENE.vrm");
+        assert_eq!(
+            ene.character.profile.as_option().map(|p| p.name.as_str()),
+            Some("エネ")
+        );
+        let companion = ene.companion.as_ref().expect("default companion");
+        assert_eq!(
+            (companion.id.as_str(), companion.name.as_str()),
+            ("ene", "エネ")
+        );
+    }
+
+    #[test]
+    fn a_broken_definition_is_skipped_without_hiding_the_others() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (folder, text) in [
+            (
+                "a",
+                "id = \"a\"\navatar = \"../x.vrm\"\n[profile]\nname=\"A\"\npersona=\"\"\nspeech=\"\"\n",
+            ),
+            (
+                "b",
+                "id = \"b\"\navatar = \"b.vrm\"\n[profile]\nname=\"B\"\npersona=\"\"\nspeech=\"\"\n",
+            ),
+        ] {
+            let folder = dir.path().join("characters").join(folder);
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(folder.join(MANIFEST), text)?;
+        }
+        let seeds = load(dir.path());
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].character.avatar, "assets/characters/b/b.vrm");
+        assert!(seeds[0].companion.is_none());
+        Ok(())
+    }
+}

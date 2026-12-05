@@ -119,7 +119,18 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
+    /// Starts a host seeded, when its state is empty, with this repository's
+    /// bundled characters.
+    #[cfg(test)]
     pub(crate) async fn start(state: PathBuf) -> Result<(Host, tokio::task::JoinHandle<()>)> {
+        Self::start_with(state, crate::character::bundled::repository()).await
+    }
+
+    /// Starts the host. `seeds` become the characters of an empty state.
+    pub(crate) async fn start_with(
+        state: PathBuf,
+        seeds: Vec<crate::character::bundled::Seed>,
+    ) -> Result<(Host, tokio::task::JoinHandle<()>)> {
         let db = store::open(&state).await?;
         let (send, mut receive) = mpsc::channel::<Job>(128);
         let host = Host {
@@ -165,7 +176,7 @@ impl Actor {
                 .map(str::to_owned)
                 .collect(),
         };
-        actor.restore().await?;
+        actor.restore(seeds).await?;
         let (initialized, mut ready) = oneshot::channel();
         let running = tokio::spawn(async move {
             // Register packages and migrate receivers before a schedule or embedding job can run.
@@ -252,7 +263,24 @@ impl Actor {
         }
     }
 
-    async fn restore(&mut self) -> Result<()> {
+    /// Stores the bundled characters and companions of an empty state.
+    async fn seed(&self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
+        if seeds.is_empty() {
+            tracing::warn!("no bundled character found; starting without a companion");
+        }
+        let mut tx = self.db.begin().await?;
+        for seed in seeds {
+            let mut character = seed.character;
+            store::put_setting(&mut tx, &mut character).await?;
+            if let Some(mut companion) = seed.companion {
+                store::put_setting(&mut tx, &mut companion).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         if companions.is_empty()
@@ -260,22 +288,7 @@ impl Actor {
                 .await?
                 .is_empty()
         {
-            let mut character = w::Character {
-                id: "ene".into(),
-                profile: Some(crate::character::default_profile()).into(),
-                avatar: "assets/ENE.vrm".into(),
-                ..Default::default()
-            };
-            let mut companion = w::Companion {
-                id: "ene".into(),
-                character_id: character.id.clone(),
-                name: "エネ".into(),
-                ..Default::default()
-            };
-            let mut tx = self.db.begin().await?;
-            store::put_setting(&mut tx, &mut character).await?;
-            store::put_setting(&mut tx, &mut companion).await?;
-            tx.commit().await?;
+            self.seed(seeds).await?;
         }
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;
         drop(db);

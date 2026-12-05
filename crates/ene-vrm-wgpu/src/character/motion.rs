@@ -138,7 +138,8 @@ mod tests {
     fn replay_keeps_the_outgoing_poses_and_finishes_a_one_shot_once() {
         let clip = Arc::new(
             Clip::load(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/vrma/idle-breath.vrma"),
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../assets/motions/idle-breath.vrma"),
             )
             .unwrap(),
         );
@@ -160,7 +161,8 @@ mod tests {
     fn a_single_active_clip_poses_exactly_like_its_sample() {
         let clip = Arc::new(
             Clip::load(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/vrma/idle-breath.vrma"),
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../assets/motions/idle-breath.vrma"),
             )
             .unwrap(),
         );

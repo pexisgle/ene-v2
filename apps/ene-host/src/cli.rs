@@ -17,6 +17,9 @@ pub struct HostArgs {
     runtime_dir: Option<PathBuf>,
     #[arg(long, env = "ENE_DEV_HOST_DIR", hide = true)]
     dev_host_dir: Option<PathBuf>,
+    /// Folder whose `characters/*/character.toml` seed an empty state.
+    #[arg(long, env = "ENE_HOST_ASSETS")]
+    pub(crate) assets_dir: Option<PathBuf>,
     /// Socket address to listen on. A non-loopback address is accepted because
     /// the Owner Bearer and the Host/Origin checks stay mandatory either way.
     #[arg(long, env = "ENE_HOST_BIND", default_value = "127.0.0.1:0")]

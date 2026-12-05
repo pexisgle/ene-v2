@@ -55,7 +55,7 @@ fn specs(character: &w::Character) -> Vec<FieldSpec> {
     ]
 }
 
-const BUNDLED_AVATAR: &str = "assets/ENE.vrm";
+const BUNDLED_AVATAR: &str = "assets/characters/ene/ENE.vrm";
 
 pub(super) fn open_new(window: &mut Window, gpui: &mut GpuiWindow, cx: &mut Context<Window>) {
     open(

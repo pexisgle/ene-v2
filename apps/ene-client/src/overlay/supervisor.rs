@@ -271,7 +271,7 @@ mod tests {
             }],
             characters: vec![w::Character {
                 id: "character".into(),
-                avatar: "assets/ENE.vrm".into(),
+                avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],
             ..Default::default()

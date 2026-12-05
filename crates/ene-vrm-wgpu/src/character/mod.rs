@@ -7,7 +7,6 @@ use crate::{
     AvatarEvent, AvatarStatus, CharacterConfig, FrameOutput, Placement,
     asset::{Bounds, Clip, Face, Model, Transform},
     gpu::{GpuModel, Graphics},
-    is_resting_motion,
 };
 use anyhow::Result;
 use glam::{Mat4, Vec2, Vec3};
@@ -69,6 +68,7 @@ struct Loading {
 struct Motion {
     path: Option<String>,
     looping: bool,
+    resting: bool,
     request: Option<u64>,
     clip: Option<Load<Arc<Clip>>>,
     initial: bool,
@@ -186,12 +186,7 @@ impl Character {
     }
 
     pub fn gesturing(&self) -> bool {
-        self.state == AvatarState::Ready
-            && self
-                .config
-                .motion
-                .as_deref()
-                .is_some_and(|path| !is_resting_motion(path))
+        self.state == AvatarState::Ready && self.config.motion.is_some() && !self.config.resting
     }
 
     pub fn reload(&mut self, loader: &Loader, request: Option<u64>, output: &mut Vec<FrameOutput>) {
@@ -207,7 +202,7 @@ impl Character {
             let motion = Motion::load(
                 loader,
                 self.config.motion.clone(),
-                self.config.looping,
+                (self.config.looping, self.config.resting),
                 request,
                 true,
             )?;
@@ -288,11 +283,11 @@ impl Character {
         &mut self,
         loader: &Loader,
         path: Option<String>,
-        looping: bool,
+        (looping, resting): (bool, bool),
         request: Option<u64>,
         output: &mut Vec<FrameOutput>,
     ) -> Result<()> {
-        let motion = Motion::load(loader, path, looping, request, false)?;
+        let motion = Motion::load(loader, path, (looping, resting), request, false)?;
         self.cancel(output);
         self.pending = Some(motion);
         Ok(())
@@ -360,6 +355,7 @@ impl Character {
                 Ok(clip) => {
                     self.config.motion = motion.path;
                     self.config.looping = motion.looping;
+                    self.config.resting = motion.resting;
                     let crossfade = self.config.playing && self.state == AvatarState::Ready;
                     self.playback
                         .change(clip, motion.looping, motion.request, crossfade);
@@ -495,7 +491,7 @@ impl Motion {
     fn load(
         loader: &Loader,
         path: Option<String>,
-        looping: bool,
+        (looping, resting): (bool, bool),
         request: Option<u64>,
         initial: bool,
     ) -> Result<Self> {
@@ -506,6 +502,7 @@ impl Motion {
         Ok(Self {
             path,
             looping,
+            resting,
             request,
             clip,
             initial,

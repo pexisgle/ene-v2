@@ -1,8 +1,8 @@
 //! Device capabilities derived from the installed motions and loaded avatars.
 
-use crate::overlay::{
-    core::{avatar::Command, behavior::preset_loops},
-    renderer::{Status, motion_path},
+use crate::{
+    motions::Catalog,
+    overlay::{core::avatar::Command, renderer::Status},
 };
 use anyhow::{Context as _, Result, ensure};
 use ene_rpc as w;
@@ -11,7 +11,6 @@ use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
 
 const YAW: RangeInclusive<f64> = -90.0..=90.0;
 const PITCH: RangeInclusive<f64> = -60.0..=60.0;
-const PERCH_POSTURES: &[&str] = &["sit_idle", "sit_swing_legs", "idle"];
 /// The host advertises a capability only while its schema stays under this size.
 const SCHEMA_LIMIT: usize = 8_000;
 /// The most presets one capability may name.
@@ -58,11 +57,10 @@ fn look_at_capability() -> w::Capability {
 }
 
 /// The perch capability: a logical screen position with an optional posture.
-fn perch_capability(assets: &Path) -> w::Capability {
-    let postures: Vec<_> = PERCH_POSTURES
-        .iter()
-        .copied()
-        .filter(|name| motion_asset(assets, name).is_ok())
+fn perch_capability(catalog: &Catalog) -> w::Capability {
+    let postures: Vec<_> = catalog
+        .postures()
+        .into_iter()
         .map(Some)
         .chain([None])
         .collect();
@@ -89,42 +87,6 @@ fn perch_capability(assets: &Path) -> w::Capability {
     )
 }
 
-/// Resolves a preset to its asset and default loop setting.
-fn motion_asset(assets: &Path, name: &str) -> Result<(String, bool)> {
-    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
-    let file = match normalized.as_str() {
-        "idle" => "idle-breath",
-        "look-around" => "idle-look-around",
-        "adjust-posture" => "guarded-idle",
-        "nod" => "acknowledge",
-        "tilt-head" => "task-think",
-        "stretch" => "break-stretch",
-        "wave" => "welcome-back",
-        "bow" => "polite-bow",
-        "goodbye" => "goodbye-wave",
-        "peek" => "peek-curious",
-        "surprised" => "tap-surprise",
-        "shy" => "shy-fidget",
-        "cheer" => "cheer-encourage",
-        "sit" | "sit-idle" => "perch-idle",
-        "sit-swing-legs" => "perch-kick",
-        "sit-wave" => "perch-greet",
-        "listen" => "listen-active",
-        "explain" => "speak-explain",
-        "shake-head" => "disagree",
-        other => other,
-    };
-    ensure!(
-        !file.is_empty()
-            && file
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-        "invalid motion name"
-    );
-    let path = motion_path(assets, &format!("{file}.vrma")).context("motion asset not found")?;
-    Ok((path, preset_loops(file)))
-}
-
 /// Resolves built-in operations completely before the renderer receives a command.
 pub(crate) fn commands(
     capability: &str,
@@ -139,16 +101,17 @@ pub(crate) fn commands(
             .filter(|value| (*value as f32).is_finite())
             .with_context(|| format!("{key} must be a finite number"))
     };
-    let motion = |name| {
-        let (path, looping) = motion_asset(assets, name)?;
+    let motion = |catalog: &Catalog, name| {
+        let clip = catalog.clip(name).context("motion asset not found")?;
         Ok::<_, anyhow::Error>(Command::Motion {
             character: character.into(),
-            motion: Some(path),
-            looping,
+            motion: Some(clip.path),
+            looping: clip.looping,
+            resting: clip.resting,
         })
     };
     let command = match capability {
-        "body.motion" => motion(name()?)?,
+        "body.motion" => motion(&Catalog::load(assets), name()?)?,
         "body.expression" => {
             let name = name()?;
             Command::Expression {
@@ -180,8 +143,9 @@ pub(crate) fn commands(
             let posture = args["posture"]
                 .as_str()
                 .map(|name| {
-                    ensure!(PERCH_POSTURES.contains(&name), "unsupported perch posture");
-                    motion(name)
+                    let catalog = Catalog::load(assets);
+                    ensure!(catalog.is_posture(name), "unsupported perch posture");
+                    motion(&catalog, name)
                 })
                 .transpose()?;
             return Ok(Some(std::iter::once(place).chain(posture).collect()));
@@ -191,50 +155,9 @@ pub(crate) fn commands(
     Ok(Some(vec![command]))
 }
 
-const MOTIONS: &[&str] = &[
-    "idle",
-    "idle_sway",
-    "idle_hands_behind",
-    "look_around",
-    "adjust_posture",
-    "sleepy_nod",
-    "nod",
-    "tilt_head",
-    "stretch",
-    "wave",
-    "ask_question",
-    "task_complete",
-    "apologize",
-    "yawn",
-    "deep_breath",
-    "shrug",
-    "bow",
-    "goodbye",
-    "peek",
-    "beckon",
-    "head_pat",
-    "surprised",
-    "shy",
-    "happy_bounce",
-    "clap",
-    "cheer",
-    "music_groove",
-    "sit_idle",
-    "sit_swing_legs",
-    "sit_wave",
-    "drag_held",
-    "listen",
-    "explain",
-    "shake_head",
-    "aha",
-];
-
 pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability> {
-    let motions = MOTIONS
-        .iter()
-        .filter(|name| motion_asset(assets, name).is_ok())
-        .map(|name| (*name).to_owned())
-        .collect::<Vec<_>>();
+    let catalog = Catalog::load(assets);
+    let motions = within_limits("body.motion", catalog.names());
     let mut values = vec![
         preset(
             "body.expression",
@@ -242,7 +165,7 @@ pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability>
             expressions(status),
         ),
         look_at_capability(),
-        perch_capability(assets),
+        perch_capability(&catalog),
     ];
     if !motions.is_empty() {
         values.push(preset(
@@ -289,6 +212,22 @@ fn expressions(status: &Status) -> Vec<String> {
     supported
 }
 
+/// Keeps the leading presets that fit the host's preset and schema limits, so
+/// a long catalog drops its tail instead of the whole capability.
+fn within_limits(capability: &str, names: Vec<String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut schema_size = preset(capability, "", Vec::new()).schema_json.len();
+    for name in names.into_iter().take(PRESET_LIMIT) {
+        let size = json!(name).to_string().len() + 1;
+        if schema_size + size > SCHEMA_LIMIT {
+            break;
+        }
+        schema_size += size;
+        kept.push(name);
+    }
+    kept
+}
+
 /// Builds a capability that takes one named preset.
 fn preset(name: &str, description: &str, presets: Vec<String>) -> w::Capability {
     let schema = json!({
@@ -308,11 +247,7 @@ mod tests {
 
     #[test]
     fn every_advertised_schema_is_a_valid_object_schema() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let motions = root.path().join("vrma");
-        std::fs::create_dir(&motions)?;
-        std::fs::write(motions.join("idle-breath.vrma"), [])?;
-        std::fs::write(motions.join("perch-idle.vrma"), [])?;
+        let root = crate::motions::tests::installed(&["idle-breath.vrma", "perch-idle.vrma"])?;
         let mut status = Status::default();
         status
             .expressions
@@ -361,11 +296,8 @@ mod tests {
 
     #[test]
     fn perch_advertises_available_postures_and_plans_them_before_placement() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let motions = root.path().join("vrma");
-        std::fs::create_dir(&motions)?;
-        std::fs::write(motions.join("perch-idle.vrma"), [])?;
-        let capability = perch_capability(root.path());
+        let root = crate::motions::tests::installed(&["perch-idle.vrma", "welcome-back.vrma"])?;
+        let capability = perch_capability(&Catalog::load(root.path()));
         let schema: Value = serde_json::from_str(&capability.schema_json)?;
         assert_eq!(
             schema["properties"]["posture"]["enum"],
@@ -380,12 +312,46 @@ mod tests {
             )
         };
         assert!(perch("sit_swing_legs").is_err());
+        // An installed motion that is not a posture cannot be sat in.
+        assert!(perch("wave").is_err());
         let plan = perch("sit_idle")?.expect("built-in command");
         assert!(matches!(
             plan.as_slice(),
-            [Command::Place { .. }, Command::Motion { looping: true, .. }]
+            [
+                Command::Place { .. },
+                Command::Motion {
+                    looping: true,
+                    resting: true,
+                    ..
+                }
+            ]
         ));
         Ok(())
+    }
+
+    #[test]
+    fn a_motion_plays_the_catalog_clip_with_its_flags() -> Result<()> {
+        let root = crate::motions::tests::installed(&["welcome-back.vrma"])?;
+        let plan = commands("body.motion", "ene", &json!({"name": "wave"}), root.path())?
+            .expect("built-in command");
+        assert!(matches!(
+            plan.as_slice(),
+            [Command::Motion { motion: Some(path), looping: false, resting: false, .. }]
+                if path.ends_with("welcome-back.vrma")
+        ));
+        assert!(commands("body.motion", "ene", &json!({"name": "clap"}), root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_catalog_keeps_its_leading_motions_within_the_schema_limit() {
+        let names: Vec<_> = (0..300)
+            .map(|n| format!("motion_{n:03}_{}", "x".repeat(40)))
+            .collect();
+        let kept = within_limits("body.motion", names.clone());
+        assert!(!kept.is_empty() && kept.len() <= PRESET_LIMIT);
+        assert_eq!(kept[..], names[..kept.len()]);
+        assert!(preset("body.motion", "", kept).schema_json.len() <= SCHEMA_LIMIT);
     }
 
     #[test]

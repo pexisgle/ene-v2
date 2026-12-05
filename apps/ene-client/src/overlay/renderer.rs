@@ -68,11 +68,6 @@ pub(crate) fn normalize_path(path: &Path) -> Option<String> {
     Some(canonical.to_string_lossy().into_owned())
 }
 
-/// Resolves a bundled motion file, the one way every caller looks one up.
-pub(crate) fn motion_path(assets: &Path, file: &str) -> Option<String> {
-    normalize_path(&assets.join("vrma").join(file))
-}
-
 impl Renderer {
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
         self.status.clone()

@@ -23,12 +23,14 @@ impl Control {
                 character,
                 motion,
                 looping,
+                resting,
             } => {
                 let index = self.index(&character)?;
                 let actor = &mut self.characters[index];
                 let config = CharacterConfig {
                     motion,
                     looping,
+                    resting,
                     ..actor.config.clone()
                 };
                 validate_config(&config)?;
@@ -39,7 +41,7 @@ impl Control {
                     actor.queue_motion(
                         &self.loader,
                         config.motion,
-                        looping,
+                        (looping, resting),
                         request,
                         &mut self.renderer,
                     )?;

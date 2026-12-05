@@ -1,6 +1,7 @@
+use crate::motions::{Catalog, Clip, Role};
 use crate::overlay::{
     core::avatar::{CharacterConfig, Command, PlacementChanges},
-    renderer::{Renderer, motion_path, normalize_path},
+    renderer::{Renderer, normalize_path},
 };
 use anyhow::Result;
 use ene_rpc as w;
@@ -36,8 +37,21 @@ pub(crate) fn avatar_sources(
     })
 }
 
-pub(crate) fn bundled(name: &str) -> bool {
-    name.eq_ignore_ascii_case("assets/ENE.vrm") || name.eq_ignore_ascii_case("ENE.vrm")
+/// The file below the desktop's assets folder that an avatar name refers to.
+///
+/// The host names a bundled avatar relative to the assets folder
+/// (`assets/characters/ene/ENE.vrm`), so each desktop resolves it in its own
+/// copy. Names stored by earlier versions (`assets/ENE.vrm`) still resolve.
+pub(crate) fn bundled(name: &str) -> Option<PathBuf> {
+    if name.eq_ignore_ascii_case("assets/ENE.vrm") || name.eq_ignore_ascii_case("ENE.vrm") {
+        return Some(PathBuf::from("characters/ene/ENE.vrm"));
+    }
+    let rest = name.strip_prefix("assets/")?;
+    let inside = !rest.contains(':')
+        && rest
+            .split(['/', '\\'])
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    inside.then(|| rest.split(['/', '\\']).collect())
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,12 +63,7 @@ struct AvatarBinding {
 }
 
 impl AvatarBinding {
-    fn command(
-        &self,
-        character: String,
-        motion: Option<String>,
-        previous: Option<&Self>,
-    ) -> Command {
+    fn command(&self, character: String, motion: Option<Clip>, previous: Option<&Self>) -> Command {
         if let Some(previous) = previous
             && self.model == previous.model
             && self.monitor == previous.monitor
@@ -67,7 +76,9 @@ impl AvatarBinding {
         }
         let config = CharacterConfig {
             model: self.model.clone(),
-            motion,
+            looping: motion.as_ref().is_none_or(|clip| clip.looping),
+            resting: motion.as_ref().is_some_and(|clip| clip.resting),
+            motion: motion.map(|clip| clip.path),
             size_percent: self.scale,
             monitor: self.monitor.clone(),
             position: self.position,
@@ -120,8 +131,8 @@ impl ModelSources<'_> {
     ) -> Option<AvatarBinding> {
         let model = if let Some(path) = self.override_model {
             path.to_owned()
-        } else if bundled(name) {
-            self.assets.join("ENE.vrm")
+        } else if let Some(relative) = bundled(name) {
+            self.assets.join(relative)
         } else if let Some(Some(path)) = self.downloaded.get(key) {
             path.clone()
         } else if self.local && !name.is_empty() {
@@ -172,7 +183,7 @@ impl Renderer {
     ) -> Result<()> {
         let installed = installed.for_generation(generation);
         let mut live = HashSet::new();
-        let motion = motion_path(sources.assets, "idle-breath.vrma");
+        let motion = Catalog::load(sources.assets).role(Role::Idle);
         for (companion, key, name) in avatar_sources(snapshot) {
             let Some(binding) = sources.binding(companion, &key, name) else {
                 continue;
@@ -215,9 +226,35 @@ mod tests {
     use anyhow::Context as _;
 
     #[test]
+    fn bundled_avatars_resolve_inside_the_assets_folder() {
+        let path = |parts: &[&str]| Some(parts.iter().collect::<PathBuf>());
+        assert_eq!(
+            bundled("assets/characters/ene/ENE.vrm"),
+            path(&["characters", "ene", "ENE.vrm"])
+        );
+        // Names an earlier version stored for the default character.
+        assert_eq!(
+            bundled("assets/ENE.vrm"),
+            path(&["characters", "ene", "ENE.vrm"])
+        );
+        assert_eq!(bundled("ENE.vrm"), path(&["characters", "ene", "ENE.vrm"]));
+        for outside in [
+            "assets/../secret.vrm",
+            "assets/characters//x.vrm",
+            "assets/C:/x.vrm",
+            "assets/",
+            "custom.vrm",
+            "/abs/x.vrm",
+        ] {
+            assert_eq!(bundled(outside), None, "{outside}");
+        }
+    }
+
+    #[test]
     fn companions_sharing_a_character_resolve_independent_model_and_scale() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let default = dir.path().join("ENE.vrm");
+        let default = dir.path().join("characters/ene/ENE.vrm");
+        std::fs::create_dir_all(dir.path().join("characters/ene"))?;
         let custom = dir.path().join("custom.vrm");
         std::fs::write(&default, [])?;
         std::fs::write(&custom, [])?;
@@ -239,7 +276,7 @@ mod tests {
         let snapshot = w::Snapshot {
             characters: vec![w::Character {
                 id: "shared".into(),
-                avatar: "assets/ENE.vrm".into(),
+                avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],
             companions: vec![base, special],

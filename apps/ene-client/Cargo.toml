@@ -37,6 +37,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
 tempfile.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true

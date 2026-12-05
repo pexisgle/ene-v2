@@ -35,6 +35,8 @@ pub enum Command {
         character: String,
         motion: Option<String>,
         looping: bool,
+        /// The motion keeps the character at rest rather than gesturing.
+        resting: bool,
     },
     Remove {
         character: String,

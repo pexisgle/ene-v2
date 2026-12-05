@@ -1,13 +1,12 @@
 //! Applies local and host motion priorities to the overlay command stream.
 
-use crate::overlay::{
-    core::{
+use crate::{
+    motions::{Catalog, Clip, Role},
+    overlay::core::{
         avatar::{Command, Request},
         behavior::{Activity, BehaviorArbiter, Motion, Selection},
     },
-    renderer::motion_path,
 };
-use ene_vrm_wgpu::is_resting_motion;
 use std::{collections::HashMap, path::Path};
 
 #[derive(Default)]
@@ -18,28 +17,30 @@ pub(crate) struct Behaviors {
     assets: Assets,
 }
 
+/// The clip each app state plays, from the motion catalog's roles.
 #[derive(Default)]
 struct Assets {
-    idle: Option<String>,
-    drag: Option<String>,
-    listening: Option<String>,
-    thinking: Option<String>,
-    offline: Option<String>,
-    head_pat: Option<String>,
-    tap: Option<String>,
+    idle: Option<Clip>,
+    drag: Option<Clip>,
+    listening: Option<Clip>,
+    thinking: Option<Clip>,
+    offline: Option<Clip>,
+    head_pat: Option<Clip>,
+    tap: Option<Clip>,
 }
 
 impl Behaviors {
     pub(crate) fn new(root: &Path) -> Self {
+        let catalog = Catalog::load(root);
         Self {
             assets: Assets {
-                idle: motion_path(root, "idle-breath.vrma"),
-                drag: motion_path(root, "drag-held.vrma"),
-                listening: motion_path(root, "listen-active.vrma"),
-                thinking: motion_path(root, "task-think.vrma"),
-                offline: motion_path(root, "sleepy-nod.vrma"),
-                head_pat: motion_path(root, "head-pat.vrma"),
-                tap: motion_path(root, "tap-surprise.vrma"),
+                idle: catalog.role(Role::Idle),
+                drag: catalog.role(Role::Drag),
+                listening: catalog.role(Role::Listening),
+                thinking: catalog.role(Role::Thinking),
+                offline: catalog.role(Role::Offline),
+                head_pat: catalog.role(Role::HeadPat),
+                tap: catalog.role(Role::Tap),
             },
             ..Self::default()
         }
@@ -71,11 +72,13 @@ impl Behaviors {
                 character,
                 motion,
                 looping,
+                resting,
             } => {
                 let behavior = self.companions.entry(character.clone()).or_default();
+                // A looping rest becomes the posture the companion returns to.
                 if *looping
+                    && *resting
                     && let Some(path) = motion
-                    && is_resting_motion(path)
                 {
                     behavior.set_base(Some(path.clone()));
                     behavior.clear_host();
@@ -85,6 +88,7 @@ impl Behaviors {
                         Motion {
                             path: motion.clone(),
                             looping: *looping,
+                            resting: *resting,
                         },
                     );
                 }
@@ -145,16 +149,18 @@ impl Behaviors {
         ) {
             return None;
         }
-        let motion = if head {
+        let clip = if head {
             &self.assets.head_pat
         } else {
             &self.assets.tap
         };
+        let clip = clip.as_ref()?;
         behavior.apply_host(
             id,
             Motion {
-                path: Some(motion.as_ref()?.clone()),
+                path: Some(clip.path.clone()),
                 looping: false,
+                resting: clip.resting,
             },
         );
         Some(request(character, behavior.select(), &self.assets))
@@ -180,9 +186,20 @@ impl Behaviors {
 }
 
 fn request(character: &str, selected: Selection<'_>, assets: &Assets) -> Request {
-    let (id, motion, looping) = match selected {
-        Selection::Dragging => (None, assets.drag.clone(), true),
-        Selection::Host { id, motion } => (Some(id), motion.path.clone(), motion.looping),
+    let clip = |clip: &Option<Clip>| {
+        let clip = clip.as_ref().or(assets.idle.as_ref());
+        (
+            clip.map(|clip| clip.path.clone()),
+            clip.is_some_and(|clip| clip.resting),
+        )
+    };
+    let (id, (motion, resting), looping) = match selected {
+        Selection::Dragging => (None, clip(&assets.drag), true),
+        Selection::Host { id, motion } => (
+            Some(id),
+            (motion.path.clone(), motion.resting),
+            motion.looping,
+        ),
         Selection::Activity(activity) => {
             let motion = match activity {
                 Activity::Idle => &assets.idle,
@@ -190,13 +207,11 @@ fn request(character: &str, selected: Selection<'_>, assets: &Assets) -> Request
                 Activity::Thinking | Activity::Approval => &assets.thinking,
                 Activity::Offline => &assets.offline,
             };
-            (None, motion.clone().or_else(|| assets.idle.clone()), true)
+            (None, clip(motion), true)
         }
-        Selection::Base(base) => (
-            None,
-            base.map(str::to_owned).or_else(|| assets.idle.clone()),
-            true,
-        ),
+        // A base is only ever a looping rest, or the motion a model loaded with.
+        Selection::Base(Some(base)) => (None, (Some(base.to_owned()), true), true),
+        Selection::Base(None) => (None, clip(&None), true),
     };
     Request {
         id,
@@ -204,6 +219,7 @@ fn request(character: &str, selected: Selection<'_>, assets: &Assets) -> Request
             character: character.into(),
             motion,
             looping,
+            resting,
         },
     }
 }
@@ -222,6 +238,7 @@ mod tests {
                     character: "ene".into(),
                     motion: Some(path.into()),
                     looping,
+                    resting: looping,
                 },
             });
         }
@@ -229,6 +246,26 @@ mod tests {
         let restored = behavior.finish("ene", 2).expect("restore the posture");
         assert!(matches!(restored.command,
             Command::Motion { motion: Some(path), looping: true, .. } if path == "perch-idle.vrma"
+        ));
+    }
+
+    #[test]
+    fn a_looping_gesture_plays_as_a_host_motion_rather_than_a_posture() {
+        let mut behavior = Behaviors::default();
+        behavior.record(&Request {
+            id: Some(1),
+            command: Command::Motion {
+                character: "ene".into(),
+                motion: Some("drag-held.vrma".into()),
+                looping: true,
+                resting: false,
+            },
+        });
+        // Completing it falls back to the idle posture, not to itself.
+        let restored = behavior.finish("ene", 1).expect("leave the gesture");
+        assert!(matches!(
+            restored.command,
+            Command::Motion { motion: None, .. }
         ));
     }
 
@@ -241,6 +278,7 @@ mod tests {
                 character: "ene".into(),
                 motion: Some("perch-idle.vrma".into()),
                 looping: true,
+                resting: true,
             },
         });
         assert!(behavior.drag("ene", true).is_some());

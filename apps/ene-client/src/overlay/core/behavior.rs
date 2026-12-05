@@ -14,6 +14,7 @@ pub enum Activity {
 pub struct Motion {
     pub path: Option<String>,
     pub looping: bool,
+    pub resting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,22 +88,9 @@ impl BehaviorArbiter {
     }
 }
 
-/// Whether a preset loops, given its normalized file stem: the resting
-/// presets and the held drag pose do.
-pub fn preset_loops(stem: &str) -> bool {
-    ene_vrm_wgpu::RESTING_MOTIONS.contains(&stem) || stem == "drag-held"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dragging_loops_at_active_pacing_and_a_sleepy_nod_can_play_once() {
-        assert!(preset_loops("perch-idle"));
-        assert!(preset_loops("drag-held"));
-        assert!(!preset_loops("sleepy-nod"));
-    }
 
     #[test]
     fn drag_overrides_a_host_gesture_then_reveals_the_latest_activity() {
@@ -113,6 +101,7 @@ mod tests {
         let gesture = Motion {
             path: Some("wave".into()),
             looping: false,
+            resting: false,
         };
         behavior.apply_host(2, gesture.clone());
         assert_eq!(
@@ -145,6 +134,7 @@ mod tests {
         let motion = Motion {
             path: None,
             looping: true,
+            resting: false,
         };
         behavior.apply_host(1, motion.clone());
         behavior.apply_host(2, motion.clone());

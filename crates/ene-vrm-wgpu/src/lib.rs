@@ -136,6 +136,8 @@ pub struct CharacterConfig {
     pub motion: Option<String>,
     pub playing: bool,
     pub looping: bool,
+    /// The motion keeps the character at rest rather than gesturing.
+    pub resting: bool,
     pub monitor: Option<String>,
     /// Foot position in logical pixels from the monitor's top-left corner.
     pub position: Option<[f32; 2]>,
@@ -150,6 +152,7 @@ impl Default for CharacterConfig {
             motion: None,
             playing: true,
             looping: true,
+            resting: false,
             monitor: None,
             position: None,
             size_percent: 100.,
@@ -319,39 +322,9 @@ pub enum FrameOutput {
     Event(AvatarEvent),
 }
 
-/// Preset motions that rest in place instead of gesturing, and loop while
-/// they do.
-pub const RESTING_MOTIONS: &[&str] = &[
-    "idle-breath",
-    "idle-sway",
-    "idle-hands-behind",
-    "music-groove",
-    "perch-idle",
-    "perch-kick",
-];
-
-/// Whether a motion keeps the character resting rather than gesturing.
-pub fn is_resting_motion(path: &str) -> bool {
-    std::path::Path::new(path).file_stem().is_some_and(|stem| {
-        let stem = stem
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .replace('_', "-");
-        RESTING_MOTIONS.contains(&stem.as_str()) || stem == "sleepy-nod"
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resting_motions_are_recognized_by_their_normalized_stem() {
-        assert!(is_resting_motion("vrma/Perch_Idle.vrma"));
-        assert!(is_resting_motion("sleepy-nod.vrma"));
-        assert!(!is_resting_motion("drag-held.vrma"));
-        assert!(!is_resting_motion("gesture.vrma"));
-    }
 
     #[test]
     fn a_placement_projects_world_space_onto_the_output() {

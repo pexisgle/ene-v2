@@ -122,20 +122,28 @@ async fn display(
 }
 
 fn command(action: &Action, character: String, assets: &std::path::Path) -> Option<Command> {
-    use crate::overlay::renderer::{motion_path, normalize_path};
+    use crate::overlay::renderer::normalize_path;
     Some(match action {
         Action::Expression(name) => Command::Expression {
             character,
             name: name.clone().filter(|name| name != "neutral"),
         },
-        Action::Motion(motion, looping) => Command::Motion {
-            character,
-            motion: Some(match motion {
-                Motion::File(path) => normalize_path(path)?,
-                Motion::Preset(name) => motion_path(assets, &format!("{name}.vrma"))?,
-            }),
-            looping: *looping,
-        },
+        Action::Motion(motion, looping) => {
+            // A plugin's own file is a gesture; a preset rests if the catalog says so.
+            let (path, resting) = match motion {
+                Motion::File(path) => (normalize_path(path)?, false),
+                Motion::Preset(name) => {
+                    let clip = crate::motions::Catalog::load(assets).clip(name)?;
+                    (clip.path, clip.resting)
+                }
+            };
+            Command::Motion {
+                character,
+                motion: Some(path),
+                looping: *looping,
+                resting,
+            }
+        }
         Action::LookAt { yaw, pitch } => Command::LookAt {
             character,
             yaw_deg: *yaw,

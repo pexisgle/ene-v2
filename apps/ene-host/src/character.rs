@@ -11,6 +11,7 @@ use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt as _;
 
+pub(crate) mod bundled;
 pub(crate) mod reactions;
 
 const MAX_AVATAR_BYTES: usize = 32 * 1024 * 1024;
@@ -240,8 +241,7 @@ fn can_redistribute(data: &[u8]) -> bool {
     })
 }
 
-pub(crate) fn default_profile() -> w::Profile {
-    let persona = ene_core::persona::Persona::default_ene();
+pub(crate) fn profile(persona: ene_core::persona::Persona) -> w::Profile {
     w::Profile {
         name: persona.name,
         persona: persona.persona,

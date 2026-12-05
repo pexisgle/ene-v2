@@ -24,10 +24,15 @@ use std::{
 fn draws_the_bundled_avatar_with_motion_expression_lipsync_and_transparency() -> Result<()> {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     let mut scene = Scene::load(CharacterConfig {
-        motion: Some(assets.join("vrma/idle-breath.vrma").display().to_string()),
+        motion: Some(
+            assets
+                .join("motions/idle-breath.vrma")
+                .display()
+                .to_string(),
+        ),
         size_percent: 75.,
         position: Some([256., 480.]),
-        ..CharacterConfig::for_model(assets.join("ENE.vrm").display().to_string())
+        ..CharacterConfig::for_model(assets.join("characters/ene/ENE.vrm").display().to_string())
     })?;
     let character = "test".to_owned();
     assert!(

@@ -5,6 +5,7 @@
 mod body;
 mod computer;
 mod desktop;
+mod motions;
 mod network;
 mod onboarding;
 mod overlay;
@@ -206,9 +207,15 @@ impl Paths {
                 PathBuf::from("/usr/local/share/ene/assets"),
                 PathBuf::from("/usr/share/ene/assets"),
                 PathBuf::from("assets"),
+                // This repository's assets, so a debug build runs from any folder.
+                PathBuf::from(if cfg!(debug_assertions) {
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets")
+                } else {
+                    "assets"
+                }),
             ]
             .into_iter()
-            .find(|path| path.join("vrma").is_dir())
+            .find(|path| path.join(motions::DIR).is_dir())
             .unwrap_or_else(|| PathBuf::from("assets"))
         });
         let model = args.model.clone().filter(|path| {

@@ -18,7 +18,7 @@ use ::windows::Win32::{
             VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
         },
         Shell::{
-            QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+            QUERY_USER_NOTIFICATION_STATE, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
             QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
         },
         WindowsAndMessaging::{
@@ -305,9 +305,31 @@ pub fn avatar_obscured() -> bool {
 }
 
 /// Whether the shell is in a state where nothing should be drawn on top.
+///
+/// `QUNS_BUSY` is left out: the shell reports it for any topmost window that
+/// covers a monitor, which includes the avatar overlay itself, so it would
+/// hide the avatar for as long as it is shown. A full-screen application in
+/// the foreground is still caught by the frame check in `avatar_obscured`.
 fn quiet(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
     state == QUNS_NOT_PRESENT
-        || state == QUNS_BUSY
         || state == QUNS_RUNNING_D3D_FULL_SCREEN
         || state == QUNS_PRESENTATION_MODE
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::quiet;
+    use ::windows::Win32::UI::Shell::{
+        QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+
+    #[test]
+    fn the_overlay_does_not_hide_itself_behind_its_own_busy_state() {
+        // The avatar overlay is a topmost monitor-sized window, so the shell
+        // reports BUSY whenever it is shown.
+        assert!(!quiet(QUNS_BUSY));
+        assert!(!quiet(QUNS_ACCEPTS_NOTIFICATIONS));
+        assert!(quiet(QUNS_RUNNING_D3D_FULL_SCREEN));
+        assert!(quiet(QUNS_PRESENTATION_MODE));
+    }
 }

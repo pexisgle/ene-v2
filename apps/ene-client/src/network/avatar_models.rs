@@ -189,7 +189,7 @@ async fn resolve(
     let mut visited = HashSet::new();
     for (_, key, name) in avatar_sources(snapshot) {
         if name.is_empty()
-            || bundled(name)
+            || bundled(name).is_some()
             || downloaded.contains_key(&key)
             || !visited.insert(key.clone())
         {
@@ -355,7 +355,7 @@ mod tests {
         let mut snapshot = w::Snapshot {
             characters: vec![w::Character {
                 id: "ene".into(),
-                avatar: "assets/ENE.vrm".into(),
+                avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],
             companions: vec![w::Companion {
