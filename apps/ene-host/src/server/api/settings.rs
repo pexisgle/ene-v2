@@ -1,6 +1,5 @@
 use super::*;
 
-#[allow(refining_impl_trait)]
 impl w::SettingsService for Api {
     unary!(reset_history, w::Empty, w::Empty, |actor, _req| {
         crate::server::history::request(&actor.state)?;

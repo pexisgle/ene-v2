@@ -2,15 +2,14 @@
 //! host and the desktop share.
 
 /// The generated v2 contract.
-// Suppresses style and size lints inside generated `_connectrpc.rs`; remove when
-// codegen complies. `redundant_closure_for_method_calls` and
-// `needless_pass_by_value` are pedantic, so `clippy::all` does not cover them
-// and the generator trips both.
+// Generated code is not held to the workspace lints. A lint the workspace sets
+// by name is not covered by allowing its group, so those are named too.
 #[allow(
     missing_debug_implementations,
     clippy::all,
-    clippy::too_many_lines,
+    clippy::pedantic,
     clippy::cognitive_complexity,
+    clippy::too_many_lines,
     clippy::large_futures,
     clippy::redundant_closure_for_method_calls,
     clippy::needless_pass_by_value,

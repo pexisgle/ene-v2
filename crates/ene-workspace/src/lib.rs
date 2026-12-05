@@ -32,6 +32,7 @@ use std::{
 /// Largest file the workspace will read or write.
 pub const FILE_LIMIT: usize = 4 * 1024 * 1024;
 /// Largest image the workspace will decode.
+#[cfg(feature = "image")]
 const IMAGE_LIMIT: usize = 512 * 1024;
 /// Largest single tool result the workspace will return.
 pub const OUTPUT_LIMIT: usize = 24 * 1024;

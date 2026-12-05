@@ -13,10 +13,7 @@ impl Display for ApiError {
 impl std::error::Error for ApiError {}
 
 /// Maps a host failure into the Connect status the client sees.
-// The error is taken by value so call sites can use `map_err(rpc)`, which needs
-// a `fn(anyhow::Error) -> ConnectError`. The closure form would be
-// `map_err(|error| rpc(error))` at every one of them.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(clippy::needless_pass_by_value, reason = "used as a map_err callback")]
 pub(crate) fn rpc(error: anyhow::Error) -> ConnectError {
     if let Some(ApiError(code, message)) = error.downcast_ref() {
         return ConnectError::new(*code, *message);

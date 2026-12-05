@@ -1,3 +1,10 @@
+// The service methods are `async fn`s, which name a more specific future than
+// the trait's `impl Future`.
+#![expect(
+    refining_impl_trait,
+    reason = "async fn handlers refine the trait's future"
+)]
+
 use super::auth;
 use crate::{actor::Host, error::rpc, mcp::Mcp, store};
 use anyhow::{Context, Result};
@@ -99,7 +106,6 @@ macro_rules! unary {
 
 mod settings;
 
-#[allow(refining_impl_trait)]
 impl w::HostService for Api {
     unary!(get_snapshot, w::Empty, w::Snapshot, |actor, _req| actor
         .snapshot()
@@ -269,7 +275,6 @@ impl w::HostService for Api {
     }
 }
 
-#[allow(refining_impl_trait)]
 impl w::ChatService for Api {
     unary!(send, w::SendRequest, w::Receipt, |actor, req| actor
         .send(req)
@@ -282,7 +287,6 @@ impl w::ChatService for Api {
     });
 }
 
-#[allow(refining_impl_trait)]
 impl w::WorkService for Api {
     unary!(list, w::Empty, w::WorkList, |actor, _req| {
         let mut db = actor.db.acquire().await?;
@@ -302,7 +306,6 @@ impl w::WorkService for Api {
         .await);
 }
 
-#[allow(refining_impl_trait)]
 impl w::ClientService for Api {
     unary!(
         set_capabilities,
@@ -358,7 +361,6 @@ impl w::ClientService for Api {
     }
 }
 
-#[allow(refining_impl_trait)]
 impl w::VoiceService for Api {
     unary!(speak, w::SpeakRequest, w::Empty, |actor, req| {
         crate::voice::speak(actor, req).await
