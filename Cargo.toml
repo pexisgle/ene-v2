@@ -69,7 +69,7 @@ ene-workspace = { path = "crates/ene-workspace" }
 flume = { version = "0.12", default-features = false, features = ["async"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 globset = "0.4"
-gpui = { package = "gpui-kit", version = "0.11.0" }
+gpui = { package = "gpui-kit", version = "0.12.0" }
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
