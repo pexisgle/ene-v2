@@ -34,12 +34,15 @@
 
 | `adapter` | 接続先 |
 | --- | --- |
-| `openai` | OpenAI と OpenAI 互換のサーバー（Ollama・vLLM など） |
+| `openai` | OpenAI の API。モデルごとに Responses API と Chat Completions のどちらを使うかを Rig のカタログで決める（GPT-6 系は Responses）。URL を変えても OpenAI と同じ API を返すプロキシとして扱う |
+| `openai-compatible` | OpenAI のプロトコルを話すほかのサーバー（Ollama・vLLM など）。使う API は `options` の `api` で選ぶ（`chat` が既定、`responses` も可）。設定画面では「API」の選択欄で切り替える |
 | `openrouter`・`anthropic`・`gemini` | 各社の API |
 | `sakura` | さくらの AI Engine（読み上げは VOICEVOX 互換の `/tts/v1`） |
 | `voicevox` | VOICEVOX エンジン |
 | `raw` | 16 kHz WAV を POST して文字列を受け取る音声認識サーバー（`options` の `path`、既定は `/asr`） |
 | `plugin` | プラグインの子プロセス（接続の `plugin_id` と `provider` で指定） |
+
+`openai-compatible` ができる前は互換サーバーも `openai` でした。ホストは起動時に、`api.openai.com` 以外を指す `openai` の接続を `openai-compatible` へ移し、保存済みの API キーとメモリーのベクトルはそのまま使い続けます。
 
 ```jsonc
 {
@@ -60,7 +63,7 @@
 }
 ```
 
-`kinds` は `llm`・`embedding`・`tts`・`stt` から選びます。各プロバイダーは `api` か `command` のどちらか一方を持ちます。
+`kinds` は `llm`・`embedding`・`tts`・`stt` から選びます。各プロバイダーは `api` か `command` のどちらか一方を持ちます。`api` の `openai` は OpenAI のプロトコルを話す独自サーバーを表し、接続の `adapter` は `openai-compatible` になります。
 `command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か PATH 上のコマンドです。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
 子プロセスはプラグインフォルダーで起動し、ホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
 

@@ -377,14 +377,14 @@ mod tests {
     fn compatible_servers_only_inherit_dimensions_for_their_own_endpoint() {
         let presets = [w::ProviderPreset {
             kind: w::ProviderKind::Model.into(),
-            adapter: "openai".into(),
+            adapter: "openai-compatible".into(),
             endpoint: "https://provider.example/v1".into(),
             roles: vec![Role::Embedding.into()],
             ..Default::default()
         }];
         let mut connection = w::Connection {
             kind: w::ProviderKind::Model.into(),
-            adapter: "openai".into(),
+            adapter: "openai-compatible".into(),
             endpoint: "http://localhost:11434/v1".into(),
             ..Default::default()
         };

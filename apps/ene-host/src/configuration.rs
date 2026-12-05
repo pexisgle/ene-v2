@@ -148,6 +148,7 @@ impl Actor {
         {
             return Err(invalid("provider options must be a JSON object"));
         }
+        crate::model::CompatibleApi::of(&value)?;
         drop(db);
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         if value.kind == w::ProviderKind::Search && value.enabled {

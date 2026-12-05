@@ -39,6 +39,21 @@ pub(crate) fn status_error(status: Option<http::StatusCode>) -> ApiError {
         Some(http::StatusCode::TOO_MANY_REQUESTS) => {
             ApiError(ErrorCode::ResourceExhausted, "provider rate limit reached")
         }
+        // The provider is up but will not take this request as built: a model
+        // or option it does not support, so retrying the same request fails
+        // the same way.
+        Some(
+            http::StatusCode::BAD_REQUEST
+            | http::StatusCode::UNPROCESSABLE_ENTITY
+            | http::StatusCode::PAYLOAD_TOO_LARGE,
+        ) => ApiError(
+            ErrorCode::FailedPrecondition,
+            "provider rejected the request; check the model and its options",
+        ),
+        Some(http::StatusCode::NOT_FOUND) => ApiError(
+            ErrorCode::NotFound,
+            "provider has no such model or endpoint",
+        ),
         _ => ApiError(ErrorCode::Unavailable, "configured provider unavailable"),
     }
 }
@@ -57,4 +72,16 @@ pub(crate) fn missing(message: &'static str) -> anyhow::Error {
 
 pub(crate) fn denied(message: &'static str) -> anyhow::Error {
     ApiError(ErrorCode::PermissionDenied, message).into()
+}
+
+#[cfg(test)]
+#[test]
+fn a_rejected_request_is_told_apart_from_an_unavailable_provider() {
+    let code = |status: u16| status_error(http::StatusCode::from_u16(status).ok()).0;
+    assert_eq!(code(400), ErrorCode::FailedPrecondition);
+    assert_eq!(code(422), ErrorCode::FailedPrecondition);
+    assert_eq!(code(404), ErrorCode::NotFound);
+    assert_eq!(code(401), ErrorCode::Unauthenticated);
+    assert_eq!(code(500), ErrorCode::Unavailable);
+    assert_eq!(status_error(None).0, ErrorCode::Unavailable);
 }

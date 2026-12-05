@@ -130,9 +130,49 @@ fn compatible_config(endpoint: &str, sakura: bool) -> OpenAIConfig {
     }
 }
 
-/// The Rig catalog id of a native adapter.
+/// Whether `endpoint` is OpenAI's own API rather than another server that
+/// speaks its protocol.
+pub(crate) fn openai_api(endpoint: &str) -> bool {
+    url::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.openai.com"))
+}
+
+/// The API an `openai-compatible` connection is reached on. A compatible
+/// server says nothing about which APIs it serves, so the connection names it
+/// in its options as `"api"`; Chat Completions, the one every such server
+/// serves, when it names none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompatibleApi {
+    Chat,
+    Responses,
+}
+
+impl CompatibleApi {
+    /// The API `connection` names; Chat Completions for Sakura and Raw, which
+    /// fix their own.
+    pub(crate) fn of(connection: &Connection) -> Result<Self> {
+        let options = connection.options_json.trim();
+        if connection.adapter != "openai-compatible" || options.is_empty() {
+            return Ok(Self::Chat);
+        }
+        let options: serde_json::Value = serde_json::from_str(options)
+            .map_err(|_| invalid("provider options must be a JSON object"))?;
+        match options.get("api") {
+            None => Ok(Self::Chat),
+            Some(serde_json::Value::String(api)) if api == "chat" => Ok(Self::Chat),
+            Some(serde_json::Value::String(api)) if api == "responses" => Ok(Self::Responses),
+            Some(_) => Err(invalid(
+                r#"provider option "api" must be "chat" or "responses""#,
+            )),
+        }
+    }
+}
+
+/// The Rig catalog id of a native adapter. OpenAI's own API is one, so Rig
+/// picks each model's API from its catalog (GPT-6 calls tools only through
+/// Responses); a server that only speaks its protocol is `openai-compatible`.
 fn rig_id(adapter: &str) -> Option<&'static str> {
     match adapter {
+        "openai" => Some("openai"),
         "anthropic" => Some("anthropic"),
         "gemini" => Some("gcp.gemini"),
         "openrouter" => Some("openrouter"),
@@ -241,7 +281,7 @@ impl Models {
                 Adapter::Voicevox
             }
             "sakura" if synthesis => Adapter::Voicevox,
-            "openai" | "sakura" | "raw" => Adapter::Compatible(Box::new(
+            "openai-compatible" | "sakura" | "raw" => Adapter::Compatible(Box::new(
                 compatible_config(&base, connection.adapter == "sakura").connect(http.clone()),
             )),
             other => {
@@ -338,7 +378,13 @@ impl Model {
                 let facts = Catalog::builtin().facts(native.provider, model);
                 Ok(native.config.completion_model(model, http, facts))
             }
-            _ => Ok(self.openai()?.chat(model).erase()),
+            _ => {
+                let client = self.openai()?;
+                Ok(match CompatibleApi::of(&self.connection)? {
+                    CompatibleApi::Chat => client.chat(model).erase(),
+                    CompatibleApi::Responses => client.responses(model).erase(),
+                })
+            }
         }
     }
 
@@ -480,4 +526,67 @@ mod body_tests {
         assert!(bounded_body(response(), 3).await.is_err());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn openai_is_rigs_native_provider_and_compatible_servers_name_their_api() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
+    let models = Models::new(db, state.path().to_owned())?;
+    let model = |adapter: &str, endpoint: &str, options: &str| {
+        models.model(
+            ModelSelection {
+                role: ModelRole::Dialogue.into(),
+                model: "gpt-6-luna".into(),
+                ..Default::default()
+            },
+            Connection {
+                kind: ProviderKind::Model.into(),
+                adapter: adapter.into(),
+                endpoint: endpoint.into(),
+                options_json: options.into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+    };
+    // OpenAI keeps its native provider wherever its URL points, such as a
+    // proxy that mirrors it.
+    for endpoint in [
+        "https://api.openai.com/v1",
+        "https://openai-proxy.example/v1",
+    ] {
+        let official = model("openai", endpoint, "").await?;
+        assert!(
+            matches!(
+                &official.adapter,
+                Adapter::Native(native) if matches!(native.config, ProviderConfig::OpenAi(_))
+            ),
+            "{endpoint}"
+        );
+    }
+    let local = "http://127.0.0.1:18765/v1";
+    let compatible = model("openai-compatible", local, "").await?;
+    assert!(matches!(compatible.adapter, Adapter::Compatible(_)));
+    for (options, api) in [
+        ("", CompatibleApi::Chat),
+        (r#"{"api":"chat"}"#, CompatibleApi::Chat),
+        (r#"{"api":"responses"}"#, CompatibleApi::Responses),
+    ] {
+        let connection = model("openai-compatible", local, options).await?.connection;
+        assert_eq!(CompatibleApi::of(&connection)?, api, "{options}");
+    }
+    let unknown = model("openai-compatible", local, r#"{"api":"soap"}"#).await?;
+    assert!(CompatibleApi::of(&unknown.connection).is_err());
+    // Sakura fixes its own API, whatever the options say.
+    let sakura = model(
+        "sakura",
+        "https://api.ai.sakura.ad.jp/v1",
+        r#"{"api":"responses"}"#,
+    )
+    .await?
+    .connection;
+    assert_eq!(CompatibleApi::of(&sakura)?, CompatibleApi::Chat);
+    Ok(())
 }

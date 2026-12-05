@@ -145,7 +145,7 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
         if connection.endpoint.is_empty() {
             return Err("サービスを選ぶか、接続先の URL を入力してください。");
         }
-        "openai".clone_into(&mut connection.adapter);
+        super::provider_form::COMPATIBLE.clone_into(&mut connection.adapter);
     }
     connection.options_json = drafts.text(OPTIONS_JSON);
     connection.cwd = drafts.text(CWD);

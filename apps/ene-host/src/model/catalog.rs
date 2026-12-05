@@ -71,7 +71,7 @@ fn vendor(connection: &Connection) -> Option<&'static str> {
         ("openrouter", "openrouter.ai") => Some("openrouter"),
         ("anthropic", "api.anthropic.com") => Some("anthropic"),
         ("gemini", "generativelanguage.googleapis.com") => Some("google"),
-        (_, "api.openai.com") => Some("openai"),
+        ("openai", _) | (_, "api.openai.com") => Some("openai"),
         (_, "api.ai.sakura.ad.jp") => Some("sakura"),
         _ => None,
     }

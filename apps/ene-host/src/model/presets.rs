@@ -1,7 +1,8 @@
 //! The providers the host ships with, and those enabled plugins add.
 //!
-//! A built-in provider is named by its connection `adapter`: `openai` (any
-//! OpenAI-compatible endpoint), `openrouter`, `anthropic`, `gemini`, `sakura`
+//! A built-in provider is named by its connection `adapter`: `openai`
+//! (OpenAI's own API), `openai-compatible` (any other server that speaks its
+//! protocol, on the API its options name), `openrouter`, `anthropic`, `gemini`, `sakura`
 //! (OpenAI-compatible with its own quirks; its speech is VOICEVOX-compatible),
 //! `voicevox` and `raw` (a local endpoint that turns a WAV body into text).
 //! A plugin's command provider uses the adapter `plugin`.
@@ -87,12 +88,12 @@ const BUILT_IN: &[Row] = &[
     ),
     (
         "Ollama（ローカル）",
-        "openai",
+        "openai-compatible",
         "http://127.0.0.1:11434/v1",
         "",
         CHAT,
     ),
-    ("OpenAI 互換", "openai", LOCAL, "", CHAT),
+    ("OpenAI 互換", "openai-compatible", LOCAL, "", CHAT),
     (
         "さくらのAI Engine Embedding",
         "sakura",
@@ -109,7 +110,7 @@ const BUILT_IN: &[Row] = &[
     ),
     (
         "OpenAI 互換 Embedding",
-        "openai",
+        "openai-compatible",
         LOCAL,
         "",
         &[Role::Embedding],
@@ -142,7 +143,13 @@ const BUILT_IN: &[Row] = &[
         "https://aistudio.google.com/apikey",
         &[Role::Synthesis],
     ),
-    ("OpenAI 互換 TTS", "openai", LOCAL, "", &[Role::Synthesis]),
+    (
+        "OpenAI 互換 TTS",
+        "openai-compatible",
+        LOCAL,
+        "",
+        &[Role::Synthesis],
+    ),
     (
         "さくらのAI Engine STT",
         "sakura",
@@ -173,24 +180,29 @@ const BUILT_IN: &[Row] = &[
     ),
     (
         "OpenAI 互換 STT",
-        "openai",
+        "openai-compatible",
         LOCAL,
         "",
         &[Role::Transcription],
     ),
 ];
 
-/// The adapter a plugin's declared `api` selects.
+/// The adapter a plugin's declared `api` selects. A plugin's own server only
+/// speaks OpenAI's protocol, so `openai` there is `openai-compatible`.
 pub(crate) fn adapter_of(api: &str) -> Option<&'static str> {
-    ["openai", "anthropic", "gemini", "voicevox"]
-        .into_iter()
-        .find(|known| *known == api)
+    match api {
+        "openai" => Some("openai-compatible"),
+        _ => ["anthropic", "gemini", "voicevox"]
+            .into_iter()
+            .find(|known| *known == api),
+    }
 }
 
 /// Whether `adapter` names a built-in provider.
 pub(crate) fn is_adapter(adapter: &str) -> bool {
     [
         "openai",
+        "openai-compatible",
         "openrouter",
         "anthropic",
         "gemini",

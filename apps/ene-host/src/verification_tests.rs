@@ -393,7 +393,7 @@ async fn seed_models(
                 endpoint,
                 enabled: true,
                 kind: w::ProviderKind::Model.into(),
-                adapter: "openai".into(),
+                adapter: "openai-compatible".into(),
                 ..Default::default()
             })
             .into(),

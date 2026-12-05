@@ -31,6 +31,35 @@ pub(super) async fn retain_credential(
     Ok(moved && value.credential_configured)
 }
 
+/// Every server that speaks OpenAI's protocol was an `openai` connection
+/// before `openai-compatible` told OpenAI's own API apart from the others.
+/// Moves the model connections that do not reach OpenAI's API to the adapter
+/// that says what they are, and rebinds their stored credential to the
+/// changed receiver so the key keeps working. Running it again changes
+/// nothing.
+pub(crate) async fn split_openai_compatible(db: &sqlx::SqlitePool) -> Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    for mut connection in store::list::<Connection>(&mut tx, "connection").await? {
+        if connection.kind != ene_rpc::ProviderKind::Model
+            || connection.adapter != "openai"
+            || crate::model::openai_api(&connection.endpoint)
+        {
+            continue;
+        }
+        let before = receiver(&connection)?;
+        "openai-compatible".clone_into(&mut connection.adapter);
+        store::put_setting(&mut tx, &mut connection).await?;
+        sqlx::query("UPDATE credentials SET destination=? WHERE connection_id=? AND destination=?")
+            .bind(receiver(&connection)?)
+            .bind(&connection.id)
+            .bind(before)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
@@ -83,5 +112,52 @@ async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
     .await?;
     host.shutdown.cancel();
     running.await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn openai_connections_off_openais_api_become_compatible_and_keep_their_key() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let db = store::open(state.path()).await?;
+    let mut tx = db.begin().await?;
+    for (id, endpoint) in [
+        ("local", "http://127.0.0.1:11434/v1"),
+        ("official", "https://api.openai.com/v1"),
+    ] {
+        let mut connection = Connection {
+            id: id.into(),
+            name: id.into(),
+            kind: ene_rpc::ProviderKind::Model.into(),
+            adapter: "openai".into(),
+            endpoint: endpoint.into(),
+            credential_configured: true,
+            enabled: true,
+            ..Default::default()
+        };
+        store::put_setting(&mut tx, &mut connection).await?;
+        sqlx::query("INSERT INTO credentials VALUES(?,?,'slot')")
+            .bind(id)
+            .bind(receiver(&connection)?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    for _ in 0..2 {
+        split_openai_compatible(&db).await?;
+    }
+    let mut conn = db.acquire().await?;
+    for (id, adapter) in [("local", "openai-compatible"), ("official", "openai")] {
+        let connection: Connection = store::get(&mut conn, "connection", id)
+            .await?
+            .expect("kept");
+        assert_eq!(connection.adapter, adapter);
+        let destination: String =
+            sqlx::query_scalar("SELECT destination FROM credentials WHERE connection_id=?")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        assert_eq!(destination, receiver(&connection)?, "{id}");
+    }
     Ok(())
 }

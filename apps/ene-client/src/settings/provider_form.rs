@@ -145,6 +145,12 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
+        // A URL with no service picked is saved as a compatible server too.
+        .when(
+            kind == w::ProviderKind::Model
+                && matches!(adapter(settings, cx).as_str(), "" | COMPATIBLE),
+            |body| body.child(api_picker(settings, &theme, cx)),
+        )
         .when(
             settings.creating(Form::Provider)
                 && matches!(kind, w::ProviderKind::Model | w::ProviderKind::McpHttp),
@@ -204,6 +210,91 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
                 .map(|(_, label)| Choice::plain((*label).to_owned()))
                 .collect(),
             placeholder: "方式を選択",
+            on_select: select,
+        },
+        theme,
+    )
+}
+
+/// The adapter of a server that only speaks OpenAI's protocol.
+pub(super) const COMPATIBLE: &str = "openai-compatible";
+
+/// The completion APIs an OpenAI-compatible server may serve: the `api` value
+/// its options carry, the label and what the choice means.
+const COMPATIBLE_APIS: [(&str, &str, &str); 2] = [
+    ("chat", "Chat Completions", "互換サーバーのほとんどが対応"),
+    (
+        "responses",
+        "Responses",
+        "OpenAI の新しい API。対応するサーバーのみ",
+    ),
+];
+
+/// The `api` an options JSON names; `chat` when it names none or is not JSON.
+fn compatible_api(options: &str) -> &'static str {
+    let named = serde_json::from_str::<serde_json::Value>(options)
+        .ok()
+        .and_then(|options| options.get("api")?.as_str().map(str::to_owned));
+    COMPATIBLE_APIS
+        .iter()
+        .find(|(api, ..)| Some(*api) == named.as_deref())
+        .map_or("chat", |(api, ..)| api)
+}
+
+/// `options` naming `api`, keeping every other option; `None` when `options`
+/// is not a JSON object. Chat Completions is the default, so choosing it
+/// leaves no `api` behind.
+fn with_compatible_api(options: &str, api: &str) -> Option<String> {
+    let mut value = if options.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str::<serde_json::Value>(options).ok()?
+    };
+    let object = value.as_object_mut()?;
+    if api == "chat" {
+        object.remove("api");
+    } else {
+        object.insert("api".into(), api.into());
+    }
+    Some(if object.is_empty() {
+        String::new()
+    } else {
+        value.to_string()
+    })
+}
+
+/// The API picker of an OpenAI-compatible server, kept in the options JSON.
+fn api_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let selected = compatible_api(&settings.fields[OPTIONS_JSON].1.text(cx));
+    let select = widgets::deferred_value(cx, |window, api: &String, gpui, cx| {
+        let settings = window.editor();
+        let options = settings.fields[OPTIONS_JSON].1.text(cx);
+        match with_compatible_api(&options, api) {
+            Some(options) => {
+                settings.set_field_value(OPTIONS_JSON, options, gpui, cx);
+                settings.form_error = None;
+            }
+            None => {
+                settings.form_error =
+                    Some("詳細設定（JSON）を JSON オブジェクトに直してから API を選んでください。");
+            }
+        }
+        cx.notify();
+    });
+    widgets::labeled_field(
+        "API",
+        Picker {
+            id: "provider-compatible-api",
+            placeholder: "API を選択",
+            selected: selected.to_owned(),
+            choices: COMPATIBLE_APIS
+                .iter()
+                .map(|(api, label, detail)| Choice {
+                    value: (*api).to_owned(),
+                    label: (*label).to_owned(),
+                    detail: Some((*detail).to_owned()),
+                })
+                .collect(),
             on_select: select,
         },
         theme,
@@ -445,4 +536,32 @@ fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> A
         )
         .child(widgets::checklist("mcp-tools").children(rows))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod compatible_api_tests {
+    use super::{compatible_api, with_compatible_api};
+
+    #[test]
+    fn the_api_choice_lives_in_the_options_and_keeps_the_rest() {
+        assert_eq!(compatible_api(""), "chat");
+        assert_eq!(compatible_api("not json"), "chat");
+        assert_eq!(compatible_api(r#"{"api":"responses"}"#), "responses");
+        assert_eq!(compatible_api(r#"{"api":"soap"}"#), "chat");
+
+        let chosen = with_compatible_api(r#"{"path":"/x"}"#, "responses").expect("object");
+        assert_eq!(compatible_api(&chosen), "responses");
+        assert!(chosen.contains(r#""path":"/x""#), "{chosen}");
+        // Chat Completions is the default, so it leaves nothing behind.
+        assert_eq!(
+            with_compatible_api(r#"{"api":"responses"}"#, "chat").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            with_compatible_api("", "responses").as_deref(),
+            Some(r#"{"api":"responses"}"#)
+        );
+        assert!(with_compatible_api("[1]", "responses").is_none());
+        assert!(with_compatible_api("{oops", "responses").is_none());
+    }
 }

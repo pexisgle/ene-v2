@@ -49,13 +49,25 @@ impl Space {
     /// connection or rotating its credential leaves every part of the meaning
     /// untouched, so persisted vectors survive both.
     fn of(model: &Model, dimensions: usize) -> Result<Self> {
-        let options =
+        let mut options =
             serde_json::from_str::<serde_json::Value>(model.connection.options_json.trim())
                 .ok()
                 .filter(serde_json::Value::is_object)
                 .unwrap_or_else(|| serde_json::json!({}));
+        // A compatible server's completion API has no say in its vectors, and
+        // `openai-compatible` connections were `openai` ones before the two
+        // were told apart: neither may orphan the vectors already stored.
+        let adapter = match model.connection.adapter.trim() {
+            "openai-compatible" => {
+                if let Some(options) = options.as_object_mut() {
+                    options.remove("api");
+                }
+                "openai"
+            }
+            adapter => adapter,
+        };
         let mut canonical = serde_json::json!({
-            "adapter": model.connection.adapter.trim(),
+            "adapter": adapter,
             "endpoint": model.connection.endpoint.trim_end_matches('/'),
             "model": model.selection.model.trim(),
             "options": options,
@@ -407,7 +419,7 @@ mod tests {
             name: "fixture".into(),
             endpoint: endpoint.into(),
             kind: ene_rpc::ProviderKind::Model.into(),
-            adapter: "openai".into(),
+            adapter: "openai-compatible".into(),
             enabled: true,
             ..Default::default()
         };
@@ -467,6 +479,14 @@ mod tests {
         renamed.connection.name = "renamed".into();
         renamed.connection.revision = 9;
         assert_eq!(space, Space::of(&renamed, 8)?.id);
+        // Neither the completion API nor the split of `openai` connections
+        // into `openai-compatible` ones changes what a vector means.
+        let mut responses = model.clone();
+        responses.connection.options_json = r#"{"api":"responses"}"#.into();
+        assert_eq!(space, Space::of(&responses, 8)?.id);
+        let mut before_split = model.clone();
+        before_split.connection.adapter = "openai".into();
+        assert_eq!(space, Space::of(&before_split, 8)?.id);
         // Anything that changes what a vector means still changes the space.
         let mut moved = model.clone();
         moved.connection.endpoint = "https://other.example/v1".into();

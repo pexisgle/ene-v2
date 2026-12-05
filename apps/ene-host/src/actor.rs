@@ -281,6 +281,7 @@ impl Actor {
     }
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
+        crate::configuration::providers::split_openai_compatible(&self.db).await?;
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         if companions.is_empty()
