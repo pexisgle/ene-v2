@@ -6,9 +6,23 @@ export function start(ene) {
     description: "うれしい表情で手を振る",
     parameters: { type: "object", properties: { loud: { type: "boolean" } } },
     run: async (args, ctx) => {
-      ene.avatar.expression("happy", { character: ctx.companion });
+      const character = ctx.companion;
+      ene.avatar.expression("happy", { character });
+      const sparkles = ene.scene.emit({
+        character,
+        bone: "rightHand",
+        burst: 30,
+        rate: 0,
+        speed: 0.4,
+        spread: 60,
+        gravity: [0, -0.8, 0],
+        color: [[1, 0.85, 0.3, 1], [1, 0.5, 0.8, 0]],
+        shader: "twinkle.wgsl",
+      });
+      if (args.loud) ene.speak("やったー！", { character });
       await new Promise((done) => setTimeout(done, args.loud ? 1500 : 800));
-      ene.avatar.expression(null, { character: ctx.companion });
+      ene.scene.remove(sparkles);
+      ene.avatar.expression(null, { character });
       return { cheered: true };
     },
   });

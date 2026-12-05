@@ -168,7 +168,7 @@ export function start(ene) {
 | 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
 | イベント | `ene.on(name, fn)` | `touch`（`{character, region}`）と `lock`（`{locked}`、Linux）。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く。毎フレーム・ポインターは今後追加する | 一部 |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
-| シーン | `ene.scene.add(model, {bone, offset, rotation, scale, character})`・`set(id, options)`・`remove(id)` | プラグインのフォルダーにある glTF（`.glb`/`.gltf`）をキャラクターの骨（`head`・`rightHand` など VRM の骨名、省くと足元）に取り付ける。`offset` は骨からの位置（m）、`rotation` は XYZ の角度（度）。`add` は ID を返し、プラグインが止まると消える。1 キャラクターに 32 個まで。パーティクル・独自シェーダー（WGSL）・アニメーションは今後追加する | 一部 |
+| シーン | `ene.scene.add(model, options)`・`emit(options)`・`set(id, options)`・`remove(id)` | `add` はプラグインのフォルダーにある glTF（`.glb`/`.gltf`）を、`emit` はパーティクルをキャラクターの骨に付け、ID を返す（下記）。プラグインが止まると消える | 実装済み |
 | 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
 | ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 
@@ -177,6 +177,26 @@ export function start(ene) {
 
 描画はすべて ene のレンダラー（wgpu）が行い、プラグインは素材と命令を渡すだけなので、OS による違いはありません。重い計算はシェーダーで行います。
 JavaScript は本体のプロセスで、プラグインごとのスレッドと QuickJS のランタイム（メモリ上限 64 MiB）で動きます。1 回の同期的な実行が 1 秒を超えると例外で止め、呼び出しは失敗として扱うので、プラグインの誤りで本体が落ちたり固まったりすることはありません。
+
+### シーン
+
+どちらも `{character, bone, offset}` で場所を選びます。`bone` は `head`・`rightHand` などの VRM の骨名で、省くと足元です。`offset` は骨からの位置（m）です。`set` は指定した項目だけを変えます。
+
+| 項目 | `add`（glTF） | `emit`（パーティクル） |
+| --- | --- | --- |
+| 形 | `rotation`（XYZ の角度、度）・`scale` | `size`（直径 m。数か `[生まれたとき, 消えるとき]`）・`color`（0〜1 の `[r, g, b, a]` か、その組） |
+| 動き | 骨に付いて動く | `rate`（毎秒の数）・`burst`（最初にまとめて出す数）・`lifetime`（秒）・`speed`（m/秒）・`direction`・`spread`（度）・`gravity`（m/秒²） |
+| 上限 | 1 キャラクターに 32 個 | 1 キャラクターに 16 個、1 つにつき 512 粒 |
+
+`emit` の `shader` には、フォルダーにある WGSL ファイルを指定できます。ファイルには `fn shade(p: Particle) -> vec4f` だけを書き、各粒の色（sRGB、透明度は掛けない）を返します。`p` には `uv`（粒の中の位置 0〜1）・`color`・`age`（0〜1）・`seed`（粒ごとの乱数）・`time`（秒）が入ります。誤りがあると `emit` が例外を投げ、描画では丸い粒に戻ります。
+
+```wgsl
+fn shade(p: Particle) -> vec4f {
+    let star = max(0.0, 1.0 - abs(p.uv.x - 0.5) * abs(p.uv.y - 0.5) * 40.0);
+    let blink = 0.5 + 0.5 * sin(p.time * 8.0 + p.seed * 6.28);
+    return vec4f(p.color.rgb, p.color.a * star * blink);
+}
+```
 
 ### ネイティブ拡張
 

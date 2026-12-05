@@ -86,6 +86,15 @@ impl Control {
                 let index = self.index(&character)?;
                 self.characters[index].set_prop(&self.loader, id, prop)?;
             }
+            Command::Emitter {
+                character,
+                id,
+                emitter,
+            } => {
+                ensure!(!id.is_empty() && id.len() <= 128, "invalid emitter id");
+                let index = self.index(&character)?;
+                self.characters[index].set_emitter(id, emitter)?;
+            }
             Command::LookAt {
                 character,
                 yaw_deg,

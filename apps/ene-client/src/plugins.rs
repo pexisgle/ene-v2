@@ -41,6 +41,11 @@ pub(crate) enum Action {
         id: String,
         prop: Option<ene_vrm_wgpu::PropConfig>,
     },
+    /// Starts, changes or (with `None`) stops the particle emitter `id`.
+    Emitter {
+        id: String,
+        emitter: Option<ene_vrm_wgpu::EmitterConfig>,
+    },
     /// Has the host read this aloud without adding it to the conversation.
     Speak(String),
 }
@@ -138,6 +143,11 @@ fn command(action: &Action, character: String, assets: &std::path::Path) -> Opti
             character,
             id: id.clone(),
             prop: prop.clone(),
+        },
+        Action::Emitter { id, emitter } => Command::Emitter {
+            character,
+            id: id.clone(),
+            emitter: emitter.clone(),
         },
         Action::Speak(_) => return None,
     })

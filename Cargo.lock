@@ -2545,6 +2545,7 @@ dependencies = [
  "glam",
  "gltf",
  "image",
+ "naga",
  "percent-encoding",
  "petgraph",
  "pollster 1.0.3",

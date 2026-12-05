@@ -201,6 +201,83 @@ impl PropConfig {
     }
 }
 
+/// Particles that stream from a point on a character, such as sparkles
+/// around its hand. Colors are straight-alpha RGBA in 0..=1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmitterConfig {
+    /// A VRM humanoid bone such as `head`; `None` follows the character's root.
+    pub bone: Option<String>,
+    /// Meters, in the bone's space.
+    pub offset: [f32; 3],
+    /// Particles per second while the emitter exists.
+    pub rate: f32,
+    /// Particles released at once when the emitter starts.
+    pub burst: u32,
+    /// Seconds each particle lives.
+    pub lifetime: f32,
+    /// Meters per second along `direction`.
+    pub speed: f32,
+    pub direction: [f32; 3],
+    /// Degrees the start direction may stray from `direction`.
+    pub spread: f32,
+    /// Meters per second squared.
+    pub gravity: [f32; 3],
+    /// Diameter in meters at birth and at death.
+    pub size: [f32; 2],
+    /// Color at birth and at death.
+    pub color: [[f32; 4]; 2],
+    /// WGSL that defines `fn shade(p: Particle) -> vec4f`, returning
+    /// premultiplied color; `None` draws soft round dots.
+    pub shader: Option<String>,
+}
+
+impl Default for EmitterConfig {
+    fn default() -> Self {
+        Self {
+            bone: None,
+            offset: [0.; 3],
+            rate: 20.,
+            burst: 0,
+            lifetime: 1.,
+            speed: 0.3,
+            direction: [0., 1., 0.],
+            spread: 30.,
+            gravity: [0.; 3],
+            size: [0.03, 0.],
+            color: [[1.; 4], [1., 1., 1., 0.]],
+            shader: None,
+        }
+    }
+}
+
+impl EmitterConfig {
+    pub fn valid(&self) -> bool {
+        let finite =
+            |values: &[f32], limit: f32| values.iter().all(|v| v.is_finite() && v.abs() <= limit);
+        finite(&self.offset, 1e4)
+            && finite(&self.direction, 1e4)
+            && finite(&self.gravity, 1e3)
+            && finite(&[self.speed], 1e3)
+            && (0.0..=1000.).contains(&self.rate)
+            && (0.0..=180.).contains(&self.spread)
+            && (0.01..=30.).contains(&self.lifetime)
+            && self.burst as usize <= character::MAX_PARTICLES
+            && self
+                .size
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=10.).contains(v))
+            && self
+                .color
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite() && (0.0..=1.).contains(v))
+            && self
+                .shader
+                .as_ref()
+                .is_none_or(|shader| shader.len() <= 16 * 1024)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarStatus {
     Loading,

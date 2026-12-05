@@ -1,10 +1,13 @@
 //! A wgpu device shared by the overlay surfaces on one renderer thread.
 
 mod model;
+mod particles;
 mod pipeline;
 mod surface;
 
 pub(crate) use model::GpuModel;
+pub use particles::check_shader;
+pub(crate) use particles::{GpuParticles, ParticleInstance};
 pub use surface::Target;
 
 use anyhow::{Context, Result};
@@ -26,8 +29,10 @@ pub struct Graphics {
     avatar: BindGroupLayout,
     shape: BindGroupLayout,
     material: BindGroupLayout,
+    particles: BindGroupLayout,
     shader: ShaderModule,
     pipeline_layout: PipelineLayout,
+    particle_layout: PipelineLayout,
     white: Texture,
     /// Samplers are immutable GPU objects, so one per distinct glTF sampler
     /// description is enough for every material in the scene.
@@ -136,6 +141,16 @@ impl Graphics {
             bind_group_layouts: &[Some(&view), Some(&avatar), Some(&shape), Some(&material)],
             immediate_size: 0,
         });
+        let particles = layout(
+            &device,
+            "particles",
+            &[buffer(0, vertex, true), buffer(1, vertex, false)],
+        );
+        let particle_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("particles"),
+            bind_group_layouts: &[Some(&view), Some(&particles)],
+            immediate_size: 0,
+        });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("VRM skinning and materials"),
             source: ShaderSource::Wgsl(include_str!("gpu/shader.wgsl").into()),
@@ -152,8 +167,10 @@ impl Graphics {
             avatar,
             shape,
             material,
+            particles,
             shader,
             pipeline_layout,
+            particle_layout,
             white,
             samplers: Mutex::new(HashMap::new()),
             lost,

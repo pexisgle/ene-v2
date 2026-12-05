@@ -171,10 +171,13 @@ async fn the_reference_example_cheers_and_interprets() -> Result<()> {
         .run_tool("body.plugin.reference.cheer", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!({"cheered": true}));
-    assert!(matches!(
-        shown.recv().await.map(|e| e.action),
-        Some(Action::Expression(Some(_)))
-    ));
+    let mut actions = Vec::new();
+    while let Ok(effect) = shown.try_recv() {
+        actions.push(effect.action);
+    }
+    assert!(matches!(actions[0], Action::Expression(Some(_))));
+    assert!(matches!(&actions[1], Action::Emitter { emitter: Some(e), .. } if e.shader.is_some()));
+    assert!(matches!(actions[2], Action::Emitter { emitter: None, .. }));
     let (observation, _) = plugin.observe("editor", "private", None, &cancel).await?;
     assert_eq!(observation, "editor");
     Ok(())
@@ -315,5 +318,70 @@ async fn speech_goes_to_the_host_for_the_named_character() -> Result<()> {
             if companion == "ene" && text == "こんにちは"
     ));
     assert!(heard.recv().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn particles_take_options_and_a_shader_from_the_plugin_folder() -> Result<()> {
+    let (plugin, mut shown, dir) = started(
+        r#"
+        export function start(ene) {
+            ene.tools.register({
+                name: "sparkle",
+                run: () => {
+                    const id = ene.scene.emit({ bone: "rightHand", rate: 40, size: [0.05, 0],
+                        color: [1, 0.8, 0.2, 1], shader: "spark.wgsl" });
+                    ene.scene.set(id, { rate: 0 });
+                    const refusals = [
+                        () => ene.scene.emit({ shader: "broken.wgsl" }),
+                        () => ene.scene.emit({ rate: -1 }),
+                        () => ene.scene.emit({ colour: [1, 1, 1, 1] }),
+                        () => ene.scene.set(id, { scale: 2 }),
+                    ].map((attempt) => { try { attempt(); return false; } catch { return true; } });
+                    ene.scene.remove(id);
+                    return refusals;
+                },
+            });
+        }
+        "#,
+    )
+    .await?;
+    std::fs::write(
+        dir.path().join("spark.wgsl"),
+        "fn shade(p: Particle) -> vec4f { return p.color * (1.0 - p.age); }",
+    )?;
+    std::fs::write(
+        dir.path().join("broken.wgsl"),
+        "fn shade(p: Particle) -> vec4f { return p.colour; }",
+    )?;
+    let cancel = CancellationToken::new();
+    let value = plugin
+        .run_tool("body.plugin.party.sparkle", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!([true, true, true, true]));
+    let mut next = async || shown.recv().await.context("effect");
+    let Action::Emitter {
+        id,
+        emitter: Some(emitter),
+    } = next().await?.action
+    else {
+        anyhow::bail!("expected an emitter");
+    };
+    assert_eq!(id, "party/1");
+    assert_eq!(emitter.bone.as_deref(), Some("rightHand"));
+    assert_eq!(emitter.size, [0.05, 0.]);
+    assert_eq!(emitter.color, [[1., 0.8, 0.2, 1.]; 2]);
+    assert!(
+        emitter
+            .shader
+            .is_some_and(|shader| shader.contains("1.0 - p.age"))
+    );
+    assert!(
+        matches!(next().await?.action, Action::Emitter { emitter: Some(ref e), .. } if e.rate == 0.)
+    );
+    assert!(matches!(
+        next().await?.action,
+        Action::Emitter { emitter: None, .. }
+    ));
     Ok(())
 }

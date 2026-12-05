@@ -1,5 +1,6 @@
 mod loader;
 mod motion;
+mod particles;
 mod prop;
 
 use crate::{
@@ -18,6 +19,7 @@ use std::{
 };
 
 pub use loader::Loader;
+pub use particles::{Emitter, MAX_EMITTERS, MAX_PARTICLES};
 pub use prop::{MAX_PROPS, Prop};
 
 /// One animated character, driven by commands and polled for the frame it
@@ -40,6 +42,7 @@ pub struct Character {
     pub gaze: Option<(f32, f32)>,
     /// Models shown with the character, in the order they were added.
     pub props: Vec<Prop>,
+    pub emitters: Vec<Emitter>,
     last_head: Option<glam::IVec2>,
     fade_expression: Option<String>,
     loading: Option<Loading>,
@@ -167,6 +170,7 @@ impl Character {
             lip_level: 0.,
             gaze: None,
             props: Vec::new(),
+            emitters: Vec::new(),
             last_head: None,
             fade_expression: None,
             loading: None,
@@ -248,6 +252,27 @@ impl Character {
             None => {
                 anyhow::ensure!(self.props.len() < MAX_PROPS, "too many props");
                 self.props.push(Prop::load(loader, id, config)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts, changes or (with `None`) stops the emitter `id`. A changed
+    /// emitter keeps the particles it already released.
+    pub fn set_emitter(&mut self, id: String, config: Option<crate::EmitterConfig>) -> Result<()> {
+        let index = self.emitters.iter().position(|emitter| emitter.id == id);
+        let Some(config) = config else {
+            if let Some(index) = index {
+                self.emitters.remove(index);
+            }
+            return Ok(());
+        };
+        anyhow::ensure!(config.valid(), "invalid particle emitter");
+        match index {
+            Some(index) => self.emitters[index].config = config,
+            None => {
+                anyhow::ensure!(self.emitters.len() < MAX_EMITTERS, "too many emitters");
+                self.emitters.push(Emitter::new(id, config));
             }
         }
         Ok(())
@@ -402,17 +427,18 @@ impl Character {
             self.fail(&error, output);
             return;
         }
+        let bone = |name: Option<&str>| {
+            name.and_then(|name| avatar.model.rig.bone(name))
+                .map_or(Mat4::IDENTITY, |node| avatar.world[node])
+        };
         for prop in &mut self.props {
-            let bone = prop
-                .config
-                .bone
-                .as_deref()
-                .and_then(|bone| avatar.model.rig.bone(bone))
-                .map_or(Mat4::IDENTITY, |node| avatar.world[node]);
-            if let Err(error) = prop.update(bone, gpu) {
+            if let Err(error) = prop.update(bone(prop.config.bone.as_deref()), gpu) {
                 tracing::warn!(prop = %prop.id, %error, "the prop cannot be drawn");
                 prop.model = None;
             }
+        }
+        for emitter in &mut self.emitters {
+            emitter.update(dt, bone(emitter.config.bone.as_deref()), gpu);
         }
         if let Some(point) = self.head() {
             let point = point.round().as_ivec2();

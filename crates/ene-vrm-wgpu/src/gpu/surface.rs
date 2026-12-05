@@ -1,6 +1,7 @@
 use super::{
     Graphics, binding, group,
     model::init,
+    particles::{GpuParticles, ParticlePipelines},
     pipeline::{DEPTH, Key, Pipelines},
 };
 use crate::{Output, Placement, character::Character};
@@ -76,7 +77,7 @@ impl Target {
         };
         let resized = self.config.width != width || self.config.height != height;
         let mut frame = Frame::new(output, characters, active);
-        if frame.draws.is_empty() && !self.drawn && !resized {
+        if frame.empty() && !self.drawn && !resized {
             return Ok(());
         }
         if resized {
@@ -111,7 +112,7 @@ impl Target {
             depth: &self.depth,
         };
         self.frame.draw(gpu, attachments, &mut frame, time);
-        self.drawn = !frame.draws.is_empty();
+        self.drawn = !frame.empty();
         gpu.queue.present(texture);
         if suboptimal {
             self.configure(gpu);
@@ -129,6 +130,7 @@ impl Target {
 #[derive(Debug)]
 struct DrawPass {
     pipelines: Pipelines,
+    particles: ParticlePipelines,
     camera: Buffer,
     camera_group: BindGroup,
     encode_srgb: f32,
@@ -162,6 +164,7 @@ impl DrawPass {
         let camera_group = group(&gpu.device, &gpu.view, &[binding(0, &camera)]);
         Self {
             pipelines: Pipelines::new(format),
+            particles: ParticlePipelines::new(format),
             camera,
             camera_group,
             encode_srgb: f32::from(!format.is_srgb()),
@@ -180,13 +183,19 @@ impl DrawPass {
                 _padding: [0.; 3],
             }),
         );
-        for (actor, placement) in &frame.placements {
+        let place = |buffer: &Buffer, placement: &Placement| {
             let origin = placement.origin - frame.output.origin;
             gpu.queue.write_buffer(
-                &actor.placement,
+                buffer,
                 0,
                 cast_slice(&[origin.x, origin.y, placement.scale, placement.depth]),
             );
+        };
+        for (actor, placement) in &frame.placements {
+            place(&actor.placement, placement);
+        }
+        for sparks in &frame.sparks {
+            place(&sparks.gpu.placement, &sparks.placement);
         }
         frame.draws.sort_by(|a, b| {
             a.blend
@@ -237,6 +246,15 @@ impl DrawPass {
             pass.set_pipeline(self.pipelines.get(gpu, Key::new(draw.material, false)));
             pass.draw_indexed(0..draw.gpu.meshes[draw.index].index_count, 0, 0..1);
         }
+        // Particles blend over everything and write no depth, so they come last.
+        for sparks in &frame.sparks {
+            let Some(pipeline) = self.particles.get(gpu, sparks.shader) else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &sparks.gpu.group, &[]);
+            pass.draw(0..6, 0..sparks.count);
+        }
         drop(pass);
         let _submission = gpu.queue.submit([encoder.finish()]);
     }
@@ -266,10 +284,19 @@ struct Draw<'a> {
     z: f32,
 }
 
+/// The live particles of one emitter.
+struct Sparks<'a> {
+    gpu: &'a GpuParticles,
+    count: u32,
+    shader: Option<&'a str>,
+    placement: Placement,
+}
+
 struct Frame<'a> {
     output: &'a Output,
     draws: Vec<Draw<'a>>,
     placements: Vec<(&'a super::GpuModel, Placement)>,
+    sparks: Vec<Sparks<'a>>,
     front: f32,
 }
 
@@ -279,6 +306,7 @@ impl<'a> Frame<'a> {
             output,
             draws: Vec::new(),
             placements: Vec::new(),
+            sparks: Vec::new(),
             front: 0.,
         };
         if active {
@@ -290,6 +318,10 @@ impl<'a> Frame<'a> {
             }
         }
         frame
+    }
+
+    fn empty(&self) -> bool {
+        self.draws.is_empty() && self.sparks.is_empty()
     }
 
     fn add(&mut self, character: &'a Character, placement: Placement) {
@@ -342,6 +374,17 @@ impl<'a> Frame<'a> {
                 self.placements.push((gpu, placement));
             }
         }
+        self.sparks
+            .extend(character.emitters.iter().filter_map(|emitter| {
+                Some(Sparks {
+                    gpu: emitter.gpu.as_ref()?,
+                    count: u32::try_from(emitter.instances.len())
+                        .ok()
+                        .filter(|&n| n > 0)?,
+                    shader: emitter.config.shader.as_deref(),
+                    placement,
+                })
+            }));
     }
 }
 

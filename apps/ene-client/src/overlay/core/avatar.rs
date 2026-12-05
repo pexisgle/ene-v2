@@ -1,8 +1,8 @@
 //! The command and event vocabulary the desktop shares with its overlay thread.
 
 pub use ene_vrm_wgpu::{
-    AvatarEvent, AvatarStatus, CharacterConfig, FrameOutput, Output, Placement, PropConfig, Rect,
-    TouchRegion,
+    AvatarEvent, AvatarStatus, CharacterConfig, EmitterConfig, FrameOutput, Output, Placement,
+    PropConfig, Rect, TouchRegion,
 };
 
 use std::path::PathBuf;
@@ -70,6 +70,12 @@ pub enum Command {
         character: String,
         id: String,
         prop: Option<PropConfig>,
+    },
+    /// Starts, changes or (with `emitter: None`) stops particles on the character.
+    Emitter {
+        character: String,
+        id: String,
+        emitter: Option<EmitterConfig>,
     },
     Quit {},
 }
