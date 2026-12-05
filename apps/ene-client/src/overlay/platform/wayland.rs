@@ -8,42 +8,36 @@ use crate::overlay::{
 use anyhow::{Result, anyhow};
 use ene_vrm_wgpu::gpu::{self, Graphics, Target};
 use exwlshellev::{
-    DispatchMessage, ExWlShellEvent, RefreshRequest, ReturnData, WindowState, WindowStateUnit,
+    ExWlGlobalShellState, ExWlShellBroadcast, ExWlShellEvent, ExWlShellHandler, ExWlShellState,
+    HaveIdEventContext, NoIdEventContext, RefreshEventContext, RefreshRequest,
+    calloop::channel::{Channel, Event},
     id::Id,
-    reexport::wayland_client::{ButtonState, QueueHandle, WEnum, WlCompositor},
+    reexport::wayland_client::{ButtonState, WEnum},
 };
 use glam::{IVec2, Vec2};
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, sync::mpsc::SyncSender, time::Instant};
 
-pub(crate) fn run(
-    scene: Control,
-    shell: LayerShell,
-    wake: exwlshellev::calloop::channel::Channel<()>,
-) -> Result<()> {
+type State = ExWlGlobalShellState<()>;
+
+pub(crate) fn run(scene: Control, shell: LayerShell, wake: Channel<()>) -> Result<()> {
     let (failure, failed) = std::sync::mpsc::sync_channel(1);
-    let mut renderer = Renderer {
+    let renderer = Renderer {
         scene,
         instance: gpu::instance(),
         gpu: None,
         windows: HashMap::new(),
-        compositor: None,
         cursor: Vec2::ZERO,
         events: shell.events,
         deadline: Instant::now(),
         next_key: 0,
+        wake: Some(wake),
+        failure,
     };
     renderer.scene.ready()?;
     shell
         .state
-        .running_with_proxy(wake, move |event, state, id| {
-            match renderer.handle(&event, state, id) {
-                Ok(reply) => reply,
-                Err(error) => {
-                    let _closed = failure.try_send(error);
-                    ReturnData::RequestExit
-                }
-            }
-        })
+        .attach(renderer)
+        .and_then(exwlshellev::ExWlEventLoop::run)
         .map_err(|error| anyhow!("{error}"))?;
     failed.try_recv().map_or(Ok(()), Err)
 }
@@ -53,11 +47,13 @@ struct Renderer {
     windows: HashMap<Id, Layer>,
     gpu: Option<Graphics>,
     instance: wgpu::Instance,
-    compositor: Option<(WlCompositor, QueueHandle<WindowState<()>>)>,
     cursor: Vec2,
     events: Option<WaylandEvents>,
     deadline: Instant,
     next_key: u64,
+    /// Registered with the event loop on its first dispatch.
+    wake: Option<Channel<()>>,
+    failure: SyncSender<anyhow::Error>,
 }
 
 struct Layer {
@@ -67,71 +63,125 @@ struct Layer {
     region: Option<Vec<(IVec2, IVec2)>>,
 }
 
-impl Renderer {
-    fn handle(
-        &mut self,
-        event: &ExWlShellEvent<(), ()>,
-        state: &mut WindowState<()>,
-        id: Option<Id>,
-    ) -> Result<ReturnData<()>> {
-        match event {
-            ExWlShellEvent::InitRequest => return Ok(ReturnData::RequestCompositor),
-            ExWlShellEvent::CompositorProvide(compositor, handle) => {
-                self.compositor = Some(((*compositor).clone(), (*handle).clone()));
-                // During the handshake exwlshellev accepts only initialization replies.
-                return Ok(ReturnData::None);
+impl ExWlShellHandler for Renderer {
+    type Ret = ();
+
+    fn on_window_event(&mut self, mut context: HaveIdEventContext<Self>, event: ExWlShellEvent) {
+        let id = context.id();
+        if matches!(event, ExWlShellEvent::Closed) {
+            if let Some(layer) = self.windows.remove(&id) {
+                self.scene.remove_output(layer.key);
             }
-            ExWlShellEvent::UserEvent(()) => self.deadline = Instant::now(),
-            ExWlShellEvent::RequestMessages(
-                DispatchMessage::OutputAdded(_)
-                | DispatchMessage::OutputUpdated(_)
-                | DispatchMessage::OutputRemoved(_),
-            ) => {
-                self.deadline = Instant::now();
-                state.request_refresh_all(RefreshRequest::NextFrame);
-            }
-            ExWlShellEvent::RequestMessages(DispatchMessage::Closed) => {
-                if let Some(layer) = id.and_then(|id| self.windows.remove(&id)) {
-                    self.scene.remove_output(layer.key);
-                }
-                self.deadline = Instant::now();
-            }
-            ExWlShellEvent::RequestMessages(message) => {
-                if let Some(id) = id
-                    && let Some(unit) = state.get_unit_with_id(id)
-                {
-                    if !self.windows.contains_key(&id) {
-                        self.open_surface(state, id, unit)?;
-                        self.deadline = Instant::now();
-                    }
-                    if let Some(layer) = self.windows.get(&id) {
-                        self.route_input(
-                            layer.key,
-                            message,
-                            state.get_pointers_iter().next().is_some(),
-                        );
-                    }
-                }
-            }
-            ExWlShellEvent::NormalDispatch if state.get_pointers_iter().next().is_none() => {
-                self.scene.cancel_pointer()
-            }
-            _ => {}
+            self.deadline = Instant::now();
+            return;
         }
-        if Instant::now() >= self.deadline && !self.frame(state)? {
-            return Ok(ReturnData::RequestExit);
+        if !self.windows.contains_key(&id) {
+            let opened = self.open_surface(context.global_state_ref(), context.shell_state());
+            if let Err(error) = opened {
+                self.fail(context.global_state_mut(), error);
+                return;
+            }
+            self.deadline = Instant::now();
         }
-        state.request_refresh_all(RefreshRequest::At(self.deadline));
-        Ok(ReturnData::None)
+        if let Some(layer) = self.windows.get(&id) {
+            let available = context
+                .global_state_ref()
+                .get_pointers_iter()
+                .next()
+                .is_some();
+            self.route_input(layer.key, &event, available);
+        }
     }
 
-    fn open_surface(
-        &mut self,
-        state: &WindowState<()>,
-        id: Id,
-        unit: &WindowStateUnit<()>,
-    ) -> Result<()> {
-        let (width, height) = unit.get_size();
+    fn on_broadcast(&mut self, mut context: NoIdEventContext<Self>, event: ExWlShellBroadcast) {
+        if let ExWlShellBroadcast::OutputAdded(_)
+        | ExWlShellBroadcast::OutputUpdated(_)
+        | ExWlShellBroadcast::OutputRemoved(_) = event
+        {
+            self.deadline = Instant::now();
+            context
+                .global_state_mut()
+                .request_refresh_all(RefreshRequest::NextFrame);
+        }
+    }
+
+    fn on_refresh(&mut self, mut context: RefreshEventContext<Self>) {
+        let id = context.id();
+        if !self.windows.contains_key(&id) {
+            let opened = self.open_surface(context.global_state_ref(), context.shell_state());
+            if let Err(error) = opened {
+                self.fail(context.global_state_mut(), error);
+                return;
+            }
+            self.deadline = Instant::now();
+        }
+        // Taking the refresh cleared this surface's request, and the frame
+        // clock lives on these requests.
+        context
+            .global_state_mut()
+            .request_refresh(id, RefreshRequest::At(self.deadline));
+    }
+
+    fn on_normal_dispatch(&mut self, mut context: NoIdEventContext<Self>) {
+        if let Some(wake) = self.wake.take() {
+            let registered = context
+                .loop_handle()
+                // A closed channel also wakes the scene, which then finds its
+                // command stream gone.
+                .insert_source(wake, |_: Event<()>, (), event_loop| {
+                    event_loop.window_context().deadline = Instant::now();
+                });
+            if let Err(error) = registered {
+                self.fail(
+                    context.global_state_mut(),
+                    anyhow!("overlay wake source: {error}"),
+                );
+                return;
+            }
+        }
+        let state = context.global_state_mut();
+        if state.get_pointers_iter().next().is_none() {
+            self.scene.cancel_pointer();
+        }
+        if Instant::now() >= self.deadline {
+            match self.frame(state) {
+                Ok(true) => {}
+                Ok(false) => {
+                    state.exit();
+                    return;
+                }
+                Err(error) => {
+                    self.fail(state, error);
+                    return;
+                }
+            }
+        }
+        // A surface without a size never takes its refresh, so it would keep
+        // a past deadline and spin the loop.
+        let ready: Vec<_> = state
+            .get_unit_iter()
+            .filter(|unit| {
+                let size = unit.physical_size();
+                size.width > 0 && size.height > 0
+            })
+            .map(ExWlShellState::id)
+            .collect();
+        for id in ready {
+            state.request_refresh(id, RefreshRequest::At(self.deadline));
+        }
+    }
+}
+
+impl Renderer {
+    fn fail(&self, state: &mut State, error: anyhow::Error) {
+        let _closed = self.failure.try_send(error);
+        state.exit();
+    }
+
+    fn open_surface(&mut self, state: &State, unit: &ExWlShellState<()>) -> Result<()> {
+        let id = unit.id();
+        let size = unit.physical_size();
+        let (width, height) = (size.width, size.height);
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -176,18 +226,18 @@ impl Renderer {
         Ok(())
     }
 
-    fn route_input(&mut self, window: u64, message: &DispatchMessage, available: bool) {
-        if !available || matches!(message, DispatchMessage::Unfocus) {
+    fn route_input(&mut self, window: u64, event: &ExWlShellEvent, available: bool) {
+        if !available || matches!(event, ExWlShellEvent::Unfocus) {
             self.scene.cancel_pointer();
             return;
         }
-        let action = match message {
-            DispatchMessage::MouseEnter {
+        let action = match event {
+            ExWlShellEvent::MouseEnter {
                 surface_x,
                 surface_y,
                 ..
             }
-            | DispatchMessage::MouseMotion {
+            | ExWlShellEvent::MouseMotion {
                 surface_x,
                 surface_y,
                 ..
@@ -195,7 +245,7 @@ impl Renderer {
                 self.cursor = Vec2::new(*surface_x as f32, *surface_y as f32);
                 Action::Move
             }
-            DispatchMessage::MouseButton { button, state, .. } => {
+            ExWlShellEvent::MouseButton { button, state, .. } => {
                 let pressed = *state == WEnum::Value(ButtonState::Pressed);
                 match (button, pressed) {
                     (0x110, true) => Action::Press,
@@ -214,7 +264,7 @@ impl Renderer {
         });
     }
 
-    fn frame(&mut self, state: &WindowState<()>) -> Result<bool> {
+    fn frame(&mut self, state: &State) -> Result<bool> {
         let started = Instant::now();
         self.sync_outputs(state);
         self.poll_events(state);
@@ -247,9 +297,9 @@ impl Renderer {
         Ok(true)
     }
 
-    fn sync_outputs(&mut self, state: &WindowState<()>) {
+    fn sync_outputs(&mut self, state: &State) {
         self.windows.retain(|id, layer| {
-            let Some(unit) = state.get_unit_with_id(*id) else {
+            let Some(unit) = state.shell_state(*id) else {
                 self.scene.remove_output(layer.key);
                 return false;
             };
@@ -269,7 +319,8 @@ impl Renderer {
                     output.name = name;
                 }
             }
-            let (width, height) = unit.get_size();
+            let size = unit.physical_size();
+            let (width, height) = (size.width, size.height);
             let geometry = (width, height, unit.scale_float());
             if layer.geometry != geometry && width > 0 && height > 0 {
                 output.size = Vec2::new(width as f32, height as f32);
@@ -281,7 +332,7 @@ impl Renderer {
         });
     }
 
-    fn poll_events(&mut self, state: &WindowState<()>) {
+    fn poll_events(&mut self, state: &State) {
         let Some(events) = self.events.as_mut() else {
             return;
         };
@@ -299,7 +350,7 @@ impl Renderer {
             return;
         };
         if let Some(window) = self.windows.iter().find_map(|(&id, layer)| {
-            let unit = state.get_unit_with_id(id)?;
+            let unit = state.shell_state(id)?;
             (unit.get_wlsurface() == &drop.surface).then_some(layer.key)
         }) {
             self.scene.input(Input {
@@ -310,12 +361,10 @@ impl Renderer {
         }
     }
 
-    fn commit_regions(&mut self, state: &WindowState<()>) {
-        let Some((compositor, queue)) = &self.compositor else {
-            return;
-        };
+    fn commit_regions(&mut self, state: &State) {
+        let (compositor, queue) = (state.wl_compositor(), state.qh());
         for (&id, layer) in &mut self.windows {
-            let Some(unit) = state.get_unit_with_id(id) else {
+            let Some(unit) = state.shell_state(id) else {
                 continue;
             };
             let next: Vec<_> = self
@@ -341,7 +390,7 @@ impl Renderer {
     }
 }
 
-fn surface_scale(unit: &WindowStateUnit<()>, width: u32, height: u32) -> f32 {
+fn surface_scale(unit: &ExWlShellState<()>, width: u32, height: u32) -> f32 {
     let scale = unit.scale_float();
     if unit
         .try_set_viewport_destination(width as i32, height as i32)

@@ -54,7 +54,7 @@ futures-util.workspace = true
 embed-resource = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-exwlshellev = "0.20.1"
+exwlshellev = "0.21.4"
 rustix.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
