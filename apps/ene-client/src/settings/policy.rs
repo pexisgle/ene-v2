@@ -1,28 +1,7 @@
-//! The policy, the allow rules and the audit trail of `この端末`.
+//! The policy and the allow rules of `この端末`.
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
-
-fn localize_decision(decision: &str) -> &str {
-    match decision {
-        "allow" | "allowed" | "Allow" => "承認",
-        "deny" | "denied" | "Deny" => "拒否",
-        "ask" | "confirm" | "Ask" => "カード確認",
-        other => other,
-    }
-}
-
-fn localize_source(source: &str) -> &str {
-    match source {
-        "user" | "card" => "ユーザー確認",
-        "rule" => "保存ルール",
-        "policy" => "安全判定",
-        "hard" => "安全ガード",
-        "assessment" => "安全判定",
-        "conversation" => "会話での回答",
-        other => other,
-    }
-}
 
 /// The whole block: the mode, the `work.*` shortcut, the policy and the rules.
 pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -301,64 +280,6 @@ fn add_rule_button(add_open: bool, cx: &Context<Window>) -> AnyElement {
             cx.notify();
         },
     )
-}
-
-/// The audit history viewer.
-pub(super) fn audit(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let rows = settings.audit.iter().map(|row| {
-        div()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.border)
-            .px(px(16.))
-            .py(px(8.))
-            .h_flex()
-            .justify_between()
-            .gap(px(8.))
-            .text_xs()
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.ink)
-                    .child(row.operation.clone()),
-            )
-            .child(div().text_color(theme.ink_muted).child(format!(
-                "{} · {}",
-                localize_decision(&row.decision),
-                localize_source(&row.source)
-            )))
-            .into_any_element()
-    });
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(4.))
-        .child(widgets::section_heading(
-            "判定履歴",
-            Some(widgets::action_button(
-                "refresh-audit",
-                "更新",
-                ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
-                cx,
-                |window, _, cx| window.apply_settings(Action::Settings, cx),
-            )),
-            theme,
-        ))
-        .child(
-            widgets::card(theme)
-                .when(settings.audit.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .px(px(16.))
-                            .py(px(12.))
-                            .text_xs()
-                            .text_color(theme.ink_muted)
-                            .child("判定履歴はまだありません。"),
-                    )
-                })
-                .children(rows),
-        )
-        .into_any_element()
 }
 
 fn rule_badge(rule: &w::Rule, theme: &Theme) -> gpui::AnyElement {

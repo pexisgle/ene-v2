@@ -23,9 +23,6 @@ pub(crate) type Amplitude = Arc<AtomicU32>;
 /// The lip driver's gain, shared so near-end and far-end energy compare on one scale.
 pub(crate) const LIP_GAIN: f32 = 5.0;
 
-/// How many transcribed phrases the diagnostic panel keeps.
-const HISTORY_LIMIT: usize = 12;
-
 /// The microphone state the audio callback pushes when it changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Meter {
@@ -77,10 +74,8 @@ pub(crate) struct VoiceDiagnostics {
     pub input_level: u32,
     pub auto_vad: bool,
     pub gate_open: bool,
-    pub bytes_sent: u64,
     pub stt_status: String,
     pub interim_text: String,
-    pub history: Vec<String>,
 }
 
 impl VoiceDiagnostics {
@@ -99,29 +94,11 @@ impl VoiceDiagnostics {
         }
     }
 
-    /// Records a final transcription, keeping the newest entries.
-    pub(crate) fn remember(&mut self, text: String) {
-        if text.trim().is_empty() {
-            return;
-        }
-        self.history.push(text);
-        if self.history.len() > HISTORY_LIMIT {
-            let excess = self.history.len() - HISTORY_LIMIT;
-            self.history.drain(..excess);
-        }
-    }
-
-    pub(crate) fn clear_history(&mut self) {
-        self.history.clear();
-    }
-
     pub(crate) fn reset(&mut self) {
         self.mic_ready = false;
         self.gate_open = false;
         self.input_level = 0;
-        self.bytes_sent = 0;
         self.interim_text.clear();
-        self.clear_history();
     }
 
     /// True when only the level moved, so an idle meter stays out of the UI thread.
@@ -131,10 +108,8 @@ impl VoiceDiagnostics {
             && self.muted == other.muted
             && self.auto_vad == other.auto_vad
             && self.gate_open == other.gate_open
-            && self.bytes_sent == other.bytes_sent
             && self.stt_status == other.stt_status
             && self.interim_text == other.interim_text
-            && self.history == other.history
     }
 }
 

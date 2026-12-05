@@ -173,9 +173,6 @@ pub(super) fn render(
     if settings.creating(Form::Provider) {
         return provider_form::new_form(settings, &theme, cx);
     }
-    if page == Mcp && settings.panels.add_mcp {
-        return settings.mcp.render(&theme, cx);
-    }
     let mut rows = settings
         .data
         .connections
@@ -211,49 +208,44 @@ pub(super) fn render(
     body.into_any_element()
 }
 
+/// Opens the connection editor for a new provider or MCP server.
 fn add_button(page: ConnectionPage, cx: &Context<Window>) -> Option<AnyElement> {
     use ConnectionPage::*;
-    match page {
-        Providers => Some(widgets::action_button(
-            "new-provider",
-            "プロバイダーを追加",
-            ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
-            cx,
-            |window, gpui, cx| {
-                let settings = window.editor();
-                let connection = w::Connection {
-                    kind: w::ProviderKind::Model.into(),
-                    enabled: true,
-                    ..Default::default()
-                };
-                settings.open(
-                    Form::Provider,
-                    String::new(),
-                    provider_form::specs(&connection),
-                    gpui,
-                    cx,
-                );
-                settings.connection = connection;
-                settings.expanded_connection = None;
-                cx.notify();
-            },
-        )),
-        Mcp => Some(widgets::action_button(
-            "new-mcp",
-            "MCP を追加",
-            ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
-            cx,
-            |window, gpui, cx| {
-                let settings = window.editor();
-                settings.close_form();
-                settings.expanded_connection = None;
-                settings.panels.add_mcp = true;
-                settings.mcp = mcp_wizard::McpWizard::new(gpui, cx);
-                cx.notify();
-            },
-        )),
-        _ => None,
-    }
+    let (id, label, kind) = match page {
+        Providers => ("new-provider", "プロバイダーを追加", w::ProviderKind::Model),
+        Mcp => ("new-mcp", "MCP を追加", w::ProviderKind::McpStdio),
+        _ => return None,
+    };
+    Some(widgets::action_button(
+        id,
+        label,
+        ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
+        cx,
+        move |window, gpui, cx| {
+            let settings = window.editor();
+            let connection = w::Connection {
+                kind: kind.into(),
+                enabled: true,
+                mcp_tools: is_mcp(Some(kind))
+                    .then(|| w::McpToolScope {
+                        all: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                ..Default::default()
+            };
+            settings.open(
+                Form::Provider,
+                String::new(),
+                provider_form::specs(&connection),
+                gpui,
+                cx,
+            );
+            settings.connection = connection;
+            settings.expanded_connection = None;
+            cx.notify();
+        },
+    ))
 }
 
 fn empty_state(

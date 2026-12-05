@@ -16,7 +16,6 @@ mod connections;
 mod credentials;
 mod fields;
 mod forms;
-mod mcp_wizard;
 mod plugins_section;
 mod policy;
 mod provider_form;
@@ -49,7 +48,7 @@ use crate::{
     window::{Confirmation, Window, value},
 };
 use ene_rpc::{self as w, model_selection::Role};
-use gpui::component::input::{Input, InputState, TextareaState};
+use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -85,7 +84,6 @@ pub(super) struct Panels {
     detail: Option<forms::Detail>,
     pub(super) capabilities: bool,
     pub(super) remote_host: bool,
-    pub(super) add_mcp: bool,
 }
 
 /// What one studio render borrows from the window, bundled to keep the entry
@@ -116,7 +114,6 @@ pub(crate) struct Settings {
     pub(crate) mcp_tools: Vec<String>,
     pub(crate) preview_reply: String,
     pub(crate) preview_row: Option<String>,
-    pub(crate) audit: Vec<w::AuditEntry>,
     /// The saved remote HTTPS endpoint, when one is configured.
     pub(crate) remote_current: Option<String>,
     pub(crate) voice: voice::VoiceTest,
@@ -135,8 +132,6 @@ pub(crate) struct Settings {
     /// The inputs are entities of their own, so without these the open body
     /// would keep whatever it derived from their values when the form opened.
     _field_watchers: Vec<Subscription>,
-    /// Whether saving the key also applies it to every other Sakura connection.
-    pub(super) credential_bulk: bool,
     pub(super) preview_pending: Option<uuid::Uuid>,
     pub(super) connection: w::Connection,
     pub(super) character: w::Character,
@@ -148,7 +143,6 @@ pub(crate) struct Settings {
     pub(super) export_voice: bool,
     pub(super) remote_endpoint: Entity<InputState>,
     pub(super) remote_token: Entity<InputState>,
-    pub(in crate::settings) mcp: mcp_wizard::McpWizard,
     pub(in crate::settings) search: web_search_card::SearchCard,
 }
 
@@ -188,7 +182,6 @@ impl Settings {
             mcp_tools: Vec::new(),
             preview_reply: String::new(),
             preview_row: None,
-            audit: Vec::new(),
             remote_current: None,
             voice: voice::VoiceTest::new(window, cx),
             panels: Panels::default(),
@@ -201,7 +194,6 @@ impl Settings {
             form_error: None,
             fields: Vec::new(),
             _field_watchers: Vec::new(),
-            credential_bulk: false,
             preview_pending: None,
             connection: w::Connection::default(),
             character: w::Character::default(),
@@ -213,7 +205,6 @@ impl Settings {
             export_voice: true,
             remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
             remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
-            mcp: mcp_wizard::McpWizard::new(window, cx),
             search: web_search_card::SearchCard::new(window, cx),
         }
     }
@@ -227,7 +218,6 @@ impl Settings {
         config: &Path,
     ) {
         self.voice.rebind(window, cx);
-        self.mcp.rebind(window, cx);
         self.search.rebind(window, cx);
         self.close_form();
         self.remote_current = crate::network::remote_endpoint(config);
@@ -331,7 +321,6 @@ impl Settings {
         self.pending_connection_write = None;
         if let Some(id) = saved_id {
             self.close_form();
-            self.panels.add_mcp = false;
             self.expanded_connection = Some(id);
         }
     }
@@ -343,7 +332,6 @@ impl Settings {
         self.form_error = None;
         self.fields.clear();
         self._field_watchers.clear();
-        self.credential_bulk = false;
     }
 
     pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
@@ -352,7 +340,6 @@ impl Settings {
         self.search.disconnected(window, cx);
         self.close_form();
         self.expanded_connection = None;
-        self.panels.add_mcp = false;
     }
 
     pub(crate) fn clear_editor_results(&mut self) {
@@ -426,9 +413,8 @@ impl Settings {
                 companions::render(self, snapshot, studio.companion_id, cx).into_any_element()
             }
             Chapter::Connections => connections::render(self, snapshot, studio, cx),
-            Chapter::Voice => self.voice.render(voice, cx).into_any_element(),
             Chapter::Device => {
-                administration::device_chapter(self, snapshot, studio, cx).into_any_element()
+                administration::device_chapter(self, voice, snapshot, studio, cx).into_any_element()
             }
         };
         div()

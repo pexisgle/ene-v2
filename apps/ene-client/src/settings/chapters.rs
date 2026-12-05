@@ -1,4 +1,4 @@
-//! The four chapters of the settings studio.
+//! The three chapters of the settings studio.
 
 use super::*;
 
@@ -7,23 +7,16 @@ pub(crate) enum Chapter {
     #[default]
     Companions,
     Connections,
-    Voice,
     Device,
 }
 
 impl Chapter {
-    pub(crate) const ALL: [Self; 4] = [
-        Self::Companions,
-        Self::Connections,
-        Self::Voice,
-        Self::Device,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::Companions, Self::Connections, Self::Device];
 
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::Companions => "companions",
             Self::Connections => "connections",
-            Self::Voice => "voice",
             Self::Device => "device",
         }
     }
@@ -32,7 +25,6 @@ impl Chapter {
         match self {
             Self::Companions => "コンパニオン",
             Self::Connections => "接続",
-            Self::Voice => "音声テスト",
             Self::Device => "この端末",
         }
     }
@@ -41,7 +33,6 @@ impl Chapter {
         match self {
             Self::Companions => Icon::Heart,
             Self::Connections => Icon::Plug,
-            Self::Voice => Icon::Volume2,
             Self::Device => Icon::SlidersVertical,
         }
     }

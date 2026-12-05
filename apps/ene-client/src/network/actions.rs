@@ -1,8 +1,5 @@
 use super::connection::save_remote_host;
-use super::settings::{
-    probe, reload, reload_audit, reload_providers, save_credentials, setup_provider, setup_search,
-    setup_voice,
-};
+use super::settings::{probe, reload, reload_providers, setup_provider, setup_search, setup_voice};
 use super::*;
 
 pub(super) async fn call(
@@ -97,8 +94,7 @@ async fn call_custom(
     path: &Path,
 ) -> Result<()> {
     match action {
-        Action::CredentialBulk(..)
-        | Action::Settings
+        Action::Settings
         | Action::SetupVoice { .. }
         | Action::SetupSearch { .. }
         | Action::SetupProvider(..)
@@ -135,14 +131,9 @@ async fn call_setup(
     action: Action,
 ) -> Result<()> {
     match action {
-        Action::CredentialBulk(connections, secret) => {
-            save_credentials(clients, connections, &secret).await?;
-            reload(clients, updates).await
-        }
         Action::Settings => {
             reload(clients, updates).await?;
-            reload_providers(clients, updates).await?;
-            reload_audit(clients, updates).await
+            reload_providers(clients, updates).await
         }
         Action::SetupVoice {
             companion,

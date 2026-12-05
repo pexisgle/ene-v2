@@ -144,7 +144,6 @@ pub(crate) enum Action {
     DeleteConnection(w::DeleteRequest),
     Credential(w::CredentialChange),
     /// Stores one secret on several connections in a single host round-trip.
-    CredentialBulk(Vec<w::Connection>, String),
     /// Creates or updates the active web search connection, then its key.
     SetupSearch {
         connection: w::Connection,
@@ -209,13 +208,11 @@ pub(crate) enum Update {
         uuid::Uuid,
         std::result::Result<String, connectrpc::ConnectError>,
     ),
-    Audit(Vec<w::AuditEntry>),
     /// The remote host target changed; `Some` is the saved endpoint.
     RemoteHost(Option<String>),
     Audio(w::AudioOutput),
     BargeIn,
     Notice(String),
-    SettingsConflict(String),
     SendResult {
         message_id: String,
         error: Option<String>,

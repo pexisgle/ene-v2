@@ -70,7 +70,6 @@ pub(crate) struct Window {
     connected: bool,
     ever_connected: bool,
     notice: String,
-    settings_conflict: bool,
     input: Entity<InputState>,
     _input_subscription: Subscription,
     /// The composer input itself, so the send orb follows every edit.
@@ -195,7 +194,6 @@ impl Window {
             connected: false,
             ever_connected: false,
             notice: String::new(),
-            settings_conflict: false,
             input,
             _input_subscription: input_subscription,
             _input_observation: input_observation,
@@ -346,10 +344,8 @@ impl Window {
         }
     }
 
-    /// Drops the notice bar and the conflict offer that belonged to it.
     fn clear_notice(&mut self) {
         self.notice.clear();
-        self.settings_conflict = false;
     }
 
     /// Forgets the argument panels of approvals the host has already resolved.
@@ -494,7 +490,7 @@ impl Window {
 
     /// Switches the chapter the studio shows, ending a diagnostic recording.
     pub(crate) fn switch_chapter(&mut self, chapter: Chapter) {
-        if chapter != Chapter::Voice {
+        if chapter != Chapter::Device {
             voice::stop_voice_test(self);
         }
         self.settings.set_chapter(chapter);
@@ -555,14 +551,6 @@ impl Window {
         if voice::auto_mic(self) != enabled {
             voice::toggle_auto_mic(self, cx);
         }
-    }
-
-    /// Clears the recognized-sentence log and the diagnostic transcript.
-    pub(crate) fn clear_voice_history(&mut self, cx: &mut Context<Self>) {
-        self.voice.clear_history();
-        self.voice.interim_text.clear();
-        self.settings.voice.transcript.clear();
-        cx.notify();
     }
 
     /// Asks every configured voice connection for its speakers.
@@ -875,19 +863,6 @@ impl Render for SettingsWindow {
                             .justify_between()
                             .gap_2()
                             .child(div().flex_1().text_sm().child(owner.notice.clone()))
-                            .when(owner.settings_conflict, |bar| {
-                                bar.child(crate::ui::widgets::pill_button(
-                                    "settings-reload",
-                                    "再読み込み",
-                                    Tone::Ghost,
-                                    &theme,
-                                    crate::ui::widgets::deferred(cx, |owner, _, cx| {
-                                        owner.clear_notice();
-                                        owner.submit(Action::Settings);
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
                             .child(crate::ui::widgets::circle_icon_button(
                                 "settings-dismiss-notice",
                                 crate::ui::widgets::CircleButtonStyle::new(

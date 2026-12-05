@@ -177,11 +177,6 @@ fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
     if secret.is_empty() {
         return None;
     }
-    // The bulk toggle is offered only while other Sakura connections exist.
-    if settings.credential_bulk {
-        let sakura = credentials::sakura_connections(&settings.data.connections);
-        return Some(Action::CredentialBulk(sakura, secret));
-    }
     Some(Action::Credential(w::CredentialChange {
         connection_id: settings.connection.id.clone(),
         secret: Some(secret),

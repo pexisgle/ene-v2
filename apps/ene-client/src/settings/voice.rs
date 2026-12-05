@@ -1,7 +1,5 @@
-//! `音声テスト`: the seven-stage live STT pipeline and the TTS phrase probe.
-//!
-//! The stage rows mirror the microphone path one step at a time, so a silent
-//! pipeline shows exactly where the audio stops.
+//! The voice card of `この端末`: the microphone, its level, a recording test
+//! and a speech probe.
 
 use super::*;
 use crate::sound::VoiceDiagnostics;
@@ -35,107 +33,79 @@ impl VoiceTest {
         self.phrase = line_input(window, cx, PHRASE_PLACEHOLDER, text, false);
     }
 
-    pub(super) fn render(
-        &self,
-        voice: &VoiceDiagnostics,
-        cx: &Context<Window>,
-    ) -> impl IntoElement {
-        let theme = Theme::strawberry_milk();
-        div()
-            .w_full()
-            .v_flex()
-            .gap(px(16.))
-            .child(widgets::chapter_header(
-                "音声テスト",
-                "声が入らないときは、どの段で止まっているかをここで確かめられます。",
-                &theme,
-            ))
-            .child(widgets::section_heading(
-                "声を聞き取る（STT）",
-                None,
-                &theme,
-            ))
-            .child(self.stt_card(voice, &theme, cx))
-            .child(widgets::section_heading(
-                "声で読み上げる（TTS）",
-                None,
-                &theme,
-            ))
-            .child(self.tts_card(&theme, cx))
-    }
-
-    /// The seven pipeline stages, each as one hairline row.
-    fn stt_card(
+    /// The microphone check and the speech probe of `この端末`.
+    pub(super) fn card(
         &self,
         voice: &VoiceDiagnostics,
         theme: &Theme,
         cx: &Context<Window>,
     ) -> AnyElement {
-        let history = voice.history.clone();
-        let rows = div()
+        let phrase = self.phrase.clone();
+        let level = voice.input_level.min(100) as f32;
+        div()
             .w_full()
             .v_flex()
-            .child(mic_stage(voice, theme, cx))
-            .child(level_stage(voice, theme))
-            .child(mode_stage(voice, self.recording, theme, cx))
-            .child(gate_stage(voice, theme))
-            .child(send_stage(voice, theme))
-            .child(connection_stage(voice, theme))
-            .child(interim_stage(voice, theme))
-            .child(recognized_header(&history, theme, cx))
-            .children(recognized_rows(&history, theme));
-        widgets::card(theme).child(rows).into_any_element()
-    }
-
-    fn tts_card(&self, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-        let phrase = self.phrase.clone();
-        widgets::card(theme)
-            .p(px(16.))
-            .gap(px(10.))
-            .child(widgets::labeled_field(
-                "読み上げる文",
-                Input::new(&self.phrase),
-                theme,
-            ))
+            .gap(px(4.))
+            .child(widgets::section_heading("音声", None, theme))
             .child(
-                div()
-                    .w_full()
-                    .h_flex()
-                    .justify_end()
-                    .gap(px(6.))
-                    .child(widgets::action_button(
-                        "test-voice",
-                        "テスト文を読み上げ",
-                        ButtonStyle::new(Tone::Primary).icon(Icon::Volume2),
-                        cx,
-                        move |window, _, cx| {
-                            window.test_speech(value(&phrase, cx), cx);
-                        },
+                widgets::card(theme)
+                    .child(mic_row(voice, theme, cx))
+                    .child(widgets::row_frame(
+                        true,
+                        "入力レベル",
+                        None,
+                        meter(level, theme),
+                        theme,
+                    ))
+                    .child(mode_row(voice, self.recording, theme, cx))
+                    .when(!self.transcript.is_empty(), |card| {
+                        card.child(widgets::row_frame(
+                            true,
+                            "認識結果",
+                            None,
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .truncate()
+                                .child(self.transcript.clone())
+                                .into_any_element(),
+                            theme,
+                        ))
+                    })
+                    .child(widgets::row_frame(
+                        true,
+                        "読み上げ",
+                        None,
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_flex()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.phrase)))
+                            .child(widgets::action_button(
+                                "test-voice",
+                                "読み上げ",
+                                ButtonStyle::new(Tone::Primary).icon(Icon::Volume2),
+                                cx,
+                                move |window, _, cx| {
+                                    window.test_speech(value(&phrase, cx), cx);
+                                },
+                            ))
+                            .into_any_element(),
+                        theme,
                     )),
             )
-            .when(!self.transcript.is_empty(), |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .rounded(px(10.))
-                        .bg(theme.mint_soft)
-                        .px(px(10.))
-                        .py(px(6.))
-                        .text_xs()
-                        .text_color(theme.mint_fg)
-                        .child(format!("認識結果: {}", self.transcript)),
-                )
-            })
             .into_any_element()
     }
 }
 
 /// The microphone state, its error and the mute toggle.
-fn mic_stage(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn mic_row(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let muted = voice.muted;
     widgets::row_frame(
         false,
-        "1. マイク",
+        "マイク",
         None,
         div()
             .h_flex()
@@ -165,32 +135,8 @@ fn mic_stage(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> A
     )
 }
 
-/// The live input level meter.
-fn level_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    let level = voice.input_level.min(100) as f32;
-    widgets::row_frame(
-        true,
-        "2. 入力レベル",
-        None,
-        div()
-            .flex_1()
-            .min_w_0()
-            .v_flex()
-            .gap(px(4.))
-            .child(meter(level, theme))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.ink_muted)
-                    .child(format!("{level:.0}%")),
-            )
-            .into_any_element(),
-        theme,
-    )
-}
-
 /// The detection mode and the manual microphone test.
-fn mode_stage(
+fn mode_row(
     voice: &VoiceDiagnostics,
     recording: bool,
     theme: &Theme,
@@ -202,7 +148,7 @@ fn mode_stage(
     });
     widgets::row_frame(
         true,
-        "3. 入力モード",
+        "入力モード",
         None,
         div()
             .h_flex()
@@ -231,67 +177,6 @@ fn mode_stage(
                 cx,
                 |window, _, cx| window.toggle_voice_test(cx),
             ))
-            .into_any_element(),
-        theme,
-    )
-}
-
-/// Whether voice activity detection currently holds the gate open.
-fn gate_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    let pill = if voice.gate_open {
-        StatusTone::Ok.pill("検出中", theme)
-    } else {
-        StatusTone::Idle.pill("待機中", theme)
-    };
-    widgets::row_frame(true, "4. 発話の検出", None, pill, theme)
-}
-
-/// How many bytes reached the host.
-fn send_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    let sent = voice.bytes_sent > 0;
-    widgets::row_frame(
-        true,
-        "5. ホストへの送信",
-        None,
-        if sent {
-            StatusTone::Ok
-        } else {
-            StatusTone::Idle
-        }
-        .pill(format!("送信 {} バイト", voice.bytes_sent), theme),
-        theme,
-    )
-}
-
-/// Which transcription connection the host answered with.
-fn connection_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    widgets::row_frame(
-        true,
-        "6. 音声認識の接続",
-        None,
-        StatusTone::Ok.pill(voice.stt_status.clone(), theme),
-        theme,
-    )
-}
-
-/// The interim transcript the recognizer is still refining.
-fn interim_stage(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    let interim = if voice.interim_text.is_empty() {
-        "—".to_owned()
-    } else {
-        voice.interim_text.clone()
-    };
-    widgets::row_frame(
-        true,
-        "7. 聞き取り中",
-        None,
-        div()
-            .flex_1()
-            .min_w_0()
-            .text_sm()
-            .text_color(theme.ink_muted)
-            .truncate()
-            .child(interim)
             .into_any_element(),
         theme,
     )
@@ -330,62 +215,4 @@ fn meter(level: f32, theme: &Theme) -> AnyElement {
                 }),
         )
         .into_any_element()
-}
-
-fn recognized_header(history: &[String], theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(10.))
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink_muted)
-                .child("認識された文"),
-        )
-        .child(widgets::action_button(
-            "voice-history-clear",
-            "消去",
-            ButtonStyle::new(Tone::Ghost)
-                .icon(Icon::Trash)
-                .enabled(!history.is_empty()),
-            cx,
-            |window, _, cx| window.clear_voice_history(cx),
-        ))
-        .into_any_element()
-}
-
-fn recognized_rows(history: &[String], theme: &Theme) -> Vec<AnyElement> {
-    if history.is_empty() {
-        return vec![
-            div()
-                .px(px(16.))
-                .py(px(12.))
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("まだ認識結果はありません。話しかけてから少し待つと、確定した文がここに出ます。")
-                .into_any_element(),
-        ];
-    }
-    history
-        .iter()
-        .rev()
-        .take(8)
-        .map(|line| {
-            div()
-                .w_full()
-                .px(px(16.))
-                .py(px(8.))
-                .text_sm()
-                .text_color(theme.ink)
-                .child(line.clone())
-                .into_any_element()
-        })
-        .collect()
 }

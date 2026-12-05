@@ -13,8 +13,6 @@ pub(super) fn apply_update(
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
             this.settings.replace_data(settings);
-            // The reload landed, so the stale revision the offer retried is gone.
-            this.settings_conflict = false;
             this.sync_setup(window, cx);
         }
         Update::Providers(catalog) => {
@@ -78,7 +76,6 @@ pub(super) fn apply_update(
                 }
             }
         }
-        Update::Audit(audit) => this.settings.audit = audit,
         Update::RemoteHost(endpoint) => {
             this.settings.remote_current = endpoint;
             this.notice = "既定のホスト接続先を保存しました。".into();
@@ -90,10 +87,6 @@ pub(super) fn apply_update(
             }
         }
         Update::Notice(text) => this.notice = text,
-        Update::SettingsConflict(text) => {
-            this.settings_conflict = true;
-            this.notice = text;
-        }
         Update::SendResult { message_id, error } => {
             if let Some(draft) = &mut this.draft
                 && draft.request.message_id == message_id
@@ -170,9 +163,8 @@ fn transcription(this: &mut Window, text: String, is_final: bool, diagnostic: bo
     if is_final {
         this.voice.interim_text.clear();
         if diagnostic {
-            this.settings.voice.transcript.clone_from(&text);
+            this.settings.voice.transcript = text;
         }
-        this.voice.remember(text);
     } else {
         this.voice.interim_text = text;
     }

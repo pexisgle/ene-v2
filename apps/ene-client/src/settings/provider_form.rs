@@ -1,7 +1,6 @@
-//! The provider editor: categorized presets, the MCP transport and only the
-//! fields the chosen kind uses.
+//! The connection editor for providers and MCP servers: categorized presets,
+//! the MCP transport and only the fields the chosen kind uses.
 
-use super::mcp_wizard::{CWD_PLACEHOLDER, ENV_PLACEHOLDER, HEADERS_PLACEHOLDER};
 use super::save::split_list;
 use super::*;
 use crate::ui::widgets::ButtonStyle;
@@ -22,6 +21,10 @@ pub(super) const ENV: usize = 11;
 pub(super) const SECRET_ENV: usize = 12;
 pub(super) const AUTH_HEADER: usize = 13;
 pub(super) const HEADERS: usize = 14;
+
+const ENV_PLACEHOLDER: &str = "環境変数（KEY=VALUE を改行区切り）";
+const HEADERS_PLACEHOLDER: &str = "カスタムヘッダー（Name: Value を改行区切り）";
+const CWD_PLACEHOLDER: &str = "作業ディレクトリ（cwd）";
 
 /// The two MCP transports; model and search connections have one kind each.
 const MCP_KINDS: [(w::ProviderKind, &str); 2] = [
@@ -87,7 +90,15 @@ pub(super) fn new_form(settings: &Settings, theme: &Theme, cx: &Context<Window>)
         .w_full()
         .v_flex()
         .gap(px(16.))
-        .child(widgets::section_heading("プロバイダーを追加", None, theme))
+        .child(widgets::section_heading(
+            if is_mcp(settings.connection.kind.as_known()) {
+                "MCP を追加"
+            } else {
+                "プロバイダーを追加"
+            },
+            None,
+            theme,
+        ))
         .child(render(settings, cx))
         .into_any_element()
 }
@@ -124,6 +135,9 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             matches!(kind, w::ProviderKind::Model | w::ProviderKind::Agent),
             |body| body.child(preset_picker(settings, &theme, cx)),
         )
+        .when(is_mcp(Some(kind)), |body| {
+            body.child(kind_picker(settings, &theme, cx))
+        })
         .child(forms::plain_field(settings, NAME))
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
@@ -151,9 +165,6 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                     .bg(theme.bg_blush)
                     .rounded(px(10.))
                     .p(px(12.))
-                    .when(is_mcp(Some(kind)), |body| {
-                        body.child(kind_picker(settings, &theme, cx))
-                    })
                     .child(enabled_row(settings, &theme, cx))
                     .children(fields(extra))
                     .child(forms::plain_field(settings, OPTIONS_JSON)),

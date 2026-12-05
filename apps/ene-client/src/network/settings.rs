@@ -31,19 +31,6 @@ pub(super) async fn reload_providers(
     Ok(())
 }
 
-pub(super) async fn reload_audit(clients: &Clients, updates: &mpsc::Sender<Update>) -> Result<()> {
-    let audit = clients
-        .settings
-        .audit_history(w::AuditQuery {
-            limit: 50,
-            ..Default::default()
-        })
-        .await?
-        .into_owned();
-    updates.send(Update::Audit(audit.items)).await?;
-    Ok(())
-}
-
 pub(super) async fn setup_search(
     clients: &Clients,
     connection: w::Connection,
@@ -52,17 +39,6 @@ pub(super) async fn setup_search(
     let saved = save_connection(clients, connection).await?;
     if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
         save_credential(clients, &saved, secret).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn save_credentials(
-    clients: &Clients,
-    connections: Vec<w::Connection>,
-    secret: &str,
-) -> Result<()> {
-    for connection in connections {
-        save_credential(clients, &connection, secret.to_owned()).await?;
     }
     Ok(())
 }

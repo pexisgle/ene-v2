@@ -133,7 +133,6 @@ impl State {
                 let Some(feed) = self.feed.as_ref() else {
                     return;
                 };
-                let bytes = pcm.len() as u64;
                 let sent = feed
                     .try_send(Feed::Chunk {
                         pcm,
@@ -144,10 +143,7 @@ impl State {
                         mpsc::error::TrySendError::Closed(_) => "音声ストリームが切断されました",
                     });
                 match sent {
-                    Ok(()) => {
-                        self.diagnostics.bytes_sent =
-                            self.diagnostics.bytes_sent.saturating_add(bytes);
-                    }
+                    Ok(()) => {}
                     Err(reason) => self.fail(reason),
                 }
             }
@@ -257,7 +253,6 @@ impl State {
         if is_final {
             self.diagnostics.stt_status = "認識完了".into();
             self.diagnostics.interim_text.clear();
-            self.diagnostics.remember(text.clone());
         } else if !text.trim().is_empty() {
             self.diagnostics.stt_status = "認識中（途中）".into();
             self.diagnostics.interim_text.clone_from(&text);

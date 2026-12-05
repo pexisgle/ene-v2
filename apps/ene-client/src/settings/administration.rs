@@ -1,4 +1,4 @@
-//! `この端末`: hardware and perception switches, policy rules, audit trail,
+//! `この端末`: hardware and perception switches, policy rules,
 //! plugins and the host target.
 //!
 //! Every boolean the chapter owns is an animated switch, and the privacy notes
@@ -9,6 +9,7 @@ use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 pub(super) fn device_chapter(
     settings: &Settings,
+    voice: &crate::sound::VoiceDiagnostics,
     snapshot: &w::Snapshot,
     studio: Studio<'_>,
     cx: &Context<Window>,
@@ -16,7 +17,7 @@ pub(super) fn device_chapter(
     let theme = Theme::strawberry_milk();
     let header = widgets::chapter_header(
         "この端末",
-        "見守り・画面操作・読み上げと、ツール実行の許可ルールをここで決めます。",
+        "見守り・画面操作・音声と、ツール実行の許可ルールをここで決めます。",
         &theme,
     );
     let active = studio.active(snapshot);
@@ -33,8 +34,8 @@ pub(super) fn device_chapter(
             &theme,
             cx,
         ))
+        .child(settings.voice.card(voice, &theme, cx))
         .child(policy::card(settings, &theme, cx))
-        .child(policy::audit(settings, &theme, cx))
         .child(plugins_section::plugins_and_danger(
             settings,
             studio.local,

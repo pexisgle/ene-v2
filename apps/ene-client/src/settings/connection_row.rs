@@ -256,7 +256,6 @@ fn key_cell(settings: &Settings, connection: &w::Connection, cx: &Context<Window
             let specs = [FieldSpec::masked("API キー", String::new())];
             let settings = window.editor();
             settings.connection = draft.clone();
-            settings.credential_bulk = false;
             settings.open(Form::Credential, id.clone(), specs, gpui, cx);
             cx.notify();
         },

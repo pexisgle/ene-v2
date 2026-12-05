@@ -54,9 +54,6 @@ async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action
         }
         return;
     };
-    let conflict = error
-        .downcast_ref::<connectrpc::ConnectError>()
-        .is_some_and(|error| error.code == connectrpc::ErrorCode::Aborted);
     let message = error
         .downcast_ref::<connectrpc::ConnectError>()
         .and_then(|error| error.message.as_deref())
@@ -64,8 +61,6 @@ async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action
     let message = explain(saving, message).to_owned();
     let update = if setup {
         Update::SetupFailed(message)
-    } else if conflict {
-        Update::SettingsConflict(message)
     } else {
         Update::Notice(message)
     };
