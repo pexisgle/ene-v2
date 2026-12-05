@@ -20,7 +20,7 @@ use crate::{
     Local,
     network::{Action, Update},
     overlay::renderer::Renderer,
-    settings::{Chapter, Settings},
+    settings::{Chapter, Settings, SetupStep},
     sound::{Capture, Playback, VoiceDiagnostics, VoiceEvent},
     ui::{
         icons::{Icon, icon},
@@ -378,27 +378,38 @@ impl Window {
 }
 
 impl Window {
+    /// Opens the setup step a companion is on once the editor is free and the
+    /// services it would offer are known.
     pub(crate) fn sync_setup(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
-        self.onboarding.sync_presets(&self.settings, window, cx);
-    }
-
-    pub(crate) fn setup_preset(
-        &mut self,
-        label: &str,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(preset) = self.settings.presets.iter().find(|p| {
-            p.label == label && p.roles.contains(&w::model_selection::Role::Dialogue.into())
-        }) {
-            self.onboarding.select_preset(preset, window, cx);
-            cx.notify();
+        let step = self.settings.setup_needed();
+        if layout::onboarding_companion(self).is_some()
+            && self.settings.editor_idle()
+            && (step == SetupStep::Model || !self.settings.presets.is_empty())
+        {
+            self.open_setup(step, window, cx);
         }
     }
 
+    /// Opens a setup step's settings form and lists its models when unknown.
+    pub(crate) fn open_setup(
+        &mut self,
+        step: SetupStep,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(companion) = layout::onboarding_companion(self).cloned() else {
+            return;
+        };
+        if let Some(id) = self.settings.open_setup(step, &companion, window, cx) {
+            self.submit(Action::Models(id, w::model_selection::Role::Dialogue));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn start_setup(&mut self, action: Action, cx: &mut Context<Self>) {
+        let assigning = matches!(action, Action::SetupModel(..));
         if self.submit(action) {
-            self.onboarding.started();
+            self.onboarding.started(assigning);
             self.clear_notice();
         }
         cx.notify();
@@ -467,12 +478,13 @@ impl Window {
     pub(crate) fn save_connection_draft(
         &mut self,
         query: w::ConnectionChange,
+        secret: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let key = query.connection.id.clone();
         if self.connected
             && self.settings.pending_connection_write.is_none()
-            && self.submit(Action::PutConnection(query))
+            && self.submit(Action::PutConnection(query, secret))
         {
             self.settings.pending_connection_write = Some(key);
             self.clear_notice();

@@ -28,15 +28,14 @@ pub(super) fn line_input(
 }
 
 /// An unsaved key belongs to the endpoint where it was typed.
-pub(crate) struct ProviderInputs {
-    pub endpoint: Entity<InputState>,
-    pub secret: Entity<InputState>,
-    edited: std::rc::Rc<std::cell::Cell<bool>>,
+pub(super) struct ProviderInputs {
+    pub(super) endpoint: Entity<InputState>,
+    pub(super) secret: Entity<InputState>,
     _subscription: gpui::Subscription,
 }
 
 impl ProviderInputs {
-    pub(crate) fn new(
+    pub(super) fn new(
         endpoint: (&'static str, impl Into<SharedString>),
         secret: (&'static str, impl Into<SharedString>),
         window: &mut GpuiWindow,
@@ -44,15 +43,12 @@ impl ProviderInputs {
     ) -> Self {
         let endpoint = line_input(window, cx, endpoint.0, endpoint.1, false);
         let secret = line_input(window, cx, secret.0, secret.1, true);
-        let edited = std::rc::Rc::new(std::cell::Cell::new(false));
-        let changed = edited.clone();
         let draft = secret.clone();
         let subscription = cx.subscribe_in(
             &endpoint,
             window,
             move |_, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    changed.set(true);
                     draft.update(cx, |input, cx| input.set_value("", window, cx));
                     cx.notify();
                 }
@@ -61,30 +57,22 @@ impl ProviderInputs {
         Self {
             endpoint,
             secret,
-            edited,
             _subscription: subscription,
         }
     }
 
-    pub(crate) fn edited_endpoint(&self, cx: &App) -> Option<String> {
-        self.edited
-            .get()
-            .then(|| self.endpoint.read(cx).value().trim().to_owned())
-    }
-
-    pub(crate) fn clear_key(&self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+    pub(super) fn clear_key(&self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         self.secret
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
-    pub(crate) fn select(
+    pub(super) fn select(
         &self,
         endpoint: &str,
         changed_receiver: bool,
         window: &mut GpuiWindow,
         cx: &mut Context<Window>,
     ) {
-        self.edited.set(false);
         if changed_receiver || self.endpoint.read(cx).value().as_str() != endpoint {
             self.clear_key(window, cx);
             self.endpoint.update(cx, |input, cx| {

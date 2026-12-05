@@ -1,5 +1,5 @@
 use super::connection::save_remote_host;
-use super::settings::{probe, reload, reload_providers, setup_provider, setup_search, setup_voice};
+use super::settings::{probe, reload, reload_providers, setup_search, setup_voice};
 use super::*;
 
 pub(super) async fn call(
@@ -9,7 +9,7 @@ pub(super) async fn call(
     path: &Path,
 ) -> Result<()> {
     match action {
-        Action::PutConnection(_)
+        Action::PutConnection(..)
         | Action::DeleteConnection(_)
         | Action::Credential(_)
         | Action::Policy(_)
@@ -35,7 +35,7 @@ async fn call_write(
     action: Action,
 ) -> Result<()> {
     match action {
-        Action::PutConnection(query) => {
+        Action::PutConnection(query, secret) => {
             let key = query.connection.id.clone();
             let result = clients
                 .settings
@@ -48,7 +48,19 @@ async fn call_write(
                     saved_id: result.as_ref().ok().cloned(),
                 })
                 .await?;
-            let _saved_id = result?;
+            let connection_id = result?;
+            if let Some(secret) = secret {
+                let change = w::CredentialChange {
+                    connection_id,
+                    secret: Some(secret),
+                    ..Default::default()
+                };
+                if let Err(error) = clients.settings.set_credential(change).await {
+                    // The connection is saved; show it before reporting the key.
+                    reload(clients, updates).await?;
+                    return Err(error.into());
+                }
+            }
         }
         Action::DeleteConnection(query) => {
             clients.settings.delete_connection(query).await.map(drop)?;
@@ -97,7 +109,6 @@ async fn call_custom(
         Action::Settings
         | Action::SetupVoice { .. }
         | Action::SetupSearch { .. }
-        | Action::SetupProvider(..)
         | Action::SetupModel(..) => call_setup(clients, updates, action).await,
         Action::Probe(query) => probe(clients, updates, query).await,
         Action::Models(id, role) => fetch_models(clients, updates, id, role).await,
@@ -147,15 +158,12 @@ async fn call_setup(
             setup_search(clients, connection, secret).await?;
             reload(clients, updates).await
         }
-        Action::SetupProvider(connection, secret) => {
-            setup_provider(clients, updates, connection, secret).await
-        }
         Action::SetupModel(companion, model) => setup_model(clients, companion, model).await,
         _ => Ok(()),
     }
 }
 
-pub(super) async fn fetch_models(
+async fn fetch_models(
     clients: &Clients,
     updates: &mpsc::Sender<Update>,
     id: String,

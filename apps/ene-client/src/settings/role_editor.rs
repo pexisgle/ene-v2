@@ -40,13 +40,12 @@ pub(super) fn available(
 
 /// Opens the editor on one role of one companion, prefilled from its assignment.
 pub(super) fn open(
-    window: &mut Window,
+    settings: &mut Settings,
     companion: &w::Companion,
     role: Role,
     gpui: &mut GpuiWindow,
     cx: &mut Context<Window>,
 ) {
-    let settings = window.editor();
     let assigned = companion
         .models
         .iter()
@@ -119,6 +118,18 @@ fn dimensions_text(dimensions: u32) -> String {
 }
 
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+    div()
+        .w_full()
+        .v_flex()
+        .gap(px(10.))
+        .child(fields(settings, cx))
+        .children(remove_assignment(settings, cx))
+        .child(forms::footer(settings, Form::Role, cx))
+        .into_any_element()
+}
+
+/// The receiver, the model and its width, without the save buttons.
+pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let choices: Vec<_> = settings
         .data
@@ -186,8 +197,6 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .child(model_picker(settings, &theme, cx))
         .children(dimensions)
         .child(connection_tools(settings, &theme, cx))
-        .children(remove_assignment(settings, cx))
-        .child(forms::footer(settings, Form::Role, cx))
         .into_any_element()
 }
 

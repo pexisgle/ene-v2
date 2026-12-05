@@ -3,8 +3,8 @@
 //! Saving closes the form once it produces an action.
 
 use super::provider_form::{
-    ADAPTER, ARGS, AUTH_HEADER, COMMAND, CREDENTIAL_ENV, CWD, ENDPOINT, ENV, HEADERS, NAME,
-    OPTIONS_JSON, PLUGIN_ID, PROVIDER, SECRET_ENV, TOOLS,
+    ADAPTER, API_KEY, ARGS, AUTH_HEADER, COMMAND, CREDENTIAL_ENV, CWD, ENDPOINT, ENV, HEADERS,
+    NAME, OPTIONS_JSON, PLUGIN_ID, PROVIDER, SECRET_ENV, TOOLS,
 };
 use super::*;
 
@@ -165,10 +165,14 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
             ..Default::default()
         })
         .into();
-    Ok(Action::PutConnection(w::ConnectionChange {
-        connection: Some(connection).into(),
-        ..Default::default()
-    }))
+    let secret = Some(drafts.unmask(API_KEY)).filter(|key| !key.is_empty());
+    Ok(Action::PutConnection(
+        w::ConnectionChange {
+            connection: Some(connection).into(),
+            ..Default::default()
+        },
+        secret,
+    ))
 }
 
 fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {

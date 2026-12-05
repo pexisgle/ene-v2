@@ -108,9 +108,13 @@ pub(super) fn apply_update(
                 }
             }
         }
-        Update::SetupFinished => this.onboarding.idle(),
+        Update::SetupFinished => {
+            if this.onboarding.finished() {
+                this.settings.close_setup(&this.companion);
+            }
+        }
         Update::SetupFailed(text) => {
-            this.onboarding.idle();
+            this.onboarding.finished();
             this.notice = text;
         }
     }
@@ -184,7 +188,7 @@ fn connection(
         return;
     }
     if was_connected {
-        window.onboarding.disconnected(gpui, cx);
+        window.onboarding.disconnected();
         window.settings.disconnect(gpui, cx);
     }
     window.settings.clear_editor_results();

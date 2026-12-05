@@ -133,17 +133,16 @@ pub(crate) enum Action {
     Settings,
     ClientPlugin(crate::plugins::Change),
     Workspace(PathBuf),
-    SetupProvider(w::Connection, Option<String>),
     SetupModel(w::Companion, w::ModelSelection),
     SetupVoice {
         companion: String,
         style: String,
         preset: w::ProviderPreset,
     },
-    PutConnection(w::ConnectionChange),
+    /// Saves a connection, then the key it was created with, if any.
+    PutConnection(w::ConnectionChange, Option<String>),
     DeleteConnection(w::DeleteRequest),
     Credential(w::CredentialChange),
-    /// Stores one secret on several connections in a single host round-trip.
     /// Creates or updates the active web search connection, then its key.
     SetupSearch {
         connection: w::Connection,

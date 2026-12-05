@@ -21,6 +21,8 @@ pub(super) const ENV: usize = 11;
 pub(super) const SECRET_ENV: usize = 12;
 pub(super) const AUTH_HEADER: usize = 13;
 pub(super) const HEADERS: usize = 14;
+/// The key a new connection is saved with; editing replaces it in its own form.
+pub(super) const API_KEY: usize = 15;
 
 const ENV_PLACEHOLDER: &str = "環境変数（KEY=VALUE を改行区切り）";
 const HEADERS_PLACEHOLDER: &str = "カスタムヘッダー（Name: Value を改行区切り）";
@@ -74,6 +76,7 @@ pub(super) fn specs(connection: &w::Connection) -> Vec<FieldSpec> {
             connection.auth_header.clone(),
         ),
         FieldSpec::multi(HEADERS_PLACEHOLDER, headers.join("\n"), 3),
+        FieldSpec::masked("API キー（ローカル接続時は空欄可）", String::new()),
     ]
 }
 
@@ -142,6 +145,11 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
+        .when(
+            settings.creating(Form::Provider)
+                && matches!(kind, w::ProviderKind::Model | w::ProviderKind::McpHttp),
+            |body| body.child(key_field(settings, &theme, cx)),
+        )
         .when(stdio, |body| body.children(fields(&[COMMAND, ARGS])))
         .when(is_mcp(Some(kind)), |body| {
             body.child(mcp_scope(settings, &theme, cx))
@@ -228,6 +236,44 @@ fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
         .into_any_element()
 }
 
+/// The preset the form's name and adapter still describe.
+fn selected_preset<'a>(settings: &'a Settings, cx: &App) -> Option<&'a w::ProviderPreset> {
+    let name = settings.fields.get(NAME)?.1.text(cx);
+    let current_adapter = adapter(settings, cx);
+    settings.presets.iter().find(|p| {
+        p.label == name && p.kind == settings.connection.kind && p.adapter == current_adapter
+    })
+}
+
+/// The new connection's key, with the service's sign-up page when it has one.
+fn key_field(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let Some((label, FieldInput::Line(input))) = settings.fields.get(API_KEY) else {
+        return div().into_any_element();
+    };
+    let signup = selected_preset(settings, cx)
+        .map(|p| p.signup_url.clone())
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+    let row = div()
+        .h_flex()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).mask_toggle()),
+        )
+        .when_some(signup, |row, url| {
+            row.child(crate::ui::widgets::pill_button(
+                "provider-signup",
+                "キーを取得",
+                ButtonStyle::new(Tone::Ghost),
+                theme,
+                move |_, cx| cx.open_url(&url),
+            ))
+        });
+    widgets::labeled_field(label, row, theme)
+}
+
 fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let choices = settings
         .presets
@@ -249,15 +295,7 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
             }
         })
         .collect();
-    let name = settings.fields[NAME].1.text(cx);
-    let current_adapter = adapter(settings, cx);
-    let selected = settings
-        .presets
-        .iter()
-        .find(|p| {
-            p.label == name && p.kind == settings.connection.kind && p.adapter == current_adapter
-        })
-        .map_or_else(String::new, |p| p.label.clone());
+    let selected = selected_preset(settings, cx).map_or_else(String::new, |p| p.label.clone());
     let select = widgets::deferred_value(cx, |window, label: &String, gpui, cx| {
         let settings = window.editor();
         let Some(preset) = settings.presets.iter().find(|p| p.label == *label).cloned() else {
@@ -276,6 +314,8 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
         settings.set_field_value(COMMAND, preset.command, gpui, cx);
         settings.set_field_value(ARGS, preset.args.join("\n"), gpui, cx);
         settings.set_field_value(CWD, preset.cwd, gpui, cx);
+        // A typed key belongs to the service it was typed for.
+        settings.set_field_value(API_KEY, String::new(), gpui, cx);
         settings.form_error = None;
         cx.notify();
     });

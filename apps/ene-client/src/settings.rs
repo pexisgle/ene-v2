@@ -23,6 +23,7 @@ mod remote;
 mod role_editor;
 mod roles;
 mod save;
+mod setup;
 mod voice;
 mod web_search_card;
 mod widgets;
@@ -30,12 +31,12 @@ mod widgets;
 pub(crate) use chapters::Chapter;
 pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;
-pub(crate) use fields::ProviderInputs;
+use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
 pub(in crate::settings) use roles::ROLES;
-pub(crate) use widgets::labeled_field;
+pub(crate) use setup::SetupStep;
 
 use crate::{
     network::Action,

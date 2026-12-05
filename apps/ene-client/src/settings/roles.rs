@@ -178,7 +178,7 @@ fn role_pill(
             if window.editor().editing(Form::Role, &target.id) && window.editor().role == role {
                 window.editor().close_form();
             } else {
-                role_editor::open(window, &target, role, gpui, cx);
+                role_editor::open(window.editor(), &target, role, gpui, cx);
             }
             cx.notify();
         },

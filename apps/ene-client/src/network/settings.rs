@@ -3,7 +3,6 @@
 //! The dispatcher in `actions` routes every settings action here; each one is
 //! one host round-trip plus the update it reports back.
 
-use super::actions::fetch_models;
 use super::*;
 
 /// Re-reads the settings the studio renders from the host.
@@ -57,44 +56,6 @@ async fn save_credential(
         })
         .await
         .map(drop)
-}
-
-/// Saves a provider connection with its optional secret, then reports the
-/// models that connection offers.
-pub(super) async fn setup_provider(
-    clients: &Clients,
-    updates: &mpsc::Sender<Update>,
-    connection: w::Connection,
-    secret: Option<String>,
-) -> Result<()> {
-    let saved = save_connection(clients, connection).await?;
-    if let Some(secret) = secret
-        && let Err(error) = save_credential(clients, &saved, secret).await
-    {
-        reload(clients, updates).await?;
-        return Err(error.into());
-    }
-    reload(clients, updates).await?;
-    if let Err(error) = fetch_models(
-        clients,
-        updates,
-        saved.id,
-        w::model_selection::Role::Dialogue,
-    )
-    .await
-        && error
-            .downcast_ref::<connectrpc::ConnectError>()
-            .is_some_and(|error| {
-                matches!(
-                    error.code,
-                    connectrpc::ErrorCode::Unauthenticated
-                        | connectrpc::ErrorCode::ResourceExhausted
-                )
-            })
-    {
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// Reports whether the host can reach the connection behind a model.

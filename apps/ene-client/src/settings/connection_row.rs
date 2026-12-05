@@ -177,10 +177,13 @@ fn toggle_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
         &Theme::strawberry_milk(),
         widgets::deferred(cx, move |window, _, cx| {
             window.apply_settings(
-                Action::PutConnection(w::ConnectionChange {
-                    connection: Some(toggled.clone()).into(),
-                    ..Default::default()
-                }),
+                Action::PutConnection(
+                    w::ConnectionChange {
+                        connection: Some(toggled.clone()).into(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
                 cx,
             );
         }),

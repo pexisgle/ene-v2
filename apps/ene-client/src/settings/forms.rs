@@ -256,7 +256,9 @@ pub(super) fn footer(settings: &Settings, form: Form, cx: &Context<Window>) -> A
             move |window, _, cx| {
                 if let Some(action) = save::save_form(window.editor(), form, cx) {
                     match action {
-                        Action::PutConnection(query) => window.save_connection_draft(query, cx),
+                        Action::PutConnection(query, secret) => {
+                            window.save_connection_draft(query, secret, cx);
+                        }
                         action => window.apply_settings(action, cx),
                     }
                 }

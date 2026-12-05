@@ -43,10 +43,7 @@ pub(super) async fn request(
 
 /// Runs one host round-trip off the connection loop and reports the outcome.
 async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action, config: &Path) {
-    let setup = matches!(
-        action,
-        Action::SetupProvider(..) | Action::SetupModel(..) | Action::SetupVoice { .. }
-    );
+    let setup = matches!(action, Action::SetupModel(..) | Action::SetupVoice { .. });
     let saving = Saving::of(&action);
     let Err(error) = Box::pin(call(&clients, &updates, action, config)).await else {
         if setup {
@@ -81,9 +78,7 @@ enum Saving {
 impl Saving {
     fn of(action: &Action) -> Self {
         match action {
-            Action::PutConnection(_) | Action::SetupProvider(..) | Action::SetupSearch { .. } => {
-                Self::Connection
-            }
+            Action::PutConnection(..) | Action::SetupSearch { .. } => Self::Connection,
             Action::PutCharacter(_) => Self::Character,
             Action::PutCompanion(_) => Self::Companion,
             Action::PutRule(_) => Self::Rule,

@@ -31,7 +31,7 @@ just run
 
 遠隔接続は、[接続保護の設計](docs/design/work.md#ホスト接続とアクセス保護境界)の認証済み HTTPS 経路を用意し、接続情報の `endpoint` にその `/rpc` URL を指定します。SQLite データベースを含む状態ディレクトリのバックアップは、ホストを停止してディレクトリごと取得します。
 
-拡張には MCP（stdio / Streamable HTTP）と [プラグイン SDK](crates/ene-plugin/) を使います。Windows でインストーラーを作るには `just installer-windows` を実行します。公開配布前に同梱 VRM の再配布条件を確認してください。
+拡張には MCP（stdio / Streamable HTTP）と [プラグイン](docs/design/plugins.md) を使います。Windows でインストーラーを作るには `just installer-windows` を実行します。公開配布前に同梱 VRM の再配布条件を確認してください。
 
 ### デスクトップの起動と初回設定
 
@@ -39,11 +39,11 @@ just run
 
 `ene-client` は、接続先が指定されていなければ同じディレクトリの
 `ene-host` を必要に応じて起動します。認証情報が必要なプロバイダーではホストの
-OS キーチェーンへキーを保存します。初回画面で接続とモデルを選ぶと、疎通確認後に
+OS キーチェーンへキーを保存します。初回画面には設定画面と同じ接続フォームとモデル割り当てが出ます。接続と API キーを保存してモデルを選ぶと、疎通確認後に
 対話・作業・安全判定の初期モデルを登録します。「設定」→「接続」→「プロバイダー」で接続先と API キーを管理し、「モデル割り当て」でコンパニオンの用途ごとにモデルを選べます。モデル一覧の取得と、割り当てた用途の疎通確認は別の操作です。
-標準の4用途は ene に同梱するプロバイダーパッケージから選びます。同梱版のソースと作者向けのサンプルは [プラグイン一覧](plugins/) にあります。設定のホストプラグイン一覧で各パッケージを単体更新できます。任意の URL と API キーを使う場合は「OpenAI 互換」を選びます。Anthropic・Gemini・VOICEVOX・Ollama・ローカル Raw STT も接続の URL を変更できます。[パッケージの作成と認証](docs/design/plugins.md#プロバイダーを追加する)
+標準の用途はホストの組み込みプロバイダーから選びます。作者向けのプラグインのサンプルは [plugins/](plugins/) にあります。任意の URL と API キーを使う場合は「OpenAI 互換」を選びます。Anthropic・Gemini・VOICEVOX・Ollama・ローカル Raw STT も接続の URL を変更できます。[パッケージの作成と認証](docs/design/plugins.md#プロバイダーを追加する)
 
-VOICEVOX は一覧のスタイル ID を読み上げ用途に割り当てます。Google Agent Platform のプロジェクトを指定する場合は接続の詳細設定に `{"project_id":"my-project","location":"global"}` を入力します。
+VOICEVOX は一覧のスタイル ID を読み上げ用途に割り当てます。
 ホストに接続できないときは、会話画面の「ホスト接続を開く」から接続状態と既定の接続先を確認できます。
 `--connection` で別のホストを選択でき、`--connect-only` でローカルの自動起動を止められます。
 `--config-dir` で端末設定とアバター配置の保存先を指定できます。
