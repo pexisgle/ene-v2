@@ -5,6 +5,7 @@
 //! implemented here so a switch can act without a round trip.
 
 mod approvals;
+mod bubble;
 mod chat;
 mod composer;
 mod confirmation;
@@ -100,6 +101,11 @@ pub(crate) struct Window {
     last_size: gpui::Size<gpui::Pixels>,
     #[cfg(any(windows, target_os = "linux"))]
     resize_anchor: Option<(i32, gpui::Size<gpui::Pixels>)>,
+    /// The speech bubble window that follows the avatar's head, if any.
+    bubble: Option<Entity<bubble::SpeechBubble>>,
+    /// The newest head position of the visible companion's avatar.
+    head: Option<[i32; 2]>,
+    /// Whether the head bubble's tail sits on its left side.
     tail_left: bool,
 }
 
@@ -217,6 +223,8 @@ impl Window {
             capture: None,
             voice: VoiceDiagnostics::default(),
             events,
+            bubble: None,
+            head: None,
             tail_left: false,
             last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
             #[cfg(any(windows, target_os = "linux"))]
@@ -248,15 +256,15 @@ impl Window {
                 cx.activate(true);
                 window.activate_window();
                 raise_pod(window);
-                self.anchor_avatar(*position, window, cx);
-                tracing::debug!(%monitor, "opened avatar menu");
+                // The dock stays where the user put it; only speech follows the avatar.
+                tracing::debug!(%monitor, ?position, "opened avatar menu");
             }
             Action::AvatarHead {
                 character,
                 position,
             } => {
                 if self.companion == *character {
-                    self.anchor_avatar(*position, window, cx);
+                    bubble::follow(self, *position, cx);
                 }
                 return;
             }
@@ -306,17 +314,9 @@ impl Window {
         }
     }
 
-    fn anchor_avatar(&mut self, position: [i32; 2], window: &GpuiWindow, cx: &mut Context<Self>) {
-        #[cfg(windows)]
-        if let Some(left) = ene_platform_os::window::PodWindow::for_window(window)
-            .and_then(|pod| pod.anchor_near(position))
-            && self.tail_left != left
-        {
-            self.tail_left = left;
-            cx.notify();
-        }
-        #[cfg(not(windows))]
-        let _unused = (position, window, cx);
+    /// Opens the head-following speech bubble beside `owner`'s pod.
+    pub(crate) fn open_speech_bubble(owner: &Entity<Self>, cx: &mut App) {
+        bubble::open(owner, cx);
     }
 
     pub(crate) fn center_avatar(&self) {

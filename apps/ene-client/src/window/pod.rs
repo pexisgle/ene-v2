@@ -1,5 +1,9 @@
-//! The floating speech bubble: its shell, berry badge, tail dot and the status
+//! The docked pod: its panel shell, berry badge, tail dot and the status
 //! strips that sit inside it, plus the root frame the pod window renders.
+//!
+//! Where the speech rides on the avatar in its own bubble window, the pod is a
+//! fixed dock: the composer and badge alone, with the panel above them only
+//! while it has something to show (history, approvals, setup, notices).
 
 use super::*;
 use crate::ui::widgets::{
@@ -32,7 +36,18 @@ pub(super) fn root_frame(window: &Window, cx: &Context<Window>) -> AnyElement {
         .on_action(cx.listener(|this, _: &StopOrCancel, _, cx| {
             voice::stop_or_cancel(this, cx);
         }))
-        .child(render_bubble_stage(window, cx))
+        .when(layout::panel_shown(window), |this| {
+            this.child(render_bubble_stage(window, cx))
+        })
+        .when(!layout::panel_shown(window), |this| {
+            let state = layout::pod_status(window).state();
+            this.child(
+                div()
+                    .h_flex()
+                    .pl(px(16.))
+                    .child(badge(window, state, &theme, false)),
+            )
+        })
         .children(chat::chips(window, &theme, cx))
         .child(composer::render_capsule_dock(window, onboarding, cx))
         .into_any_element()
@@ -45,6 +60,8 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
     let approvals = layout::approvals_pending(window);
     let fill = window.expanded || setup || approvals;
     let state = layout::pod_status(window).state();
+    // A docked panel is not speech, so it has no tail; the head bubble does.
+    let tail = !bubble::detached(window);
     let bubble = div()
         .w_full()
         .when(fill, |this| this.flex_1().min_h_0())
@@ -52,10 +69,8 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .border_2()
         .border_color(theme.border_float)
         .shadow(theme.float_shadow())
-        .rounded_tl(px(24.))
-        .rounded_tr(px(24.))
-        .rounded_bl(px(if window.tail_left { 8. } else { 24. }))
-        .rounded_br(px(if window.tail_left { 24. } else { 8. }))
+        .rounded(px(24.))
+        .when(tail, |this| this.rounded_br(px(8.)))
         .px(px(16.))
         .pt(px(12.))
         .pb(px(12.))
@@ -80,8 +95,8 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .v_flex()
         .gap(px(4.))
         .child(bubble)
-        .child(tail_dot(window.tail_left, &theme))
-        .child(badge(window, state, &theme))
+        .when(tail, |this| this.child(tail_dot(&theme)))
+        .child(badge(window, state, &theme, true))
         .into_any_element()
 }
 
@@ -176,13 +191,14 @@ fn drag_strip(show_history: bool, theme: &Theme) -> gpui::Div {
     })
 }
 
-/// The draggable berry badge overlapping the bubble's top-left corner.
-fn badge(window: &Window, state: layout::PodState, theme: &Theme) -> gpui::Div {
+/// The draggable berry badge: overlapping the panel's top-left corner, or on
+/// its own above the composer when the dock has no panel. Dragging it moves
+/// the dock, which then stays where it was put.
+fn badge(window: &Window, state: layout::PodState, theme: &Theme, floating: bool) -> gpui::Div {
     window_drag_area(
         div()
-            .absolute()
-            .top(px(0.))
-            .left(px(16.))
+            .when(floating, |badge| badge.absolute().top(px(0.)).left(px(16.)))
+            .cursor_grab()
             .px(px(12.))
             .py(px(4.))
             .rounded_full()
@@ -206,13 +222,12 @@ fn badge(window: &Window, state: layout::PodState, theme: &Theme) -> gpui::Div {
 }
 
 /// The `12px` tail dot below the bubble, with the rest of the row draggable.
-fn tail_dot(left: bool, theme: &Theme) -> gpui::Div {
+fn tail_dot(theme: &Theme) -> gpui::Div {
     div()
         .w_full()
         .flex()
         .flex_row()
-        .when(left, |row| row.flex_row_reverse().pl(px(12.)))
-        .when(!left, |row| row.pr(px(12.)))
+        .pr(px(12.))
         .items_center()
         .child(window_drag_area(div().flex_1().h(px(12.)), false))
         .child(

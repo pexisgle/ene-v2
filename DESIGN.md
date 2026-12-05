@@ -244,6 +244,8 @@ Use a picker for a single choice and a checklist for independent selections. Lon
 
 ### Floating Speech Pod
 - The speech bubble pairs the draggable `#cf2e68` name badge with asymmetric `24/24/8/24px` corners and a `12px` circular tail. The bottom composer pairs a borderless `Input` (`Draft`) with send, and the menu button sits immediately to its right.
+- **Docked controls, travelling speech.** On Windows the pod is a fixed dock: whatever you type into or click stays where you put it. Only the companion's speech follows the avatar's head, in a separate non-activating `SpeechBubble` window (`340px` wide, `20px` corners with a `6px` corner and `10px` tail dot facing the head). It shows while a reply is thought about, streamed or spoken, lingers `6..=20s` by length, and a click dismisses it for that reply. With no panel content the dock shrinks to the badge on its own row above the composer (`112px`); notices, unsent drafts, the work stop banner and the greeting reopen a tailless panel above it.
+- **Voice bar.** While the microphone listens on its own, the capsule drops its text field: a mint mic orb (press to mute), the live transcript (`「{interim}」` in mint ink, or `話しかけてください`), the stop orb while a reply runs, and an `Icon::Keyboard` orb that leaves voice mode and focuses the text field.
 
 ## Do's and Don'ts
 
@@ -279,9 +281,9 @@ Onboarding renders inside the pod bubble at `444x560`, not in `SettingsStudio`:
 - **Optional VOICEVOX step.** `VOICEVOXを起動して使う` registers the local `http://127.0.0.1:50021` connection and writes the picked speaker onto the character; `スキップ` drops voice from setup entirely, and the searchable speaker picker (`話者を検索…`) collapses to `話者を選ぶ`.
 
 ### Sizing and live state
-- The pod is frameless and transparent (`WindowKind::PopUp` on Windows, `Floating` elsewhere), anchored bottom-right at `right - w - 28`, `bottom - h - 64`, and grows upward from that corner. Mini mode is `444` wide with a `232..=400` dynamic height; **pending approvals force at least `440`**, the companion popover `420`, onboarding `560`. Expanded chat is `444x540`, the window minimum `360x188`. These figures supersede the fixed `444x218` mini height in Layout.
+- The pod is frameless and transparent (`WindowKind::PopUp` on Windows, `Floating` elsewhere), anchored bottom-right at `right - w - 28`, `bottom - h - 64`, and grows upward from that corner. Mini mode is `444` wide with a `232..=400` dynamic height; **pending approvals force at least `440`**, the companion popover `420`, onboarding `560`. Expanded chat is `444x540`, the window minimum `360x112` (the bare dock). These figures supersede the fixed `444x218` mini height in Layout.
 - The overlapping berry badge always states one of ten explicit Japanese states — `接続中`, `未接続`, `確認待ち`, `初期設定`, `作業中`, `発話中`, `送信中`, `返答を考え中`, `音声入力中`, `待機中` — paired with a status dot tinted `amber` (connecting), `danger` (pending or lost) or `mint` (idle and live).
-- Before the first text delta arrives the bubble reads `返答を考えています…`. An empty mini bubble offers `「こんにちは」を送る`. Live interim speech appears as a mint pill (`#ddf5ec` fill, `#16694f` ink, `Icon::Mic`, `「{interim}」`) and is never mistaken for a sent turn.
+- Before the first text delta arrives the bubble reads `返答を考えています…`. An empty mini bubble offers `「こんにちは」を送る`. Live interim speech appears in mint ink (`#16694f`, `「{interim}」`) inside the composer row, over the text field while hold-to-talk is held or in the voice bar, so it is never mistaken for a sent turn and never grows the pod.
 
 ### Approval answers
 - `今回だけ承認` is the only solid berry action on the card (`#cf2e68` fill, `#ffffff` label, `Icon::Check`).

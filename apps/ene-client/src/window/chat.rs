@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ui::{
-    icons::{Icon, icon},
+    icons::Icon,
     widgets::{ButtonStyle, pill_button, status_pill},
 };
 use std::io::Read as _;
@@ -154,21 +154,21 @@ fn mini_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyE
     div()
         .v_flex()
         .gap(px(8.))
-        .child(
-            div()
-                .id("pod-mini-speech")
-                .max_h(px(196.))
-                .overflow_y_scroll()
-                .text_sm()
-                .text_color(theme.ink)
-                .child(speech_row),
-        )
-        .when(
-            history_empty(window) && !is_thinking && can_send(window),
-            |this| this.child(greeting_cta(theme, cx)),
-        )
-        .when(!window.voice.interim_text.is_empty(), |this| {
-            this.child(live_stt_pill(&window.voice.interim_text, theme))
+        // The head bubble says this when it exists; the dock only adds what
+        // needs a click.
+        .when(!bubble::detached(window), |this| {
+            this.child(
+                div()
+                    .id("pod-mini-speech")
+                    .max_h(px(196.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .text_color(theme.ink)
+                    .child(speech_row),
+            )
+        })
+        .when(offers_greeting(window), |this| {
+            this.child(greeting_cta(theme, cx))
         })
         .when_some(work, |this, id| this.child(pod::stop_banner(id, theme, cx)))
         .into_any_element()
@@ -182,9 +182,6 @@ fn expanded_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::
         .flex_1()
         .min_h_0()
         .child(transcript(window, theme, cx))
-        .when(!window.voice.interim_text.is_empty(), |this| {
-            this.child(live_stt_pill(&window.voice.interim_text, theme))
-        })
         .when_some(work, |this, id| this.child(pod::stop_banner(id, theme, cx)))
         .into_any_element()
 }
@@ -322,25 +319,9 @@ fn thinking_row(theme: &Theme) -> gpui::AnyElement {
     )
 }
 
-fn live_stt_pill(text: &str, theme: &Theme) -> gpui::AnyElement {
-    div()
-        .rounded_full()
-        .bg(theme.mint_soft)
-        .px(px(10.))
-        .py(px(4.))
-        .h_flex()
-        .gap(px(6.))
-        .child(icon(Icon::Mic, 12., theme.mint_fg))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.mint_fg)
-                .truncate()
-                .child(format!("「{text}」")),
-        )
-        .into_any_element()
+/// Whether the empty conversation offers a one-press first line.
+pub(super) fn offers_greeting(window: &Window) -> bool {
+    history_empty(window) && !thinking(window) && can_send(window)
 }
 
 fn greeting_cta(theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {

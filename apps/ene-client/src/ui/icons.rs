@@ -12,6 +12,7 @@ gpui::assets::icon_assets!(
         Crosshair,
         Download,
         Gauge,
+        Keyboard,
         Lock,
         Maximize2,
         MessageCircle,

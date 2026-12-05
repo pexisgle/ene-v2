@@ -19,9 +19,9 @@ use windows::Win32::{
         Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromRect},
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SET_WINDOW_POS_FLAGS,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -112,19 +112,53 @@ impl PodWindow {
                 (style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize,
             )
         };
+        self.drop_dwm_chrome();
+    }
+
+    /// Turns the window into a passive speech bubble: frameless, kept out of
+    /// the taskbar and never activated by a click, so the docked composer
+    /// keeps the keyboard while the bubble appears and moves with the avatar.
+    pub fn make_bubble(self) {
+        // SAFETY: reads the extended style of a live window; the value is a
+        // plain integer and nothing is dereferenced.
+        let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) };
+        let bubble = (style & !(WS_EX_APPWINDOW.0 as isize))
+            | WS_EX_TOOLWINDOW.0 as isize
+            | WS_EX_NOACTIVATE.0 as isize;
+        if bubble != style {
+            // SAFETY: writes the adjusted bits back to the same live window.
+            let _styled = unsafe { SetWindowLongPtrW(self.0, GWL_EXSTYLE, bubble) };
+        }
+        self.drop_dwm_chrome();
+    }
+
+    /// Shows the window without activating it, or hides it.
+    pub fn set_shown(self, shown: bool) {
+        let command = if shown { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        // SAFETY: only the visibility of a live window changes. The result is
+        // the previous visibility, not an error.
+        let _was_visible = unsafe { ShowWindow(self.0, command) };
+        if shown {
+            self.keep_topmost();
+        }
+    }
+
+    fn drop_dwm_chrome(self) {
         self.set_attribute(DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED);
         self.set_attribute(DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
         self.set_attribute(DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
     }
 
-    /// Positions the bubble beside the avatar head within the monitor work area.
-    pub fn anchor_near(self, [x, y]: [i32; 2]) -> Option<bool> {
-        let rect = self.frame()?;
+    /// Sizes the bubble to `width` x `height` physical pixels and places it
+    /// beside the avatar head within the monitor work area. Returns whether
+    /// the head lies on the bubble's left half, where its tail then goes.
+    ///
+    /// The size is set here rather than left to the window's own bounds: a
+    /// window created hidden opens at the platform default size.
+    pub fn anchor_near(self, [x, y]: [i32; 2], [width, height]: [i32; 2]) -> Option<bool> {
         // SAFETY: the desktop point is passed by value.
         let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
         let area = monitor_info(monitor)?.rcWork;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
         let left = if x + 16 + width <= area.right {
             x + 16
         } else {
@@ -132,7 +166,19 @@ impl PodWindow {
         };
         let left = left.clamp(area.left, (area.right - width).max(area.left));
         let top = (y - height + 48).clamp(area.top, (area.bottom - height).max(area.top));
-        self.place(left, top, SWP_NOSIZE | SWP_NOACTIVATE).ok()?;
+        // SAFETY: `self.0` is a live window; only its frame and z-order change.
+        unsafe {
+            SetWindowPos(
+                self.0,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            )
+        }
+        .ok()?;
         Some(x <= left + width / 2)
     }
 }

@@ -16,6 +16,12 @@ pub(super) const POPOVER_HEIGHT: f32 = 420.;
 pub(super) const EXPANDED_HEIGHT: f32 = 540.;
 /// First-run setup, which is the tallest the bubble gets.
 pub(super) const ONBOARDING_HEIGHT: f32 = 560.;
+/// The bare dock: padding, the badge row and the composer capsule.
+pub(crate) const DOCK_HEIGHT: f32 = 112.;
+/// The panel shell around a docked strip: badge overlap, padding, drag strip.
+const DOCK_PANEL_CHROME: f32 = 70.;
+/// One strip inside the docked panel: a notice, a banner or the greeting.
+const DOCK_PANEL_ROW: f32 = 40.;
 
 /// The one state the badge is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +174,34 @@ pub(super) fn companion_name(window: &Window) -> String {
         .map_or_else(|| "ene".to_owned(), |item| item.name.clone())
 }
 
+/// How many strips the docked mini panel holds, which is zero when the dock
+/// can be just the badge and the composer.
+fn dock_rows(window: &Window) -> usize {
+    [
+        !window.notice.is_empty(),
+        window.draft.as_ref().is_some_and(|draft| !draft.sending),
+        running_work(window).is_some(),
+        chat::offers_greeting(window),
+    ]
+    .into_iter()
+    .filter(|row| *row)
+    .count()
+}
+
+/// Whether the pod shows its panel above the composer.
+///
+/// Without a head bubble the panel is where the companion speaks, so it is
+/// always there. With one, the docked pod shrinks to the badge and composer
+/// unless something needs reading or a click.
+pub(super) fn panel_shown(window: &Window) -> bool {
+    !bubble::detached(window)
+        || !window.connected
+        || window.expanded
+        || approvals_pending(window)
+        || onboarding_companion(window).is_some()
+        || dock_rows(window) > 0
+}
+
 /// The size the pod asks the window for, before clamping.
 ///
 /// Mini mode grows with its speech text, but approvals, the switcher
@@ -179,7 +213,16 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
     if window.expanded {
         return gpui::size(px(POD_WIDTH), px(EXPANDED_HEIGHT));
     }
-    let mut height = mini_height(window);
+    let mut height = if bubble::detached(window) {
+        let rows = dock_rows(window);
+        if rows == 0 {
+            DOCK_HEIGHT
+        } else {
+            DOCK_HEIGHT + DOCK_PANEL_CHROME + rows as f32 * DOCK_PANEL_ROW
+        }
+    } else {
+        mini_height(window)
+    };
     if !window.connected {
         height = height.max(280.);
     }
@@ -204,9 +247,6 @@ fn mini_height(window: &Window) -> f32 {
         .sum::<usize>()
         .clamp(2, 7);
     let mut height = MINI_MIN_HEIGHT + (lines.saturating_sub(2) as f32) * 20.;
-    if !window.voice.interim_text.is_empty() {
-        height += 30.;
-    }
     if !window.notice.is_empty() {
         height += 34.;
     }

@@ -1,6 +1,6 @@
 //! Opening the frameless transparent `CompanionPod` window and its tray wiring.
 
-use crate::window::layout::{MINI_MIN_HEIGHT, POD_WIDTH};
+use crate::window::layout::{DOCK_HEIGHT, MINI_MIN_HEIGHT, POD_WIDTH};
 use crate::{ui, window};
 use ene_platform_os::tray;
 use gpui::{
@@ -9,8 +9,9 @@ use gpui::{
 };
 use tokio::sync::mpsc;
 
-/// The smallest frame the pod will accept, set on the window itself.
-const POD_MIN: (f32, f32) = (360., 188.);
+/// The smallest frame the pod will accept, set on the window itself: the bare
+/// dock when the speech rides on the avatar in its own bubble.
+const POD_MIN: (f32, f32) = (360., DOCK_HEIGHT);
 
 /// Bottom-right placement on the primary display for the pod's opening size;
 /// the window then resizes itself as the bubble grows.
@@ -82,6 +83,7 @@ pub(crate) fn open(init: DesktopInit) {
                 cx.quit();
                 return;
             };
+            window::Window::open_speech_bubble(&content, cx);
             if open_settings {
                 content.update(cx, window::Window::open_settings);
             }
