@@ -301,6 +301,8 @@ pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
         ProviderError::ProviderResponse(response) => response.status,
         _ => None,
     };
+    // Only the status reaches the log: the reply body can echo the request.
+    tracing::warn!(status = ?status, "provider request failed");
     crate::error::status_error(status).into()
 }
 

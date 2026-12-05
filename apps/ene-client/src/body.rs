@@ -30,7 +30,10 @@ fn capability(name: &str, description: &str, schema: &Value) -> w::Capability {
 fn look_at_capability() -> w::Capability {
     capability(
         "body.look_at",
-        "Direct the avatar's eye gaze using yaw/pitch degrees, or reset to neutral.",
+        "Direct the avatar's eye gaze: pass both yaw_deg and pitch_deg, or reset: true \
+         to return to neutral.",
+        // Providers reject combinators at the top of a tool schema, so the
+        // "both angles or a reset" rule is checked when the command is built.
         &json!({
             "type": "object",
             "properties": {
@@ -47,10 +50,6 @@ fn look_at_capability() -> w::Capability {
                     "description": "When true, clears any gaze override back to animation/neutral.",
                 },
             },
-            "anyOf": [
-                {"required": ["yaw_deg", "pitch_deg"]},
-                {"required": ["reset"], "properties": {"reset": {"const": true}}},
-            ],
             "additionalProperties": false,
         }),
     )
@@ -263,6 +262,9 @@ mod tests {
                 serde_json::from_str(&capability.schema_json).context("schema JSON")?;
             assert_eq!(schema["type"], "object", "{}", capability.name);
             assert_eq!(schema["additionalProperties"], false, "{}", capability.name);
+            for combinator in ["anyOf", "oneOf", "allOf", "enum", "const", "not"] {
+                assert!(schema.get(combinator).is_none(), "{}", capability.name);
+            }
             jsonschema::validator_for(&schema).expect("valid schema");
         }
         Ok(())

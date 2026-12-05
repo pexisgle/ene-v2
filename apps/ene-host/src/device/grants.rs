@@ -29,13 +29,27 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
             || capability.presets.iter().any(|name| name.len() > 128)
             || !names.insert(&capability.name)
             || capability.schema_json.len() > 8000
-            || !serde_json::from_str::<serde_json::Value>(&capability.schema_json)?.is_object()
+            || !tool_schema(&serde_json::from_str(&capability.schema_json)?)
             || alias.is_some_and(|name| !aliases.insert(name))
         {
             return Err(invalid("invalid capability declaration"));
         }
     }
     Ok(())
+}
+
+/// Whether `schema` can be a model tool's parameters as is. Providers such as
+/// OpenAI reject a whole request whose tool schema is not a plain object at
+/// the top, so a capability that breaks this would silence every reply.
+fn tool_schema(schema: &serde_json::Value) -> bool {
+    schema.as_object().is_some_and(|object| {
+        object
+            .get("type")
+            .is_none_or(|kind| kind.as_str() == Some("object"))
+            && ["anyOf", "oneOf", "allOf", "enum", "const", "not"]
+                .iter()
+                .all(|key| !object.contains_key(*key))
+    })
 }
 
 pub(super) fn apply(
@@ -176,4 +190,23 @@ fn body_capabilities_with_the_same_tool_name_are_rejected() {
         ..motion.clone()
     };
     assert!(validate(&[motion, shadow]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn capability_schemas_must_be_plain_objects_at_the_top() {
+    let with = |schema: serde_json::Value| w::Capability {
+        name: "body.look_at".into(),
+        schema_json: schema.to_string(),
+        ..Default::default()
+    };
+    assert!(validate(&[with(serde_json::json!({"type": "object"}))]).is_ok());
+    for schema in [
+        serde_json::json!({"type": "object", "anyOf": [{"required": ["reset"]}]}),
+        serde_json::json!({"type": "object", "oneOf": []}),
+        serde_json::json!({"type": "string"}),
+        serde_json::json!([]),
+    ] {
+        assert!(validate(&[with(schema)]).is_err());
+    }
 }

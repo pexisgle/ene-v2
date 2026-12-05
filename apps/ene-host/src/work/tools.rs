@@ -53,20 +53,34 @@ pub(super) async fn add_device_tools(
         }
     }
     if !capabilities.is_empty() {
-        let choices = capabilities
-            .into_iter()
-            .map(|cap| {
-                Ok(json!({
-                    "type":"object","description":cap.description,"properties":{"name":{"const":cap.name},
-                    "arguments": serde_json::from_str::<Value>(&cap.schema_json)?},
-                    "required":["name","arguments"],"additionalProperties":false
-                }))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Providers reject combinators at the top of a tool schema, so the
+        // capability is picked by name and only `arguments` offers each
+        // capability's own schema. The host still checks the arguments
+        // against the chosen capability before anything runs.
+        let mut description =
+            String::from("Request a host-granted capability on the active device. Capabilities:");
+        let mut names = Vec::with_capacity(capabilities.len());
+        let mut arguments = Vec::with_capacity(capabilities.len());
+        for cap in capabilities {
+            description.push_str(&format!("\n- {}: {}", cap.name, cap.description));
+            arguments.push(serde_json::from_str::<Value>(&cap.schema_json)?);
+            names.push(cap.name);
+        }
         definitions.push(ToolDefinition::new(
             ToolName::new("device")?,
-            "Request a host-granted capability on the active device.",
-            json!({"type":"object","oneOf":choices}),
+            description,
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "enum": names},
+                    "arguments": {
+                        "anyOf": arguments,
+                        "description": "Arguments for the named capability.",
+                    },
+                },
+                "required": ["name", "arguments"],
+                "additionalProperties": false,
+            }),
         ));
     }
     Ok(())
