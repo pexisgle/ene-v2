@@ -643,6 +643,8 @@ message LocalHardware {
   // The newest CUDA major version the NVIDIA driver supports; zero without one.
   uint32 cuda = 8;
   uint64 disk_free_mb = 9;
+  // The same version with its minor part, such as `12.8`; empty without one.
+  string cuda_version = 10;
 }
 message LocalEngine {
   // `llama.cpp` or `whisper.cpp`.
@@ -676,6 +678,8 @@ message LocalChoice {
   string model_id = 2;
   // Offloaded to the GPU.
   bool gpu = 3;
+  // Stays loaded while its feature is on; otherwise loaded when used.
+  bool resident = 4;
 }
 message LocalRecommendation {
   string backend = 1;
@@ -692,6 +696,29 @@ message LocalJob {
   // Why the last job failed; empty when it did not.
   string error = 6;
 }
+// Memory, in MiB, the local models may hold under the resource level.
+message LocalBudget {
+  uint64 resident_memory_mb = 1;
+  uint64 resident_gpu_mb = 2;
+  uint64 on_demand_memory_mb = 3;
+  uint64 on_demand_gpu_mb = 4;
+  // How long an on-demand model stays loaded after its last use.
+  uint32 idle_seconds = 5;
+}
+// A running local server.
+message LocalServer {
+  string model_id = 1;
+  // Resident memory the process holds now, in MiB.
+  uint64 memory_mb = 2;
+  bool gpu = 3;
+  bool resident = 4;
+  // Loaded and answering.
+  bool ready = 5;
+}
+message LocalResourceLevel {
+  // `light`, `standard` or `generous`.
+  string level = 1;
+}
 message LocalRuntime {
   LocalHardware hardware = 1;
   repeated LocalEngine engines = 2;
@@ -701,6 +728,10 @@ message LocalRuntime {
   LocalJob job = 5;
   // The managed connection, once a setup created it.
   string connection_id = 6;
+  // `light`, `standard` or `generous`.
+  string resource_level = 7;
+  LocalBudget budget = 8;
+  repeated LocalServer servers = 9;
 }
 message LocalSetupRequest {
   // The roles to run locally. Dialogue stands for dialogue, work and
@@ -712,6 +743,8 @@ message LocalSetupRequest {
   string backend = 3;
   // The companion whose roles the installed models are assigned to; none when empty.
   string companion_id = 4;
+  // Changes the resource level first when set.
+  string resource_level = 5;
 }
 
 service HostService {
@@ -788,4 +821,6 @@ service LocalRuntimeService {
   rpc Update(Empty) returns (LocalJob);
   rpc RemoveModel(Id) returns (LocalRuntime);
   rpc Cancel(Empty) returns (Empty);
+  // Changes how much of the machine the local models may use.
+  rpc SetResourceLevel(LocalResourceLevel) returns (LocalRuntime);
 }

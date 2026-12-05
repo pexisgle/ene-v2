@@ -185,6 +185,8 @@ pub(crate) enum LocalAction {
     Update,
     Remove(String),
     Cancel,
+    /// Changes how much of the machine the local models may use.
+    SetLevel(String),
 }
 
 pub(crate) enum Update {

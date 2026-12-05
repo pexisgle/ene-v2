@@ -1,9 +1,15 @@
 //! Where engines and models come from: GitHub releases for the servers,
 //! Hugging Face for the weights. Each answer carries the SHA-256 the download
 //! must match.
+//!
+//! llama.cpp's official `vX.Y.Z` releases carry no binaries, only a
+//! `nightly-tag.txt` naming the `bNNNN` build they correspond to; the builds
+//! carry the binaries. whisper.cpp's official releases carry none either, so
+//! its newest release that has a matching build is used.
 use super::{
     catalog::{Engine, File},
-    hardware::Backend,
+    download,
+    hardware::{Backend, parse_version},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
@@ -41,18 +47,15 @@ struct GithubAsset {
 }
 
 const USER_AGENT: &str = "ene-host";
+const NIGHTLY_TAG: &str = "nightly-tag.txt";
 
-/// The newest release of `engine`, or the one tagged `tag`, with the assets
-/// this machine runs.
-pub(crate) async fn release(
+async fn github<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     engine: Engine,
-    tag: Option<&str>,
-    target: &Target,
-) -> Result<Release> {
-    let path = tag.map_or_else(|| "latest".to_owned(), |tag| format!("tags/{tag}"));
+    path: &str,
+) -> Result<T> {
     let url = format!(
-        "https://api.github.com/repos/{}/releases/{path}",
+        "https://api.github.com/repos/{}/releases{path}",
         engine.repository()
     );
     let response = http
@@ -65,8 +68,72 @@ pub(crate) async fn release(
         .map_err(reqwest::Error::without_url)?
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;
-    let body = crate::model::bounded_body(response, 4 * 1024 * 1024).await?;
-    let release: GithubRelease = serde_json::from_slice(&body).context("release listing")?;
+    let body = crate::model::bounded_body(response, 8 * 1024 * 1024).await?;
+    serde_json::from_slice(&body).context("release listing")
+}
+
+/// The release of `engine` tagged `tag`, or the newest one with a build for
+/// `target`.
+pub(crate) async fn release(
+    http: &reqwest::Client,
+    engine: Engine,
+    tag: Option<&str>,
+    target: &Target,
+) -> Result<Release> {
+    if let Some(tag) = tag {
+        let release = github(http, engine, &format!("/tags/{tag}")).await?;
+        return assemble(engine, &release, target);
+    }
+    let latest: GithubRelease = github(http, engine, "/latest").await?;
+    if let Ok(release) = assemble(engine, &latest, target) {
+        return Ok(release);
+    }
+    if let Some(asset) = latest.assets.iter().find(|asset| asset.name == NIGHTLY_TAG) {
+        let body = download::small(http, &artifact(asset)?, 256).await?;
+        let build = nightly_tag(&body).context("release names no build")?;
+        let release = github(http, engine, &format!("/tags/{build}")).await?;
+        return assemble(engine, &release, target);
+    }
+    let recent: Vec<GithubRelease> = github(http, engine, "?per_page=30").await?;
+    recent
+        .iter()
+        .find_map(|release| assemble(engine, release, target).ok())
+        .context("no prebuilt server for this platform and backend")
+}
+
+/// The build a `nightly-tag.txt` names.
+pub(crate) fn nightly_tag(body: &[u8]) -> Option<String> {
+    let tag = std::str::from_utf8(body).ok()?.trim();
+    (!tag.is_empty()
+        && tag.len() <= 40
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')))
+    .then(|| tag.to_owned())
+}
+
+fn artifact(asset: &GithubAsset) -> Result<Artifact> {
+    let sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| is_sha256(digest))
+        .context("release asset publishes no SHA-256 digest")?;
+    ensure!(
+        asset
+            .browser_download_url
+            .starts_with("https://github.com/"),
+        "release asset is not hosted on GitHub"
+    );
+    Ok(Artifact {
+        name: asset.name.clone(),
+        url: asset.browser_download_url.clone(),
+        sha256: sha256.to_ascii_lowercase(),
+        size: asset.size,
+    })
+}
+
+fn assemble(engine: Engine, release: &GithubRelease, target: &Target) -> Result<Release> {
     let names: Vec<&str> = release
         .assets
         .iter()
@@ -81,34 +148,17 @@ pub(crate) async fn release(
             .iter()
             .find(|asset| asset.name == name)
             .context("selected asset vanished")?;
-        let sha256 = asset
-            .digest
-            .as_deref()
-            .and_then(|digest| digest.strip_prefix("sha256:"))
-            .filter(|digest| is_sha256(digest))
-            .context("release asset publishes no SHA-256 digest")?;
-        ensure!(
-            asset
-                .browser_download_url
-                .starts_with("https://github.com/"),
-            "release asset is not hosted on GitHub"
-        );
-        assets.push(Artifact {
-            name: asset.name.clone(),
-            url: asset.browser_download_url.clone(),
-            sha256: sha256.to_ascii_lowercase(),
-            size: asset.size,
-        });
+        assets.push(artifact(asset)?);
     }
     Ok(Release {
-        tag: release.tag_name,
+        tag: release.tag_name.clone(),
         assets,
     })
 }
 
-/// Resolves a pinned Hugging Face file to its URL, digest and size. The digest
-/// written in the catalog wins; otherwise the LFS digest Hugging Face reports
-/// for that revision is used.
+/// Resolves a pinned Hugging Face file to its URL, digest and size. The
+/// digest Hugging Face reports for the pinned commit must agree with the one
+/// in the catalog when it reports one.
 pub(crate) async fn model_file(http: &reqwest::Client, file: &File) -> Result<Artifact> {
     let url = format!(
         "https://huggingface.co/{}/resolve/{}/{}",
@@ -128,35 +178,23 @@ pub(crate) async fn model_file(http: &reqwest::Client, file: &File) -> Result<Ar
             "model file not found at its source"
         ));
     }
-    let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.trim_matches('"').to_owned())
-    };
-    let reported = header("x-linked-etag").filter(|etag| is_sha256(etag));
-    let size = header("x-linked-size")
-        .or_else(|| header("content-length"))
-        .and_then(|size| size.parse().ok())
-        .unwrap_or(0);
-    let sha256 = match (file.sha256, reported) {
-        (Some(pinned), Some(reported)) => {
-            ensure!(
-                pinned.eq_ignore_ascii_case(&reported),
-                "model file changed at its source"
-            );
-            pinned.to_ascii_lowercase()
-        }
-        (Some(pinned), None) => pinned.to_ascii_lowercase(),
-        (None, Some(reported)) => reported.to_ascii_lowercase(),
-        (None, None) => bail!("model source publishes no SHA-256 digest"),
-    };
+    let reported = response
+        .headers()
+        .get("x-linked-etag")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim_matches('"').to_owned())
+        .filter(|etag| is_sha256(etag));
+    if let Some(reported) = reported {
+        ensure!(
+            file.sha256.eq_ignore_ascii_case(&reported),
+            "model file changed at its source"
+        );
+    }
     Ok(Artifact {
         name: file.name().to_owned(),
         url,
-        sha256,
-        size,
+        sha256: file.sha256.to_ascii_lowercase(),
+        size: file.size,
     })
 }
 
@@ -170,86 +208,94 @@ pub(crate) struct Target {
     pub os: String,
     pub arch: String,
     pub backend: Backend,
-    /// The newest CUDA major version the driver runs.
-    pub cuda: Option<u32>,
+    /// The newest CUDA version the driver runs.
+    pub cuda: Option<(u32, u32)>,
 }
 
 /// The release assets that make up `engine`'s server for `target`: the archive
-/// and, for llama.cpp's CUDA build on Windows, the CUDA runtime beside it.
+/// and, for a CUDA build, the CUDA runtime published beside it.
 pub(crate) fn select(engine: Engine, target: &Target, names: &[&str]) -> Option<Vec<String>> {
-    let archive = |name: &str| name.ends_with(".zip") || name.ends_with(".tar.gz");
     let arch = match target.arch.as_str() {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         _ => return None,
     };
+    let one = |pattern: &dyn Fn(&str) -> bool| {
+        names
+            .iter()
+            .find(|name| pattern(name))
+            .map(|name| vec![(*name).to_owned()])
+    };
+    let os = target.os.as_str();
     match engine {
         Engine::Llama => {
-            let platform = match (target.os.as_str(), target.backend) {
-                ("windows", Backend::Cpu) => format!("-bin-win-cpu-{arch}."),
-                ("windows", Backend::Vulkan) => format!("-bin-win-vulkan-{arch}."),
-                ("windows", Backend::Cuda) => return cuda_assets(target, arch, names),
-                ("linux", Backend::Cpu) => format!("-bin-ubuntu-{arch}."),
-                ("linux", Backend::Vulkan) => format!("-bin-ubuntu-vulkan-{arch}."),
-                ("macos", Backend::Metal | Backend::Cpu) => format!("-bin-macos-{arch}."),
+            let platform = match (os, target.backend) {
+                ("windows", Backend::Cpu) => format!("-bin-win-cpu-{arch}.zip"),
+                ("windows", Backend::Vulkan) => format!("-bin-win-vulkan-{arch}.zip"),
+                ("windows", Backend::Cuda) => return cuda_assets(target, "win", arch, names),
+                ("linux", Backend::Cpu) => format!("-bin-ubuntu-{arch}.tar.gz"),
+                ("linux", Backend::Vulkan) => format!("-bin-ubuntu-vulkan-{arch}.tar.gz"),
+                ("linux", Backend::Cuda) => return cuda_assets(target, "ubuntu", arch, names),
+                ("macos", Backend::Metal | Backend::Cpu) => format!("-bin-macos-{arch}.tar.gz"),
                 _ => return None,
             };
-            names
-                .iter()
-                .filter(|name| archive(name))
-                .find(|name| name.starts_with("llama-") && name.contains(&platform))
-                .map(|name| vec![(*name).to_owned()])
+            one(&|name| name.starts_with("llama-") && name.ends_with(&platform))
         }
-        Engine::Whisper => {
-            if target.os != "windows" || arch != "x64" {
-                return None;
+        Engine::Whisper => match (os, target.backend, arch) {
+            ("windows", Backend::Cuda, "x64") => {
+                let (name, _) = newest_cuda(target, names, |name| {
+                    name.strip_prefix("whisper-bin-win-cuda-")?
+                        .strip_suffix("-x64.zip")
+                })?;
+                Some(vec![name.to_owned()])
             }
-            let cublas = target.backend == Backend::Cuda;
-            names
-                .iter()
-                .filter(|name| archive(name))
-                .filter(|name| name.ends_with("-bin-x64.zip"))
-                .find(|name| {
-                    if cublas {
-                        name.starts_with("whisper-cublas-12")
-                    } else {
-                        **name == "whisper-bin-x64.zip"
-                    }
-                })
-                .map(|name| vec![(*name).to_owned()])
-        }
+            ("windows", Backend::Cpu, "x64") => one(&|name| name == "whisper-bin-x64.zip"),
+            ("windows", Backend::Cpu, _) => {
+                one(&|name| name == format!("whisper-bin-win-cpu-{arch}.zip"))
+            }
+            ("linux", Backend::Cpu, _) => {
+                one(&|name| name == format!("whisper-bin-ubuntu-{arch}.tar.gz"))
+            }
+            _ => None,
+        },
     }
 }
 
-/// The CUDA build whose CUDA major the driver runs, newest first, and its
-/// matching runtime archive.
-fn cuda_assets(target: &Target, arch: &str, names: &[&str]) -> Option<Vec<String>> {
+/// The asset among `names` whose CUDA version `version_of` reads is the
+/// newest the driver runs.
+fn newest_cuda<'a>(
+    target: &Target,
+    names: &[&'a str],
+    version_of: impl Fn(&'a str) -> Option<&'a str>,
+) -> Option<(&'a str, &'a str)> {
     let supported = target.cuda?;
-    let mut builds: Vec<(Vec<u32>, &str)> = names
+    names
         .iter()
-        .filter(|name| name.starts_with("llama-") && name.ends_with(".zip"))
         .filter_map(|name| {
-            let (_, rest) = name.split_once("-bin-win-cuda-")?;
-            let version = rest.strip_suffix(&format!("-{arch}.zip"))?;
-            let parts: Vec<u32> = version
-                .split('.')
-                .map(str::parse)
-                .collect::<Result<_, _>>()
-                .ok()?;
-            (parts.first()? <= &supported).then_some((parts, *name))
+            let version = version_of(name)?;
+            let parsed = parse_version(version)?;
+            (parsed <= supported).then_some((parsed, *name, version))
         })
-        .collect();
-    builds.sort();
-    let (version, build) = builds.pop()?;
-    let version = version
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-    let runtime = format!("cudart-llama-bin-win-cuda-{version}-{arch}.zip");
+        .max_by_key(|(parsed, _, _)| *parsed)
+        .map(|(_, name, version)| (name, version))
+}
+
+/// llama.cpp's CUDA build for `os` and its CUDA runtime archive.
+fn cuda_assets(target: &Target, os: &str, arch: &str, names: &[&str]) -> Option<Vec<String>> {
+    let marker = format!("-bin-{os}-cuda-");
+    let (build, version) = newest_cuda(target, names, |name| {
+        let rest = name.strip_prefix("llama-")?;
+        let (_, rest) = rest.split_once(&marker)?;
+        rest.strip_suffix(&format!("-{arch}.zip"))
+            .or_else(|| rest.strip_suffix(&format!("-{arch}.tar.gz")))
+    })?;
+    let runtime = format!("{marker}{version}-{arch}.");
     let mut assets = vec![build.to_owned()];
-    if names.contains(&runtime.as_str()) {
-        assets.push(runtime);
+    if let Some(runtime) = names
+        .iter()
+        .find(|name| name.starts_with("cudart-") && name.contains(&runtime))
+    {
+        assets.push((*runtime).to_owned());
     }
     Some(assets)
 }
@@ -258,20 +304,65 @@ fn cuda_assets(target: &Target, arch: &str, names: &[&str]) -> Option<Vec<String
 mod tests {
     use super::*;
 
+    /// The binary assets of llama.cpp b13019 (2026-12-05).
     const LLAMA: &[&str] = &[
+        "cudart-llama-b13019-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "cudart-llama-b13019-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+        "cudart-llama-b13019-bin-ubuntu-cuda-13.5-x64.tar.gz",
         "cudart-llama-bin-win-cuda-12.4-x64.zip",
-        "cudart-llama-bin-win-cuda-13.1-x64.zip",
-        "llama-b7400-bin-macos-arm64.tar.gz",
-        "llama-b7400-bin-ubuntu-vulkan-x64.tar.gz",
-        "llama-b7400-bin-ubuntu-x64.tar.gz",
-        "llama-b7400-bin-win-cpu-x64.zip",
-        "llama-b7400-bin-win-cuda-12.4-x64.zip",
-        "llama-b7400-bin-win-cuda-13.1-x64.zip",
-        "llama-b7400-bin-win-vulkan-x64.zip",
-        "llama-b7400-xcframework.zip",
+        "cudart-llama-bin-win-cuda-13.5-arm64.zip",
+        "cudart-llama-bin-win-cuda-13.5-x64.zip",
+        "llama-b13019-bin-android-arm64-snapdragon.tar.gz",
+        "llama-b13019-bin-android-arm64.tar.gz",
+        "llama-b13019-bin-linux-arm64-snapdragon.tar.gz",
+        "llama-b13019-bin-macos-arm64.tar.gz",
+        "llama-b13019-bin-macos-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-26.04-s390x.tar.gz",
+        "llama-b13019-bin-ubuntu-arm64.tar.gz",
+        "llama-b13019-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+        "llama-b13019-bin-ubuntu-cuda-13.5-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-openvino-2026.5-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-rocm-10.0-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-s390x.tar.gz",
+        "llama-b13019-bin-ubuntu-sycl-fp16-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-sycl-fp32-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-vulkan-arm64.tar.gz",
+        "llama-b13019-bin-ubuntu-vulkan-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-x64.tar.gz",
+        "llama-b13019-bin-ubuntu-zdnn-s390x.tar.gz",
+        "llama-b13019-bin-win-cpu-arm64.zip",
+        "llama-b13019-bin-win-cpu-x64.zip",
+        "llama-b13019-bin-win-cuda-12.4-x64.zip",
+        "llama-b13019-bin-win-cuda-13.5-arm64.zip",
+        "llama-b13019-bin-win-cuda-13.5-x64.zip",
+        "llama-b13019-bin-win-opencl-adreno-arm64.zip",
+        "llama-b13019-bin-win-openvino-2026.5-x64.zip",
+        "llama-b13019-bin-win-rocm-10.0-x64.zip",
+        "llama-b13019-bin-win-sycl-x64.zip",
+        "llama-b13019-bin-win-vulkan-arm64.zip",
+        "llama-b13019-bin-win-vulkan-x64.zip",
+        "llama-b13019-ui.tar.gz",
+        "llama-b13019-xcframework.zip",
     ];
 
-    fn target(os: &str, arch: &str, backend: Backend, cuda: Option<u32>) -> Target {
+    /// The binary assets of whisper.cpp b5907 (2026-11-20).
+    const WHISPER: &[&str] = &[
+        "whisper-b5907-xcframework.zip",
+        "whisper-bin-ubuntu-arm64.tar.gz",
+        "whisper-bin-ubuntu-x64.tar.gz",
+        "whisper-bin-win-cpu-arm64.zip",
+        "whisper-bin-win-cuda-11.8.0-x64.zip",
+        "whisper-bin-win-cuda-12.4.0-x64.zip",
+        "whisper-bin-win-cuda-13.5-arm64.zip",
+        "whisper-bin-win-opencl-adreno-arm64.zip",
+        "whisper-bin-Win32.zip",
+        "whisper-bin-x64.zip",
+        "whisper-blas-bin-Win32.zip",
+        "whisper-blas-bin-x64.zip",
+    ];
+
+    fn target(os: &str, arch: &str, backend: Backend, cuda: Option<(u32, u32)>) -> Target {
         Target {
             os: os.into(),
             arch: arch.into(),
@@ -280,73 +371,123 @@ mod tests {
         }
     }
 
+    fn names(assets: Option<Vec<String>>) -> Vec<String> {
+        assets.unwrap_or_default()
+    }
+
     #[test]
-    fn each_platform_finds_its_build() {
-        let pick = |target: Target| select(Engine::Llama, &target, LLAMA);
+    fn each_platform_finds_its_llama_build() {
+        let pick = |os, arch, backend| {
+            names(select(
+                Engine::Llama,
+                &target(os, arch, backend, None),
+                LLAMA,
+            ))
+        };
         assert_eq!(
-            pick(target("linux", "x86_64", Backend::Vulkan, None)),
-            Some(vec!["llama-b7400-bin-ubuntu-vulkan-x64.tar.gz".into()])
+            pick("linux", "x86_64", Backend::Vulkan),
+            ["llama-b13019-bin-ubuntu-vulkan-x64.tar.gz"]
         );
         assert_eq!(
-            pick(target("linux", "x86_64", Backend::Cpu, None)),
-            Some(vec!["llama-b7400-bin-ubuntu-x64.tar.gz".into()])
+            pick("linux", "x86_64", Backend::Cpu),
+            ["llama-b13019-bin-ubuntu-x64.tar.gz"]
         );
         assert_eq!(
-            pick(target("macos", "aarch64", Backend::Metal, None)),
-            Some(vec!["llama-b7400-bin-macos-arm64.tar.gz".into()])
+            pick("linux", "aarch64", Backend::Cpu),
+            ["llama-b13019-bin-ubuntu-arm64.tar.gz"]
         );
         assert_eq!(
-            pick(target("windows", "x86_64", Backend::Vulkan, None)),
-            Some(vec!["llama-b7400-bin-win-vulkan-x64.zip".into()])
+            pick("macos", "aarch64", Backend::Metal),
+            ["llama-b13019-bin-macos-arm64.tar.gz"]
         );
         assert_eq!(
-            pick(target("linux", "x86_64", Backend::Cuda, Some(12))),
-            None
+            pick("macos", "x86_64", Backend::Cpu),
+            ["llama-b13019-bin-macos-x64.tar.gz"]
+        );
+        assert_eq!(
+            pick("windows", "x86_64", Backend::Vulkan),
+            ["llama-b13019-bin-win-vulkan-x64.zip"]
+        );
+        assert_eq!(
+            pick("windows", "aarch64", Backend::Cpu),
+            ["llama-b13019-bin-win-cpu-arm64.zip"]
+        );
+        assert_eq!(
+            pick("freebsd", "x86_64", Backend::Cpu),
+            Vec::<String>::new()
         );
     }
 
     #[test]
     fn cuda_builds_follow_the_driver_and_bring_their_runtime() {
-        let pick = |cuda| {
-            select(
+        let pick = |os, cuda| {
+            names(select(
                 Engine::Llama,
-                &target("windows", "x86_64", Backend::Cuda, Some(cuda)),
+                &target(os, "x86_64", Backend::Cuda, Some(cuda)),
                 LLAMA,
-            )
+            ))
         };
         assert_eq!(
-            pick(12),
-            Some(vec![
-                "llama-b7400-bin-win-cuda-12.4-x64.zip".into(),
-                "cudart-llama-bin-win-cuda-12.4-x64.zip".into()
-            ])
+            pick("windows", (12, 8)),
+            [
+                "llama-b13019-bin-win-cuda-12.4-x64.zip",
+                "cudart-llama-bin-win-cuda-12.4-x64.zip"
+            ]
         );
         assert_eq!(
-            pick(13),
-            Some(vec![
-                "llama-b7400-bin-win-cuda-13.1-x64.zip".into(),
-                "cudart-llama-bin-win-cuda-13.1-x64.zip".into()
-            ])
+            pick("windows", (13, 5)),
+            [
+                "llama-b13019-bin-win-cuda-13.5-x64.zip",
+                "cudart-llama-bin-win-cuda-13.5-x64.zip"
+            ]
         );
-        assert_eq!(pick(11), None);
+        assert_eq!(
+            pick("linux", (13, 0)),
+            [
+                "llama-b13019-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                "cudart-llama-b13019-bin-ubuntu-cuda-12.8-x64.tar.gz"
+            ]
+        );
+        assert_eq!(pick("windows", (12, 2)), Vec::<String>::new());
+        assert_eq!(pick("linux", (12, 4)), Vec::<String>::new());
     }
 
     #[test]
-    fn whisper_has_prebuilt_servers_only_on_windows() {
-        let names = [
-            "whisper-bin-x64.zip",
-            "whisper-cublas-12.4.0-bin-x64.zip",
-            "whisper-bin-Win32.zip",
-        ];
-        let pick = |target: Target| select(Engine::Whisper, &target, &names);
+    fn whisper_builds_exist_for_windows_and_linux() {
+        let pick = |os, arch, backend, cuda| {
+            names(select(
+                Engine::Whisper,
+                &target(os, arch, backend, cuda),
+                WHISPER,
+            ))
+        };
         assert_eq!(
-            pick(target("windows", "x86_64", Backend::Vulkan, None)),
-            Some(vec!["whisper-bin-x64.zip".into()])
+            pick("windows", "x86_64", Backend::Cpu, None),
+            ["whisper-bin-x64.zip"]
         );
         assert_eq!(
-            pick(target("windows", "x86_64", Backend::Cuda, Some(12))),
-            Some(vec!["whisper-cublas-12.4.0-bin-x64.zip".into()])
+            pick("windows", "x86_64", Backend::Cuda, Some((13, 0))),
+            ["whisper-bin-win-cuda-12.4.0-x64.zip"]
         );
-        assert_eq!(pick(target("linux", "x86_64", Backend::Cpu, None)), None);
+        assert_eq!(
+            pick("windows", "aarch64", Backend::Cpu, None),
+            ["whisper-bin-win-cpu-arm64.zip"]
+        );
+        assert_eq!(
+            pick("linux", "x86_64", Backend::Cpu, None),
+            ["whisper-bin-ubuntu-x64.tar.gz"]
+        );
+        assert_eq!(
+            pick("macos", "aarch64", Backend::Cpu, None),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_official_release_points_at_its_build() {
+        assert_eq!(nightly_tag(b"b13003\n"), Some("b13003".into()));
+        assert_eq!(nightly_tag(b"  "), None);
+        assert_eq!(nightly_tag(b"../../etc"), None);
+        assert_eq!(nightly_tag(b"b1 b2"), None);
     }
 }

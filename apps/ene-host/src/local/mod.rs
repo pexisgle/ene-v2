@@ -7,6 +7,7 @@
 //! OpenAI-compatible path. Downloads, installs and updates run as one
 //! cancellable job at a time; the actor applies their result only while the
 //! job is still the current one.
+pub(crate) mod budget;
 pub(crate) mod catalog;
 mod download;
 pub(crate) mod hardware;
@@ -16,6 +17,7 @@ mod supervisor;
 
 use crate::error::{ApiError, invalid, missing};
 use anyhow::{Context as _, Result, bail};
+use budget::{Budget, Level};
 use catalog::{Engine, Spec, Use};
 use connectrpc::ErrorCode;
 use ene_rpc::{self as w, model_selection::Role};
@@ -39,8 +41,8 @@ pub(crate) const CONNECTION_ID: &str = "ene-local";
 pub(crate) const ENDPOINT: &str = "local://ene";
 pub(crate) const ADAPTER: &str = "local";
 
-/// How long an unused server keeps its model loaded.
-const IDLE: Duration = Duration::from_secs(15 * 60);
+/// Memory a CPU model leaves free for everything else when it starts.
+const START_RESERVE_MB: u64 = 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Installed {
@@ -48,6 +50,9 @@ struct Installed {
     engines: BTreeMap<Engine, EngineInstall>,
     #[serde(default)]
     models: BTreeMap<String, ModelInstall>,
+    /// How much of the machine the models may use.
+    #[serde(default)]
+    level: Level,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,8 +71,9 @@ struct EngineInstall {
 struct ModelInstall {
     /// Weights first, then the projector; relative to the runtime root.
     files: Vec<String>,
-    /// Offload to the GPU.
-    gpu: bool,
+    /// Installed for a use that keeps it loaded while its feature is on.
+    #[serde(default)]
+    resident: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,41 +182,103 @@ impl Local {
             .iter()
             .map(|file| self.root().join(file))
             .collect();
-        let budget = self.budget_mb();
+        let hardware = self.hardware().await;
+        let budget = self.budget(&hardware);
+        let gpu = self.on_gpu(spec, install.resident, &budget);
+        if !gpu && !self.0.servers.running(spec.id).await {
+            self.check_room(spec, install.resident).await?;
+        }
         self.0
             .servers
             .ensure(
                 supervisor::Launch {
                     spec,
+                    subcommand: subcommand(&program, spec.engine),
                     program,
                     files,
-                    gpu: install.gpu,
-                    budget_mb: budget,
+                    gpu,
+                    resident: install.resident,
+                    budget_mb: budget.on_demand_mb(),
+                    threads: if install.resident {
+                        budget::RESIDENT_THREADS.min(budget.threads)
+                    } else {
+                        budget.threads
+                    },
+                    gpu_margin_mb: budget.gpu_margin_mb,
                 },
                 cancel,
             )
             .await
     }
 
+    /// Whether `spec` runs on the GPU under the current budget: only with a
+    /// GPU build, and only when it fits the share its kind may hold.
+    fn on_gpu(&self, spec: &Spec, resident: bool, budget: &Budget) -> bool {
+        let backend = self
+            .0
+            .installed
+            .lock()
+            .engines
+            .get(&Engine::Llama)
+            .map_or(Backend::Cpu, |install| install.backend);
+        let share = if resident {
+            budget.resident_gpu_mb
+        } else {
+            budget.on_demand_gpu_mb
+        };
+        spec.engine == Engine::Llama && backend != Backend::Cpu && spec.memory_mb <= share
+    }
+
+    /// Refuses to start a CPU model the free memory cannot hold, counting what
+    /// stopping idle on-demand models would free.
+    async fn check_room(&self, spec: &Spec, resident: bool) -> Result<()> {
+        let Some(available) = hardware::available_memory_mb() else {
+            return Ok(());
+        };
+        let reclaimable = if resident {
+            0
+        } else {
+            self.0.servers.on_demand_mb().await
+        };
+        if available + reclaimable < spec.memory_mb + START_RESERVE_MB {
+            bail!(ApiError(
+                ErrorCode::ResourceExhausted,
+                "not enough free memory to start the local model now"
+            ));
+        }
+        Ok(())
+    }
+
     /// Stops servers nobody used for a while.
     pub(crate) async fn reap(&self) {
-        self.0.servers.reap(IDLE).await;
+        let hardware = self.hardware().await;
+        let idle = self.budget(&hardware).idle;
+        self.0
+            .servers
+            .reap(idle, budget::RESIDENT_IDLE.max(idle))
+            .await;
     }
 
     pub(crate) async fn stop_all(&self) {
         self.0.servers.stop(|_| true).await;
     }
 
-    fn budget_mb(&self) -> u64 {
-        self.0.hardware.lock().as_ref().map_or(0, |hardware| {
-            let gpu = hardware
-                .gpus
-                .iter()
-                .map(|gpu| gpu.memory_mb)
-                .max()
-                .unwrap_or(0);
-            (hardware.memory_mb / 2).max(1024) + gpu
-        })
+    fn level(&self) -> Level {
+        self.0.installed.lock().level
+    }
+
+    fn budget(&self, hardware: &Hardware) -> Budget {
+        Budget::of(hardware, self.level())
+    }
+
+    /// Changes how much of the machine the models may use. Running servers
+    /// stop so the next use starts them under the new budget.
+    pub(crate) async fn set_level(&self, level: &str) -> Result<()> {
+        let level = Level::parse(level).ok_or_else(|| invalid("unknown resource level"))?;
+        self.0.installed.lock().level = level;
+        self.save()?;
+        self.0.servers.stop(|_| true).await;
+        Ok(())
     }
 
     /// The server to run for `engine`: the operator's, or the installed one.
@@ -232,7 +300,7 @@ impl Local {
         }
         let mut hardware = Hardware::detect(self.root()).await;
         if let Ok(program) = self.server_program(Engine::Llama)
-            && let Some(report) = hardware::probe(&program, &["--list-devices"]).await
+            && let Some(report) = probe_server(&program, Engine::Llama, "--list-devices").await
         {
             hardware.refine(hardware::parse_devices(&report));
         }
@@ -243,11 +311,14 @@ impl Local {
     /// Everything the settings page shows.
     pub(crate) async fn status(&self) -> w::LocalRuntime {
         let hardware = self.hardware().await;
+        let level = self.level();
         let plan = recommend::plan(
             &hardware,
+            level,
             &[Use::Embedding, Use::Vision, Use::Chat, Use::Speech],
             &[],
         );
+        let servers = self.servers().await;
         let installed = self.0.installed.lock().clone();
         let latest = self.0.latest.lock().clone();
         let target = |backend| source::Target {
@@ -272,7 +343,10 @@ impl Local {
                     external,
                     available: external
                         || install.is_some()
-                        || prebuilt(engine, &target(plan.backend)),
+                        || prebuilt(
+                            engine,
+                            &target(engine_backend(engine, &hardware, plan.backend)),
+                        ),
                     ..Default::default()
                 }
             })
@@ -296,7 +370,10 @@ impl Local {
                     })
                     .collect(),
                 vulkan: hardware.vulkan,
-                cuda: hardware.cuda.unwrap_or(0),
+                cuda: hardware.cuda.map_or(0, |(major, _)| major),
+                cuda_version: hardware
+                    .cuda
+                    .map_or_else(String::new, |(major, minor)| format!("{major}.{minor}")),
                 disk_free_mb: hardware.disk_free_mb,
                 ..Default::default()
             })
@@ -313,7 +390,7 @@ impl Local {
                         .flat_map(|purpose| roles_of(*purpose))
                         .map(|role| (*role).into())
                         .collect(),
-                    download_mb: spec.download_mb,
+                    download_mb: spec.download_mb(),
                     memory_mb: spec.memory_mb,
                     license: spec.license.into(),
                     license_url: spec.license_url.into(),
@@ -331,8 +408,42 @@ impl Local {
             } else {
                 CONNECTION_ID.into()
             },
+            resource_level: level.name().into(),
+            budget: Some(w::LocalBudget {
+                resident_memory_mb: plan.budget.resident_cpu_mb,
+                resident_gpu_mb: plan.budget.resident_gpu_mb,
+                on_demand_memory_mb: plan.budget.on_demand_cpu_mb,
+                on_demand_gpu_mb: plan.budget.on_demand_gpu_mb,
+                idle_seconds: u32::try_from(plan.budget.idle.as_secs()).unwrap_or(u32::MAX),
+                ..Default::default()
+            })
+            .into(),
+            servers,
             ..Default::default()
         }
+    }
+
+    /// The running servers and the memory each holds now.
+    async fn servers(&self) -> Vec<w::LocalServer> {
+        let running = self.0.servers.list().await;
+        let pids: Vec<u32> = running.iter().filter_map(|server| server.pid).collect();
+        let memory = tokio::task::spawn_blocking(move || hardware::process_memory_mb(&pids))
+            .await
+            .unwrap_or_default();
+        running
+            .into_iter()
+            .map(|server| w::LocalServer {
+                model_id: server.model.into(),
+                memory_mb: server
+                    .pid
+                    .and_then(|pid| memory.iter().find(|(id, _)| *id == pid))
+                    .map_or(0, |(_, mb)| *mb),
+                gpu: server.gpu,
+                resident: server.resident,
+                ready: server.ready,
+                ..Default::default()
+            })
+            .collect()
     }
 
     /// Claims the single job slot for a new job.
@@ -449,6 +560,17 @@ impl Local {
         } else {
             Some(Backend::parse(&request.backend).ok_or_else(|| invalid("unknown backend"))?)
         };
+        if !request.resource_level.is_empty() {
+            let level = Level::parse(&request.resource_level)
+                .ok_or_else(|| invalid("unknown resource level"))?;
+            if self.0.job.lock().running {
+                bail!(ApiError(
+                    ErrorCode::Aborted,
+                    "another local runtime job is running"
+                ));
+            }
+            self.0.installed.lock().level = level;
+        }
         let (generation, cancel) = self.begin("preparing", shutdown)?;
         let job = self.job();
         let local = self.clone();
@@ -483,7 +605,7 @@ impl Local {
         self.stage(generation, "detecting hardware", 0);
         *self.0.hardware.lock() = None;
         let hardware = self.hardware().await;
-        let mut plan = recommend::plan(&hardware, wanted, forced);
+        let mut plan = recommend::plan(&hardware, self.level(), wanted, forced);
         if let Some(backend) = backend {
             plan.backend = backend;
         }
@@ -519,13 +641,9 @@ impl Local {
                 continue;
             }
             let current = self.0.installed.lock().engines.get(&engine).cloned();
-            let target = match engine {
-                // whisper.cpp ships CPU and cuBLAS builds only.
-                Engine::Whisper if target.backend != Backend::Cuda => source::Target {
-                    backend: Backend::Cpu,
-                    ..target.clone()
-                },
-                _ => target.clone(),
+            let target = source::Target {
+                backend: engine_backend(engine, &hardware, target.backend),
+                ..target.clone()
             };
             if current.is_some_and(|install| install.backend == target.backend) {
                 continue;
@@ -545,7 +663,11 @@ impl Local {
                 continue;
             }
             seen.push(choice.model.id);
-            self.install_model(generation, choice.model, choice.gpu, cancel)
+            let resident = plan
+                .choices
+                .iter()
+                .any(|other| other.model.id == choice.model.id && other.resident);
+            self.install_model(generation, choice.model, resident, cancel)
                 .await?;
         }
         // The server's own device report sharpens the next recommendation.
@@ -659,7 +781,7 @@ impl Local {
         &self,
         generation: u64,
         spec: &'static Spec,
-        gpu: bool,
+        resident: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.stage(generation, &format!("resolving {}", spec.label), 0);
@@ -689,7 +811,7 @@ impl Local {
             .installed
             .lock()
             .models
-            .insert(spec.id.to_owned(), ModelInstall { files, gpu });
+            .insert(spec.id.to_owned(), ModelInstall { files, resident });
         self.save()
     }
 
@@ -786,8 +908,8 @@ impl Local {
 /// Finds the server in an extracted release, puts the DLLs it needs beside it
 /// and checks it starts on this machine.
 async fn prepare_server(staging: &Path, engine: Engine) -> Result<PathBuf> {
-    let server = download::find_executable(staging, engine.server())
-        .context("the release holds no server executable")?;
+    let server =
+        download::find_server(staging, engine).context("the release holds no server executable")?;
     // Windows looks for the CUDA runtime beside the executable.
     if let Some(bin) = server.parent()
         && bin != staging
@@ -811,7 +933,7 @@ async fn prepare_server(staging: &Path, engine: Engine) -> Result<PathBuf> {
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))?;
     }
     if engine == Engine::Llama {
-        hardware::probe(&server, &["--version"])
+        probe_server(&server, engine, "--version")
             .await
             .ok_or(ApiError(
                 ErrorCode::FailedPrecondition,
@@ -844,6 +966,7 @@ fn recommendation(plan: &recommend::Plan) -> w::LocalRecommendation {
                     role: (*role).into(),
                     model_id: choice.model.id.into(),
                     gpu: choice.gpu,
+                    resident: choice.resident,
                     ..Default::default()
                 })
             })
@@ -855,30 +978,57 @@ fn recommendation(plan: &recommend::Plan) -> w::LocalRecommendation {
 }
 
 fn prebuilt(engine: Engine, target: &source::Target) -> bool {
-    // Every release names its assets the same way; a stand-in tag checks the
+    // Every build names its assets the same way; stand-in names check the
     // platform without asking GitHub.
     let names = [
         "llama-b0-bin-win-cpu-x64.zip",
         "llama-b0-bin-win-cpu-arm64.zip",
         "llama-b0-bin-win-vulkan-x64.zip",
+        "llama-b0-bin-win-vulkan-arm64.zip",
         "llama-b0-bin-win-cuda-12.4-x64.zip",
-        "llama-b0-bin-win-cuda-13.1-x64.zip",
+        "llama-b0-bin-win-cuda-13.5-x64.zip",
         "llama-b0-bin-ubuntu-x64.tar.gz",
         "llama-b0-bin-ubuntu-arm64.tar.gz",
         "llama-b0-bin-ubuntu-vulkan-x64.tar.gz",
+        "llama-b0-bin-ubuntu-vulkan-arm64.tar.gz",
+        "llama-b0-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "llama-b0-bin-ubuntu-cuda-13.5-x64.tar.gz",
         "llama-b0-bin-macos-arm64.tar.gz",
         "llama-b0-bin-macos-x64.tar.gz",
         "whisper-bin-x64.zip",
-        "whisper-cublas-12.4.0-bin-x64.zip",
+        "whisper-bin-win-cpu-arm64.zip",
+        "whisper-bin-win-cuda-12.4.0-x64.zip",
+        "whisper-bin-ubuntu-x64.tar.gz",
+        "whisper-bin-ubuntu-arm64.tar.gz",
     ];
-    let target = match engine {
-        Engine::Whisper if target.backend != Backend::Cuda => source::Target {
-            backend: Backend::Cpu,
-            ..target.clone()
-        },
-        _ => target.clone(),
-    };
-    source::select(engine, &target, &names).is_some()
+    source::select(engine, target, &names).is_some()
+}
+
+/// The build `engine` uses where llama.cpp uses `backend`: whisper.cpp
+/// publishes CUDA builds for Windows only and CPU builds otherwise.
+fn engine_backend(engine: Engine, hardware: &Hardware, backend: Backend) -> Backend {
+    match engine {
+        Engine::Llama => backend,
+        Engine::Whisper if backend == Backend::Cuda && hardware.os == "windows" => Backend::Cuda,
+        Engine::Whisper => Backend::Cpu,
+    }
+}
+
+/// The subcommand a combined executable needs to serve.
+fn subcommand(program: &Path, engine: Engine) -> Option<&'static str> {
+    let stem = program.file_stem()?.to_str()?;
+    engine
+        .combined()
+        .filter(|(combined, _)| *combined == stem)
+        .map(|(_, subcommand)| subcommand)
+}
+
+/// Runs the server with one informational flag.
+async fn probe_server(program: &Path, engine: Engine, flag: &str) -> Option<String> {
+    match subcommand(program, engine) {
+        Some(subcommand) => hardware::probe(program, &[subcommand, flag]).await,
+        None => hardware::probe(program, &[flag]).await,
+    }
 }
 
 /// The operator's own server for `engine`, when an environment variable names
@@ -1025,8 +1175,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let embedding = catalog::spec("embeddinggemma-300m").expect("catalog");
-        let vision = catalog::spec("gemma-3-4b").expect("catalog");
+        let embedding = catalog::spec("embeddinggemma-2").expect("catalog");
+        let vision = catalog::spec("qwen3.5-0.8b").expect("catalog");
         assign(
             &mut models,
             &[(Use::Embedding, embedding), (Use::Vision, vision)],
@@ -1050,27 +1200,47 @@ mod tests {
             os: os.into(),
             arch: arch.into(),
             backend,
-            cuda: Some(12),
+            cuda: Some((13, 0)),
         };
-        assert!(prebuilt(
-            Engine::Llama,
-            &target("linux", "x86_64", Backend::Vulkan)
-        ));
-        assert!(prebuilt(
-            Engine::Llama,
-            &target("windows", "x86_64", Backend::Cuda)
-        ));
-        assert!(prebuilt(
-            Engine::Llama,
-            &target("macos", "aarch64", Backend::Metal)
-        ));
-        assert!(prebuilt(
-            Engine::Whisper,
-            &target("windows", "x86_64", Backend::Vulkan)
-        ));
+        for (engine, os, arch, backend) in [
+            (Engine::Llama, "linux", "x86_64", Backend::Vulkan),
+            (Engine::Llama, "linux", "x86_64", Backend::Cuda),
+            (Engine::Llama, "windows", "x86_64", Backend::Cuda),
+            (Engine::Llama, "windows", "aarch64", Backend::Cpu),
+            (Engine::Llama, "macos", "aarch64", Backend::Metal),
+            (Engine::Whisper, "windows", "x86_64", Backend::Cuda),
+            (Engine::Whisper, "windows", "x86_64", Backend::Cpu),
+            (Engine::Whisper, "linux", "x86_64", Backend::Cpu),
+        ] {
+            assert!(
+                prebuilt(engine, &target(os, arch, backend)),
+                "{engine:?} {os} {arch} {backend:?}"
+            );
+        }
         assert!(!prebuilt(
             Engine::Whisper,
-            &target("linux", "x86_64", Backend::Cpu)
+            &target("macos", "aarch64", Backend::Cpu)
         ));
+        let linux = Hardware {
+            os: "linux".into(),
+            ..Hardware::default()
+        };
+        assert_eq!(
+            engine_backend(Engine::Whisper, &linux, Backend::Cuda),
+            Backend::Cpu
+        );
+    }
+
+    #[test]
+    fn a_combined_executable_is_recognized_by_its_name() {
+        assert_eq!(
+            subcommand(Path::new("/r/llama"), Engine::Llama),
+            Some("serve")
+        );
+        assert_eq!(
+            subcommand(Path::new("/r/llama-server"), Engine::Llama),
+            None
+        );
+        assert_eq!(subcommand(Path::new("/r/llama"), Engine::Whisper), None);
     }
 }

@@ -51,8 +51,8 @@ pub(crate) struct Hardware {
     pub gpus: Vec<Gpu>,
     /// A Vulkan loader is installed.
     pub vulkan: bool,
-    /// The newest CUDA major version the NVIDIA driver supports.
-    pub cuda: Option<u32>,
+    /// The newest CUDA version, major and minor, the NVIDIA driver supports.
+    pub cuda: Option<(u32, u32)>,
     /// The GPU shares system memory (Apple silicon).
     pub unified: bool,
     pub disk_free_mb: u64,
@@ -201,7 +201,7 @@ pub(crate) async fn probe(program: &Path, args: &[&str]) -> Option<String> {
     })
 }
 
-async fn nvidia() -> (Vec<Gpu>, Option<u32>) {
+async fn nvidia() -> (Vec<Gpu>, Option<(u32, u32)>) {
     let Ok(program) = which::which("nvidia-smi") else {
         return (Vec::new(), None);
     };
@@ -242,14 +242,51 @@ pub(crate) fn parse_nvidia_gpus(text: &str) -> Vec<Gpu> {
         .collect()
 }
 
-/// The major version in `nvidia-smi`'s "CUDA Version: 12.4" banner.
-pub(crate) fn parse_cuda(text: &str) -> Option<u32> {
+/// The version in `nvidia-smi`'s "CUDA Version: 12.4" banner.
+pub(crate) fn parse_cuda(text: &str) -> Option<(u32, u32)> {
     let (_, rest) = text.split_once("CUDA Version:")?;
-    rest.trim_start()
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
+    let version = rest
+        .trim_start()
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    parse_version(version)
+}
+
+/// `13.5` or `12.4.0` as major and minor.
+pub(crate) fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Some(0), |minor| minor.parse().ok())?;
+    Some((major, minor))
+}
+
+/// Memory free on the machine right now.
+pub(crate) fn available_memory_mb() -> Option<u64> {
+    use sysinfo::{MemoryRefreshKind, System};
+    let mut system = System::new().ok()?;
+    system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    Some(system.available_memory() / MIB)
+}
+
+/// The resident memory of each process in `pids` that still runs.
+pub(crate) fn process_memory_mb(pids: &[u32]) -> Vec<(u32, u64)> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    let wanted: Vec<Pid> = pids.iter().copied().map(Pid::from_u32).collect();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&wanted),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    pids.iter()
+        .filter_map(|pid| {
+            system
+                .process(Pid::from_u32(*pid))
+                .map(|process| (*pid, process.memory() / MIB))
+        })
+        .collect()
 }
 
 /// Parses `llama-server --list-devices`, whose lines read
@@ -287,7 +324,9 @@ mod tests {
         assert_eq!(gpus[0].memory_mb, 12282);
         assert!(gpus[0].nvidia);
         let banner = "| NVIDIA-SMI 550.54   Driver Version: 550.54   CUDA Version: 12.4     |";
-        assert_eq!(parse_cuda(banner), Some(12));
+        assert_eq!(parse_cuda(banner), Some((12, 4)));
+        assert_eq!(parse_cuda("CUDA Version: 13.0  |"), Some((13, 0)));
+        assert_eq!(parse_version("12.4.0"), Some((12, 4)));
         assert_eq!(parse_cuda("no driver"), None);
     }
 

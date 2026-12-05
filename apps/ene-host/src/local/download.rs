@@ -88,6 +88,25 @@ pub(crate) async fn fetch(
     Ok(())
 }
 
+/// Downloads a small `artifact` into memory, refusing it unless it matches its
+/// digest and is at most `limit` bytes.
+pub(crate) async fn small(
+    http: &reqwest::Client,
+    artifact: &Artifact,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let response = request(http, &artifact.url, 0).await?;
+    let body = crate::model::bounded_body(response, limit).await?;
+    ensure!(
+        hex::encode(Sha256::digest(&body)) == artifact.sha256,
+        crate::error::ApiError(
+            connectrpc::ErrorCode::DataLoss,
+            "downloaded file does not match its published checksum"
+        )
+    );
+    Ok(body.to_vec())
+}
+
 fn partial_path(destination: &Path) -> PathBuf {
     let mut name = destination.file_name().unwrap_or_default().to_owned();
     name.push(".partial");
@@ -239,6 +258,16 @@ fn extract_tar(archive: &Path, destination: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Finds `engine`'s server below `root`: its own executable, or the combined
+/// one that serves through a subcommand.
+pub(crate) fn find_server(root: &Path, engine: super::catalog::Engine) -> Option<PathBuf> {
+    find_executable(root, engine.server()).or_else(|| {
+        engine
+            .combined()
+            .and_then(|(stem, _)| find_executable(root, stem))
+    })
 }
 
 /// Finds `stem` (plus the platform's executable suffix) anywhere below `root`.

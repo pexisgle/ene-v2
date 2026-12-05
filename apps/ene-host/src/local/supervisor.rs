@@ -26,10 +26,17 @@ pub(crate) struct Endpoint {
 pub(super) struct Launch {
     pub spec: &'static Spec,
     pub program: PathBuf,
+    /// The subcommand that makes a combined executable serve.
+    pub subcommand: Option<&'static str>,
     pub files: Vec<PathBuf>,
     pub gpu: bool,
-    /// Memory the running servers may hold together; zero for no limit.
+    /// The model stays loaded while its feature is on.
+    pub resident: bool,
+    /// Memory the on-demand servers may hold together; zero for no limit.
     pub budget_mb: u64,
+    pub threads: u32,
+    /// GPU memory llama.cpp leaves free when it fits the model.
+    pub gpu_margin_mb: u64,
 }
 
 struct Server {
@@ -38,6 +45,18 @@ struct Server {
     endpoint: Endpoint,
     last_used: Instant,
     ready: bool,
+    gpu: bool,
+    resident: bool,
+}
+
+/// A running server as the settings page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Running {
+    pub model: &'static str,
+    pub pid: Option<u32>,
+    pub gpu: bool,
+    pub resident: bool,
+    pub ready: bool,
 }
 
 impl Server {
@@ -80,7 +99,9 @@ impl Supervisor {
                 server.endpoint.clone()
             } else {
                 servers.remove(id);
-                evict(&mut servers, launch.budget_mb, launch.spec.memory_mb);
+                if !launch.resident {
+                    evict(&mut servers, launch.budget_mb, launch.spec.memory_mb);
+                }
                 let server = spawn(&launch)?;
                 let endpoint = server.endpoint.clone();
                 servers.insert(id, server);
@@ -146,26 +167,71 @@ impl Supervisor {
             .retain(|_, server| !which(server.spec));
     }
 
-    pub(super) async fn reap(&self, idle: Duration) {
+    /// Stops servers unused for longer than their kind may idle.
+    pub(super) async fn reap(&self, on_demand: Duration, resident: Duration) {
         self.servers.lock().await.retain(|_, server| {
+            let idle = if server.resident { resident } else { on_demand };
             server.alive() && (!server.ready || server.last_used.elapsed() < idle)
         });
     }
+
+    /// Whether `id`'s server is running.
+    pub(super) async fn running(&self, id: &str) -> bool {
+        self.servers
+            .lock()
+            .await
+            .get_mut(id)
+            .is_some_and(Server::alive)
+    }
+
+    /// Memory the on-demand servers hold, which a new one may reclaim.
+    pub(super) async fn on_demand_mb(&self) -> u64 {
+        self.servers
+            .lock()
+            .await
+            .values()
+            .filter(|server| !server.resident && server.ready)
+            .map(|server| server.spec.memory_mb)
+            .sum()
+    }
+
+    pub(super) async fn list(&self) -> Vec<Running> {
+        let mut servers = self.servers.lock().await;
+        let mut list: Vec<Running> = servers
+            .values_mut()
+            .filter_map(|server| {
+                server.alive().then(|| Running {
+                    model: server.spec.id,
+                    pid: server.child.id(),
+                    gpu: server.gpu,
+                    resident: server.resident,
+                    ready: server.ready,
+                })
+            })
+            .collect();
+        list.sort_by_key(|running| running.model);
+        list
+    }
 }
 
-/// Stops the least recently used servers until `needed` fits the budget.
+/// Stops the least recently used on-demand servers until `needed` fits the
+/// budget.
 fn evict(servers: &mut HashMap<&'static str, Server>, budget_mb: u64, needed: u64) {
     if budget_mb == 0 {
         return;
     }
     loop {
-        let used: u64 = servers.values().map(|server| server.spec.memory_mb).sum();
+        let used: u64 = servers
+            .values()
+            .filter(|server| !server.resident)
+            .map(|server| server.spec.memory_mb)
+            .sum();
         if used + needed <= budget_mb {
             return;
         }
         let Some(oldest) = servers
             .iter()
-            .filter(|(_, server)| server.ready)
+            .filter(|(_, server)| server.ready && !server.resident)
             .min_by_key(|(_, server)| server.last_used)
             .map(|(id, _)| *id)
         else {
@@ -181,10 +247,15 @@ fn free_port() -> Result<u16> {
         .port())
 }
 
-/// The arguments that start `launch`'s server on `port`.
+/// Images the eye sends are described at this many tokens at most, which
+/// bounds the compute and memory one frame takes.
+const IMAGE_MAX_TOKENS: u32 = 280;
+
+/// The arguments that start `launch`'s server on `port`. Every server runs at
+/// low priority without busy-waiting, so the desktop stays responsive.
 pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<String> {
     let spec = launch.spec;
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<String> = launch.subcommand.iter().map(|s| (*s).to_owned()).collect();
     let mut files = launch.files.iter();
     if let Some(weights) = files.next() {
         args.extend(["-m".into(), weights.to_string_lossy().into_owned()]);
@@ -194,33 +265,93 @@ pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<St
         "127.0.0.1".into(),
         "--port".into(),
         port.to_string(),
+        "-t".into(),
+        launch.threads.max(1).to_string(),
     ]);
     match spec.engine {
-        Engine::Llama => {
-            if let Some(projector) = files.next() {
-                args.extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
-            }
-            if let Some(key) = key {
-                args.extend(["--api-key".into(), key.to_owned()]);
-            }
-            args.extend([
-                "-c".into(),
-                spec.context.to_string(),
-                "-ngl".into(),
-                if launch.gpu { "999" } else { "0" }.into(),
-                "--alias".into(),
-                spec.id.into(),
-            ]);
-            if spec.serves(Use::Embedding) {
-                args.push("--embeddings".into());
-            }
-            if spec.serves(Use::Chat) || spec.serves(Use::Vision) {
-                args.push("--jinja".into());
-            }
-        }
+        Engine::Llama => llama_arguments(launch, files.next(), key, &mut args),
         Engine::Whisper => args.extend(["-l".into(), "auto".into()]),
     }
     args
+}
+
+fn llama_arguments(
+    launch: &Launch,
+    projector: Option<&PathBuf>,
+    key: Option<&str>,
+    args: &mut Vec<String>,
+) {
+    let spec = launch.spec;
+    let embedding = spec.serves(Use::Embedding);
+    let push = |args: &mut Vec<String>, items: &[&str]| {
+        args.extend(items.iter().map(|item| (*item).to_owned()));
+    };
+    if let Some(projector) = projector {
+        args.extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
+        args.extend(["--image-max-tokens".into(), IMAGE_MAX_TOKENS.to_string()]);
+    }
+    if let Some(key) = key {
+        args.extend(["--api-key".into(), key.to_owned()]);
+    }
+    let context = if embedding {
+        spec.context.min(2048)
+    } else if spec.serves(Use::Chat) && !launch.resident {
+        spec.context
+    } else {
+        spec.context.min(4096)
+    };
+    args.extend([
+        "-c".into(),
+        context.to_string(),
+        "--alias".into(),
+        spec.id.into(),
+    ]);
+    // One request at a time, no prompt cache kept in RAM, and the weights
+    // mapped so the system may reclaim them.
+    push(
+        args,
+        &[
+            "--prio",
+            "-1",
+            "--poll",
+            "0",
+            "-np",
+            "1",
+            "--cache-ram",
+            "0",
+            "--load-mode",
+            "mmap",
+        ],
+    );
+    if launch.gpu {
+        args.extend([
+            "-fit".into(),
+            "on".into(),
+            "--fit-target".into(),
+            launch.gpu_margin_mb.max(1024).to_string(),
+        ]);
+    } else {
+        push(args, &["--device", "none", "-ngl", "0"]);
+        if projector.is_some() {
+            args.push("--no-mmproj-offload".into());
+        }
+    }
+    if embedding {
+        // A batch holds whole inputs, which never exceed the context.
+        let batch = context.to_string();
+        args.extend([
+            "--embedding".into(),
+            "-b".into(),
+            batch.clone(),
+            "-ub".into(),
+            batch,
+        ]);
+    } else {
+        push(args, &["--jinja", "-ctk", "q8_0", "-ctv", "q8_0"]);
+        if spec.reasoning_off {
+            push(args, &["-rea", "off"]);
+        }
+    }
 }
 
 fn spawn(launch: &Launch) -> Result<Server> {
@@ -266,6 +397,8 @@ fn spawn(launch: &Launch) -> Result<Server> {
         },
         last_used: Instant::now(),
         ready: false,
+        gpu: launch.gpu,
+        resident: launch.resident,
     })
 }
 
@@ -274,38 +407,86 @@ mod tests {
     use super::*;
     use crate::local::catalog::spec;
 
-    fn launch(id: &str, files: &[&str]) -> Launch {
+    fn launch(id: &str, files: &[&str], gpu: bool, resident: bool) -> Launch {
         Launch {
             spec: spec(id).expect("catalog"),
             program: PathBuf::from("/opt/llama-server"),
+            subcommand: None,
             files: files.iter().map(PathBuf::from).collect(),
-            gpu: true,
+            gpu,
+            resident,
             budget_mb: 0,
+            threads: 2,
+            gpu_margin_mb: 4096,
         }
     }
 
+    fn has(args: &[String], expected: &str) -> bool {
+        args.join(" ").contains(expected)
+    }
+
     #[test]
-    fn servers_listen_on_loopback_with_their_key_and_role_flags() {
-        let vision = arguments(
-            &launch("gemma-3-4b", &["/m/w.gguf", "/m/p.gguf"]),
+    fn every_server_listens_on_loopback_at_low_priority() {
+        let chat = arguments(
+            &launch("gemma-4-e4b", &["/m/w.gguf", "/m/p.gguf"], true, false),
             4100,
             Some("k"),
         );
-        let joined = vision.join(" ");
-        assert!(joined.contains("-m /m/w.gguf"));
-        assert!(joined.contains("--mmproj /m/p.gguf"));
-        assert!(joined.contains("--host 127.0.0.1 --port 4100"));
-        assert!(joined.contains("--api-key k"));
-        assert!(joined.contains("-ngl 999"));
-        assert!(!joined.contains("--embeddings"));
+        for expected in [
+            "-m /m/w.gguf",
+            "--mmproj /m/p.gguf",
+            "--host 127.0.0.1 --port 4100",
+            "--api-key k",
+            "--prio -1 --poll 0 -np 1 --cache-ram 0",
+            "-fit on --fit-target 4096",
+            "-c 8192",
+            "-ctk q8_0 -ctv q8_0",
+            "--image-max-tokens 280",
+        ] {
+            assert!(has(&chat, expected), "{expected}: {chat:?}");
+        }
+        assert!(!has(&chat, "--device none"));
+        assert!(!has(&chat, "--embedding"));
+        assert!(!has(&chat, "-rea off"));
+    }
+
+    #[test]
+    fn a_resident_embedding_model_stays_small_and_off_the_gpu() {
         let embedding = arguments(
-            &launch("embeddinggemma-300m", &["/m/e.gguf"]),
+            &launch("embeddinggemma-2", &["/m/e.gguf"], false, true),
             4101,
             Some("k"),
         );
-        assert!(embedding.contains(&"--embeddings".to_owned()));
-        let whisper = arguments(&launch("whisper-small", &["/m/s.bin"]), 4102, None);
+        for expected in [
+            "--device none -ngl 0",
+            "--embedding -b 2048 -ub 2048",
+            "-c 2048",
+            "-t 2",
+        ] {
+            assert!(has(&embedding, expected), "{expected}: {embedding:?}");
+        }
+        assert!(!has(&embedding, "--jinja"));
+        let eye = arguments(
+            &launch("qwen3.5-0.8b", &["/m/w.gguf", "/m/p.gguf"], false, true),
+            4102,
+            Some("k"),
+        );
+        assert!(has(&eye, "--no-mmproj-offload"));
+        assert!(has(&eye, "-rea off"));
+        assert!(has(&eye, "-c 4096"));
+    }
+
+    #[test]
+    fn a_combined_executable_serves_through_its_subcommand() {
+        let mut combined = launch("embeddinggemma-2", &["/m/e.gguf"], false, true);
+        combined.subcommand = Some("serve");
+        assert_eq!(arguments(&combined, 4103, None)[0], "serve");
+        let whisper = arguments(
+            &launch("whisper-small", &["/m/s.bin"], false, false),
+            4104,
+            None,
+        );
         assert!(!whisper.iter().any(|arg| arg == "--api-key"));
-        assert!(whisper.join(" ").contains("-l auto"));
+        assert!(has(&whisper, "-l auto"));
     }
 }

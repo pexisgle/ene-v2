@@ -43,6 +43,19 @@ pub(super) async fn run(
                 .await?;
             return Ok(());
         }
+        LocalAction::SetLevel(level) => {
+            let status = clients
+                .local
+                .set_resource_level(w::LocalResourceLevel {
+                    level,
+                    ..Default::default()
+                })
+                .await?;
+            updates
+                .send(Update::LocalRuntime(Box::new(status.into_owned())))
+                .await?;
+            return Ok(());
+        }
         LocalAction::Cancel => {
             clients.local.cancel(w::Empty::default()).await?;
             false

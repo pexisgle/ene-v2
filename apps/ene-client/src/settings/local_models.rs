@@ -33,6 +33,25 @@ const LOCAL_ROLES: [(Role, &str, &str); 4] = [
     ),
 ];
 
+/// The resource levels, as the host names them, with what each means.
+const LEVELS: [(&str, &str, &str); 3] = [
+    (
+        "light",
+        "控えめ（おすすめ）",
+        "普段使いのアプリ程度。常駐するモデルは CPU で小さく、GPU は使うときだけ短時間使います。",
+    ),
+    (
+        "standard",
+        "標準",
+        "常駐するモデルにも GPU を少し使い、使い終わったモデルを 10 分保ちます。",
+    ),
+    (
+        "generous",
+        "積極",
+        "大きなモデルを優先します。ゲームなど他の重い作業と同時に使うときは向きません。",
+    ),
+];
+
 const PICKER_IDS: [&str; 4] = [
     "local-model-embedding",
     "local-model-perception",
@@ -129,6 +148,8 @@ pub(super) fn page(settings: &Settings, studio: Studio<'_>, cx: &Context<Window>
         .gap(px(14.))
         .child(heading)
         .child(hardware_card(runtime, &theme))
+        .child(level_card(runtime, &job, &theme, cx))
+        .child(usage_card(runtime, &theme))
         .child(roles_card(settings, runtime, &job, &theme, cx))
         .child(setup_bar(settings, runtime, &job, studio, &theme, cx))
         .child(engines_card(runtime, &job, &theme, cx))
@@ -170,6 +191,116 @@ fn hardware_card(runtime: &w::LocalRuntime, theme: &Theme) -> AnyElement {
                 .map(|note| div().text_xs().text_color(theme.ink_muted).child(note)),
         )
         .into_any_element()
+}
+
+fn level_card(
+    runtime: &w::LocalRuntime,
+    job: &w::LocalJob,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let selected = if runtime.resource_level.is_empty() {
+        LEVELS[0].0.to_owned()
+    } else {
+        runtime.resource_level.clone()
+    };
+    let help = LEVELS
+        .iter()
+        .find(|(level, ..)| *level == selected)
+        .map_or("", |(_, _, help)| help);
+    let choices = LEVELS
+        .iter()
+        .map(|(level, label, _)| Choice {
+            value: (*level).to_owned(),
+            label: (*label).to_owned(),
+            detail: None,
+        })
+        .collect();
+    let budget = runtime.budget.as_option().cloned().unwrap_or_default();
+    let mut limits = format!("常駐: メモリ {}", gb(budget.resident_memory_mb));
+    if budget.resident_gpu_mb > 0 {
+        limits.push_str(&format!("・GPU {}", gb(budget.resident_gpu_mb)));
+    }
+    limits.push_str(&format!(
+        "／使うときだけ: メモリ {}",
+        gb(budget.on_demand_memory_mb)
+    ));
+    if budget.on_demand_gpu_mb > 0 {
+        limits.push_str(&format!("・GPU {}", gb(budget.on_demand_gpu_mb)));
+    }
+    limits.push_str(&format!(
+        "（{} 分使わなければ解放）",
+        budget.idle_seconds / 60
+    ));
+    let select = widgets::deferred_value(cx, |window, level: &String, _, cx| {
+        window.apply_settings(Action::Local(LocalAction::SetLevel(level.clone())), cx);
+    });
+    let picker = div().w(px(260.)).flex_none().child(Picker {
+        id: "local-resource-level",
+        placeholder: "資源レベル",
+        selected,
+        choices,
+        on_select: select,
+    });
+    widgets::card(theme)
+        .px(px(16.))
+        .py(px(12.))
+        .gap(px(6.))
+        .child(
+            div()
+                .h_flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("資源の使い方"),
+                )
+                .when(!job.running, |row| row.child(picker)),
+        )
+        .child(div().text_xs().text_color(theme.ink_muted).child(help))
+        .child(div().text_xs().text_color(theme.ink_muted).child(limits))
+        .into_any_element()
+}
+
+/// What the running models hold right now.
+fn usage_card(runtime: &w::LocalRuntime, theme: &Theme) -> AnyElement {
+    if runtime.servers.is_empty() {
+        return div().into_any_element();
+    }
+    let total: u64 = runtime.servers.iter().map(|server| server.memory_mb).sum();
+    let mut card = widgets::card(theme)
+        .px(px(16.))
+        .py(px(12.))
+        .gap(px(4.))
+        .child(
+            div()
+                .text_sm()
+                .child(format!("動作中のモデル（合計メモリ {}）", gb(total))),
+        );
+    for server in &runtime.servers {
+        let label = runtime
+            .catalog
+            .iter()
+            .find(|model| model.id == server.model_id)
+            .map_or(server.model_id.as_str(), |model| model.label.as_str());
+        card = card.child(div().text_xs().text_color(theme.ink_muted).child(format!(
+            "{label}: メモリ {}・{}・{}{}",
+            gb(server.memory_mb),
+            if server.gpu { "GPU" } else { "CPU" },
+            if server.resident {
+                "常駐"
+            } else {
+                "使うときだけ"
+            },
+            if server.ready {
+                ""
+            } else {
+                "・読み込み中"
+            }
+        )));
+    }
+    card.into_any_element()
 }
 
 fn roles_card(

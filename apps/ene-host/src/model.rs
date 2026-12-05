@@ -529,11 +529,45 @@ impl Model {
         Ok(list.data.into_iter().map(|model| model.id).collect())
     }
 
+    /// Embeds stored text: memories, documents and probes.
     pub(crate) async fn embed(
         &self,
         inputs: Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<f64>>> {
+        self.embed_as(inputs, false, cancel).await
+    }
+
+    /// Embeds a search query, which some models expect worded apart from the
+    /// documents it is compared with.
+    pub(crate) async fn embed_query(
+        &self,
+        inputs: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f64>>> {
+        self.embed_as(inputs, true, cancel).await
+    }
+
+    async fn embed_as(
+        &self,
+        mut inputs: Vec<String>,
+        query: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f64>>> {
+        if self.connection.adapter == crate::local::ADAPTER
+            && let Some(spec) = crate::local::catalog::spec(&self.selection.model)
+        {
+            let prefix = if query {
+                spec.query_prefix
+            } else {
+                spec.document_prefix
+            };
+            if !prefix.is_empty() {
+                for input in &mut inputs {
+                    input.insert_str(0, prefix);
+                }
+            }
+        }
         // The operator may pin the width a model should answer with; zero means
         // the provider decides, and recall reads the width from the answer.
         let dimensions = usize::try_from(self.selection.dimensions).unwrap_or(0);

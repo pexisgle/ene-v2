@@ -111,4 +111,19 @@ impl w::LocalRuntimeService for Api {
         self.local().await?.cancel();
         Response::ok(w::Empty::default())
     }
+
+    async fn set_resource_level(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::LocalResourceLevel>,
+    ) -> ServiceResult<w::LocalRuntime> {
+        let level = request.to_owned_message().level;
+        let local = self.local().await?;
+        let status = guarded(&self.0, async move {
+            local.set_level(&level).await?;
+            Ok(local.status().await)
+        })
+        .await?;
+        Response::ok(status)
+    }
 }

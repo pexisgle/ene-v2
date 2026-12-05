@@ -3,11 +3,13 @@ use super::*;
 use crate::model::Models;
 use std::io::Write as _;
 
-/// A `llama-server` stand-in: it listens where it is told, demands its key,
-/// and answers health checks and embeddings.
+/// A `llama-server` stand-in: it records its arguments, listens where it is
+/// told, demands its key and the model's document prefix, and answers health
+/// checks and embeddings.
 const FAKE_SERVER: &str = r#"#!/usr/bin/env python3
 import http.server, json, sys
 args = sys.argv[1:]
+open(__file__ + ".args", "w").write(" ".join(args))
 port = int(args[args.index("--port") + 1])
 key = args[args.index("--api-key") + 1]
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -27,6 +29,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(401, {})
         inputs = json.loads(body).get("input")
         inputs = [inputs] if isinstance(inputs, str) else inputs
+        if not all(text.startswith("title: none | text: ") for text in inputs):
+            return self.reply(400, {})
         self.reply(200, {"object": "list", "model": "m", "usage": {"prompt_tokens": 1, "total_tokens": 1},
             "data": [{"object": "embedding", "index": i, "embedding": [0.5] * 768} for i, _ in enumerate(inputs)]})
 http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
@@ -46,8 +50,8 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
     let server = bin.join("llama-server");
     std::fs::File::create(&server)?.write_all(FAKE_SERVER.as_bytes())?;
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::create_dir_all(root.join("models/embeddinggemma-300m"))?;
-    std::fs::write(root.join("models/embeddinggemma-300m/w.gguf"), b"weights")?;
+    std::fs::create_dir_all(root.join("models/embeddinggemma-2"))?;
+    std::fs::write(root.join("models/embeddinggemma-2/w.gguf"), b"weights")?;
     let mut installed = Installed::default();
     installed.engines.insert(
         Engine::Llama,
@@ -60,10 +64,10 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
         },
     );
     installed.models.insert(
-        "embeddinggemma-300m".into(),
+        "embeddinggemma-2".into(),
         ModelInstall {
-            files: vec!["models/embeddinggemma-300m/w.gguf".into()],
-            gpu: false,
+            files: vec!["models/embeddinggemma-2/w.gguf".into()],
+            resident: true,
         },
     );
     std::fs::write(root.join("installed.json"), serde_json::to_vec(&installed)?)?;
@@ -73,7 +77,7 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
     let selection = w::ModelSelection {
         role: Role::Embedding.into(),
         connection_id: CONNECTION_ID.into(),
-        model: "embeddinggemma-300m".into(),
+        model: "embeddinggemma-2".into(),
         ..Default::default()
     };
     // Listing needs no server.
@@ -86,10 +90,7 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
             connection(),
         )
         .await?;
-    assert_eq!(
-        listing.models().await?,
-        vec!["embeddinggemma-300m".to_owned()]
-    );
+    assert_eq!(listing.models().await?, vec!["embeddinggemma-2".to_owned()]);
     assert_eq!(
         models.local.models_for(Some(Role::Perception)),
         Vec::<String>::new()
@@ -105,6 +106,19 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
     let again = models.model(selection, connection()).await?;
     assert_eq!(again.endpoint, model.endpoint);
     assert_eq!(again.connection.endpoint, ENDPOINT);
+    // A resident embedding model runs on the CPU at low priority.
+    let args = std::fs::read_to_string(bin.join("llama-server.args"))?;
+    for expected in ["--prio -1", "--device none", "--embedding", "-t "] {
+        assert!(args.contains(expected), "{expected}: {args}");
+    }
+    let status = models.local.status().await;
+    assert_eq!(status.resource_level, "light");
+    assert!(
+        status
+            .servers
+            .iter()
+            .any(|server| server.model_id == "embeddinggemma-2" && server.resident && !server.gpu)
+    );
 
     models.local.stop_all().await;
     Ok(())
