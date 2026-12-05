@@ -9,6 +9,7 @@ mod speech;
 mod synthesis;
 mod transcription;
 pub(crate) mod voicevox;
+pub(crate) mod wav;
 
 pub(crate) use ene_rpc::pcm::WIRE_RATE;
 

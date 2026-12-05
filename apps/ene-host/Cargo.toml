@@ -48,6 +48,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url.workspace = true
 uuid.workspace = true
+wav-codec = "0.1.0"
 which = "8"
 
 [target.'cfg(target_os = "linux")'.dependencies]

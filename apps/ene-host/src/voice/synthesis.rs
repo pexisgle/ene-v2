@@ -91,7 +91,7 @@ async fn buffered(
 /// Decodes engine WAV audio off the async runtime; a long clip would otherwise
 /// stall every other speech and transcription task on the worker.
 async fn decode_wav_async(data: Vec<u8>) -> Result<(Vec<u8>, u32)> {
-    tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&data))
+    tokio::task::spawn_blocking(move || super::wav::decode_wav(&data))
         .await
         .context("audio decoding task failed")?
 }

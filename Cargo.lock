@@ -2427,7 +2427,6 @@ dependencies = [
  "anyhow",
  "globset",
  "hex",
- "hmac 0.13.0",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2484,6 +2483,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wav-codec",
  "which",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
@@ -2530,7 +2530,6 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "wav-codec",
 ]
 
 [[package]]

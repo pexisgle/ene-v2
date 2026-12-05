@@ -174,7 +174,7 @@ impl PluginProvider {
             )
             .await?;
         let Audio { audio } = decode("synthesize", reply)?;
-        tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&STANDARD.decode(audio)?))
+        tokio::task::spawn_blocking(move || crate::voice::wav::decode_wav(&STANDARD.decode(audio)?))
             .await?
     }
 

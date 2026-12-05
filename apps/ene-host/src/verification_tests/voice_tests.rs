@@ -356,7 +356,7 @@ async fn voicevox_speech_reaches_the_device() -> Result<()> {
             "/synthesis",
             post(|Json(query): Json<Value>| async move {
                 assert_eq!(query["outputStereo"], false);
-                ene_rpc::pcm::encode_wav(24_000, &[3, 0, 2, 0]).unwrap()
+                crate::voice::wav::encode_wav(24_000, &[3, 0, 2, 0]).unwrap()
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

@@ -325,7 +325,7 @@ pub(crate) async fn synthesize(
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(bytes::Bytes::from(serde_json::to_vec(&query)?))?;
     let wav = exchange(model, request).await?;
-    tokio::task::spawn_blocking(move || ene_rpc::pcm::decode_wav(&wav)).await?
+    tokio::task::spawn_blocking(move || super::wav::decode_wav(&wav)).await?
 }
 
 fn form_urlencoded_query(speaker: u64, text: &str) -> String {

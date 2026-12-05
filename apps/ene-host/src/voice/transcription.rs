@@ -1,9 +1,10 @@
 //! Transcription: capture resampled to 16 kHz, then one engine call.
 
+use super::wav::encode_wav;
 use super::{TRANSCRIPTION_RATE, options::Options};
 use crate::model::Model;
 use anyhow::{Context, Result, ensure};
-use ene_rpc::pcm::{encode_wav, resample_pcm16_mono};
+use ene_rpc::pcm::resample_pcm16_mono;
 use rig_core::transcription::TranscriptionRequestBuilder;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
