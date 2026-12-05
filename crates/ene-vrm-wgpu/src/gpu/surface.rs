@@ -167,7 +167,7 @@ impl DrawPass {
             particles: ParticlePipelines::new(format),
             camera,
             camera_group,
-            encode_srgb: f32::from(!format.has_srgb_suffix()),
+            encode_srgb: f32::from(!format.is_srgb()),
         }
     }
 
@@ -403,7 +403,6 @@ fn depth(device: &Device, width: u32, height: u32) -> TextureView {
             format: DEPTH,
             usage: TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         })
         .create_view(&TextureViewDescriptor::default())
 }

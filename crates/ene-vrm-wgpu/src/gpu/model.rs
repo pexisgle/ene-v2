@@ -390,7 +390,6 @@ pub(super) fn texture(
             format: TextureFormat::Rgba8Unorm,
             usage: TextureUsages::TEXTURE_BINDING,
             view_formats: &[TextureFormat::Rgba8UnormSrgb],
-            texture_binding_view_dimension: None,
         },
         TextureDataOrder::LayerMajor,
         pixels,

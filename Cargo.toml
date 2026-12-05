@@ -75,6 +75,9 @@ http = "1"
 http-body-util = "0.1"
 jiff = "1"
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
+# naga and wgpu follow the wgpu that gpui-kit renders with, so the client
+# links one copy. Raise them together with gpui-kit.
+naga = { version = "30", default-features = false }
 parking_lot = "0.13"
 pollster = "1"
 process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
@@ -95,6 +98,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+wgpu = { version = "30", default-features = false }
 
 [profile.dev]
 opt-level = 1
