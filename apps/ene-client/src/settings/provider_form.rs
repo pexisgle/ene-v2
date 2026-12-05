@@ -370,6 +370,8 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
         .presets
         .iter()
         .filter(|preset| !preset.roles.is_empty() || preset.kind == w::ProviderKind::Agent)
+        // The local runtime's connection is made by its own setup page.
+        .filter(|preset| preset.adapter != "local")
         .map(|preset| {
             let purpose = if preset.kind == w::ProviderKind::Agent {
                 Some("作業エージェント".to_owned())

@@ -9,6 +9,7 @@
 mod actions;
 mod avatar_models;
 mod connection;
+mod local_runtime;
 mod observation;
 mod operations;
 mod requests;
@@ -171,6 +172,19 @@ pub(crate) enum Action {
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
+    /// Reads or drives the host's local inference runtime.
+    Local(LocalAction),
+}
+
+/// What the desktop asks of the host's local inference runtime.
+#[derive(Clone)]
+pub(crate) enum LocalAction {
+    Refresh,
+    Setup(w::LocalSetupRequest),
+    CheckUpdates,
+    Update,
+    Remove(String),
+    Cancel,
 }
 
 pub(crate) enum Update {
@@ -218,6 +232,8 @@ pub(crate) enum Update {
     },
     SetupFinished,
     SetupFailed(String),
+    /// The host's local runtime: hardware, installs and the running job.
+    LocalRuntime(Box<w::LocalRuntime>),
 }
 
 struct ConnectionState {

@@ -36,6 +36,17 @@ const VOICEVOX_VOICES: &[&str] = &[
     "61:中国うさぎ（ノーマル）",
 ];
 
+/// Every role the host's local runtime can fill.
+const LOCAL_ROLES: &[Role] = &[
+    Role::Dialogue,
+    Role::Work,
+    Role::Reflection,
+    Role::Perception,
+    Role::Policy,
+    Role::Embedding,
+    Role::Transcription,
+];
+
 const OPENAI: &str = "https://api.openai.com/v1";
 const SAKURA: &str = "https://api.ai.sakura.ad.jp/v1";
 const GEMINI: &str = "https://generativelanguage.googleapis.com";
@@ -94,6 +105,13 @@ const BUILT_IN: &[Row] = &[
         CHAT,
     ),
     ("OpenAI 互換", "openai-compatible", LOCAL, "", CHAT),
+    (
+        "ローカル（ene 管理）",
+        crate::local::ADAPTER,
+        crate::local::ENDPOINT,
+        "",
+        LOCAL_ROLES,
+    ),
     (
         "さくらのAI Engine Embedding",
         "sakura",
@@ -209,6 +227,7 @@ pub(crate) fn is_adapter(adapter: &str) -> bool {
         "sakura",
         "voicevox",
         "raw",
+        crate::local::ADAPTER,
     ]
     .contains(&adapter)
 }
@@ -221,6 +240,9 @@ pub(crate) fn embedding_width(adapter: &str, endpoint: &str, model: &str) -> u32
         .unwrap_or(model)
         .to_ascii_lowercase();
     match (adapter, name.as_str()) {
+        (crate::local::ADAPTER, _) => {
+            crate::local::catalog::spec(&name).map_or(0, |spec| spec.dimensions)
+        }
         ("sakura", "qwen3-embedding-4b") => 2560,
         ("sakura", _) => 1024,
         ("openai", _) if endpoint.trim_end_matches('/') == OPENAI => 1536,
@@ -248,7 +270,13 @@ fn preset(
         } else {
             0
         },
-        model_embedding_dimensions: if embedding && adapter == "sakura" {
+        model_embedding_dimensions: if adapter == crate::local::ADAPTER {
+            crate::local::catalog::MODELS
+                .iter()
+                .filter(|spec| spec.dimensions > 0)
+                .map(|spec| (spec.id.to_owned(), spec.dimensions))
+                .collect()
+        } else if embedding && adapter == "sakura" {
             [
                 ("multilingual-e5-large", 1024),
                 ("qwen3-embedding-4b", 2560),
@@ -387,7 +415,7 @@ mod tests {
                 .filter(move |row| row.roles.contains(&role.into()))
         };
         for role in CHAT {
-            assert_eq!(for_role(*role).count(), 7);
+            assert_eq!(for_role(*role).count(), 8);
             assert_eq!(
                 for_role(*role).next().map(|p| p.adapter.as_str()),
                 Some("openrouter")
@@ -401,7 +429,7 @@ mod tests {
         let widths: Vec<_> = for_role(Role::Embedding)
             .map(|p| p.embedding_dimensions)
             .collect();
-        assert_eq!(widths, [1024, 1536, 0]);
+        assert_eq!(widths, [0, 1024, 1536, 0]);
         assert_eq!(
             embedding_width("sakura", SAKURA, "sakura/qwen3-embedding-4b"),
             2560

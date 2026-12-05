@@ -10,6 +10,7 @@ mod device;
 mod error;
 mod journal;
 mod keyring;
+mod local;
 mod mcp;
 mod memory;
 mod model;

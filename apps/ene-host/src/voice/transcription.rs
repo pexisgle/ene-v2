@@ -37,6 +37,9 @@ pub(crate) async fn transcribe(
     if model.connection.adapter == "raw" {
         return raw_stt(model, &pcm, &options, cancel).await;
     }
+    if model.connection.adapter == crate::local::ADAPTER {
+        return whisper_stt(model, pcm, language, cancel).await;
+    }
     let mut request = TranscriptionRequestBuilder::new(encode_wav_16k(pcm).await?)
         .filename(Some("input.wav".into()));
     if let Some(language) = language {
@@ -96,6 +99,84 @@ async fn raw_stt(
     };
     let text = std::str::from_utf8(&body).context("the transcript is not UTF-8")?;
     Ok(text.trim().to_owned())
+}
+
+/// The host's own whisper.cpp server: a multipart form on `/inference` that
+/// answers `{"text": ...}`.
+async fn whisper_stt(
+    model: &Model,
+    pcm: Vec<u8>,
+    language: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    use rig_core::http_client::HttpClientExt as _;
+    let wav = encode_wav_16k(pcm).await?;
+    let mut boundary = [0_u8; 12];
+    getrandom::fill(&mut boundary).map_err(|_| anyhow::anyhow!("random boundary unavailable"))?;
+    let boundary = format!("ene{}", hex::encode(boundary));
+    let body = multipart(
+        &boundary,
+        &[
+            ("response_format", "json"),
+            ("temperature", "0"),
+            ("language", language.as_deref().unwrap_or("auto")),
+        ],
+        &wav,
+    );
+    let request = http::Request::post(format!(
+        "{}/inference",
+        model.endpoint.trim_end_matches('/')
+    ))
+    .header(
+        http::header::CONTENT_TYPE,
+        format!("multipart/form-data; boundary={boundary}"),
+    )
+    .body(bytes::Bytes::from(body))?;
+    let read = async {
+        let response = model
+            .http
+            .send_streaming(request)
+            .await
+            .map_err(|_| anyhow::anyhow!("the transcription endpoint is unreachable"))?;
+        ensure!(
+            response.status().is_success(),
+            "the transcription endpoint rejected the audio: {}",
+            response.status()
+        );
+        crate::model::read_stream(response, MAX_TEXT_BYTES).await
+    };
+    let body = tokio::select! {
+        () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
+        result = tokio::time::timeout(Duration::from_secs(120), read) => result??,
+    };
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        text: String,
+    }
+    let reply: Reply = serde_json::from_slice(&body).context("the transcript is not JSON")?;
+    Ok(reply.text.trim().to_owned())
+}
+
+/// A `multipart/form-data` body with text `fields` and the WAV as `file`.
+fn multipart(boundary: &str, fields: &[(&str, &str)], wav: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 /// Encodes PCM as a WAV at the transcription rate off the async runtime: an

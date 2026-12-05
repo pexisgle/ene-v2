@@ -40,6 +40,7 @@
 | `sakura` | さくらの AI Engine（読み上げは VOICEVOX 互換の `/tts/v1`） |
 | `voicevox` | VOICEVOX エンジン |
 | `raw` | 16 kHz WAV を POST して文字列を受け取る音声認識サーバー（`options` の `path`、既定は `/asr`） |
+| `local` | ホストが導入・起動する llama.cpp / whisper.cpp（[ローカル推論ランタイム](local-models.md)）。接続先は固定の `local://ene` |
 | `plugin` | プラグインの子プロセス（接続の `plugin_id` と `provider` で指定） |
 
 `openai-compatible` ができる前は互換サーバーも `openai` でした。ホストは起動時に、`api.openai.com` 以外を指す `openai` の接続を `openai-compatible` へ移し、保存済みの API キーとメモリーのベクトルはそのまま使い続けます。
