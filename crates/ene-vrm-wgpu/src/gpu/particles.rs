@@ -185,7 +185,10 @@ mod tests {
     fn pipelines_build_and_a_broken_shader_falls_back_to_round_dots() {
         // Runs wherever an adapter exists, such as Mesa's software Vulkan.
         let Ok(gpu) = Graphics::open(&super::super::instance(), None) else {
-            assert!(std::env::var_os("ENE_REQUIRE_GPU").is_none(), "no GPU adapter");
+            assert!(
+                std::env::var_os("ENE_REQUIRE_GPU").is_none(),
+                "no GPU adapter"
+            );
             return;
         };
         let mut pipelines = ParticlePipelines::new(TextureFormat::Bgra8Unorm);
