@@ -54,7 +54,7 @@ pub fn contain(command: &mut CommandWrap) {
         // The job wrapper takes its creation flags from the registered wrapper,
         // so the flags must be registered rather than set on the command.
         command.wrap(process_wrap::tokio::CreationFlags(
-            windows::Win32::System::Threading::CREATE_NO_WINDOW,
+            windows::Win32::System::Threading::CREATE_NO_WINDOW.0,
         ));
         command.wrap(process_wrap::tokio::JobObject);
     }

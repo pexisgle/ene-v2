@@ -3,7 +3,7 @@
 use super::wayland_events::{self, WaylandEvents};
 use anyhow::Result;
 use exwlshellev::{
-    WindowState,
+    ExWlEventLoopBuilder, ExWlEventLoopPreBuilder, WithConnection,
     reexport::{Anchor, KeyboardInteractivity, Layer},
 };
 use wayland_client::{
@@ -28,7 +28,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Registry {
 
 #[derive(Debug)]
 pub struct LayerShell {
-    pub state: WindowState<()>,
+    pub state: ExWlEventLoopPreBuilder<()>,
     pub events: Option<WaylandEvents>,
 }
 
@@ -47,15 +47,15 @@ pub(crate) fn open() -> Result<Option<LayerShell>> {
         return Ok(None);
     }
     let events = Some(wayland_events::WaylandEvents::open(&connection, &globals));
-    let state = WindowState::new("ene-client-avatar")
-        .with_connection(Some(connection.into()))
+    // exwlshellev attaches no buffer of its own, so wgpu owns every surface.
+    let state = ExWlEventLoopBuilder::new("ene-client-avatar")
+        .with_connection(WithConnection::from(connection))
         .with_allscreens()
-        .with_use_display_handle(true)
         .with_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right)
         .with_layer(Layer::Top)
         .with_exclusive_zone(-1)
         .with_keyboard_interacivity(KeyboardInteractivity::None)
         .with_events_transparent(true)
-        .build()?;
+        .prebuild()?;
     Ok(Some(LayerShell { state, events }))
 }

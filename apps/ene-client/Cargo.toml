@@ -18,7 +18,7 @@ clap.workspace = true
 connectrpc.workspace = true
 cpal = "0.18"
 directories = "6"
-earshot = "1.2.2"
+earshot = "2.0.0"
 private-fs = "0.2.1"
 dunce = "1"
 ene-vrm-wgpu = { path = "../../crates/ene-vrm-wgpu" }
@@ -26,11 +26,11 @@ ene-platform-os.workspace = true
 ene-rpc = { workspace = true, features = ["client-tls"] }
 ene-workspace = { workspace = true, features = ["image"] }
 flume.workspace = true
-glam = "0.33"
+glam = "0.34"
 gpui.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 rtrb.workspace = true
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -55,7 +55,7 @@ futures-util.workspace = true
 embed-resource = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-exwlshellev = "0.20.1"
+exwlshellev = "0.21.4"
 rustix.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
