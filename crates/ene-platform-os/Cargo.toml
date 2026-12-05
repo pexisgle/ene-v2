@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-libloading = "0.8"
+libloading = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
@@ -45,4 +45,4 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.14", features = ["screensaver", "image"] }
-zbus = "5.19"
+zbus = "6.6"

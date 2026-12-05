@@ -161,7 +161,7 @@ impl VoiceGate {
         if is_single_tone(&window) {
             return 0.;
         }
-        self.detector.predict_f32(&window)
+        self.detector.predict(window).as_f32()
     }
 
     fn frame(&mut self, frame: &[f32], score: f32, out: &mut Vec<Segment>) {

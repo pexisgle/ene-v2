@@ -1,6 +1,6 @@
 //! Reads desktop lock state from standard, local D-Bus services.
 
-use zbus::{Connection, Proxy, zvariant::OwnedObjectPath};
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 #[derive(Debug)]
 pub struct ScreenLock {
