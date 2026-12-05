@@ -39,7 +39,7 @@ async fn call_write(
 ) -> Result<()> {
     match action {
         Action::PutConnection(query) => {
-            let key = query.mutation.request_key.clone();
+            let key = query.connection.id.clone();
             let result = clients
                 .settings
                 .put_connection(query)
@@ -211,7 +211,6 @@ async fn speak(clients: &Clients, companion_id: String, text: String) -> Result<
     clients
         .voice
         .speak(w::SpeakRequest {
-            mutation: mutation(0),
             companion_id,
             text,
             ..Default::default()
@@ -247,13 +246,15 @@ async fn send_message(
     updates: &mpsc::Sender<Update>,
     query: w::SendRequest,
 ) -> Result<()> {
-    let key = query.mutation.request_key.clone();
+    let message_id = query.message_id.clone();
     let error = clients.chat.send(query).await.err().map(|error| {
         error
             .message
             .unwrap_or_else(|| "メッセージを送信できませんでした。".into())
     });
-    updates.send(Update::SendResult { key, error }).await?;
+    updates
+        .send(Update::SendResult { message_id, error })
+        .await?;
     Ok(())
 }
 
@@ -291,7 +292,6 @@ async fn setup_model(
     clients
         .state
         .put_companion(w::CompanionChange {
-            mutation: mutation(companion.revision),
             companion: Some(companion).into(),
             ..Default::default()
         })
@@ -316,7 +316,6 @@ async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
     clients
         .state
         .import_character(w::ImportRequest {
-            mutation: mutation(0),
             package: Some(package).into(),
             ..Default::default()
         })

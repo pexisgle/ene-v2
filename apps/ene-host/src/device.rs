@@ -78,20 +78,12 @@ pub(crate) async fn register_device(
     actor: &mut Actor,
     request: w::DeviceChange,
 ) -> Result<w::Device> {
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("register_device", &request))?;
     let mut device = request
         .device
         .into_option()
         .ok_or_else(|| invalid("device is missing"))?;
     let mut db = actor.db.acquire().await?;
-    let receipt: Option<w::Device> = store::replay(&mut db, &key.request_key, &hash).await?;
-    if let Some(saved) = &receipt {
-        device.id.clone_from(&saved.id);
-        if let Some(current) = actor.devices.get(saved.id.as_str()) {
-            return Ok(current.clone());
-        }
-    } else if device.id.is_empty() {
+    if device.id.is_empty() {
         device.id = id();
     }
     let client =
@@ -108,9 +100,6 @@ pub(crate) async fn register_device(
         &actor.device_grants,
         actor.managed_device.as_ref() == Some(&client),
     );
-    if receipt.is_none() {
-        store::acknowledge(&mut db, &key.request_key, &hash, &device).await?;
-    }
     drop(db);
     grants::update(actor, client, device).await
 }
@@ -119,18 +108,13 @@ pub(crate) async fn activate(
     actor: &mut Actor,
     request: w::ActivationRequest,
 ) -> Result<w::Activation> {
-    let key = store::key(request.mutation.as_option())?;
     actor.companion(&request.companion_id).await?;
     let companion_id = CompanionId::try_from(request.companion_id.clone())
         .map_err(|_| invalid("invalid companion identifier"))?;
     if !actor.devices.contains_key(request.device_id.as_str()) {
         return Err(missing("device not registered"));
     }
-    let hash = store::fingerprint(&("activate", &actor.cursor.epoch, &request))?;
     let mut tx = actor.db.begin().await?;
-    if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-        return Ok(saved);
-    }
     let previous = actor.activations.get(&companion_id);
     let changed = previous
         .is_none_or(|active| !request.only_if_unassigned && active.device_id != request.device_id);
@@ -159,7 +143,6 @@ pub(crate) async fn activate(
         .execute(&mut *tx)
         .await?;
     }
-    store::acknowledge(&mut tx, &key.request_key, &hash, &activated).await?;
     tx.commit().await?;
     if changed {
         let companion = &activated.companion_id;
@@ -460,14 +443,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn mutation(key: &str) -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mutation>> {
-        Some(w::Mutation {
-            request_key: key.into(),
-            ..Default::default()
-        })
-        .into()
-    }
-
     fn action(actor: &Actor) -> Result<(Operation, Action)> {
         let action = prepare_device(
             actor,
@@ -494,7 +469,6 @@ mod tests {
                     register_device(
                         actor,
                         w::DeviceChange {
-                            mutation: mutation("device"),
                             device: Some(w::Device {
                                 id: "test-device".into(),
                                 capabilities: vec![w::Capability {
@@ -515,7 +489,6 @@ mod tests {
                         w::DeviceCapabilityChange {
                             device_id: "test-device".into(),
                             names: vec!["work.read".into()],
-                            mutation: mutation("grant"),
                             ..Default::default()
                         },
                     )
@@ -524,7 +497,6 @@ mod tests {
                         actor,
                         w::ActivationRequest {
                             companion_id: "ene".into(),
-                            mutation: mutation("activate"),
                             device_id: "test-device".into(),
                             ..Default::default()
                         },
@@ -532,7 +504,6 @@ mod tests {
                     .await?;
                     actor
                         .put_rule(w::RuleChange {
-                            mutation: mutation("allow-read"),
                             rule: Some(w::Rule {
                                 operation: "work.read".into(),
                                 effect: w::RuleEffect::Allow.into(),

@@ -18,10 +18,6 @@ struct Delivery {
     work_started: bool,
 }
 
-pub(crate) fn work_key(turn: &str) -> String {
-    format!("schedule-work:{turn}")
-}
-
 #[derive(FromRow)]
 struct Schedule {
     id: String,

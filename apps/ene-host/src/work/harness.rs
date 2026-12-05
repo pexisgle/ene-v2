@@ -123,7 +123,7 @@ pub(crate) async fn run(
             host.call(move |actor| {
                 Box::pin(async move {
                     let mut db = actor.db.acquire().await?;
-                    store::put(&mut db, "acp_session", &session_key, 0, &resumable).await
+                    store::put(&mut db, "acp_session", &session_key, &resumable).await
                 })
             })
             .await?;

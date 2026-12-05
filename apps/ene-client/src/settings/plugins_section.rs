@@ -89,7 +89,6 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
         .map(|plugin| {
             let id = plugin.id.clone();
             let label = plugin.label.clone();
-            let revision = plugin.revision;
             let update_id = id.clone();
             let enabled = plugin.enabled;
             let mut changed = plugin.clone();
@@ -154,7 +153,6 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                                 window.apply_settings(
                                     Action::PutPlugin(w::PluginChange {
                                         plugin: Some(changed.clone()).into(),
-                                        mutation: mutation(revision),
                                         ..Default::default()
                                     }),
                                     cx,
@@ -184,7 +182,6 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                                     ),
                                     Action::DeletePlugin(w::DeleteRequest {
                                         id: id.clone(),
-                                        mutation: mutation(revision),
                                         ..Default::default()
                                     }),
                                     gpui,

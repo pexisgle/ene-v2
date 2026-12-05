@@ -2444,7 +2444,6 @@ dependencies = [
  "async-stream",
  "axum",
  "base64 0.23.1",
- "buffa",
  "bytes",
  "clap",
  "connectrpc",

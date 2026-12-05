@@ -102,7 +102,6 @@ pub(super) fn save_form(
                 let mut plugin = installed.cloned().unwrap_or_default();
                 plugin.path = drafts.text(0);
                 Ok(Action::PutPlugin(w::PluginChange {
-                    mutation: mutation(plugin.revision),
                     plugin: Some(plugin).into(),
                     ..Default::default()
                 }))
@@ -167,7 +166,6 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
         })
         .into();
     Ok(Action::PutConnection(w::ConnectionChange {
-        mutation: mutation(connection.revision),
         connection: Some(connection).into(),
         ..Default::default()
     }))
@@ -185,7 +183,6 @@ fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
         return Some(Action::CredentialBulk(sakura, secret));
     }
     Some(Action::Credential(w::CredentialChange {
-        mutation: mutation(settings.connection.revision),
         connection_id: settings.connection.id.clone(),
         secret: Some(secret),
         ..Default::default()
@@ -220,7 +217,6 @@ fn character_action(drafts: &Drafts<'_>) -> Action {
     })
     .into();
     Action::PutCharacter(w::CharacterChange {
-        mutation: mutation(character.revision),
         character: Some(character).into(),
         ..Default::default()
     })
@@ -297,7 +293,6 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
         });
     }
     Ok(Action::PutCompanion(w::CompanionChange {
-        mutation: mutation(companion.revision),
         companion: Some(companion).into(),
         ..Default::default()
     }))
@@ -325,7 +320,6 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
     let mut policy = (*settings.data.policy).clone();
     policy.text = drafts.text(0);
     Action::Policy(w::PolicyChange {
-        mutation: mutation(policy.revision),
         policy: Some(policy).into(),
         ..Default::default()
     })
@@ -333,7 +327,6 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
 
 fn rule_action(drafts: &Drafts<'_>) -> Action {
     Action::PutRule(w::RuleChange {
-        mutation: mutation(0),
         rule: Some(w::Rule {
             operation: drafts.text(0),
             pattern: drafts.text(1),
@@ -371,7 +364,6 @@ pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Actio
     let mut next = companion.clone();
     next.resident = resident;
     Action::PutCompanion(w::CompanionChange {
-        mutation: mutation(companion.revision),
         companion: Some(next).into(),
         ..Default::default()
     })

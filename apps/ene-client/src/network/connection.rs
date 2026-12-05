@@ -37,7 +37,6 @@ impl Clients {
         Ok(self
             .device
             .register_device(w::DeviceChange {
-                mutation: mutation(0),
                 device: Some(device).into(),
                 ..Default::default()
             })

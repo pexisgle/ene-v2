@@ -83,8 +83,6 @@ pub(crate) async fn prepare_character_export(
 /// A validated character import whose avatar is already stored by content,
 /// so a large model is never hashed or written on the host actor.
 pub(crate) struct CharacterImport {
-    mutation: w::Mutation,
-    hash: String,
     character_id: String,
     package: w::CharacterPackage,
     avatar: Option<PathBuf>,
@@ -94,8 +92,6 @@ impl CharacterImport {
     /// Checks the package and stores its avatar under `avatars`. This blocks
     /// on hashing and file IO, so it runs on a blocking thread.
     pub(crate) fn prepare(avatars: &Path, mut request: w::ImportRequest) -> Result<Self> {
-        let mutation = store::key(request.mutation.as_option())?.clone();
-        let hash = store::fingerprint(&("import_character", &request))?;
         let mut package = request
             .package
             .take()
@@ -113,8 +109,6 @@ impl CharacterImport {
             Some(store_avatar(avatars, &avatar)?)
         };
         Ok(Self {
-            mutation,
-            hash,
             character_id: request.character_id,
             package,
             avatar,
@@ -141,16 +135,11 @@ pub(crate) async fn import_character(
     import: CharacterImport,
 ) -> Result<w::Character> {
     let CharacterImport {
-        mutation,
-        hash,
         character_id,
         package,
         avatar,
     } = import;
     let mut db = actor.db.acquire().await?;
-    if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
-        return Ok(saved);
-    }
     let mut character = if character_id.is_empty() {
         w::Character {
             id: id(),
@@ -179,7 +168,7 @@ pub(crate) async fn import_character(
         character.avatar = path.to_string_lossy().into_owned();
     }
     drop(db);
-    let saved = crate::configuration::save_setting(&actor.db, &mutation, &hash, character).await?;
+    let saved = crate::configuration::save_setting(&actor.db, character).await?;
     actor.announce_snapshot().await?;
     Ok(saved)
 }
@@ -305,12 +294,6 @@ mod tests {
                     .into();
                     actor
                         .put_character(w::CharacterChange {
-                            mutation: Some(w::Mutation {
-                                request_key: "configure-voice".into(),
-                                revision: character.revision,
-                                ..Default::default()
-                            })
-                            .into(),
                             character: Some(character).into(),
                             ..Default::default()
                         })
@@ -351,11 +334,6 @@ mod tests {
         let import = CharacterImport::prepare(
             &dir.path().join("avatars"),
             w::ImportRequest {
-                mutation: Some(w::Mutation {
-                    request_key: "import-voice".into(),
-                    ..Default::default()
-                })
-                .into(),
                 package: Some(voice).into(),
                 ..Default::default()
             },
@@ -383,11 +361,6 @@ mod tests {
 
     fn avatar_import(avatar: Vec<u8>) -> w::ImportRequest {
         w::ImportRequest {
-            mutation: Some(w::Mutation {
-                request_key: "import-avatar".into(),
-                ..Default::default()
-            })
-            .into(),
             package: Some(w::CharacterPackage {
                 version: 1,
                 avatar,

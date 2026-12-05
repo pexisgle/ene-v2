@@ -66,29 +66,15 @@ pub(crate) fn body_operation_stream(
     Ok(rx)
 }
 
-fn mutation(
-    key: &str,
-    revision: i64,
-) -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mutation>> {
-    Some(w::Mutation {
-        request_key: key.into(),
-        revision,
-        ..Default::default()
-    })
-    .into()
-}
-
-fn rule_change(key: &str, revision: i64, rule: w::Rule) -> w::RuleChange {
+fn rule_change(rule: w::Rule) -> w::RuleChange {
     w::RuleChange {
-        mutation: mutation(key, revision),
         rule: Some(rule).into(),
         ..Default::default()
     }
 }
 
-fn remember(key: &str, text: &str, importance: u32) -> w::MemoryChange {
+fn remember(text: &str, importance: u32) -> w::MemoryChange {
     w::MemoryChange {
-        mutation: mutation(key, 0),
         operation: w::memory_change::Operation::Remember.into(),
         memory: Some(w::Memory {
             companion_id: "ene".into(),
@@ -101,9 +87,8 @@ fn remember(key: &str, text: &str, importance: u32) -> w::MemoryChange {
     }
 }
 
-fn device_change(key: &str, device: w::Device) -> w::DeviceChange {
+fn device_change(device: w::Device) -> w::DeviceChange {
     w::DeviceChange {
-        mutation: mutation(key, 0),
         device: Some(device).into(),
         ..Default::default()
     }
@@ -143,65 +128,13 @@ async fn host_restarts_after_using_the_native_credential_store() -> Result<()> {
 }
 
 #[tokio::test]
-async fn accepted_chat_is_replayed_after_restart() -> Result<()> {
-    let (root, host, running) = boot().await?;
-    let request = w::SendRequest {
-        companion_id: "ene".into(),
-        text: "最初の発話".into(),
-        mutation: mutation("chat-key", 0),
-        ..Default::default()
-    };
-    let initial = host
-        .call({
-            let request = request.clone();
-            move |actor| Box::pin(actor.send(request))
-        })
-        .await?;
-    stop(&host, running).await?;
-    let (host, running) = start(root.path()).await?;
-    let replay = host
-        .call({
-            let request = request.clone();
-            move |actor| Box::pin(actor.send(request))
-        })
-        .await?;
-    assert_eq!(replay.id, initial.id);
-    let error = host
-        .call(move |actor| {
-            Box::pin(actor.send(w::SendRequest {
-                text: "別の発話".into(),
-                ..request
-            }))
-        })
-        .await
-        .expect_err("same key with different content conflicts");
-    assert_eq!(
-        error.downcast_ref::<ApiError>().map(|error| error.0),
-        Some(ErrorCode::Aborted)
-    );
-    let history = host
-        .call(|actor| {
-            Box::pin(actor.history(w::HistoryRequest {
-                companion_id: "ene".into(),
-                limit: 30,
-                ..Default::default()
-            }))
-        })
-        .await?;
-    assert_eq!(history.messages.len(), 1);
-    assert_eq!(history.messages[0].text, "最初の発話");
-    stop(&host, running).await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()> {
     let (_root, host, running) = boot().await?;
     let memory = host
         .call(|actor| {
             Box::pin(crate::memory::change_memory(
                 actor,
-                remember("remember", "Hiking in alpine forests", 10),
+                remember("Hiking in alpine forests", 10),
             ))
         })
         .await?;
@@ -211,7 +144,6 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
             Box::pin(crate::memory::change_memory(
                 actor,
                 w::MemoryChange {
-                    mutation: mutation("forget", memory.revision),
                     operation: w::memory_change::Operation::Forget.into(),
                     memory: Some(memory).into(),
                     ..Default::default()
@@ -230,7 +162,6 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
         Box::pin(crate::memory::change_memory(
             actor,
             w::MemoryChange {
-                mutation: mutation("erase", forgotten.revision),
                 operation: w::memory_change::Operation::Erase.into(),
                 memory: Some(forgotten).into(),
                 ..Default::default()
@@ -240,58 +171,6 @@ async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()
     .await?;
     let explicit = search(&host, "alpine").await?;
     assert_eq!(explicit.items, [] as [ene_rpc::Memory; 0]);
-    stop(&host, running).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn retrying_remember_after_erasure_returns_a_durable_tombstone() -> Result<()> {
-    use w::memory_change::Operation;
-    use w::memory_change_result::Status;
-
-    let (root, host, running) = boot().await?;
-    let remember = remember("remember-erased", "A private detail about wildflowers", 6);
-    host.call({
-        let request = remember.clone();
-        move |actor| {
-            Box::pin(async move {
-                let memory = applied_memory(crate::memory::change_memory(actor, request).await?);
-                let erased = crate::memory::change_memory(
-                    actor,
-                    w::MemoryChange {
-                        mutation: mutation("erase-remembered", memory.revision),
-                        operation: Operation::Erase.into(),
-                        memory: Some(memory).into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                assert_eq!(erased.status, Status::Erased);
-                assert!(erased.memory.as_option().is_none());
-                Ok(())
-            })
-        }
-    })
-    .await?;
-    stop(&host, running).await?;
-
-    let (host, running) = start(root.path()).await?;
-    host.call(move |actor| Box::pin(async move {
-        let stored = sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
-            "SELECT erased,fingerprint,response FROM receipts WHERE key='remember-erased'",
-        ).fetch_one(&actor.db).await?;
-        assert_eq!(stored, (true, None, None));
-        let mut events = actor.events.subscribe();
-        let replay = crate::memory::change_memory(actor, remember).await?;
-        assert_eq!(replay.status, Status::Erased);
-        assert!(replay.memory.as_option().is_none());
-        assert!(matches!(
-            events.try_recv()?.payload,
-            Some(Payload::Notice(note)) if note.memory_status == Status::Erased && note.text.is_empty()
-        ));
-        Ok(())
-    })).await?;
-    assert_eq!(search(&host, "wildflowers").await?.items, []);
     stop(&host, running).await?;
     Ok(())
 }
@@ -360,50 +239,29 @@ async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
 }
 
 #[tokio::test]
-async fn recreated_rule_rejects_the_previous_revision_for_updates_and_deletes() -> Result<()> {
+async fn a_recreated_rule_takes_a_new_revision_and_the_last_write_wins() -> Result<()> {
     let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async {
-            let change = |key, revision, mode: w::RuleEffect| {
-                rule_change(
-                    key,
-                    revision,
-                    w::Rule {
-                        operation: "work.read".into(),
-                        effect: mode.into(),
-                        ..Default::default()
-                    },
-                )
+            let change = |mode: w::RuleEffect| {
+                rule_change(w::Rule {
+                    operation: "work.read".into(),
+                    effect: mode.into(),
+                    ..Default::default()
+                })
             };
-            let old = actor
-                .put_rule(change("create", 0, w::RuleEffect::Allow))
-                .await?;
-            let delete = |key| w::DeleteRequest {
-                mutation: mutation(key, old.revision),
+            let old = actor.put_rule(change(w::RuleEffect::Allow)).await?;
+            let delete = w::DeleteRequest {
                 id: old.id.clone(),
                 ..Default::default()
             };
-            actor.delete_record("rule", delete("delete")).await?;
-            let replacement = actor
-                .put_rule(change("recreate", 0, w::RuleEffect::Deny))
-                .await?;
+            actor.delete_record("rule", delete.clone()).await?;
+            actor.delete_record("rule", delete).await?;
+            let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
             assert_eq!(old.id, replacement.id);
             assert_ne!(old.revision, replacement.revision);
-            let stale_update = actor
-                .put_rule(change("stale-update", old.revision, w::RuleEffect::Allow))
-                .await
-                .expect_err("stale update");
-            let stale_delete = actor
-                .delete_record("rule", delete("stale-delete"))
-                .await
-                .expect_err("stale delete");
-            for error in [stale_update, stale_delete] {
-                assert_eq!(
-                    error.downcast_ref::<ApiError>().map(|e| e.0),
-                    Some(ErrorCode::Aborted)
-                );
-            }
-            assert_eq!(actor.settings().await?.rules, [replacement]);
+            let last = actor.put_rule(change(w::RuleEffect::Allow)).await?;
+            assert_eq!(actor.settings().await?.rules, [last]);
             Ok(())
         })
     })
@@ -476,7 +334,6 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
         let mut events = actor.events.subscribe();
         actor.stop_chat(w::StopRequest {
             id: "ene".into(),
-            mutation: mutation("stop-dialogue", 0),
             ..Default::default()
         }).await?;
         assert!(cancel.is_cancelled());
@@ -531,7 +388,6 @@ async fn seed_models(
 ) -> Result<w::Companion> {
     let connection = actor
         .put_connection(w::ConnectionChange {
-            mutation: mutation("provider", 0),
             connection: Some(w::Connection {
                 name: "fixture".into(),
                 endpoint,
@@ -556,7 +412,6 @@ async fn seed_models(
         }));
     actor
         .put_companion(w::CompanionChange {
-            mutation: mutation("companion", companion.revision),
             companion: Some(companion).into(),
             ..Default::default()
         })
@@ -567,11 +422,7 @@ async fn seed_models(
 /// memory that must reach the prompt but never the journal.
 async fn seed_streamed_dialogue(actor: &mut Actor, base: String) -> Result<()> {
     seed_models(actor, format!("{base}/v1"), &[Role::Dialogue], None).await?;
-    crate::memory::change_memory(
-        actor,
-        remember("secret-memory", "pinned memory for this prompt only", 10),
-    )
-    .await?;
+    crate::memory::change_memory(actor, remember("pinned memory for this prompt only", 10)).await?;
     Ok(())
 }
 
@@ -580,19 +431,16 @@ async fn seed_streamed_dialogue(actor: &mut Actor, base: String) -> Result<()> {
 async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
     crate::device::register_device(
         actor,
-        device_change(
-            "dialogue-device",
-            w::Device {
-                id: "fixture-desktop".into(),
-                eyes_enabled: true,
-                capabilities: vec![w::Capability {
-                    name: "eye.watch".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    ..Default::default()
-                }],
+        device_change(w::Device {
+            id: "fixture-desktop".into(),
+            eyes_enabled: true,
+            capabilities: vec![w::Capability {
+                name: "eye.watch".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
                 ..Default::default()
-            },
-        ),
+            }],
+            ..Default::default()
+        }),
     )
     .await?;
     crate::device::grants::set(
@@ -600,7 +448,6 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
         w::DeviceCapabilityChange {
             device_id: "fixture-desktop".into(),
             names: vec!["eye.watch".into()],
-            mutation: mutation("grant-eyes", 0),
             ..Default::default()
         },
     )
@@ -609,7 +456,6 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
         actor,
         w::ActivationRequest {
             companion_id: "ene".into(),
-            mutation: mutation("dialogue-active", 0),
             device_id: "fixture-desktop".into(),
             ..Default::default()
         },
@@ -694,7 +540,6 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
     wait_for_observation(&host).await?;
     host.call(|actor| {
         Box::pin(actor.send(w::SendRequest {
-            mutation: mutation("dialogue", 0),
             companion_id: "ene".into(),
             text: "Hello".into(),
             ..Default::default()
@@ -831,7 +676,6 @@ async fn seed_embedding_role(actor: &mut Actor) -> Result<()> {
     });
     actor
         .put_companion(w::CompanionChange {
-            mutation: mutation("embedding-role", companion.revision),
             companion: Some(companion).into(),
             ..Default::default()
         })
@@ -859,7 +703,6 @@ async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Resu
                 let events = actor.events.subscribe();
                 actor
                     .send(w::SendRequest {
-                        mutation: mutation("dialogue", 0),
                         companion_id: "ene".into(),
                         text: "Hello".into(),
                         ..Default::default()
@@ -879,7 +722,6 @@ async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Resu
             crate::memory::change_memory(
                 actor,
                 w::MemoryChange {
-                    mutation: mutation("erase", memory.revision),
                     operation: w::memory_change::Operation::Erase.into(),
                     memory: Some(memory).into(),
                     ..Default::default()
@@ -928,7 +770,6 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
                     .send_work(w::WorkInput {
                         companion_id: "ene".into(),
                         instruction: "summarize the notes".into(),
-                        mutation: mutation("start-work", 0),
                         ..Default::default()
                     })
                     .await
@@ -952,7 +793,6 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
                     .end_work(
                         w::StopRequest {
                             id: receipt.session_id.clone(),
-                            mutation: mutation("emergency-stop", 0),
                             ..Default::default()
                         },
                         false,
@@ -990,7 +830,7 @@ async fn seed_journal(actor: &mut Actor, companion_id: &str, count: usize) -> Re
                     text: format!("entry {index}"),
                     time: 1_700_000_000 + index as i64,
                 },
-                receipt: None,
+                client_id: None,
             })
             .await?;
     }
@@ -1047,12 +887,12 @@ async fn history_pages_cross_the_resident_boundary_without_skipping_positions() 
 }
 
 #[tokio::test]
-async fn restart_replays_a_request_key_older_than_the_resident_history() -> Result<()> {
+async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Result<()> {
     let (root, host, running) = boot().await?;
     let request = w::SendRequest {
         companion_id: "ene".into(),
         text: "old request".into(),
-        mutation: mutation("old-request-key", 0),
+        message_id: "draft-1".into(),
         ..Default::default()
     };
     let receipt = host
@@ -1081,17 +921,6 @@ async fn restart_replays_a_request_key_older_than_the_resident_history() -> Resu
     host.call(move |actor| {
         Box::pin(async move {
             assert_eq!(actor.send(request.clone()).await?.id, receipt.id);
-            let error = actor
-                .send(w::SendRequest {
-                    text: "different request".into(),
-                    ..request
-                })
-                .await
-                .expect_err("the indexed key is already bound to the original request");
-            assert_eq!(
-                error.downcast_ref::<ApiError>().map(|error| error.0),
-                Some(ErrorCode::Aborted)
-            );
             assert_eq!(actor.journal("ene").await?.len(), 131);
             Ok(())
         })
@@ -1111,7 +940,6 @@ async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
                 let stored = crate::memory::put_mind(
                     actor,
                     w::MindChange {
-                        mutation: mutation("reflection-mind", 0),
                         companion_id: "ene".into(),
                         mind: Some(w::Mind {
                             emotion: "calm".into(),
@@ -1175,7 +1003,6 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
                 let stored = crate::memory::put_mind(
                     actor,
                     w::MindChange {
-                        mutation: mutation("patch-mind", 0),
                         companion_id: "ene".into(),
                         mind: Some(w::Mind {
                             emotion: "calm".into(),
@@ -1245,7 +1072,6 @@ async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
             let remembered = crate::memory::change_memory(
                 actor,
                 w::MemoryChange {
-                    mutation: mutation("forgotten-remember", 0),
                     operation: w::memory_change::Operation::Remember.into(),
                     memory: Some(w::Memory {
                         companion_id: "ene".into(),
@@ -1263,7 +1089,6 @@ async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
             let _forgotten = crate::memory::change_memory(
                 actor,
                 w::MemoryChange {
-                    mutation: mutation("forgotten-forget", remembered.revision),
                     operation: w::memory_change::Operation::Forget.into(),
                     memory: Some(remembered.clone()).into(),
                     ..Default::default()
@@ -1323,7 +1148,6 @@ async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
             let remembered = crate::memory::change_memory(
                 actor,
                 w::MemoryChange {
-                    mutation: mutation("correct-remember", 0),
                     operation: w::memory_change::Operation::Remember.into(),
                     memory: Some(w::Memory {
                         companion_id: "ene".into(),
@@ -1388,17 +1212,13 @@ async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
         Box::pin(async move {
             seed_journal(actor, "ene", 2).await?;
             let original = applied_memory(
-                crate::memory::change_memory(
-                    actor,
-                    remember("original-color", "The favorite color is red.", 5),
-                )
-                .await?,
+                crate::memory::change_memory(actor, remember("The favorite color is red.", 5))
+                    .await?,
             );
             let corrected = applied_memory(
                 crate::memory::change_memory(
                     actor,
                     w::MemoryChange {
-                        mutation: mutation("correct-color", original.revision),
                         operation: Operation::Correct.into(),
                         memory: Some(w::Memory {
                             text: "The favorite color is blue.".into(),

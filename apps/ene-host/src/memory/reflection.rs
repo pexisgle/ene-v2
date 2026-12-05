@@ -66,14 +66,7 @@ pub(crate) async fn commit_reflection(
     .execute(&mut *tx)
     .await?;
     if unchanged && let Some(patch) = patch {
-        store::put(
-            &mut tx,
-            "mind",
-            companion,
-            progress.mind_revision,
-            &patched(&current, &patch),
-        )
-        .await?;
+        store::put(&mut tx, "mind", companion, &patched(&current, &patch)).await?;
     }
     tx.commit().await?;
     actor.journal(companion).await?.restore_summary().await

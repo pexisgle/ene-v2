@@ -52,13 +52,12 @@ async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
         }],
         ..Default::default()
     };
-    crate::device::register_device(actor, device_change("device", device)).await?;
+    crate::device::register_device(actor, device_change(device)).await?;
     crate::device::grants::set(
         actor,
         w::DeviceCapabilityChange {
             device_id: "test-display".into(),
             names: vec!["desktop.input".into()],
-            mutation: mutation("grant-screen", 0),
             ..Default::default()
         },
     )
@@ -67,7 +66,6 @@ async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
         actor,
         w::ActivationRequest {
             companion_id: "ene".into(),
-            mutation: mutation("activate", 0),
             device_id: "test-display".into(),
             ..Default::default()
         },
@@ -150,7 +148,6 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
     let receipt = host
         .call(|actor| {
             Box::pin(actor.send_work(w::WorkInput {
-                mutation: mutation("screen-work", 0),
                 companion_id: "ene".into(),
                 instruction: "Capture my current screen.".into(),
                 ..Default::default()
@@ -223,20 +220,16 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                 let generation = seed_screen_work(actor, endpoint).await?;
                 crate::device::register_device(
                     actor,
-                    device_change(
-                        "other-device",
-                        w::Device {
-                            id: "other-device".into(),
-                            ..Default::default()
-                        },
-                    ),
+                    device_change(w::Device {
+                        id: "other-device".into(),
+                        ..Default::default()
+                    }),
                 )
                 .await?;
                 let (_, other) =
                     crate::device::subscribe_operations(actor, "other-device".into(), 0)?;
                 actor
                     .put_rule(w::RuleChange {
-                        mutation: mutation("allow-capture", 0),
                         rule: Some(w::Rule {
                             operation: "desktop.input".into(),
                             effect: w::RuleEffect::Allow.into(),
@@ -248,7 +241,6 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                     .await?;
                 let run = actor
                     .send_work(w::WorkInput {
-                        mutation: mutation("capture-work", 0),
                         companion_id: "ene".into(),
                         instruction: "Capture my current screen.".into(),
                         ..Default::default()

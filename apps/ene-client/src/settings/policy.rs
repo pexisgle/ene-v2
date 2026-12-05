@@ -89,7 +89,6 @@ fn mode_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyEleme
             theme,
             widgets::deferred(cx, move |window, gpui, cx| {
                 let action = Action::Policy(w::PolicyChange {
-                    mutation: mutation(changed.revision),
                     policy: Some(changed.clone()).into(),
                     ..Default::default()
                 });
@@ -134,7 +133,7 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
                 && rule.pattern.is_empty()
                 && rule.effect == w::RuleEffect::Allow
         })
-        .map(|rule| (rule.id.clone(), rule.revision));
+        .map(|rule| rule.id.clone());
     widgets::row_frame(
         true,
         "作業フォルダーの確認を省略",
@@ -152,13 +151,11 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
             theme,
             widgets::deferred(cx, move |window, _, cx| {
                 let action = match &allowed {
-                    Some((id, revision)) => Action::DeleteRule(w::DeleteRequest {
-                        mutation: mutation(*revision),
+                    Some(id) => Action::DeleteRule(w::DeleteRequest {
                         id: id.clone(),
                         ..Default::default()
                     }),
                     None => Action::PutRule(w::RuleChange {
-                        mutation: mutation(0),
                         rule: Some(w::Rule {
                             operation: "work.*".into(),
                             effect: w::RuleEffect::Allow.into(),
@@ -231,7 +228,6 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
         .iter()
         .map(|rule| {
             let id = rule.id.clone();
-            let revision = rule.revision;
             let label = rule_label(rule);
             div()
                 .w_full()
@@ -266,7 +262,6 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                             Confirmation::new("ルールを解除しますか？", "解除する", Icon::Shield)
                                 .subject(label.clone()),
                             Action::DeleteRule(w::DeleteRequest {
-                                mutation: mutation(revision),
                                 id: id.clone(),
                                 ..Default::default()
                             }),

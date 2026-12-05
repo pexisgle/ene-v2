@@ -1,6 +1,6 @@
 use crate::{
     actor::{Actor, Host, id},
-    error::{conflict, invalid},
+    error::{invalid, missing},
     store,
 };
 use anyhow::Result;
@@ -9,21 +9,15 @@ use std::path::Path;
 #[cfg(test)]
 use tokio::sync::oneshot;
 
-pub(crate) async fn set(
-    host: Host,
-    receipt_key: [u8; 32],
-    request: w::CredentialChange,
-) -> Result<w::Empty> {
-    set_with(host, receipt_key, request, crate::keyring::set_secret).await
+pub(crate) async fn set(host: Host, request: w::CredentialChange) -> Result<w::Empty> {
+    set_with(host, request, crate::keyring::set_secret).await
 }
 
 async fn set_with(
     host: Host,
-    receipt_key: [u8; 32],
     request: w::CredentialChange,
     mut write: impl FnMut(&Path, &str, Option<&str>) -> Result<()> + Send + 'static,
 ) -> Result<w::Empty> {
-    let key = store::key(request.mutation.as_option())?.clone();
     if request
         .secret
         .as_ref()
@@ -31,31 +25,13 @@ async fn set_with(
     {
         return Err(invalid("invalid credential length"));
     }
-    let hash = hex::encode(ene_core::digest::hmac_sha256(
-        &receipt_key,
-        &serde_json::to_vec(&("set_credential", &request))?,
-    )?);
     let connection_id = request.connection_id;
-    let prepared = host
+    let state = host
         .call({
-            let key = key.clone();
-            let hash = hash.clone();
+            let connection_id = connection_id.clone();
             move |actor| {
                 Box::pin(async move {
-                    if store::replay::<w::Empty>(
-                        &mut *actor.db.acquire().await?,
-                        &key.request_key,
-                        &hash,
-                    )
-                    .await?
-                    .is_some()
-                    {
-                        return Ok(None);
-                    }
                     let connection = actor.connection(&connection_id).await?;
-                    if connection.revision != key.revision {
-                        return Err(conflict("provider changed"));
-                    }
                     if connection.credential_env.is_some()
                         || (connection.kind == w::ProviderKind::McpStdio
                             && connection.secret_env_var.trim().is_empty())
@@ -64,14 +40,11 @@ async fn set_with(
                             "this provider does not accept a keychain credential",
                         ));
                     }
-                    Ok(Some((actor.state.clone(), connection)))
+                    Ok(actor.state.clone())
                 })
             }
         })
         .await?;
-    let Some((state, connection)) = prepared else {
-        return Ok(w::Empty::default());
-    };
     super::staged(
         move || {
             let slot = request.secret.as_ref().map(|_| id());
@@ -87,7 +60,7 @@ async fn set_with(
         async move |slot, accept| {
             host.call(move |actor| {
                 Box::pin(async move {
-                    let retired = publish(actor, connection, key, &hash, slot).await?;
+                    let retired = publish(actor, &connection_id, slot).await?;
                     let _closed = accept.send(retired);
                     Ok(w::Empty::default())
                 })
@@ -98,22 +71,20 @@ async fn set_with(
     .await
 }
 
+/// Points the connection at its new keychain slot and returns the slot it
+/// replaced. The connection is read again here, so an edit made while the
+/// keychain was busy is kept.
 async fn publish(
     actor: &mut Actor,
-    mut connection: w::Connection,
-    key: w::Mutation,
-    hash: &str,
+    connection_id: &str,
     slot: Option<String>,
 ) -> Result<Option<String>> {
     let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
-    if store::replay::<w::Empty>(&mut tx, &key.request_key, hash)
+    let mut connection = store::get::<w::Connection>(&mut tx, "connection", connection_id)
         .await?
-        .is_some()
-    {
-        return Ok(slot);
-    }
+        .ok_or_else(|| missing("provider not found"))?;
     connection.credential_configured = slot.is_some();
-    store::put_setting(&mut tx, key.revision, &mut connection).await?;
+    store::put_setting(&mut tx, &mut connection).await?;
     let retired = sqlx::query_scalar::<_, String>(
         "DELETE FROM credentials WHERE connection_id=? RETURNING slot",
     )
@@ -129,7 +100,6 @@ async fn publish(
             .execute(&mut *tx)
             .await?;
     }
-    store::acknowledge(&mut tx, &key.request_key, hash, &w::Empty::default()).await?;
     tx.commit().await?;
     actor.models.mcp.evict(&connection.id).await;
     Ok(retired)
@@ -137,31 +107,24 @@ async fn publish(
 
 #[cfg(test)]
 #[tokio::test]
-async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() -> Result<()> {
+async fn a_slow_keychain_write_keeps_edits_made_meanwhile_and_retires_the_old_slot() -> Result<()> {
     let state = tempfile::tempdir()?;
     let (host, running) = Actor::start(state.path().to_owned()).await?;
-    let connection = host
-        .call(|actor| {
-            Box::pin(async move {
-                let mut tx = actor.db.begin().await?;
-                let mut connection = w::Connection {
-                    id: "provider".into(),
-                    ..Default::default()
-                };
-                store::put_setting(&mut tx, 0, &mut connection).await?;
-                tx.commit().await?;
-                Ok(connection)
-            })
+    host.call(|actor| {
+        Box::pin(async move {
+            let mut tx = actor.db.begin().await?;
+            let mut connection = w::Connection {
+                id: "provider".into(),
+                ..Default::default()
+            };
+            store::put_setting(&mut tx, &mut connection).await?;
+            tx.commit().await?;
+            Ok(())
         })
-        .await?;
-    let mut request = w::CredentialChange {
-        mutation: Some(w::Mutation {
-            request_key: "waiting-keychain".into(),
-            revision: connection.revision,
-            ..Default::default()
-        })
-        .into(),
-        connection_id: connection.id.clone(),
+    })
+    .await?;
+    let request = w::CredentialChange {
+        connection_id: "provider".into(),
         secret: Some("test".into()),
         ..Default::default()
     };
@@ -170,15 +133,15 @@ async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() ->
     let mut pause = Some((started, release));
     let write = tokio::spawn(set_with(
         host.clone(),
-        [1; 32],
         request.clone(),
         move |state, account, secret| {
             let slot = state.join(account);
             if let Some(secret) = secret {
                 std::fs::write(&slot, secret)?;
-                let (started, release) = pause.take().expect("a single staged write");
-                let _closed = started.send(slot);
-                release.blocking_recv()?;
+                if let Some((started, release)) = pause.take() {
+                    let _closed = started.send(slot);
+                    release.blocking_recv()?;
+                }
             } else {
                 std::fs::remove_file(slot)?;
             }
@@ -186,35 +149,40 @@ async fn a_slow_keychain_write_allows_updates_and_retires_the_obsolete_slot() ->
         },
     ));
     let slot = slot.await?;
-    assert!(slot.exists());
-    let revision = tokio::time::timeout(
+    // The actor stays free while the keychain is busy.
+    tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        host.call(move |actor| {
+        host.call(|actor| {
             Box::pin(async move {
                 let mut tx = actor.db.begin().await?;
-                let mut updated = connection;
+                let mut updated = actor.connection("provider").await?;
                 updated.name = "updated during keychain access".into();
-                store::put_setting(&mut tx, updated.revision, &mut updated).await?;
+                store::put_setting(&mut tx, &mut updated).await?;
                 tx.commit().await?;
-                Ok(updated.revision)
+                Ok(())
             })
         }),
     )
     .await??;
     let _closed = resume.send(());
-    assert!(write.await?.is_err());
-    assert!(!slot.exists());
+    write.await??;
+    let connection = host
+        .call(|actor| Box::pin(async move { actor.connection("provider").await }))
+        .await?;
+    assert_eq!(connection.name, "updated during keychain access");
+    assert!(connection.credential_configured);
+    assert!(slot.exists());
 
-    request.mutation.as_option_mut().unwrap().revision = revision;
-    set_with(host.clone(), [1; 32], request.clone(), |_, _, _| Ok(())).await?;
-    let never_write =
-        |_: &Path, _: &str, _: Option<&str>| anyhow::bail!("unexpected keychain write");
-    set_with(host.clone(), [1; 32], request.clone(), never_write).await?;
-    request.secret = Some("different".into());
-    let error = set_with(host.clone(), [1; 32], request, never_write)
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "request key already used");
+    let cleared = w::CredentialChange {
+        secret: None,
+        ..request
+    };
+    set_with(host.clone(), cleared, |state, account, secret| {
+        assert!(secret.is_none(), "clearing writes no secret");
+        Ok(std::fs::remove_file(state.join(account))?)
+    })
+    .await?;
+    assert!(!slot.exists());
     host.shutdown.cancel();
     running.await?;
     Ok(())

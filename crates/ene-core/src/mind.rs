@@ -228,19 +228,14 @@ pub struct Summary {
 pub enum Record {
     Entry {
         message: Message,
-        receipt: Option<Receipt>,
+        /// The id the client gave a message it sent, so a resend is taken once.
+        client_id: Option<String>,
     },
     Summary(Summary),
     Injection {
         turn_id: String,
         memories: Vec<(String, i64)>,
     },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Receipt {
-    pub key: String,
-    pub fingerprint: String,
 }
 
 #[derive(Debug)]

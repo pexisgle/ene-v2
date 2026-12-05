@@ -273,8 +273,8 @@ impl Actor {
                 ..Default::default()
             };
             let mut tx = self.db.begin().await?;
-            store::put_setting(&mut tx, 0, &mut character).await?;
-            store::put_setting(&mut tx, 0, &mut companion).await?;
+            store::put_setting(&mut tx, &mut character).await?;
+            store::put_setting(&mut tx, &mut companion).await?;
             tx.commit().await?;
         }
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;

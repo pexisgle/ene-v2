@@ -14,8 +14,8 @@ use std::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-pub(super) fn router(host: Host, guard: auth::Guard, receipt_key: [u8; 32]) -> axum::Router {
-    let api = Arc::new(Api(host, receipt_key));
+pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
+    let api = Arc::new(Api(host));
     let router = w::HostServiceExt::register(api.clone(), connectrpc::Router::new());
     let router = w::ChatServiceExt::register(api.clone(), router);
     let router = w::SettingsServiceExt::register(api.clone(), router);
@@ -33,7 +33,7 @@ pub(super) fn router(host: Host, guard: auth::Guard, receipt_key: [u8; 32]) -> a
         .layer(middleware::from_fn_with_state(guard, auth::authenticate))
 }
 
-struct Api(Host, [u8; 32]);
+struct Api(Host);
 
 impl Api {
     async fn run_job<T: Send + 'static>(
@@ -409,7 +409,7 @@ impl w::VoiceService for Api {
                 {
                     let capture = crate::voice::AudioCapture {
                         device, generation, rate, pcm: buffer.clone(),
-                        request_key: chunk.request_key.clone(), diagnostic, finalize: false,
+                        diagnostic, finalize: false,
                     };
                     match guarded(&host, crate::voice::transcribe_capture(&host, capture)).await {
                         Ok(transcription) => yield transcription,
@@ -417,13 +417,13 @@ impl w::VoiceService for Api {
                     }
                 }
                 if chunk.commit && let Some((device, generation, rate, diagnostic)) = binding.take() {
-                    if device != chunk.device_id || generation != chunk.generation || chunk.request_key.is_empty() || diagnostic != chunk.diagnostic {
+                    if device != chunk.device_id || generation != chunk.generation || diagnostic != chunk.diagnostic {
                         Err(ConnectError::aborted("audio commit does not match its source"))?;
                     }
                     interim = Interim::default();
                     let capture = crate::voice::AudioCapture {
                         device, generation, rate, pcm: std::mem::take(&mut buffer),
-                        request_key: chunk.request_key, diagnostic, finalize: true,
+                        diagnostic, finalize: true,
                     };
                     yield guarded(&host, crate::voice::transcribe_capture(&host, capture)).await?;
                 }
@@ -579,11 +579,6 @@ mod tests {
         let client = w::HostServiceClient::new(http, config);
         let character = client
             .import_character(w::ImportRequest {
-                mutation: Some(w::Mutation {
-                    request_key: "import-large".into(),
-                    ..Default::default()
-                })
-                .into(),
                 package: Some(w::CharacterPackage {
                     version: 1,
                     avatar: large_vrm(8 * 1024 * 1024),
@@ -632,11 +627,6 @@ mod tests {
         for dev in ["dev-a", "dev-b"] {
             clients
                 .register_device(w::DeviceChange {
-                    mutation: Some(w::Mutation {
-                        request_key: format!("reg-{dev}"),
-                        ..Default::default()
-                    })
-                    .into(),
                     device: Some(w::Device {
                         id: dev.into(),
                         label: dev.into(),
@@ -649,11 +639,6 @@ mod tests {
         }
         let active_a = clients
             .activate(w::ActivationRequest {
-                mutation: Some(w::Mutation {
-                    request_key: "act-a".into(),
-                    ..Default::default()
-                })
-                .into(),
                 device_id: "dev-a".into(),
                 companion_id: "ene".into(),
                 ..Default::default()
@@ -669,11 +654,6 @@ mod tests {
             .await?;
         clients
             .activate(w::ActivationRequest {
-                mutation: Some(w::Mutation {
-                    request_key: "act-b".into(),
-                    ..Default::default()
-                })
-                .into(),
                 device_id: "dev-b".into(),
                 companion_id: "ene".into(),
                 ..Default::default()

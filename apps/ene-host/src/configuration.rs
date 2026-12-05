@@ -49,8 +49,6 @@ impl Actor {
         &mut self,
         request: w::CharacterChange,
     ) -> Result<w::Character> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_character", &request))?;
         let mut value = request
             .character
             .into_option()
@@ -64,7 +62,7 @@ impl Actor {
             value.id = id();
         }
         identifier(&value.id)?;
-        let saved = save_setting(&self.db, key, &hash, value).await?;
+        let saved = save_setting(&self.db, value).await?;
         self.announce_snapshot().await?;
         Ok(saved)
     }
@@ -73,8 +71,6 @@ impl Actor {
         &mut self,
         request: w::CompanionChange,
     ) -> Result<w::Companion> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_companion", &request))?;
         let mut value = request
             .companion
             .into_option()
@@ -84,17 +80,13 @@ impl Actor {
         }
         identifier(&value.id)?;
         let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
         let character = store::get::<w::Character>(&mut db, "character", &value.character_id)
             .await?
             .ok_or_else(|| missing("character not found"))?;
         if value.name.trim().is_empty() {
             value.name = character.profile.name.clone();
         }
-        if key.revision > 0
-            && (!value.avatar_override.is_set() || !value.voice_override.is_set())
+        if (!value.avatar_override.is_set() || !value.voice_override.is_set())
             && let Some(previous) =
                 store::get::<w::Companion>(&mut db, "companion", &value.id).await?
         {
@@ -125,7 +117,7 @@ impl Actor {
             }
         }
         drop(db);
-        let saved = save_setting(&self.db, key, &hash, value).await?;
+        let saved = save_setting(&self.db, value).await?;
         self.announce_snapshot().await?;
         Ok(saved)
     }
@@ -134,8 +126,6 @@ impl Actor {
         &mut self,
         request: w::ConnectionChange,
     ) -> Result<w::Connection> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_connection", &request))?;
         let mut value = request
             .connection
             .into_option()
@@ -147,11 +137,6 @@ impl Actor {
         if value.name.trim().is_empty() {
             return Err(invalid("provider name required"));
         }
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-        drop(db);
         check_kind(&value)?;
         let mut db = self.db.acquire().await?;
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
@@ -168,13 +153,12 @@ impl Actor {
         if value.kind == w::ProviderKind::Search && value.enabled {
             for mut other in store::list::<w::Connection>(&mut tx, "connection").await? {
                 if other.id != value.id && other.enabled && other.kind == w::ProviderKind::Search {
-                    let previous = other.revision;
                     other.enabled = false;
-                    store::put_setting(&mut tx, previous, &mut other).await?;
+                    store::put_setting(&mut tx, &mut other).await?;
                 }
             }
         }
-        store::put_setting(&mut tx, key.revision, &mut value).await?;
+        store::put_setting(&mut tx, &mut value).await?;
         if rebind {
             sqlx::query("UPDATE credentials SET destination=? WHERE connection_id=?")
                 .bind(crate::model::receiver(&value)?)
@@ -182,15 +166,12 @@ impl Actor {
                 .execute(&mut *tx)
                 .await?;
         }
-        store::acknowledge(&mut tx, &key.request_key, &hash, &value).await?;
         tx.commit().await?;
         self.models.mcp.evict(&value.id).await;
         Ok(value)
     }
 
     pub(crate) async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_policy", &request))?;
         let mut value = request
             .policy
             .into_option()
@@ -198,13 +179,14 @@ impl Actor {
         if value.text.len() > 12_000 {
             return Err(invalid("policy exceeds size limit"));
         }
-        value.revision = key.revision + 1;
-        save(&self.db, "policy", key, "owner", &hash, value).await
+        let mut db = self.db.acquire().await?;
+        let previous: Option<w::Policy> = store::get(&mut db, "policy", "owner").await?;
+        value.revision = previous.map_or(0, |policy| policy.revision) + 1;
+        drop(db);
+        save(&self.db, "policy", "owner", value).await
     }
 
     pub(crate) async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("put_rule", &request))?;
         let mut value = request
             .rule
             .into_option()
@@ -231,7 +213,7 @@ impl Actor {
             return Err(invalid("rule scope differs from its ID"));
         }
         value.id = rule_id;
-        save_setting(&self.db, key, &hash, value).await
+        save_setting(&self.db, value).await
     }
 
     pub(crate) async fn delete_record(
@@ -239,14 +221,9 @@ impl Actor {
         kind: &'static str,
         request: w::DeleteRequest,
     ) -> Result<w::Empty> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("delete", kind, &request))?;
         let mut tx = self.db.begin().await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;
-        store::delete(&mut tx, kind, &request.id, key.revision).await?;
+        store::delete(&mut tx, kind, &request.id).await?;
         if kind == "companion" {
             sqlx::query("DELETE FROM schedules WHERE companion_id=?")
                 .bind(&request.id)
@@ -259,7 +236,6 @@ impl Actor {
         }
         let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
         let response = w::Empty::default();
-        store::acknowledge(&mut tx, &key.request_key, &hash, &response).await?;
         tx.commit().await?;
         match kind {
             "connection" => self.models.mcp.evict(&request.id).await,

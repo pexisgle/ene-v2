@@ -28,11 +28,7 @@ impl w::SettingsService for Api {
         _: RequestContext,
         request: ServiceRequest<'_, w::CredentialChange>,
     ) -> ServiceResult<w::Empty> {
-        let job = crate::configuration::credential::set(
-            self.0.clone(),
-            self.1,
-            request.to_owned_message(),
-        );
+        let job = crate::configuration::credential::set(self.0.clone(), request.to_owned_message());
         Response::ok(self.run_job(job).await.map_err(rpc)?)
     }
     unary!(put_policy, w::PolicyChange, w::Policy, |actor, req| actor

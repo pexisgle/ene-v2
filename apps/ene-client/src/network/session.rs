@@ -440,7 +440,6 @@ pub(super) async fn activate(
     Ok(clients
         .device
         .activate(w::ActivationRequest {
-            mutation: mutation(0),
             device_id: device.into(),
             companion_id: companion.into(),
             only_if_unassigned,
@@ -448,18 +447,6 @@ pub(super) async fn activate(
         })
         .await?
         .into_owned())
-}
-
-/// A mutation stamped with a fresh request key, so the host can deduplicate.
-pub(crate) fn mutation(
-    revision: i64,
-) -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mutation>> {
-    Some(w::Mutation {
-        request_key: id(),
-        revision,
-        ..Default::default()
-    })
-    .into()
 }
 
 pub(crate) fn id() -> String {

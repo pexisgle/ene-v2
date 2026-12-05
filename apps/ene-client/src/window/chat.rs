@@ -69,9 +69,9 @@ fn send_with(window: &mut Window, text: &str, cx: &mut Context<Window>) {
         })
         .map_or_else(
             || w::SendRequest {
-                mutation: mutation(0),
                 companion_id: window.companion.clone(),
                 text: merge(text, files),
+                message_id: crate::network::id(),
                 ..Default::default()
             },
             |draft| draft.request.clone(),

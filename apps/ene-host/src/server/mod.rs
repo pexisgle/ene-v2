@@ -19,7 +19,6 @@ pub(crate) async fn test_endpoint(
     let router = api::router(
         host,
         auth::Guard::with_allowed_hosts("test-token".into(), ""),
-        [1; 32],
     );
     let server = tokio::spawn(async move {
         axum::serve(listener, router)
@@ -67,17 +66,14 @@ pub async fn run(args: HostArgs) -> Result<()> {
         let shutdown = host.shutdown.clone();
         let exit_on_stdin_eof = args.exit_on_stdin_eof;
         let desktop_parent = args.desktop_parent;
-        axum::serve(
-            listener,
-            api::router(host.clone(), guard, access.receipt_key),
-        )
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                () = wait_for_shutdown(exit_on_stdin_eof, desktop_parent) => shutdown.cancel(),
-                () = shutdown.cancelled() => {},
-            }
-        })
-        .await?;
+        axum::serve(listener, api::router(host.clone(), guard))
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    () = wait_for_shutdown(exit_on_stdin_eof, desktop_parent) => shutdown.cancel(),
+                    () = shutdown.cancelled() => {},
+                }
+            })
+            .await?;
         Ok(())
     }
     .await;

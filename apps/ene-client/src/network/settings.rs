@@ -75,7 +75,6 @@ async fn save_credential(
     clients
         .settings
         .set_credential(w::CredentialChange {
-            mutation: mutation(connection.revision),
             connection_id: connection.id.clone(),
             secret: Some(secret),
             ..Default::default()
@@ -145,7 +144,6 @@ pub(super) async fn save_connection(
     Ok(clients
         .settings
         .put_connection(w::ConnectionChange {
-            mutation: mutation(connection.revision),
             connection: Some(connection).into(),
             ..Default::default()
         })
@@ -273,7 +271,6 @@ pub(super) async fn setup_voice(
         clients
             .state
             .put_character(w::CharacterChange {
-                mutation: mutation(character.revision),
                 character: Some(character).into(),
                 ..Default::default()
             })
@@ -287,7 +284,6 @@ pub(super) async fn setup_voice(
         clients
             .state
             .put_companion(w::CompanionChange {
-                mutation: mutation(companion.revision),
                 companion: Some(companion).into(),
                 ..Default::default()
             })

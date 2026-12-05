@@ -14,7 +14,7 @@ use crate::{
     store,
 };
 use anyhow::Result;
-use ene_core::mind::{Message, Prompt, Receipt, Record, Role};
+use ene_core::mind::{Message, Prompt, Record, Role};
 use ene_rpc::{self as w, event::Payload, model_selection};
 use rig_core::{
     completion::ToolDefinition,
@@ -45,15 +45,14 @@ struct Conversation {
 
 impl Actor {
     pub(crate) async fn send(&mut self, request: w::SendRequest) -> Result<w::Receipt> {
-        let mutation = store::key(request.mutation.as_option())?;
         let companion = self.companion(&request.companion_id).await?;
-        let hash = store::fingerprint(&("chat", &request))?;
         Self::validate_input(&request.text)?;
-        if let Some(id) = self
-            .journal(&companion.id)
-            .await?
-            .receipt(&mutation.request_key, &hash)
-            .await?
+        if request.message_id.len() > 128 {
+            return Err(crate::error::invalid("message id too long"));
+        }
+        let client_id = Some(request.message_id.clone()).filter(|id| !id.is_empty());
+        if let Some(client_id) = &client_id
+            && let Some(id) = self.journal(&companion.id).await?.sent(client_id).await?
         {
             return Ok(w::Receipt {
                 id,
@@ -70,10 +69,7 @@ impl Actor {
                 text: request.text.clone(),
                 time: now(),
             },
-            Some(Receipt {
-                key: mutation.request_key.clone(),
-                fingerprint: hash,
-            }),
+            client_id,
         )
         .await?;
         crate::approval::answer_in_conversation(self, &companion.id, &request.text).await?;
@@ -101,20 +97,12 @@ impl Actor {
         &mut self,
         companions: Vec<w::Companion>,
         text: String,
-        key: &str,
     ) -> Result<w::Receipt> {
-        let hash = store::fingerprint(&("voice", &text))?;
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, key, &hash).await? {
-            return Ok(saved);
-        }
         let group = id();
         let response = w::Receipt {
             id: group.clone(),
             ..Default::default()
         };
-        store::acknowledge(&mut db, key, &hash, &response).await?;
-        drop(db);
         self.conversations.groups.insert(group.clone(), None);
         if Self::validate_input(&text).is_ok() {
             for companion in companions {
@@ -186,18 +174,9 @@ impl Actor {
     }
 
     pub(crate) async fn stop_chat(&mut self, request: w::StopRequest) -> Result<w::Empty> {
-        let mutation = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("stop_chat", &request))?;
-        let mut tx = self.db.begin().await?;
-        if let Some(replayed) = store::replay(&mut tx, &mutation.request_key, &hash).await? {
-            return Ok(replayed);
-        }
         self.cancel_turn(&request.id).await;
         crate::voice::stop_speech(self, &request.id);
-        let reply = w::Empty::default();
-        store::acknowledge(&mut tx, &mutation.request_key, &hash, &reply).await?;
-        tx.commit().await?;
-        Ok(reply)
+        Ok(w::Empty::default())
     }
 
     pub(crate) async fn cancel_turn(&mut self, companion: &str) {
@@ -255,11 +234,11 @@ impl Actor {
         &mut self,
         companion: &str,
         message: Message,
-        receipt: Option<Receipt>,
+        client_id: Option<String>,
     ) -> Result<()> {
         let journal = self.journal(companion).await?;
         let wire = wire_message(companion, &message, journal.len());
-        journal.append(Record::Entry { message, receipt }).await?;
+        journal.append(Record::Entry { message, client_id }).await?;
         self.emit(Payload::Message(Box::new(wire)));
         Ok(())
     }
@@ -408,14 +387,6 @@ enum Trigger {
     Group,
     Event,
     Schedule,
-}
-
-pub(crate) fn mutation() -> buffa::MessageField<w::Mutation, buffa::Inline<w::Mutation>> {
-    Some(w::Mutation {
-        request_key: id(),
-        ..Default::default()
-    })
-    .into()
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ mod voice;
 
 use crate::{
     Local,
-    network::{Action, Update, mutation},
+    network::{Action, Update},
     overlay::renderer::Renderer,
     settings::{Chapter, Settings},
     sound::{Capture, Playback, VoiceDiagnostics, VoiceEvent},
@@ -473,7 +473,7 @@ impl Window {
         query: w::ConnectionChange,
         cx: &mut Context<Self>,
     ) {
-        let key = query.mutation.request_key.clone();
+        let key = query.connection.id.clone();
         if self.connected
             && self.settings.pending_connection_write.is_none()
             && self.submit(Action::PutConnection(query))

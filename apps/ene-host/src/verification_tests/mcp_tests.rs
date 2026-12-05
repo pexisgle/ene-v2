@@ -9,7 +9,6 @@ async fn register_echo_tool(
     seed_models(actor, endpoint, &[Role::Work, Role::Dialogue], None).await?;
     actor
         .put_connection(w::ConnectionChange {
-            mutation: mutation("echo", 0),
             connection: Some(w::Connection {
                 name: "echo".into(),
                 enabled: true,
@@ -31,7 +30,6 @@ async fn register_echo_tool(
         .await?;
     actor
         .put_rule(w::RuleChange {
-            mutation: mutation("confirm", 0),
             rule: Some(w::Rule {
                 operation: "echo".into(),
                 effect: w::RuleEffect::Ask.into(),
@@ -78,7 +76,6 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
     let receipt = host
         .call(|actor| {
             Box::pin(actor.send_work(w::WorkInput {
-                mutation: mutation("work", 0),
                 companion_id: "ene".into(),
                 instruction: "Echo hello.".into(),
                 ..Default::default()

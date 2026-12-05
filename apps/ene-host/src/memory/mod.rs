@@ -113,8 +113,6 @@ pub(crate) async fn mind(actor: &Actor, companion: &str) -> Result<w::Mind> {
 
 pub(crate) async fn put_mind(actor: &mut Actor, request: w::MindChange) -> Result<w::Mind> {
     actor.companion(&request.companion_id).await?;
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("put_mind", &request))?;
     let mut mind = request
         .mind
         .into_option()
@@ -122,9 +120,12 @@ pub(crate) async fn put_mind(actor: &mut Actor, request: w::MindChange) -> Resul
     if serde_json::to_vec(&mind)?.len() > 8000 {
         return Err(invalid("mind state exceeds size limit"));
     }
-    mind.revision = key.revision + 1;
+    let mut db = actor.db.acquire().await?;
+    let previous: Option<w::Mind> = store::get(&mut db, "mind", &request.companion_id).await?;
+    drop(db);
+    mind.revision = previous.map_or(0, |mind| mind.revision) + 1;
     mind.observed_at = now();
-    save(&actor.db, "mind", key, &request.companion_id, &hash, mind).await
+    save(&actor.db, "mind", &request.companion_id, mind).await
 }
 
 pub(crate) async fn recall(actor: &Actor, companion: &str, query: &str) -> Result<Vec<w::Memory>> {

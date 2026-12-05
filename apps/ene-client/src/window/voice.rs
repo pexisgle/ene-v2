@@ -108,7 +108,6 @@ pub(crate) fn stop_voice_test(window: &mut Window) {
 pub(super) fn stop_response(window: &mut Window) {
     if !window.companion.is_empty() {
         window.submit(Action::Stop(w::StopRequest {
-            mutation: mutation(0),
             id: window.companion.clone(),
             ..Default::default()
         }));

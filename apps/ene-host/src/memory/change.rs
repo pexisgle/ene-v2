@@ -1,19 +1,17 @@
 use super::{MemoryRow, insert, validate_fact};
 use crate::{
     actor::{Actor, id},
-    error::{conflict, invalid, missing},
+    error::{invalid, missing},
     store,
 };
 use anyhow::Result;
-use ene_rpc::{self as w, event::Payload, memory_change::Operation, memory_change_result::Status};
+use ene_rpc::{self as w, memory_change::Operation, memory_change_result::Status};
 use sqlx::SqliteConnection;
 
 pub(crate) async fn change_memory(
     actor: &mut Actor,
     request: w::MemoryChange,
 ) -> Result<w::MemoryChangeResult> {
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("change_memory", &request))?;
     let mut value = request
         .memory
         .into_option()
@@ -23,29 +21,7 @@ pub(crate) async fn change_memory(
         .as_known()
         .ok_or_else(|| invalid("invalid memory operation"))?;
     actor.companion(&value.companion_id).await?;
-    let erased = w::MemoryChangeResult {
-        status: Status::Erased.into(),
-        ..Default::default()
-    };
-
     let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
-    let receipt_erased = sqlx::query_scalar::<_, bool>("SELECT erased FROM receipts WHERE key=?")
-        .bind(&key.request_key)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if receipt_erased == Some(true) {
-        tx.commit().await?;
-        store::flush_erasure(&actor.db).await?;
-        actor.emit(Payload::Notice(Box::new(w::Notice {
-            companion_id: value.companion_id,
-            memory_status: Status::Erased.into(),
-            ..Default::default()
-        })));
-        return Ok(erased);
-    }
-    if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-        return Ok(saved);
-    }
     if operation == Operation::Remember {
         validate_fact(&value.text, value.importance)?;
         value.id = id();
@@ -60,25 +36,19 @@ pub(crate) async fn change_memory(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| missing("memory not found"))?;
-        if previous.revision != key.revision {
-            return Err(conflict("memory changed"));
-        }
         value = change(&mut tx, operation, previous.into(), &value).await?;
     }
     let result = if operation == Operation::Erase {
-        sqlx::query("INSERT INTO receipts(key,erased) VALUES(?,1)")
-            .bind(&key.request_key)
-            .execute(&mut *tx)
-            .await?;
-        erased
+        w::MemoryChangeResult {
+            status: Status::Erased.into(),
+            ..Default::default()
+        }
     } else {
-        let applied = w::MemoryChangeResult {
+        w::MemoryChangeResult {
             status: Status::Applied.into(),
             memory: Some(value).into(),
             ..Default::default()
-        };
-        store::acknowledge(&mut tx, &key.request_key, &hash, &applied).await?;
-        applied
+        }
     };
     tx.commit().await?;
     if operation == Operation::Erase {
@@ -119,15 +89,8 @@ async fn change(
         Operation::Erase => {
             sqlx::query("DELETE FROM memories WHERE id=?")
                 .bind(&old.id)
-                .execute(&mut *db)
+                .execute(db)
                 .await?;
-            sqlx::query(
-                "UPDATE receipts SET erased=1,fingerprint=NULL,response=NULL
-                 WHERE json_extract(response,'$.memory.id')=?",
-            )
-            .bind(&old.id)
-            .execute(db)
-            .await?;
             return Ok(w::Memory {
                 id: old.id,
                 ..Default::default()

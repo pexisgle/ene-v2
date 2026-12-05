@@ -221,12 +221,6 @@ pub(crate) async fn speak_if_configured(
 }
 
 pub(crate) async fn speak(actor: &mut Actor, request: w::SpeakRequest) -> Result<w::Empty> {
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("speak", &request))?;
-    let mut db = actor.db.acquire().await?;
-    if let Some(saved) = store::replay(&mut db, &key.request_key, &hash).await? {
-        return Ok(saved);
-    }
     if request.text.trim().is_empty() || request.text.len() > 4096 {
         return Err(invalid("invalid speech text"));
     }
@@ -235,7 +229,6 @@ pub(crate) async fn speak(actor: &mut Actor, request: w::SpeakRequest) -> Result
         .ok_or_else(|| invalid("speech requires an active device and a synthesis model"))?;
     speech.try_send(request.text)?;
     let reply = w::Empty::default();
-    store::acknowledge(&mut db, &key.request_key, &hash, &reply).await?;
     Ok(reply)
 }
 
@@ -244,7 +237,6 @@ pub(crate) struct AudioCapture {
     pub generation: u64,
     pub rate: u32,
     pub pcm: Vec<u8>,
-    pub request_key: String,
     pub diagnostic: bool,
     /// Interim passes answer text without taking the turn; the commit is final.
     /// An interim pass does no final-only work, and the resampling and encoding
@@ -262,7 +254,6 @@ pub(crate) async fn transcribe_capture(
         generation,
         rate,
         pcm,
-        request_key,
         diagnostic,
         finalize,
     } = capture;
@@ -353,7 +344,7 @@ pub(crate) async fn transcribe_capture(
                         .get(companion.id.as_str())
                         .is_some_and(|active| active.device_id == device)
                 });
-                actor.send_group(companions, text, &request_key).await
+                actor.send_group(companions, text).await
             })
         })
         .await?;

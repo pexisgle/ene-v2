@@ -94,9 +94,9 @@ pub(super) fn apply_update(
             this.settings_conflict = true;
             this.notice = text;
         }
-        Update::SendResult { key, error } => {
+        Update::SendResult { message_id, error } => {
             if let Some(draft) = &mut this.draft
-                && draft.request.mutation.request_key == key
+                && draft.request.message_id == message_id
             {
                 if let Some(error) = error {
                     draft.sending = false;

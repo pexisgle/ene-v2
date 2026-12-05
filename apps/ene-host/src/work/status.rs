@@ -55,7 +55,7 @@ pub(super) async fn halt_session(actor: &mut Actor, session: &str, closed: bool)
     }
     work.session.closed |= closed;
     let mut db = actor.db.acquire().await?;
-    store::put(&mut db, "work", session, work.revision, &work.session).await?;
+    store::put(&mut db, "work", session, &work.session).await?;
     let stopped = session_status(&work.session, active.as_ref().map(|run| run.id.as_str()));
     actor.work.remove(session);
     drop(db);

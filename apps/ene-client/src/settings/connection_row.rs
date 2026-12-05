@@ -170,7 +170,6 @@ fn toggle_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
     let id = connection.id.clone();
     let mut toggled = connection.clone();
     toggled.enabled = !connection.enabled;
-    let revision = connection.revision;
     crate::ui::widgets::toggle_switch(
         format!("{id}-enabled"),
         connection.enabled,
@@ -179,7 +178,6 @@ fn toggle_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
         widgets::deferred(cx, move |window, _, cx| {
             window.apply_settings(
                 Action::PutConnection(w::ConnectionChange {
-                    mutation: mutation(revision),
                     connection: Some(toggled.clone()).into(),
                     ..Default::default()
                 }),
@@ -268,7 +266,6 @@ fn key_cell(settings: &Settings, connection: &w::Connection, cx: &Context<Window
 fn revoke_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
     let id = connection.id.clone();
     let name = connection.name.clone();
-    let revision = connection.revision;
     widgets::action_button(
         format!("{id}-revoke"),
         "キーを削除",
@@ -279,7 +276,6 @@ fn revoke_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
                 Confirmation::delete("API キーを削除しますか？", name.clone())
                     .detail("次の認証にはキーの再登録が必要です。"),
                 Action::Credential(w::CredentialChange {
-                    mutation: mutation(revision),
                     connection_id: id.clone(),
                     secret: None,
                     ..Default::default()
@@ -330,7 +326,6 @@ fn edit_cell(
 fn delete_cell(connection: &w::Connection, cx: &Context<Window>) -> action_menu::Command {
     let id = connection.id.clone();
     let name = connection.name.clone();
-    let revision = connection.revision;
     let consequence = if connection.credential_configured {
         "この接続先に保存した API キーも削除します。"
     } else {
@@ -345,7 +340,6 @@ fn delete_cell(connection: &w::Connection, cx: &Context<Window>) -> action_menu:
                 Confirmation::delete("接続先を削除しますか？", name.clone()).detail(consequence),
                 Action::DeleteConnection(w::DeleteRequest {
                     id: id.clone(),
-                    mutation: mutation(revision),
                     ..Default::default()
                 }),
                 gpui,

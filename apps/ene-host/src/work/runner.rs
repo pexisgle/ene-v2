@@ -372,8 +372,7 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
     let (host, running) = Actor::start(state.path().to_owned()).await?;
     host.call(|actor| {
         Box::pin(async move {
-            let mut request = w::ConnectionChange {
-                mutation: crate::chat::mutation(),
+            let request = w::ConnectionChange {
                 connection: Some(w::Connection {
                     id: "fixture".into(),
                     name: "Fixture".into(),
@@ -392,21 +391,15 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
             };
             let previous = actor.put_connection(request.clone()).await?;
             check_mcp_receiver(actor, &previous, "list").await?;
-            let mut mutation = crate::chat::mutation();
-            if let Some(mutation) = mutation.as_option_mut() {
-                mutation.revision = previous.revision;
-            }
             actor
                 .delete_record(
                     "connection",
                     w::DeleteRequest {
-                        mutation,
                         id: previous.id.clone(),
                         ..Default::default()
                     },
                 )
                 .await?;
-            request.mutation = crate::chat::mutation();
             let current = actor.put_connection(request).await?;
             assert!(current.revision > previous.revision);
             assert!(check_mcp_receiver(actor, &previous, "list").await.is_err());

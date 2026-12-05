@@ -210,7 +210,6 @@ fn remove_assignment(settings: &Settings, cx: &Context<Window>) -> Option<AnyEle
                     window.editor().close_form();
                     window.apply_settings(
                         Action::PutCompanion(w::CompanionChange {
-                            mutation: mutation(companion.revision),
                             companion: Some(companion.clone()).into(),
                             ..Default::default()
                         }),

@@ -33,8 +33,7 @@ pub(super) async fn reset_pending(state: &Path, requested: bool) -> Result<()> {
          DELETE FROM reflection_checkpoints;
          DELETE FROM conversation_injections;
          DELETE FROM conversation_messages;
-         DELETE FROM conversation_summaries;
-         DELETE FROM receipts WHERE erased=0;",
+         DELETE FROM conversation_summaries;",
     )
     .execute(&mut *tx)
     .await?;
@@ -74,13 +73,10 @@ mod tests {
              INSERT INTO records VALUES('acp_session','resume-key',1,'\"old-session\"');
              INSERT INTO records VALUES('companion','ene',1,'{}');
              INSERT INTO conversation_summaries VALUES('ene',10,'summary');
-             INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,request_key,fingerprint) VALUES('ene',0,'m1','turn','user','message',0,'chat-key','hash');
-             INSERT INTO receipts(key,fingerprint,response) VALUES('schedule-work:pending','hash','{\"memory\":{\"text\":\"private\"}}');
-             INSERT INTO receipts(key,erased) VALUES('erased-memory',1);
+             INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');
              INSERT INTO schedules VALUES('keep','ene','queued work',NULL,'UTC',1),('future','ene','future schedule',NULL,'UTC',2);
              INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at,work_started) VALUES('keep',1,'started',1,1),('future',2,'pending',2,0);
-             INSERT INTO records VALUES('work','w',1,'{\"companionId\":\"ene\",\"runs\":[{\"id\":\"r\"}]}');
-             INSERT INTO receipts(key,fingerprint,response) VALUES('schedule-work:started','hash','{\"sessionId\":\"w\",\"id\":\"r\"}');",
+             INSERT INTO records VALUES('work','w',1,'{\"companionId\":\"ene\",\"runs\":[{\"id\":\"r\"}]}');",
         )
         .execute(&db)
         .await?;
@@ -100,10 +96,6 @@ mod tests {
         .fetch_one(&db)
         .await?;
         assert_eq!(indexed, 0);
-        let receipts = sqlx::query_scalar::<_, String>("SELECT key FROM receipts")
-            .fetch_all(&db)
-            .await?;
-        assert_eq!(receipts, ["erased-memory"]);
         let deliveries: Vec<(String, bool)> =
             sqlx::query_as("SELECT turn_id,work_started FROM schedule_deliveries ORDER BY turn_id")
                 .fetch_all(&db)

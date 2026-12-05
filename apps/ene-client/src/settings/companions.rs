@@ -447,7 +447,6 @@ fn companion_fields(companion: &w::Companion) -> Vec<FieldSpec> {
 fn delete_button(companion: &w::Companion, cx: &Context<Window>) -> action_menu::Command {
     let id = companion.id.clone();
     let name = companion.name.clone();
-    let revision = companion.revision;
     action_menu::Command::new(
         "コンパニオンを削除",
         Icon::Trash,
@@ -457,7 +456,6 @@ fn delete_button(companion: &w::Companion, cx: &Context<Window>) -> action_menu:
                 Confirmation::delete("コンパニオンを削除しますか？", name.clone()),
                 Action::DeleteCompanion(w::DeleteRequest {
                     id: id.clone(),
-                    mutation: mutation(revision),
                     ..Default::default()
                 }),
                 gpui,

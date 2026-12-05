@@ -5,9 +5,8 @@
 //! `BEGIN IMMEDIATE` transaction and a restart replays what the database
 //! committed rather than what a file happened to hold.
 
-use crate::error::conflict;
 use anyhow::{Result, bail, ensure};
-use ene_core::mind::{Message, Receipt, Record, Role, Summary};
+use ene_core::mind::{Message, Record, Role, Summary};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -189,18 +188,15 @@ impl Journal {
         Ok(messages)
     }
 
-    pub(crate) async fn receipt(&self, key: &str, fingerprint: &str) -> Result<Option<String>> {
-        let row = sqlx::query_as::<_, (String, String)>(
-            "SELECT fingerprint,id FROM conversation_messages WHERE request_key=?",
+    /// The id of the message a client already sent as `client_id`.
+    pub(crate) async fn sent(&self, client_id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM conversation_messages WHERE companion_id=? AND message_id=?",
         )
-        .bind(key)
+        .bind(&self.companion)
+        .bind(client_id)
         .fetch_optional(&self.db)
-        .await?;
-        match row {
-            Some((saved, _)) if saved != fingerprint => Err(conflict("request key already used")),
-            Some((_, id)) => Ok(Some(id)),
-            None => Ok(None),
-        }
+        .await?)
     }
 
     pub(crate) async fn has_message(&self, turn: &str, role: Role) -> Result<bool> {
@@ -243,13 +239,13 @@ impl Journal {
         let mut next_summary = self.summary.clone();
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         match &record {
-            Record::Entry { message, receipt } => {
+            Record::Entry { message, client_id } => {
                 insert_message(
                     &mut tx,
                     &self.companion,
                     position,
                     message,
-                    receipt.as_ref(),
+                    client_id.as_deref(),
                 )
                 .await?;
                 next_length += 1;
@@ -313,12 +309,12 @@ async fn insert_message(
     companion: &str,
     position: i64,
     message: &Message,
-    receipt: Option<&Receipt>,
+    client_id: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO conversation_messages
-         (companion_id,position,id,turn_id,role,text,time,request_key,fingerprint)
-         VALUES(?,?,?,?,?,?,?,?,?)",
+         (companion_id,position,id,turn_id,role,text,time,message_id)
+         VALUES(?,?,?,?,?,?,?,?)",
     )
     .bind(companion)
     .bind(position)
@@ -327,8 +323,7 @@ async fn insert_message(
     .bind(role_name(message.role))
     .bind(&message.text)
     .bind(message.time)
-    .bind(receipt.map(|receipt| &receipt.key))
-    .bind(receipt.map(|receipt| &receipt.fingerprint))
+    .bind(client_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -365,10 +360,10 @@ mod tests {
         }
     }
 
-    fn entry(position: usize, receipt: Option<Receipt>) -> Record {
+    fn entry(position: usize, client_id: Option<&str>) -> Record {
         Record::Entry {
             message: message(position),
-            receipt,
+            client_id: client_id.map(str::to_owned),
         }
     }
 
@@ -426,19 +421,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_replays_every_committed_message_and_receipt() -> Result<()> {
+    async fn a_restart_replays_every_committed_message_and_client_id() -> Result<()> {
         let root = tempfile::tempdir()?;
         let db = crate::store::open(root.path()).await?;
         let mut journal = Journal::open("ene".into(), db.clone(), CancellationToken::new()).await?;
-        journal
-            .append(entry(
-                0,
-                Some(Receipt {
-                    key: "durable-request".into(),
-                    fingerprint: "fingerprint".into(),
-                }),
-            ))
-            .await?;
+        journal.append(entry(0, Some("client-message"))).await?;
         for position in 1..5 {
             journal.append(entry(position, None)).await?;
         }
@@ -453,14 +440,10 @@ mod tests {
         let mut journal = Journal::open("ene".into(), db, CancellationToken::new()).await?;
         assert_eq!(journal.len(), 5);
         assert_eq!(
-            journal
-                .receipt("durable-request", "fingerprint")
-                .await?
-                .as_deref(),
+            journal.sent("client-message").await?.as_deref(),
             Some("message-0")
         );
-        // A reused request key with a different fingerprint is refused.
-        assert!(journal.receipt("durable-request", "other").await.is_err());
+        assert_eq!(journal.sent("never-sent").await?, None);
         journal.append(entry(5, None)).await?;
         assert_eq!(journal.len(), 6);
         Ok(())
@@ -516,7 +499,7 @@ mod tests {
                     text: text.clone(),
                     ..message(0)
                 },
-                receipt: None,
+                client_id: None,
             })
             .await?;
         for index in 1..6 {

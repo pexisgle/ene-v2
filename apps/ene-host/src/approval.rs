@@ -295,7 +295,7 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
             .await?
             .is_none()
         {
-            store::put_setting(&mut tx, 0, &mut rule).await?;
+            store::put_setting(&mut tx, &mut rule).await?;
         }
     }
     let decision = if allow { "allowed" } else { "denied" };

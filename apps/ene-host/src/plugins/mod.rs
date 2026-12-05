@@ -13,11 +13,7 @@ pub(crate) use hooks::{before_speech, before_tool, character, mask_perception, o
 pub(crate) use manifest::Manifest;
 pub(crate) use provider::{PluginProvider, Processes};
 
-use crate::{
-    actor::Actor,
-    error::{conflict, invalid},
-    store,
-};
+use crate::{actor::Actor, error::invalid, store};
 use anyhow::{Context as _, Result};
 use ene_rpc as w;
 use sqlx::SqlitePool;
@@ -147,7 +143,7 @@ pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>
         let mut fresh = record(manifest, dir, old.is_some_and(|old| old.enabled));
         fresh.revision = old.map_or(0, |old| old.revision);
         if old != Some(&fresh) {
-            store::put_setting(&mut tx, fresh.revision, &mut fresh).await?;
+            store::put_setting(&mut tx, &mut fresh).await?;
         }
         current.push(fresh);
     }
@@ -155,7 +151,7 @@ pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>
         .iter()
         .filter(|record| !found.iter().any(|(_, manifest)| manifest.id == record.id))
     {
-        store::delete(&mut tx, "plugin", &gone.id, gone.revision).await?;
+        store::delete(&mut tx, "plugin", &gone.id).await?;
     }
     tx.commit().await?;
     Ok(current)
@@ -163,18 +159,10 @@ pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>
 
 /// Installs the folder `path` names, when it is set, then stores the switch.
 pub(crate) async fn put_plugin(actor: &mut Actor, request: w::PluginChange) -> Result<w::Plugin> {
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("put_plugin", &request))?;
     let change = request
         .plugin
         .into_option()
         .ok_or_else(|| invalid("plugin required"))?;
-    {
-        let mut tx = actor.db.begin().await?;
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            return Ok(saved);
-        }
-    }
     let source = PathBuf::from(change.path.trim());
     let target = manifest::folder(&actor.state, &change.id);
     if !change.path.trim().is_empty() && source != target {
@@ -193,14 +181,10 @@ pub(crate) async fn put_plugin(actor: &mut Actor, request: w::PluginChange) -> R
     let mut plugin = store::get::<w::Plugin>(&mut tx, "plugin", &change.id)
         .await?
         .ok_or_else(|| invalid("no plugin with that id is installed"))?;
-    if key.revision != 0 && key.revision != plugin.revision {
-        return Err(conflict("plugin changed since it was read"));
-    }
     if plugin.enabled != change.enabled {
         plugin.enabled = change.enabled;
-        store::put_setting(&mut tx, plugin.revision, &mut plugin).await?;
+        store::put_setting(&mut tx, &mut plugin).await?;
     }
-    store::acknowledge(&mut tx, &key.request_key, &hash, &plugin).await?;
     tx.commit().await?;
     actor.models.processes.forget(&plugin.id).await;
     Ok(plugin)

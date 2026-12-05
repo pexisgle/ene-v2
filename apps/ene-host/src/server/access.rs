@@ -4,12 +4,10 @@
 //! `private-fs`; the host only supplies the paths and token.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use io_lifetimes::AsFilelike;
-use private_fs::{
-    Durability, FileAccess, FileCreation, OpenOptions, PrivateDir, PrivateFile, Publication,
-};
+use private_fs::{Durability, FileAccess, FileCreation, OpenOptions, PrivateDir, PrivateFile};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io,
     path::Path,
 };
 
@@ -18,7 +16,6 @@ use anyhow::Result;
 pub(super) struct Access {
     _locks: Vec<PrivateFile>,
     directory: PrivateDir,
-    pub(super) receipt_key: [u8; 32],
 }
 
 impl Access {
@@ -32,49 +29,23 @@ impl Access {
         let directory = PrivateDir::ensure(runtime_path)?;
         let options = OpenOptions {
             access: FileAccess::ReadWrite,
+            creation: FileCreation::OpenOrCreate,
             ..Default::default()
-        };
-        let mut receipt_key = [0; 32];
-        let state_lock = match state.open_file_with("host.lock", options) {
-            Err(private_fs::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                let mut lock = state.atomic_with_policy(
-                    "host.lock",
-                    Durability::Full,
-                    Publication::CreateNew,
-                )?;
-                getrandom::fill(&mut receipt_key)?;
-                lock.write_all(&receipt_key)?;
-                lock.commit()?;
-                state.open_file_with("host.lock", options)?
-            }
-            result => result?,
         };
         // A directory serving both roles has one lock file; a second handle to
         // it would always lose its own exclusive lock and refuse to start.
-        let mut locks = vec![state_lock];
+        let mut locks = vec![state.open_file_with("host.lock", options)?];
         if fs::canonicalize(state_path)? != fs::canonicalize(runtime_path)? {
-            locks.push(directory.open_file_with(
-                "host.lock",
-                OpenOptions {
-                    creation: FileCreation::OpenOrCreate,
-                    ..options
-                },
-            )?);
+            locks.push(directory.open_file_with("host.lock", options)?);
         }
         for lock in &locks {
             lock.as_filelike_view::<File>()
                 .try_lock()
                 .map_err(|_| io::Error::other("state or runtime directory already in use"))?;
         }
-        anyhow::ensure!(
-            locks[0].as_filelike_view::<File>().metadata()?.len() == 32,
-            "invalid credential receipt key"
-        );
-        locks[0].read_exact(&mut receipt_key)?;
         Ok(Self {
             _locks: locks,
             directory,
-            receipt_key,
         })
     }
 
@@ -111,7 +82,6 @@ mod tests {
         let runtime = root.join("runtime");
         let connection = runtime.join("connection.json");
         let first = Access::acquire(&state, &runtime).unwrap();
-        let receipt_key = first.receipt_key;
         let first_token = first.publish("http://127.0.0.1:1234/rpc").unwrap();
         private_fs::verify(&File::open(&connection).unwrap()).unwrap();
         let value: serde_json::Value =
@@ -126,14 +96,10 @@ mod tests {
         drop(first);
         assert!(!connection.exists());
         let second = Access::acquire(&state, &runtime).unwrap();
-        assert_eq!(second.receipt_key, receipt_key);
         assert_ne!(
             first_token,
             second.publish("http://127.0.0.1:1234/rpc").unwrap()
         );
-        drop(second);
-        fs::write(state.join("host.lock"), []).unwrap();
-        assert!(Access::acquire(&state, &runtime).is_err());
     }
 
     #[test]
@@ -142,7 +108,6 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let shared = root.join("shared");
         let first = Access::acquire(&shared, &shared).unwrap();
-        let receipt_key = first.receipt_key;
         first.publish("http://127.0.0.1:1234/rpc").unwrap();
         assert!(shared.join("connection.json").exists());
         // The same directory spelled differently is still the same lock.
@@ -150,7 +115,6 @@ mod tests {
         assert!(Access::acquire(&shared, &root.join("other-runtime")).is_err());
         assert!(Access::acquire(&root.join("other-state"), &shared).is_err());
         drop(first);
-        let second = Access::acquire(&shared, &shared).unwrap();
-        assert_eq!(second.receipt_key, receipt_key);
+        assert!(Access::acquire(&shared, &shared).is_ok());
     }
 }

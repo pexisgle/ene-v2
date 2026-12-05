@@ -39,7 +39,7 @@ pub(in crate::settings) use roles::ROLES;
 pub(crate) use widgets::labeled_field;
 
 use crate::{
-    network::{Action, mutation},
+    network::Action,
     ui::{
         dropdown::{Choice, Picker},
         icons::Icon,

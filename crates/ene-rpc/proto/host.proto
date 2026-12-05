@@ -6,10 +6,6 @@ message Empty {}
 message Id {
   string id = 1;
 }
-message Mutation {
-  string request_key = 1;
-  int64 revision = 2;
-}
 message Receipt {
   string id = 1;
   string session_id = 2;
@@ -103,15 +99,18 @@ message VoiceOverride {
   optional string style = 4;
 }
 message CharacterChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Character character = 2;
 }
 message CompanionChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Companion companion = 2;
 }
 message DeleteRequest {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string id = 2;
 }
 message PreviewRequest {
@@ -139,7 +138,8 @@ message ExportRequest {
   string companion_id = 5;
 }
 message ImportRequest {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   CharacterPackage package = 2;
   string character_id = 3;
 }
@@ -152,7 +152,8 @@ message Mind {
   int64 observed_at = 6;
 }
 message MindChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string companion_id = 2;
   Mind mind = 3;
 }
@@ -175,7 +176,8 @@ message Memories {
   repeated Memory items = 1;
 }
 message MemoryChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Memory memory = 2;
   enum Operation {
     OPERATION_UNSPECIFIED = 0;
@@ -197,7 +199,10 @@ message MemoryChangeResult {
   Memory memory = 2;
 }
 message SendRequest {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
+  // Chosen by the client; a resent message with the same id is taken once.
+  string message_id = 4;
   string companion_id = 2;
   string text = 3;
 }
@@ -223,7 +228,8 @@ message TextDelta {
   bool reset = 4;
 }
 message StopRequest {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string id = 2;
 }
 message TurnState {
@@ -320,11 +326,13 @@ message Settings {
   repeated ProbeResult last_checks = 6;
 }
 message ConnectionChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Connection connection = 2;
 }
 message CredentialChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string connection_id = 2;
   optional string secret = 3;
 }
@@ -392,7 +400,8 @@ enum ApprovalMode {
   APPROVAL_MODE_FULL = 2;
 }
 message PolicyChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Policy policy = 2;
 }
 message Rule {
@@ -411,7 +420,8 @@ enum RuleEffect {
   RULE_EFFECT_ASK = 3;
 }
 message RuleChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Rule rule = 2;
 }
 message AuditQuery {
@@ -464,7 +474,8 @@ message Plugin {
   string description = 13;
 }
 message PluginChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Plugin plugin = 2;
 }
 
@@ -483,7 +494,8 @@ message Run {
   int64 started_at = 5;
 }
 message WorkInput {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string companion_id = 2;
   string session_id = 3;
   string instruction = 4;
@@ -494,13 +506,14 @@ message WorkList {
 }
 
 message AudioInput {
+  reserved 7;
+  reserved "request_key";
   string device_id = 1;
   uint64 generation = 2;
   bytes pcm = 3;
   uint32 sample_rate = 4;
   bool commit = 5;
   bool interrupt = 6;
-  string request_key = 7;
   bool diagnostic = 8;
 }
 message Transcription {
@@ -522,7 +535,8 @@ message AudioOutput {
   bool end = 7;
 }
 message SpeakRequest {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string companion_id = 2;
   string text = 3;
 }
@@ -551,16 +565,19 @@ message Device {
   repeated string granted_names = 7;
 }
 message DeviceCapabilityChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string device_id = 2;
   repeated string names = 3;
 }
 message DeviceChange {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   Device device = 2;
 }
 message ActivationRequest {
-  Mutation mutation = 1;
+  reserved 1;
+  reserved "mutation";
   string device_id = 2;
   string companion_id = 3;
   bool only_if_unassigned = 4;

@@ -1,5 +1,5 @@
 use super::{Actor, Result, conflict, invalid, store, w};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use sqlx::SqlitePool;
 
 pub(crate) fn identifier(value: &str) -> Result<&str> {
@@ -39,48 +39,22 @@ pub(crate) async fn staged<T: Send + 'static, R, D: FnOnce(String)>(
     result
 }
 
-pub(crate) async fn save<T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static>(
+/// Stores `value` as the record `kind`/`id`, replacing what was there.
+pub(crate) async fn save<T: Serialize + Sync>(
     db: &SqlitePool,
     kind: &str,
-    key: &w::Mutation,
     id: &str,
-    hash: &str,
     value: T,
 ) -> Result<T> {
-    save_with_receipt(db, key, hash, async move |tx| {
-        store::put(tx, kind, id, key.revision, &value).await?;
-        Ok(value)
-    })
-    .await
+    let mut db = db.acquire().await?;
+    store::put(&mut db, kind, id, &value).await?;
+    Ok(value)
 }
 
-pub(crate) async fn save_setting<T: store::Setting + DeserializeOwned + Send + Unpin + 'static>(
-    db: &SqlitePool,
-    key: &w::Mutation,
-    hash: &str,
-    mut value: T,
-) -> Result<T> {
-    save_with_receipt(db, key, hash, async move |tx| {
-        store::put_setting(tx, key.revision, &mut value).await?;
-        Ok(value)
-    })
-    .await
-}
-
-async fn save_with_receipt<T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static>(
-    db: &SqlitePool,
-    key: &w::Mutation,
-    hash: &str,
-    write: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<T>,
-) -> Result<T> {
-    // Reserve the writer before reading the receipt so a concurrent background
-    // write cannot make this transaction's read snapshot unwriteable.
+/// Stores a setting with the next settings revision.
+pub(crate) async fn save_setting<T: store::Setting>(db: &SqlitePool, mut value: T) -> Result<T> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(replayed) = store::replay(&mut tx, &key.request_key, hash).await? {
-        return Ok(replayed);
-    }
-    let value = write(&mut tx).await?;
-    store::acknowledge(&mut tx, &key.request_key, hash, &value).await?;
+    store::put_setting(&mut tx, &mut value).await?;
     tx.commit().await?;
     Ok(value)
 }
@@ -149,23 +123,9 @@ mod tests {
         let state = tempfile::tempdir()?;
         let db = store::open(state.path()).await?;
         let mut writer = db.begin().await?;
-        store::put(&mut writer, "plugin_state", "fixture:key", 0, &true).await?;
+        store::put(&mut writer, "plugin_state", "fixture:key", &true).await?;
 
-        let save_settings = async {
-            let key = w::Mutation {
-                request_key: "fixture-settings".into(),
-                ..Default::default()
-            };
-            save(
-                &db,
-                "character",
-                &key,
-                "fixture",
-                "fixture-fingerprint",
-                true,
-            )
-            .await
-        };
+        let save_settings = save(&db, "character", "fixture", true);
         tokio::pin!(save_settings);
         let first = tokio::time::timeout(Duration::from_millis(150), &mut save_settings).await;
         writer.commit().await?;

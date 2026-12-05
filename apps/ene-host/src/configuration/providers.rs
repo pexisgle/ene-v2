@@ -38,42 +38,32 @@ async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
     let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
     host.call(|actor| {
         Box::pin(async move {
-            let change = |connection: Connection, revision: i64| ene_rpc::ConnectionChange {
-                mutation: Some(ene_rpc::Mutation {
-                    request_key: uuid::Uuid::new_v4().to_string(),
-                    revision,
-                    ..Default::default()
-                })
-                .into(),
+            let change = |connection: Connection| ene_rpc::ConnectionChange {
                 connection: Some(connection).into(),
                 ..Default::default()
             };
             let destination = "SELECT destination FROM credentials WHERE connection_id='mcp'";
             let saved = actor
-                .put_connection(change(
-                    Connection {
-                        id: "mcp".into(),
-                        name: "mcp".into(),
-                        kind: ene_rpc::ProviderKind::McpHttp.into(),
-                        endpoint: "https://one.example/mcp".into(),
-                        ..Default::default()
-                    },
-                    0,
-                ))
+                .put_connection(change(Connection {
+                    id: "mcp".into(),
+                    name: "mcp".into(),
+                    kind: ene_rpc::ProviderKind::McpHttp.into(),
+                    endpoint: "https://one.example/mcp".into(),
+                    ..Default::default()
+                }))
                 .await?;
             let mut tx = actor.db.begin().await?;
             let mut configured = saved;
             configured.credential_configured = true;
-            store::put_setting(&mut tx, configured.revision, &mut configured).await?;
+            store::put_setting(&mut tx, &mut configured).await?;
             sqlx::query("INSERT INTO credentials VALUES('mcp',?,'slot')")
                 .bind(receiver(&configured)?)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
 
-            let revision = configured.revision;
             configured.endpoint = "https://two.example/mcp".into();
-            let moved = actor.put_connection(change(configured, revision)).await?;
+            let moved = actor.put_connection(change(configured)).await?;
             assert!(moved.credential_configured);
             assert_eq!(
                 sqlx::query_scalar::<_, String>(destination)
@@ -83,10 +73,9 @@ async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
             );
 
             // Changing how the key is sent is more than a URL edit.
-            let revision = moved.revision;
             let mut header = moved;
             header.auth_header = "X-Api-Key".into();
-            let header = actor.put_connection(change(header, revision)).await?;
+            let header = actor.put_connection(change(header)).await?;
             assert!(!header.credential_configured);
             Ok(())
         })

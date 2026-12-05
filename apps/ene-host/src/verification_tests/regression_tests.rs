@@ -88,7 +88,6 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
             other.id = "other".into();
             actor
                 .put_companion(w::CompanionChange {
-                    mutation: mutation("other-companion", 0),
                     companion: Some(other).into(),
                     ..Default::default()
                 })
@@ -96,20 +95,16 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
             for device in ["one", "two"] {
                 crate::device::register_device(
                     actor,
-                    device_change(
-                        device,
-                        w::Device {
-                            id: device.into(),
-                            ..Default::default()
-                        },
-                    ),
+                    device_change(w::Device {
+                        id: device.into(),
+                        ..Default::default()
+                    }),
                 )
                 .await?;
             }
-            let first = crate::device::activate(actor, activation("ene", "one", "first")).await?;
-            let other =
-                crate::device::activate(actor, activation("other", "two", "second")).await?;
-            let changed = crate::device::activate(actor, activation("ene", "two", "third")).await?;
+            let first = crate::device::activate(actor, activation("ene", "one")).await?;
+            let other = crate::device::activate(actor, activation("other", "two")).await?;
+            let changed = crate::device::activate(actor, activation("ene", "two")).await?;
             assert!(crate::device::active(actor, "one", first.generation).is_err());
             assert_eq!(
                 crate::device::active(actor, "two", other.generation)?.companion_id,
@@ -137,11 +132,10 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
     Ok(())
 }
 
-fn activation(companion: &str, device: &str, key: &str) -> w::ActivationRequest {
+fn activation(companion: &str, device: &str) -> w::ActivationRequest {
     w::ActivationRequest {
         companion_id: companion.into(),
         device_id: device.into(),
-        mutation: mutation(key, 0),
         ..Default::default()
     }
 }
@@ -176,7 +170,6 @@ async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -
             });
             let companion = actor
                 .put_companion(w::CompanionChange {
-                    mutation: mutation("comp-2", companion.revision),
                     companion: Some(companion).into(),
                     ..Default::default()
                 })
@@ -199,16 +192,12 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
     let (old, updated) = host
         .call(|actor| {
             Box::pin(async move {
-                let old = crate::memory::change_memory(
-                    actor,
-                    remember("mem-old", "旧好物はメロンソーダ", 5),
-                )
-                .await?;
+                let old = crate::memory::change_memory(actor, remember("旧好物はメロンソーダ", 5))
+                    .await?;
                 let old = applied_memory(old);
                 let updated = crate::memory::change_memory(
                     actor,
                     w::MemoryChange {
-                        mutation: mutation("mem-new", old.revision),
                         operation: w::memory_change::Operation::Correct.into(),
                         memory: Some(w::Memory {
                             id: old.id.clone(),
@@ -377,7 +366,6 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
             Box::pin(async move {
                 let search = actor
                     .put_connection(w::ConnectionChange {
-                        mutation: mutation("search-1", 0),
                         connection: Some(w::Connection {
                             id: "searx".into(),
                             name: "SearXNG".into(),
@@ -395,7 +383,6 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
 
                 let stdio_no_var = actor
                     .put_connection(w::ConnectionChange {
-                        mutation: mutation("stdio-1", 0),
                         connection: Some(w::Connection {
                             id: "stdio-no-var".into(),
                             name: "Stdio No Var".into(),
@@ -414,9 +401,7 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
         .await?;
     let err = crate::configuration::credential::set(
         host.clone(),
-        [1; 32],
         w::CredentialChange {
-            mutation: mutation("cred-reject", stdio_no_var.revision),
             connection_id: stdio_no_var.id,
             secret: Some("secret".into()),
             ..Default::default()

@@ -43,7 +43,6 @@ pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
             json!({
                 "action": {"enum": ["search", "remember", "correct", "forget", "share", "erase"]},
                 "id": {"type": "string"},
-                "revision": {"type": "integer"},
                 "text": {"type": "string"},
                 "importance": {"type": "integer", "minimum": 0, "maximum": 10},
                 "shared": {"type": "boolean"},
@@ -183,15 +182,6 @@ async fn start_work(
     let receipt = actor
         .submit_work(
             w::WorkInput {
-                mutation: if scheduled {
-                    Some(w::Mutation {
-                        request_key: crate::schedule::work_key(&dialogue.turn),
-                        ..Default::default()
-                    })
-                    .into()
-                } else {
-                    mutation()
-                },
                 companion_id: dialogue.companion.clone(),
                 session_id: arg(input, "session").into(),
                 instruction: arg(input, "instruction").into(),
@@ -245,12 +235,6 @@ async fn memory_tool(
         w::MemoryChange {
             operation: operation.into(),
             memory: Some(memory).into(),
-            mutation: Some(w::Mutation {
-                request_key: id(),
-                revision: input.get("revision").and_then(Value::as_i64).unwrap_or(0),
-                ..Default::default()
-            })
-            .into(),
             ..Default::default()
         },
     )

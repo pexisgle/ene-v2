@@ -169,7 +169,6 @@ fn delete_button(
 ) -> action_menu::Command {
     let id = character.id.clone();
     let name = character.profile.name.clone();
-    let revision = character.revision;
     action_menu::Command::new(
         if in_use {
             "使用中のため削除不可"
@@ -183,7 +182,6 @@ fn delete_button(
                 Confirmation::delete("キャラクターを削除しますか？", name.clone()),
                 Action::DeleteCharacter(w::DeleteRequest {
                     id: id.clone(),
-                    mutation: mutation(revision),
                     ..Default::default()
                 }),
                 gpui,

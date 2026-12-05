@@ -262,7 +262,6 @@ impl McpWizard {
                     };
                     window.save_connection_draft(
                         w::ConnectionChange {
-                            mutation: mutation(0),
                             connection: Some(connection).into(),
                             ..Default::default()
                         },

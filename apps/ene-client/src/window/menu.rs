@@ -341,7 +341,6 @@ fn resize_companion(window: &mut Window, id: &str, step: f32) {
         avatar.size_percent = Some(next);
         companion.avatar_override = Some(avatar).into();
         window.submit(Action::PutCompanion(w::CompanionChange {
-            mutation: mutation(companion.revision),
             companion: Some(companion).into(),
             ..Default::default()
         }));

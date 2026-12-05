@@ -323,7 +323,6 @@ fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> g
 /// Asks the host to stop one background work session.
 fn stop_work(window: &mut Window, work_id: &str) {
     window.submit(Action::StopWork(w::StopRequest {
-        mutation: mutation(0),
         id: work_id.to_owned(),
         ..Default::default()
     }));

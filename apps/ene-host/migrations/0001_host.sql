@@ -6,22 +6,6 @@ CREATE TABLE records (
     PRIMARY KEY (kind, id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE receipts (
-    key TEXT PRIMARY KEY,
-    fingerprint TEXT,
-    response TEXT,
-    erased INTEGER NOT NULL DEFAULT 0,
-    created INTEGER,
-    CHECK (
-        (erased = 0 AND fingerprint IS NOT NULL AND response IS NOT NULL AND json_valid(response))
-        OR (erased = 1 AND fingerprint IS NULL AND response IS NULL)
-    )
-) STRICT, WITHOUT ROWID;
-
--- Acknowledged requests expire; an erased key stays so a replay is still
--- refused. The partial index covers only the rows the sweep can remove.
-CREATE INDEX receipts_expiry ON receipts(created) WHERE erased = 0 AND created IS NOT NULL;
-
 -- Conversation history lives here rather than in staged JSONL files: one row
 -- per message, one row per reflection summary and one row per injection.
 CREATE TABLE conversation_messages (
@@ -32,13 +16,13 @@ CREATE TABLE conversation_messages (
     role TEXT NOT NULL,
     text TEXT NOT NULL,
     time INTEGER NOT NULL,
-    request_key TEXT,
-    fingerprint TEXT,
+    -- The id the client chose for a message it sent, so a resend is taken once.
+    message_id TEXT,
     PRIMARY KEY (companion_id, position)
 ) STRICT, WITHOUT ROWID;
 
 CREATE UNIQUE INDEX conversation_message_ids ON conversation_messages(companion_id, id);
-CREATE UNIQUE INDEX conversation_message_request ON conversation_messages(request_key) WHERE request_key IS NOT NULL;
+CREATE UNIQUE INDEX conversation_message_client_ids ON conversation_messages(message_id) WHERE message_id IS NOT NULL;
 CREATE INDEX conversation_message_turns ON conversation_messages(companion_id, turn_id, role);
 
 CREATE TABLE conversation_summaries (

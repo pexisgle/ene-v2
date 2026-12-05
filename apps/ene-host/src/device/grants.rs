@@ -112,12 +112,7 @@ pub(crate) async fn set(
     actor: &mut Actor,
     mut request: w::DeviceCapabilityChange,
 ) -> Result<w::Device> {
-    let key = store::key(request.mutation.as_option())?;
-    let hash = store::fingerprint(&("set_device_capabilities", &request))?;
     let mut tx = actor.db.begin().await?;
-    if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-        return Ok(saved);
-    }
     let id = ClientId::try_from(request.device_id)?;
     let mut device = actor
         .devices
@@ -135,13 +130,13 @@ pub(crate) async fn set(
     }) {
         return Err(invalid("capability is not declared by this device"));
     }
+    let previous: Option<Grants> = store::get(&mut tx, "device_grant", id.as_str()).await?;
     let grants = Grants {
-        revision: key.revision + 1,
+        revision: previous.map_or(0, |grants| grants.revision) + 1,
         names: request.names,
     };
-    store::put(&mut tx, "device_grant", id.as_str(), key.revision, &grants).await?;
+    store::put(&mut tx, "device_grant", id.as_str(), &grants).await?;
     apply(&mut device, Some(&grants), &[], false);
-    store::acknowledge(&mut tx, &key.request_key, &hash, &device).await?;
     tx.commit().await?;
     update(actor, id, device).await
 }

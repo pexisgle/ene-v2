@@ -33,8 +33,8 @@ pub(crate) use observation::{WatchState, supported as watch_supported, watch_cap
 use operations::device_result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub(crate) use session::id;
 use session::{Session, subscription};
-pub(crate) use session::{id, mutation};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -198,6 +198,8 @@ pub(crate) enum Update {
         role: w::model_selection::Role,
         ids: Vec<String>,
     },
+    /// A connection write finished; `key` is the id the request named,
+    /// empty for a new connection.
     ConnectionWrite {
         key: String,
         saved_id: Option<String>,
@@ -215,7 +217,7 @@ pub(crate) enum Update {
     Notice(String),
     SettingsConflict(String),
     SendResult {
-        key: String,
+        message_id: String,
         error: Option<String>,
     },
     SetupFinished,

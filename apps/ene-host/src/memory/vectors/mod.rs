@@ -605,8 +605,8 @@ mod tests {
                 ..Default::default()
             };
             let mut write = db.begin().await?;
-            store::put_setting(&mut write, 0, &mut companion).await?;
-            store::put_setting(&mut write, 0, &mut model.connection).await?;
+            store::put_setting(&mut write, &mut companion).await?;
+            store::put_setting(&mut write, &mut model.connection).await?;
             write.commit().await?;
             remember(&db, id, "tea").await?;
             sqlx::query("UPDATE memories SET companion_id=? WHERE id=?")

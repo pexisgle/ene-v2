@@ -1,7 +1,6 @@
-use crate::error::{conflict, invalid};
 use anyhow::Result;
 pub(crate) use ene_core::digest::fingerprint;
-use ene_rpc::{AuditEntry, Mutation};
+use ene_rpc::AuditEntry;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
     FromRow, Sqlite, SqliteConnection, SqlitePool,
@@ -10,10 +9,8 @@ use sqlx::{
 };
 use std::{path::Path, time::Duration};
 
-/// How long an acknowledged request may be replayed. The receipt is what makes
-/// a retried mutation idempotent, so it outlives any plausible client retry.
-/// Audit rows are kept as long.
-const RECEIPT_TTL_SECONDS: i64 = 90 * 24 * 3600;
+/// How long audit rows are kept.
+const AUDIT_TTL_SECONDS: i64 = 90 * 24 * 3600;
 
 /// How often an erasure checkpoint is retried before the host reports it.
 const ERASURE_ATTEMPTS: u32 = 5;
@@ -86,14 +83,24 @@ pub(crate) async fn list<T: DeserializeOwned + Send + Unpin + 'static>(
     )
 }
 
+/// Writes `value`, replacing whatever was stored; the record's revision
+/// counts its writes.
 pub(crate) async fn put<T: Serialize + Sync>(
     db: &mut SqliteConnection,
     kind: &str,
     id: &str,
-    expected: i64,
     value: &T,
 ) -> Result<()> {
-    put_revision(db, kind, id, expected, expected + 1, value).await
+    sqlx::query(
+        "INSERT INTO records(kind,id,revision,body) VALUES(?,?,1,?)
+         ON CONFLICT(kind,id) DO UPDATE SET revision=revision+1,body=excluded.body",
+    )
+    .bind(kind)
+    .bind(id)
+    .bind(Json(value))
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub(crate) trait Setting: Serialize + Sync {
@@ -122,9 +129,10 @@ setting!(Connection, "connection");
 setting!(Plugin, "plugin");
 setting!(Rule, "rule");
 
+/// Writes a setting with the next settings revision, replacing what was
+/// stored. The last write wins.
 pub(crate) async fn put_setting<T: Setting>(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
-    expected: i64,
     value: &mut T,
 ) -> Result<()> {
     let revision = sqlx::query_scalar(
@@ -133,112 +141,26 @@ pub(crate) async fn put_setting<T: Setting>(
     .fetch_one(&mut **tx)
     .await?;
     value.set_revision(revision);
-    put_revision(tx, T::KIND, value.id(), expected, revision, value).await
-}
-
-async fn put_revision<T: Serialize + Sync>(
-    db: &mut SqliteConnection,
-    kind: &str,
-    id: &str,
-    expected: i64,
-    revision: i64,
-    value: &T,
-) -> Result<()> {
-    let changes = if expected == 0 {
-        sqlx::query("INSERT OR IGNORE INTO records(kind,id,revision,body) VALUES(?,?,?,?)")
-            .bind(kind)
-            .bind(id)
-            .bind(revision)
-            .bind(Json(value))
-            .execute(db)
-            .await?
-    } else {
-        sqlx::query("UPDATE records SET body=?,revision=? WHERE kind=? AND id=? AND revision=?")
-            .bind(Json(value))
-            .bind(revision)
-            .bind(kind)
-            .bind(id)
-            .bind(expected)
-            .execute(db)
-            .await?
-    };
-    if changes.rows_affected() == 0 {
-        return Err(conflict("record changed since it was read"));
-    }
+    sqlx::query(
+        "INSERT INTO records(kind,id,revision,body) VALUES(?,?,?,?)
+         ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,body=excluded.body",
+    )
+    .bind(T::KIND)
+    .bind(value.id())
+    .bind(revision)
+    .bind(Json(&*value))
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
-pub(crate) async fn delete(
-    db: &mut SqliteConnection,
-    kind: &str,
-    id: &str,
-    expected: i64,
-) -> Result<()> {
-    let result = sqlx::query("DELETE FROM records WHERE kind=? AND id=? AND revision=?")
+/// Removes a record; removing one that is gone already succeeds.
+pub(crate) async fn delete(db: &mut SqliteConnection, kind: &str, id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM records WHERE kind=? AND id=?")
         .bind(kind)
         .bind(id)
-        .bind(expected)
         .execute(db)
         .await?;
-    if result.rows_affected() == 0 {
-        return Err(conflict("record changed since it was read"));
-    }
-    Ok(())
-}
-
-pub(crate) fn key(mutation: Option<&Mutation>) -> Result<&Mutation> {
-    mutation
-        .filter(|value| {
-            !value.request_key.is_empty()
-                && value.request_key.len() <= 128
-                && (0..i64::MAX).contains(&value.revision)
-        })
-        .ok_or_else(|| invalid("request key required"))
-}
-
-pub(crate) async fn replay<T: DeserializeOwned + Send + Unpin + 'static>(
-    db: &mut SqliteConnection,
-    key: &str,
-    fingerprint: &str,
-) -> Result<Option<T>> {
-    let row = sqlx::query_as::<Sqlite, (Option<String>, Option<String>)>(
-        "SELECT fingerprint, response FROM receipts WHERE key=?",
-    )
-    .bind(key)
-    .fetch_optional(db)
-    .await?;
-    match row {
-        Some((Some(hash), Some(value))) if hash == fingerprint => {
-            Ok(Some(serde_json::from_str(&value)?))
-        }
-        Some(_) => Err(conflict("request key already used")),
-        None => Ok(None),
-    }
-}
-
-pub(crate) async fn acknowledge(
-    db: &mut SqliteConnection,
-    key: &str,
-    fingerprint: &str,
-    response: &(impl Serialize + Sync),
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO receipts(key,fingerprint,response,created) VALUES(?,?,?,unixepoch())
-         ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint,
-          response=excluded.response,created=excluded.created",
-    )
-    .bind(key)
-    .bind(fingerprint)
-    .bind(Json(response))
-    .execute(&mut *db)
-    .await?;
-    // Acknowledged requests expire, but an erased key keeps refusing a replay.
-    sqlx::query(
-        "DELETE FROM receipts WHERE erased=0 AND created IS NOT NULL AND created < unixepoch()-?",
-    )
-    .bind(RECEIPT_TTL_SECONDS)
-    .execute(db)
-    .await?;
     Ok(())
 }
 
@@ -293,7 +215,7 @@ pub(crate) async fn audit(
         .execute(&mut *db)
         .await?;
     sqlx::query("DELETE FROM audit WHERE time < unixepoch()-? OR position <= (SELECT max(position)-10000 FROM audit)")
-        .bind(RECEIPT_TTL_SECONDS)
+        .bind(AUDIT_TTL_SECONDS)
         .execute(db)
         .await?;
     Ok(())

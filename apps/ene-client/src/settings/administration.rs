@@ -425,7 +425,6 @@ fn capabilities_block(
                         |capability| {
                             let id = device.id.clone();
                             let name = capability.name.clone();
-                            let revision = device.grants_revision;
                             let granted = device.granted_names.contains(&name);
                             let mut names = device.granted_names.clone();
                             if granted {
@@ -440,7 +439,6 @@ fn capabilities_block(
                                 widgets::deferred(cx, move |window, _, cx| {
                                     window.apply_settings(
                                         Action::DeviceCapabilities(w::DeviceCapabilityChange {
-                                            mutation: mutation(revision),
                                             device_id: id.clone(),
                                             names: names.clone(),
                                             ..Default::default()

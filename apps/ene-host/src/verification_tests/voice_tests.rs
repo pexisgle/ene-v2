@@ -33,7 +33,6 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
     character.voice = "fixture-voice".into();
     actor
         .put_character(w::CharacterChange {
-            mutation: mutation("voice-character", character.revision),
             character: Some(character).into(),
             ..Default::default()
         })
@@ -50,29 +49,21 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
 
 /// Registers the audio fixture device and activates each companion on it. Returns
 /// the generation of the last activation.
-async fn activate_audio_device(
-    actor: &mut Actor,
-    device_key: &str,
-    activations: &[(&str, &str)],
-) -> Result<u64> {
+async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
     crate::device::register_device(
         actor,
-        device_change(
-            device_key,
-            w::Device {
-                id: "test-audio".into(),
-                ..Default::default()
-            },
-        ),
+        device_change(w::Device {
+            id: "test-audio".into(),
+            ..Default::default()
+        }),
     )
     .await?;
     let mut generation = 0;
-    for (companion, key) in activations {
+    for companion in companions {
         generation = crate::device::activate(
             actor,
             w::ActivationRequest {
                 companion_id: (*companion).into(),
-                mutation: mutation(key, 0),
                 device_id: "test-audio".into(),
                 ..Default::default()
             },
@@ -83,13 +74,12 @@ async fn activate_audio_device(
     Ok(generation)
 }
 
-fn mic_capture(request_key: &str, generation: u64) -> crate::voice::AudioCapture {
+fn mic_capture(generation: u64) -> crate::voice::AudioCapture {
     crate::voice::AudioCapture {
         device: "test-audio".into(),
         generation,
         rate: 16_000,
         pcm: vec![1, 0, 2, 0],
-        request_key: request_key.into(),
         diagnostic: false,
         finalize: true,
     }
@@ -109,19 +99,16 @@ async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device()
         .call(move |actor| {
             Box::pin(async move {
                 seed_voice_provider(actor, endpoint).await?;
-                let generation =
-                    activate_audio_device(actor, "voice-device", &[("ene", "voice-activate")])
-                        .await?;
+                let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, actor.audio.subscribe()))
             })
         })
         .await?;
-    let input =
-        crate::voice::transcribe_capture(&host, mic_capture("test-mic", generation)).await?;
+    let input = crate::voice::transcribe_capture(&host, mic_capture(generation)).await?;
     assert_eq!(input.text, "The microphone fixture");
     assert_ne!(input.id, "");
     assert!(
-        crate::voice::transcribe_capture(&host, mic_capture("stale-mic", generation + 1))
+        crate::voice::transcribe_capture(&host, mic_capture(generation + 1))
             .await
             .is_err()
     );
@@ -129,7 +116,6 @@ async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device()
         Box::pin(crate::voice::speak(
             actor,
             w::SpeakRequest {
-                mutation: mutation("voice-speak", 0),
                 companion_id: "ene".into(),
                 text: "The speaker fixture".into(),
                 ..Default::default()
@@ -171,7 +157,6 @@ async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
     .await?;
     actor
         .put_companion(w::CompanionChange {
-            mutation: mutation("floor-second", 0),
             companion: Some(w::Companion {
                 id: "ken".into(),
                 character_id: "ene".into(),
@@ -196,15 +181,7 @@ async fn the_speech_floor_serializes_companions_and_releases_on_completion() -> 
         .call(|actor| {
             Box::pin(async move {
                 seed_speech_floor(actor).await?;
-                activate_audio_device(
-                    actor,
-                    "floor-device",
-                    &[
-                        ("ene", "floor-activate-first"),
-                        ("ken", "floor-activate-second"),
-                    ],
-                )
-                .await?;
+                activate_audio_device(actor, &["ene", "ken"]).await?;
                 let audio = actor.audio.subscribe();
                 let first = crate::voice::speech_queue(actor, "ene")
                     .await?
@@ -281,7 +258,6 @@ async fn voicevox_device(
             Box::pin(async move {
                 let connection = actor
                     .put_connection(w::ConnectionChange {
-                        mutation: mutation("voicevox-connection", 0),
                         connection: Some(w::Connection {
                             name: "Voice test".into(),
                             adapter: "voicevox".into(),
@@ -308,17 +284,11 @@ async fn voicevox_device(
                 .into();
                 actor
                     .put_companion(w::CompanionChange {
-                        mutation: mutation("voicevox-companion", companion.revision),
                         companion: Some(companion).into(),
                         ..Default::default()
                     })
                     .await?;
-                let generation = activate_audio_device(
-                    actor,
-                    "voicevox-device",
-                    &[("ene", "voicevox-activate")],
-                )
-                .await?;
+                let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, connection.id))
             })
         })
@@ -347,7 +317,6 @@ async fn voicevox_device(
         .await?;
     voice
         .speak(w::SpeakRequest {
-            mutation: mutation("voicevox-speak", 0),
             companion_id: "ene".into(),
             text: "おはようございます。".into(),
             ..Default::default()

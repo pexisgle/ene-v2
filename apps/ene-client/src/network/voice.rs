@@ -361,7 +361,6 @@ async fn talk(
                     let commit = w::AudioInput {
                         sample_rate: rate,
                         commit: true,
-                        request_key: super::id(),
                         ..binding
                     };
                     if let Err(error) = send.send(commit).await {

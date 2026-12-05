@@ -34,7 +34,6 @@ use tokio::time::Instant;
 pub(crate) struct Work {
     pub session: w::WorkSession,
     pub active: Option<Turn>,
-    revision: i64,
     last_activity: Instant,
     warned: bool,
 }
@@ -53,11 +52,10 @@ struct WorkContext {
 }
 
 impl Work {
-    fn new(session: w::WorkSession, revision: i64) -> Self {
+    fn new(session: w::WorkSession) -> Self {
         Self {
             session,
             active: None,
-            revision,
             last_activity: Instant::now(),
             warned: false,
         }
@@ -78,12 +76,12 @@ fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&st
 impl Actor {
     pub(crate) async fn restore_work(&mut self) -> Result<()> {
         let mut db = self.db.acquire().await?;
-        let rows = sqlx::query_as::<_, (String, i64, sqlx::types::Json<w::WorkSession>)>(
-            "SELECT id,revision,body FROM records WHERE kind='work'",
+        let rows = sqlx::query_as::<_, (String, sqlx::types::Json<w::WorkSession>)>(
+            "SELECT id,body FROM records WHERE kind='work'",
         )
         .fetch_all(&mut *db)
         .await?;
-        for (id, mut revision, body) in rows {
+        for (id, body) in rows {
             let mut session = body.0;
             let mut changed = false;
             for run in &mut session.runs {
@@ -94,8 +92,7 @@ impl Actor {
                 }
             }
             if changed {
-                store::put(&mut db, "work", &id, revision, &session).await?;
-                revision += 1;
+                store::put(&mut db, "work", &id, &session).await?;
             }
             if !session.closed
                 && session
@@ -103,7 +100,7 @@ impl Actor {
                     .iter()
                     .any(|run| run.outcome == w::Outcome::Unspecified)
             {
-                self.work.insert(id, Work::new(session, revision));
+                self.work.insert(id, Work::new(session));
             }
         }
         Ok(())
@@ -118,18 +115,19 @@ impl Actor {
         request: w::WorkInput,
         schedule_turn: Option<&str>,
     ) -> Result<w::Receipt> {
-        let key = store::key(request.mutation.as_option())?;
-        let hash = store::fingerprint(&("work", &request))?;
         let mut tx = self.db.begin().await?;
+        // A scheduled request starts its work once, however often its turn
+        // asks.
         if let Some(turn) = schedule_turn {
-            sqlx::query("UPDATE schedule_deliveries SET work_started=1 WHERE turn_id=?")
-                .bind(turn)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if let Some(saved) = store::replay(&mut tx, &key.request_key, &hash).await? {
-            tx.commit().await?;
-            return Ok(saved);
+            let started = sqlx::query(
+                "UPDATE schedule_deliveries SET work_started=1 WHERE turn_id=? AND work_started=0",
+            )
+            .bind(turn)
+            .execute(&mut *tx)
+            .await?;
+            if started.rows_affected() == 0 {
+                return Err(conflict("this scheduled request already started its work"));
+            }
         }
         if request.instruction.trim().is_empty() || request.instruction.len() > 12000 {
             return Err(invalid("invalid work instruction"));
@@ -141,29 +139,17 @@ impl Actor {
             request.session_id
         };
         crate::configuration::identifier(&session_id)?;
-        let (revision, mut session) = if let Some(work) = self.work.get(&session_id) {
+        let mut session = if let Some(work) = self.work.get(&session_id) {
             // An unsaved stop has already canceled the runs in memory.
-            (work.revision, work.session.clone())
+            work.session.clone()
         } else {
-            sqlx::query_as::<_, (i64, sqlx::types::Json<w::WorkSession>)>(
-                "SELECT revision,body FROM records WHERE kind='work' AND id=?",
-            )
-            .bind(&session_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map_or_else(
-                || {
-                    (
-                        0,
-                        w::WorkSession {
-                            id: session_id.clone(),
-                            companion_id: companion.id.clone(),
-                            ..Default::default()
-                        },
-                    )
-                },
-                |(revision, body)| (revision, body.0),
-            )
+            store::get::<w::WorkSession>(&mut tx, "work", &session_id)
+                .await?
+                .unwrap_or_else(|| w::WorkSession {
+                    id: session_id.clone(),
+                    companion_id: companion.id.clone(),
+                    ..Default::default()
+                })
         };
         if session.companion_id != companion.id {
             return Err(denied("work belongs to another companion"));
@@ -197,23 +183,21 @@ impl Actor {
             ..Default::default()
         };
         session.runs.push(run);
-        store::put(&mut tx, "work", &session_id, revision, &session).await?;
-        store::acknowledge(&mut tx, &key.request_key, &hash, &receipt).await?;
+        store::put(&mut tx, "work", &session_id, &session).await?;
         tx.commit().await?;
         let idle = match self.work.entry(session_id.clone()) {
             Entry::Occupied(mut entry) => {
                 let work = entry.get_mut();
                 work.session = session;
-                work.revision = revision + 1;
                 work.active.is_none()
             }
             Entry::Vacant(entry) => {
-                entry.insert(Work::new(session, revision + 1));
+                entry.insert(Work::new(session));
                 true
             }
         };
         if idle {
-            // The queue and its receipt are durable. The next tick retries a failed start.
+            // The queue is durable. The next tick retries a failed start.
             let _queued = self.start_work(&session_id).await;
         }
         Ok(receipt)
@@ -255,20 +239,12 @@ impl Actor {
             .collect::<Vec<_>>()
             .join("\n");
         let status = session_status(&session, Some(&operation.run));
-        store::put(
-            &mut *self.db.acquire().await?,
-            "work",
-            session_id,
-            work.revision,
-            &session,
-        )
-        .await?;
+        store::put(&mut *self.db.acquire().await?, "work", session_id, &session).await?;
         let work = self
             .work
             .get_mut(session_id)
             .context("work session missing")?;
         work.session = session;
-        work.revision += 1;
         work.active = Some(Turn {
             id: operation.run.clone(),
             cancel: operation.cancel.clone(),
@@ -361,10 +337,9 @@ impl Actor {
         let companion = session.companion_id.clone();
         let report = run.report.clone();
         let mut db = self.db.acquire().await?;
-        store::put(&mut db, "work", session_id, work.revision, &session).await?;
+        store::put(&mut db, "work", session_id, &session).await?;
         work.active = None;
         work.session = session;
-        work.revision += 1;
         let status = session_status(&work.session, Some(run_id));
         if !work
             .session
@@ -390,21 +365,12 @@ impl Actor {
         request: w::StopRequest,
         close: bool,
     ) -> Result<w::Empty> {
-        let mutation = store::key(request.mutation.as_option())?;
-        let kind = if close { "close_work" } else { "stop_work" };
-        let hash = store::fingerprint(&(kind, &request))?;
-        let mut db = self.db.acquire().await?;
-        if let Some(saved) = store::replay(&mut db, &mutation.request_key, &hash).await? {
-            return Ok(saved);
-        }
         if close {
             self.close_session(&request.id).await?;
         } else {
             self.stop_session(&request.id, None).await?;
         }
-        let reply = w::Empty::default();
-        store::acknowledge(&mut db, &mutation.request_key, &hash, &reply).await?;
-        Ok(reply)
+        Ok(w::Empty::default())
     }
 
     pub(crate) async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()> {
@@ -422,21 +388,16 @@ impl Actor {
             return halt_session(self, session, true).await;
         }
         let mut db = self.db.acquire().await?;
-        let previous = sqlx::query_as::<_, (i64, sqlx::types::Json<w::WorkSession>)>(
-            "SELECT revision,body FROM records WHERE kind='work' AND id=?",
-        )
-        .bind(session)
-        .fetch_optional(&mut *db)
-        .await?;
-        let Some((revision, body)) = previous else {
+        let Some(mut session_value) =
+            store::get::<w::WorkSession>(&mut db, "work", session).await?
+        else {
             return Ok(());
         };
-        let mut session_value = body.0;
         if session_value.closed {
             return Ok(());
         }
         session_value.closed = true;
-        store::put(&mut db, "work", session, revision, &session_value).await?;
+        store::put(&mut db, "work", session, &session_value).await?;
         drop(db);
         let status = session_status(&session_value, None);
         self.emit(Payload::Work(Box::new(status)));
@@ -551,11 +512,6 @@ mod tests {
                 Box::pin(async move {
                     actor
                         .send_work(w::WorkInput {
-                            mutation: Some(w::Mutation {
-                                request_key: "work-1".into(),
-                                ..Default::default()
-                            })
-                            .into(),
                             companion_id: "ene".into(),
                             instruction: "summarize the notes".into(),
                             ..Default::default()
@@ -595,16 +551,14 @@ mod tests {
                     session_id: "retry".into(),
                     companion_id: "ene".into(),
                     instruction: "check a fixture".into(),
-                    mutation: crate::chat::mutation(),
                     ..Default::default()
                 };
-                let accepted = actor.send_work(request.clone()).await?;
+                let accepted = actor.send_work(request).await?;
                 assert!(actor.work["retry"].active.is_none());
                 assert_eq!(
                     actor.work["retry"].session.runs[0].outcome,
                     w::Outcome::Unspecified
                 );
-                assert_eq!(actor.send_work(request).await?, accepted);
                 sqlx::raw_sql("DROP TRIGGER fail_start")
                     .execute(&actor.db)
                     .await?;
@@ -673,7 +627,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut db = actor.db.acquire().await?;
-                store::put(&mut db, "work", &session.id, 0, &session).await?;
+                store::put(&mut db, "work", &session.id, &session).await?;
                 drop(db);
                 let cancel = actor.host.shutdown.child_token();
                 actor.work.insert(
@@ -684,7 +638,7 @@ mod tests {
                             cancel: cancel.clone(),
                             partial_text: String::new(),
                         }),
-                        ..Work::new(session, 1)
+                        ..Work::new(session)
                     },
                 );
                 sqlx::query(
@@ -695,11 +649,6 @@ mod tests {
                 .await?;
                 let request = w::StopRequest {
                     id: "session".into(),
-                    mutation: Some(w::Mutation {
-                        request_key: "stop".into(),
-                        ..Default::default()
-                    })
-                    .into(),
                     ..Default::default()
                 };
                 assert!(actor.end_work(request.clone(), false).await.is_err());
