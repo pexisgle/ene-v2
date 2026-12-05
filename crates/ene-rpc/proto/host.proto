@@ -394,10 +394,12 @@ message Policy {
   string text = 2;
   ApprovalMode mode = 6;
 }
+// An unset mode is the standard one.
 enum ApprovalMode {
-  APPROVAL_MODE_STANDARD = 0;
+  APPROVAL_MODE_UNSPECIFIED = 0;
   APPROVAL_MODE_AUTO = 1;
   APPROVAL_MODE_FULL = 2;
+  APPROVAL_MODE_STANDARD = 3;
 }
 message PolicyChange {
   reserved 1;

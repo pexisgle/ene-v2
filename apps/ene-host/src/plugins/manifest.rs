@@ -182,7 +182,10 @@ mod tests {
         let local = Command::Plain(vec!["./tts".into(), "--fast".into()]);
         assert_eq!(
             local.resolve(dir)?,
-            ("/plugins/acme/./tts".into(), vec!["--fast".to_owned()])
+            (
+                dir.join("./tts").to_string_lossy().into_owned(),
+                vec!["--fast".to_owned()]
+            )
         );
         assert_eq!(
             Command::Plain(vec!["uvx".into()]).resolve(dir)?.0,
@@ -197,7 +200,10 @@ mod tests {
             std::env::consts::OS.to_owned(),
             vec!["bin/tool".to_owned()],
         )]));
-        assert_eq!(per_os.resolve(dir)?.0, "/plugins/acme/bin/tool");
+        assert_eq!(
+            per_os.resolve(dir)?.0,
+            dir.join("bin/tool").to_string_lossy()
+        );
         Ok(())
     }
 }

@@ -36,7 +36,10 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
 }
 
 fn mode_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let current = policy.mode.as_known().unwrap_or_default();
+    let current = match policy.mode.as_known() {
+        Some(mode @ (w::ApprovalMode::Auto | w::ApprovalMode::Full)) => mode,
+        _ => w::ApprovalMode::Standard,
+    };
     let modes = [
         (
             w::ApprovalMode::Standard,
