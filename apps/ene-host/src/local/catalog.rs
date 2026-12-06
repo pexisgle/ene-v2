@@ -401,6 +401,12 @@ pub(crate) const MODELS: &[Spec] = &[
         rank: 7,
         ..BASE
     },
+    // whisper.cpp holds a fixed amount beside its weights: the encoder's
+    // buffers for a full 30 s window, the decoder's caches and the mel
+    // filters. Its README lists base at about 0.25 GB over the weights, small
+    // at 0.4 GB and large at 1 GB; quantising shrinks only the weights, so
+    // these small files need about twice their size. large-v3-turbo has
+    // large's encoder but four decoder layers.
     Spec {
         id: "whisper-base",
         label: "Whisper base (Q5)",
@@ -413,7 +419,7 @@ pub(crate) const MODELS: &[Spec] = &[
             "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
             59_707_625,
         ),
-        memory_mb: 250,
+        memory_mb: 300,
         rank: 1,
         license: MIT.0,
         license_url: MIT.1,
@@ -431,7 +437,7 @@ pub(crate) const MODELS: &[Spec] = &[
             "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
             190_085_487,
         ),
-        memory_mb: 500,
+        memory_mb: 600,
         rank: 2,
         license: MIT.0,
         license_url: MIT.1,
@@ -449,7 +455,7 @@ pub(crate) const MODELS: &[Spec] = &[
             "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
             574_041_195,
         ),
-        memory_mb: 1100,
+        memory_mb: 1250,
         rank: 3,
         license: MIT.0,
         license_url: MIT.1,

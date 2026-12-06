@@ -219,14 +219,14 @@ impl Local {
             .installed
             .lock()
             .engines
-            .get(&Engine::Llama)
+            .get(&spec.engine)
             .map_or(Backend::Cpu, |install| install.backend);
         let share = if resident {
             budget.resident_gpu_mb
         } else {
             budget.on_demand_gpu_mb
         };
-        spec.engine == Engine::Llama && backend != Backend::Cpu && spec.memory_mb <= share
+        backend != Backend::Cpu && spec.memory_mb <= share
     }
 
     /// Refuses to start a CPU model the free memory cannot hold, counting what

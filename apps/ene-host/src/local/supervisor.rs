@@ -270,9 +270,20 @@ pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<St
     ]);
     match spec.engine {
         Engine::Llama => llama_arguments(launch, files.next(), key, &mut args),
-        Engine::Whisper => args.extend(["-l".into(), "auto".into()]),
+        Engine::Whisper => whisper_arguments(launch, &mut args),
     }
     args
+}
+
+/// whisper-server keeps one decoder (greedy decoding instead of best of two)
+/// and uses flash attention, which shrinks the compute buffers that make up
+/// most of its memory beyond the weights. A CUDA build stays off the GPU
+/// unless the budget placed the model there.
+fn whisper_arguments(launch: &Launch, args: &mut Vec<String>) {
+    args.extend(["-l", "auto", "-bo", "1", "-fa"].map(String::from));
+    if !launch.gpu {
+        args.push("-ng".into());
+    }
 }
 
 fn llama_arguments(
@@ -448,6 +459,25 @@ mod tests {
         assert!(!has(&chat, "--device none"));
         assert!(!has(&chat, "--embedding"));
         assert!(!has(&chat, "-rea off"));
+    }
+
+    #[test]
+    fn whisper_decodes_greedily_and_stays_off_the_gpu_unless_placed_there() {
+        let cpu = arguments(
+            &launch("whisper-small", &["/m/s.bin"], false, false),
+            4102,
+            None,
+        );
+        for expected in ["-m /m/s.bin", "-l auto -bo 1 -fa", "-ng", "-t 2"] {
+            assert!(has(&cpu, expected), "{expected}: {cpu:?}");
+        }
+        assert!(!has(&cpu, "--prio"));
+        let gpu = arguments(
+            &launch("whisper-small", &["/m/s.bin"], true, false),
+            4102,
+            None,
+        );
+        assert!(!gpu.iter().any(|arg| arg == "-ng"), "{gpu:?}");
     }
 
     #[test]
