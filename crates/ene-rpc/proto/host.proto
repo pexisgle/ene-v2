@@ -517,11 +517,13 @@ message AudioInput {
   bool commit = 5;
   bool interrupt = 6;
   bool diagnostic = 8;
+  bool speculative = 9;
 }
 message Transcription {
   string text = 1;
   string id = 2;
   bool is_final = 3;
+  bool turn_complete_hint = 4;
 }
 message AudioSubscription {
   string device_id = 1;
