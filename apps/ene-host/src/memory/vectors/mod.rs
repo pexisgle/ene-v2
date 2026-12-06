@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 /// words handed to the model change, so older vectors never get compared.
 const PREP: &str = "text-v1";
 
-/// Maximum missing vectors computed during one search.
+/// Maximum missing vectors an explicit search computes in one call.
 const EMBED_PER_CALL: usize = 32;
 
 /// The most semantic hits one fused ranking takes from the index.
@@ -143,56 +143,77 @@ async fn candidates(
         .await?)
 }
 
-/// Cosine similarity of `query` against `rows`, closest first. Vectors
-/// missing from storage are embedded up to the per-search limit.
-async fn similarities(
-    db: &SqlitePool,
-    model: &Model,
-    space: &Space,
-    query: &[f64],
-    rows: &[MemoryRow],
-    cancel: &CancellationToken,
-) -> Result<Vec<(usize, f64)>> {
-    // A stored vector is compared in place, so ranking allocates nothing per
-    // candidate; only the query is converted, once.
-    let query32: Vec<f32> = query.iter().map(|&value| value as f32).collect();
-    let keys: Vec<_> = rows.iter().map(|row| (&row.id, row.revision)).collect();
-    let indexed = sqlx::query_as::<_, (i64, Option<Vec<u8>>)>(
-        "SELECT j.key, e.vector FROM json_each(?) j
+/// One comparison of the stored vectors: the space, the query, and the
+/// connection that may embed what the index lacks.
+struct Vectors<'a> {
+    db: &'a SqlitePool,
+    model: &'a Model,
+    space: &'a Space,
+    query: &'a [f64],
+    cancel: &'a CancellationToken,
+}
+
+impl Vectors<'_> {
+    /// Cosine similarity of the query against `rows`, closest first.
+    ///
+    /// With `backfill_missing`, the memories that have no vector yet are
+    /// embedded on the spot, up to the per-search limit. Without it only the
+    /// vectors already persisted are scored, so a dialogue turn never waits
+    /// for the provider: the background [`backfill_once`] pass indexes the
+    /// rest.
+    async fn rank(&self, rows: &[MemoryRow], backfill_missing: bool) -> Result<Vec<(usize, f64)>> {
+        // A stored vector is compared in place, so ranking allocates nothing
+        // per candidate; only the query is converted, once.
+        let query32: Vec<f32> = self.query.iter().map(|&value| value as f32).collect();
+        let keys: Vec<_> = rows.iter().map(|row| (&row.id, row.revision)).collect();
+        let indexed = sqlx::query_as::<_, (i64, Option<Vec<u8>>)>(
+            "SELECT j.key, e.vector FROM json_each(?) j
              LEFT JOIN memory_embeddings e ON e.space=? AND e.memory_id=json_extract(j.value,'$[0]')
                  AND e.revision=json_extract(j.value,'$[1]')",
-    )
-    .bind(serde_json::to_string(&keys)?)
-    .bind(&space.id)
-    .fetch_all(db)
-    .await?;
-    let mut semantic = Vec::new();
-    let mut missing = Vec::new();
-    for (index, blob) in indexed {
-        let index = usize::try_from(index)?;
-        if let Some(score) = blob.and_then(|bytes| cosine_le_f32(&query32, &bytes)) {
-            semantic.push((index, f64::from(score)));
-        } else if missing.len() < EMBED_PER_CALL {
-            missing.push((index, &rows[index]));
+        )
+        .bind(serde_json::to_string(&keys)?)
+        .bind(&self.space.id)
+        .fetch_all(self.db)
+        .await?;
+        let mut semantic = Vec::new();
+        let mut missing = Vec::new();
+        for (index, blob) in indexed {
+            let index = usize::try_from(index)?;
+            if let Some(score) = blob.and_then(|bytes| cosine_le_f32(&query32, &bytes)) {
+                semantic.push((index, f64::from(score)));
+            } else if backfill_missing && missing.len() < EMBED_PER_CALL {
+                missing.push((index, &rows[index]));
+            }
         }
+        if !missing.is_empty() {
+            self.embed_missing(missing, &mut semantic).await?;
+        }
+        semantic.retain(|(_, score)| score.is_finite());
+        semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(semantic)
     }
-    if !missing.is_empty() {
+
+    /// Embeds the memories the index lacks, persists their vectors and scores
+    /// what they yield.
+    async fn embed_missing(
+        &self,
+        missing: Vec<(usize, &MemoryRow)>,
+        semantic: &mut Vec<(usize, f64)>,
+    ) -> Result<()> {
         let input = missing
             .iter()
             .map(|(_, row)| truncate(&row.text, 1500).to_owned())
             .collect();
-        let vectors = model.embed(input, cancel).await?;
-        let mut tx = db.begin().await?;
+        let vectors = self.model.embed(input, self.cancel).await?;
+        let mut tx = self.db.begin().await?;
         for ((index, row), vector) in missing.into_iter().zip(vectors) {
-            if persist(&mut tx, space, row, &vector).await? {
-                semantic.push((index, cosine(query, &vector)));
+            if persist(&mut tx, self.space, row, &vector).await? {
+                semantic.push((index, cosine(self.query, &vector)));
             }
         }
         tx.commit().await?;
+        Ok(())
     }
-    semantic.retain(|(_, score)| score.is_finite());
-    semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    Ok(semantic)
 }
 
 /// A late embedding must never recreate data for an erased or edited memory.
@@ -233,7 +254,16 @@ pub(crate) async fn recall(
 ) -> Result<Vec<Memory>> {
     let (space, query) = embedding_of(db, model, question, cancel).await?;
     let rows = candidates(db, companion, 2, false, None, CANDIDATES).await?;
-    let semantic = similarities(db, model, &space, &query, &rows, cancel).await?;
+    let semantics = Vectors {
+        db,
+        model,
+        space: &space,
+        query: &query,
+        cancel,
+    };
+    // A turn is answered from the index as it stands: the missing vectors are
+    // the background pass's work, not the speaker's.
+    let semantic = semantics.rank(&rows, false).await?;
     let lexical_rows = crate::memory::current_rows(db, companion, memories, false).await?;
     let lexical: Vec<_> = lexical_rows.iter().map(|row| &row.id).collect();
     let semantic: Vec<_> = semantic
@@ -291,7 +321,17 @@ pub(crate) async fn search_hybrid(
     let vector = async {
         let (space, query) = embedding_of(db, model, question, cancel).await?;
         let rows = candidates(db, companion, 0, true, None, CANDIDATES).await?;
-        let ranked = similarities(db, model, &space, &query, &rows, cancel).await?;
+        // An explicit search may wait for the vectors it needs: the person
+        // asked for them.
+        let ranked = Vectors {
+            db,
+            model,
+            space: &space,
+            query: &query,
+            cancel,
+        }
+        .rank(&rows, true)
+        .await?;
         Ok::<_, anyhow::Error>((rows, ranked))
     };
     let vector = tokio::time::timeout(SEARCH_TIMEOUT, vector)
@@ -369,6 +409,7 @@ mod tests {
     use axum::{Json, Router, routing::post};
     use ene_rpc::{Connection, ModelSelection, model_selection::Role};
     use serde_json::{Value, json};
+    use std::sync::Arc;
 
     /// A local OpenAI-compatible embeddings endpoint. Text about tea lands on
     /// one axis and everything else on another, so a paraphrase and the query
@@ -397,6 +438,42 @@ mod tests {
                     "model": "fixture",
                     "usage": {"prompt_tokens": 1, "total_tokens": 1},
                 }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/v1", listener.local_addr()?);
+        let fixture = tokio::spawn(async move {
+            let _served = axum::serve(listener, router).await;
+        });
+        Ok((endpoint, fixture))
+    }
+
+    /// An embeddings endpoint that answers every input alike and records how
+    /// many inputs each request carried.
+    async fn counted_embeddings(
+        batches: Arc<parking_lot::Mutex<Vec<usize>>>,
+    ) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        let router = Router::new().route(
+            "/v1/embeddings",
+            post(move |Json(request): Json<Value>| {
+                let batches = batches.clone();
+                async move {
+                    let inputs = request["input"].as_array().cloned().unwrap_or_default();
+                    batches.lock().push(inputs.len());
+                    let data: Vec<Value> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| {
+                            json!({"object":"embedding","index":index,"embedding":[1.0,0.0,0.0]})
+                        })
+                        .collect();
+                    Json(json!({
+                        "object": "list",
+                        "data": data,
+                        "model": "fixture",
+                        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                    }))
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -541,6 +618,24 @@ mod tests {
         .await;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "tea");
+        fixture.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dialogue_turn_scores_only_the_vectors_the_index_already_holds() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = store::open(state.path()).await?;
+        let batches = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (endpoint, fixture) = counted_embeddings(Arc::clone(&batches)).await?;
+        let model = embedding_model(&db, state.path(), &endpoint, 3).await?;
+        remember(&db, "tea", "紅茶が好き").await?;
+        remember(&db, "drinks", "温かい飲み物が好み").await?;
+        let hits = recall(&db, &model, "ene", "紅茶", &[], &CancellationToken::new()).await?;
+        assert!(hits.is_empty(), "nothing is indexed yet: {hits:?}");
+        // The query is embedded once, and not one memory beside it: the
+        // background pass indexes those.
+        assert_eq!(*batches.lock(), [1], "only the query is embedded");
         fixture.abort();
         Ok(())
     }

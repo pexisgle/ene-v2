@@ -141,6 +141,13 @@ const BUILT_IN: &[Row] = &[
         &[Role::Synthesis],
     ),
     (
+        "Irodori-TTS（ローカル）",
+        "openai-compatible",
+        "http://127.0.0.1:8088/v1",
+        "https://github.com/Aratako/Irodori-TTS",
+        &[Role::Synthesis],
+    ),
+    (
         "さくらのAI Engine TTS",
         "sakura",
         SAKURA,
@@ -425,6 +432,13 @@ mod tests {
             for_role(Role::Synthesis).next().map(|p| p.adapter.as_str()),
             Some("voicevox")
         );
+        // A local engine that speaks OpenAI's speech protocol sits beside it.
+        let irodori = for_role(Role::Synthesis)
+            .find(|p| p.label == "Irodori-TTS（ローカル）")
+            .expect("irodori");
+        assert_eq!(irodori.adapter, "openai-compatible");
+        assert_eq!(irodori.endpoint, "http://127.0.0.1:8088/v1");
+        assert_eq!(irodori.signup_url, "https://github.com/Aratako/Irodori-TTS");
         assert!(for_role(Role::Transcription).any(|p| p.adapter == "raw"));
         let widths: Vec<_> = for_role(Role::Embedding)
             .map(|p| p.embedding_dimensions)

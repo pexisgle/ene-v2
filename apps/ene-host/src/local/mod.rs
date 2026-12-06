@@ -199,7 +199,12 @@ impl Local {
                     files,
                     gpu,
                     resident: install.resident,
-                    budget_mb: budget.on_demand_mb(),
+                    // Each placement keeps its own ceiling: a CPU-placed
+                    // speech model never reclaims the memory of a GPU-placed
+                    // chat model, nor the other way round.
+                    cpu_budget_mb: budget.on_demand_cpu_mb,
+                    gpu_budget_mb: budget.on_demand_gpu_mb,
+                    cache_ram_mb: budget.cache_ram_mb,
                     threads: if install.resident {
                         budget::RESIDENT_THREADS.min(budget.threads)
                     } else {
@@ -210,6 +215,19 @@ impl Local {
                 cancel,
             )
             .await
+    }
+
+    /// Starts `model`'s server in the background, so the turn that first needs
+    /// it does not wait for a load. A failure is logged and forgotten: the next
+    /// use starts the model again.
+    #[allow(dead_code, reason = "the voice turn pre-warms its models through this")]
+    pub(crate) fn warm(&self, model: String) {
+        let local = self.clone();
+        drop(tokio::spawn(async move {
+            if let Err(error) = local.ensure(&model, &CancellationToken::new()).await {
+                tracing::debug!(%error, "local model could not be warmed");
+            }
+        }));
     }
 
     /// Whether `spec` runs on the GPU under the current budget: only with a

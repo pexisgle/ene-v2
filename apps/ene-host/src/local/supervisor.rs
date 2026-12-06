@@ -32,8 +32,14 @@ pub(super) struct Launch {
     pub gpu: bool,
     /// The model stays loaded while its feature is on.
     pub resident: bool,
-    /// Memory the on-demand servers may hold together; zero for no limit.
-    pub budget_mb: u64,
+    /// Memory the on-demand servers on the CPU may hold together; zero for no
+    /// limit.
+    pub cpu_budget_mb: u64,
+    /// Memory the on-demand servers on the GPU may hold together; zero for no
+    /// limit.
+    pub gpu_budget_mb: u64,
+    /// Host memory an interactive chat server keeps its prompt cache in.
+    pub cache_ram_mb: u32,
     pub threads: u32,
     /// GPU memory llama.cpp leaves free when it fits the model.
     pub gpu_margin_mb: u64,
@@ -69,6 +75,11 @@ impl Server {
 /// minutes.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How often a starting server is asked whether it is ready. A local engine
+/// answers within a few milliseconds of binding its port, so a start costs
+/// about this much more than the load itself.
+const START_POLL: Duration = Duration::from_millis(50);
+
 pub(super) struct Supervisor {
     http: reqwest::Client,
     servers: Mutex<HashMap<&'static str, Server>>,
@@ -100,7 +111,7 @@ impl Supervisor {
             } else {
                 servers.remove(id);
                 if !launch.resident {
-                    evict(&mut servers, launch.budget_mb, launch.spec.memory_mb);
+                    evict(&mut servers, &launch);
                 }
                 let server = spawn(&launch)?;
                 let endpoint = server.endpoint.clone();
@@ -141,7 +152,7 @@ impl Supervisor {
             }
             tokio::select! {
                 () = cancel.cancelled() => bail!(ApiError(ErrorCode::Canceled, "local server start cancelled")),
-                () = tokio::time::sleep(Duration::from_millis(400)) => {}
+                () = tokio::time::sleep(START_POLL) => {}
             }
         }
     }
@@ -214,31 +225,76 @@ impl Supervisor {
     }
 }
 
-/// Stops the least recently used on-demand servers until `needed` fits the
-/// budget.
-fn evict(servers: &mut HashMap<&'static str, Server>, budget_mb: u64, needed: u64) {
+/// One running server as [`evictions`] weighs it.
+struct Occupant {
+    id: &'static str,
+    memory_mb: u64,
+    gpu: bool,
+    resident: bool,
+    ready: bool,
+    last_used: Instant,
+}
+
+/// Stops the least recently used on-demand servers of `launch`'s placement
+/// until its model fits the budget that placement allows.
+///
+/// A CPU-placed speech model and a GPU-placed chat model draw on two different
+/// pools, so one never evicts the other.
+fn evict(servers: &mut HashMap<&'static str, Server>, launch: &Launch) {
+    let budget_mb = if launch.gpu {
+        launch.gpu_budget_mb
+    } else {
+        launch.cpu_budget_mb
+    };
+    let occupants: Vec<Occupant> = servers
+        .values()
+        .map(|server| Occupant {
+            id: server.spec.id,
+            memory_mb: server.spec.memory_mb,
+            gpu: server.gpu,
+            resident: server.resident,
+            ready: server.ready,
+            last_used: server.last_used,
+        })
+        .collect();
+    for id in evictions(&occupants, budget_mb, launch.spec.memory_mb, launch.gpu) {
+        servers.remove(id);
+    }
+}
+
+/// The servers to stop, oldest first, so that `needed_mb` fits `budget_mb`
+/// beside the on-demand servers already placed on `gpu`.
+fn evictions(
+    occupants: &[Occupant],
+    budget_mb: u64,
+    needed_mb: u64,
+    gpu: bool,
+) -> Vec<&'static str> {
     if budget_mb == 0 {
-        return;
+        return Vec::new();
     }
-    loop {
-        let used: u64 = servers
-            .values()
-            .filter(|server| !server.resident)
-            .map(|server| server.spec.memory_mb)
-            .sum();
-        if used + needed <= budget_mb {
-            return;
+    let placed = |occupant: &&Occupant| occupant.gpu == gpu;
+    let mut used: u64 = occupants
+        .iter()
+        .filter(placed)
+        .filter(|occupant| !occupant.resident)
+        .map(|occupant| occupant.memory_mb)
+        .sum();
+    let mut candidates: Vec<&Occupant> = occupants
+        .iter()
+        .filter(placed)
+        .filter(|occupant| !occupant.resident && occupant.ready)
+        .collect();
+    candidates.sort_by_key(|occupant| occupant.last_used);
+    let mut stopped = Vec::new();
+    for occupant in candidates {
+        if used + needed_mb <= budget_mb {
+            break;
         }
-        let Some(oldest) = servers
-            .iter()
-            .filter(|(_, server)| server.ready && !server.resident)
-            .min_by_key(|(_, server)| server.last_used)
-            .map(|(id, _)| *id)
-        else {
-            return;
-        };
-        servers.remove(oldest);
+        used = used.saturating_sub(occupant.memory_mb);
+        stopped.push(occupant.id);
     }
+    stopped
 }
 
 fn free_port() -> Result<u16> {
@@ -294,6 +350,7 @@ fn llama_arguments(
 ) {
     let spec = launch.spec;
     let embedding = spec.serves(Use::Embedding);
+    let speech = spec.serves(Use::Speech);
     let push = |args: &mut Vec<String>, items: &[&str]| {
         args.extend(items.iter().map(|item| (*item).to_owned()));
     };
@@ -308,6 +365,10 @@ fn llama_arguments(
     }
     let context = if embedding {
         spec.context.min(2048)
+    } else if speech {
+        // A 30 s utterance is about 375 audio tokens plus its transcript;
+        // anything wider only grows the compute buffers the model holds.
+        spec.context.min(1024)
     } else if spec.serves(Use::Chat) && !launch.resident {
         spec.context
     } else {
@@ -319,23 +380,36 @@ fn llama_arguments(
         "--alias".into(),
         spec.id.into(),
     ]);
-    // One request at a time, no prompt cache kept in RAM, and the weights
-    // mapped so the system may reclaim them.
+    // One request at a time and the weights mapped so the system may reclaim
+    // them. A resident model yields the CPU to whatever the person is doing;
+    // an interactive one keeps its priority, since a 60 fps avatar must not
+    // starve the answer they are waiting for.
     push(
         args,
         &[
             "--prio",
-            "-1",
+            if launch.resident { "-1" } else { "0" },
             "--poll",
             "0",
             "-np",
             "1",
-            "--cache-ram",
-            "0",
-            "--load-mode",
-            "mmap",
         ],
     );
+    // A prompt cache pays off only where consecutive turns share a prefix: an
+    // interactive conversation. Resident models stay about as light as an
+    // ordinary application, and an embedding batch or a transcript reuses
+    // nothing.
+    let cache_ram = if embedding || speech || launch.resident {
+        "0".to_owned()
+    } else {
+        launch.cache_ram_mb.to_string()
+    };
+    args.extend([
+        "--cache-ram".into(),
+        cache_ram,
+        "--load-mode".into(),
+        "mmap".into(),
+    ]);
     if launch.gpu {
         args.extend([
             "-fit".into(),
@@ -359,11 +433,16 @@ fn llama_arguments(
             "-ub".into(),
             batch,
         ]);
-    } else if spec.serves(Use::Speech) {
-        // A transcript is short; full-precision attention keeps it faithful.
-        args.push("--jinja".into());
+    } else if speech {
+        // Flash attention shrinks the buffers the audio projector's attention
+        // needs, and one batch holds a whole utterance's embeddings, so the
+        // server prefills it in far fewer steps.
+        push(args, &["-fa", "on", "-b", "1024", "-ub", "1024", "--jinja"]);
     } else {
-        push(args, &["--jinja", "-ctk", "q8_0", "-ctv", "q8_0"]);
+        push(
+            args,
+            &["-fa", "on", "--jinja", "-ctk", "q8_0", "-ctv", "q8_0"],
+        );
         if spec.reasoning_off {
             push(args, &["-rea", "off"]);
         }
@@ -431,7 +510,9 @@ mod tests {
             files: files.iter().map(PathBuf::from).collect(),
             gpu,
             resident,
-            budget_mb: 0,
+            cpu_budget_mb: 0,
+            gpu_budget_mb: 0,
+            cache_ram_mb: 512,
             threads: 2,
             gpu_margin_mb: 4096,
         }
@@ -442,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn every_server_listens_on_loopback_at_low_priority() {
+    fn every_server_listens_on_loopback_and_serves_one_request_at_a_time() {
         let chat = arguments(
             &launch("gemma-4-e4b", &["/m/w.gguf", "/m/p.gguf"], true, false),
             4100,
@@ -453,21 +534,38 @@ mod tests {
             "--mmproj /m/p.gguf",
             "--host 127.0.0.1 --port 4100",
             "--api-key k",
-            "--prio -1 --poll 0 -np 1 --cache-ram 0",
+            "--poll 0 -np 1",
             "-fit on --fit-target 4096",
             "-c 8192",
-            "-ctk q8_0 -ctv q8_0",
             "--image-max-tokens 280",
         ] {
             assert!(has(&chat, expected), "{expected}: {chat:?}");
         }
         assert!(!has(&chat, "--device none"));
         assert!(!has(&chat, "--embedding"));
-        assert!(!has(&chat, "-rea off"));
     }
 
     #[test]
-    fn a_speech_model_in_llama_cpp_hears_through_its_projector() {
+    fn an_interactive_chat_keeps_its_priority_flash_attention_and_prompt_cache() {
+        let chat = arguments(
+            &launch("gemma-4-e4b", &["/m/w.gguf", "/m/p.gguf"], true, false),
+            4100,
+            Some("k"),
+        );
+        for expected in [
+            "--prio 0",
+            "-fa on",
+            "--cache-ram 512",
+            "-ctk q8_0 -ctv q8_0",
+            "-rea off",
+        ] {
+            assert!(has(&chat, expected), "{expected}: {chat:?}");
+        }
+        assert!(!has(&chat, "--prio -1"));
+    }
+
+    #[test]
+    fn a_speech_model_narrows_its_context_and_prefills_a_whole_utterance_at_once() {
         let cpu = arguments(
             &launch("qwen3-asr-0.6b", &["/m/w.gguf", "/m/a.gguf"], false, false),
             4103,
@@ -475,8 +573,10 @@ mod tests {
         );
         for expected in [
             "--mmproj /m/a.gguf",
-            "-c 4096",
-            "--prio -1",
+            "-c 1024",
+            "-fa on -b 1024 -ub 1024",
+            "--prio 0",
+            "--cache-ram 0",
             "--device none -ngl 0 --no-mmproj-offload",
             "--jinja",
         ] {
@@ -518,18 +618,28 @@ mod tests {
             "--embedding -b 2048 -ub 2048",
             "-c 2048",
             "-t 2",
+            "--prio -1",
+            "--cache-ram 0",
         ] {
             assert!(has(&embedding, expected), "{expected}: {embedding:?}");
         }
         assert!(!has(&embedding, "--jinja"));
+        assert!(!has(&embedding, "-fa"));
         let eye = arguments(
             &launch("qwen3.5-0.8b", &["/m/w.gguf", "/m/p.gguf"], false, true),
             4102,
             Some("k"),
         );
-        assert!(has(&eye, "--no-mmproj-offload"));
-        assert!(has(&eye, "-rea off"));
-        assert!(has(&eye, "-c 4096"));
+        for expected in [
+            "--no-mmproj-offload",
+            "-rea off",
+            "-c 4096",
+            "--prio -1",
+            "--cache-ram 0",
+            "-fa on",
+        ] {
+            assert!(has(&eye, expected), "{expected}: {eye:?}");
+        }
     }
 
     #[test]
@@ -544,5 +654,62 @@ mod tests {
         );
         assert!(!whisper.iter().any(|arg| arg == "--api-key"));
         assert!(has(&whisper, "-l auto"));
+    }
+
+    fn occupant(
+        id: &'static str,
+        memory_mb: u64,
+        gpu: bool,
+        resident: bool,
+        last_used: Instant,
+    ) -> Occupant {
+        Occupant {
+            id,
+            memory_mb,
+            gpu,
+            resident,
+            ready: true,
+            last_used,
+        }
+    }
+
+    #[test]
+    fn an_on_demand_server_never_evicts_one_on_the_other_placement() {
+        let now = Instant::now();
+        let occupants = [
+            occupant("qwen3.5-4b", 4000, true, false, now),
+            occupant("qwen3-embedding-0.6b", 800, true, true, now),
+            occupant("qwen3-asr-1.7b", 3000, false, false, now),
+            occupant(
+                "whisper-small",
+                600,
+                false,
+                false,
+                now - Duration::from_secs(60),
+            ),
+            occupant("embeddinggemma-2", 420, false, true, now),
+        ];
+        // A CPU-placed speech model weighs only the CPU pool, where the model
+        // the person is talking to does not live.
+        assert_eq!(
+            evictions(&occupants, 4000, 500, false),
+            ["whisper-small"],
+            "the least recently used CPU model goes first"
+        );
+        assert_eq!(
+            evictions(&occupants, 4000, 1400, false),
+            ["whisper-small", "qwen3-asr-1.7b"],
+            "no GPU-placed model is ever weighed"
+        );
+        // A GPU-placed chat model leaves the CPU pool alone entirely.
+        assert_eq!(evictions(&occupants, 8000, 4000, true), [] as [&str; 0]);
+        assert_eq!(evictions(&occupants, 5000, 4000, true), ["qwen3.5-4b"]);
+        // Resident models are never handed to the eviction, however tight the
+        // budget: only the two on-demand CPU models are weighed at all.
+        assert_eq!(
+            evictions(&occupants, 1, 4000, false),
+            ["whisper-small", "qwen3-asr-1.7b"]
+        );
+        assert_eq!(evictions(&occupants, 0, 4000, false), [] as [&str; 0]);
     }
 }

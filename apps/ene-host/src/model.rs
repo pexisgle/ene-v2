@@ -73,7 +73,8 @@ pub(super) async fn read_stream(
 pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
     pub(crate) catalog: catalog::ModelCatalog,
-    voicevox: crate::voice::voicevox::Engine,
+    /// The VOICEVOX engine every local style is loaded through.
+    pub(crate) voicevox: crate::voice::voicevox::Engine,
     pub(crate) db: sqlx::SqlitePool,
     pub(crate) state: std::path::PathBuf,
     pub mcp: crate::mcp::Pool,

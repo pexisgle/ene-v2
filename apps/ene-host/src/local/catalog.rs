@@ -287,6 +287,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 3900,
         context: 8192,
         rank: 2,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -334,6 +335,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 5800,
         context: 8192,
         rank: 4,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -357,6 +359,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 8500,
         context: 8192,
         rank: 5,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -380,6 +383,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 16_800,
         context: 8192,
         rank: 6,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -403,6 +407,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 22_800,
         context: 8192,
         rank: 7,
+        reasoning_off: true,
         ..BASE
     },
     // whisper.cpp holds a fixed amount beside its weights: the encoder's

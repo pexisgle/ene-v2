@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 fn initial_request(
     prompt: &Prompt<'_>,
@@ -28,6 +29,28 @@ fn initial_request(
 }
 
 impl Model {
+    /// The request a speculative draft streams from, with the token estimate a
+    /// reply that never reaches `respond` reports as its usage.
+    ///
+    /// The prompt and tools are fitted exactly as `respond` fits them, so a
+    /// draft answers the question the committed turn would have asked.
+    pub(crate) fn draft_request(
+        &self,
+        prompt: Prompt<'_>,
+        tools: Vec<ToolDefinition>,
+    ) -> Result<(CompletionRequest, usize)> {
+        let tool_bytes = serde_json::to_vec(&tools)?.len();
+        let budget = self.budget();
+        let prompt = prompt.fit(budget.saturating_sub(tool_bytes + 512))?;
+        let estimated = prompt
+            .estimated_tokens()
+            .saturating_add(estimated_tokens(tool_bytes));
+        Ok((
+            initial_request(&prompt, tools, self.output_limit()),
+            estimated,
+        ))
+    }
+
     pub(crate) async fn respond<F, O, T>(
         &self,
         prompt: Prompt<'_>,
@@ -156,7 +179,7 @@ impl Model {
     }
 
     /// Streams one reply, forwarding text deltas when a client is listening.
-    pub(super) async fn reply(
+    pub(crate) async fn reply(
         &self,
         request: &CompletionRequest,
         progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
@@ -170,6 +193,7 @@ impl Model {
         };
         let mut stream = adapter.stream(request.clone()).map_err(provider_error)?;
         let mut text = String::new();
+        let mut last_flush = Instant::now();
         while let Some(item) = stream.next().await {
             if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
                 text: delta,
@@ -177,8 +201,9 @@ impl Model {
             }) = item.map_err(provider_error)?
             {
                 text.push_str(&delta);
-                if text.chars().count() >= 12 {
+                if flush_due(&text, &delta, last_flush.elapsed()) {
                     let _closed = progress.send(Some(std::mem::take(&mut text))).await;
+                    last_flush = Instant::now();
                 }
             }
         }
@@ -187,6 +212,27 @@ impl Model {
         }
         stream.finish().await.map_err(provider_error)
     }
+}
+
+/// Characters a listener can start speaking on before the rest of the reply
+/// exists: a clause or a sentence boundary.
+const CLAUSE_BREAKS: &[char] = &[
+    '。', '！', '？', '、', '.', '!', '?', ',', ':', '：', ';', '；', '\n', '…', '—',
+];
+
+/// The buffer length that leaves without a boundary, in characters.
+const FLUSH_CHARS: usize = 4;
+
+/// The longest a delta waits for the stream to give it a boundary.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Whether the buffered `text` should reach the listener now.
+///
+/// A boundary or a few characters flush immediately, and anything that waited
+/// longer than `FLUSH_INTERVAL` leaves without one: the first clause is worth
+/// more than a tidy sentence.
+fn flush_due(text: &str, delta: &str, waited: Duration) -> bool {
+    delta.contains(CLAUSE_BREAKS) || text.chars().count() >= FLUSH_CHARS || waited >= FLUSH_INTERVAL
 }
 
 pub(crate) struct ModelReply {

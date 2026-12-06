@@ -29,7 +29,7 @@ pub(crate) async fn transcribe(
     let options = Options::parse(&model.connection)?;
     let language = options.language();
     if let Some(plugin) = model.plugin() {
-        let wav = encode_wav_16k(pcm).await?;
+        let wav = encode_wav_16k(&pcm)?;
         return plugin
             .transcribe(&model.selection.model, wav, language, cancel)
             .await;
@@ -45,8 +45,8 @@ pub(crate) async fn transcribe(
             whisper_stt(model, pcm, language, cancel).await
         };
     }
-    let mut request = TranscriptionRequestBuilder::new(encode_wav_16k(pcm).await?)
-        .filename(Some("input.wav".into()));
+    let mut request =
+        TranscriptionRequestBuilder::new(encode_wav_16k(&pcm)?).filename(Some("input.wav".into()));
     if let Some(language) = language {
         request = request.language(language);
     }
@@ -80,7 +80,7 @@ async fn raw_stt(
         model.endpoint.trim_end_matches('/'),
         options.path(DEFAULT_STT_PATH)
     );
-    let wav = encode_wav_16k(pcm.to_vec()).await?;
+    let wav = encode_wav_16k(pcm)?;
     let request = http::Request::post(url)
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
         .header(http::header::ACCEPT, "text/plain")
@@ -115,7 +115,7 @@ async fn llama_stt(
     language: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let wav = encode_wav_16k(pcm).await?;
+    let wav = encode_wav_16k(&pcm)?;
     let mut fields = vec![
         ("model", model.selection.model.as_str()),
         ("response_format", "json"),
@@ -149,7 +149,7 @@ async fn whisper_stt(
     language: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let wav = encode_wav_16k(pcm).await?;
+    let wav = encode_wav_16k(&pcm)?;
     let fields = [
         ("response_format", "json"),
         ("temperature", "0"),
@@ -226,13 +226,13 @@ fn multipart(boundary: &str, fields: &[(&str, &str)], wav: &[u8]) -> Vec<u8> {
     body
 }
 
-/// Encodes PCM as a WAV at the transcription rate off the async runtime: an
-/// interim pass runs this while the speaker is still talking, so it must not
-/// hold a worker thread hostage.
-async fn encode_wav_16k(pcm: Vec<u8>) -> Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || encode_wav(TRANSCRIPTION_RATE, &pcm))
-        .await
-        .context("audio encoding task failed")?
+/// Encodes PCM as a WAV at the transcription rate.
+///
+/// The encoder is a 44-byte header and one copy, so it runs in place: hopping
+/// to a blocking thread would cost more than the copy an interim pass makes
+/// while the speaker is still talking.
+fn encode_wav_16k(pcm: &[u8]) -> Result<Vec<u8>> {
+    encode_wav(TRANSCRIPTION_RATE, pcm)
 }
 
 #[cfg(test)]

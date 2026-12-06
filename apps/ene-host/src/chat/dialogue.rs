@@ -1,14 +1,38 @@
-use crate::chat::turn::TurnRunner;
+use crate::chat::turn::{SpeculativeTurn, TurnRunner};
+use crate::voice::latency::TurnTrace;
+use std::sync::Arc;
 
 use super::*;
+
+/// What a grouped utterance tells a companion about who is listening.
+const GROUP_INSTRUCTION: &str = "
+音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければツールを使わず <silent/> とだけ答えてください。";
+
+/// What one dialogue turn is started with.
+///
+/// A spoken turn brings the timings of the listening half and, when it drafted
+/// an answer before committing, the draft itself.
+#[derive(Default)]
+pub(super) struct TurnStart {
+    pub(super) turn: String,
+    pub(super) input: String,
+    pub(super) trigger: Trigger,
+    pub(super) trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+    pub(super) speculative: Option<SpeculativeTurn>,
+}
 
 pub(super) async fn start_dialogue(
     actor: &mut Actor,
     companion: w::Companion,
-    turn: String,
-    input: String,
-    trigger: Trigger,
+    start: TurnStart,
 ) -> Result<()> {
+    let TurnStart {
+        turn,
+        input,
+        trigger,
+        trace,
+        speculative,
+    } = start;
     actor.cancel_turn(&companion.id).await;
     let connection = actor
         .selection(&companion, model_selection::Role::Dialogue)
@@ -31,10 +55,18 @@ pub(super) async fn start_dialogue(
         .catalog
         .context(&connection, &selection.model)
         .unwrap_or(16_000);
-    let mut context =
-        conversation(actor, &companion, &turn, input, history_budget as usize).await?;
+    let notices = actor.conversations.take_notices(&companion.id);
+    let mut context = conversation(
+        actor,
+        &companion,
+        &turn,
+        input,
+        history_budget as usize,
+        notices,
+    )
+    .await?;
     if trigger == Trigger::Group {
-        context.system.push_str("\n音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければツールを使わず <silent/> とだけ答えてください。");
+        context.system.push_str(GROUP_INSTRUCTION);
     }
     let embedding = actor
         .selection(&companion, model_selection::Role::Embedding)
@@ -67,7 +99,7 @@ pub(super) async fn start_dialogue(
         deferred: Default::default(),
     });
     actor.jobs.spawn(async move {
-        let result = runner.reply(&dialogue, &mut context).await;
+        let result = Box::pin(runner.reply(&dialogue, &mut context, trace, speculative)).await;
         let memories = context.memories;
         let _closed = runner
             .host
@@ -79,12 +111,68 @@ pub(super) async fn start_dialogue(
     Ok(())
 }
 
+/// The turn a spoken transcript is about to start, drafted before it commits.
+///
+/// The draft is built from the conversation as it stands: the committed turn
+/// adds the user message afterwards and asks the same question, so the draft's
+/// answer is the one it would have streamed itself.
+pub(super) async fn speculative_plan(
+    actor: &mut Actor,
+    companion: &w::Companion,
+    text: String,
+) -> Result<SpeculativePlan> {
+    let (selection, connection) = actor
+        .selection(companion, model_selection::Role::Dialogue)
+        .await?;
+    let history_budget = actor
+        .models
+        .catalog
+        .context(&connection, &selection.model)
+        .unwrap_or(16_000);
+    // The draft leaves the queued notices to the committed turn: dropping a
+    // draft must not take a notice with it, so a turn that has one answers
+    // without the draft.
+    let mut context = conversation(
+        actor,
+        companion,
+        &id(),
+        text,
+        history_budget as usize,
+        Vec::new(),
+    )
+    .await?;
+    context.system.push_str(GROUP_INSTRUCTION);
+    let embedding = actor
+        .selection(companion, model_selection::Role::Embedding)
+        .await
+        .ok();
+    Ok(SpeculativePlan {
+        models: actor.models.clone(),
+        db: actor.db.clone(),
+        companion_id: companion.id.clone(),
+        dialogue: (selection, connection),
+        embedding,
+        context,
+    })
+}
+
+/// Everything a draft answers from, resolved before the client commits.
+pub(super) struct SpeculativePlan {
+    pub(super) models: crate::model::Models,
+    pub(super) db: sqlx::SqlitePool,
+    pub(super) companion_id: String,
+    pub(super) dialogue: (w::ModelSelection, w::Connection),
+    pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
+    pub(super) context: Conversation,
+}
+
 async fn conversation(
     actor: &mut Actor,
     companion: &w::Companion,
     turn: &str,
     input: String,
     history_budget: usize,
+    notices: Vec<String>,
 ) -> Result<Conversation> {
     let character = {
         let mut db = actor.db.acquire().await?;
@@ -99,7 +187,6 @@ async fn conversation(
         .observations
         .get(&companion.id)
         .and_then(|current| current.value.clone());
-    let notices = actor.conversations.take_notices(&companion.id);
     let journal = actor.journal(&companion.id).await?;
     journal.restore_summary().await?;
     let summary = journal
