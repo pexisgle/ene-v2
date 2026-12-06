@@ -78,6 +78,7 @@ struct Local {
     plugin_rows: Vec<plugins::Row>,
     workspace: Option<PathBuf>,
     avatar_scale: f32,
+    vad: crate::sound::VadPreset,
 }
 
 impl Default for Local {
@@ -92,6 +93,7 @@ impl Default for Local {
             plugin_rows: Vec::new(),
             workspace: None,
             avatar_scale: 100.0,
+            vad: crate::sound::VadPreset::default(),
         }
     }
 }
@@ -260,6 +262,25 @@ fn launch_renderer(
     .ok()
 }
 
+/// Starts the output thread and the hint the recognizer sets.
+///
+/// The device lives on its own thread, so a reply never touches the render loop,
+/// and the echo guard reads the same meter the lips do. Warming it here means
+/// the first reply plays without opening a device first.
+fn start_audio(
+    frame: &std::sync::Arc<overlay::core::frame::AvatarFrameState>,
+    speaker: bool,
+    updates: &mpsc::Sender<network::Update>,
+) -> (sound::PlaybackHandle, sound::Signal) {
+    let playback =
+        sound::PlaybackHandle::spawn(std::sync::Arc::clone(frame), speaker, updates.clone());
+    if speaker {
+        playback.warm();
+    }
+    let hint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (playback, hint)
+}
+
 /// Logs to stderr, at `info` unless `RUST_LOG` says otherwise.
 fn init_tracing() {
     let _subscriber = tracing_subscriber::fmt()
@@ -314,6 +335,7 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
+    let (playback, early_commit) = start_audio(&frame, local.speaker, &updates);
     let (actions, requests) = mpsc::channel(64);
     let desktop = plugins::Desktop {
         renderer: renderer.clone(),
@@ -368,6 +390,8 @@ fn main() -> Result<()> {
         avatar_model: paths.model,
         workspace: workspace.map(std::sync::Arc::new),
         voice: Some(voice_audio),
+        playback: playback.clone(),
+        early_commit: std::sync::Arc::clone(&early_commit),
         perception: interactions,
         watch: network::WatchState::default(),
         #[cfg(target_os = "linux")]
@@ -390,12 +414,24 @@ fn main() -> Result<()> {
             local,
             managed_host: paths.local_host.is_some(),
             events: voice_events,
-            frame,
+            playback,
+            early_commit,
         },
         tray_actions,
         open_settings: args.open_settings,
     });
     stop.cancel();
+    shutdown(tray, overlay_joined.as_ref(), &network_joined, runtime);
+    Ok(())
+}
+
+/// Stops every worker, waiting for the ones that own a thread or a stream.
+fn shutdown(
+    tray: ene_platform_os::tray::TrayHandle,
+    overlay_joined: Option<&std::sync::mpsc::Receiver<()>>,
+    network_joined: &std::sync::mpsc::Receiver<()>,
+    runtime: tokio::runtime::Runtime,
+) {
     // Joining the tray thread is what removes the icon from the shell.
     drop(tray);
     if let Some(joined) = overlay_joined {
@@ -403,7 +439,6 @@ fn main() -> Result<()> {
     }
     let _finished = network_joined.recv_timeout(std::time::Duration::from_secs(6));
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -454,6 +489,43 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         write_json_atomic(&path, &local)?;
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_settings_file_round_trips_the_vad_preset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop-v2.json");
+        let mut local = Local::load(&path)?;
+        local.vad = crate::sound::VadPreset {
+            sensitivity: crate::sound::VadSensitivity::High,
+            pause: crate::sound::VadPause::Long,
+            speculative: false,
+        };
+        local.save(&path)?;
+        assert_eq!(Local::load(&path)?.vad, local.vad);
+        let saved = serde_json::to_value(&local)?;
+        assert_eq!(saved["vad"]["sensitivity"], "high");
+        assert_eq!(saved["vad"]["pause"], "long");
+        assert_eq!(saved["vad"]["speculative"], false);
+        let sensitivity = serde_json::from_value::<crate::sound::VadSensitivity>("normal".into())?;
+        assert_eq!(sensitivity, crate::sound::VadSensitivity::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn a_settings_file_without_a_vad_preset_still_loads() -> Result<()> {
+        let local = Local::parse(br#"{"id":"device-1","avatar_scale":120.0}"#)?;
+        assert_eq!(local.vad, crate::sound::VadPreset::default());
+        assert!((local.avatar_scale - 120.0).abs() < f32::EPSILON);
+        let partial = Local::parse(br#"{"vad":{"sensitivity":"low"}}"#)?;
+        assert_eq!(
+            partial.vad,
+            crate::sound::VadPreset {
+                sensitivity: crate::sound::VadSensitivity::Low,
+                ..crate::sound::VadPreset::default()
+            }
+        );
         Ok(())
     }
 }

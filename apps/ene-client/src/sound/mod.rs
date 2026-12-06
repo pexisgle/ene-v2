@@ -5,7 +5,8 @@ mod playback;
 mod vad;
 
 pub(crate) use capture::Capture;
-pub(crate) use playback::Playback;
+pub(crate) use playback::PlaybackHandle;
+pub(crate) use vad::{VadPause, VadPreset, VadSensitivity};
 
 use std::{
     borrow::Cow,
@@ -49,6 +50,11 @@ pub(crate) enum Segment {
     Chunk {
         pcm: Vec<u8>,
         rate: u32,
+        diagnostic: bool,
+    },
+    /// The detector heard a pause: the audio so far is complete enough for the
+    /// host to start recognizing, and the commit may follow with no new audio.
+    Speculative {
         diagnostic: bool,
     },
     Commit {

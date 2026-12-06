@@ -115,6 +115,10 @@ pub(crate) struct Network {
     pub avatar_model: Option<PathBuf>,
     pub workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
     pub voice: Option<mpsc::UnboundedReceiver<crate::sound::VoiceEvent>>,
+    /// The output device, which lives on its own thread.
+    pub playback: crate::sound::PlaybackHandle,
+    /// Set when the recognizer already knows where the current turn ends.
+    pub early_commit: crate::sound::Signal,
     /// Avatar interactions the renderer saw, such as a click.
     pub perception: tokio::sync::broadcast::Sender<crate::overlay::renderer::AvatarTouch>,
     /// The `eye.watch` rule the host registered.
@@ -225,7 +229,10 @@ pub(crate) enum Update {
     ),
     /// The remote host target changed; `Some` is the saved endpoint.
     RemoteHost(Option<String>),
-    Audio(w::AudioOutput),
+    /// A reply started playing, fully played or was interrupted.
+    Speaking,
+    /// The audio output device could not be opened.
+    AudioError(String),
     BargeIn,
     Notice(String),
     SendResult {
@@ -276,14 +283,16 @@ impl Network {
         let (activation, _) = watch::channel(Vec::<w::Activation>::new());
         let (connection, _) = watch::channel(None::<Clients>);
         if let Some(voice) = self.voice.take() {
-            tokio::spawn(voice::worker(
-                voice,
-                connection.subscribe(),
-                activation.subscribe(),
-                self.device.id.clone(),
-                updates.clone(),
-                self.stop.clone(),
-            ));
+            tokio::spawn(voice::worker(voice::Wiring {
+                events: voice,
+                clients: connection.subscribe(),
+                activations: activation.subscribe(),
+                device: self.device.id.clone(),
+                playback: self.playback.clone(),
+                early_commit: self.early_commit.clone(),
+                updates: updates.clone(),
+                stop: self.stop.clone(),
+            }));
         }
         let mut retry = Duration::from_millis(500);
         let avatars = self.renderer.clone().map(|renderer| {
