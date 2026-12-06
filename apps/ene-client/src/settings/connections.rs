@@ -8,6 +8,7 @@ pub(crate) enum ConnectionPage {
     #[default]
     Providers,
     Models,
+    Local,
     Search,
     Mcp,
     Host,
@@ -18,6 +19,7 @@ impl ConnectionPage {
         match self {
             Self::Providers => "プロバイダー",
             Self::Models => "モデル割り当て",
+            Self::Local => "ローカルモデル",
             Self::Search => "Web 検索",
             Self::Mcp => "MCP",
             Self::Host => "ホスト",
@@ -53,11 +55,17 @@ pub(super) fn navigation(settings: &Settings, theme: &Theme, cx: &Context<Window
                 .h_flex()
                 .border_b_1()
                 .border_color(theme.border)
-                .children([Providers, Models, Search, Mcp, Host].map(|page| {
+                .children([Providers, Models, Local, Search, Mcp, Host].map(|page| {
                     let active = settings.connection_page == page;
                     let press = widgets::deferred(cx, move |window, _, cx| {
                         if window.editor().connection_page != page {
                             window.editor().show_connections(page);
+                            if page == Local {
+                                window.apply_settings(
+                                    Action::Local(crate::network::LocalAction::Refresh),
+                                    cx,
+                                );
+                            }
                             cx.notify();
                         }
                     });
@@ -119,6 +127,9 @@ pub(super) fn render(
             )),
             &theme,
         );
+    }
+    if page == Local {
+        return local_models::page(settings, studio, cx);
     }
     if page == Models {
         return snapshot
@@ -195,7 +206,7 @@ pub(super) fn render(
             "サーバーを追加して、作業モデルが使えるツールを選びます。",
         ),
         Search => ("登録した検索先", "", ""),
-        Models | Host => unreachable!(),
+        Models | Local | Host => unreachable!(),
     };
     let add = add_button(page, cx);
     if rows.peek().is_some() {

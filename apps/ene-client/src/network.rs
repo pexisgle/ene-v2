@@ -9,6 +9,7 @@
 mod actions;
 mod avatar_models;
 mod connection;
+mod local_runtime;
 mod observation;
 mod operations;
 mod requests;
@@ -171,6 +172,21 @@ pub(crate) enum Action {
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
+    /// Reads or drives the host's local inference runtime.
+    Local(LocalAction),
+}
+
+/// What the desktop asks of the host's local inference runtime.
+#[derive(Clone)]
+pub(crate) enum LocalAction {
+    Refresh,
+    Setup(w::LocalSetupRequest),
+    CheckUpdates,
+    Update,
+    Remove(String),
+    Cancel,
+    /// Changes how much of the machine the local models may use.
+    SetLevel(String),
 }
 
 pub(crate) enum Update {
@@ -218,6 +234,8 @@ pub(crate) enum Update {
     },
     SetupFinished,
     SetupFailed(String),
+    /// The host's local runtime: hardware, installs and the running job.
+    LocalRuntime(Box<w::LocalRuntime>),
 }
 
 struct ConnectionState {
@@ -282,48 +300,106 @@ impl Network {
             activation,
             avatars,
         };
-        loop {
-            if self.stop.is_cancelled() {
+        while !self.stop.is_cancelled() {
+            match self.attempt(&connection, &mut state).await {
+                // This desktop closed the session, so there is nothing to retry.
+                Some(true) => break,
+                // The session ended on its own, so reconnect without delay.
+                Some(false) => retry = Duration::from_millis(500),
+                // The endpoint was unreachable; keep backing off.
+                None => {}
+            }
+            if !self.wait(local, &mut state, retry).await {
                 break;
-            }
-            if let Ok((clients, local_host)) = Clients::connect(
-                &self.discovery,
-                &self.remote_config,
-                self.connection_override,
-            ) {
-                connection.send_replace(Some(clients.clone()));
-                let result = Box::pin(self.connected(clients, local_host, &mut state)).await;
-                connection.send_replace(None);
-                state.activation.send_replace(Vec::new());
-                state.avatars.iter().for_each(AvatarModels::disconnect);
-                if result.is_ok() {
-                    break;
-                }
-                retry = Duration::from_millis(500);
-            }
-            if let Some(executable) = self.local_host.as_deref()
-                && (self.connection_override || !self.remote_config.is_file())
-            {
-                local.ensure_running(executable, &self.discovery, &self.device.id);
-            }
-            if state.updates.send(Update::Connection(false)).await.is_err() {
-                break;
-            }
-            tokio::select! {
-                () = tokio::time::sleep(retry) => {}
-                action = state.requests.recv() => match action {
-                    Some(Action::RemoteHost(target)) => {
-                        let update = match connection::save_remote_host(&self.remote_config, target).await {
-                            Ok(saved) => Update::RemoteHost(saved),
-                            Err(_) => Update::Notice("遠隔ホスト設定を保存できませんでした。".into()),
-                        };
-                        if state.updates.send(update).await.is_err() { break; }
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
             }
             retry = (retry * 2).min(Duration::from_secs(8));
+        }
+    }
+
+    /// Dials the host and drives one session until it ends.
+    ///
+    /// `None` means the endpoint could not be reached, `Some(true)` means the
+    /// session ended because this desktop closed it, and `Some(false)` means it
+    /// ended unexpectedly and should be retried.
+    async fn attempt(
+        &mut self,
+        connection: &watch::Sender<Option<Clients>>,
+        state: &mut ConnectionState,
+    ) -> Option<bool> {
+        let (clients, local) = match Clients::connect(
+            &self.discovery,
+            &self.remote_config,
+            self.connection_override,
+        ) {
+            Ok(connected) => connected,
+            // The errors name the endpoint and the transport, never the
+            // bearer token, which only travels in a request header.
+            Err(error) => {
+                tracing::debug!(%error, "host connection not ready");
+                return None;
+            }
+        };
+        connection.send_replace(Some(clients.clone()));
+        let result = Box::pin(self.connected(clients, local, state)).await;
+        connection.send_replace(None);
+        state.activation.send_replace(Vec::new());
+        state.avatars.iter().for_each(AvatarModels::disconnect);
+        match result {
+            Ok(()) => Some(true),
+            Err(error) => {
+                tracing::warn!(%error, "host session ended; reconnecting");
+                Some(false)
+            }
+        }
+    }
+
+    /// Waits before the next attempt, keeping a managed local host running and
+    /// answering requests while the host stays unreachable.
+    ///
+    /// Returns `false` when the desktop is shutting down.
+    async fn wait(
+        &mut self,
+        local: &mut LocalHost,
+        state: &mut ConnectionState,
+        retry: Duration,
+    ) -> bool {
+        if let Some(executable) = self.local_executable() {
+            local.ensure_running(executable, &self.discovery, &self.device.id);
+        }
+        if state.updates.send(Update::Connection(false)).await.is_err() {
+            return false;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(retry) => true,
+            action = state.requests.recv() => self.handle_request(action, state).await,
+        }
+    }
+
+    /// Answers the request that interrupted a wait.
+    ///
+    /// Returns `false` when every requester is gone, which ends the loop.
+    async fn handle_request(&self, action: Option<Action>, state: &mut ConnectionState) -> bool {
+        match action {
+            Some(Action::RemoteHost(target)) => {
+                let update = match connection::save_remote_host(&self.remote_config, target).await {
+                    Ok(saved) => Update::RemoteHost(saved),
+                    Err(_) => Update::Notice("遠隔ホスト設定を保存できませんでした。".into()),
+                };
+                state.updates.send(update).await.is_ok()
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// The host executable to keep alive, unless a saved remote target owns
+    /// the connection.
+    fn local_executable(&self) -> Option<&Path> {
+        let executable = self.local_host.as_deref()?;
+        if self.connection_override || !self.remote_config.is_file() {
+            Some(executable)
+        } else {
+            None
         }
     }
 }

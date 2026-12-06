@@ -132,6 +132,7 @@ async fn call_custom(
             updates.send(Update::RemoteHost(saved)).await?;
             Ok(())
         }
+        Action::Local(local) => super::local_runtime::run(clients, updates, local).await,
         _ => anyhow::bail!("connection action routed to an RPC worker"),
     }
 }

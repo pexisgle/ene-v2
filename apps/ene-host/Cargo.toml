@@ -17,6 +17,7 @@ clap.workspace = true
 connectrpc = { workspace = true, features = ["axum"] }
 croner.workspace = true
 directories = "6"
+flate2 = "1.1"
 ene-core.workspace = true
 ene-rpc.workspace = true
 ene-workspace.workspace = true
@@ -42,6 +43,8 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
 subtle = "2"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
+tar = "0.4"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util", "process", "fs"] }
 tokio-util = { workspace = true, features = ["codec", "compat"] }
 tracing.workspace = true
@@ -50,6 +53,7 @@ url.workspace = true
 uuid.workspace = true
 wav-codec = "0.1.0"
 which = "8"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }

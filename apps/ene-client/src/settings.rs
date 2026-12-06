@@ -16,6 +16,7 @@ mod connections;
 mod credentials;
 mod fields;
 mod forms;
+mod local_models;
 mod plugins_section;
 mod policy;
 mod provider_form;
@@ -145,6 +146,14 @@ pub(crate) struct Settings {
     pub(super) remote_endpoint: Entity<InputState>,
     pub(super) remote_token: Entity<InputState>,
     pub(in crate::settings) search: web_search_card::SearchCard,
+    /// The host's local runtime as last read; `None` until the page asks.
+    pub(crate) local_runtime: Option<w::LocalRuntime>,
+    /// The roles the local setup will run.
+    pub(in crate::settings) local_roles: Vec<Role>,
+    /// Models the user picked instead of the recommendation, by role.
+    pub(in crate::settings) local_choices: BTreeMap<i32, String>,
+    /// The llama.cpp build the user picked instead of the recommendation.
+    pub(in crate::settings) local_backend: Option<String>,
 }
 
 impl Settings {
@@ -207,6 +216,10 @@ impl Settings {
             remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
             remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
             search: web_search_card::SearchCard::new(window, cx),
+            local_runtime: None,
+            local_roles: local_models::default_roles(),
+            local_choices: BTreeMap::new(),
+            local_backend: None,
         }
     }
 
@@ -338,6 +351,7 @@ impl Settings {
     pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         self.data = w::Settings::default();
         self.presets.clear();
+        self.local_runtime = None;
         self.search.disconnected(window, cx);
         self.close_form();
         self.expanded_connection = None;

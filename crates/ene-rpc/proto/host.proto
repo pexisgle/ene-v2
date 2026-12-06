@@ -625,6 +625,134 @@ message ScreenFrame {
   bytes jpeg = 4;
 }
 
+// The local inference runtime the host installs and supervises: llama.cpp and
+// whisper.cpp servers plus models from its catalog.
+message LocalGpu {
+  string name = 1;
+  uint64 memory_mb = 2;
+  uint64 free_memory_mb = 3;
+  // `nvidia`, `amd`, `intel`, `apple` or `other`.
+  string vendor = 4;
+  // Built into the processor and sharing system memory.
+  bool integrated = 5;
+}
+message LocalHardware {
+  string os = 1;
+  string arch = 2;
+  uint64 memory_mb = 3;
+  uint64 available_memory_mb = 4;
+  uint32 cpus = 5;
+  repeated LocalGpu gpus = 6;
+  bool vulkan = 7;
+  // The newest CUDA major version the NVIDIA driver supports; zero without one.
+  uint32 cuda = 8;
+  uint64 disk_free_mb = 9;
+  // The same version with its minor part, such as `12.8`; empty without one.
+  string cuda_version = 10;
+}
+message LocalEngine {
+  // `llama.cpp` or `whisper.cpp`.
+  string engine = 1;
+  // The installed release tag; empty when not installed.
+  string version = 2;
+  // `cpu`, `vulkan`, `cuda`, `metal`, `rocm` or `sycl`.
+  string backend = 3;
+  // The newest release tag, once checked.
+  string latest_version = 4;
+  // The operator supplied the server through an environment variable.
+  bool external = 5;
+  // A prebuilt server exists for this platform.
+  bool available = 6;
+}
+message LocalModel {
+  string id = 1;
+  string label = 2;
+  repeated ModelSelection.Role roles = 3;
+  uint64 download_mb = 4;
+  uint64 memory_mb = 5;
+  string license = 6;
+  string license_url = 7;
+  bool installed = 8;
+  uint32 embedding_dimensions = 9;
+  bool image_input = 10;
+  string engine = 11;
+}
+message LocalChoice {
+  ModelSelection.Role role = 1;
+  string model_id = 2;
+  // Offloaded to the GPU.
+  bool gpu = 3;
+  // Stays loaded while its feature is on; otherwise loaded when used.
+  bool resident = 4;
+}
+message LocalRecommendation {
+  string backend = 1;
+  repeated LocalChoice choices = 2;
+  uint64 download_mb = 3;
+  repeated string notes = 4;
+  // The llama.cpp builds this machine can run, the recommended one first.
+  repeated string backends = 5;
+}
+message LocalJob {
+  string id = 1;
+  string stage = 2;
+  uint64 done_bytes = 3;
+  uint64 total_bytes = 4;
+  bool running = 5;
+  // Why the last job failed; empty when it did not.
+  string error = 6;
+}
+// Memory, in MiB, the local models may hold under the resource level.
+message LocalBudget {
+  uint64 resident_memory_mb = 1;
+  uint64 resident_gpu_mb = 2;
+  uint64 on_demand_memory_mb = 3;
+  uint64 on_demand_gpu_mb = 4;
+  // How long an on-demand model stays loaded after its last use.
+  uint32 idle_seconds = 5;
+}
+// A running local server.
+message LocalServer {
+  string model_id = 1;
+  // Resident memory the process holds now, in MiB.
+  uint64 memory_mb = 2;
+  bool gpu = 3;
+  bool resident = 4;
+  // Loaded and answering.
+  bool ready = 5;
+}
+message LocalResourceLevel {
+  // `light`, `standard` or `generous`.
+  string level = 1;
+}
+message LocalRuntime {
+  LocalHardware hardware = 1;
+  repeated LocalEngine engines = 2;
+  repeated LocalModel catalog = 3;
+  // The plan for every role this machine can run.
+  LocalRecommendation recommendation = 4;
+  LocalJob job = 5;
+  // The managed connection, once a setup created it.
+  string connection_id = 6;
+  // `light`, `standard` or `generous`.
+  string resource_level = 7;
+  LocalBudget budget = 8;
+  repeated LocalServer servers = 9;
+}
+message LocalSetupRequest {
+  // The roles to run locally. Dialogue stands for dialogue, work and
+  // reflection; the others for themselves.
+  repeated ModelSelection.Role roles = 1;
+  // Models the operator picked instead of the recommendation.
+  repeated LocalChoice choices = 2;
+  // Overrides the recommended backend when set.
+  string backend = 3;
+  // The companion whose roles the installed models are assigned to; none when empty.
+  string companion_id = 4;
+  // Changes the resource level first when set.
+  string resource_level = 5;
+}
+
 service HostService {
   rpc GetSnapshot(Empty) returns (Snapshot);
   rpc Subscribe(SubscribeRequest) returns (stream Event);
@@ -687,4 +815,18 @@ service ClientService {
   rpc Operations(AudioSubscription) returns (stream DeviceOperation);
   rpc Claim(DeviceClaim) returns (DeviceOperation);
   rpc Complete(DeviceResult) returns (Empty);
+}
+
+service LocalRuntimeService {
+  rpc Get(Empty) returns (LocalRuntime);
+  // Starts installing the servers and models for the requested roles; poll Get
+  // for progress.
+  rpc Setup(LocalSetupRequest) returns (LocalJob);
+  rpc CheckUpdates(Empty) returns (LocalRuntime);
+  // Starts updating installed servers to their newest release.
+  rpc Update(Empty) returns (LocalJob);
+  rpc RemoveModel(Id) returns (LocalRuntime);
+  rpc Cancel(Empty) returns (Empty);
+  // Changes how much of the machine the local models may use.
+  rpc SetResourceLevel(LocalResourceLevel) returns (LocalRuntime);
 }

@@ -290,6 +290,13 @@ fn check_kind(value: &w::Connection) -> Result<()> {
             }
             check_endpoint(&value.endpoint).map(drop)
         }
+        Some(w::ProviderKind::Model) if value.adapter == crate::local::ADAPTER => {
+            if value.endpoint == crate::local::ENDPOINT {
+                Ok(())
+            } else {
+                Err(invalid("a local connection keeps its managed endpoint"))
+            }
+        }
         Some(w::ProviderKind::Model) if crate::model::presets::is_adapter(&value.adapter) => {
             check_endpoint(&value.endpoint).map(drop)
         }

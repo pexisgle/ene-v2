@@ -46,7 +46,13 @@ async fn ask(
         let (program, args) = command.resolve(&plugin.dir)?;
         let (_child, mut stdin, stdout) =
             crate::process::spawn_with(&program, &args, Some(&plugin.dir), &[])?;
-        stdin.write_all(input.to_string().as_bytes()).await?;
+        // A hook may answer without reading its event, so its exit closes the
+        // pipe before the event arrives; the answer on stdout still counts.
+        if let Err(error) = stdin.write_all(input.to_string().as_bytes()).await
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
         drop(stdin);
         let mut text = String::new();
         stdout.take(MAX_ANSWER).read_to_string(&mut text).await?;
