@@ -152,6 +152,8 @@ pub(crate) struct Settings {
     pub(in crate::settings) local_roles: Vec<Role>,
     /// Models the user picked instead of the recommendation, by role.
     pub(in crate::settings) local_choices: BTreeMap<i32, String>,
+    /// The llama.cpp build the user picked instead of the recommendation.
+    pub(in crate::settings) local_backend: Option<String>,
 }
 
 impl Settings {
@@ -217,6 +219,7 @@ impl Settings {
             local_runtime: None,
             local_roles: local_models::default_roles(),
             local_choices: BTreeMap::new(),
+            local_backend: None,
         }
     }
 

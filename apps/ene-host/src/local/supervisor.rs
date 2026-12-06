@@ -387,7 +387,7 @@ fn spawn(launch: &Launch) -> Result<Server> {
             command.current_dir(dir);
             // The prebuilt servers load their backends from their own folder.
             #[cfg(target_os = "linux")]
-            command.env("LD_LIBRARY_PATH", dir);
+            command.env("LD_LIBRARY_PATH", super::hardware::library_path(dir));
             #[cfg(target_os = "macos")]
             command.env("DYLD_LIBRARY_PATH", dir);
         }

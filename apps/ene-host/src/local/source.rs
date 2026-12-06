@@ -236,6 +236,12 @@ pub(crate) fn select(engine: Engine, target: &Target, names: &[&str]) -> Option<
                 ("linux", Backend::Cpu) => format!("-bin-ubuntu-{arch}.tar.gz"),
                 ("linux", Backend::Vulkan) => format!("-bin-ubuntu-vulkan-{arch}.tar.gz"),
                 ("linux", Backend::Cuda) => return cuda_assets(target, "ubuntu", arch, names),
+                ("windows" | "linux", Backend::Rocm) if arch == "x64" => {
+                    return newest_rocm(os, names);
+                }
+                // The Windows build carries the oneAPI runtime; the Linux ones
+                // need a matching oneAPI install, so they are not offered.
+                ("windows", Backend::Sycl) if arch == "x64" => "-bin-win-sycl-x64.zip".into(),
                 ("macos", Backend::Metal | Backend::Cpu) => format!("-bin-macos-{arch}.tar.gz"),
                 _ => return None,
             };
@@ -259,6 +265,24 @@ pub(crate) fn select(engine: Engine, target: &Target, names: &[&str]) -> Option<
             _ => None,
         },
     }
+}
+
+/// llama.cpp's newest ROCm build for `os`.
+fn newest_rocm(os: &str, names: &[&str]) -> Option<Vec<String>> {
+    let (marker, suffix) = if os == "windows" {
+        ("-bin-win-rocm-", "-x64.zip")
+    } else {
+        ("-bin-ubuntu-rocm-", "-x64.tar.gz")
+    };
+    names
+        .iter()
+        .filter_map(|name| {
+            let rest = name.strip_prefix("llama-")?;
+            let (_, rest) = rest.split_once(marker)?;
+            Some((parse_version(rest.strip_suffix(suffix)?)?, *name))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, name)| vec![name.to_owned()])
 }
 
 /// The asset among `names` whose CUDA version `version_of` reads is the
@@ -414,6 +438,43 @@ mod tests {
         );
         assert_eq!(
             pick("freebsd", "x86_64", Backend::Cpu),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn amd_and_intel_builds_are_found() {
+        let pick = |os, arch, backend| {
+            names(select(
+                Engine::Llama,
+                &target(os, arch, backend, None),
+                LLAMA,
+            ))
+        };
+        assert_eq!(
+            pick("windows", "x86_64", Backend::Rocm),
+            ["llama-b13019-bin-win-rocm-10.0-x64.zip"]
+        );
+        assert_eq!(
+            pick("linux", "x86_64", Backend::Rocm),
+            ["llama-b13019-bin-ubuntu-rocm-10.0-x64.tar.gz"]
+        );
+        assert_eq!(
+            pick("windows", "x86_64", Backend::Sycl),
+            ["llama-b13019-bin-win-sycl-x64.zip"]
+        );
+        assert_eq!(pick("linux", "x86_64", Backend::Sycl), Vec::<String>::new());
+        assert_eq!(
+            pick("windows", "aarch64", Backend::Rocm),
+            Vec::<String>::new()
+        );
+        // whisper.cpp has no build for either; it runs on the CPU there.
+        assert_eq!(
+            names(select(
+                Engine::Whisper,
+                &target("windows", "x86_64", Backend::Rocm, None),
+                WHISPER,
+            )),
             Vec::<String>::new()
         );
     }

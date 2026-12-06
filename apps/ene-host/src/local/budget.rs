@@ -64,12 +64,7 @@ fn share(total: u64, percent: u64) -> u64 {
 impl Budget {
     pub(crate) fn of(hardware: &Hardware, level: Level) -> Self {
         let memory = hardware.memory_mb;
-        let gpu = hardware
-            .gpus
-            .iter()
-            .map(|gpu| gpu.memory_mb)
-            .max()
-            .unwrap_or(0);
+        let gpu = hardware.primary_gpu().map_or(0, |gpu| gpu.memory_mb);
         // What the desktop keeps for itself out of the memory free right now.
         let available = |reserve: u64| {
             if hardware.available_mb == 0 {
@@ -108,8 +103,9 @@ impl Budget {
                 threads: half_cores,
             },
         };
-        // Unified memory is one pool: the GPU share comes out of the CPU's.
-        if hardware.unified {
+        // Unified memory and integrated graphics draw from one pool: the GPU
+        // share comes out of the CPU's.
+        if hardware.shared_memory() {
             budget.resident_gpu_mb = budget.resident_gpu_mb.min(budget.resident_cpu_mb);
             budget.on_demand_gpu_mb = budget.on_demand_gpu_mb.min(budget.on_demand_cpu_mb);
         }
@@ -136,9 +132,10 @@ mod tests {
             cpus: 16,
             gpus: vec![Gpu {
                 name: "GPU".into(),
-                nvidia: true,
+                vendor: crate::local::hardware::Vendor::Nvidia,
                 memory_mb: gpu_gb * 1024,
                 free_mb: gpu_gb * 1024,
+                integrated: false,
             }],
             ..Hardware::default()
         }
@@ -174,6 +171,17 @@ mod tests {
         }
         // Free memory caps what on-demand models may take.
         assert_eq!(budgets[2].on_demand_cpu_mb, 16 * 1024 - 1024);
+    }
+
+    #[test]
+    fn integrated_graphics_share_the_memory_budget() {
+        let mut hardware = machine(16, 8);
+        hardware.gpus[0].integrated = true;
+        for level in Level::ALL {
+            let budget = Budget::of(&hardware, level);
+            assert!(budget.resident_gpu_mb <= budget.resident_cpu_mb);
+            assert!(budget.on_demand_gpu_mb <= budget.on_demand_cpu_mb);
+        }
     }
 
     #[test]

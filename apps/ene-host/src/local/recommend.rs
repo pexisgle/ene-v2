@@ -3,7 +3,7 @@
 use super::{
     budget::{Budget, Level},
     catalog::{Engine, MODELS, Spec, Use},
-    hardware::{Backend, Hardware},
+    hardware::{Backend, Hardware, Vendor},
 };
 
 /// A chat or vision model larger than this is too slow for interactive use on
@@ -23,22 +23,73 @@ pub(crate) struct Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub backend: Backend,
+    /// The builds this machine can run, the recommended one first.
+    pub backends: Vec<Backend>,
     pub budget: Budget,
     pub choices: Vec<Choice>,
     pub download_mb: u64,
     pub notes: Vec<String>,
 }
 
-/// The build the machine should run.
-pub(crate) fn backend(hardware: &Hardware) -> Backend {
+/// The llama.cpp builds the machine can run, the recommended one first and
+/// the CPU build last.
+///
+/// NVIDIA cards run CUDA when the driver is new enough. AMD and Intel GPUs
+/// run Vulkan, which needs nothing beyond the graphics driver; ROCm (AMD,
+/// with the HIP runtime) and SYCL (Intel, on Windows where the build carries
+/// its own runtime) are offered beside it.
+pub(crate) fn backends(hardware: &Hardware) -> Vec<Backend> {
     let x86 = hardware.arch == "x86_64";
+    let os = hardware.os.as_str();
+    let mut list = Vec::new();
+    if os == "macos" {
+        if hardware.unified {
+            list.push(Backend::Metal);
+        }
+        list.push(Backend::Cpu);
+        return list;
+    }
+    if !matches!(os, "windows" | "linux") {
+        return vec![Backend::Cpu];
+    }
+    let primary = hardware.primary_gpu();
+    let vendor = primary.map(|gpu| gpu.vendor);
     let cuda = |minimum| hardware.cuda.is_some_and(|version| version >= minimum);
-    match hardware.os.as_str() {
-        "macos" if hardware.unified => Backend::Metal,
-        "windows" if x86 && cuda((12, 4)) => Backend::Cuda,
-        "linux" if x86 && cuda((12, 8)) => Backend::Cuda,
-        "windows" | "linux" if hardware.vulkan => Backend::Vulkan,
-        _ => Backend::Cpu,
+    let cuda_minimum = if os == "windows" { (12, 4) } else { (12, 8) };
+    if vendor == Some(Vendor::Nvidia) && x86 && cuda(cuda_minimum) {
+        list.push(Backend::Cuda);
+    }
+    if hardware.vulkan {
+        list.push(Backend::Vulkan);
+    }
+    let discrete = primary.is_some_and(|gpu| !gpu.integrated);
+    if vendor == Some(Vendor::Amd) && x86 && discrete && hardware.hip {
+        list.push(Backend::Rocm);
+    }
+    if vendor == Some(Vendor::Intel) && x86 && os == "windows" {
+        list.push(Backend::Sycl);
+    }
+    list.push(Backend::Cpu);
+    list
+}
+
+/// The build to fall back to when `backend`'s finds no GPU on this machine.
+pub(crate) fn fallback(hardware: &Hardware, backend: Backend) -> Option<Backend> {
+    let list = backends(hardware);
+    match backend {
+        Backend::Cpu => None,
+        Backend::Rocm | Backend::Sycl if list.contains(&Backend::Vulkan) => Some(Backend::Vulkan),
+        _ => Some(Backend::Cpu),
+    }
+}
+
+/// The build `engine` uses where llama.cpp uses `backend`: whisper.cpp
+/// publishes CUDA builds for Windows only and CPU builds otherwise.
+pub(crate) fn engine_backend(engine: Engine, hardware: &Hardware, backend: Backend) -> Backend {
+    match engine {
+        Engine::Llama => backend,
+        Engine::Whisper if backend == Backend::Cuda && hardware.os == "windows" => Backend::Cuda,
+        Engine::Whisper => Backend::Cpu,
     }
 }
 
@@ -50,6 +101,8 @@ struct Pools {
     on_demand_cpu: u64,
     on_demand_gpu: u64,
     unified: bool,
+    /// whisper.cpp has a GPU build here.
+    whisper_gpu: bool,
 }
 
 impl Pools {
@@ -60,7 +113,8 @@ impl Pools {
             resident_gpu: gpu(budget.resident_gpu_mb),
             on_demand_cpu: budget.on_demand_cpu_mb,
             on_demand_gpu: gpu(budget.on_demand_gpu_mb),
-            unified: hardware.unified,
+            unified: hardware.shared_memory(),
+            whisper_gpu: engine_backend(Engine::Whisper, hardware, backend) != Backend::Cpu,
         }
     }
 
@@ -73,7 +127,11 @@ impl Pools {
         } else {
             (&mut self.on_demand_cpu, &mut self.on_demand_gpu)
         };
-        if spec.engine == Engine::Llama && spec.memory_mb <= *gpu {
+        let gpu_build = match spec.engine {
+            Engine::Llama => true,
+            Engine::Whisper => self.whisper_gpu,
+        };
+        if gpu_build && spec.memory_mb <= *gpu {
             *gpu -= spec.memory_mb;
             // Unified memory is one pool.
             if unified {
@@ -107,7 +165,8 @@ pub(crate) fn plan(
     wanted: &[Use],
     forced: &[(Use, &'static Spec)],
 ) -> Plan {
-    let backend = backend(hardware);
+    let backends = backends(hardware);
+    let backend = backends[0];
     let budget = Budget::of(hardware, level);
     let mut pools = Pools::of(hardware, backend, &budget);
     let mut choices: Vec<Choice> = Vec::new();
@@ -193,6 +252,7 @@ pub(crate) fn plan(
         .sum();
     Plan {
         backend,
+        backends,
         budget,
         choices,
         download_mb,
@@ -207,16 +267,26 @@ fn placement_note(hardware: &Hardware, backend: Backend, choices: &[Choice]) -> 
     } else {
         "常駐するモデルは CPU に置き、GPU は使うときだけ占有します。"
     };
-    match hardware.gpus.iter().max_by_key(|gpu| gpu.memory_mb) {
-        Some(gpu) if backend != Backend::Cpu && uses_gpu => format!(
+    match hardware.primary_gpu() {
+        Some(gpu) if backend != Backend::Cpu && uses_gpu && gpu.integrated => format!(
+            "{} を {} で使います。内蔵 GPU はメインメモリを分け合うため、メモリの予算の内で使います。{idle_gpu}",
+            gpu.name,
+            backend.label()
+        ),
+        Some(gpu) if backend != Backend::Cpu && uses_gpu && gpu.memory_mb > 0 => format!(
             "{}（{:.1} GB）を {} で使います。{idle_gpu}",
             gpu.name,
             gpu.memory_mb as f64 / 1024.0,
-            backend.name().to_ascii_uppercase()
+            backend.label()
+        ),
+        Some(gpu) if backend != Backend::Cpu && gpu.memory_mb == 0 => format!(
+            "{} の GPU メモリは導入後に {} で確認します。それまでは CPU に置く前提で選んでいます。",
+            gpu.name,
+            backend.label()
         ),
         _ if backend != Backend::Cpu && uses_gpu => format!(
             "{} で GPU を使います。GPU のメモリは導入後に確認します。",
-            backend.name().to_ascii_uppercase()
+            backend.label()
         ),
         _ => "GPU を使わず CPU で動かします。".into(),
     }
@@ -233,7 +303,10 @@ fn best(purpose: Use, accept: impl Fn(&Spec) -> bool) -> Option<&'static Spec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::{catalog::spec, hardware::Gpu};
+    use crate::local::{
+        catalog::spec,
+        hardware::{Gpu, Vendor},
+    };
 
     const ALL: &[Use] = &[Use::Embedding, Use::Vision, Use::Chat, Use::Speech];
 
@@ -247,15 +320,23 @@ mod tests {
             gpus: gpu_gb
                 .map(|gb| Gpu {
                     name: "GPU".into(),
-                    nvidia,
+                    vendor: if nvidia {
+                        Vendor::Nvidia
+                    } else if os == "macos" {
+                        Vendor::Apple
+                    } else {
+                        Vendor::Amd
+                    },
                     memory_mb: gb * 1024,
                     free_mb: gb * 1024,
+                    integrated: false,
                 })
                 .into_iter()
                 .collect(),
             vulkan: gpu_gb.is_some(),
             cuda: nvidia.then_some((12, 8)),
             unified: os == "macos",
+            hip: false,
             disk_free_mb: 100_000,
         }
     }
@@ -365,7 +446,61 @@ mod tests {
         assert_eq!(plan.backend, Backend::Cuda);
         let mut old = machine("linux", 16, Some(8), true);
         old.cuda = Some((12, 4));
-        assert_eq!(backend(&old), Backend::Vulkan);
+        assert_eq!(backends(&old)[0], Backend::Vulkan);
+    }
+
+    #[test]
+    fn whisper_takes_the_gpu_only_where_it_has_a_gpu_build() {
+        let speech = |os| {
+            let plan = plan(
+                &machine(os, 16, Some(8), true),
+                Level::Light,
+                &[Use::Speech],
+                &[],
+            );
+            plan.choices[0].gpu
+        };
+        assert!(speech("windows"));
+        // whisper.cpp publishes no CUDA build for Linux.
+        assert!(!speech("linux"));
+        assert!(
+            !plan(
+                &machine("windows", 16, Some(8), false),
+                Level::Light,
+                &[Use::Speech],
+                &[]
+            )
+            .choices[0]
+                .gpu
+        );
+    }
+
+    #[test]
+    fn amd_and_intel_gpus_run_vulkan_with_their_own_builds_offered() {
+        let mut amd = machine("linux", 32, Some(16), false);
+        assert_eq!(backends(&amd), [Backend::Vulkan, Backend::Cpu]);
+        amd.hip = true;
+        assert_eq!(
+            backends(&amd),
+            [Backend::Vulkan, Backend::Rocm, Backend::Cpu]
+        );
+        assert_eq!(fallback(&amd, Backend::Rocm), Some(Backend::Vulkan));
+        let plan = plan(&amd, Level::Light, &[Use::Chat], &[]);
+        assert!(plan.choices[0].gpu, "{plan:?}");
+        // An APU's graphics share system memory, and ROCm is not offered.
+        amd.gpus[0].integrated = true;
+        assert_eq!(backends(&amd), [Backend::Vulkan, Backend::Cpu]);
+
+        let mut intel = machine("windows", 16, Some(12), false);
+        intel.gpus[0].vendor = Vendor::Intel;
+        assert_eq!(
+            backends(&intel),
+            [Backend::Vulkan, Backend::Sycl, Backend::Cpu]
+        );
+        intel.os = "linux".into();
+        assert_eq!(backends(&intel), [Backend::Vulkan, Backend::Cpu]);
+        intel.vulkan = false;
+        assert_eq!(fallback(&intel, Backend::Sycl), Some(Backend::Cpu));
     }
 
     #[test]

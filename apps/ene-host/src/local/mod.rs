@@ -23,6 +23,7 @@ use connectrpc::ErrorCode;
 use ene_rpc::{self as w, model_selection::Role};
 use hardware::{Backend, Hardware};
 use parking_lot::Mutex;
+use recommend::engine_backend;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -366,6 +367,8 @@ impl Local {
                         name: gpu.name.clone(),
                         memory_mb: gpu.memory_mb,
                         free_memory_mb: gpu.free_mb,
+                        vendor: gpu.vendor.name().into(),
+                        integrated: gpu.integrated,
                         ..Default::default()
                     })
                     .collect(),
@@ -606,7 +609,17 @@ impl Local {
         *self.0.hardware.lock() = None;
         let hardware = self.hardware().await;
         let mut plan = recommend::plan(&hardware, self.level(), wanted, forced);
-        if let Some(backend) = backend {
+        // An explicit choice wins; otherwise a build already installed stays
+        // while the machine can still run it.
+        let installed = self
+            .0
+            .installed
+            .lock()
+            .engines
+            .get(&Engine::Llama)
+            .map(|install| install.backend)
+            .filter(|installed| plan.backends.contains(installed));
+        if let Some(backend) = backend.or(installed) {
             plan.backend = backend;
         }
         if plan.choices.is_empty() {
@@ -641,21 +654,44 @@ impl Local {
                 continue;
             }
             let current = self.0.installed.lock().engines.get(&engine).cloned();
-            let target = source::Target {
+            let mut target = source::Target {
                 backend: engine_backend(engine, &hardware, target.backend),
                 ..target.clone()
             };
-            if current.is_some_and(|install| install.backend == target.backend) {
-                continue;
+            loop {
+                if current
+                    .as_ref()
+                    .is_some_and(|install| install.backend == target.backend)
+                {
+                    break;
+                }
+                if !prebuilt(engine, &target) {
+                    bail!(ApiError(
+                        ErrorCode::FailedPrecondition,
+                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER or ENE_HOST_WHISPER_SERVER"
+                    ));
+                }
+                match self
+                    .install_engine(generation, engine, &target, None, cancel)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let Some(next) = error
+                            .downcast_ref::<NoDevice>()
+                            .and_then(|_| recommend::fallback(&hardware, target.backend))
+                        else {
+                            return Err(error);
+                        };
+                        tracing::info!(
+                            from = target.backend.name(),
+                            to = next.name(),
+                            "local build found no GPU; falling back"
+                        );
+                        target.backend = next;
+                    }
+                }
             }
-            if !prebuilt(engine, &target) {
-                bail!(ApiError(
-                    ErrorCode::FailedPrecondition,
-                    "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER or ENE_HOST_WHISPER_SERVER"
-                ));
-            }
-            self.install_engine(generation, engine, &target, None, cancel)
-                .await?;
         }
         let mut seen = Vec::new();
         for choice in &plan.choices {
@@ -730,7 +766,7 @@ impl Local {
         for archive in &archives {
             download::extract(archive.clone(), staging.clone()).await?;
         }
-        let server = prepare_server(&staging, engine).await?;
+        let server = prepare_server(&staging, engine, target.backend).await?;
         if dir.exists() {
             tokio::fs::remove_dir_all(&dir).await?;
         }
@@ -907,7 +943,7 @@ impl Local {
 
 /// Finds the server in an extracted release, puts the DLLs it needs beside it
 /// and checks it starts on this machine.
-async fn prepare_server(staging: &Path, engine: Engine) -> Result<PathBuf> {
+async fn prepare_server(staging: &Path, engine: Engine, backend: Backend) -> Result<PathBuf> {
     let server =
         download::find_server(staging, engine).context("the release holds no server executable")?;
     // Windows looks for the CUDA runtime beside the executable.
@@ -939,8 +975,45 @@ async fn prepare_server(staging: &Path, engine: Engine) -> Result<PathBuf> {
                 ErrorCode::FailedPrecondition,
                 "the downloaded server does not run on this machine",
             ))?;
+        // ROCm and SYCL builds lean on runtimes outside the archive; one that
+        // sees no GPU is useless here.
+        if matches!(backend, Backend::Rocm | Backend::Sycl) {
+            let report = probe_server(&server, engine, "--list-devices")
+                .await
+                .unwrap_or_default();
+            if !sees_device(&report, backend) {
+                bail!(NoDevice(backend));
+            }
+        }
     }
     Ok(server)
+}
+
+/// A downloaded build found no GPU of its backend on this machine.
+#[derive(Debug)]
+struct NoDevice(Backend);
+
+impl std::fmt::Display for NoDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the {} build found no GPU", self.0.label())
+    }
+}
+
+impl std::error::Error for NoDevice {}
+
+/// Whether a `--list-devices` report names a device of `backend`.
+fn sees_device(report: &str, backend: Backend) -> bool {
+    let Some(prefix) = backend.device_prefix() else {
+        return true;
+    };
+    report.lines().any(|line| {
+        line.trim()
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.split_once(": "))
+            .is_some_and(|(index, _)| {
+                !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+            })
+    })
 }
 
 fn job_message(job: &Job) -> w::LocalJob {
@@ -958,6 +1031,11 @@ fn job_message(job: &Job) -> w::LocalJob {
 fn recommendation(plan: &recommend::Plan) -> w::LocalRecommendation {
     w::LocalRecommendation {
         backend: plan.backend.name().into(),
+        backends: plan
+            .backends
+            .iter()
+            .map(|backend| backend.name().into())
+            .collect(),
         choices: plan
             .choices
             .iter()
@@ -987,12 +1065,15 @@ fn prebuilt(engine: Engine, target: &source::Target) -> bool {
         "llama-b0-bin-win-vulkan-arm64.zip",
         "llama-b0-bin-win-cuda-12.4-x64.zip",
         "llama-b0-bin-win-cuda-13.5-x64.zip",
+        "llama-b0-bin-win-rocm-10.0-x64.zip",
+        "llama-b0-bin-win-sycl-x64.zip",
         "llama-b0-bin-ubuntu-x64.tar.gz",
         "llama-b0-bin-ubuntu-arm64.tar.gz",
         "llama-b0-bin-ubuntu-vulkan-x64.tar.gz",
         "llama-b0-bin-ubuntu-vulkan-arm64.tar.gz",
         "llama-b0-bin-ubuntu-cuda-12.8-x64.tar.gz",
         "llama-b0-bin-ubuntu-cuda-13.5-x64.tar.gz",
+        "llama-b0-bin-ubuntu-rocm-10.0-x64.tar.gz",
         "llama-b0-bin-macos-arm64.tar.gz",
         "llama-b0-bin-macos-x64.tar.gz",
         "whisper-bin-x64.zip",
@@ -1002,16 +1083,6 @@ fn prebuilt(engine: Engine, target: &source::Target) -> bool {
         "whisper-bin-ubuntu-arm64.tar.gz",
     ];
     source::select(engine, target, &names).is_some()
-}
-
-/// The build `engine` uses where llama.cpp uses `backend`: whisper.cpp
-/// publishes CUDA builds for Windows only and CPU builds otherwise.
-fn engine_backend(engine: Engine, hardware: &Hardware, backend: Backend) -> Backend {
-    match engine {
-        Engine::Llama => backend,
-        Engine::Whisper if backend == Backend::Cuda && hardware.os == "windows" => Backend::Cuda,
-        Engine::Whisper => Backend::Cpu,
-    }
 }
 
 /// The subcommand a combined executable needs to serve.
@@ -1206,6 +1277,9 @@ mod tests {
             (Engine::Llama, "linux", "x86_64", Backend::Vulkan),
             (Engine::Llama, "linux", "x86_64", Backend::Cuda),
             (Engine::Llama, "windows", "x86_64", Backend::Cuda),
+            (Engine::Llama, "windows", "x86_64", Backend::Rocm),
+            (Engine::Llama, "windows", "x86_64", Backend::Sycl),
+            (Engine::Llama, "linux", "x86_64", Backend::Rocm),
             (Engine::Llama, "windows", "aarch64", Backend::Cpu),
             (Engine::Llama, "macos", "aarch64", Backend::Metal),
             (Engine::Whisper, "windows", "x86_64", Backend::Cuda),
@@ -1229,6 +1303,17 @@ mod tests {
             engine_backend(Engine::Whisper, &linux, Backend::Cuda),
             Backend::Cpu
         );
+    }
+
+    #[test]
+    fn a_build_must_see_a_gpu_of_its_own_backend() {
+        let report = "ggml_cuda_init: found 1 ROCm devices\nAvailable devices:\n  ROCm0: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)\n";
+        assert!(sees_device(report, Backend::Rocm));
+        assert!(!sees_device(report, Backend::Sycl));
+        assert!(!sees_device("Available devices:\n", Backend::Rocm));
+        assert!(sees_device("", Backend::Cpu));
+        let error = anyhow::Error::new(NoDevice(Backend::Sycl));
+        assert!(error.downcast_ref::<NoDevice>().is_some());
     }
 
     #[test]

@@ -631,6 +631,10 @@ message LocalGpu {
   string name = 1;
   uint64 memory_mb = 2;
   uint64 free_memory_mb = 3;
+  // `nvidia`, `amd`, `intel`, `apple` or `other`.
+  string vendor = 4;
+  // Built into the processor and sharing system memory.
+  bool integrated = 5;
 }
 message LocalHardware {
   string os = 1;
@@ -651,7 +655,7 @@ message LocalEngine {
   string engine = 1;
   // The installed release tag; empty when not installed.
   string version = 2;
-  // `cpu`, `vulkan`, `cuda` or `metal`.
+  // `cpu`, `vulkan`, `cuda`, `metal`, `rocm` or `sycl`.
   string backend = 3;
   // The newest release tag, once checked.
   string latest_version = 4;
@@ -686,6 +690,8 @@ message LocalRecommendation {
   repeated LocalChoice choices = 2;
   uint64 download_mb = 3;
   repeated string notes = 4;
+  // The llama.cpp builds this machine can run, the recommended one first.
+  repeated string backends = 5;
 }
 message LocalJob {
   string id = 1;

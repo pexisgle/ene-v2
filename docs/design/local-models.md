@@ -7,7 +7,7 @@
 ```
 ene-host
   local/catalog     導入できるサーバー（llama.cpp / whisper.cpp）とモデルの一覧
-  local/hardware    メモリ・ディスク・GPU（NVIDIA・Apple Silicon・Vulkan）の検出と使用量の計測
+  local/hardware    メモリ・ディスク・GPU（NVIDIA・AMD・Intel・Apple Silicon）の検出と使用量の計測
   local/budget      資源レベルごとに、モデルが使ってよいメモリと保持時間
   local/recommend   ハードウェア・資源レベル・用途から、ビルドと用途別モデルを選ぶ純粋関数
   local/source      GitHub Releases と Hugging Face から URL と SHA-256 を解決
@@ -66,13 +66,24 @@ ene-host
 - `-t`: 常駐モデルは 2 スレッド、それ以外は資源レベルの上限まで。
 - CPU に置くモデルは `--device none -ngl 0`（画像処理も CPU）。GPU に置くモデルは `-fit on --fit-target <余白>` で、資源レベルに応じた VRAM を他のアプリのために残すよう llama.cpp に層数を合わせさせます。
 - 埋め込み: `--embedding`、文脈と一括処理 2048。目: 文脈 4096、`--image-max-tokens 280`。対話: 文脈 8192、KV キャッシュ `q8_0`。Qwen3.5 は `-rea off` で考えずに答えさせます。
-- whisper-server: `-bo 1`（候補を 1 つにして復号の状態を減らす）と `-fa`（flash attention で計算バッファを減らす）。GPU に置かない場合は `-ng` を渡し、CUDA ビルドでも GPU を使わせません。whisper.cpp は重みのほかに 30 秒分のエンコーダーの計算バッファや復号のキャッシュをモデルの構造に応じて持つため、量子化した小さいファイルではメモリの目安がダウンロードサイズの 2 倍前後になります。
+- whisper-server: `-bo 1`（候補を 1 つにして復号の状態を減らす）と `-fa`（flash attention で計算バッファを減らす）。推奨と起動のどちらでも、CUDA ビルドがあり使うときだけの GPU の予算に収まるときだけ GPU に置き、それ以外は `-ng` を渡して CUDA ビルドでも GPU を使わせません。whisper.cpp は重みのほかに 30 秒分のエンコーダーの計算バッファや復号のキャッシュをモデルの構造に応じて持つため、量子化した小さいファイルではメモリの目安がダウンロードサイズの 2 倍前後になります。
 
 ## 入手と検証
 
 - llama.cpp の正式版（`vX.Y.Z`）にはバイナリがなく、対応するビルド番号を書いた `nightly-tag.txt` だけが付きます。ホストは最新の正式版の `nightly-tag.txt` を SHA-256 で確かめて読み、その `bNNNN` ビルドからプラットフォームとバックエンドに合う資産を選びます。whisper.cpp は正式版にバイナリがないため、合う資産を持つ最新のリリースを使います。資産に公開された SHA-256（`digest`）がない場合は導入しません。
-- ビルドの選択: Apple Silicon は Metal、Windows で CUDA 12.4 以上・Linux で CUDA 12.8 以上のドライバーがあれば CUDA（ドライバーが対応する最新の CUDA 版と CUDA ランタイム）、Vulkan ローダーがあれば Vulkan、それ以外は CPU。x64 と arm64 に対応します。
-- whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドを導入します。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
+- ビルドの選択（x64 と arm64）:
+
+  | GPU | おすすめ | ほかに選べるビルド |
+  | --- | --- | --- |
+  | Apple Silicon | Metal | CPU |
+  | NVIDIA（Windows は CUDA 12.4 以上、Linux は 12.8 以上のドライバー） | CUDA（ドライバーが対応する最新の CUDA 版と CUDA ランタイム） | Vulkan・CPU |
+  | AMD（単体 GPU） | Vulkan | ROCm（HIP ランタイムがあるとき）・CPU |
+  | Intel | Vulkan | SYCL（Windows）・CPU |
+  | 内蔵 GPU・その他 | Vulkan | CPU |
+
+  Vulkan は GPU のドライバーだけで動くため、AMD と Intel でも既定にします。ROCm と SYCL は配布物の外のランタイムに頼る部分があるため（ROCm は Windows で rocBLAS、Linux で ROCm 一式。SYCL の Linux 版は同じ版の oneAPI。Windows 版は同梱）、選んだときだけ導入します。導入後に `--list-devices` でそのビルドの GPU が見えなければ破棄し、Vulkan（なければ CPU）に切り替えます。OpenVINO（Intel の CPU・GPU・NPU）と Adreno 向け OpenCL のビルドもありますが、使う機器を環境変数で選ぶ必要があるか対象が限られるため、今は使いません。セットアップをやり直しても、選び直さない限り導入済みのビルドを使い続けます。
+- GPU の検出: NVIDIA は `nvidia-smi`、それ以外は Linux の `/sys/class/drm`（PCI ベンダーと AMD の専用メモリ）、Windows のディスプレイアダプターのレジストリ（ドライバー名とメモリ）から読みます。専用メモリが 2 GB 未満のものと Intel の Arc 以外は内蔵 GPU とみなし、メインメモリと一つの予算で数えます。導入後は llama.cpp 自身の報告（Vulkan の `uma` を含む）で置き換えます。Intel Arc の Linux でのメモリ量は導入後にわかります。
+- whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドを導入します。AMD・Intel の GPU 向けビルドは配布されていないため、その環境では CPU で動かします。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
 - モデルはカタログに書いたコミットの URL から取得し、カタログの SHA-256 とサイズで照合します。Hugging Face が報告する SHA-256 が異なる場合は取得しません。
 - ダウンロードは `<名前>.partial` に書き、途中から再開できます。サイズと SHA-256 が一致したときだけ本来の名前に置き換えます。リダイレクトは HTTPS かつホストが到達してよいアドレスに限ります。
 - 展開は一時フォルダーで行い、フォルダーの外を指す項目やリンクを拒否します。サーバーの `--version` が動くことを確かめてから切り替えます。

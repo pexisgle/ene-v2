@@ -52,6 +52,32 @@ const LEVELS: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// The llama.cpp builds, as the host names them, with what each needs.
+const BACKENDS: [(&str, &str, &str); 6] = [
+    (
+        "cuda",
+        "CUDA（NVIDIA）",
+        "NVIDIA の GPU で最も速く動きます。",
+    ),
+    (
+        "vulkan",
+        "Vulkan",
+        "GPU のドライバーだけで動きます。AMD・Intel・NVIDIA のどれでも使えます。",
+    ),
+    (
+        "rocm",
+        "ROCm（AMD）",
+        "AMD の HIP ランタイムを使います。文章の読み込みが速くなることがあります。GPU が見つからなければ Vulkan に切り替えます。",
+    ),
+    (
+        "sycl",
+        "SYCL（Intel）",
+        "Intel Arc 向けのビルドで、必要なランタイムを同梱しています。GPU が見つからなければ Vulkan に切り替えます。",
+    ),
+    ("metal", "Metal", "Apple シリコンの GPU で動きます。"),
+    ("cpu", "CPU のみ", "GPU を使いません。"),
+];
+
 const PICKER_IDS: [&str; 4] = [
     "local-model-embedding",
     "local-model-perception",
@@ -113,6 +139,7 @@ pub(crate) fn request(settings: &Settings, companion_id: &str) -> Option<w::Loca
     Some(w::LocalSetupRequest {
         roles: roles.into_iter().map(Into::into).collect(),
         choices,
+        backend: settings.local_backend.clone().unwrap_or_default(),
         companion_id: companion_id.to_owned(),
         ..Default::default()
     })
@@ -151,6 +178,7 @@ pub(super) fn page(settings: &Settings, studio: Studio<'_>, cx: &Context<Window>
         .child(level_card(runtime, &job, &theme, cx))
         .child(usage_card(runtime, &theme))
         .child(roles_card(settings, runtime, &job, &theme, cx))
+        .child(backend_card(settings, runtime, &job, &theme, cx))
         .child(setup_bar(settings, runtime, &job, studio, &theme, cx))
         .child(engines_card(runtime, &job, &theme, cx))
         .child(installed_card(runtime, &job, &theme, cx))
@@ -165,7 +193,15 @@ fn hardware_card(runtime: &w::LocalRuntime, theme: &Theme) -> AnyElement {
         hardware
             .gpus
             .iter()
-            .map(|gpu| format!("GPU: {}（{}）", gpu.name, gb(gpu.memory_mb)))
+            .map(|gpu| {
+                if gpu.integrated {
+                    format!("GPU: {}（内蔵・メインメモリを共有）", gpu.name)
+                } else if gpu.memory_mb == 0 {
+                    format!("GPU: {}（メモリは導入後に確認）", gpu.name)
+                } else {
+                    format!("GPU: {}（{}）", gpu.name, gb(gpu.memory_mb))
+                }
+            })
             .collect::<Vec<_>>()
             .join("、")
     };
@@ -403,6 +439,98 @@ fn roles_card(
         );
     }
     card.into_any_element()
+}
+
+/// The build setup installs: the installed one, else the recommendation.
+fn current_backend<'a>(settings: &'a Settings, runtime: &'a w::LocalRuntime) -> &'a str {
+    settings.local_backend.as_deref().unwrap_or_else(|| {
+        runtime
+            .engines
+            .iter()
+            .find(|engine| engine.engine == "llama.cpp" && !engine.version.is_empty())
+            .map(|engine| engine.backend.as_str())
+            .or_else(|| {
+                runtime
+                    .recommendation
+                    .as_option()
+                    .map(|plan| plan.backend.as_str())
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Lets the user pick another llama.cpp build when the machine can run
+/// more than one GPU build.
+fn backend_card(
+    settings: &Settings,
+    runtime: &w::LocalRuntime,
+    job: &w::LocalJob,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let offered = runtime
+        .recommendation
+        .as_option()
+        .map_or_else(Vec::new, |plan| plan.backends.clone());
+    if offered.len() < 2 {
+        return div().into_any_element();
+    }
+    let recommended = offered.first().cloned().unwrap_or_default();
+    let selected = current_backend(settings, runtime).to_owned();
+    let label = |name: &str| {
+        BACKENDS
+            .iter()
+            .find(|(backend, ..)| *backend == name)
+            .map_or_else(|| name.to_owned(), |(_, label, _)| (*label).to_owned())
+    };
+    let help = BACKENDS
+        .iter()
+        .find(|(backend, ..)| *backend == selected)
+        .map_or("", |(_, _, help)| help);
+    let choices = offered
+        .iter()
+        .map(|backend| Choice {
+            value: backend.clone(),
+            label: label(backend),
+            detail: (*backend == recommended).then(|| "おすすめ".to_owned()),
+        })
+        .collect();
+    let select = widgets::deferred_value(cx, |window, backend: &String, _, cx| {
+        window.editor().local_backend = Some(backend.clone());
+        cx.notify();
+    });
+    widgets::card(theme)
+        .px(px(16.))
+        .py(px(12.))
+        .gap(px(6.))
+        .child(
+            div()
+                .h_flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("GPU の使い方"),
+                )
+                .when(!job.running, |row| {
+                    row.child(div().w(px(260.)).flex_none().child(Picker {
+                        id: "local-backend",
+                        placeholder: "ビルド",
+                        selected,
+                        choices,
+                        on_select: select,
+                    }))
+                }),
+        )
+        .child(div().text_xs().text_color(theme.ink_muted).child(help))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child("変えるとセットアップのときに llama.cpp を入れ直します。"),
+        )
+        .into_any_element()
 }
 
 fn setup_bar(
