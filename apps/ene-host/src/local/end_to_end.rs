@@ -1,11 +1,14 @@
 //! The managed runtime end to end, with a stand-in for `llama-server`.
 use super::*;
+#[cfg(unix)]
 use crate::model::Models;
+#[cfg(unix)]
 use std::io::Write as _;
 
 /// A `llama-server` stand-in: it records its arguments, listens where it is
 /// told, demands its key and the model's document prefix, and answers health
 /// checks and embeddings.
+#[cfg(unix)]
 const FAKE_SERVER: &str = r#"#!/usr/bin/env python3
 import http.server, json, sys
 args = sys.argv[1:]
