@@ -15,7 +15,7 @@ ene-host
   local/supervisor  モデルごとのサーバー子プロセスの起動・停止・入れ替え
 ```
 
-- llama.cpp の `llama-server` が対話・画像入力・埋め込みを、whisper.cpp の `whisper-server` が音声認識を担当します。どちらもホストの子プロセスとして動き、ホストは OpenAI 互換 API（音声認識は `/inference`）で話します。リリースに `llama-server` がなく統合された `llama` だけがある場合は `llama serve` として起動します。
+- llama.cpp の `llama-server` が対話・画像入力・埋め込みと Qwen3-ASR による音声認識を、whisper.cpp の `whisper-server` が Whisper による音声認識を担当します。どちらもホストの子プロセスとして動き、ホストは OpenAI 互換 API（音声認識は llama.cpp が `/v1/audio/transcriptions`、whisper.cpp が `/inference`）で話します。リリースに `llama-server` がなく統合された `llama` だけがある場合は `llama serve` として起動します。
 - 接続は `adapter` が `local`、`endpoint` が固定値 `local://ene` の 1 件（ID `ene-local`）です。実際のポートは起動のたびに変わるため接続には含めず、埋め込みベクトルの空間や資格情報が再起動で失われないようにします。
 - モデル ID はカタログの ID（例 `gemma-4-e2b`）で、「モデル割り当て」でも通常の接続と同じように選べます。
 
@@ -35,6 +35,16 @@ ene-host
 | `gemma-4-26b-a4b` | 目・対話（MoE） | Q4_0 + 画像（約 14.4 GB） | Apache-2.0 |
 | `qwen3.6-35b-a3b` | 目・対話（MoE） | Q4_K_M + 画像（約 19.7 GB） | Apache-2.0 |
 | `whisper-base` / `whisper-small` / `whisper-large-v3-turbo` | 音声認識 | Q5（0.06〜0.55 GB） | MIT |
+| `qwen3-asr-0.6b` | 音声認識（llama.cpp） | Q8_0 + 音声（約 1.0 GB） | Apache-2.0 |
+| `qwen3-asr-1.7b` | 音声認識（llama.cpp） | Q8_0 + 音声（約 2.5 GB） | Apache-2.0 |
+
+### 音声認識のモデル
+
+whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかなく、Vulkan・ROCm 版は自分でビルドしたものか、利用者の少ない個人の配布物しかありません。報告では Vulkan で CPU の 10 倍前後速くなりますが、ene は検証できない配布物を導入しないため、AMD・Intel・Apple の GPU では llama.cpp で動く Qwen3-ASR を使います。導入済みの llama.cpp のビルド（Vulkan・ROCm・SYCL・CUDA・Metal）がそのまま使えます。
+
+日本語では、第三者の比較（Ruby-ASR の論文、CommonVoice・JSUT、テレビ等の音声）で Qwen3-ASR-1.7B が Whisper large-v3 / turbo と同等以上で、特に話し言葉や雑音のある音声で誤りが少なく、0.6B は turbo より劣ります。FLEURS のように turbo の方がよい結果もあります。Parakeet・Canary・Voxtral などは日本語に対応せず、ReazonSpeech と SenseVoice は llama.cpp で動かないため候補にしていません。
+
+音声認識は話している途中にも繰り返し呼ばれるため、CPU に置くのはメモリの目安が 1.5 GB 以下のモデルに限ります。GPU の予算に収まらない CPU だけの PC では、qwen3-asr-1.7b を推奨しません。llama-server の応答の先頭に付く `language Japanese<asr_text>` はホストが取り除き、prompt はそのまま返ってくる不具合があるため送りません。
 
 埋め込みモデルは問い合わせと文書で異なる前置き（EmbeddingGemma は `task: search result | query: ` と `title: none | text: `）を前提に学習されているため、ホストは記憶の検索語と保存する文書にそれぞれの前置きを付けます。
 
@@ -65,7 +75,7 @@ ene-host
 - `-np 1 --cache-ram 0 --load-mode mmap`: 同時処理を 1 つにし、既定で 8 GiB まで取るプロンプトキャッシュを持たず、重みはシステムが回収できる形で読み込みます。
 - `-t`: 常駐モデルは 2 スレッド、それ以外は資源レベルの上限まで。
 - CPU に置くモデルは `--device none -ngl 0`（画像処理も CPU）。GPU に置くモデルは `-fit on --fit-target <余白>` で、資源レベルに応じた VRAM を他のアプリのために残すよう llama.cpp に層数を合わせさせます。
-- 埋め込み: `--embedding`、文脈と一括処理 2048。目: 文脈 4096、`--image-max-tokens 280`。対話: 文脈 8192、KV キャッシュ `q8_0`。Qwen3.5 は `-rea off` で考えずに答えさせます。
+- 埋め込み: `--embedding`、文脈と一括処理 2048。目: 文脈 4096、`--image-max-tokens 280`。音声認識（Qwen3-ASR）: 音声の投影器、文脈 4096、KV キャッシュは量子化しません。対話: 文脈 8192、KV キャッシュ `q8_0`。Qwen3.5 は `-rea off` で考えずに答えさせます。
 - whisper-server: `-bo 1`（候補を 1 つにして復号の状態を減らす）と `-fa`（flash attention で計算バッファを減らす）。推奨と起動のどちらでも、CUDA ビルドがあり使うときだけの GPU の予算に収まるときだけ GPU に置き、それ以外は `-ng` を渡して CUDA ビルドでも GPU を使わせません。whisper.cpp は重みのほかに 30 秒分のエンコーダーの計算バッファや復号のキャッシュをモデルの構造に応じて持つため、量子化した小さいファイルではメモリの目安がダウンロードサイズの 2 倍前後になります。
 
 ## 入手と検証
@@ -83,7 +93,7 @@ ene-host
 
   Vulkan は GPU のドライバーだけで動くため、AMD と Intel でも既定にします。ROCm と SYCL は配布物の外のランタイムに頼る部分があるため（ROCm は Windows で rocBLAS、Linux で ROCm 一式。SYCL の Linux 版は同じ版の oneAPI。Windows 版は同梱）、選んだときだけ導入します。導入後に `--list-devices` でそのビルドの GPU が見えなければ破棄し、Vulkan（なければ CPU）に切り替えます。OpenVINO（Intel の CPU・GPU・NPU）と Adreno 向け OpenCL のビルドもありますが、使う機器を環境変数で選ぶ必要があるか対象が限られるため、今は使いません。セットアップをやり直しても、選び直さない限り導入済みのビルドを使い続けます。
 - GPU の検出: NVIDIA は `nvidia-smi`、それ以外は Linux の `/sys/class/drm`（PCI ベンダーと AMD の専用メモリ）、Windows のディスプレイアダプターのレジストリ（ドライバー名とメモリ）から読みます。専用メモリが 2 GB 未満のものと Intel の Arc 以外は内蔵 GPU とみなし、メインメモリと一つの予算で数えます。導入後は llama.cpp 自身の報告（Vulkan の `uma` を含む）で置き換えます。Intel Arc の Linux でのメモリ量は導入後にわかります。
-- whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドを導入します。AMD・Intel の GPU 向けビルドは配布されていないため、その環境では CPU で動かします。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
+- whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドを導入します。AMD・Intel の GPU 向けビルドは配布されていないため、その環境では CPU で動かし、GPU で音声認識をしたい場合は Qwen3-ASR を推奨します。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
 - モデルはカタログに書いたコミットの URL から取得し、カタログの SHA-256 とサイズで照合します。Hugging Face が報告する SHA-256 が異なる場合は取得しません。
 - ダウンロードは `<名前>.partial` に書き、途中から再開できます。サイズと SHA-256 が一致したときだけ本来の名前に置き換えます。リダイレクトは HTTPS かつホストが到達してよいアドレスに限ります。
 - 展開は一時フォルダーで行い、フォルダーの外を指す項目やリンクを拒否します。サーバーの `--version` が動くことを確かめてから切り替えます。

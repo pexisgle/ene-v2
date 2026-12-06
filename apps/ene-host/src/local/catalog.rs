@@ -11,7 +11,8 @@
 )]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Engine {
-    /// `llama-server` from llama.cpp: chat, vision and embeddings.
+    /// `llama-server` from llama.cpp: chat, vision, embeddings and the
+    /// speech models it hears through an audio projector.
     Llama,
     /// `whisper-server` from whisper.cpp: transcription.
     Whisper,
@@ -104,7 +105,8 @@ pub(crate) struct Spec {
     pub engine: Engine,
     pub uses: &'static [Use],
     pub weights: File,
-    /// The vision projector a multimodal model loads beside its weights.
+    /// The image or audio projector a multimodal model loads beside its
+    /// weights.
     pub projector: Option<File>,
     /// Approximate resident memory at the context below.
     pub memory_mb: u64,
@@ -199,6 +201,8 @@ const GEMMA4_E4B: &str = "8903cb408c7df39cde2ed15fac397e6d7be92951";
 const GEMMA4_12B: &str = "501d13dba70e3c02b1b12c78fd9e6b08ad413960";
 const GEMMA4_26B: &str = "1ca99aae748b4b01f609fa51eb23682ee5f00b85";
 const WHISPER: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
+const QWEN3_ASR_06B: &str = "b98bf4381df3b400b929dcaff0dc83b6dafe221b";
+const QWEN3_ASR_17B: &str = "3b2c29585c2180452ccb14d3b6b58127f352400d";
 
 pub(crate) const MODELS: &[Spec] = &[
     Spec {
@@ -456,9 +460,59 @@ pub(crate) const MODELS: &[Spec] = &[
             574_041_195,
         ),
         memory_mb: 1250,
-        rank: 3,
+        rank: 4,
         license: MIT.0,
         license_url: MIT.1,
+        ..BASE
+    },
+    // Qwen3-ASR runs in llama.cpp, so it uses whichever GPU build is
+    // installed. Third-party Japanese comparisons put the 1.7B model at or
+    // above Whisper large-v3, strongest on conversational and noisy speech;
+    // the 0.6B model falls below large-v3-turbo.
+    Spec {
+        id: "qwen3-asr-0.6b",
+        label: "Qwen3-ASR 0.6B",
+        uses: &[Use::Speech],
+        weights: file(
+            "ggml-org/Qwen3-ASR-0.6B-GGUF",
+            QWEN3_ASR_06B,
+            "Qwen3-ASR-0.6B-Q8_0.gguf",
+            "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d",
+            804_749_536,
+        ),
+        projector: Some(file(
+            "ggml-org/Qwen3-ASR-0.6B-GGUF",
+            QWEN3_ASR_06B,
+            "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+            "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d",
+            214_392_544,
+        )),
+        memory_mb: 1400,
+        context: 4096,
+        rank: 3,
+        ..BASE
+    },
+    Spec {
+        id: "qwen3-asr-1.7b",
+        label: "Qwen3-ASR 1.7B",
+        uses: &[Use::Speech],
+        weights: file(
+            "ggml-org/Qwen3-ASR-1.7B-GGUF",
+            QWEN3_ASR_17B,
+            "Qwen3-ASR-1.7B-Q8_0.gguf",
+            "cd5f5ce9d7c9c03ff47d54d7f2726e63a39e61e3001640c5d08b6e4d3aed1e6d",
+            2_165_035_232,
+        ),
+        projector: Some(file(
+            "ggml-org/Qwen3-ASR-1.7B-GGUF",
+            QWEN3_ASR_17B,
+            "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+            "24eaf9a96fa94fe36ed0c1de68d44cccdb3f2229ee614e5b1b5bab951bc37883",
+            355_709_376,
+        )),
+        memory_mb: 3000,
+        context: 4096,
+        rank: 5,
         ..BASE
     },
 ];
@@ -490,13 +544,17 @@ mod tests {
                 "{}",
                 spec.id
             );
+            // Images and audio both arrive through a projector.
             assert_eq!(
-                spec.serves(Use::Vision),
+                spec.serves(Use::Vision)
+                    || (spec.serves(Use::Speech) && spec.engine == Engine::Llama),
                 spec.projector.is_some(),
                 "{}",
                 spec.id
             );
-            assert_eq!(spec.serves(Use::Speech), spec.engine == Engine::Whisper);
+            if spec.engine == Engine::Whisper {
+                assert_eq!(spec.uses, &[Use::Speech], "{}", spec.id);
+            }
             for file in spec.files() {
                 assert!(!file.path.contains(".."), "{}", spec.id);
                 assert_eq!(file.revision.len(), 40, "{}", spec.id);

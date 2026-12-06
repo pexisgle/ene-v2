@@ -367,7 +367,7 @@ impl Models {
             self.http.clone(),
         )?);
         metadata.context_window = spec.context;
-        metadata.image_input = spec.projector.is_some();
+        metadata.image_input = spec.serves(crate::local::catalog::Use::Vision);
         metadata.embedding_dimensions = spec.dimensions;
         if selection.image_input == Some(false) {
             metadata.image_input = false;

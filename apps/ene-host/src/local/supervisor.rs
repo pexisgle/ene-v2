@@ -299,7 +299,9 @@ fn llama_arguments(
     };
     if let Some(projector) = projector {
         args.extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
-        args.extend(["--image-max-tokens".into(), IMAGE_MAX_TOKENS.to_string()]);
+        if spec.serves(Use::Vision) {
+            args.extend(["--image-max-tokens".into(), IMAGE_MAX_TOKENS.to_string()]);
+        }
     }
     if let Some(key) = key {
         args.extend(["--api-key".into(), key.to_owned()]);
@@ -357,6 +359,9 @@ fn llama_arguments(
             "-ub".into(),
             batch,
         ]);
+    } else if spec.serves(Use::Speech) {
+        // A transcript is short; full-precision attention keeps it faithful.
+        args.push("--jinja".into());
     } else {
         push(args, &["--jinja", "-ctk", "q8_0", "-ctv", "q8_0"]);
         if spec.reasoning_off {
@@ -459,6 +464,27 @@ mod tests {
         assert!(!has(&chat, "--device none"));
         assert!(!has(&chat, "--embedding"));
         assert!(!has(&chat, "-rea off"));
+    }
+
+    #[test]
+    fn a_speech_model_in_llama_cpp_hears_through_its_projector() {
+        let cpu = arguments(
+            &launch("qwen3-asr-0.6b", &["/m/w.gguf", "/m/a.gguf"], false, false),
+            4103,
+            Some("k"),
+        );
+        for expected in [
+            "--mmproj /m/a.gguf",
+            "-c 4096",
+            "--prio -1",
+            "--device none -ngl 0 --no-mmproj-offload",
+            "--jinja",
+        ] {
+            assert!(has(&cpu, expected), "{expected}: {cpu:?}");
+        }
+        assert!(!has(&cpu, "--image-max-tokens"));
+        assert!(!has(&cpu, "-ctk"));
+        assert!(!has(&cpu, "--embedding"));
     }
 
     #[test]

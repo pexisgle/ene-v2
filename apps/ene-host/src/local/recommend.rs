@@ -9,6 +9,9 @@ use super::{
 /// A chat or vision model larger than this is too slow for interactive use on
 /// a CPU.
 const CPU_MODEL_LIMIT_MB: u64 = 5000;
+/// Speech is transcribed again and again while the person talks, so on a
+/// CPU it gets a smaller model than this.
+const CPU_SPEECH_LIMIT_MB: u64 = 1500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Choice {
@@ -140,7 +143,9 @@ impl Pools {
             return Some(true);
         }
         let heavy = spec.serves(Use::Chat) || spec.serves(Use::Vision);
-        if spec.memory_mb <= *cpu && !(heavy && spec.memory_mb > CPU_MODEL_LIMIT_MB) {
+        let too_slow = (heavy && spec.memory_mb > CPU_MODEL_LIMIT_MB)
+            || (spec.serves(Use::Speech) && spec.memory_mb > CPU_SPEECH_LIMIT_MB);
+        if spec.memory_mb <= *cpu && !too_slow {
             *cpu -= spec.memory_mb;
             if unified {
                 *gpu = gpu.saturating_sub(spec.memory_mb);
@@ -451,28 +456,16 @@ mod tests {
 
     #[test]
     fn whisper_takes_the_gpu_only_where_it_has_a_gpu_build() {
-        let speech = |os| {
-            let plan = plan(
-                &machine(os, 16, Some(8), true),
-                Level::Light,
-                &[Use::Speech],
-                &[],
-            );
-            plan.choices[0].gpu
+        let whisper_gpu = |os, nvidia| {
+            let hardware = machine(os, 16, Some(8), nvidia);
+            let backend = backends(&hardware)[0];
+            let budget = Budget::of(&hardware, Level::Light);
+            Pools::of(&hardware, backend, &budget).whisper_gpu
         };
-        assert!(speech("windows"));
-        // whisper.cpp publishes no CUDA build for Linux.
-        assert!(!speech("linux"));
-        assert!(
-            !plan(
-                &machine("windows", 16, Some(8), false),
-                Level::Light,
-                &[Use::Speech],
-                &[]
-            )
-            .choices[0]
-                .gpu
-        );
+        assert!(whisper_gpu("windows", true));
+        // whisper.cpp publishes no CUDA build for Linux and no Vulkan build.
+        assert!(!whisper_gpu("linux", true));
+        assert!(!whisper_gpu("windows", false));
     }
 
     #[test]
@@ -501,6 +494,33 @@ mod tests {
         assert_eq!(backends(&intel), [Backend::Vulkan, Backend::Cpu]);
         intel.vulkan = false;
         assert_eq!(fallback(&intel, Backend::Sycl), Some(Backend::Cpu));
+    }
+
+    #[test]
+    fn speech_runs_on_any_gpu_through_llama_cpp_and_stays_small_on_a_cpu() {
+        for (os, nvidia) in [("linux", false), ("windows", false), ("macos", false)] {
+            let plan = plan(
+                &machine(os, 16, Some(8), nvidia),
+                Level::Light,
+                &[Use::Speech],
+                &[],
+            );
+            let choice = plan.choices[0];
+            assert_eq!(choice.model.id, "qwen3-asr-1.7b", "{os}");
+            assert!(choice.gpu, "{os}");
+        }
+        let plan = plan(
+            &machine("linux", 16, None, false),
+            Level::Generous,
+            &[Use::Speech],
+            &[],
+        );
+        let choice = plan.choices[0];
+        assert!(!choice.gpu);
+        // Interim transcriptions repeat while the person talks, so the
+        // larger Qwen3-ASR stays off a CPU.
+        assert!(choice.model.memory_mb <= CPU_SPEECH_LIMIT_MB, "{plan:?}");
+        assert_ne!(choice.model.id, "qwen3-asr-1.7b");
     }
 
     #[test]

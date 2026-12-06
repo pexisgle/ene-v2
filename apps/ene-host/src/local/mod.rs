@@ -399,7 +399,7 @@ impl Local {
                     license_url: spec.license_url.into(),
                     installed: installed.models.contains_key(spec.id),
                     embedding_dimensions: spec.dimensions,
-                    image_input: spec.projector.is_some(),
+                    image_input: spec.serves(Use::Vision),
                     engine: spec.engine.name().into(),
                     ..Default::default()
                 })
