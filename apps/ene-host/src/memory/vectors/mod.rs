@@ -93,7 +93,7 @@ async fn embedding_of(
     cancel: &CancellationToken,
 ) -> Result<(Space, Vec<f64>)> {
     let mut vectors = model
-        .embed(vec![truncate(question, 1500).to_owned()], cancel)
+        .embed_query(vec![truncate(question, 1500).to_owned()], cancel)
         .await?;
     let query = vectors
         .pop()

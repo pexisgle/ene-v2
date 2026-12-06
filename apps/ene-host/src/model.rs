@@ -78,6 +78,7 @@ pub(crate) struct Models {
     pub(crate) state: std::path::PathBuf,
     pub mcp: crate::mcp::Pool,
     pub(crate) processes: crate::plugins::Processes,
+    pub(crate) local: crate::local::Local,
 }
 
 #[derive(Clone)]
@@ -97,6 +98,9 @@ enum Adapter {
     Native(Box<Native>),
     Voicevox,
     Plugin(Box<PluginProvider>),
+    /// The host's own local runtime before a model is chosen: it lists the
+    /// installed models and serves nothing.
+    LocalCatalog(crate::local::Local),
 }
 
 #[derive(Clone)]
@@ -187,11 +191,12 @@ impl Models {
             .build()?;
         Ok(Self {
             db,
-            state,
             catalog: catalog::ModelCatalog::default(),
             mcp: crate::mcp::Pool::default(),
             voicevox: crate::voice::voicevox::Engine::new(http.clone()),
             processes: crate::plugins::Processes::default(),
+            local: crate::local::Local::new(&state)?,
+            state,
             http,
         })
     }
@@ -255,6 +260,9 @@ impl Models {
         if !connection.enabled {
             return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
         }
+        if connection.adapter == crate::local::ADAPTER {
+            return self.local_model(selection, connection).await;
+        }
         let plugin = connection.adapter == "plugin";
         let synthesis = selection.role.as_known() == Some(ModelRole::Synthesis);
         let mut endpoint = if plugin && connection.endpoint.is_empty() {
@@ -311,6 +319,67 @@ impl Models {
             metadata,
             input_limit,
             adapter,
+            http,
+            endpoint: base,
+        })
+    }
+
+    /// A model on the host's local runtime: its server is started on first use
+    /// and reached on loopback with the key the host gave it.
+    async fn local_model(
+        &self,
+        selection: ModelSelection,
+        connection: Connection,
+    ) -> Result<Model> {
+        let mut metadata = catalog::ModelMetadata::default();
+        if selection.model.is_empty() {
+            return Ok(Model {
+                selection,
+                connection,
+                adapter: Adapter::LocalCatalog(self.local.clone()),
+                metadata,
+                input_limit: None,
+                http: DynHttpClient::new(transport::ConnectionHttp::new(
+                    &Connection::default(),
+                    &url::Url::parse("http://127.0.0.1/")?,
+                    None,
+                    self.http.clone(),
+                )?),
+                endpoint: String::new(),
+            });
+        }
+        let spec = crate::local::catalog::spec(&selection.model)
+            .ok_or_else(|| invalid("unknown local model"))?;
+        let running = self
+            .local
+            .ensure(&selection.model, &CancellationToken::new())
+            .await?;
+        let base = if spec.engine == crate::local::catalog::Engine::Whisper {
+            running.url
+        } else {
+            format!("{}/v1", running.url)
+        };
+        let endpoint = url::Url::parse(&base)?;
+        let http = DynHttpClient::new(transport::ConnectionHttp::new(
+            &connection,
+            &endpoint,
+            running.key.as_deref(),
+            self.http.clone(),
+        )?);
+        metadata.context_window = spec.context;
+        metadata.image_input = spec.projector.is_some();
+        metadata.embedding_dimensions = spec.dimensions;
+        if selection.image_input == Some(false) {
+            metadata.image_input = false;
+        }
+        Ok(Model {
+            selection,
+            connection,
+            adapter: Adapter::Compatible(Box::new(
+                compatible_config(&base, false).connect(http.clone()),
+            )),
+            metadata,
+            input_limit: None,
             http,
             endpoint: base,
         })
@@ -436,6 +505,14 @@ impl Model {
         match &self.adapter {
             Adapter::Plugin(plugin) => return plugin.models().await,
             Adapter::Voicevox => return crate::voice::voicevox::voices(self).await,
+            Adapter::LocalCatalog(local) => {
+                let role = self
+                    .selection
+                    .role
+                    .as_known()
+                    .filter(|role| *role != ModelRole::Unspecified);
+                return Ok(local.models_for(role));
+            }
             _ => {}
         }
         let list = if let Adapter::Native(native) = &self.adapter {
@@ -452,11 +529,45 @@ impl Model {
         Ok(list.data.into_iter().map(|model| model.id).collect())
     }
 
+    /// Embeds stored text: memories, documents and probes.
     pub(crate) async fn embed(
         &self,
         inputs: Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<f64>>> {
+        self.embed_as(inputs, false, cancel).await
+    }
+
+    /// Embeds a search query, which some models expect worded apart from the
+    /// documents it is compared with.
+    pub(crate) async fn embed_query(
+        &self,
+        inputs: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f64>>> {
+        self.embed_as(inputs, true, cancel).await
+    }
+
+    async fn embed_as(
+        &self,
+        mut inputs: Vec<String>,
+        query: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f64>>> {
+        if self.connection.adapter == crate::local::ADAPTER
+            && let Some(spec) = crate::local::catalog::spec(&self.selection.model)
+        {
+            let prefix = if query {
+                spec.query_prefix
+            } else {
+                spec.document_prefix
+            };
+            if !prefix.is_empty() {
+                for input in &mut inputs {
+                    input.insert_str(0, prefix);
+                }
+            }
+        }
         // The operator may pin the width a model should answer with; zero means
         // the provider decides, and recall reads the width from the answer.
         let dimensions = usize::try_from(self.selection.dimensions).unwrap_or(0);

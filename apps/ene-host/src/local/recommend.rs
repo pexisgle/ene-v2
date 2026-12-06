@@ -1,0 +1,413 @@
+//! Which local build and models suit a machine. Pure: the same hardware and
+//! wishes always give the same plan.
+use super::{
+    budget::{Budget, Level},
+    catalog::{Engine, MODELS, Spec, Use},
+    hardware::{Backend, Hardware},
+};
+
+/// A chat or vision model larger than this is too slow for interactive use on
+/// a CPU.
+const CPU_MODEL_LIMIT_MB: u64 = 5000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub purpose: Use,
+    pub model: &'static Spec,
+    /// Whether the model is offloaded to the accelerator.
+    pub gpu: bool,
+    /// Whether the model stays loaded while its feature is on.
+    pub resident: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub backend: Backend,
+    pub budget: Budget,
+    pub choices: Vec<Choice>,
+    pub download_mb: u64,
+    pub notes: Vec<String>,
+}
+
+/// The build the machine should run.
+pub(crate) fn backend(hardware: &Hardware) -> Backend {
+    let x86 = hardware.arch == "x86_64";
+    let cuda = |minimum| hardware.cuda.is_some_and(|version| version >= minimum);
+    match hardware.os.as_str() {
+        "macos" if hardware.unified => Backend::Metal,
+        "windows" if x86 && cuda((12, 4)) => Backend::Cuda,
+        "linux" if x86 && cuda((12, 8)) => Backend::Cuda,
+        "windows" | "linux" if hardware.vulkan => Backend::Vulkan,
+        _ => Backend::Cpu,
+    }
+}
+
+/// What is left of each budget while models are placed.
+#[derive(Clone, Copy)]
+struct Pools {
+    resident_cpu: u64,
+    resident_gpu: u64,
+    on_demand_cpu: u64,
+    on_demand_gpu: u64,
+    unified: bool,
+}
+
+impl Pools {
+    fn of(hardware: &Hardware, backend: Backend, budget: &Budget) -> Self {
+        let gpu = |mb| if backend == Backend::Cpu { 0 } else { mb };
+        Self {
+            resident_cpu: budget.resident_cpu_mb,
+            resident_gpu: gpu(budget.resident_gpu_mb),
+            on_demand_cpu: budget.on_demand_cpu_mb,
+            on_demand_gpu: gpu(budget.on_demand_gpu_mb),
+            unified: hardware.unified,
+        }
+    }
+
+    /// Takes room for `spec` in the resident or on-demand budget, on the
+    /// accelerator when it fits there.
+    fn place(&mut self, spec: &Spec, resident: bool) -> Option<bool> {
+        let unified = self.unified;
+        let (cpu, gpu) = if resident {
+            (&mut self.resident_cpu, &mut self.resident_gpu)
+        } else {
+            (&mut self.on_demand_cpu, &mut self.on_demand_gpu)
+        };
+        if spec.engine == Engine::Llama && spec.memory_mb <= *gpu {
+            *gpu -= spec.memory_mb;
+            // Unified memory is one pool.
+            if unified {
+                *cpu = cpu.saturating_sub(spec.memory_mb);
+            }
+            return Some(true);
+        }
+        let heavy = spec.serves(Use::Chat) || spec.serves(Use::Vision);
+        if spec.memory_mb <= *cpu && !(heavy && spec.memory_mb > CPU_MODEL_LIMIT_MB) {
+            *cpu -= spec.memory_mb;
+            if unified {
+                *gpu = gpu.saturating_sub(spec.memory_mb);
+            }
+            return Some(false);
+        }
+        None
+    }
+
+    fn fits(&self, spec: &Spec, resident: bool) -> bool {
+        let mut trial = *self;
+        trial.place(spec, resident).is_some()
+    }
+}
+
+/// Plans `wanted` uses for `hardware` within `level`'s budget. `forced` pins
+/// a model to a use; it is kept even when it does not fit, with a note saying
+/// so.
+pub(crate) fn plan(
+    hardware: &Hardware,
+    level: Level,
+    wanted: &[Use],
+    forced: &[(Use, &'static Spec)],
+) -> Plan {
+    let backend = backend(hardware);
+    let budget = Budget::of(hardware, level);
+    let mut pools = Pools::of(hardware, backend, &budget);
+    let mut choices: Vec<Choice> = Vec::new();
+    let mut notes = Vec::new();
+    let mut wanted = wanted.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    for purpose in wanted {
+        let resident = purpose.resident();
+        if let Some((_, model)) = forced.iter().find(|(use_, _)| *use_ == purpose) {
+            if let Some(shared) = choices.iter().find(|choice| choice.model.id == model.id) {
+                choices.push(Choice { purpose, ..*shared });
+                continue;
+            }
+            let gpu = pools.place(model, resident).unwrap_or_else(|| {
+                notes.push(format!(
+                    "{} は資源レベルの目安を超えるため、使うときに他のモデルと入れ替えます。",
+                    model.label
+                ));
+                false
+            });
+            choices.push(Choice {
+                purpose,
+                model,
+                gpu,
+                resident,
+            });
+            continue;
+        }
+        // A vision model that also chats serves the head unless a larger
+        // dedicated model fits the on-demand budget.
+        if purpose == Use::Chat
+            && let Some(vision) = choices
+                .iter()
+                .find(|choice| choice.purpose == Use::Vision && choice.model.serves(Use::Chat))
+                .copied()
+        {
+            let larger = best(purpose, |spec| {
+                spec.memory_mb > vision.model.memory_mb && pools.fits(spec, false)
+            });
+            match larger {
+                Some(model) => {
+                    let gpu = pools.place(model, false).unwrap_or(false);
+                    choices.push(Choice {
+                        purpose,
+                        model,
+                        gpu,
+                        resident: false,
+                    });
+                }
+                None => choices.push(Choice { purpose, ..vision }),
+            }
+            continue;
+        }
+        match best(purpose, |spec| pools.fits(spec, resident)) {
+            Some(model) => {
+                let gpu = pools.place(model, resident).unwrap_or(false);
+                choices.push(Choice {
+                    purpose,
+                    model,
+                    gpu,
+                    resident,
+                });
+            }
+            None => notes.push(match purpose {
+                Use::Chat => "この資源レベルでは対話用のローカルモデルが収まらないため、クラウドのモデルをおすすめします。".into(),
+                Use::Vision => "この資源レベルでは「目」のローカルモデルが収まりません。資源レベルを上げると使えます。".into(),
+                Use::Embedding => "この資源レベルでは埋め込みモデルが収まりません。".into(),
+                Use::Speech => "この資源レベルでは音声認識モデルが収まりません。".into(),
+            }),
+        }
+    }
+    notes.insert(0, placement_note(hardware, backend, &choices));
+    let mut seen = Vec::new();
+    let download_mb = choices
+        .iter()
+        .filter(|choice| {
+            let fresh = !seen.contains(&choice.model.id);
+            seen.push(choice.model.id);
+            fresh
+        })
+        .map(|choice| choice.model.download_mb())
+        .sum();
+    Plan {
+        backend,
+        budget,
+        choices,
+        download_mb,
+        notes,
+    }
+}
+
+fn placement_note(hardware: &Hardware, backend: Backend, choices: &[Choice]) -> String {
+    let uses_gpu = choices.iter().any(|choice| choice.gpu);
+    let idle_gpu = if choices.iter().any(|choice| choice.gpu && choice.resident) {
+        ""
+    } else {
+        "常駐するモデルは CPU に置き、GPU は使うときだけ占有します。"
+    };
+    match hardware.gpus.iter().max_by_key(|gpu| gpu.memory_mb) {
+        Some(gpu) if backend != Backend::Cpu && uses_gpu => format!(
+            "{}（{:.1} GB）を {} で使います。{idle_gpu}",
+            gpu.name,
+            gpu.memory_mb as f64 / 1024.0,
+            backend.name().to_ascii_uppercase()
+        ),
+        _ if backend != Backend::Cpu && uses_gpu => format!(
+            "{} で GPU を使います。GPU のメモリは導入後に確認します。",
+            backend.name().to_ascii_uppercase()
+        ),
+        _ => "GPU を使わず CPU で動かします。".into(),
+    }
+}
+
+/// The best model for `purpose` that `accept` admits.
+fn best(purpose: Use, accept: impl Fn(&Spec) -> bool) -> Option<&'static Spec> {
+    MODELS
+        .iter()
+        .filter(|spec| spec.serves(purpose) && accept(spec))
+        .max_by_key(|spec| spec.rank)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::{catalog::spec, hardware::Gpu};
+
+    const ALL: &[Use] = &[Use::Embedding, Use::Vision, Use::Chat, Use::Speech];
+
+    fn machine(os: &str, memory_gb: u64, gpu_gb: Option<u64>, nvidia: bool) -> Hardware {
+        Hardware {
+            os: os.into(),
+            arch: if os == "macos" { "aarch64" } else { "x86_64" }.into(),
+            memory_mb: memory_gb * 1024,
+            available_mb: memory_gb * 1024 * 3 / 4,
+            cpus: 8,
+            gpus: gpu_gb
+                .map(|gb| Gpu {
+                    name: "GPU".into(),
+                    nvidia,
+                    memory_mb: gb * 1024,
+                    free_mb: gb * 1024,
+                })
+                .into_iter()
+                .collect(),
+            vulkan: gpu_gb.is_some(),
+            cuda: nvidia.then_some((12, 8)),
+            unified: os == "macos",
+            disk_free_mb: 100_000,
+        }
+    }
+
+    fn chosen(plan: &Plan, purpose: Use) -> Option<&'static str> {
+        plan.choices
+            .iter()
+            .find(|choice| choice.purpose == purpose)
+            .map(|choice| choice.model.id)
+    }
+
+    /// Resident models never exceed their budget, counting a shared model once.
+    fn resident_within_budget(plan: &Plan) {
+        let mut seen = Vec::new();
+        let (mut cpu, mut gpu) = (0, 0);
+        for choice in plan.choices.iter().filter(|choice| choice.resident) {
+            if seen.contains(&choice.model.id) {
+                continue;
+            }
+            seen.push(choice.model.id);
+            if choice.gpu {
+                gpu += choice.model.memory_mb;
+            } else {
+                cpu += choice.model.memory_mb;
+            }
+        }
+        assert!(cpu <= plan.budget.resident_cpu_mb, "{plan:?}");
+        assert!(gpu <= plan.budget.resident_gpu_mb, "{plan:?}");
+    }
+
+    #[test]
+    fn a_small_cpu_machine_keeps_only_a_light_embedding_resident() {
+        let plan = plan(&machine("linux", 8, None, false), Level::Light, ALL, &[]);
+        resident_within_budget(&plan);
+        assert_eq!(plan.backend, Backend::Cpu);
+        assert!(plan.choices.iter().all(|choice| !choice.gpu));
+        assert_eq!(chosen(&plan, Use::Embedding), Some("embeddinggemma-2"));
+        assert_eq!(chosen(&plan, Use::Vision), None);
+        assert_eq!(chosen(&plan, Use::Chat), None);
+        assert!(chosen(&plan, Use::Speech).is_some());
+        assert!(plan.notes.iter().any(|note| note.contains("クラウド")));
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("資源レベルを上げる"))
+        );
+    }
+
+    #[test]
+    fn the_light_level_holds_no_gpu_memory_while_idle() {
+        let plan = plan(
+            &machine("windows", 16, Some(8), true),
+            Level::Light,
+            ALL,
+            &[],
+        );
+        resident_within_budget(&plan);
+        assert_eq!(plan.backend, Backend::Cuda);
+        assert!(
+            plan.choices
+                .iter()
+                .filter(|choice| choice.resident)
+                .all(|choice| !choice.gpu)
+        );
+        assert_eq!(chosen(&plan, Use::Embedding), Some("embeddinggemma-2"));
+        assert_eq!(chosen(&plan, Use::Vision), Some("qwen3.5-0.8b"));
+        // The head loads on the GPU when asked and fits half of it.
+        let chat = plan
+            .choices
+            .iter()
+            .find(|choice| choice.purpose == Use::Chat)
+            .expect("a chat model");
+        assert!(chat.gpu && !chat.resident);
+        assert!(chat.model.memory_mb <= 4096);
+    }
+
+    #[test]
+    fn a_generous_level_on_a_large_card_runs_larger_models() {
+        let hardware = machine("windows", 32, Some(24), true);
+        let light = plan(&hardware, Level::Light, ALL, &[]);
+        let generous = plan(&hardware, Level::Generous, ALL, &[]);
+        resident_within_budget(&light);
+        resident_within_budget(&generous);
+        let size = |plan: &Plan, purpose| {
+            chosen(plan, purpose)
+                .and_then(spec)
+                .map_or(0, |spec| spec.memory_mb)
+        };
+        assert!(size(&generous, Use::Vision) > size(&light, Use::Vision));
+        assert!(size(&generous, Use::Chat) >= size(&light, Use::Chat));
+        assert!(
+            generous
+                .choices
+                .iter()
+                .any(|choice| choice.resident && choice.gpu)
+        );
+    }
+
+    #[test]
+    fn linux_nvidia_with_a_recent_driver_uses_cuda() {
+        let plan = plan(
+            &machine("linux", 16, Some(8), true),
+            Level::Light,
+            &[Use::Vision],
+            &[],
+        );
+        assert_eq!(plan.backend, Backend::Cuda);
+        let mut old = machine("linux", 16, Some(8), true);
+        old.cuda = Some((12, 4));
+        assert_eq!(backend(&old), Backend::Vulkan);
+    }
+
+    #[test]
+    fn apple_silicon_runs_metal_on_one_memory_pool() {
+        let plan = plan(
+            &machine("macos", 16, Some(10), false),
+            Level::Standard,
+            ALL,
+            &[],
+        );
+        resident_within_budget(&plan);
+        assert_eq!(plan.backend, Backend::Metal);
+        let total: u64 = plan
+            .choices
+            .iter()
+            .filter(|choice| !choice.resident)
+            .map(|choice| choice.model.memory_mb)
+            .sum();
+        assert!(total <= plan.budget.on_demand_cpu_mb);
+    }
+
+    #[test]
+    fn a_shared_model_is_downloaded_once_and_a_forced_one_is_kept_with_a_note() {
+        let shared = spec("gemma-4-e2b").expect("catalog");
+        let plan = plan(
+            &machine("windows", 16, Some(6), true),
+            Level::Light,
+            &[Use::Vision, Use::Chat],
+            &[(Use::Vision, shared)],
+        );
+        let ids: Vec<_> = plan.choices.iter().map(|choice| choice.model.id).collect();
+        if ids[0] == ids[1] {
+            assert_eq!(plan.download_mb, shared.download_mb());
+        }
+        let huge = spec("qwen3.6-35b-a3b").expect("catalog");
+        let forced = super::plan(
+            &machine("linux", 8, None, false),
+            Level::Light,
+            &[Use::Chat],
+            &[(Use::Chat, huge)],
+        );
+        assert_eq!(chosen(&forced, Use::Chat), Some("qwen3.6-35b-a3b"));
+        assert!(forced.notes.iter().any(|note| note.contains("入れ替え")));
+    }
+}

@@ -245,6 +245,18 @@ impl Actor {
             self.db.clone(),
             self.host.shutdown.clone(),
         ));
+        let local = self.models.local.clone();
+        let stop = self.host.shutdown.clone();
+        self.jobs.spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = timer.tick() => local.reap().await,
+                }
+            }
+            local.stop_all().await;
+        });
         if !cfg!(test) {
             let models = self.models.clone();
             let stop = self.host.shutdown.clone();

@@ -9,6 +9,7 @@
 mod actions;
 mod avatar_models;
 mod connection;
+mod local_runtime;
 mod observation;
 mod operations;
 mod requests;
@@ -171,6 +172,21 @@ pub(crate) enum Action {
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
+    /// Reads or drives the host's local inference runtime.
+    Local(LocalAction),
+}
+
+/// What the desktop asks of the host's local inference runtime.
+#[derive(Clone)]
+pub(crate) enum LocalAction {
+    Refresh,
+    Setup(w::LocalSetupRequest),
+    CheckUpdates,
+    Update,
+    Remove(String),
+    Cancel,
+    /// Changes how much of the machine the local models may use.
+    SetLevel(String),
 }
 
 pub(crate) enum Update {
@@ -218,6 +234,8 @@ pub(crate) enum Update {
     },
     SetupFinished,
     SetupFailed(String),
+    /// The host's local runtime: hardware, installs and the running job.
+    LocalRuntime(Box<w::LocalRuntime>),
 }
 
 struct ConnectionState {
@@ -286,20 +304,27 @@ impl Network {
             if self.stop.is_cancelled() {
                 break;
             }
-            if let Ok((clients, local_host)) = Clients::connect(
+            match Clients::connect(
                 &self.discovery,
                 &self.remote_config,
                 self.connection_override,
             ) {
-                connection.send_replace(Some(clients.clone()));
-                let result = Box::pin(self.connected(clients, local_host, &mut state)).await;
-                connection.send_replace(None);
-                state.activation.send_replace(Vec::new());
-                state.avatars.iter().for_each(AvatarModels::disconnect);
-                if result.is_ok() {
-                    break;
+                Ok((clients, local_host)) => {
+                    connection.send_replace(Some(clients.clone()));
+                    let result = Box::pin(self.connected(clients, local_host, &mut state)).await;
+                    connection.send_replace(None);
+                    state.activation.send_replace(Vec::new());
+                    state.avatars.iter().for_each(AvatarModels::disconnect);
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "host session ended; reconnecting");
+                    } else {
+                        break;
+                    }
+                    retry = Duration::from_millis(500);
                 }
-                retry = Duration::from_millis(500);
+                // The errors name the endpoint and the transport, never the
+                // bearer token, which only travels in a request header.
+                Err(error) => tracing::debug!(%error, "host connection not ready"),
             }
             if let Some(executable) = self.local_host.as_deref()
                 && (self.connection_override || !self.remote_config.is_file())
