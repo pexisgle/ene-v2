@@ -1070,3 +1070,251 @@ async fn voice_turn_end_to_end_latency_benchmark() -> Result<()> {
     fixture.abort();
     Ok(())
 }
+
+/// The messages the fixture companion's journal holds, as `(role, text)`.
+async fn journal_rows(host: &Host) -> Result<Vec<(String, String)>> {
+    host.call(|actor| {
+        let db = actor.db.clone();
+        Box::pin(async move {
+            Ok(sqlx::query_as(
+                "SELECT role, text FROM conversation_messages WHERE companion_id='ene'",
+            )
+            .fetch_all(&db)
+            .await?)
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn batch_only_voice_transcribes_once_at_commit() -> Result<()> {
+    let (router, script) = scripted_transcriptions(&["明日の夕飯、何が食べたいかある？"]);
+    let (fixture, base) = serve(router).await?;
+    let floor = latency(base, &[Role::Transcription]).await?;
+    let stream = floor.voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    // Six seconds of speech in chunks an interim pass would transcribe at
+    // once, each telling the host to save the recognizer for the commit.
+    for _ in 0..3 {
+        send.send(w::AudioInput {
+            batch_only: true,
+            turn_detect_ms: 14,
+            ..mic(floor.generation, vec![0; 64_000])
+        })
+        .await?;
+    }
+    assert_eq!(
+        script.requests.load(Counting::Relaxed),
+        0,
+        "a batch-only stream transcribes nothing while the speaker talks"
+    );
+    send.send(w::AudioInput {
+        commit: true,
+        batch_only: true,
+        turn_detect_ms: 14,
+        ..mic(floor.generation, Vec::new())
+    })
+    .await?;
+    send.close_send();
+    let final_transcript = transcribed!(&mut receive, true);
+    assert_eq!(final_transcript.text, "明日の夕飯、何が食べたいかある？");
+    assert!(final_transcript.is_final);
+    assert_eq!(
+        script.requests.load(Counting::Relaxed),
+        1,
+        "the commit is the batch-only stream's one and only transcription"
+    );
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_non_actionable_transcript_never_starts_a_dialogue_turn() -> Result<()> {
+    let (router, script) = scripted_transcriptions(&["[雑音]", "…"]);
+    let chat = Arc::new(AtomicUsize::new(0));
+    let router = router.route(
+        "/v1/chat/completions",
+        axum::routing::post({
+            let chat = Arc::clone(&chat);
+            move || {
+                let chat = Arc::clone(&chat);
+                async move {
+                    chat.fetch_add(1, Counting::Relaxed);
+                    (
+                        [("content-type", "text/event-stream")],
+                        chat_sse("フィクスチャ", Duration::ZERO),
+                    )
+                }
+            }
+        }),
+    );
+    let (fixture, base) = serve(router).await?;
+    let floor = latency(base, &[Role::Dialogue, Role::Transcription]).await?;
+    for noise in ["[雑音]", "…"] {
+        let stream = floor.voice.input().await?;
+        let (mut send, mut receive) = stream.into_split();
+        send.send(mic(floor.generation, vec![0; 8_000])).await?;
+        send.send(w::AudioInput {
+            commit: true,
+            ..mic(floor.generation, Vec::new())
+        })
+        .await?;
+        send.close_send();
+        let final_transcript = transcribed!(&mut receive, true);
+        assert_eq!(final_transcript.text, noise);
+        assert_eq!(
+            final_transcript.id, "",
+            "a noise tag answers the client without a dialogue turn"
+        );
+    }
+    assert_eq!(script.requests.load(Counting::Relaxed), 2);
+    assert_eq!(
+        chat.load(Counting::Relaxed),
+        0,
+        "no LLM call answers a non-actionable transcript"
+    );
+    let journal = journal_rows(&floor.host).await?;
+    assert!(
+        journal.is_empty(),
+        "no message may enter the journal: {journal:?}"
+    );
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// The fixture a silent backchannel talks to: it hears `うん`, answers
+/// `<silent/>`, records the prompt it was asked, and counts the dialogue and
+/// speech requests the turn must not make.
+fn silent_backchannel_router() -> (
+    axum::Router,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<parking_lot::Mutex<serde_json::Value>>,
+) {
+    let chat = Arc::new(AtomicUsize::new(0));
+    let speech = Arc::new(AtomicUsize::new(0));
+    let captured = Arc::new(parking_lot::Mutex::new(serde_json::Value::Null));
+    let router = axum::Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({"text": "うん"})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let (chat, captured) = (Arc::clone(&chat), Arc::clone(&captured));
+                move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let (chat, captured) = (Arc::clone(&chat), Arc::clone(&captured));
+                    async move {
+                        chat.fetch_add(1, Counting::Relaxed);
+                        *captured.lock() = request;
+                        (
+                            [("content-type", "text/event-stream")],
+                            chat_sse("<silent/>", Duration::ZERO),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/audio/speech",
+            axum::routing::post({
+                let speech = Arc::clone(&speech);
+                move || {
+                    let speech = Arc::clone(&speech);
+                    async move {
+                        speech.fetch_add(1, Counting::Relaxed);
+                        (
+                            [("content-type", "application/octet-stream")],
+                            vec![1_u8, 0, 2, 0],
+                        )
+                    }
+                }
+            }),
+        );
+    (router, chat, speech, captured)
+}
+
+/// One spoken turn against a fixture that hears `うん` and answers
+/// `<silent/>`: the single-companion voice path must show and speak nothing.
+#[tokio::test]
+async fn a_single_companion_silent_backchannel_streams_no_text_and_speaks_nothing() -> Result<()> {
+    let (router, chat, speech, captured) = silent_backchannel_router();
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(
+        base,
+        &[Role::Dialogue, Role::Transcription, Role::Synthesis],
+    )
+    .await?;
+    let mut events = floor
+        .host
+        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+        .await?;
+    let stream = floor.voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    send.send(mic(floor.generation, vec![0; 8_000])).await?;
+    send.send(w::AudioInput {
+        commit: true,
+        ..mic(floor.generation, Vec::new())
+    })
+    .await?;
+    send.close_send();
+    let final_transcript = transcribed!(&mut receive, true);
+    assert_eq!(final_transcript.text, "うん");
+    // The turn ends without one visible delta and without one failed state.
+    let mut deltas = Vec::new();
+    let outcome = tokio::time::timeout(ANSWER_TIMEOUT, async {
+        loop {
+            let event = events.recv().await?;
+            match event.payload {
+                Some(Payload::Delta(part)) => deltas.push(part.text),
+                // The turn announces that it is running before it streams;
+                // only the verdict that follows ends the wait.
+                Some(Payload::Turn(turn)) if turn.outcome != w::Outcome::Running => {
+                    break Ok::<_, anyhow::Error>(turn);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    assert_eq!(outcome.companion_id, "ene");
+    assert_eq!(outcome.outcome, w::Outcome::Completed);
+    assert!(
+        deltas.iter().all(String::is_empty),
+        "a silent backchannel must not show any text: {deltas:?}"
+    );
+    assert_eq!(chat.load(Counting::Relaxed), 1, "the model answered once");
+    assert_eq!(
+        speech.load(Counting::Relaxed),
+        0,
+        "a silent backchannel synthesizes nothing"
+    );
+    assert!(
+        floor.audio.try_recv().is_err(),
+        "no audio packet may reach the device"
+    );
+    let prompt = captured.lock().to_string();
+    assert!(
+        prompt.contains("これは音声入力による発話です"),
+        "the single-companion voice instruction must reach the prompt"
+    );
+    assert!(
+        !prompt.contains("他のコンパニオン"),
+        "one listener must not be told others are listening"
+    );
+    let journal = journal_rows(&floor.host).await?;
+    assert_eq!(
+        journal,
+        vec![("user".to_owned(), "うん".to_owned())],
+        "a silent backchannel appends no assistant message"
+    );
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}

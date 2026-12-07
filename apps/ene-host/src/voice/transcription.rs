@@ -38,11 +38,15 @@ pub(crate) async fn transcribe(
         return raw_stt(model, &pcm, &options, cancel).await;
     }
     if model.connection.adapter == crate::local::ADAPTER {
-        let engine = crate::local::catalog::spec(&model.selection.model).map(|spec| spec.engine);
-        return if engine == Some(crate::local::catalog::Engine::Llama) {
-            llama_stt(model, pcm, language, cancel).await
-        } else {
-            whisper_stt(model, pcm, language, cancel).await
+        let engine = crate::local::engine_for_model(&model.selection.model);
+        return match engine {
+            crate::local::catalog::Engine::Speech => {
+                speech_stt(model, pcm, language, options.keywords(), cancel).await
+            }
+            crate::local::catalog::Engine::Llama => llama_stt(model, pcm, language, cancel).await,
+            crate::local::catalog::Engine::Whisper => {
+                whisper_stt(model, pcm, language, cancel).await
+            }
         };
     }
     let mut request =
@@ -159,6 +163,47 @@ async fn whisper_stt(
     post_form(model, url, &fields, &wav, cancel).await
 }
 
+/// The host's own speech.cpp server: a multipart form on the OpenAI
+/// transcription route, answering `{"text": ...}`. No `model` field is sent:
+/// the server holds one model, and answers 404 when a name does not match the
+/// GGUF's internal id, while omitting the field is accepted.
+async fn speech_stt(
+    model: &Model,
+    pcm: Vec<u8>,
+    language: Option<String>,
+    keywords: &[String],
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let wav = encode_wav_16k(&pcm)?;
+    let fields = speech_fields(language.as_deref(), keywords);
+    let url = format!(
+        "{}/audio/transcriptions",
+        model.endpoint.trim_end_matches('/')
+    );
+    post_form(model, url, &fields, &wav, cancel).await
+}
+
+/// The form fields a speech.cpp transcription carries: its answer shape, an
+/// optional language and the hint words that fit on one line each.
+fn speech_fields<'a>(
+    language: Option<&'a str>,
+    keywords: &'a [String],
+) -> Vec<(&'static str, &'a str)> {
+    let mut fields: Vec<(&'static str, &'a str)> = vec![("response_format", "json")];
+    if let Some(language) = language.filter(|language| !language.is_empty()) {
+        fields.push(("language", language));
+    }
+    for keyword in keywords
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|keyword| !keyword.is_empty() && !keyword.contains('\n') && !keyword.contains('\r'))
+    {
+        fields.push(("keywords[]", keyword));
+    }
+    fields
+}
+
 /// Posts the WAV and `fields` as a multipart form and reads the `text` of a
 /// JSON answer.
 async fn post_form(
@@ -248,5 +293,38 @@ mod tests {
         assert_eq!(asr_text("<asr_text> hello </asr_text>"), "hello");
         assert_eq!(asr_text("plain text"), "plain text");
         assert_eq!(asr_text("language None<asr_text>"), "");
+    }
+
+    #[test]
+    fn speech_fields_carry_no_model_and_only_one_line_keywords() {
+        let keywords: Vec<String> = [
+            "ene",
+            "  坂本さん  ",
+            "",
+            "   ",
+            "two\nlines",
+            "carriage\rreturn",
+        ]
+        .iter()
+        .map(|keyword| (*keyword).to_owned())
+        .collect();
+        let fields = speech_fields(Some("ja"), &keywords);
+        assert_eq!(fields[0], ("response_format", "json"));
+        assert!(fields.contains(&("language", "ja")));
+        assert!(fields.contains(&("keywords[]", "ene")));
+        assert!(fields.contains(&("keywords[]", "坂本さん")));
+        // The empty and the line-broken hints are dropped, never sent.
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(name, _)| *name == "keywords[]")
+                .count(),
+            2
+        );
+        // speech.cpp rejects a model name that does not match the GGUF it
+        // holds, so none is sent.
+        assert!(!fields.iter().any(|(name, _)| *name == "model"));
+        // Without a language and hints the form carries its shape alone.
+        assert_eq!(speech_fields(None, &[]), vec![("response_format", "json")]);
     }
 }

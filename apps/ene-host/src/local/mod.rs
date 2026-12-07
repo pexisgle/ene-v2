@@ -1,12 +1,12 @@
 //! The local inference runtime the host manages itself.
 //!
-//! The host downloads prebuilt llama.cpp and whisper.cpp servers that suit the
-//! machine, verifies them against their published SHA-256, and runs one server
-//! per model as a contained child on a loopback port with a fresh API key. A
-//! connection with the `local` adapter reaches them through the ordinary
-//! OpenAI-compatible path. Downloads, installs and updates run as one
-//! cancellable job at a time; the actor applies their result only while the
-//! job is still the current one.
+//! The host downloads prebuilt llama.cpp, whisper.cpp and speech.cpp servers
+//! that suit the machine, verifies them against their published SHA-256, and
+//! runs one server per model as a contained child on a loopback port with a
+//! fresh API key. A connection with the `local` adapter reaches them through
+//! the ordinary OpenAI-compatible path. Downloads, installs and updates run as
+//! one cancellable job at a time; the actor applies their result only while
+//! the job is still the current one.
 pub(crate) mod budget;
 pub(crate) mod catalog;
 mod download;
@@ -44,6 +44,8 @@ pub(crate) const ADAPTER: &str = "local";
 
 /// Memory a CPU model leaves free for everything else when it starts.
 const START_RESERVE_MB: u64 = 1024;
+/// One mebibyte, as the launch estimates weigh a model.
+const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Installed {
@@ -163,9 +165,17 @@ impl Local {
     }
 
     /// Starts the server for `model` when it is not running and returns where
-    /// it listens.
+    /// it listens. `model` is a catalog id or an operator-supplied one.
     pub(crate) async fn ensure(&self, model: &str, cancel: &CancellationToken) -> Result<Endpoint> {
-        let spec = catalog::spec(model).ok_or_else(|| invalid("unknown local model"))?;
+        let launch = match catalog::spec(model) {
+            Some(spec) => self.catalog_launch(spec, model).await?,
+            None => self.custom_launch(model).await?,
+        };
+        self.0.servers.ensure(launch, cancel).await
+    }
+
+    /// The launch of an installed catalog model.
+    async fn catalog_launch(&self, spec: &'static Spec, model: &str) -> Result<supervisor::Launch> {
         let install = self
             .0
             .installed
@@ -187,34 +197,94 @@ impl Local {
         let budget = self.budget(&hardware);
         let gpu = self.on_gpu(spec, install.resident, &budget);
         if !gpu && !self.0.servers.running(spec.id).await {
-            self.check_room(spec, install.resident).await?;
+            self.check_room(spec.memory_mb, install.resident).await?;
         }
-        self.0
-            .servers
-            .ensure(
-                supervisor::Launch {
-                    spec,
-                    subcommand: subcommand(&program, spec.engine),
-                    program,
-                    files,
-                    gpu,
-                    resident: install.resident,
-                    // Each placement keeps its own ceiling: a CPU-placed
-                    // speech model never reclaims the memory of a GPU-placed
-                    // chat model, nor the other way round.
-                    cpu_budget_mb: budget.on_demand_cpu_mb,
-                    gpu_budget_mb: budget.on_demand_gpu_mb,
-                    cache_ram_mb: budget.cache_ram_mb,
-                    threads: if install.resident {
-                        budget::RESIDENT_THREADS.min(budget.threads)
-                    } else {
-                        budget.threads
-                    },
-                    gpu_margin_mb: budget.gpu_margin_mb,
-                },
-                cancel,
-            )
-            .await
+        Ok(supervisor::Launch {
+            id: spec.id.to_owned(),
+            engine: spec.engine,
+            memory_mb: spec.memory_mb,
+            spec: Some(spec),
+            model_arg: None,
+            speech_model_dir: self.speech_model_dir(spec.engine),
+            subcommand: subcommand(&program, spec.engine),
+            program,
+            files,
+            gpu,
+            resident: install.resident,
+            // Each placement keeps its own ceiling: a CPU-placed
+            // speech model never reclaims the memory of a GPU-placed
+            // chat model, nor the other way round.
+            cpu_budget_mb: budget.on_demand_cpu_mb,
+            gpu_budget_mb: budget.on_demand_gpu_mb,
+            cache_ram_mb: budget.cache_ram_mb,
+            threads: if install.resident {
+                budget::RESIDENT_THREADS.min(budget.threads)
+            } else {
+                budget.threads
+            },
+            gpu_margin_mb: budget.gpu_margin_mb,
+        })
+    }
+
+    /// The launch of a model the operator named directly: a speech.cpp model
+    /// spec or a weights file on disk. It is never resident, so it loads
+    /// when asked and unloads soon after.
+    async fn custom_launch(&self, model: &str) -> Result<supervisor::Launch> {
+        let custom = supervisor::resolve_custom_model(model)
+            .ok_or_else(|| invalid("unknown local model"))?;
+        // llama.cpp and whisper.cpp need their weights on disk; speech.cpp
+        // resolves its own catalog and Hugging Face ids, which name no file,
+        // and a local one must be the GGUF it loads.
+        let weights = match custom.engine {
+            Engine::Speech => match &custom.local_file {
+                None => None,
+                Some(file) if is_gguf(file) => Some(file.clone()),
+                Some(_) => bail!(ApiError(
+                    ErrorCode::FailedPrecondition,
+                    "the local model file does not exist",
+                )),
+            },
+            Engine::Llama | Engine::Whisper => match &custom.local_file {
+                Some(file) if file.is_file() => Some(file.clone()),
+                _ => bail!(ApiError(
+                    ErrorCode::FailedPrecondition,
+                    "the local model file does not exist",
+                )),
+            },
+        };
+        // A file on disk weighs its size plus its compute buffers; a model
+        // speech.cpp downloads itself is assumed to weigh about this much
+        // until the server reports otherwise.
+        let memory_mb = match &weights {
+            Some(file) => std::fs::metadata(file)?.len().div_ceil(MIB) + 512,
+            None => 1500,
+        };
+        let program = self.server_program(custom.engine)?;
+        let hardware = self.hardware().await;
+        let budget = self.budget(&hardware);
+        let gpu = self.engine_on_gpu(custom.engine, memory_mb, false, &budget);
+        if !gpu && !self.0.servers.running(model).await {
+            self.check_room(memory_mb, false).await?;
+        }
+        Ok(supervisor::Launch {
+            id: model.to_owned(),
+            engine: custom.engine,
+            memory_mb,
+            spec: None,
+            model_arg: (custom.engine == Engine::Speech && weights.is_none())
+                .then(|| custom.arg.clone()),
+            speech_model_dir: self.speech_model_dir(custom.engine),
+            subcommand: subcommand(&program, custom.engine),
+            program,
+            files: weights.into_iter().collect(),
+            gpu,
+            resident: false,
+            cpu_budget_mb: budget.on_demand_cpu_mb,
+            gpu_budget_mb: budget.on_demand_gpu_mb,
+            cache_ram_mb: budget.cache_ram_mb,
+            threads: budget.threads,
+            gpu_margin_mb: budget.gpu_margin_mb,
+        })
     }
 
     /// Starts `model`'s server in the background, so the turn that first needs
@@ -233,24 +303,48 @@ impl Local {
     /// Whether `spec` runs on the GPU under the current budget: only with a
     /// GPU build, and only when it fits the share its kind may hold.
     fn on_gpu(&self, spec: &Spec, resident: bool, budget: &Budget) -> bool {
+        self.engine_on_gpu(spec.engine, spec.memory_mb, resident, budget)
+    }
+
+    /// Whether a model of `engine` runs on the GPU under the current budget:
+    /// only with a GPU build, and only when it fits the share its kind may
+    /// hold.
+    fn engine_on_gpu(
+        &self,
+        engine: Engine,
+        memory_mb: u64,
+        resident: bool,
+        budget: &Budget,
+    ) -> bool {
         let backend = self
             .0
             .installed
             .lock()
             .engines
-            .get(&spec.engine)
+            .get(&engine)
             .map_or(Backend::Cpu, |install| install.backend);
         let share = if resident {
             budget.resident_gpu_mb
         } else {
             budget.on_demand_gpu_mb
         };
-        backend != Backend::Cpu && spec.memory_mb <= share
+        backend != Backend::Cpu && memory_mb <= share
+    }
+
+    /// Where speech.cpp keeps the models it downloads itself, created on
+    /// demand; the server reads the folder from its environment.
+    fn speech_model_dir(&self, engine: Engine) -> Option<PathBuf> {
+        if engine != Engine::Speech {
+            return None;
+        }
+        let dir = self.root().join("models/speech");
+        drop(std::fs::create_dir_all(&dir));
+        Some(dir)
     }
 
     /// Refuses to start a CPU model the free memory cannot hold, counting what
     /// stopping idle on-demand models would free.
-    async fn check_room(&self, spec: &Spec, resident: bool) -> Result<()> {
+    async fn check_room(&self, memory_mb: u64, resident: bool) -> Result<()> {
         let Some(available) = hardware::available_memory_mb() else {
             return Ok(());
         };
@@ -259,7 +353,7 @@ impl Local {
         } else {
             self.0.servers.on_demand_mb().await
         };
-        if available + reclaimable < spec.memory_mb + START_RESERVE_MB {
+        if available + reclaimable < memory_mb + START_RESERVE_MB {
             bail!(ApiError(
                 ErrorCode::ResourceExhausted,
                 "not enough free memory to start the local model now"
@@ -454,7 +548,7 @@ impl Local {
         running
             .into_iter()
             .map(|server| w::LocalServer {
-                model_id: server.model.into(),
+                model_id: server.model,
                 memory_mb: server
                     .pid
                     .and_then(|pid| memory.iter().find(|(id, _)| *id == pid))
@@ -686,7 +780,7 @@ impl Local {
                 if !prebuilt(engine, &target) {
                     bail!(ApiError(
                         ErrorCode::FailedPrecondition,
-                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER or ENE_HOST_WHISPER_SERVER"
+                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER, ENE_HOST_WHISPER_SERVER or ENE_HOST_SPEECH_SERVER"
                     ));
                 }
                 match self
@@ -795,7 +889,10 @@ impl Local {
             .to_string_lossy()
             .replace('\\', "/");
         // Running servers belong to the old build.
-        self.0.servers.stop(|spec| spec.engine == engine).await;
+        self.0
+            .servers
+            .stop(|running| running.engine == engine)
+            .await;
         let stale = {
             let mut installed = self.0.installed.lock();
             let previous = installed.engines.remove(&engine);
@@ -860,7 +957,10 @@ impl Local {
             base += artifact.size;
             files.push(relative);
         }
-        self.0.servers.stop(|running| running.id == spec.id).await;
+        self.0
+            .servers
+            .stop(|running| running.model == spec.id)
+            .await;
         self.0
             .installed
             .lock()
@@ -946,7 +1046,7 @@ impl Local {
                 "wait for the running local runtime job"
             ));
         }
-        self.0.servers.stop(|spec| spec.id == id).await;
+        self.0.servers.stop(|running| running.model == id).await;
         if self.0.installed.lock().models.remove(id).is_none() {
             return Err(missing("local model not installed"));
         }
@@ -986,7 +1086,7 @@ async fn prepare_server(staging: &Path, engine: Engine, backend: Backend) -> Res
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))?;
     }
-    if engine == Engine::Llama {
+    if matches!(engine, Engine::Llama | Engine::Speech) {
         probe_server(&server, engine, "--version")
             .await
             .ok_or(ApiError(
@@ -1099,8 +1199,29 @@ fn prebuilt(engine: Engine, target: &source::Target) -> bool {
         "whisper-bin-win-cuda-12.4.0-x64.zip",
         "whisper-bin-ubuntu-x64.tar.gz",
         "whisper-bin-ubuntu-arm64.tar.gz",
+        "speech-0.12.0-windows-x64-vulkan.zip",
+        "speech-0.12.0-linux-x64-vulkan.zip",
+        "speech-0.12.0-linux-x64-cpu.zip",
+        "speech-0.12.0-macos-arm64-metal.zip",
     ];
     source::select(engine, target, &names).is_some()
+}
+
+/// Whether `path` is an existing GGUF file.
+fn is_gguf(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+/// The engine that serves `model`: its catalog entry's, or the one an
+/// operator-supplied name resolves to, defaulting to whisper.cpp.
+pub(crate) fn engine_for_model(model: &str) -> Engine {
+    catalog::spec(model).map_or_else(
+        || supervisor::resolve_custom_model(model).map_or(Engine::Whisper, |custom| custom.engine),
+        |spec| spec.engine,
+    )
 }
 
 /// The subcommand a combined executable needs to serve.
@@ -1114,7 +1235,11 @@ fn subcommand(program: &Path, engine: Engine) -> Option<&'static str> {
 
 /// Runs the server with one informational flag.
 async fn probe_server(program: &Path, engine: Engine, flag: &str) -> Option<String> {
-    match subcommand(program, engine) {
+    // speech.cpp answers its version without the serve subcommand.
+    let subcommand = (engine != Engine::Speech)
+        .then(|| subcommand(program, engine))
+        .flatten();
+    match subcommand {
         Some(subcommand) => hardware::probe(program, &[subcommand, flag]).await,
         None => hardware::probe(program, &[flag]).await,
     }
@@ -1303,6 +1428,10 @@ mod tests {
             (Engine::Whisper, "windows", "x86_64", Backend::Cuda),
             (Engine::Whisper, "windows", "x86_64", Backend::Cpu),
             (Engine::Whisper, "linux", "x86_64", Backend::Cpu),
+            (Engine::Speech, "windows", "x86_64", Backend::Vulkan),
+            (Engine::Speech, "linux", "x86_64", Backend::Vulkan),
+            (Engine::Speech, "linux", "x86_64", Backend::Cpu),
+            (Engine::Speech, "macos", "aarch64", Backend::Metal),
         ] {
             assert!(
                 prebuilt(engine, &target(os, arch, backend)),
@@ -1313,6 +1442,10 @@ mod tests {
             Engine::Whisper,
             &target("macos", "aarch64", Backend::Cpu)
         ));
+        assert!(!prebuilt(
+            Engine::Speech,
+            &target("macos", "x86_64", Backend::Cpu)
+        ));
         let linux = Hardware {
             os: "linux".into(),
             ..Hardware::default()
@@ -1321,6 +1454,27 @@ mod tests {
             engine_backend(Engine::Whisper, &linux, Backend::Cuda),
             Backend::Cpu
         );
+    }
+
+    #[test]
+    fn every_model_names_the_engine_that_serves_it() {
+        let catalog_speech = catalog::spec("parakeet-tdt-ctc-0.6b-ja-dialogue")
+            .expect("catalog")
+            .engine;
+        assert_eq!(catalog_speech, Engine::Speech);
+        assert_eq!(
+            engine_for_model("parakeet-tdt-ctc-0.6b-ja-dialogue"),
+            Engine::Speech
+        );
+        assert_eq!(engine_for_model("qwen3-asr-0.6b"), Engine::Llama);
+        assert_eq!(engine_for_model("whisper-small"), Engine::Whisper);
+        assert_eq!(engine_for_model("speech:reazonspeech-v2"), Engine::Speech);
+        assert_eq!(engine_for_model("llama:/m/w.gguf"), Engine::Llama);
+        assert_eq!(engine_for_model("whisper:/m/s.bin"), Engine::Whisper);
+        assert_eq!(engine_for_model("/m/w.gguf"), Engine::Llama);
+        assert_eq!(engine_for_model("/m/s.bin"), Engine::Whisper);
+        // An unknown name defaults to the engine every platform runs.
+        assert_eq!(engine_for_model("no-such-model"), Engine::Whisper);
     }
 
     #[test]
@@ -1345,5 +1499,13 @@ mod tests {
             None
         );
         assert_eq!(subcommand(Path::new("/r/llama"), Engine::Whisper), None);
+        assert_eq!(
+            subcommand(Path::new("/r/speech"), Engine::Speech),
+            Some("serve")
+        );
+        assert_eq!(
+            subcommand(Path::new("/r/speech-server"), Engine::Speech),
+            None
+        );
     }
 }

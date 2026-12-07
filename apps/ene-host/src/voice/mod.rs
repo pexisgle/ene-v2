@@ -580,7 +580,9 @@ pub(crate) async fn submit_voice_transcript(
         generation,
         diagnostic,
     } = target;
-    if text.trim().is_empty() || diagnostic {
+    // A transcript with nothing actionable - bare punctuation or a noise tag
+    // like "[雑音]" - answers the client without ever starting a turn.
+    if !ene_core::turn_detect::is_actionable_transcript(&text) || diagnostic {
         host.call(move |actor| {
             Box::pin(async move {
                 crate::device::active(actor, &device, generation)?;

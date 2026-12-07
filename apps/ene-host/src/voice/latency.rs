@@ -19,6 +19,12 @@ pub(crate) struct TurnTrace {
     llm_first_token: Option<(Instant, bool)>,
     first_clause_queued: Option<(Instant, usize)>,
     tts_first_audio: Option<(Instant, bool, &'static str)>,
+    /// The client asked for one batch transcription at the commit, so no
+    /// interim pass and no speculation ran while the speaker talked.
+    batch_only: bool,
+    /// What the client's turn detector took to decide the speaker was done,
+    /// when it reported one.
+    turn_detect_ms: Option<u32>,
 }
 
 impl Default for TurnTrace {
@@ -43,7 +49,21 @@ impl TurnTrace {
             llm_first_token: None,
             first_clause_queued: None,
             tts_first_audio: None,
+            batch_only: false,
+            turn_detect_ms: None,
         }
+    }
+
+    /// The client asked for one batch transcription at the commit, so the
+    /// recognizer is saved for the turn's single final pass.
+    pub(crate) fn set_batch_only(&mut self, batch_only: bool) {
+        self.batch_only = batch_only;
+    }
+
+    /// Records what the client's turn detector took to decide the speaker was
+    /// done. A detector that reports no time leaves the milestone empty.
+    pub(crate) fn set_turn_detect_ms(&mut self, ms: u32) {
+        self.turn_detect_ms = (ms > 0).then_some(ms);
     }
 
     /// Capture began: the first sample of the turn is on its way.
@@ -113,6 +133,8 @@ impl TurnTrace {
             tts_first_audio_ms = self.since(self.tts_first_audio.map(|(at, ..)| at)),
             tts_cache_hit = self.tts_first_audio.map(|(_, hit, _)| hit),
             tts_adapter = self.tts_first_audio.map(|(_, _, adapter)| adapter),
+            batch_only = self.batch_only,
+            turn_detect_ms = self.turn_detect_ms,
             total_ms = millis(self.started.elapsed()),
         );
     }
@@ -140,6 +162,8 @@ mod tests {
             llm_first_token: Some((start + Duration::from_millis(700), false)),
             first_clause_queued: Some((start + Duration::from_millis(820), 12)),
             tts_first_audio: Some((start + Duration::from_millis(910), false, "voicevox")),
+            batch_only: false,
+            turn_detect_ms: Some(14),
         };
         assert_eq!(trace.since(trace.stream_started), Some(20));
         assert_eq!(trace.since(trace.commit_received), Some(400));
@@ -153,6 +177,8 @@ mod tests {
             trace.tts_first_audio.map(|(_, _, adapter)| adapter),
             Some("voicevox")
         );
+        assert!(!trace.batch_only);
+        assert_eq!(trace.turn_detect_ms, Some(14));
     }
 
     #[test]
@@ -169,6 +195,8 @@ mod tests {
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),
         ];
         assert!(milestones.iter().all(Option::is_none));
+        assert!(!trace.batch_only, "an ordinary turn is not batch-only");
+        assert_eq!(trace.turn_detect_ms, None);
         // An untouched turn still reports, with nothing but its own duration.
         trace.emit();
     }
@@ -200,6 +228,24 @@ mod tests {
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),
         ];
         assert!(milestones.iter().all(Option::is_some), "{milestones:?}");
+        trace.emit();
+    }
+
+    #[test]
+    fn a_batch_only_turn_records_the_detector_that_ended_it() {
+        let mut trace = TurnTrace::new();
+        assert!(!trace.batch_only);
+        assert_eq!(trace.turn_detect_ms, None);
+        trace.set_turn_detect_ms(0);
+        assert_eq!(
+            trace.turn_detect_ms, None,
+            "a detector that reports no time is no milestone"
+        );
+        trace.set_batch_only(true);
+        trace.set_turn_detect_ms(14);
+        assert!(trace.batch_only);
+        assert_eq!(trace.turn_detect_ms, Some(14));
+        // A batch-only turn still reports, with its flag and detector time.
         trace.emit();
     }
 }

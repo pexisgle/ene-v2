@@ -264,6 +264,31 @@ pub(crate) fn select(engine: Engine, target: &Target, names: &[&str]) -> Option<
             }
             _ => None,
         },
+        // speech.cpp names its one archive per platform; Windows has no CPU
+        // build, so the CPU placement runs the Vulkan build there.
+        Engine::Speech => match (os, target.backend, arch) {
+            ("windows", Backend::Vulkan, "x64") => one(&|name| {
+                name.starts_with("speech-") && name.ends_with("-windows-x64-vulkan.zip")
+            }),
+            ("windows", Backend::Cpu, "x64") => {
+                one(&|name| name.starts_with("speech-") && name.ends_with("-windows-x64-cpu.zip"))
+                    .or_else(|| {
+                        one(&|name| {
+                            name.starts_with("speech-") && name.ends_with("-windows-x64-vulkan.zip")
+                        })
+                    })
+            }
+            ("linux", Backend::Vulkan, "x64") => {
+                one(&|name| name.starts_with("speech-") && name.ends_with("-linux-x64-vulkan.zip"))
+            }
+            ("linux", Backend::Cpu, "x64") => {
+                one(&|name| name.starts_with("speech-") && name.ends_with("-linux-x64-cpu.zip"))
+            }
+            ("macos", Backend::Metal | Backend::Cpu, "arm64") => {
+                one(&|name| name.starts_with("speech-") && name.ends_with("-macos-arm64-metal.zip"))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -384,6 +409,23 @@ mod tests {
         "whisper-bin-x64.zip",
         "whisper-blas-bin-Win32.zip",
         "whisper-blas-bin-x64.zip",
+    ];
+
+    /// The binary assets of speech.cpp v0.12.0.
+    const SPEECH: &[&str] = &[
+        "speech-0.12.0-linux-x64-cpu.zip",
+        "speech-0.12.0-linux-x64-vulkan.zip",
+        "speech-0.12.0-macos-arm64-metal.zip",
+        "speech-0.12.0-windows-x64-vulkan.zip",
+    ];
+
+    /// The binary assets of speech.cpp v0.12.0 plus a CPU build for Windows.
+    const SPEECH_WITH_WINDOWS_CPU: &[&str] = &[
+        "speech-0.12.0-linux-x64-cpu.zip",
+        "speech-0.12.0-linux-x64-vulkan.zip",
+        "speech-0.12.0-macos-arm64-metal.zip",
+        "speech-0.12.0-windows-x64-cpu.zip",
+        "speech-0.12.0-windows-x64-vulkan.zip",
     ];
 
     fn target(os: &str, arch: &str, backend: Backend, cuda: Option<(u32, u32)>) -> Target {
@@ -550,5 +592,63 @@ mod tests {
         assert_eq!(nightly_tag(b"  "), None);
         assert_eq!(nightly_tag(b"../../etc"), None);
         assert_eq!(nightly_tag(b"b1 b2"), None);
+    }
+
+    #[test]
+    fn each_platform_finds_its_speech_build() {
+        let pick = |assets, os, arch, backend| {
+            names(select(
+                Engine::Speech,
+                &target(os, arch, backend, None),
+                assets,
+            ))
+        };
+        assert_eq!(
+            pick(SPEECH, "windows", "x86_64", Backend::Vulkan),
+            ["speech-0.12.0-windows-x64-vulkan.zip"]
+        );
+        // Windows has no CPU build of its own: the CPU placement runs the
+        // Vulkan build, but prefers a CPU build when the release has one.
+        assert_eq!(
+            pick(SPEECH, "windows", "x86_64", Backend::Cpu),
+            ["speech-0.12.0-windows-x64-vulkan.zip"]
+        );
+        assert_eq!(
+            pick(SPEECH_WITH_WINDOWS_CPU, "windows", "x86_64", Backend::Cpu),
+            ["speech-0.12.0-windows-x64-cpu.zip"]
+        );
+        assert_eq!(
+            pick(SPEECH, "linux", "x86_64", Backend::Vulkan),
+            ["speech-0.12.0-linux-x64-vulkan.zip"]
+        );
+        assert_eq!(
+            pick(SPEECH, "linux", "x86_64", Backend::Cpu),
+            ["speech-0.12.0-linux-x64-cpu.zip"]
+        );
+        assert_eq!(
+            pick(SPEECH, "macos", "aarch64", Backend::Metal),
+            ["speech-0.12.0-macos-arm64-metal.zip"]
+        );
+        assert_eq!(
+            pick(SPEECH, "macos", "aarch64", Backend::Cpu),
+            ["speech-0.12.0-macos-arm64-metal.zip"]
+        );
+        // No build exists for another GPU backend or another architecture.
+        assert_eq!(
+            pick(SPEECH, "windows", "x86_64", Backend::Cuda),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            pick(SPEECH, "linux", "x86_64", Backend::Metal),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            pick(SPEECH, "macos", "x86_64", Backend::Cpu),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            pick(SPEECH, "linux", "aarch64", Backend::Cpu),
+            Vec::<String>::new()
+        );
     }
 }

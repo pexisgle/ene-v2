@@ -4,9 +4,14 @@ use std::sync::Arc;
 
 use super::*;
 
-/// What a grouped utterance tells a companion about who is listening.
+/// What a spoken utterance tells a companion about who else is listening.
 const GROUP_INSTRUCTION: &str = "
-音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければツールを使わず <silent/> とだけ答えてください。";
+音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければ、また「うん」「はい」のような短い相づちや独り言だけで返答を求めていない場合も、ツールを使わず <silent/> とだけ答えてください。";
+
+/// What a spoken utterance tells the one companion who hears it: there is no
+/// group to stay quiet for, so only a backchannel that asks for no answer is.
+const VOICE_BACKCHANNEL_INSTRUCTION: &str = "
+これは音声入力による発話です。「うん」「はい」「なるほど」「ふーん」のような短い相づちや独り言だけで返答を求めていない場合は、ツールを使わず <silent/> とだけ答えるか、一言だけ短く返してください。";
 
 /// What one dialogue turn is started with.
 ///
@@ -17,6 +22,9 @@ pub(super) struct TurnStart {
     pub(super) turn: String,
     pub(super) input: String,
     pub(super) trigger: Trigger,
+    /// A spoken utterance that one companion alone hears, which is told how
+    /// to answer a backchannel instead of how to stay quiet for a group.
+    pub(super) single_voice: bool,
     pub(super) trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
     pub(super) speculative: Option<SpeculativeTurn>,
 }
@@ -30,6 +38,7 @@ pub(super) async fn start_dialogue(
         turn,
         input,
         trigger,
+        single_voice,
         trace,
         speculative,
     } = start;
@@ -66,7 +75,13 @@ pub(super) async fn start_dialogue(
     )
     .await?;
     if trigger == Trigger::Group {
-        context.system.push_str(GROUP_INSTRUCTION);
+        // A spoken turn one companion hears alone is told how to answer a
+        // backchannel; a group is told how to stay quiet for the others.
+        context.system.push_str(if single_voice {
+            VOICE_BACKCHANNEL_INSTRUCTION
+        } else {
+            GROUP_INSTRUCTION
+        });
     }
     let embedding = actor
         .selection(&companion, model_selection::Role::Embedding)
@@ -141,7 +156,10 @@ pub(super) async fn speculative_plan(
         Vec::new(),
     )
     .await?;
-    context.system.push_str(GROUP_INSTRUCTION);
+    // A draft is only ever made for the one companion that hears the spoken
+    // turn, so it answers with the same single-companion instruction the
+    // committed turn will.
+    context.system.push_str(VOICE_BACKCHANNEL_INSTRUCTION);
     let embedding = actor
         .selection(companion, model_selection::Role::Embedding)
         .await

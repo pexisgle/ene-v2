@@ -148,6 +148,9 @@ impl Actor {
             ..Default::default()
         };
         self.conversations.groups.insert(group.clone(), None);
+        // One companion hears this spoken turn alone, so it is told how to
+        // answer a backchannel rather than how to stay quiet for a group.
+        let single_voice = companions.len() == 1;
         if Self::validate_input(&text).is_ok() {
             for companion in companions {
                 let message = Message {
@@ -166,6 +169,7 @@ impl Actor {
                         turn: group.clone(),
                         input: text.clone(),
                         trigger: Trigger::Group,
+                        single_voice,
                         trace: trace.clone(),
                         speculative: speculative.take(),
                     },

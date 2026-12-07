@@ -698,3 +698,43 @@ async fn speculate_recall(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A voice turn that opens with [`SILENT_PREFIX`] shows the client none of
+    /// it, however the model streams the sequence.
+    #[test]
+    fn a_silent_prefix_on_a_voice_turn_is_never_shown() {
+        let mut silent = String::new();
+        for piece in ["<sile", "nt", "/>"] {
+            assert_eq!(
+                visible_delta(Trigger::Group, false, &mut silent, (*piece).into()),
+                None,
+                "the silent prefix must stay invisible"
+            );
+        }
+        assert_eq!(silent.trim(), SILENT_PREFIX);
+        // The next reply through the same listener is not held back: the
+        // buffer only hides what could still become a silent prefix.
+        let after = visible_delta(Trigger::Group, false, &mut silent, "はい".into());
+        assert_eq!(after.as_deref(), Some("はい"));
+    }
+
+    /// A reply that opens differently is shown from its first delta on, and a
+    /// turn that is not spoken never holds anything back.
+    #[test]
+    fn an_ordinary_reply_is_shown_as_it_streams() {
+        let mut spoken = String::new();
+        let first = visible_delta(Trigger::Group, false, &mut spoken, "こんにちは".into());
+        assert_eq!(first.as_deref(), Some("こんにちは"));
+        let second = visible_delta(Trigger::Group, false, &mut spoken, "、えーと".into());
+        assert_eq!(second.as_deref(), Some("、えーと"));
+        let mut typed = String::new();
+        assert_eq!(
+            visible_delta(Trigger::User, false, &mut typed, "<silent".into()),
+            Some("<silent".into())
+        );
+    }
+}

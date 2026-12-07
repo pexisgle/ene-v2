@@ -6,7 +6,7 @@
 
 ```
 ene-host
-  local/catalog     導入できるサーバー（llama.cpp / whisper.cpp）とモデルの一覧
+  local/catalog     導入できるサーバー（llama.cpp / whisper.cpp / speech.cpp）とモデルの一覧
   local/hardware    メモリ・ディスク・GPU（NVIDIA・AMD・Intel・Apple Silicon）の検出と使用量の計測
   local/budget      資源レベルごとに、モデルが使ってよいメモリと保持時間
   local/recommend   ハードウェア・資源レベル・用途から、ビルドと用途別モデルを選ぶ純粋関数
@@ -15,9 +15,10 @@ ene-host
   local/supervisor  モデルごとのサーバー子プロセスの起動・停止・入れ替え
 ```
 
-- llama.cpp の `llama-server` が対話・画像入力・埋め込みと Qwen3-ASR による音声認識を、whisper.cpp の `whisper-server` が Whisper による音声認識を担当します。どちらもホストの子プロセスとして動き、ホストは OpenAI 互換 API（音声認識は llama.cpp が `/v1/audio/transcriptions`、whisper.cpp が `/inference`）で話します。リリースに `llama-server` がなく統合された `llama` だけがある場合は `llama serve` として起動します。
+- llama.cpp の `llama-server` が対話・画像入力・埋め込みと Qwen3-ASR による音声認識を、whisper.cpp の `whisper-server` が Whisper による音声認識を、speech.cpp（`nyosegawa/speech.cpp`）の `speech serve` が対話用に調整された日本語音声認識モデルを担当します。いずれもホストの子プロセスとして動き、ホストは OpenAI 互換 API（音声認識は llama.cpp と speech.cpp が `/v1/audio/transcriptions`、whisper.cpp が `/inference`）で話します。リリースに `llama-server` がなく統合された `llama` だけがある場合は `llama serve` として、speech.cpp も同様に `speech serve` として起動します。
 - 接続は `adapter` が `local`、`endpoint` が固定値 `local://ene` の 1 件（ID `ene-local`）です。実際のポートは起動のたびに変わるため接続には含めず、埋め込みベクトルの空間や資格情報が再起動で失われないようにします。
 - モデル ID はカタログの ID（例 `gemma-4-e2b`）で、「モデル割り当て」でも通常の接続と同じように選べます。
+- カタログにないローカルモデルは、モデル ID の代わりに指定子で直接指せます。`speech:<spec>` は speech.cpp が自身のカタログと Hugging Face の ID で解決するモデル（例 `speech:reazonspeech-v2`）、`llama:<パス>` と `whisper:<パス>` はホストが重みとして渡す GGUF ファイルのパスです。いずれも「使うときだけ」の層で読み込まれ、カタログ外のファイルは SHA-256 を照合しないため、自分で用意したものであることを前提にします。
 
 ## モデル
 
@@ -37,14 +38,16 @@ ene-host
 | `whisper-base` / `whisper-small` / `whisper-large-v3-turbo` | 音声認識 | Q5（0.06〜0.55 GB） | MIT |
 | `qwen3-asr-0.6b` | 音声認識（llama.cpp） | Q8_0 + 音声（約 1.0 GB） | Apache-2.0 |
 | `qwen3-asr-1.7b` | 音声認識（llama.cpp） | Q8_0 + 音声（約 2.5 GB） | Apache-2.0 |
+| `parakeet-tdt-ctc-0.6b-ja-dialogue` | 音声認識（speech.cpp） | Q8_0（約 0.7 GB） | CC-BY-4.0 |
+| `haas-ja-v1.0-dialogue` | 音声認識（speech.cpp） | Q8_0（約 0.7 GB） | Apache-2.0 |
 
 ### 音声認識のモデル
 
 whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかなく、Vulkan・ROCm 版は自分でビルドしたものか、利用者の少ない個人の配布物しかありません。報告では Vulkan で CPU の 10 倍前後速くなりますが、ene は検証できない配布物を導入しないため、AMD・Intel・Apple の GPU では llama.cpp で動く Qwen3-ASR を使います。導入済みの llama.cpp のビルド（Vulkan・ROCm・SYCL・CUDA・Metal）がそのまま使えます。
 
-日本語では、第三者の比較（Ruby-ASR の論文、CommonVoice・JSUT、テレビ等の音声）で Qwen3-ASR-1.7B が Whisper large-v3 / turbo と同等以上で、特に話し言葉や雑音のある音声で誤りが少なく、0.6B は turbo より劣ります。FLEURS のように turbo の方がよい結果もあります。Parakeet・Canary・Voxtral などは日本語に対応せず、ReazonSpeech と SenseVoice は llama.cpp で動かないため候補にしていません。
+日本語では、第三者の比較（Ruby-ASR の論文、CommonVoice・JSUT、テレビ等の音声）で Qwen3-ASR-1.7B が Whisper large-v3 / turbo と同等以上で、特に話し言葉や雑音のある音声で誤りが少なく、0.6B は turbo より劣ります。FLEURS のように turbo の方がよい結果もあります。Canary・Voxtral は日本語に対応せず、ReazonSpeech と SenseVoice は llama.cpp で動かないため候補にしていません。Parakeet の通常版も日本語を対象にしていませんが、対話向けに日本語へ調整された `parakeet-tdt-ctc-0.6b-ja-dialogue` と `haas-ja-v1.0-dialogue` は speech.cpp で動くため候補に入ります。どちらも 0.6B でメモリの目安は 1 GB 弱、相づちを含む話し言葉の書き起こしに強く、GPU がなくても CPU で使えます。
 
-音声認識は話している途中にも繰り返し呼ばれるため、CPU に置くのはメモリの目安が 1.5 GB 以下のモデルに限ります。GPU の予算に収まらない CPU だけの PC では、qwen3-asr-1.7b を推奨しません。llama-server の応答の先頭に付く `language Japanese<asr_text>` はホストが取り除き、prompt はそのまま返ってくる不具合があるため送りません。
+音声認識は話している途中にも繰り返し呼ばれるため、CPU に置くのはメモリの目安が 1.5 GB 以下のモデルに限ります。GPU の予算に収まらない CPU だけの PC では、qwen3-asr-1.7b を推奨しません。llama-server の応答の先頭に付く `language Japanese<asr_text>` はホストが取り除き、prompt はそのまま返ってくる不具合があるため送りません。speech.cpp は独自の Vulkan・Metal ビルドでどの GPU でも動き、モデルを位置引数で受け取るため、ホストは重みをダウンロードせず speech.cpp 自身に解決させます。
 
 埋め込みモデルは問い合わせと文書で異なる前置き（EmbeddingGemma は `task: search result | query: ` と `title: none | text: `）を前提に学習されているため、ホストは記憶の検索語と保存する文書にそれぞれの前置きを付けます。
 
@@ -94,6 +97,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
   Vulkan は GPU のドライバーだけで動くため、AMD と Intel でも既定にします。ROCm と SYCL は配布物の外のランタイムに頼る部分があるため（ROCm は Windows で rocBLAS、Linux で ROCm 一式。SYCL の Linux 版は同じ版の oneAPI。Windows 版は同梱）、選んだときだけ導入します。導入後に `--list-devices` でそのビルドの GPU が見えなければ破棄し、Vulkan（なければ CPU）に切り替えます。OpenVINO（Intel の CPU・GPU・NPU）と Adreno 向け OpenCL のビルドもありますが、使う機器を環境変数で選ぶ必要があるか対象が限られるため、今は使いません。セットアップをやり直しても、選び直さない限り導入済みのビルドを使い続けます。
 - GPU の検出: NVIDIA は `nvidia-smi`、それ以外は Linux の `/sys/class/drm`（PCI ベンダーと AMD の専用メモリ）、Windows のディスプレイアダプターのレジストリ（ドライバー名とメモリ）から読みます。専用メモリが 2 GB 未満のものと Intel の Arc 以外は内蔵 GPU とみなし、メインメモリと一つの予算で数えます。導入後は llama.cpp 自身の報告（Vulkan の `uma` を含む）で置き換えます。Intel Arc の Linux でのメモリ量は導入後にわかります。
 - whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドを導入します。AMD・Intel の GPU 向けビルドは配布されていないため、その環境では CPU で動かし、GPU で音声認識をしたい場合は Qwen3-ASR を推奨します。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
+- speech.cpp は Linux と Windows（CPU・Vulkan）と macOS（Metal）のビルドを導入します。Vulkan と Metal でどの GPU でも動くため、speech.cpp のモデルは GPU の有無を問わず候補になります。
 - モデルはカタログに書いたコミットの URL から取得し、カタログの SHA-256 とサイズで照合します。Hugging Face が報告する SHA-256 が異なる場合は取得しません。
 - ダウンロードは `<名前>.partial` に書き、途中から再開できます。サイズと SHA-256 が一致したときだけ本来の名前に置き換えます。リダイレクトは HTTPS かつホストが到達してよいアドレスに限ります。
 - 展開は一時フォルダーで行い、フォルダーの外を指す項目やリンクを拒否します。サーバーの `--version` が動くことを確かめてから切り替えます。
@@ -123,7 +127,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
 | 環境変数 | 用途 |
 | --- | --- |
 | `ENE_HOST_LOCAL_DIR` | 上記 `local/` の代わりに使う絶対パス（大容量ディスク向け） |
-| `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う |
+| `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` / `ENE_HOST_SPEECH_SERVER` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う |
 
 `--reset-history` はローカルランタイムを消しません。
 

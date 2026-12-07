@@ -16,6 +16,10 @@ pub(crate) struct Options {
     /// Whether the local VOICEVOX engine may lift its work onto the GPU; the
     /// engine's own build decides when the options do not.
     pub(crate) use_gpu: Option<bool>,
+    /// Hint words a transcription engine biases its decoding with, such as
+    /// names and technical terms the speaker uses.
+    #[serde(default)]
+    pub(crate) keywords: Vec<String>,
     /// Fields an OpenAI-compatible speech request carries as they are, such as
     /// Irodori-TTS's `num_steps`, `cfg_scale` and `seed`.
     #[cfg_attr(
@@ -49,6 +53,11 @@ impl Options {
             .map(str::trim)
             .filter(|language| !language.is_empty())
             .map(str::to_owned)
+    }
+
+    /// The hint words a transcription engine is biased with, as they are.
+    pub(crate) fn keywords(&self) -> &[String] {
+        &self.keywords
     }
 
     /// The request path, defaulting when the options do not name it.
@@ -88,7 +97,8 @@ mod tests {
             assert_eq!(options.use_gpu, None);
             assert!(options.extra_body.is_none());
             assert!(options.irodori.is_none());
-            assert!(options.language().is_none());
+            assert_eq!(options.language(), None);
+            assert_eq!(options.keywords().len(), 0);
         }
     }
 
@@ -117,6 +127,18 @@ mod tests {
         assert_eq!(options.path("/audio/transcriptions"), "/asr");
         let options = Options::parse(&connection(r#"{"path":"/asr"}"#)).unwrap();
         assert_eq!(options.path("/audio/transcriptions"), "/asr");
+    }
+
+    #[test]
+    fn hint_keywords_are_carried_as_they_are_written() {
+        let options = Options::parse(&connection(
+            r#"{"keywords":["ene","坂本さん","  spaced  "]}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.keywords(), ["ene", "坂本さん", "  spaced  "]);
+        // A keyword block alone leaves a synthesis connection intact.
+        let options = Options::parse(&connection(r#"{"keywords":[]}"#)).unwrap();
+        assert_eq!(options.keywords().len(), 0);
     }
 
     #[test]

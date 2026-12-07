@@ -496,6 +496,10 @@ struct SttSession {
     )>,
     /// A finished speculation the commit reuses as it is.
     speculative_ready: Option<(usize, String, bool, Option<crate::chat::SpeculativeTurn>)>,
+    /// The client asked for one batch transcription at the commit, so the
+    /// recognizer is saved for it: no interim pass and no speculation run
+    /// while the speaker is still talking.
+    batch_only: bool,
     finished: bool,
 }
 
@@ -513,6 +517,7 @@ impl SttSession {
             interim_task: None,
             speculative_task: None,
             speculative_ready: None,
+            batch_only: false,
             finished: false,
         }
     }
@@ -533,6 +538,11 @@ impl SttSession {
     }
 
     /// Applies one client chunk: audio, an interruption, or the commit.
+    ///
+    /// A batch-only stream saves the recognizer for the commit alone, so its
+    /// chunks still resolve the engine - which keeps pre-warming the local
+    /// dialogue and speech models while the speaker talks - but never start
+    /// an interim pass or a speculation.
     async fn on_chunk(
         &mut self,
         chunk: w::AudioInput,
@@ -541,14 +551,23 @@ impl SttSession {
         if chunk.interrupt {
             self.interrupt(&chunk).await?;
         }
+        if chunk.batch_only && !self.batch_only {
+            self.batch_only = true;
+            self.trace.lock().set_batch_only(true);
+        }
+        if chunk.turn_detect_ms > 0 {
+            self.trace.lock().set_turn_detect_ms(chunk.turn_detect_ms);
+        }
         if !chunk.pcm.is_empty() {
             self.accept(&chunk)?;
             self.stt().await?;
         }
-        if chunk.speculative && !chunk.commit {
-            answers.extend(self.speculate().await?);
-        } else if !chunk.commit {
-            self.interim_pass().await?;
+        if !self.batch_only {
+            if chunk.speculative && !chunk.commit {
+                answers.extend(self.speculate().await?);
+            } else if !chunk.commit {
+                self.interim_pass().await?;
+            }
         }
         if chunk.commit {
             answers.extend(self.commit(&chunk).await?);
