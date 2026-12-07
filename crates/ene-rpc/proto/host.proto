@@ -518,6 +518,8 @@ message AudioInput {
   bool interrupt = 6;
   bool diagnostic = 8;
   bool speculative = 9;
+  bool batch_only = 10;
+  uint32 turn_detect_ms = 11;
 }
 message Transcription {
   string text = 1;

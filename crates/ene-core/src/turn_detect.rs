@@ -146,6 +146,49 @@ const STEM_REQUEST_CHARS: usize = 4;
 /// Weight of a `"…して"` request form: longer than the trailing particle `"て"`.
 const STEM_REQUEST_SCORE: usize = 3;
 
+/// Bracket pairs that wrap noise and music tags such as `"[雑音]"`,
+/// `"(無音)"` or `"（拍手）"`.
+const NOISE_TAG_PAIRS: &[(char, char)] = &[
+    ('(', ')'),
+    ('（', '）'),
+    ('[', ']'),
+    ('【', '】'),
+    ('<', '>'),
+];
+
+/// Whether a transcript contains anything worth acting on.
+///
+/// Bracketed noise/music tags and `♪` markers never carry actionable content,
+/// so a segment that is only `"[雑音]"`, `"♪"` or bare punctuation is not
+/// actionable, while short backchannels like `"うん"` or `"OK"` are, and real
+/// speech keeps its meaning even with a tag attached (`"ありがとう（笑）"`).
+pub fn is_actionable_transcript(text: &str) -> bool {
+    strip_noise_tags(text).chars().any(char::is_alphanumeric)
+}
+
+/// Drops bracketed noise/music tags and `♪` markers from `text`.
+fn strip_noise_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut closer: Option<char> = None;
+    for c in text.trim().chars() {
+        match closer {
+            // Inside a tag: keep nothing until its closing bracket arrives.
+            Some(close) if c != close => {}
+            Some(_) => closer = None,
+            None if NOISE_TAG_PAIRS.iter().any(|&(open, _)| open == c) => {
+                closer = NOISE_TAG_PAIRS
+                    .iter()
+                    .find_map(|&(open, close)| (open == c).then_some(close));
+            }
+            // `♪` opens a music tag that runs to the next `♪`, so a bare
+            // marker or a full `♪...♪` wrap contributes nothing.
+            None if c == '♪' => closer = Some('♪'),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// Classifies the ending of `text`.
 pub fn assess_turn_completeness(text: &str) -> TurnCompleteness {
     let trimmed = text.trim();
@@ -247,7 +290,7 @@ fn last_word_score(core: &str, words: &[&str]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{TurnCompleteness, assess_turn_completeness};
+    use super::{TurnCompleteness, assess_turn_completeness, is_actionable_transcript};
 
     fn assert_complete(text: &str) {
         assert_eq!(
@@ -400,5 +443,46 @@ mod tests {
         assert_neutral("今日の天気");
         assert_neutral("あした");
         assert_neutral("It is fine");
+    }
+
+    #[test]
+    fn noise_and_music_tags_are_not_actionable() {
+        assert!(!is_actionable_transcript("[雑音]"));
+        assert!(!is_actionable_transcript("(無音)"));
+        assert!(!is_actionable_transcript("（拍手）"));
+        assert!(!is_actionable_transcript("<音楽>"));
+        assert!(!is_actionable_transcript("【BGM】"));
+        assert!(!is_actionable_transcript("♪"));
+        assert!(!is_actionable_transcript("♪音楽♪"));
+        assert!(!is_actionable_transcript("（（雑音））"));
+    }
+
+    #[test]
+    fn bare_punctuation_and_empty_input_are_not_actionable() {
+        assert!(!is_actionable_transcript(""));
+        assert!(!is_actionable_transcript("   "));
+        assert!(!is_actionable_transcript("..."));
+        assert!(!is_actionable_transcript("。"));
+        assert!(!is_actionable_transcript("、"));
+        assert!(!is_actionable_transcript("？"));
+        assert!(!is_actionable_transcript("！"));
+    }
+
+    #[test]
+    fn short_backchannels_are_actionable() {
+        assert!(is_actionable_transcript("うん"));
+        assert!(is_actionable_transcript("はい"));
+        assert!(is_actionable_transcript("え？"));
+        assert!(is_actionable_transcript("あ"));
+        assert!(is_actionable_transcript("OK"));
+        assert!(is_actionable_transcript("  うん  "));
+        assert!(is_actionable_transcript("ありがとう（笑）"));
+    }
+
+    #[test]
+    fn tags_never_hide_or_create_actionable_content() {
+        assert!(!is_actionable_transcript("（笑）"));
+        assert!(is_actionable_transcript("わかった（雑音あり）"));
+        assert!(!is_actionable_transcript("（（雑音））"));
     }
 }

@@ -3,6 +3,7 @@
 pub mod bundled_character;
 pub mod digest;
 pub mod id;
+pub mod mel;
 pub mod mind;
 pub mod net;
 pub mod persona;
