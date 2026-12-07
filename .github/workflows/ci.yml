@@ -21,6 +21,8 @@ jobs:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      ORT_CACHE_DIR: ${{ runner.temp }}/ort-cache
     strategy:
       fail-fast: false
       matrix:
@@ -35,10 +37,20 @@ jobs:
           version: "1.73.0"
           github_token: ${{ github.token }}
 
+      - uses: actions/cache@v4
+        id: ort-cache
+        with:
+          path: ${{ env.ORT_CACHE_DIR }}
+          key: ${{ runner.os }}-ort-v3-${{ hashFiles('Cargo.lock') }}
+
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-on-failure: true
-          cache-key: v2
+          cache-key: v3
+
+      - name: Invalidate cached ort-sys build output on ORT cache miss
+        if: steps.ort-cache.outputs.cache-hit != 'true'
+        run: rm -rf target/*/build/ort-sys-* target/*/.fingerprint/ort-sys-*
 
       - name: Linux checks
         if: runner.os == 'Linux'
