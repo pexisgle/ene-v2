@@ -293,6 +293,7 @@ fn is_cpu_only_engine_path(program: &Path) -> bool {
 
 /// Orders WinGet's VOICEVOX packages so a build that can use a GPU is tried
 /// before one that only computes on the CPU, and the newer of each kind first.
+#[cfg(any(windows, test))]
 fn sort_winget_packages(installed: &mut [(bool, PathBuf)]) {
     installed
         .sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
