@@ -19,7 +19,10 @@ enum Feed {
     },
     /// The detector heard a pause, so the audio so far is worth recognizing.
     Speculative,
-    Commit,
+    Commit {
+        /// How long the end-of-turn evaluation took, reported to the host.
+        turn_detect_ms: u32,
+    },
 }
 
 /// What the stream reports back once the host answered.
@@ -143,8 +146,17 @@ impl State {
                 self.diagnostics.auto_vad = meter.automatic;
                 self.diagnostics.gate_open = meter.gate;
             }
+            VoiceEvent::EngineStatus(label) => {
+                self.diagnostics.engine_label = label;
+            }
             VoiceEvent::Segment(segment) => {
-                if matches!(segment, Segment::Start { diagnostic: false }) {
+                if matches!(
+                    segment,
+                    Segment::Start {
+                        diagnostic: false,
+                        ..
+                    }
+                ) {
                     // The reply stops here, before the host even hears of it.
                     sources.playback.interrupt();
                     if sources.clients.borrow().is_some() {
@@ -159,9 +171,12 @@ impl State {
 
     async fn segment(&mut self, segment: Segment, sources: &Sources) {
         match segment {
-            Segment::Start { diagnostic } => {
+            Segment::Start {
+                diagnostic,
+                batch_only,
+            } => {
                 sources.clear_hint();
-                self.start(diagnostic, sources);
+                self.start(diagnostic, batch_only, sources);
             }
             Segment::Chunk {
                 pcm,
@@ -198,7 +213,10 @@ impl State {
                 // A hint is optional: losing it only costs the early start.
                 let _sent = feed.try_send(Feed::Speculative);
             }
-            Segment::Commit { diagnostic } => {
+            Segment::Commit {
+                diagnostic,
+                turn_detect_ms,
+            } => {
                 sources.clear_hint();
                 if diagnostic != self.diagnostic {
                     self.stop();
@@ -206,7 +224,7 @@ impl State {
                 }
                 self.diagnostics.stt_status = "認識中".into();
                 if let Some(feed) = self.feed.take()
-                    && feed.send(Feed::Commit).await.is_err()
+                    && feed.send(Feed::Commit { turn_detect_ms }).await.is_err()
                 {
                     self.fail("認識要求を送信できませんでした");
                 }
@@ -215,10 +233,13 @@ impl State {
                 sources.clear_hint();
                 self.stop();
             }
+            // The capture worker routes a TurnEval to the Smart Turn thread
+            // itself, so it never travels over this stream.
+            Segment::TurnEval { .. } => {}
         }
     }
 
-    fn start(&mut self, diagnostic: bool, sources: &Sources) {
+    fn start(&mut self, diagnostic: bool, batch_only: bool, sources: &Sources) {
         self.stop();
         self.diagnostic = diagnostic;
         self.diagnostics.gate_open = true;
@@ -247,6 +268,7 @@ impl State {
                 device_id: sources.device.clone(),
                 generation,
                 diagnostic,
+                batch_only,
                 ..Default::default()
             },
             self.utterance,
@@ -434,10 +456,11 @@ async fn talk(
                         return Sent::Ended(Some("音声を送信できませんでした".into()));
                     }
                 }
-                Feed::Commit => {
+                Feed::Commit { turn_detect_ms } => {
                     let commit = w::AudioInput {
                         sample_rate: rate,
                         commit: true,
+                        turn_detect_ms,
                         ..binding
                     };
                     if let Err(error) = send.send(commit).await {
@@ -550,7 +573,11 @@ mod tests {
                 let replies: ServiceStream<w::Transcription> = Box::pin(requests.map(|request| {
                     let input = request?;
                     Ok(w::Transcription {
-                        text: if input.commit { "finished" } else { "partial" }.into(),
+                        text: if input.commit {
+                            format!("finished {}:{}", input.turn_detect_ms, input.batch_only)
+                        } else {
+                            "partial".into()
+                        },
                         is_final: input.commit,
                         ..Default::default()
                     })
@@ -573,6 +600,7 @@ mod tests {
             device_id: "desktop".into(),
             generation: 1,
             diagnostic: true,
+            batch_only: true,
             ..Default::default()
         };
         let capture = tokio::spawn(stream(
@@ -606,7 +634,7 @@ mod tests {
             matches!(displayed.try_recv()?, Update::Transcription { text, is_final: false, diagnostic: true } if text == "partial")
         );
 
-        feed.send(Feed::Commit).await?;
+        feed.send(Feed::Commit { turn_detect_ms: 42 }).await?;
         let final_reply = tokio::time::timeout(Duration::from_secs(5), reported.recv())
             .await?
             .context("final transcription")?;
@@ -616,7 +644,7 @@ mod tests {
                 text,
                 is_final: true,
                 ..
-            } if text == "finished"
+            } if text == "finished 42:true"
         ));
         state.stop();
         state.report(final_reply, &updates).await;

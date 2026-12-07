@@ -21,10 +21,13 @@ directories = "6"
 earshot = "2.0.0"
 private-fs = "0.2.1"
 dunce = "1"
+ene-core.workspace = true
 ene-vrm-wgpu = { path = "../../crates/ene-vrm-wgpu" }
 ene-platform-os.workspace = true
 ene-rpc = { workspace = true, features = ["client-tls"] }
 ene-workspace = { workspace = true, features = ["image"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+reqwest.workspace = true
 flume.workspace = true
 glam = "0.34"
 gpui.workspace = true
@@ -34,6 +37,7 @@ wgpu = { workspace = true, features = ["std", "wgsl"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sonora-aec3 = "0.3.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
 tempfile.workspace = true
 tokio-util.workspace = true

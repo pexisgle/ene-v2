@@ -2,7 +2,7 @@
 //! and a speech probe.
 
 use super::*;
-use crate::sound::{VadPause, VadPreset, VadSensitivity, VoiceDiagnostics};
+use crate::sound::{TurnMode, VadPause, VadPreset, VadSensitivity, VoiceDiagnostics};
 use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 const DEFAULT_PHRASE: &str = "こんにちは。音声をテストしています。";
@@ -17,6 +17,11 @@ const PAUSES: [(&str, VadPause); 3] = [
     ("短め（約0.45秒）", VadPause::Short),
     ("標準（約0.65秒）", VadPause::Normal),
     ("長め（約1.0秒）", VadPause::Long),
+];
+/// How the gate decides an utterance is finished, in the picker's order.
+const TURN_MODES: [(&str, TurnMode); 2] = [
+    ("スマートターン（一括・高精度）", TurnMode::SmartTurn),
+    ("先読み認識（逐次）", TurnMode::Speculative),
 ];
 
 pub(crate) struct VoiceTest {
@@ -75,6 +80,7 @@ impl VoiceTest {
             .child(
                 widgets::card(theme)
                     .child(mic_row(voice, theme, cx))
+                    .child(engine_row(voice, theme))
                     .child(widgets::row_frame(
                         true,
                         "入力レベル",
@@ -114,6 +120,8 @@ impl VoiceTest {
                         },
                     ))
                     .child(speculative_row(vad.speculative, theme, cx))
+                    .child(turn_mode_row(vad, theme, cx))
+                    .child(aec_row(vad.aec_enabled, theme, cx))
                     .when(!self.transcript.is_empty(), |card| {
                         card.child(widgets::row_frame(
                             true,
@@ -241,6 +249,94 @@ fn speculative_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement 
         ),
         theme,
     )
+}
+
+/// How the gate decides an utterance is finished.
+fn turn_mode_row(vad: VadPreset, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let select = widgets::deferred_value(cx, move |window, value: &String, _, cx| {
+        if let Some((_, mode)) = TURN_MODES.iter().find(|(label, _)| label == value) {
+            window.set_vad_turn_mode(*mode, cx);
+        }
+    });
+    let current = TURN_MODES
+        .iter()
+        .find(|(_, mode)| *mode == vad.turn_mode)
+        .map_or(TURN_MODES[0].0, |(label, _)| *label);
+    widgets::row_frame(
+        true,
+        "ターン判定",
+        None,
+        div()
+            .w(px(220.))
+            .child(Picker {
+                id: "voice-turn-mode",
+                selected: current.to_owned(),
+                placeholder: "ターン判定",
+                choices: TURN_MODES
+                    .iter()
+                    .map(|(label, _)| Choice::plain((*label).to_owned()))
+                    .collect(),
+                on_select: select,
+            })
+            .into_any_element(),
+        theme,
+    )
+    .into_any_element()
+}
+
+/// The echo canceller switch, so a reply never opens the gate as speech.
+fn aec_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let tone = if on {
+        StatusTone::Ok.pill("有効", theme)
+    } else {
+        StatusTone::Neutral.pill("オフ", theme)
+    };
+    widgets::row_frame(
+        true,
+        "エコーキャンセル (AEC3)",
+        Some(tone),
+        crate::ui::widgets::toggle_switch(
+            "voice-aec",
+            on,
+            true,
+            theme,
+            widgets::deferred(cx, move |window, _, cx| {
+                window.set_vad_aec(!on, cx);
+            }),
+        ),
+        theme,
+    )
+    .into_any_element()
+}
+
+/// The engine badge: which detector and turn detector are actually serving.
+fn engine_row(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
+    let label = if voice.engine_label.is_empty() {
+        "Earshot VAD（モデル準備中...）"
+    } else {
+        voice.engine_label.as_str()
+    };
+    let tone = if label.contains("未取得") {
+        StatusTone::Danger
+    } else if label.contains("Silero") {
+        StatusTone::Ok
+    } else {
+        StatusTone::Neutral
+    };
+    widgets::row_frame(
+        true,
+        "検出エンジン",
+        None,
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_flex()
+            .gap(px(8.))
+            .child(tone.pill(label.to_owned(), theme))
+            .into_any_element(),
+        theme,
+    )
+    .into_any_element()
 }
 
 /// The microphone state, its error and the mute toggle.

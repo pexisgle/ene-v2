@@ -1,6 +1,6 @@
 //! Speaker playback: wire-rate resampling, the output stream and lip sync.
 
-use super::{Amplitude, LIP_GAIN};
+use super::{Amplitude, FarEndBus, LIP_GAIN};
 use crate::network::Update;
 use crate::overlay::core::frame::AvatarFrameState;
 use anyhow::{Context, Result};
@@ -25,6 +25,10 @@ use tokio::sync::mpsc as updates_channel;
 /// Longest audio the ring keeps queued, so a stalled device cannot grow without
 /// bound. It is allocated once, per output stream.
 const MAX_QUEUED_SECONDS: usize = 30;
+/// How much of the far-end reference the ring keeps: the echo canceller learns
+/// from what the speaker rendered, and a capture worker that stalls for longer
+/// than this loses the oldest reference rather than its own timeline.
+const FAR_REFERENCE_SECONDS: usize = 1;
 /// How often the playback thread looks for a drained utterance while it speaks.
 const ACTIVE_POLL: Duration = Duration::from_millis(60);
 /// The same, while nothing is playing, so an idle thread costs nothing.
@@ -51,6 +55,8 @@ pub(crate) struct Playback {
     shared: Arc<Shared>,
     frame: Arc<AvatarFrameState>,
     filter: Option<StreamingResampler>,
+    /// The far-end reference the capture worker learns the echo path from.
+    far_end: FarEndBus,
     /// Samples handed to the ring, so a flush can name how many to discard.
     queued: u64,
     /// Set once per overflow so a stall logs a single warning.
@@ -61,13 +67,14 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn new(frame: Arc<AvatarFrameState>) -> Self {
+    pub(crate) fn new(frame: Arc<AvatarFrameState>, far_end: FarEndBus) -> Self {
         Self {
             stream: None,
             producer: None,
             shared: Arc::new(Shared::default()),
             frame,
             filter: None,
+            far_end,
             queued: 0,
             starved: false,
             companion: String::new(),
@@ -173,11 +180,18 @@ impl Playback {
         self.queued = 0;
         self.starved = false;
         let (producer, consumer) = RingBuffer::new(rate as usize * MAX_QUEUED_SECONDS);
+        // The echo canceller's reference: a lock-free ring the output callback
+        // fills with the samples it actually renders, one second deep.
+        let (far_producer, far_consumer) = RingBuffer::new(rate as usize * FAR_REFERENCE_SECONDS);
+        self.far_end.publish(rate, far_consumer);
         let stream = build(
             &device,
             &config,
             format.sample_format(),
-            consumer,
+            OutputRings {
+                speaker: consumer,
+                far: far_producer,
+            },
             Arc::clone(&self.shared),
             Arc::clone(&self.frame),
         )?;
@@ -212,6 +226,9 @@ impl Playback {
         self.shared.target.store(self.queued, Ordering::Relaxed);
         self.shared.flush.store(true, Ordering::Release);
         self.shared.ended.store(false, Ordering::Relaxed);
+        // The cleared audio never reaches the room, so the echo canceller must
+        // not keep hunting the echo of a reply that was dropped.
+        self.far_end.mark_reset();
         self.starved = false;
         self.frame.set_speaker("");
         if let Some(filter) = self.filter.as_mut() {
@@ -265,6 +282,7 @@ pub(crate) struct PlaybackHandle {
     commands: Arc<Commands>,
     shared: Arc<Ui>,
     frame: Arc<AvatarFrameState>,
+    far_end: FarEndBus,
 }
 
 impl PlaybackHandle {
@@ -280,8 +298,9 @@ impl PlaybackHandle {
             speaker: AtomicBool::new(speaker),
             companion: Mutex::new(String::new()),
         });
+        let far_end = FarEndBus::new();
         let player = Player {
-            playback: Playback::new(Arc::clone(&frame)),
+            playback: Playback::new(Arc::clone(&frame), far_end.clone()),
             shared: Arc::clone(&shared),
             updates,
             speaking: false,
@@ -296,7 +315,13 @@ impl PlaybackHandle {
             commands: Arc::new(Commands(commands)),
             shared,
             frame,
+            far_end,
         }
+    }
+
+    /// The far-end reference the microphone's echo canceller learns from.
+    pub(crate) fn far_end(&self) -> FarEndBus {
+        self.far_end.clone()
     }
 
     /// Opens the output device ahead of the first reply.
@@ -442,21 +467,28 @@ impl Player {
     }
 }
 
+/// The rings the output callback owns: the speaker's queue it drains, and the
+/// far-end reference it fills for the echo canceller.
+struct OutputRings {
+    speaker: Consumer<f32>,
+    far: Producer<f32>,
+}
+
 /// Starts a stream whose callback only moves samples out of the ring.
 fn build(
     device: &cpal::Device,
     config: &StreamConfig,
     format: SampleFormat,
-    consumer: Consumer<f32>,
+    rings: OutputRings,
     shared: Arc<Shared>,
     frame: Arc<AvatarFrameState>,
 ) -> Result<cpal::Stream> {
     match format {
-        SampleFormat::F32 => output::<f32>(device, config, consumer, shared, frame),
-        SampleFormat::I16 => output::<i16>(device, config, consumer, shared, frame),
-        SampleFormat::I32 => output::<i32>(device, config, consumer, shared, frame),
-        SampleFormat::F64 => output::<f64>(device, config, consumer, shared, frame),
-        SampleFormat::U16 => output::<u16>(device, config, consumer, shared, frame),
+        SampleFormat::F32 => output::<f32>(device, config, rings, shared, frame),
+        SampleFormat::I16 => output::<i16>(device, config, rings, shared, frame),
+        SampleFormat::I32 => output::<i32>(device, config, rings, shared, frame),
+        SampleFormat::F64 => output::<f64>(device, config, rings, shared, frame),
+        SampleFormat::U16 => output::<u16>(device, config, rings, shared, frame),
         _ => anyhow::bail!("the audio output format is unsupported"),
     }
     .map_err(anyhow::Error::from)
@@ -465,10 +497,14 @@ fn build(
 fn output<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &StreamConfig,
-    mut consumer: Consumer<f32>,
+    rings: OutputRings,
     shared: Arc<Shared>,
     frame: Arc<AvatarFrameState>,
 ) -> Result<cpal::Stream, cpal::Error> {
+    let OutputRings {
+        speaker: mut consumer,
+        far: mut far_producer,
+    } = rings;
     let channels = usize::from(config.channels).max(1);
     let failure = Arc::clone(&shared);
     let mut played = 0_u64;
@@ -490,6 +526,9 @@ fn output<T: SizedSample + FromSample<f32>>(
                 let sample = match consumer.pop() {
                     Ok(sample) => {
                         played += 1;
+                        // The echo canceller's reference: never a lock, never an
+                        // allocation, and a full ring only drops the reference.
+                        let _published = far_producer.push(sample);
                         sample
                     }
                     Err(_) => 0.0,
@@ -518,7 +557,7 @@ mod tests {
 
     #[test]
     fn late_audio_and_stop_from_an_interrupted_utterance_leave_the_new_speaker_alone() {
-        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()));
+        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()), FarEndBus::new());
         playback.begin("ene", "new");
         let mut old = AudioOutput {
             companion_id: "ene".into(),
@@ -534,7 +573,7 @@ mod tests {
     #[test]
     fn clearing_playback_drops_the_companion_and_the_utterance() {
         let frame = Arc::new(AvatarFrameState::default());
-        let mut playback = Playback::new(frame.clone());
+        let mut playback = Playback::new(frame.clone(), FarEndBus::new());
         playback.begin("companion-a", "utterance-1");
         frame.set_playing(true);
         frame.set_amplitude(0.4);
@@ -550,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_fully_played_utterance_is_no_longer_speaking() {
-        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()));
+        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()), FarEndBus::new());
         playback.begin("ene", "reply");
         assert!(!playback.settle());
         playback.shared.drained.store(true, Ordering::Release);
@@ -562,7 +601,7 @@ mod tests {
     #[test]
     fn clearing_names_the_samples_queued_so_far() {
         let frame = Arc::new(AvatarFrameState::default());
-        let mut playback = Playback::new(frame);
+        let mut playback = Playback::new(frame, FarEndBus::new());
         playback.queued = 4_800;
         playback.clear();
         assert_eq!(playback.shared.target.load(Ordering::Relaxed), 4_800);
@@ -586,7 +625,7 @@ mod tests {
             companion: Mutex::new(String::new()),
         });
         let player = Player {
-            playback: Playback::new(Arc::new(AvatarFrameState::default())),
+            playback: Playback::new(Arc::new(AvatarFrameState::default()), FarEndBus::new()),
             shared: Arc::clone(&shared),
             updates,
             speaking: false,

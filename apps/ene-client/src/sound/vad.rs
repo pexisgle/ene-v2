@@ -1,17 +1,16 @@
-//! Voice-activity gating: `earshot` scoring, tone rejection and utterance framing.
+//! Voice-activity gating: detector scoring, tone rejection and utterance
+//! framing, with either speculative or Smart Turn end-of-turn detection.
 
 use super::Segment;
+use super::smart_turn::TurnPrediction;
+use super::vad_engine::{EarshotVad, VadDetector};
+use ene_core::mel::WINDOW_SAMPLES;
 use ene_rpc::pcm::{VOICE_RATE, encode};
 use std::collections::VecDeque;
 
-/// One detector frame: 16 ms of 16 kHz audio, which is 256 samples.
-pub(crate) const VAD_FRAME_SAMPLES: usize = VOICE_RATE as usize * 16 / 1_000;
 /// The audio sent per chunk while an utterance is open: 640 samples, which is
 /// 40 ms at 16 kHz.
 pub(crate) const CHUNK_SAMPLES: usize = VOICE_RATE as usize / 25;
-/// The pre-roll kept before the trigger, so the first word is not clipped:
-/// 14 frames, which is 224 ms.
-const PRE_ROLL_FRAMES: usize = 14;
 /// `earshot`'s score memory, the smoothing its own segmenter applies.
 const SMOOTHING: f32 = 0.4;
 /// A monologue commits at the first pause after 25 s instead of at 30 s.
@@ -19,6 +18,11 @@ const SOFT_MAX_FRAMES: u16 = 1562;
 const SOFT_PAUSE_FRAMES: u16 = 13;
 /// A monologue commits unconditionally after 30 s.
 const HARD_MAX_FRAMES: u16 = 1875;
+/// The pre-roll kept before the trigger, so the first word is not clipped.
+const PRE_ROLL_MS: u32 = 256;
+/// How much continued silence the gate waits before re-checking a pause that
+/// Smart Turn held open.
+const TURN_RECHECK_MS: u32 = 256;
 /// Far-end level above which an envelope counts as playback.
 const FAR_FLOOR: f32 = 0.008;
 /// The near-end level that can interrupt the speaker on its own.
@@ -34,8 +38,8 @@ const PEAK_FLOOR: f32 = 0.03;
 const PEAK_ATTACK: f32 = 0.08;
 const PEAK_RELEASE: f32 = 0.0005;
 
-/// One detector frame of 16 kHz audio.
-type Frame = [f32; VAD_FRAME_SAMPLES];
+/// One detector frame of 16 kHz audio, sized by the active detector.
+type Frame = Vec<f32>;
 
 /// One block of microphone audio and the flags that judge it.
 #[derive(Clone, Copy)]
@@ -71,8 +75,23 @@ pub(crate) enum VadPause {
     Long,
 }
 
+/// How the gate decides an utterance is finished.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnMode {
+    /// The Smart Turn model commits a paused utterance in one piece.
+    #[default]
+    SmartTurn,
+    /// The classic hangover with speculative early recognition.
+    Speculative,
+}
+
 /// The packed bit that carries [`VadPreset::speculative`].
 const SPECULATIVE_BIT: u8 = 1 << 4;
+/// The packed bit that carries [`VadPreset::aec_enabled`].
+const AEC_BIT: u8 = 1 << 5;
+/// The packed bit that carries [`VadPreset::turn_mode`].
+const SMART_TURN_BIT: u8 = 1 << 6;
 
 /// Keeps a settings file written before the early hint existed on its
 /// low-latency default.
@@ -89,6 +108,12 @@ pub(crate) struct VadPreset {
     /// Whether a pause starts recognition before the utterance is committed.
     #[serde(default = "default_true")]
     pub(crate) speculative: bool,
+    /// Whether the echo canceller cleans the microphone before the detector.
+    #[serde(default = "default_true")]
+    pub(crate) aec_enabled: bool,
+    /// How the gate decides an utterance is finished.
+    #[serde(default)]
+    pub(crate) turn_mode: TurnMode,
 }
 
 impl Default for VadPreset {
@@ -97,6 +122,8 @@ impl Default for VadPreset {
             sensitivity: VadSensitivity::default(),
             pause: VadPause::default(),
             speculative: default_true(),
+            aec_enabled: default_true(),
+            turn_mode: TurnMode::default(),
         }
     }
 }
@@ -113,8 +140,10 @@ impl VadPreset {
             VadPause::Normal => 1,
             VadPause::Long => 2,
         };
-        let speculative = if self.speculative { SPECULATIVE_BIT } else { 0 };
-        sensitivity | (pause << 2) | speculative
+        let speculative = u8::from(self.speculative) * SPECULATIVE_BIT;
+        let aec = u8::from(self.aec_enabled) * AEC_BIT;
+        let smart_turn = u8::from(self.turn_mode == TurnMode::SmartTurn) * SMART_TURN_BIT;
+        sensitivity | (pause << 2) | speculative | aec | smart_turn
     }
 
     /// Reads a packed preset, mapping anything unknown back to the default.
@@ -129,12 +158,30 @@ impl VadPreset {
             2 => VadPause::Long,
             _ => VadPause::Normal,
         };
+        let turn_mode = if bits & SMART_TURN_BIT != 0 {
+            TurnMode::SmartTurn
+        } else {
+            TurnMode::Speculative
+        };
         Self {
             sensitivity,
             pause,
             speculative: bits & SPECULATIVE_BIT != 0,
+            aec_enabled: bits & AEC_BIT != 0,
+            turn_mode,
         }
     }
+}
+
+/// The Smart Turn tuning one pause preset selects.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TurnTuning {
+    /// The pause that queues an end-of-turn evaluation.
+    trigger_ms: u32,
+    /// The probability above which the model's answer commits.
+    threshold: f32,
+    /// The silence that commits a hung utterance regardless of any answer.
+    max_silence_ms: u32,
 }
 
 /// The thresholds one frame is judged against.
@@ -154,7 +201,6 @@ pub(crate) struct VadConfig {
     pub(crate) speculative_pause_frames: u16,
     pub(crate) speculative: bool,
     pub(crate) smoothing: f32,
-    pub(crate) pre_roll_frames: usize,
     pub(crate) soft_max_frames: u16,
     pub(crate) soft_pause_frames: u16,
     pub(crate) hard_max_frames: u16,
@@ -162,6 +208,8 @@ pub(crate) struct VadConfig {
     pub(crate) barge_min_rms: f32,
     pub(crate) barge_ratio: f32,
     pub(crate) barge_onset_extra: u16,
+    /// The Smart Turn tuning of the chosen pause preset.
+    pub(crate) turn: TurnTuning,
 }
 
 impl VadConfig {
@@ -192,15 +240,40 @@ impl VadConfig {
                 ..base
             },
         };
-        let (hangover_frames, post_roll_frames) = match preset.pause {
-            VadPause::Short => (28, 7),
-            VadPause::Normal => (40, 7),
-            VadPause::Long => (62, 10),
+        let (hangover_frames, post_roll_frames, turn) = match preset.pause {
+            VadPause::Short => (
+                28,
+                7,
+                TurnTuning {
+                    trigger_ms: 224,
+                    threshold: 0.42,
+                    max_silence_ms: 1400,
+                },
+            ),
+            VadPause::Normal => (
+                40,
+                7,
+                TurnTuning {
+                    trigger_ms: 288,
+                    threshold: 0.50,
+                    max_silence_ms: 2000,
+                },
+            ),
+            VadPause::Long => (
+                62,
+                10,
+                TurnTuning {
+                    trigger_ms: 384,
+                    threshold: 0.62,
+                    max_silence_ms: 3000,
+                },
+            ),
         };
         Self {
             hangover_frames,
             post_roll_frames,
             speculative: preset.speculative,
+            turn,
             ..sensitivity
         }
     }
@@ -222,7 +295,6 @@ impl Default for VadConfig {
             speculative_pause_frames: 14,
             speculative: default_true(),
             smoothing: SMOOTHING,
-            pre_roll_frames: PRE_ROLL_FRAMES,
             soft_max_frames: SOFT_MAX_FRAMES,
             soft_pause_frames: SOFT_PAUSE_FRAMES,
             hard_max_frames: HARD_MAX_FRAMES,
@@ -230,6 +302,11 @@ impl Default for VadConfig {
             barge_min_rms: BARGE_MIN_RMS,
             barge_ratio: BARGE_RATIO,
             barge_onset_extra: BARGE_ONSET_EXTRA,
+            turn: TurnTuning {
+                trigger_ms: 288,
+                threshold: 0.50,
+                max_silence_ms: 2000,
+            },
         }
     }
 }
@@ -272,6 +349,10 @@ enum GateState {
         tail: VecDeque<Frame>,
         /// Whether the post-roll was already sent with a [`Segment::Speculative`].
         speculative_sent: bool,
+        /// The generation of the end-of-turn evaluation in flight.
+        turn_flight: Option<u64>,
+        /// The silence at which the next evaluation is queued after a hold.
+        turn_recheck: Option<u16>,
     },
     Forced,
 }
@@ -290,44 +371,106 @@ struct ActiveUtterance {
     active: u16,
     tail: VecDeque<Frame>,
     speculative_sent: bool,
+    turn_flight: Option<u64>,
+    turn_recheck: Option<u16>,
+}
+
+/// The bookkeeping one silent frame may rewrite, borrowed in place.
+struct PauseBook<'a> {
+    tail: &'a mut VecDeque<Frame>,
+    speculative_sent: &'a mut bool,
+    turn_flight: &'a mut Option<u64>,
+    turn_recheck: &'a mut Option<u16>,
 }
 
 /// One frame and the levels that judge it.
 #[derive(Clone, Copy)]
-struct Window {
-    frame: Frame,
+struct Window<'a> {
+    frame: &'a [f32],
     rms: f32,
     far: f32,
 }
 
 /// Frames the microphone signal into utterances at the 16 kHz voice rate.
+///
+/// The gate starts on the bundled [`EarshotVad`] and hot-swaps to Silero once
+/// the pinned models arrive, which is why every buffer is sized by the active
+/// detector instead of a constant.
 pub(crate) struct VoiceGate {
-    detector: Box<earshot::Detector>,
+    detector: Box<dyn VadDetector>,
+    /// A detector that arrived mid-utterance, applied when the gate is idle.
+    pending_detector: Option<Box<dyn VadDetector>>,
+    frame_samples: usize,
+    frame_ms: u32,
+    pre_roll_frames: usize,
     preset: VadPreset,
     config: VadConfig,
     state: GateState,
     diagnostic: bool,
+    /// Whether the Smart Turn model is loaded and may decide utterances.
+    smart_turn_available: bool,
+    /// The utterance generation an in-flight evaluation answers for.
+    generation: u64,
     smoothed: f32,
     peak: f32,
     pending: VecDeque<f32>,
     pre_roll: VecDeque<Frame>,
     audio: Vec<f32>,
+    /// The utterance's rolling audio, capped at the Smart Turn window.
+    history: VecDeque<f32>,
+}
+
+/// The frame geometry one detector implies: its size, its duration in
+/// milliseconds, and how many frames the pre-roll keeps.
+fn frame_geometry(frame_samples: usize) -> (usize, u32, usize) {
+    let frame_samples = frame_samples.max(1);
+    let frame_ms = (frame_samples as u32 * 1_000 / VOICE_RATE).max(1);
+    let pre_roll = PRE_ROLL_MS.div_ceil(frame_ms) as usize;
+    (frame_samples, frame_ms, pre_roll)
+}
+
+/// How many frames of continued silence precede a re-check after a hold.
+fn recheck_frames(frame_ms: u32) -> u16 {
+    TURN_RECHECK_MS.div_ceil(frame_ms).max(1) as u16
 }
 
 impl VoiceGate {
     pub(crate) fn with_preset(diagnostic: bool, preset: VadPreset) -> Self {
+        Self::with_detector(diagnostic, preset, Box::new(EarshotVad::new()))
+    }
+
+    /// Builds the gate around a specific detector, so tests can inject one.
+    pub(crate) fn with_detector(
+        diagnostic: bool,
+        preset: VadPreset,
+        detector: Box<dyn VadDetector>,
+    ) -> Self {
+        let (frame_samples, frame_ms, pre_roll_frames) = frame_geometry(detector.frame_samples());
         Self {
-            detector: earshot::Detector::default_boxed(),
+            detector,
+            pending_detector: None,
+            frame_samples,
+            frame_ms,
+            pre_roll_frames,
             preset,
             config: VadConfig::from_preset(preset),
             state: GateState::Idle,
             diagnostic,
+            smart_turn_available: false,
+            generation: 0,
             smoothed: 0.0,
             peak: PEAK_FLOOR,
-            pending: VecDeque::with_capacity(VAD_FRAME_SAMPLES * 4),
-            pre_roll: VecDeque::with_capacity(PRE_ROLL_FRAMES),
+            pending: VecDeque::with_capacity(2_048),
+            pre_roll: VecDeque::new(),
             audio: Vec::with_capacity(CHUNK_SAMPLES * 2),
+            history: VecDeque::new(),
         }
+    }
+
+    /// The active detector's frame size in samples, for the tests.
+    #[cfg(test)]
+    pub(crate) fn frame_samples(&self) -> usize {
+        self.frame_samples
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -342,17 +485,48 @@ impl VoiceGate {
         }
         self.preset = preset;
         self.config = VadConfig::from_preset(preset);
-        let excess = self
-            .pre_roll
-            .len()
-            .saturating_sub(self.config.pre_roll_frames);
-        self.pre_roll.drain(..excess);
     }
 
     pub(crate) fn set_diagnostic(&mut self, diagnostic: bool) {
         if !self.active() {
             self.diagnostic = diagnostic;
         }
+    }
+
+    /// Swaps in a detector that arrived while audio was flowing.
+    ///
+    /// An idle gate adopts it at once; an open utterance keeps its own frame
+    /// size until it finishes, so mid-sentence speech is never re-framed.
+    pub(crate) fn swap_detector(&mut self, detector: Box<dyn VadDetector>) {
+        if matches!(self.state, GateState::Idle) {
+            self.adopt_detector(detector);
+        } else {
+            self.pending_detector = Some(detector);
+        }
+    }
+
+    /// Whether the Smart Turn model may decide the end of an utterance.
+    pub(crate) fn set_smart_turn_available(&mut self, available: bool) {
+        self.smart_turn_available = available;
+    }
+
+    /// Adopts a detector, resizing every frame buffer to match it.
+    fn adopt_detector(&mut self, detector: Box<dyn VadDetector>) {
+        let (frame_samples, frame_ms, pre_roll_frames) = frame_geometry(detector.frame_samples());
+        self.frame_samples = frame_samples;
+        self.frame_ms = frame_ms;
+        self.pre_roll_frames = pre_roll_frames;
+        self.detector = detector;
+        self.detector.reset();
+        self.pending.clear();
+        self.pre_roll.clear();
+        self.smoothed = 0.0;
+        self.peak = PEAK_FLOOR;
+    }
+
+    /// Whether the Smart Turn model decides this utterance's end.
+    fn smart_turn_enabled(&self) -> bool {
+        self.preset.turn_mode == TurnMode::SmartTurn && self.smart_turn_available
     }
 
     /// Feeds one block of the microphone signal.
@@ -384,9 +558,11 @@ impl VoiceGate {
         self.pending.clear();
         self.pre_roll.clear();
         self.audio.clear();
+        self.history.clear();
         self.smoothed = 0.0;
         self.peak = PEAK_FLOOR;
         self.detector.reset();
+        self.apply_pending_detector();
     }
 
     /// Ends an utterance in place: the detector, the pre-roll and the samples
@@ -395,6 +571,15 @@ impl VoiceGate {
     fn finish_utterance(&mut self) {
         self.state = GateState::Idle;
         self.audio.clear();
+        self.history.clear();
+        self.apply_pending_detector();
+    }
+
+    /// Installs a detector that was queued while an utterance was open.
+    fn apply_pending_detector(&mut self) {
+        if let Some(detector) = self.pending_detector.take() {
+            self.adopt_detector(detector);
+        }
     }
 
     fn hold(&mut self, samples: &[f32], out: &mut Vec<Segment>) {
@@ -402,6 +587,7 @@ impl VoiceGate {
             self.audio.clear();
             out.push(Segment::Start {
                 diagnostic: self.diagnostic,
+                batch_only: false,
             });
         }
         self.state = GateState::Forced;
@@ -417,23 +603,20 @@ impl VoiceGate {
         self.pending.clear();
         out.push(Segment::Commit {
             diagnostic: self.diagnostic,
+            turn_detect_ms: 0,
         });
     }
 
     fn frames(&mut self, samples: &[f32], far: f32, early_commit: bool, out: &mut Vec<Segment>) {
         self.pending.extend(samples.iter().copied());
-        let mut frame = [0.; VAD_FRAME_SAMPLES];
-        while self.pending.len() >= VAD_FRAME_SAMPLES {
-            for (slot, sample) in frame.iter_mut().zip(self.pending.iter()) {
-                *slot = *sample;
-            }
-            self.pending.drain(..VAD_FRAME_SAMPLES);
-            self.frame(frame, far, early_commit, out);
+        while self.pending.len() >= self.frame_samples {
+            let frame: Frame = self.pending.drain(..self.frame_samples).collect();
+            self.frame(&frame, far, early_commit, out);
         }
     }
 
-    fn frame(&mut self, frame: Frame, far: f32, early_commit: bool, out: &mut Vec<Segment>) {
-        let (score, rms) = self.score(&frame);
+    fn frame(&mut self, frame: &[f32], far: f32, early_commit: bool, out: &mut Vec<Segment>) {
+        let (score, rms) = self.score(frame);
         let memory = self.config.smoothing;
         self.smoothed = memory * self.smoothed + (1.0 - memory) * score;
         let window = Window { frame, rms, far };
@@ -457,6 +640,8 @@ impl VoiceGate {
                 active_frames,
                 tail,
                 speculative_sent,
+                turn_flight,
+                turn_recheck,
             } => {
                 let utterance = ActiveUtterance {
                     voiced: voiced_frames,
@@ -464,20 +649,22 @@ impl VoiceGate {
                     active: active_frames,
                     tail,
                     speculative_sent,
+                    turn_flight,
+                    turn_recheck,
                 };
                 self.active_frame(window, utterance, early_commit, out);
             }
-            GateState::Forced => self.hold(&window.frame, out),
+            GateState::Forced => self.hold(window.frame, out),
         }
     }
 
     /// Scores one frame, returning the gated score and the raw RMS.
     ///
-    /// The detector always sees every frame: its 3-frame FFT window and the
-    /// `minGRU` state must keep moving, or the next utterance starts blind. The
-    /// bounded gain only scales the copy handed to the detector, never the PCM
-    /// buffered for speech recognition.
-    fn score(&mut self, frame: &Frame) -> (f32, f32) {
+    /// The detector always sees every frame: its own window and state must keep
+    /// moving, or the next utterance starts blind. The bounded gain only scales
+    /// the copy handed to the detector, never the PCM buffered for speech
+    /// recognition.
+    fn score(&mut self, frame: &[f32]) -> (f32, f32) {
         let rms = rms(frame);
         self.peak = if rms > self.peak {
             self.peak + PEAK_ATTACK * (rms - self.peak)
@@ -486,7 +673,7 @@ impl VoiceGate {
         };
         self.peak = self.peak.clamp(PEAK_FLOOR, 1.0);
         let gain = (VAD_GAIN_TARGET / self.peak).clamp(1.0, self.config.max_vad_gain.max(1.0));
-        let mut scaled = *frame;
+        let mut scaled: Frame = frame.to_vec();
         for sample in &mut scaled {
             *sample = if sample.is_finite() {
                 (*sample * gain).clamp(-1.0, 1.0)
@@ -494,12 +681,12 @@ impl VoiceGate {
                 0.0
             };
         }
-        let raw = self.detector.predict(scaled).as_f32();
+        let raw = self.detector.predict(&scaled);
         let rejected = rms < self.config.min_rms || is_single_tone(frame);
         (if rejected { 0.0 } else { raw }, rms)
     }
 
-    fn idle_frame(&mut self, window: Window) {
+    fn idle_frame(&mut self, window: Window<'_>) {
         let far_active = window.far > self.config.far_floor;
         if !self.onset_match(window, far_active) {
             self.push_pre_roll(window.frame);
@@ -508,13 +695,13 @@ impl VoiceGate {
         // The trigger frame belongs to the onset buffer, never to both buffers.
         self.state = GateState::Pending {
             hits: VecDeque::from([true]),
-            buffered: vec![window.frame],
+            buffered: vec![window.frame.to_vec()],
             barge_in: far_active,
         };
     }
 
     /// Whether one frame is strong enough to start, or to extend, an onset.
-    fn onset_match(&self, window: Window, barge_in: bool) -> bool {
+    fn onset_match(&self, window: Window<'_>, barge_in: bool) -> bool {
         if barge_in {
             self.smoothed >= self.config.barge_start_score
                 && window.rms >= self.barge_bar(window.far)
@@ -528,7 +715,7 @@ impl VoiceGate {
         self.config.barge_min_rms.max(far * self.config.barge_ratio)
     }
 
-    fn pending_frame(&mut self, window: Window, onset: PendingOnset, out: &mut Vec<Segment>) {
+    fn pending_frame(&mut self, window: Window<'_>, onset: PendingOnset, out: &mut Vec<Segment>) {
         let PendingOnset {
             mut hits,
             mut buffered,
@@ -545,7 +732,7 @@ impl VoiceGate {
         while hits.len() > usize::from(window_frames) {
             hits.pop_front();
         }
-        buffered.push(window.frame);
+        buffered.push(window.frame.to_vec());
         let count = hits.iter().filter(|hit| **hit).count() as u16;
         if count >= need {
             self.open(count, &buffered, out);
@@ -553,7 +740,7 @@ impl VoiceGate {
         }
         if Self::impossible(&hits, buffered.len(), need, window_frames) {
             for frame in buffered {
-                self.push_pre_roll(frame);
+                self.push_pre_roll(&frame);
             }
             return;
         }
@@ -561,7 +748,7 @@ impl VoiceGate {
             hits,
             buffered,
             barge_in,
-        };
+        }
     }
 
     /// Whether the remaining window can no longer hold enough voiced frames.
@@ -574,13 +761,13 @@ impl VoiceGate {
     fn open(&mut self, voiced: u16, buffered: &[Frame], out: &mut Vec<Segment>) {
         out.push(Segment::Start {
             diagnostic: self.diagnostic,
+            batch_only: self.smart_turn_enabled(),
         });
+        self.history.clear();
         let pre_roll = std::mem::take(&mut self.pre_roll);
-        for frame in pre_roll {
-            self.push_audio(&frame, out);
-        }
-        for frame in buffered {
+        for frame in pre_roll.iter().chain(buffered) {
             self.push_audio(frame, out);
+            self.remember(frame);
         }
         self.state = GateState::Active {
             voiced_frames: voiced,
@@ -588,12 +775,14 @@ impl VoiceGate {
             active_frames: buffered.len() as u16,
             tail: VecDeque::new(),
             speculative_sent: false,
+            turn_flight: None,
+            turn_recheck: None,
         };
     }
 
     fn active_frame(
         &mut self,
-        window: Window,
+        window: Window<'_>,
         utterance: ActiveUtterance,
         early_commit: bool,
         out: &mut Vec<Segment>,
@@ -604,39 +793,47 @@ impl VoiceGate {
             active,
             mut tail,
             mut speculative_sent,
+            mut turn_flight,
+            mut turn_recheck,
         } = utterance;
+        self.remember(window.frame);
         let active_frames = active.saturating_add(1);
         if self.smoothed >= self.config.continue_score {
             while let Some(frame) = tail.pop_front() {
                 self.push_audio(&frame, out);
             }
-            self.push_audio(&window.frame, out);
+            self.push_audio(window.frame, out);
             voiced = voiced.saturating_add(1);
             silence = 0;
             speculative_sent = false;
+            if turn_flight.is_some() {
+                // Speech resumed before the verdict landed: it is stale.
+                self.generation = self.generation.wrapping_add(1);
+            }
+            turn_flight = None;
+            turn_recheck = None;
         } else {
-            tail.push_back(window.frame);
+            tail.push_back(window.frame.to_vec());
             silence = silence.saturating_add(1);
-            if !speculative_sent && self.speculate(voiced, silence, &mut tail, out) {
-                speculative_sent = true;
-            }
-            if early_commit
-                && speculative_sent
-                && silence >= self.config.speculative_pause_frames
-                && voiced >= self.config.min_utterance_voiced_frames
-            {
-                self.commit(tail, true, out);
-                return;
-            }
-            if silence >= self.config.hangover_frames {
-                self.hangover_end(voiced, tail, speculative_sent, out);
+            if self.pause_frame(
+                voiced,
+                silence,
+                early_commit,
+                PauseBook {
+                    tail: &mut tail,
+                    speculative_sent: &mut speculative_sent,
+                    turn_flight: &mut turn_flight,
+                    turn_recheck: &mut turn_recheck,
+                },
+                out,
+            ) {
                 return;
             }
         }
         let paused = silence >= self.config.soft_pause_frames
             && active_frames >= self.config.soft_max_frames;
         if paused || active_frames >= self.config.hard_max_frames {
-            self.commit(tail, speculative_sent, out);
+            self.commit(tail, speculative_sent, 0, out);
             return;
         }
         self.state = GateState::Active {
@@ -645,6 +842,186 @@ impl VoiceGate {
             active_frames,
             tail,
             speculative_sent,
+            turn_flight,
+            turn_recheck,
+        };
+    }
+
+    /// Handles one silent frame, reporting whether the utterance just ended.
+    fn pause_frame(
+        &mut self,
+        voiced: u16,
+        silence: u16,
+        early_commit: bool,
+        book: PauseBook<'_>,
+        out: &mut Vec<Segment>,
+    ) -> bool {
+        if self.smart_turn_enabled() {
+            self.smart_pause(voiced, silence, book, out)
+        } else {
+            self.speculative_pause(voiced, silence, early_commit, book, out)
+        }
+    }
+
+    /// Handles one silent frame while Smart Turn decides the utterance.
+    fn smart_pause(
+        &mut self,
+        voiced: u16,
+        silence: u16,
+        book: PauseBook<'_>,
+        out: &mut Vec<Segment>,
+    ) -> bool {
+        let PauseBook {
+            tail,
+            turn_flight,
+            turn_recheck,
+            ..
+        } = book;
+        if voiced < self.config.min_utterance_voiced_frames {
+            if silence >= self.config.hangover_frames {
+                let tail = std::mem::take(tail);
+                self.hangover_end(voiced, tail, false, out);
+                return true;
+            }
+            return false;
+        }
+        let silence_ms = u64::from(silence) * u64::from(self.frame_ms);
+        if turn_flight.is_none() {
+            let due = match *turn_recheck {
+                Some(at) => silence >= at,
+                None => silence_ms >= u64::from(self.config.turn.trigger_ms),
+            };
+            if due {
+                let audio: Vec<f32> = self.history.iter().copied().collect();
+                out.push(Segment::TurnEval {
+                    generation: self.generation,
+                    audio,
+                });
+                *turn_flight = Some(self.generation);
+                *turn_recheck = None;
+                return false;
+            }
+        }
+        if silence_ms >= u64::from(self.config.turn.max_silence_ms) {
+            let tail = std::mem::take(tail);
+            self.commit(tail, false, 0, out);
+            return true;
+        }
+        false
+    }
+
+    /// Handles one silent frame while the gate speculates instead.
+    fn speculative_pause(
+        &mut self,
+        voiced: u16,
+        silence: u16,
+        early_commit: bool,
+        book: PauseBook<'_>,
+        out: &mut Vec<Segment>,
+    ) -> bool {
+        let PauseBook {
+            tail,
+            speculative_sent,
+            ..
+        } = book;
+        if !*speculative_sent && self.speculate(voiced, silence, tail, out) {
+            *speculative_sent = true;
+        }
+        if early_commit
+            && *speculative_sent
+            && silence >= self.config.speculative_pause_frames
+            && voiced >= self.config.min_utterance_voiced_frames
+        {
+            let tail = std::mem::take(tail);
+            self.commit(tail, true, 0, out);
+            return true;
+        }
+        if silence >= self.config.hangover_frames {
+            let tail = std::mem::take(tail);
+            self.hangover_end(voiced, tail, *speculative_sent, out);
+            return true;
+        }
+        false
+    }
+
+    /// Applies a finished end-of-turn evaluation.
+    ///
+    /// A verdict whose generation the gate has moved past is dropped, so a
+    /// speaker who resumed mid-evaluation is never cut off by their own pause.
+    /// A hold keeps the utterance open and re-checks after the next slice of
+    /// continued silence.
+    pub(crate) fn on_turn_result(
+        &mut self,
+        generation: u64,
+        prediction: TurnPrediction,
+        out: &mut Vec<Segment>,
+    ) {
+        let state = std::mem::replace(&mut self.state, GateState::Idle);
+        let verdict = match state {
+            GateState::Active {
+                voiced_frames,
+                silence_frames,
+                active_frames,
+                tail,
+                speculative_sent,
+                turn_flight,
+                turn_recheck,
+            } => Some((
+                GateState::Active {
+                    voiced_frames,
+                    silence_frames,
+                    active_frames,
+                    tail,
+                    speculative_sent,
+                    turn_flight,
+                    turn_recheck,
+                },
+                turn_flight,
+            )),
+            // Forced, idle or still waiting for an onset: nothing to apply,
+            // so the state goes straight back where it was.
+            other => {
+                self.state = other;
+                None
+            }
+        };
+        let Some((restore, turn_flight)) = verdict else {
+            return;
+        };
+        if turn_flight != Some(generation) {
+            // A verdict the gate already cancelled.
+            self.state = restore;
+            return;
+        }
+        if prediction.probability >= self.config.turn.threshold {
+            let tail = active_tail(restore);
+            self.commit(tail, false, prediction.latency_ms, out);
+            return;
+        }
+        // A mid-sentence pause: listen on, and ask again after 256 ms more.
+        self.state = match restore {
+            GateState::Active {
+                voiced_frames,
+                silence_frames,
+                active_frames,
+                tail,
+                speculative_sent,
+                ..
+            } => {
+                let recheck = silence_frames.saturating_add(recheck_frames(self.frame_ms));
+                GateState::Active {
+                    voiced_frames,
+                    silence_frames,
+                    active_frames,
+                    tail,
+                    speculative_sent,
+                    turn_flight: None,
+                    turn_recheck: Some(recheck),
+                }
+            }
+            // Only an active gate ever holds a verdict in flight, so this
+            // branch simply keeps whatever state it was handed.
+            other => other,
         };
     }
 
@@ -688,7 +1065,7 @@ impl VoiceGate {
         out: &mut Vec<Segment>,
     ) {
         if voiced >= self.config.min_utterance_voiced_frames {
-            self.commit(tail, speculative_sent, out);
+            self.commit(tail, speculative_sent, 0, out);
             return;
         }
         self.recycle(&mut tail);
@@ -699,9 +1076,16 @@ impl VoiceGate {
 
     /// Commits the utterance with the post-roll attached and recycles the rest.
     ///
-    /// A speculative pause already sent the post-roll, so the commit only closes
-    /// the stream and the host reuses the transcription it started early.
-    fn commit(&mut self, mut tail: VecDeque<Frame>, post_roll_sent: bool, out: &mut Vec<Segment>) {
+    /// A speculative pause already sent the post-roll, so the commit only
+    /// closes the stream and the host reuses the transcription it started
+    /// early.
+    fn commit(
+        &mut self,
+        mut tail: VecDeque<Frame>,
+        post_roll_sent: bool,
+        turn_detect_ms: u32,
+        out: &mut Vec<Segment>,
+    ) {
         if !post_roll_sent {
             for _ in 0..self.config.post_roll_frames {
                 let Some(frame) = tail.pop_front() else {
@@ -716,26 +1100,33 @@ impl VoiceGate {
         self.recycle(&mut tail);
         out.push(Segment::Commit {
             diagnostic: self.diagnostic,
+            turn_detect_ms,
         });
     }
 
     fn recycle(&mut self, tail: &mut VecDeque<Frame>) {
         for frame in tail.drain(..) {
-            self.push_pre_roll(frame);
+            self.push_pre_roll(&frame);
         }
     }
 
-    fn push_pre_roll(&mut self, frame: Frame) {
-        let cap = self.config.pre_roll_frames.max(1);
-        while self.pre_roll.len() >= cap {
+    fn push_pre_roll(&mut self, frame: &[f32]) {
+        while self.pre_roll.len() >= self.pre_roll_frames.max(1) {
             self.pre_roll.pop_front();
         }
-        self.pre_roll.push_back(frame);
+        self.pre_roll.push_back(frame.to_vec());
     }
 
-    fn push_audio(&mut self, frame: &Frame, out: &mut Vec<Segment>) {
+    fn push_audio(&mut self, frame: &[f32], out: &mut Vec<Segment>) {
         self.audio.extend_from_slice(frame);
         self.flush_chunks(out);
+    }
+
+    /// Keeps the utterance's rolling audio capped at the Smart Turn window.
+    fn remember(&mut self, frame: &[f32]) {
+        self.history.extend(frame.iter().copied());
+        let excess = self.history.len().saturating_sub(WINDOW_SAMPLES);
+        self.history.drain(..excess);
     }
 
     fn flush_chunks(&mut self, out: &mut Vec<Segment>) {
@@ -764,6 +1155,14 @@ impl VoiceGate {
     }
 }
 
+/// Takes the tail back out of a restored active state.
+fn active_tail(state: GateState) -> VecDeque<Frame> {
+    match state {
+        GateState::Active { tail, .. } => tail,
+        _ => VecDeque::new(),
+    }
+}
+
 fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.;
@@ -774,14 +1173,53 @@ fn rms(samples: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::smart_turn::TurnPrediction;
 
     /// A block size that is not a whole number of frames, like a real drain.
     const BLOCK: usize = 1_600;
     /// `f64` constants the synthetic signals use.
     const TAU: f64 = std::f64::consts::TAU;
 
+    /// A detector that scores by level, so the gate's framing is what the
+    /// tests observe instead of a real model's mood.
+    struct MockVad {
+        frame: usize,
+        resets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockVad {
+        fn boxed(frame: usize) -> Box<Self> {
+            Box::new(Self {
+                frame,
+                resets: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl VadDetector for MockVad {
+        fn frame_samples(&self) -> usize {
+            self.frame
+        }
+
+        fn predict(&mut self, frame: &[f32]) -> f32 {
+            if rms(frame) > 0.01 { 1.0 } else { 0.0 }
+        }
+
+        fn reset(&mut self) {
+            self.resets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn gate() -> VoiceGate {
         VoiceGate::with_preset(false, VadPreset::default())
+    }
+
+    /// A gate with a deterministic 512-sample detector and Smart Turn armed.
+    fn smart_gate() -> VoiceGate {
+        let mut gate = VoiceGate::with_detector(false, VadPreset::default(), MockVad::boxed(512));
+        gate.set_smart_turn_available(true);
+        gate
     }
 
     /// A voiced vowel: a harmonic stack shaped by a 4 Hz syllable envelope.
@@ -824,8 +1262,8 @@ mod tests {
         VOICE_RATE as usize * value as usize
     }
 
-    fn frames(value: usize) -> usize {
-        value * VAD_FRAME_SAMPLES
+    fn millis(value: u32) -> usize {
+        VOICE_RATE as usize * value as usize / 1_000
     }
 
     fn feed(gate: &mut VoiceGate, signal: &[f32], far: f32, out: &mut Vec<Segment>) {
@@ -881,11 +1319,36 @@ mod tests {
             .sum()
     }
 
+    /// The generations and audio lengths of every queued evaluation.
+    fn turn_evals(out: &[Segment]) -> Vec<(u64, usize)> {
+        out.iter()
+            .filter_map(|segment| match segment {
+                Segment::TurnEval {
+                    generation, audio, ..
+                } => Some((*generation, audio.len())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The generation of the single queued evaluation, if there is exactly one.
+    fn one_eval(out: &[Segment]) -> u64 {
+        let [(generation, _)] = turn_evals(out)[..] else {
+            panic!("exactly one evaluation was expected");
+        };
+        generation
+    }
+
+    /// Speech, then a pause long enough to queue an evaluation.
+    fn feed_pause(gate: &mut VoiceGate, out: &mut Vec<Segment>) {
+        feed(gate, &speech(seconds(1), 0.3), 0.0, out);
+        feed(gate, &vec![0.; seconds(1)], 0.0, out);
+    }
+
     #[test]
     fn a_pure_sine_is_rejected_as_a_single_tone() {
-        let tone = sine(frames(40), 0.6);
-        let frame: Frame = tone[frames(10)..frames(11)].try_into().unwrap();
-        assert!(is_single_tone(&frame));
+        let tone = sine(seconds(2), 0.6);
+        assert!(is_single_tone(&tone[256..512]));
         let mut gate = gate();
         let mut out = Vec::new();
         feed(&mut gate, &tone, 0.0, &mut out);
@@ -895,7 +1358,7 @@ mod tests {
 
     #[test]
     fn digital_silence_is_not_a_tone() {
-        let silence: Frame = [0.; VAD_FRAME_SAMPLES];
+        let silence = [0.; 256];
         assert!(
             !is_single_tone(&silence),
             "silence has no centre power, so it cannot be a tone"
@@ -909,7 +1372,10 @@ mod tests {
         feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
         assert!(matches!(
             out.first(),
-            Some(Segment::Start { diagnostic: false })
+            Some(Segment::Start {
+                diagnostic: false,
+                batch_only: false
+            })
         ));
         assert!(gate.active());
         feed(&mut gate, &vec![0.; seconds(2)], 0.0, &mut out);
@@ -948,7 +1414,7 @@ mod tests {
     fn a_short_noise_burst_never_opens_an_utterance() {
         let mut gate = gate();
         let mut out = Vec::new();
-        let mut burst = noise(frames(3), 0.5);
+        let mut burst = noise(256 * 3, 0.5);
         burst.extend(vec![0.; seconds(2)]);
         feed(&mut gate, &burst, 0.0, &mut out);
         assert_eq!(starts(&out), 0, "a click is shorter than the onset window");
@@ -959,7 +1425,7 @@ mod tests {
     fn a_burst_shorter_than_the_minimum_is_cancelled() {
         let mut gate = gate();
         let mut out = Vec::new();
-        feed(&mut gate, &speech(frames(6), 0.3), 0.0, &mut out);
+        feed(&mut gate, &speech(256 * 6, 0.3), 0.0, &mut out);
         assert_eq!(starts(&out), 1);
         feed(&mut gate, &vec![0.; seconds(2)], 0.0, &mut out);
         assert_eq!(cancels(&out), 1, "too few voiced frames to keep");
@@ -969,9 +1435,9 @@ mod tests {
 
     #[test]
     fn a_dip_during_the_onset_still_opens() {
-        let mut first = speech(frames(2), 0.3);
-        first.extend(vec![0.; frames(2)]);
-        first.extend(speech(frames(40), 0.3));
+        let mut first = speech(256 * 2, 0.3);
+        first.extend(vec![0.; 256 * 2]);
+        first.extend(speech(256 * 40, 0.3));
         let mut gate = gate();
         let mut out = Vec::new();
         feed(&mut gate, &first, 0.0, &mut out);
@@ -985,7 +1451,7 @@ mod tests {
     #[test]
     fn a_mid_sentence_pause_keeps_the_utterance_open() {
         let mut signal = speech(seconds(1), 0.3);
-        signal.extend(vec![0.; 450 * VOICE_RATE as usize / 1_000]);
+        signal.extend(vec![0.; millis(450)]);
         signal.extend(speech(seconds(1), 0.3));
         let mut gate = gate();
         let mut out = Vec::new();
@@ -1014,11 +1480,31 @@ mod tests {
             "the trailing silence must not be sent: {sent} of {}",
             signal.len()
         );
-        let post_roll = 7 * VAD_FRAME_SAMPLES;
+        let post_roll = 7 * 256;
         assert!(
             sent <= spoken + post_roll + 2 * BLOCK,
             "the commit stops after the post-roll: {sent} vs {}",
             spoken + post_roll
+        );
+    }
+
+    #[test]
+    fn the_pre_roll_covers_exactly_the_last_quarter_second() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        let spoken = speech(seconds(1), 0.3);
+        feed(&mut gate, &vec![0.; seconds(3)], 0.0, &mut out);
+        feed(&mut gate, &spoken, 0.0, &mut out);
+        assert_eq!(starts(&out), 1);
+        let sent = chunk_samples(&out);
+        assert!(
+            sent > spoken.len(),
+            "the pre-roll precedes the utterance: {sent} vs {}",
+            spoken.len()
+        );
+        assert!(
+            sent <= spoken.len() + millis(256) + 10 * 512 + BLOCK,
+            "only the last 256 ms of pre-roll is kept: {sent}"
         );
     }
 
@@ -1046,7 +1532,7 @@ mod tests {
         let mut out = Vec::new();
         feed(&mut gate, &vec![0.; seconds(2)], 0.0, &mut out);
         assert_eq!(starts(&out), 0, "silence is not speech");
-        feed(&mut gate, &sine(frames(40), 0.6), 0.0, &mut out);
+        feed(&mut gate, &sine(seconds(2), 0.6), 0.0, &mut out);
         assert_eq!(starts(&out), 0, "a tone after silence is still a tone");
         feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
         assert_eq!(
@@ -1063,7 +1549,7 @@ mod tests {
         feed(&mut gate, &speech(seconds(1), 0.02), 0.02, &mut out);
         assert_eq!(starts(&out), 0, "the echo of the speaker is not the user");
         let mut louder = speech(seconds(1), 0.3);
-        louder.extend(vec![0.; frames(2)]);
+        louder.extend(vec![0.; 256 * 2]);
         louder.extend(speech(seconds(1), 0.3));
         feed(&mut gate, &louder, 0.02, &mut out);
         assert_eq!(starts(&out), 1, "louder speech barges in");
@@ -1075,14 +1561,14 @@ mod tests {
     fn a_long_monologue_commits_at_a_pause() {
         let mut gate = gate();
         let mut out = Vec::new();
-        let talk = speech(frames(1_600), 0.3);
+        let talk = speech(256 * 1_600, 0.3);
         feed(&mut gate, &talk, 0.0, &mut out);
         assert_eq!(
             commits(&out),
             0,
             "no pause yet, so the utterance stays open"
         );
-        feed(&mut gate, &vec![0.; frames(200)], 0.0, &mut out);
+        feed(&mut gate, &vec![0.; 256 * 200], 0.0, &mut out);
         assert_eq!(commits(&out), 1, "the first natural pause commits");
         assert!(!gate.active());
         out.clear();
@@ -1094,7 +1580,7 @@ mod tests {
     fn a_long_monologue_commits_at_the_hard_limit() {
         let mut gate = gate();
         let mut out = Vec::new();
-        feed(&mut gate, &speech(frames(1_900), 0.3), 0.0, &mut out);
+        feed(&mut gate, &speech(256 * 1_900, 0.3), 0.0, &mut out);
         assert_eq!(commits(&out), 1, "30 s of speech is committed");
         assert!(!gate.active());
         out.clear();
@@ -1109,7 +1595,7 @@ mod tests {
         for _ in 0..25 {
             gate.push(
                 Block {
-                    samples: &[0.1; VAD_FRAME_SAMPLES],
+                    samples: &[0.1; 256],
                     hold: true,
                     automatic: false,
                     far: 0.0,
@@ -1126,7 +1612,7 @@ mod tests {
         );
         gate.push(
             Block {
-                samples: &[0.1; VAD_FRAME_SAMPLES],
+                samples: &[0.1; 256],
                 hold: false,
                 automatic: true,
                 far: 0.0,
@@ -1147,12 +1633,16 @@ mod tests {
         ] {
             for pause in [VadPause::Short, VadPause::Normal, VadPause::Long] {
                 for speculative in [true, false] {
-                    let preset = VadPreset {
-                        sensitivity,
-                        pause,
-                        speculative,
-                    };
-                    assert_eq!(VadPreset::decode(preset.encode()), preset);
+                    for turn_mode in [TurnMode::SmartTurn, TurnMode::Speculative] {
+                        let preset = VadPreset {
+                            sensitivity,
+                            pause,
+                            speculative,
+                            aec_enabled: true,
+                            turn_mode,
+                        };
+                        assert_eq!(VadPreset::decode(preset.encode()), preset);
+                    }
                 }
             }
         }
@@ -1161,10 +1651,14 @@ mod tests {
             VadPreset::default(),
             "unknown bits fall back to the default preset"
         );
-        assert!(
-            VadPreset::default().speculative,
-            "the low-latency path is the default"
-        );
+        assert!(VadPreset::default().speculative);
+        assert!(VadPreset::default().aec_enabled);
+        assert_eq!(VadPreset::default().turn_mode, TurnMode::SmartTurn);
+        let without_aec = VadPreset {
+            aec_enabled: false,
+            ..VadPreset::default()
+        };
+        assert_eq!(VadPreset::decode(without_aec.encode()), without_aec);
     }
 
     /// The number of silence frames before the gate reports the pause early.
@@ -1181,7 +1675,7 @@ mod tests {
         let mut gate = VoiceGate::with_preset(false, preset);
         let mut out = Vec::new();
         let mut signal = speech(seconds(1), 0.3);
-        signal.extend(vec![0.; frames(silence)]);
+        signal.extend(vec![0.; silence * 256]);
         feed(&mut gate, &signal, 0.0, &mut out);
         (gate, out)
     }
@@ -1221,7 +1715,7 @@ mod tests {
         let mut gate = gate();
         let mut out = Vec::new();
         let mut signal = speech(seconds(1), 0.3);
-        signal.extend(vec![0.; frames(usize::from(PAUSE) + 2)]);
+        signal.extend(vec![0.; usize::from(PAUSE) * 256 + 2 * 256]);
         feed(&mut gate, &signal, 0.0, &mut out);
         assert_eq!(speculative(&out), 1, "the pause is reported early");
         assert_eq!(commits(&out), 0, "the utterance is still open");
@@ -1239,7 +1733,7 @@ mod tests {
         let mut out = Vec::new();
         feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
         assert_eq!(commits(&out), 0, "nothing to commit yet");
-        let silence = vec![0.; frames(usize::from(PAUSE) + 2)];
+        let silence = vec![0.; usize::from(PAUSE) * 256 + 2 * 256];
         feed_hinted(&mut gate, &silence, 0.0, true, &mut out);
         assert_eq!(speculative(&out), 1);
         assert_eq!(
@@ -1260,7 +1754,7 @@ mod tests {
         let mut gate = gate();
         let mut out = Vec::new();
         feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
-        let silence = vec![0.; frames(usize::from(PAUSE) - 4)];
+        let silence = vec![0.; (usize::from(PAUSE) - 4) * 256];
         feed_hinted(&mut gate, &silence, 0.0, true, &mut out);
         assert_eq!(speculative(&out), 0, "the pause is not long enough yet");
         assert_eq!(commits(&out), 0);
@@ -1277,5 +1771,285 @@ mod tests {
         assert_eq!(speculative(&out), 0);
         assert_eq!(commits(&out), 1);
         assert!(!gate.active());
+    }
+
+    #[test]
+    fn smart_turn_starts_batch_only_and_never_speculates() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed_pause(&mut gate, &mut out);
+        assert_eq!(starts(&out), 1);
+        assert!(matches!(
+            out.first(),
+            Some(Segment::Start {
+                batch_only: true,
+                ..
+            })
+        ));
+        assert_eq!(speculative(&out), 0, "Smart Turn replaces the hint");
+        assert_eq!(
+            turn_evals(&out).len(),
+            1,
+            "the pause queues exactly one evaluation"
+        );
+        assert!(gate.active(), "the verdict has not arrived yet");
+        assert_eq!(commits(&out), 0);
+    }
+
+    #[test]
+    fn smart_turn_is_never_asked_during_speech() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed(&mut gate, &speech(seconds(3), 0.3), 0.0, &mut out);
+        assert_eq!(starts(&out), 1);
+        assert!(
+            turn_evals(&out).is_empty(),
+            "continuous speech never asks about a turn"
+        );
+        // A pause shorter than the trigger stays silent too.
+        out.clear();
+        let mut short_pause = vec![0.; millis(200)];
+        short_pause.extend(speech(seconds(1), 0.3));
+        feed(&mut gate, &short_pause, 0.0, &mut out);
+        assert!(
+            turn_evals(&out).is_empty(),
+            "a 200 ms pause is shorter than the 288 ms trigger"
+        );
+        assert!(gate.active());
+    }
+
+    #[test]
+    fn a_complete_verdict_commits_with_its_latency() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed_pause(&mut gate, &mut out);
+        let generation = one_eval(&out);
+        gate.on_turn_result(
+            generation,
+            TurnPrediction {
+                probability: 0.9,
+                latency_ms: 42,
+            },
+            &mut out,
+        );
+        assert_eq!(commits(&out), 1);
+        assert!(!gate.active());
+        assert!(matches!(
+            out.last(),
+            Some(Segment::Commit {
+                turn_detect_ms: 42,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_hold_keeps_listening_and_joins_the_follow_up_speech() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed_pause(&mut gate, &mut out);
+        let first = one_eval(&out);
+        gate.on_turn_result(
+            first,
+            TurnPrediction {
+                probability: 0.1,
+                latency_ms: 5,
+            },
+            &mut out,
+        );
+        assert_eq!(commits(&out), 0, "a hold keeps the utterance open");
+        assert!(gate.active());
+        // The speaker resumes, then pauses again: one utterance, two verdicts.
+        let mut resumed = speech(seconds(1), 0.3);
+        resumed.extend(vec![0.; seconds(1)]);
+        feed(&mut gate, &resumed, 0.0, &mut out);
+        assert_eq!(starts(&out), 1, "the follow-up is the same utterance");
+        let evals = turn_evals(&out);
+        assert_eq!(evals.len(), 2, "the second pause asks again");
+        assert_eq!(
+            evals[1].0, first,
+            "a completed hold keeps the utterance's generation"
+        );
+        gate.on_turn_result(
+            evals[1].0,
+            TurnPrediction {
+                probability: 0.9,
+                latency_ms: 7,
+            },
+            &mut out,
+        );
+        assert_eq!(commits(&out), 1);
+        assert!(!gate.active());
+        assert!(matches!(
+            out.last(),
+            Some(Segment::Commit {
+                turn_detect_ms: 7,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_stale_verdict_from_before_the_resume_is_ignored() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed_pause(&mut gate, &mut out);
+        let stale = one_eval(&out);
+        // The speaker resumes before the verdict lands.
+        let mut resumed = speech(seconds(1), 0.3);
+        resumed.extend(vec![0.; seconds(1)]);
+        feed(&mut gate, &resumed, 0.0, &mut out);
+        gate.on_turn_result(
+            stale,
+            TurnPrediction {
+                probability: 0.9,
+                latency_ms: 1,
+            },
+            &mut out,
+        );
+        assert_eq!(
+            commits(&out),
+            0,
+            "a verdict the resume already cancelled must not commit"
+        );
+        assert!(gate.active());
+        let evals = turn_evals(&out);
+        assert_eq!(evals.len(), 2);
+        assert_eq!(evals[1].0, stale + 1);
+        gate.on_turn_result(
+            evals[1].0,
+            TurnPrediction {
+                probability: 0.9,
+                latency_ms: 3,
+            },
+            &mut out,
+        );
+        assert_eq!(commits(&out), 1);
+    }
+
+    #[test]
+    fn a_hung_verdict_commits_at_the_silence_cap() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed_pause(&mut gate, &mut out);
+        let _generation = one_eval(&out);
+        // The verdict never arrives, so the safety cap ends the utterance.
+        feed(&mut gate, &vec![0.; seconds(3)], 0.0, &mut out);
+        assert_eq!(
+            commits(&out),
+            1,
+            "two seconds of silence commit without a verdict"
+        );
+        assert!(!gate.active());
+        assert!(matches!(
+            out.last(),
+            Some(Segment::Commit {
+                turn_detect_ms: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_hold_rechecks_after_a_quarter_second_of_more_silence() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed_pause(&mut gate, &mut out);
+        let first = one_eval(&out);
+        gate.on_turn_result(
+            first,
+            TurnPrediction {
+                probability: 0.1,
+                latency_ms: 2,
+            },
+            &mut out,
+        );
+        out.clear();
+        feed(&mut gate, &vec![0.; millis(320)], 0.0, &mut out);
+        assert_eq!(
+            turn_evals(&out).len(),
+            1,
+            "256 ms of continued silence asks again"
+        );
+        assert_eq!(commits(&out), 0, "the utterance is still open");
+    }
+
+    #[test]
+    fn a_too_short_burst_is_cancelled_in_smart_turn_mode_too() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed(&mut gate, &speech(512 * 6, 0.3), 0.0, &mut out);
+        assert_eq!(starts(&out), 1);
+        feed(&mut gate, &vec![0.; seconds(2)], 0.0, &mut out);
+        assert!(
+            turn_evals(&out).is_empty(),
+            "a burst below the minimum never asks Smart Turn"
+        );
+        assert_eq!(cancels(&out), 1, "too few voiced frames to keep");
+        assert_eq!(commits(&out), 0);
+    }
+
+    #[test]
+    fn the_speculative_path_takes_over_while_the_models_are_missing() {
+        let mut gate = smart_gate();
+        gate.set_smart_turn_available(false);
+        let mut out = Vec::new();
+        feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
+        // Without the model only the classic hangover can end the utterance,
+        // which waits longer than the trigger the verdict would have used.
+        feed(&mut gate, &vec![0.; seconds(2)], 0.0, &mut out);
+        assert!(matches!(
+            out.first(),
+            Some(Segment::Start {
+                batch_only: false,
+                ..
+            })
+        ));
+        assert_eq!(speculative(&out), 1, "the classic hint reports the pause");
+        assert!(
+            turn_evals(&out).is_empty(),
+            "no evaluation is queued without the model"
+        );
+        assert_eq!(commits(&out), 1);
+        assert!(matches!(
+            out.last(),
+            Some(Segment::Commit {
+                turn_detect_ms: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_detector_swap_mid_utterance_waits_for_the_utterance_to_end() {
+        let mut gate = smart_gate();
+        let mut out = Vec::new();
+        feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
+        assert_eq!(gate.frame_samples(), 512);
+        gate.swap_detector(MockVad::boxed(256));
+        assert_eq!(
+            gate.frame_samples(),
+            512,
+            "an open utterance keeps its own framing"
+        );
+        assert!(gate.active());
+        // The utterance ends, and only then does the new detector take over.
+        gate.discard();
+        assert_eq!(
+            gate.frame_samples(),
+            256,
+            "an idle gate adopts the swapped detector"
+        );
+    }
+
+    #[test]
+    fn a_swapped_detector_frames_the_next_utterance() {
+        let mut gate = VoiceGate::with_detector(false, VadPreset::default(), MockVad::boxed(512));
+        assert_eq!(gate.frame_samples(), 512);
+        gate.swap_detector(MockVad::boxed(256));
+        assert_eq!(gate.frame_samples(), 256, "an idle gate swaps at once");
+        let mut out = Vec::new();
+        feed(&mut gate, &speech(seconds(1), 0.3), 0.0, &mut out);
+        assert_eq!(starts(&out), 1, "the swapped detector still opens");
     }
 }

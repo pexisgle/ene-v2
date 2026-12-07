@@ -64,9 +64,11 @@ pub(super) fn toggle_speaker(window: &mut Window) {
 pub(super) fn microphone(window: &mut Window) -> Option<&Capture> {
     if window.capture.is_none() {
         let opened = Capture::open(
+            window.playback.far_end(),
             window.playback.amplitude(),
             window.local.vad,
             Arc::clone(&window.early_commit),
+            window.models.clone(),
             window.events.clone(),
         );
         match opened {
