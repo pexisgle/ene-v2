@@ -1,19 +1,24 @@
-//! The eight roles of the assignment table and the icon each one carries.
+//! The roles of the assignment table and the icon each one carries.
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
 
-/// The eight roles, in the order the assignment table lists them.
+/// The roles, in the order the assignment table lists them: the ones a model
+/// call runs for first, then the ones that drive the voice and the eyes.
 pub(super) const ROLES: &[(Role, &str)] = &[
     (Role::Dialogue, "対話"),
     (Role::Work, "作業"),
     (Role::Perception, "知覚"),
     (Role::Reflection, "記憶の整理"),
     (Role::Policy, "安全判定"),
+    (Role::Reflex, "反射"),
     (Role::Embedding, "埋め込み"),
     (Role::Synthesis, "音声合成"),
     (Role::Transcription, "音声認識"),
 ];
+
+/// What the reflex role does, shown in its row as the hint it carries.
+pub(super) const REFLEX_HINT: &str = "話し終えた直後の即答。本回答はこのあと対話モデルがする。軽量・高速なモデルと推論オフを推奨。未設定なら使わない。";
 
 /// The icon the assignment table shows beside each role.
 pub(super) const fn role_icon(role: Role) -> Icon {
@@ -23,6 +28,7 @@ pub(super) const fn role_icon(role: Role) -> Icon {
         Role::Perception => Icon::Eye,
         Role::Reflection => Icon::BookUser,
         Role::Policy => Icon::Shield,
+        Role::Reflex => Icon::Gauge,
         Role::Embedding => Icon::Search,
         Role::Synthesis => Icon::Volume2,
         Role::Transcription => Icon::Mic,
@@ -119,10 +125,23 @@ fn role_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_xs()
-                .truncate()
-                .text_color(if assigned { theme.ink } else { theme.ink_muted })
-                .child(summary),
+                .v_flex()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(if assigned { theme.ink } else { theme.ink_muted })
+                        .child(summary),
+                )
+                // The reflex role is the one a reader has to be told about:
+                // it is optional and only shortens the wait for the answer.
+                .children((role == Role::Reflex).then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.ink_placeholder)
+                        .child(REFLEX_HINT)
+                })),
         )
         .child(role_pill(settings, companion, role, assigned, cx))
         .into_any_element()

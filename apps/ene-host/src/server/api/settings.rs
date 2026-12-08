@@ -103,9 +103,23 @@ impl w::SettingsService for Api {
             .await
             .map_err(rpc)?;
         let ids = model.models().await.map_err(rpc)?;
+        let reasoning = ids
+            .iter()
+            .map(|id| w::ModelReasoning {
+                id: id.clone(),
+                levels: models
+                    .catalog
+                    .reasoning_levels(&model.connection, id)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
         Response::ok(w::ModelList {
             ids,
             connection_revision,
+            reasoning,
             ..Default::default()
         })
     }

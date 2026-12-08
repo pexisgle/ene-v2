@@ -109,12 +109,11 @@ impl Actor {
             {
                 return Err(invalid("model role must be assigned once"));
             }
-            if store::get::<w::Connection>(&mut db, "connection", &model.connection_id)
-                .await?
-                .is_none()
-            {
-                return Err(missing("provider not found"));
-            }
+            let connection =
+                store::get::<w::Connection>(&mut db, "connection", &model.connection_id)
+                    .await?
+                    .ok_or_else(|| missing("provider not found"))?;
+            validate_effort(&self.models.catalog, &connection, model)?;
         }
         drop(db);
         let saved = save_setting(&self.db, value).await?;
@@ -168,6 +167,8 @@ impl Actor {
                 .await?;
         }
         tx.commit().await?;
+        // The connection's key and its revision both may have changed.
+        self.models.forget_credential(&value.id);
         self.models.mcp.evict(&value.id).await;
         Ok(value)
     }
@@ -239,7 +240,10 @@ impl Actor {
         let response = w::Empty::default();
         tx.commit().await?;
         match kind {
-            "connection" => self.models.mcp.evict(&request.id).await,
+            "connection" => {
+                self.models.forget_credential(&request.id);
+                self.models.mcp.evict(&request.id).await;
+            }
             "character" => self.announce_snapshot().await?,
             "companion" => {
                 crate::voice::stop_speech(self, &request.id);
@@ -260,6 +264,28 @@ impl Actor {
         }
         Ok(response)
     }
+}
+
+/// Refuses an effort the model does not offer.
+///
+/// A model the host's catalog does not know is answered from its provider's
+/// table, so only a level the provider itself rules out is refused here.
+fn validate_effort(
+    catalog: &crate::model::catalog::ModelCatalog,
+    connection: &w::Connection,
+    model: &w::ModelSelection,
+) -> Result<()> {
+    let Some(effort) = model.reasoning_effort.as_known() else {
+        return Ok(());
+    };
+    if effort == w::ReasoningEffort::Unspecified
+        || catalog
+            .reasoning_levels(connection, &model.model)
+            .contains(&effort)
+    {
+        return Ok(());
+    }
+    Err(invalid("model does not offer that reasoning effort"))
 }
 
 pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {

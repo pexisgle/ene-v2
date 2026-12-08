@@ -45,11 +45,9 @@ pub(super) fn apply_update(
         Update::Models {
             connection,
             role,
-            revision,
-            ids,
+            list,
         } => {
-            this.settings
-                .receive_models(connection, revision, role, ids);
+            this.settings.receive_models(connection, role, list);
         }
         Update::ConnectionWrite { key, saved_id } => {
             this.settings.finish_connection_write(&key, saved_id)

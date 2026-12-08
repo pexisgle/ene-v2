@@ -5,13 +5,17 @@
 //! needs and reaches the single actor through `Host::call`, which is what keeps
 //! a long generation off the actor thread.
 
-use super::dialogue::{SpeculativePlan, dynamic, speculative_plan};
+use super::dialogue::{
+    HEAD_AFTER_REFLEX_INSTRUCTION, REFLEX_ECHO, REFLEX_INSTRUCTION, SpeculativePlan, dynamic,
+    speculative_plan,
+};
 use super::*;
 use crate::voice::PreparedSpeech;
 use crate::voice::latency::TurnTrace;
 use anyhow::Context as _;
 use ene_core::speech_chunker::SpeechChunker;
 use rig_core::{completion::CompletionResponse, message::StopReason};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,12 +26,32 @@ const RECALL_TIMEOUT: Duration = Duration::from_millis(250);
 /// The recall answer a speculative turn hands the committed one.
 type RecallRx = tokio::sync::oneshot::Receiver<Option<Vec<w::Memory>>>;
 
+/// The speech engine a turn is warming, which the first clause awaits.
+type PrepareRx = tokio::sync::oneshot::Receiver<Option<PreparedSpeech>>;
+
 /// The character sequence a grouped companion opens with to stay silent.
 const SILENT_PREFIX: &str = "<silent/>";
 
 /// How much of a reply a grouped companion must write before the host knows it
 /// is not opening with [`SILENT_PREFIX`].
 const SILENT_PREFIX_LEN: usize = 9;
+
+/// How long the reflex may take before the head answers without it. A reflex
+/// that misses this budget is no longer a reflex, so it is discarded.
+const REFLEX_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The most tokens one reflex utterance may spend: a clause or two, answered
+/// at once rather than composed.
+const REFLEX_MAX_TOKENS: u64 = 80;
+
+/// Which of a turn's two stages a streamed reply belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The head, which always answers and may use every tool.
+    Head,
+    /// The reflex, which answers first and is never waited for.
+    Reflex,
+}
 
 /// What a spawned dialogue turn needs from the actor it was started on. It owns
 /// clones, and the model roles resolved before it was spawned, so the turn can
@@ -39,15 +63,21 @@ pub(super) struct TurnRunner {
     pub(super) db: sqlx::SqlitePool,
     pub(super) dialogue: (w::ModelSelection, w::Connection),
     pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
+    /// The fast model this turn opens with, when the companion has one.
+    pub(super) reflex: Option<(w::ModelSelection, w::Connection)>,
 }
 
 impl TurnRunner {
-    /// Retrieves the memories this turn may recall, then generates the reply.
+    /// Answers one spoken turn: the reflex when this turn has one, then the
+    /// head, which always answers.
     ///
-    /// The model, the device capabilities, the recall and the speech engine are
-    /// all resolved at once: each of them is a round-trip the first clause would
-    /// otherwise wait for one after another.
-    pub(super) async fn reply(
+    /// Both stages run in this one job, so the order the listener reads and
+    /// hears them in is the order they ran in, and the turn's cancel token ends
+    /// them both. The head's own preparation - its model, its tools and the
+    /// embedding recall - runs while the reflex answers, so the two stages
+    /// share the wait instead of adding it; only its request waits for the
+    /// reflex's text.
+    pub(super) async fn answer(
         &self,
         dialogue: &Arc<Dialogue>,
         context: &mut Conversation,
@@ -66,21 +96,264 @@ impl TurnRunner {
                 draft: None,
             },
         };
-        let drafted = draft.is_some();
-        let Resolved {
-            model,
-            tools,
+        // The reflex reads a snapshot of the conversation as it stands, while
+        // the head's recall rewrites the live memories beside it. A turn the
+        // head answers alone takes no snapshot at all.
+        let answering = self.reflex.as_ref().map(|_| context.clone());
+        let (reflex, resolved) = tokio::join!(
+            self.reflex_stage(dialogue, answering.as_ref(), &trace),
+            self.prepare(dialogue, context, recalled, &trace),
+        );
+        let resolved = resolved?;
+        let mut draft = draft;
+        let mut speech = None;
+        if let Some(spoken) = reflex {
+            // The reflex is carried beside the history, not in it: the head
+            // answers the input the reflex answered, and the reflex it already
+            // spoke follows that input inside the same message.
+            context.reflex = Some(spoken.text);
+            speech = spoken.speech;
+            // A draft wrote its answer before the reflex said anything, so it
+            // cannot answer for it.
+            if let Some(turn) = speculative.as_mut() {
+                turn.abandon();
+            }
+            draft = None;
+        }
+        let head = HeadAsk {
+            resolved,
+            draft,
             speech,
-        } = Box::pin(self.prepare(dialogue, context, recalled, &trace)).await?;
+        };
+        self.head(dialogue, context, trace, head).await
+    }
+
+    /// Runs the reflex stage and answers what it left for the head.
+    ///
+    /// The reflex's text is persisted with the turn's own id and left in the
+    /// head's history, so the head answers what the companion just said instead
+    /// of repeating it.
+    async fn reflex_stage(
+        &self,
+        dialogue: &Arc<Dialogue>,
+        snapshot: Option<&Conversation>,
+        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+    ) -> Option<ReflexSpoken> {
+        // A turn the head answers alone has no reflex to run.
+        let context = snapshot?;
+        let Some((text, speech)) = self.reflex(dialogue, context, trace).await else {
+            // Nothing of a reflex the turn gave up on stays: the text it already
+            // streamed is cleared, and the audio it queued stops where it is.
+            self.discard_reflex(dialogue).await;
+            return None;
+        };
+        // The reflex has been read and heard: the head opens a bubble of its
+        // own rather than growing the one the reflex streamed into.
+        let _reset = follows(&self.host, dialogue, String::new(), true).await;
+        Some(ReflexSpoken { text, speech })
+    }
+
+    /// Drops what a reflex that will not answer streamed before it was given up
+    /// on: the bubble it grew and the utterance it opened.
+    async fn discard_reflex(&self, dialogue: &Arc<Dialogue>) {
+        let _reset = follows(&self.host, dialogue, String::new(), true).await;
+        let companion = dialogue.companion.clone();
+        let _stopped = self
+            .host
+            .call(move |actor| {
+                Box::pin(async move {
+                    crate::voice::stop_speech(actor, &companion);
+                    Ok::<(), anyhow::Error>(())
+                })
+            })
+            .await;
+    }
+
+    /// Answers at once with the reflex model, streaming its text and speech.
+    ///
+    /// Answers the text it persisted and the utterance the head continues, or
+    /// `None` when the reflex had nothing to say, failed, or missed
+    /// [`REFLEX_TIMEOUT`]: the head then answers on its own.
+    async fn reflex(
+        &self,
+        dialogue: &Arc<Dialogue>,
+        context: &Conversation,
+        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+    ) -> Option<(String, Option<tokio::sync::mpsc::Sender<String>>)> {
+        let (selection, connection) = self.reflex.clone()?;
+        let dynamic = reflex_prompt(context)?;
+        let tools = self.reflex_tools(dialogue).await;
+        let model = self.reflex_model(dialogue, (selection, connection)).await?;
+        let streamed = self
+            .reflex_output(
+                dialogue,
+                context,
+                trace,
+                ReflexAsk {
+                    model: &model,
+                    tools,
+                    dynamic: &dynamic,
+                },
+            )
+            .await?;
+        let text = reflex_text(&streamed.text)?;
+        // The reflex becomes the companion's own message only while this turn
+        // is still the companion's current one.
+        if !self.keep_reflex(dialogue, &text).await {
+            return None;
+        }
+        Some((text, streamed.speech))
+    }
+
+    /// The tools a reflex answer may use.
+    ///
+    /// Only the device's `body.*` gestures reach the reflex: work, schedules,
+    /// memories and skills are the head's. An execution still runs through the
+    /// head's own path, so the approval a gesture needs is bound to this turn
+    /// exactly as it always was.
+    async fn reflex_tools(&self, dialogue: &Arc<Dialogue>) -> Vec<ToolDefinition> {
+        super::capabilities::definitions_matching(&self.host, &dialogue.companion, |capability| {
+            capability.name.starts_with("body.")
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "the reflex answered without device capabilities");
+            Vec::new()
+        })
+    }
+
+    /// The reflex's own model, resolved before its budget runs out.
+    async fn reflex_model(
+        &self,
+        dialogue: &Arc<Dialogue>,
+        selection: (w::ModelSelection, w::Connection),
+    ) -> Option<crate::model::Model> {
+        let (selection, connection) = selection;
+        let model = tokio::select! {
+            () = dialogue.cancel.cancelled() => return None,
+            model = self.models.model(selection, connection) => model,
+        };
+        match model {
+            Ok(model) => Some(model.cached_for(&dialogue.companion)),
+            Err(error) => {
+                tracing::debug!(%error, "the reflex model was not resolved");
+                None
+            }
+        }
+    }
+
+    /// Streams the reflex's single answer to the listener, text and speech.
+    ///
+    /// The answer is dropped where it stands when it misses
+    /// [`REFLEX_TIMEOUT`]: nothing of it is kept, and the head answers at once.
+    async fn reflex_output(
+        &self,
+        dialogue: &Arc<Dialogue>,
+        context: &Conversation,
+        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        ask: ReflexAsk<'_>,
+    ) -> Option<Streamed> {
+        let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
+        let speaker = Speaker::new(self.start_speech(dialogue), trace.clone(), Stage::Reflex);
+        let stage = async {
+            tokio::join!(
+                generate_reflex(
+                    dialogue,
+                    ReflexGeneration {
+                        host: &self.host,
+                        model: ask.model,
+                        tools: ask.tools,
+                        prompt: context.prompt(ask.dynamic, &context.input),
+                        progress: output,
+                    },
+                ),
+                observe_reply(&self.host, dialogue, receive, speaker, false),
+            )
+        };
+        let (generation, observed) = tokio::select! {
+            () = dialogue.cancel.cancelled() => return None,
+            () = tokio::time::sleep(REFLEX_TIMEOUT) => {
+                // Too slow to be a reflex: what it streamed is left for the turn
+                // to clear, and nothing of it is kept.
+                tracing::debug!("the reflex missed its budget and was discarded");
+                return None;
+            }
+            answered = stage => answered,
+        };
+        match generation {
+            Ok(text) => Some(Streamed {
+                text,
+                speech: observed.speech,
+            }),
+            Err(error) => {
+                tracing::debug!(%error, "the reflex failed to answer");
+                None
+            }
+        }
+    }
+
+    /// Journals the reflex reply on the actor, identity-checked like any other
+    /// completion of this turn.
+    async fn keep_reflex(&self, dialogue: &Arc<Dialogue>, text: &str) -> bool {
+        let dialogue = dialogue.clone();
+        let message = Message {
+            id: id(),
+            turn_id: dialogue.turn.clone(),
+            role: Role::Assistant,
+            text: text.to_owned(),
+            time: now(),
+        };
+        self.host
+            .call(move |actor| {
+                Box::pin(async move {
+                    if dialogue.cancel.is_cancelled() || !actor.is_current_turn(&dialogue) {
+                        return Ok(false);
+                    }
+                    actor
+                        .append_message(&dialogue.companion, message, None)
+                        .await?;
+                    Ok(true)
+                })
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "the reflex reply was not appended");
+                false
+            })
+    }
+
+    /// Runs the head: every tool, the configured effort, and the whole answer.
+    async fn head(
+        &self,
+        dialogue: &Arc<Dialogue>,
+        context: &mut Conversation,
+        trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        ask: HeadAsk,
+    ) -> Result<(String, bool, crate::model::TurnUsage)> {
+        let HeadAsk {
+            resolved,
+            draft,
+            speech,
+        } = ask;
+        let Resolved { model, tools } = resolved;
+        let drafted = draft.is_some();
+        let input = head_input(context);
         let dynamic = dynamic(
             &context.state,
             &context.memories,
             context.observation.as_ref(),
             &context.notices,
         )?;
+        // An utterance the reflex already opened needs no warm-up: the head
+        // speaks through the engine it is holding.
+        let warm = if speech.is_some() {
+            None
+        } else {
+            self.start_speech(dialogue)
+        };
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
         let progress = (dialogue.trigger != Trigger::Schedule).then_some(output);
-        let speaker = Speaker::new(speech, trace.clone());
+        let speaker = Speaker::new(warm, trace.clone(), Stage::Head).continuing(speech);
         let (generation, observed) = tokio::join!(
             generate(
                 dialogue,
@@ -88,7 +361,7 @@ impl TurnRunner {
                     host: &self.host,
                     model: &model,
                     tools,
-                    prompt: context.prompt(&dynamic),
+                    prompt: context.prompt(&dynamic, &input),
                     progress,
                     draft,
                 },
@@ -105,7 +378,10 @@ impl TurnRunner {
         Ok((reply, observed.streamed, usage))
     }
 
-    /// Resolves everything the first clause waits for, concurrently.
+    /// Resolves everything the head's first clause waits for, concurrently.
+    ///
+    /// It runs beside the reflex, so the head's request leaves as soon as the
+    /// reflex's text is complete rather than after a resolution of its own.
     async fn prepare(
         &self,
         dialogue: &Arc<Dialogue>,
@@ -114,47 +390,47 @@ impl TurnRunner {
         trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
     ) -> Result<Resolved> {
         let (selection, connection) = self.dialogue.clone();
-        let cancel = &dialogue.cancel;
-        let (model, tools, retrieved, speech) = tokio::join!(
+        let (model, tools, retrieved) = tokio::join!(
             self.models.model(selection, connection),
-            super::capabilities::definitions(&self.host, &dialogue.companion),
+            self.tools(dialogue),
             self.retrieve(dialogue, context, recalled, trace),
-            self.speech(dialogue, cancel),
         );
         retrieved?;
         Ok(Resolved {
-            model: model?,
+            model: model?.cached_for(&dialogue.companion),
             tools: tools?,
-            speech,
         })
     }
 
-    /// Resolves and warms the engine this turn speaks through.
+    /// Starts warming the engine this turn speaks through, without waiting for
+    /// it.
     ///
-    /// A turn that will not speak resolves nothing, and one that cannot prepare
-    /// its engine speaks through the ordinary path instead.
-    async fn speech(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        cancel: &CancellationToken,
-    ) -> Option<PreparedSpeech> {
+    /// A turn that will not speak starts nothing, and one whose engine cannot
+    /// be prepared speaks through the ordinary path instead. The warm-up stops
+    /// with the turn, and its answer is dropped when the reply never speaks.
+    fn start_speech(&self, dialogue: &Arc<Dialogue>) -> Option<PrepareRx> {
         if dialogue.trigger == Trigger::Schedule {
             return None;
         }
-        let companion = dialogue.companion.clone();
-        let setup = self
-            .host
-            .call(move |actor| {
-                let companion = companion.clone();
-                Box::pin(async move { crate::voice::speech_setup(actor, &companion).await })
-            })
-            .await
-            .ok()??;
-        let prepared = crate::voice::prepare_speech(&self.models, &self.db, setup, cancel).await;
-        if let Err(error) = &prepared {
-            tracing::debug!(%error, "the speech engine was not prepared");
-        }
-        prepared.ok()
+        let warmup = SpeechWarmup {
+            host: self.host.clone(),
+            models: self.models.clone(),
+            db: self.db.clone(),
+            companion: dialogue.companion.clone(),
+            cancel: dialogue.cancel.clone(),
+        };
+        let (prepared, speech) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _closed = prepared.send(warmup.prepare().await);
+        });
+        Some(speech)
+    }
+
+    /// The dialogue's own tools, then the device capabilities it may call.
+    async fn tools(&self, dialogue: &Arc<Dialogue>) -> Result<Vec<ToolDefinition>> {
+        let mut tools = dialogue_tools(dialogue.trigger)?;
+        tools.extend(super::capabilities::definitions(&self.host, &dialogue.companion).await?);
+        Ok(tools)
     }
 
     /// Replaces the turn's memories with the ones the embedding role recalled.
@@ -220,11 +496,54 @@ impl TurnRunner {
     }
 }
 
-/// The three answers the first clause waits for.
+/// The answers the head's first clause waits for.
 struct Resolved {
     model: crate::model::Model,
     tools: Vec<ToolDefinition>,
-    speech: Option<PreparedSpeech>,
+}
+
+/// What the head opens with: its resolved model and tools, the draft it may
+/// still answer from, and the utterance a reflex already opened for it.
+struct HeadAsk {
+    resolved: Resolved,
+    draft: Option<Draft>,
+    speech: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
+/// What a completed reflex left for the head.
+struct ReflexSpoken {
+    text: String,
+    /// The utterance the reflex spoke into, which the head continues.
+    speech: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
+/// The engine one turn speaks through, resolved and warmed in the background.
+struct SpeechWarmup {
+    host: Host,
+    models: crate::model::Models,
+    db: sqlx::SqlitePool,
+    companion: String,
+    cancel: CancellationToken,
+}
+
+impl SpeechWarmup {
+    async fn prepare(self) -> Option<PreparedSpeech> {
+        let companion = self.companion;
+        let setup = self
+            .host
+            .call(move |actor| {
+                let companion = companion.clone();
+                Box::pin(async move { crate::voice::speech_setup(actor, &companion).await })
+            })
+            .await
+            .ok()??;
+        let prepared =
+            crate::voice::prepare_speech(&self.models, &self.db, setup, &self.cancel).await;
+        if let Err(error) = &prepared {
+            tracing::debug!(%error, "the speech engine was not prepared");
+        }
+        prepared.ok()
+    }
 }
 
 /// What one ordinary generation runs with.
@@ -235,6 +554,110 @@ struct Generation<'a> {
     prompt: Prompt<'a>,
     progress: Option<tokio::sync::mpsc::Sender<Option<String>>>,
     draft: Option<Draft>,
+}
+
+/// What one reflex answer streamed.
+struct Streamed {
+    text: String,
+    /// The utterance the reflex spoke into, which the head continues.
+    speech: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
+/// The reflex's dynamic tail: the head's own dynamic context, and what the
+/// reflex is told to do with it.
+///
+/// The instruction lives in the tail rather than in the system prompt, so the
+/// static prefix this prompt shares with the head's is unchanged and the
+/// provider's prompt cache keeps it.
+fn reflex_prompt(context: &Conversation) -> Option<String> {
+    let dynamic = match dynamic(
+        &context.state,
+        &context.memories,
+        context.observation.as_ref(),
+        &context.notices,
+    ) {
+        Ok(dynamic) => dynamic,
+        Err(error) => {
+            tracing::debug!(%error, "the reflex prompt could not be built");
+            return None;
+        }
+    };
+    Some(format!("{dynamic}{REFLEX_INSTRUCTION}"))
+}
+
+/// The head's latest input, with what the companion already said after it.
+///
+/// The reflex and the instruction that follows it ride in the same user message
+/// as the input, behind it: a trailing assistant turn reads as a prefill of the
+/// answer to some providers, and the companion already spoke what it says.
+fn head_input(context: &Conversation) -> Cow<'_, str> {
+    let Some(reflex) = &context.reflex else {
+        return Cow::Borrowed(&context.input);
+    };
+    Cow::Owned(format!(
+        "{}
+{REFLEX_ECHO}
+{reflex}{HEAD_AFTER_REFLEX_INSTRUCTION}",
+        context.input
+    ))
+}
+
+/// The reflex's text when it said something the listener may keep: a reply
+/// that is empty or only opens with [`SILENT_PREFIX`] is nothing to answer.
+fn reflex_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty() && text != SILENT_PREFIX).then(|| text.to_owned())
+}
+
+/// Everything one reflex answer asks with: its own model, the gestures it may
+/// call, and the prompt tail that tells it to answer at once.
+struct ReflexAsk<'a> {
+    model: &'a crate::model::Model,
+    tools: Vec<ToolDefinition>,
+    dynamic: &'a str,
+}
+
+/// What one reflex answer runs with.
+struct ReflexGeneration<'a> {
+    host: &'a Host,
+    model: &'a crate::model::Model,
+    tools: Vec<ToolDefinition>,
+    prompt: Prompt<'a>,
+    progress: tokio::sync::mpsc::Sender<Option<String>>,
+}
+
+/// Streams the reflex's single answer and takes at most one tool round.
+///
+/// The calls one reflex answer asks for run through the head's own invocation
+/// path, so a gesture needs the approval it always needs, bound to this turn;
+/// the reflex never asks the model again, because the head answers for the
+/// result.
+async fn generate_reflex(
+    dialogue: &Arc<Dialogue>,
+    generation: ReflexGeneration<'_>,
+) -> Result<String> {
+    let (request, _estimated) = generation.model.capped_request(
+        generation.prompt,
+        generation.tools,
+        Some(REFLEX_MAX_TOKENS),
+    )?;
+    let response = tokio::select! {
+        () = dialogue.cancel.cancelled() => return Err(invalid("turn cancelled")),
+        response = generation.model.reply(&request, Some(&generation.progress)) => response?,
+    };
+    let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
+    if !calls.is_empty() {
+        // The listener drops what the reflex streamed before it decided to act:
+        // the head is the one that reports what came of the act.
+        let _cleared = generation.progress.send(None).await;
+        for call in calls {
+            if let Err(error) = execute_tool(generation.host.clone(), dialogue.clone(), call).await
+            {
+                tracing::debug!(%error, "the reflex tool call was refused");
+            }
+        }
+    }
+    Ok(response.text())
 }
 
 /// Streams one reply, forwarding its clauses to the listener as they arrive.
@@ -331,6 +754,9 @@ async fn take_draft(
 struct Observed {
     /// Whether any clause reached the speech engine.
     streamed: bool,
+    /// The utterance the reply spoke into, which the head of a two-stage turn
+    /// continues when the reflex opened one.
+    speech: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
 async fn observe_reply(
@@ -368,9 +794,7 @@ async fn observe_reply(
         }
         for chunk in chunker.push(&text) {
             if !speaker.send(host, dialogue, chunk).await {
-                return Observed {
-                    streamed: speaker.streamed,
-                };
+                return speaker.observed();
             }
         }
     }
@@ -381,9 +805,7 @@ async fn observe_reply(
     {
         tracing::debug!("the speech queue closed before the last clause");
     }
-    Observed {
-        streamed: speaker.streamed,
-    }
+    speaker.observed()
 }
 
 /// The text a client sees for one delta, after a grouped companion's silent
@@ -429,33 +851,59 @@ async fn follows(host: &Host, dialogue: &Arc<Dialogue>, text: String, cleared: b
 }
 
 /// The speech side of one reply: the utterance it streams clauses to, opened
-/// with the engine the turn already prepared.
+/// with the engine the turn warmed while the model was answering.
 struct Speaker {
     queue: Option<tokio::sync::mpsc::Sender<String>>,
-    prepared: Option<PreparedSpeech>,
+    /// The engine warm-up, awaited when the first clause needs it.
+    speech: Option<PrepareRx>,
     trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+    /// Which stage of the turn this reply is, which its first text reports.
+    stage: Stage,
     attempted: bool,
     streamed: bool,
 }
 
 impl Speaker {
     fn new(
-        prepared: Option<PreparedSpeech>,
+        speech: Option<PrepareRx>,
         trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        stage: Stage,
     ) -> Self {
         Self {
             queue: None,
-            prepared,
+            speech,
             trace,
+            stage,
             attempted: false,
             streamed: false,
         }
     }
 
+    /// Speaks through the utterance `queue` already opened.
+    ///
+    /// The head of a two-stage turn appends to the reflex's utterance instead
+    /// of opening one of its own, which is what keeps the reflex's audio from
+    /// being cut short when the head starts to speak.
+    fn continuing(mut self, queue: Option<tokio::sync::mpsc::Sender<String>>) -> Self {
+        if let Some(queue) = queue {
+            self.queue = Some(queue);
+            self.attempted = true;
+        }
+        self
+    }
+
     /// Records the model's first token, with whether a draft wrote it.
     fn first_token(&self, speculative: bool) {
-        if let Some(trace) = &self.trace {
-            trace.lock().llm_first_token(speculative);
+        let Some(trace) = &self.trace else { return };
+        let mut trace = trace.lock();
+        match self.stage {
+            // The reflex's first text is its own milestone: the head's answer
+            // follows it, so a turn's model latency stays the head's.
+            Stage::Reflex => trace.reflex_first_text(),
+            Stage::Head => {
+                trace.llm_first_token(speculative);
+                trace.head_first_text();
+            }
         }
     }
 
@@ -465,7 +913,10 @@ impl Speaker {
     async fn send(&mut self, host: &Host, dialogue: &Arc<Dialogue>, chunk: String) -> bool {
         if !self.attempted {
             self.attempted = true;
-            let prepared = self.prepared.take();
+            let prepared = match self.speech.take() {
+                Some(warming) => warming.await.ok().flatten(),
+                None => None,
+            };
             let trace = self.trace.clone();
             let companion = dialogue.companion.clone();
             self.queue = host
@@ -489,6 +940,15 @@ impl Speaker {
             }
         }
         queue.send(chunk).await.is_ok()
+    }
+
+    /// Takes what the listener answered from, leaving the utterance for a head
+    /// that continues it.
+    fn observed(mut self) -> Observed {
+        Observed {
+            streamed: self.streamed,
+            speech: self.queue.take(),
+        }
     }
 
     /// Drops the utterance whose reply a tool call replaced, so the next answer
@@ -540,6 +1000,12 @@ impl SpeculativeTurn {
             recall: self.recall.take(),
             draft: self.draft.take(),
         }
+    }
+
+    /// Stops a draft this turn can no longer use: the answer it is writing was
+    /// started before the reflex spoke, so it cannot answer for it.
+    fn abandon(&self) {
+        self.cancel.cancel();
     }
 }
 
@@ -645,8 +1111,13 @@ async fn draft(request: DraftRequest) -> Result<Option<DraftReply>> {
         &context.notices,
     )?;
     let (selection, connection) = plan.dialogue.clone();
-    let model = plan.models.model(selection, connection).await?;
-    let (asked, estimated) = model.draft_request(context.prompt(&dynamic), tools)?;
+    let model = plan
+        .models
+        .model(selection, connection)
+        .await?
+        .cached_for(&plan.companion_id);
+    let (asked, estimated) =
+        model.draft_request(context.prompt(&dynamic, &context.input), tools)?;
     let response = tokio::select! {
         () = cancel.cancelled() => return Ok(None),
         response = model.reply(&asked, Some(&deltas)) => response?,

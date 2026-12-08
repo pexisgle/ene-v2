@@ -5,11 +5,13 @@ fn initial_request(
     prompt: &Prompt<'_>,
     tools: Vec<ToolDefinition>,
     max_tokens: Option<u64>,
+    options: GenerationOptions,
 ) -> CompletionRequest {
     let mut request = CompletionRequest::new(format!(
         "[Current context]\n{}\n[Latest input]\n{}",
         prompt.dynamic, prompt.input
-    ));
+    ))
+    .options(options);
     request.chat_history.splice(
         0..0,
         std::iter::once(Message::system(prompt.system))
@@ -39,6 +41,21 @@ impl Model {
         prompt: Prompt<'_>,
         tools: Vec<ToolDefinition>,
     ) -> Result<(CompletionRequest, usize)> {
+        self.capped_request(prompt, tools, self.output_limit())
+    }
+
+    /// The request a turn streams one answer from, fitted as `respond` fits it
+    /// and capped to `max_tokens`, which is how the reflex answers in a clause
+    /// or two instead of composing a reply.
+    ///
+    /// Answers the request and the estimate a reply that never reaches
+    /// `respond` reports as its usage.
+    pub(crate) fn capped_request(
+        &self,
+        prompt: Prompt<'_>,
+        tools: Vec<ToolDefinition>,
+        max_tokens: Option<u64>,
+    ) -> Result<(CompletionRequest, usize)> {
         let tool_bytes = serde_json::to_vec(&tools)?.len();
         let budget = self.budget();
         let prompt = prompt.fit(budget.saturating_sub(tool_bytes + 512))?;
@@ -46,7 +63,7 @@ impl Model {
             .estimated_tokens()
             .saturating_add(estimated_tokens(tool_bytes));
         Ok((
-            initial_request(&prompt, tools, self.output_limit()),
+            initial_request(&prompt, tools, max_tokens, self.options()),
             estimated,
         ))
     }
@@ -83,7 +100,7 @@ impl Model {
                 0
             },
         };
-        let mut request = initial_request(&prompt, tools, self.output_limit());
+        let mut request = initial_request(&prompt, tools, self.output_limit(), self.options());
         let mut tool_context = 0;
         let mut image_message: Option<usize> = None;
         let mut rounds = 0;

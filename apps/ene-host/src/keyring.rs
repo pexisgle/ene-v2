@@ -18,6 +18,10 @@ use zbus_secret_service_keyring_store::Store as PlatformStore;
 
 static SESSION_SECRETS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Whether a test asked for this process's in-memory store instead of the
+/// owner's keychain.
+#[cfg(test)]
+static SESSION_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HEADLESS_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn env_truthy(name: &str) -> bool {
@@ -25,6 +29,23 @@ fn env_truthy(name: &str) -> bool {
         let trimmed = value.trim();
         trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
     })
+}
+
+/// Keeps this process's credentials in memory, so a test never reads or writes
+/// the owner's system keychain.
+#[cfg(test)]
+pub(crate) fn use_session_store() {
+    SESSION_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether credentials of this process live in its memory: headless runs and
+/// tests ask for that.
+fn session_store() -> bool {
+    #[cfg(test)]
+    if SESSION_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    env_truthy("ENE_HOST_SESSION_CREDENTIALS")
 }
 
 fn headless_file(state_dir: &Path) -> Option<PathBuf> {
@@ -73,7 +94,7 @@ fn put(map: &mut HashMap<String, String>, account: &str, secret: Option<&str>) {
 }
 
 pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
-    if env_truthy("ENE_HOST_SESSION_CREDENTIALS") {
+    if session_store() {
         return SESSION_SECRETS
             .lock()
             .get(account)
@@ -94,7 +115,7 @@ pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
 }
 
 pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) -> Result<()> {
-    if env_truthy("ENE_HOST_SESSION_CREDENTIALS") {
+    if session_store() {
         put(&mut SESSION_SECRETS.lock(), account, secret);
         return Ok(());
     }

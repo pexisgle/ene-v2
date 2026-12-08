@@ -103,20 +103,20 @@ pub(super) fn row(
                                 Role::Unspecified
                             } as i32,
                         )),
-                        |body, models| {
+                        |body, listed| {
+                            let count = listed.ids.len();
                             let message = if voice {
-                                if models.is_empty() {
+                                if count == 0 {
                                     "話者が見つかりませんでした。".to_owned()
                                 } else {
-                                    format!("{} 件の話者を取得しました。", models.len())
+                                    format!("{count} 件の話者を取得しました。")
                                 }
-                            } else if models.is_empty() {
+                            } else if count == 0 {
                                 "候補がありません。モデル ID は「モデル割り当て」で入力できます。"
                                     .to_owned()
                             } else {
                                 format!(
-                                    "{} 件の候補を取得しました。「モデル割り当て」で選べます。",
-                                    models.len()
+                                    "{count} 件の候補を取得しました。「モデル割り当て」で選べます。"
                                 )
                             };
                             body.child(div().text_sm().text_color(theme.ink_muted).child(message))

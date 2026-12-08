@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ene_rpc::Connection;
 use rig_core::{
-    completion::{CompletionRequest, CompletionResponse, FinishReason, Usage},
+    completion::{CompletionRequest, CompletionResponse, FinishReason, Reasoning, Usage},
     message::{
         AssistantContent, DocumentSourceKind, Image, Message, MimeType as _, Origin, ToolCall,
         ToolFunction, ToolName, ToolResultContent, UserContent,
@@ -23,6 +23,16 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The lower-case word a provider plugin reads the requested effort by; `None`
+/// when the selection left the model's own default standing.
+fn reasoning_effort(reasoning: Option<Reasoning>) -> Option<&'static str> {
+    match reasoning? {
+        Reasoning::Off => Some("off"),
+        Reasoning::Effort(effort) => Some(effort.as_str()),
+        _ => None,
+    }
+}
 
 /// Running provider processes, one per plugin provider.
 #[derive(Clone, Default)]
@@ -131,8 +141,11 @@ impl PluginProvider {
                     "parameters": tool.parameters})
             })
             .collect();
-        let params = json!({"model": model, "messages": messages, "tools": tools,
+        let mut params = json!({"model": model, "messages": messages, "tools": tools,
             "max_tokens": request.max_tokens});
+        if let Some(effort) = reasoning_effort(request.options.reasoning) {
+            params["reasoning_effort"] = json!(effort);
+        }
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let (send, mut deltas) = mpsc::channel(32);

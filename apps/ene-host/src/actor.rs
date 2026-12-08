@@ -414,6 +414,9 @@ impl Actor {
             Role::Reflection | Role::Perception => &[role, Role::Dialogue],
             Role::Policy => &[Role::Policy, Role::Work, Role::Dialogue],
             Role::Work => &[Role::Work, Role::Dialogue],
+            // The reflex has no fallback: a companion without one answers with
+            // the head alone, so a turn never waits on the head's model twice.
+            Role::Reflex => &[Role::Reflex],
             _ => &[role],
         };
         let mut selection = candidates

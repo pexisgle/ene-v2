@@ -13,7 +13,10 @@ pub(super) async fn run_work(
     if connection.kind == w::ProviderKind::Agent {
         return crate::work::harness::run(host, operation, &connection, history, session_id).await;
     }
-    let model = models.model(selection, connection).await?;
+    let model = models
+        .model(selection, connection)
+        .await?
+        .cached_for(&operation.companion);
     let connections = host
         .call(|actor| {
             Box::pin(async {

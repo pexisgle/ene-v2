@@ -1282,7 +1282,7 @@ fn purpose_of(role: Role) -> Option<Use> {
         Role::Perception => Some(Use::Vision),
         Role::Dialogue | Role::Work | Role::Reflection | Role::Policy => Some(Use::Chat),
         Role::Transcription => Some(Use::Speech),
-        Role::Unspecified | Role::Synthesis => None,
+        Role::Unspecified | Role::Synthesis | Role::Reflex => None,
     }
 }
 

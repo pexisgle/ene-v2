@@ -101,6 +101,8 @@ async fn publish(
             .await?;
     }
     tx.commit().await?;
+    // The keychain slot behind the connection changed.
+    actor.models.forget_credential(&connection.id);
     actor.models.mcp.evict(&connection.id).await;
     Ok(retired)
 }

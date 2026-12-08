@@ -72,6 +72,10 @@ pub(super) fn open(
     settings.role = role;
     settings.connection = connection;
     settings.companion = companion.clone();
+    settings.reasoning_effort = assigned
+        .as_ref()
+        .and_then(|selection| selection.reasoning_effort.as_known())
+        .unwrap_or(w::ReasoningEffort::Unspecified);
     let specs = [
         FieldSpec::line("モデル ID", model),
         FieldSpec::line("次元数（埋め込みのみ）", dimensions_text(dimensions)),
@@ -117,6 +121,142 @@ fn dimensions_text(dimensions: u32) -> String {
     }
 }
 
+/// The roles whose model calls carry a reasoning effort. The embedding,
+/// synthesis and transcription calls have nothing to reason about.
+pub(super) fn takes_effort(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Dialogue
+            | Role::Work
+            | Role::Perception
+            | Role::Reflection
+            | Role::Policy
+            | Role::Reflex
+    )
+}
+
+/// The name each effort shows, 「既定」 included, lowest first.
+const EFFORT_LABELS: &[(w::ReasoningEffort, &str)] = &[
+    (w::ReasoningEffort::Unspecified, "既定"),
+    (w::ReasoningEffort::Off, "オフ"),
+    (w::ReasoningEffort::Minimal, "最小"),
+    (w::ReasoningEffort::Low, "低"),
+    (w::ReasoningEffort::Medium, "中"),
+    (w::ReasoningEffort::High, "高"),
+    (w::ReasoningEffort::Xhigh, "特高"),
+    (w::ReasoningEffort::Max, "最大"),
+];
+
+/// The name one effort shows in the picker.
+fn effort_label(effort: w::ReasoningEffort) -> &'static str {
+    EFFORT_LABELS
+        .iter()
+        .find(|(known, _)| *known == effort)
+        .map_or("既定", |(_, label)| *label)
+}
+
+/// The picker value of one effort, the level's own number.
+fn effort_key(effort: w::ReasoningEffort) -> String {
+    (effort as i32).to_string()
+}
+
+/// The effort one picker value names.
+fn effort_of(key: &str) -> w::ReasoningEffort {
+    let value = key.parse::<i32>().unwrap_or_default();
+    EFFORT_LABELS
+        .iter()
+        .find(|(effort, _)| *effort as i32 == value)
+        .map_or(w::ReasoningEffort::Unspecified, |(effort, _)| *effort)
+}
+
+/// The options of the effort picker: 「既定」 and then the levels the model
+/// offers. A role whose calls do not reason, and a model that offers no
+/// levels, get no options at all, which hides the picker.
+pub(super) fn effort_choices(role: Role, levels: &[w::ReasoningEffort]) -> Vec<Choice> {
+    if !takes_effort(role) || levels.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(w::ReasoningEffort::Unspecified)
+        .chain(levels.iter().copied())
+        .map(|effort| Choice {
+            value: effort_key(effort),
+            label: effort_label(effort).to_owned(),
+            detail: None,
+        })
+        .collect()
+}
+
+/// The effort to keep when the model changes: the held one while the new
+/// model offers it, and 「既定」 once it does not.
+pub(super) fn effort_after_model_change(
+    role: Role,
+    held: w::ReasoningEffort,
+    levels: &[w::ReasoningEffort],
+) -> w::ReasoningEffort {
+    let offered = held == w::ReasoningEffort::Unspecified || levels.contains(&held);
+    if takes_effort(role) && offered {
+        held
+    } else {
+        w::ReasoningEffort::Unspecified
+    }
+}
+
+/// The effort a saved selection for `role` carries: the editor's choice for
+/// the roles whose calls reason, and none for the rest.
+fn saved_effort(role: Role, chosen: w::ReasoningEffort) -> w::ReasoningEffort {
+    if takes_effort(role) {
+        chosen
+    } else {
+        w::ReasoningEffort::Unspecified
+    }
+}
+
+/// The selection the open editor saves.
+///
+/// `previous` is the assignment it replaces, which carries the fields the
+/// editor does not show; everything the editor shows is overwritten.
+pub(super) fn selection(
+    role: Role,
+    connection_id: String,
+    model: String,
+    dimensions: u32,
+    effort: w::ReasoningEffort,
+    previous: w::ModelSelection,
+) -> w::ModelSelection {
+    w::ModelSelection {
+        role: role.into(),
+        connection_id,
+        model,
+        dimensions,
+        reasoning_effort: saved_effort(role, effort).into(),
+        ..previous
+    }
+}
+
+/// How deeply each call of the role reasons, over the levels the chosen model
+/// offers.
+fn effort_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
+    let choices = effort_choices(settings.role, settings.effort_levels(cx));
+    if choices.is_empty() {
+        return None;
+    }
+    let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
+        window.editor().reasoning_effort = effort_of(value);
+        cx.notify();
+    });
+    Some(widgets::labeled_field(
+        "推論の深さ",
+        Picker {
+            id: "role-effort",
+            selected: effort_key(settings.reasoning_effort),
+            placeholder: "推論の深さを選ぶ",
+            choices,
+            on_select: select,
+        },
+        theme,
+    ))
+}
+
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     div()
         .w_full()
@@ -157,6 +297,7 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         {
             settings.set_field_value(0, String::new(), gpui, cx);
             settings.set_field_value(1, String::new(), gpui, cx);
+            settings.reasoning_effort = w::ReasoningEffort::Unspecified;
             settings.connection = connection;
             cx.notify();
         }
@@ -195,6 +336,7 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             )
         })
         .child(model_picker(settings, &theme, cx))
+        .children(effort_picker(settings, &theme, cx))
         .children(dimensions)
         .child(connection_tools(settings, &theme, cx))
         .into_any_element()
@@ -263,6 +405,7 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
         if editor.role == Role::Embedding && width > 0 {
             editor.set_field_value(1, dimensions_text(width), gpui, cx);
         }
+        editor.sync_effort(cx);
         cx.notify();
     });
     block = block.child(widgets::labeled_field(
@@ -418,5 +561,122 @@ mod tests {
             0
         );
         assert_eq!(model_dimensions(&presets, &configured, "unknown"), 0);
+    }
+
+    /// A model that offers no levels gets no picker, and one that offers them
+    /// gets 「既定」 above them.
+    #[test]
+    fn the_effort_picker_shows_only_the_levels_the_model_offers() {
+        assert!(effort_choices(Role::Dialogue, &[]).is_empty());
+        let levels = [
+            w::ReasoningEffort::Off,
+            w::ReasoningEffort::Low,
+            w::ReasoningEffort::High,
+        ];
+        let choices = effort_choices(Role::Dialogue, &levels);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.label.as_str())
+                .collect::<Vec<_>>(),
+            ["既定", "オフ", "低", "高"]
+        );
+        // Picking one and reading it back names the same effort.
+        for (index, choice) in choices.iter().enumerate() {
+            let expected = std::iter::once(w::ReasoningEffort::Unspecified)
+                .chain(levels.iter().copied())
+                .nth(index);
+            assert_eq!(effort_of(&choice.value), expected.unwrap());
+        }
+    }
+
+    /// The picker is not offered at all for a call that cannot reason.
+    #[test]
+    fn only_the_roles_that_reason_show_the_effort_picker() {
+        for role in [
+            Role::Dialogue,
+            Role::Work,
+            Role::Perception,
+            Role::Reflection,
+            Role::Policy,
+            Role::Reflex,
+        ] {
+            assert!(takes_effort(role), "{role:?}");
+            assert!(!effort_choices(role, &[w::ReasoningEffort::High]).is_empty());
+        }
+        for role in [Role::Embedding, Role::Synthesis, Role::Transcription] {
+            assert!(!takes_effort(role), "{role:?}");
+            assert!(effort_choices(role, &[w::ReasoningEffort::High]).is_empty());
+        }
+    }
+
+    /// A model change keeps the effort the new model still offers and drops it
+    /// back to 「既定」 once it does not.
+    #[test]
+    fn a_model_change_keeps_only_an_effort_the_new_model_offers() {
+        let levels = [
+            w::ReasoningEffort::Low,
+            w::ReasoningEffort::High,
+            w::ReasoningEffort::Max,
+        ];
+        assert_eq!(
+            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::High, &levels),
+            w::ReasoningEffort::High
+        );
+        assert_eq!(
+            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::Unspecified, &levels),
+            w::ReasoningEffort::Unspecified
+        );
+        assert_eq!(
+            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::Minimal, &levels),
+            w::ReasoningEffort::Unspecified
+        );
+        // A model that lists nothing offers nothing to keep.
+        assert_eq!(
+            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::High, &[]),
+            w::ReasoningEffort::Unspecified
+        );
+    }
+
+    /// The editor's effort reaches the selection it saves, and the fields the
+    /// editor does not show survive the save.
+    #[test]
+    fn the_saved_selection_carries_the_editors_effort() {
+        let previous = w::ModelSelection {
+            image_input: Some(true),
+            reasoning_effort: w::ReasoningEffort::Low.into(),
+            ..Default::default()
+        };
+        let saved = selection(
+            Role::Dialogue,
+            "connection".into(),
+            "model".into(),
+            0,
+            w::ReasoningEffort::High,
+            previous.clone(),
+        );
+        assert_eq!(saved.role.as_known(), Some(Role::Dialogue));
+        assert_eq!(saved.connection_id, "connection");
+        assert_eq!(saved.model, "model");
+        assert_eq!(
+            saved.reasoning_effort.as_known(),
+            Some(w::ReasoningEffort::High)
+        );
+        assert_eq!(saved.image_input, Some(true));
+        // A role whose call does not reason saves no effort, whatever the
+        // editor still holds from the role it showed before.
+        let embedding = selection(
+            Role::Embedding,
+            "connection".into(),
+            "model".into(),
+            384,
+            w::ReasoningEffort::High,
+            previous,
+        );
+        assert_eq!(
+            embedding.reasoning_effort.as_known(),
+            Some(w::ReasoningEffort::Unspecified)
+        );
+        assert_eq!(embedding.dimensions, 384);
     }
 }

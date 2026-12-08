@@ -109,10 +109,45 @@ impl Studio<'_> {
     }
 }
 
+/// The models one connection listed for one role, with the effort levels each
+/// one offers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListedModels {
+    pub(crate) ids: Vec<String>,
+    reasoning: BTreeMap<String, Vec<w::ReasoningEffort>>,
+}
+
+impl ListedModels {
+    /// The list the host answered.
+    fn host(list: w::ModelList) -> Self {
+        let w::ModelList { ids, reasoning, .. } = list;
+        Self {
+            ids,
+            reasoning: reasoning
+                .into_iter()
+                .filter(|entry| !entry.id.is_empty())
+                .map(|entry| {
+                    let levels = entry
+                        .levels
+                        .into_iter()
+                        .filter_map(|level| level.as_known())
+                        .collect();
+                    (entry.id, levels)
+                })
+                .collect(),
+        }
+    }
+
+    /// The effort levels `model` offers; empty when the host named none.
+    pub(crate) fn levels(&self, model: &str) -> &[w::ReasoningEffort] {
+        self.reasoning.get(model).map_or(&[], Vec::as_slice)
+    }
+}
+
 pub(crate) struct Settings {
     pub(crate) data: w::Settings,
     pub(crate) presets: Vec<w::ProviderPreset>,
-    pub(crate) models: BTreeMap<(String, i32), Vec<String>>,
+    pub(crate) models: BTreeMap<(String, i32), ListedModels>,
     pub(crate) mcp_tools: Vec<String>,
     pub(crate) preview_reply: String,
     pub(crate) preview_row: Option<String>,
@@ -139,6 +174,8 @@ pub(crate) struct Settings {
     pub(super) character: w::Character,
     pub(super) companion: w::Companion,
     pub(super) role: Role,
+    /// The reasoning effort the open role editor saves with the assignment.
+    pub(super) reasoning_effort: w::ReasoningEffort,
     pub(super) rule_effect: w::RuleEffect,
     pub(super) export_profile: bool,
     pub(super) export_avatar: bool,
@@ -169,18 +206,18 @@ impl Settings {
     pub(crate) fn receive_models(
         &mut self,
         id: String,
-        revision: i64,
         role: w::model_selection::Role,
-        ids: Vec<String>,
+        list: w::ModelList,
     ) {
-        if revision == 0
+        if list.connection_revision == 0
             || self
                 .data
                 .connections
                 .iter()
-                .any(|c| c.id == id && c.revision == revision)
+                .any(|c| c.id == id && c.revision == list.connection_revision)
         {
-            self.models.insert((id, role as i32), ids);
+            self.models
+                .insert((id, role as i32), ListedModels::host(list));
         }
     }
 
@@ -209,6 +246,7 @@ impl Settings {
             character: w::Character::default(),
             companion: w::Companion::default(),
             role: Role::Dialogue,
+            reasoning_effort: w::ReasoningEffort::Unspecified,
             rule_effect: w::RuleEffect::Allow,
             export_profile: true,
             export_avatar: true,
@@ -388,7 +426,7 @@ impl Settings {
         self.models
             .iter()
             .filter(|((_, role), _)| *role == Role::Synthesis as i32)
-            .flat_map(|(_, ids)| ids)
+            .flat_map(|(_, listed)| &listed.ids)
             .cloned()
             .map(Choice::speaker)
             .collect()
@@ -398,11 +436,34 @@ impl Settings {
     pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
         self.models
             .get(&(connection.to_owned(), self.role as i32))
+            .map(|listed| &listed.ids)
             .into_iter()
             .flatten()
             .cloned()
             .map(Choice::plain)
             .collect()
+    }
+
+    /// The effort levels the model named in the open form offers, empty when
+    /// the role's calls carry no effort or the model offers none.
+    pub(in crate::settings) fn effort_levels(&self, cx: &App) -> &[w::ReasoningEffort] {
+        if !role_editor::takes_effort(self.role) {
+            return &[];
+        }
+        let model = self
+            .fields
+            .first()
+            .map_or_else(String::new, |(_, field)| field.text(cx));
+        self.models
+            .get(&(self.connection.id.clone(), self.role as i32))
+            .map_or(&[], |listed| listed.levels(&model))
+    }
+
+    /// Keeps the open form's effort only while the chosen model offers it.
+    pub(in crate::settings) fn sync_effort(&mut self, cx: &App) {
+        let levels = self.effort_levels(cx).to_vec();
+        self.reasoning_effort =
+            role_editor::effort_after_model_change(self.role, self.reasoning_effort, &levels);
     }
 
     pub(crate) fn render(

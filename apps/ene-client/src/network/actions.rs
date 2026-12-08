@@ -182,9 +182,8 @@ async fn fetch_models(
     updates
         .send(Update::Models {
             connection: id,
-            revision: models.connection_revision,
             role,
-            ids: models.ids,
+            list: models,
         })
         .await?;
     Ok(())

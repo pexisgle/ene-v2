@@ -209,12 +209,12 @@ pub(crate) enum Update {
         is_final: bool,
         diagnostic: bool,
     },
-    /// Model or speaker ids, attributed to the connection that served them.
+    /// Model or speaker ids, attributed to the connection that served them,
+    /// with the effort levels each model offers.
     Models {
         connection: String,
-        revision: i64,
         role: w::model_selection::Role,
-        ids: Vec<String>,
+        list: w::ModelList,
     },
     /// A connection write finished; `key` is the id the request named,
     /// empty for a new connection.

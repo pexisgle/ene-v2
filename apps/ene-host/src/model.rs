@@ -15,11 +15,16 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use connectrpc::ErrorCode;
 use ene_core::mind::{Prompt, Role};
-use ene_rpc::{Connection, ModelSelection, ProviderKind, model_selection::Role as ModelRole};
+use ene_rpc::{
+    Connection, ModelSelection, ProviderKind, ReasoningEffort, model_selection::Role as ModelRole,
+};
 use futures_util::StreamExt as _;
 use rig_core::{
     catalog::Catalog,
-    completion::{CompletionRequest, CompletionResponse, Message, ToolDefinition},
+    completion::{
+        CacheRetention, CompletionRequest, CompletionResponse, GenerationOptions, Message,
+        OnUnsupported, Reasoning, ToolDefinition,
+    },
     error::ProviderError,
     http_client::DynHttpClient,
     message::{
@@ -31,7 +36,7 @@ use rig_core::{
         registry::{ProviderConfig, ProviderId},
     },
 };
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn bounded_body(
@@ -80,6 +85,9 @@ pub(crate) struct Models {
     pub mcp: crate::mcp::Pool,
     pub(crate) processes: crate::plugins::Processes,
     pub(crate) local: crate::local::Local,
+    /// Credentials already resolved, keyed by the connection and the revision
+    /// it resolved at: a turn reads the keychain once, not once per request.
+    credentials: Arc<parking_lot::Mutex<HashMap<CredentialKey, Option<String>>>>,
 }
 
 #[derive(Clone)]
@@ -91,6 +99,8 @@ pub(crate) struct Model {
     input_limit: Option<u32>,
     pub(crate) http: DynHttpClient,
     pub(crate) endpoint: String,
+    /// The prompt-cache routing key of the conversation this model serves.
+    cache_key: String,
 }
 
 #[derive(Clone)]
@@ -110,9 +120,45 @@ struct Native {
     config: ProviderConfig,
 }
 
+/// The connection and the revision a credential was resolved at.
+type CredentialKey = (String, i64);
+
 /// Rig needs a key to build a request; the connection's HTTP client replaces
 /// it with the real credential.
 const PLACEHOLDER_KEY: &str = "placeholder";
+
+/// The name a role gives a prompt-cache key, such as `"dialogue"`.
+fn role_name(selection: &ModelSelection) -> String {
+    match selection.role.as_known() {
+        Some(ModelRole::Dialogue) => "dialogue",
+        Some(ModelRole::Work) => "work",
+        Some(ModelRole::Perception) => "perception",
+        Some(ModelRole::Reflection) => "reflection",
+        Some(ModelRole::Policy) => "policy",
+        Some(ModelRole::Embedding) => "embedding",
+        Some(ModelRole::Synthesis) => "synthesis",
+        Some(ModelRole::Transcription) => "transcription",
+        Some(ModelRole::Reflex) => "reflex",
+        _ => "unspecified",
+    }
+    .to_owned()
+}
+
+/// The rig reasoning setting an effort asks for, or `None` when the selection
+/// leaves the model's own default standing.
+fn reasoning(effort: Option<ReasoningEffort>) -> Option<Reasoning> {
+    use rig_core::completion::Effort as RigEffort;
+    Some(match effort? {
+        ReasoningEffort::Off => Reasoning::Off,
+        ReasoningEffort::Minimal => Reasoning::Effort(RigEffort::Minimal),
+        ReasoningEffort::Low => Reasoning::Effort(RigEffort::Low),
+        ReasoningEffort::Medium => Reasoning::Effort(RigEffort::Medium),
+        ReasoningEffort::High => Reasoning::Effort(RigEffort::High),
+        ReasoningEffort::Xhigh => Reasoning::Effort(RigEffort::XHigh),
+        ReasoningEffort::Max => Reasoning::Effort(RigEffort::Max),
+        _ => return None,
+    })
+}
 
 fn compatible_config(endpoint: &str, sakura: bool) -> OpenAIConfig {
     if sakura {
@@ -197,12 +243,33 @@ impl Models {
             voicevox: crate::voice::voicevox::Engine::new(http.clone()),
             processes: crate::plugins::Processes::default(),
             local: crate::local::Local::new(&state)?,
+            credentials: Arc::default(),
             state,
             http,
         })
     }
 
+    /// The credential this connection authenticates with, resolved once and
+    /// kept until the connection or its revision changes.
     pub(crate) async fn credential(&self, connection: &Connection) -> Result<Option<String>> {
+        let key = (connection.id.clone(), connection.revision);
+        if let Some(cached) = self.credentials.lock().get(&key) {
+            return Ok(cached.clone());
+        }
+        let secret = self.resolve_credential(connection).await?;
+        self.credentials.lock().insert(key, secret.clone());
+        Ok(secret)
+    }
+
+    /// Forgets the cached credential of a connection, so the next request reads
+    /// the keychain again.
+    pub(crate) fn forget_credential(&self, connection: &str) {
+        self.credentials
+            .lock()
+            .retain(|(id, _), _| id.as_str() != connection);
+    }
+
+    async fn resolve_credential(&self, connection: &Connection) -> Result<Option<String>> {
         if let Some(name) = &connection.credential_env {
             return std::env::var(name).map(Some).map_err(|_| {
                 ApiError(
@@ -315,6 +382,7 @@ impl Models {
         }
         let input_limit = self.catalog.context(&connection, &selection.model);
         Ok(Model {
+            cache_key: role_name(&selection),
             selection,
             connection,
             metadata,
@@ -335,6 +403,7 @@ impl Models {
         let mut metadata = catalog::ModelMetadata::default();
         if selection.model.is_empty() {
             return Ok(Model {
+                cache_key: role_name(&selection),
                 selection,
                 connection,
                 adapter: Adapter::LocalCatalog(self.local.clone()),
@@ -374,6 +443,7 @@ impl Models {
             metadata.image_input = false;
         }
         Ok(Model {
+            cache_key: role_name(&selection),
             selection,
             connection,
             adapter: Adapter::Compatible(Box::new(
@@ -408,6 +478,25 @@ impl Models {
 }
 
 impl Model {
+    /// Routes this model's prompt cache to `companion`'s conversation, so one
+    /// companion's prefix is never looked up under another's.
+    pub(crate) fn cached_for(mut self, companion: &str) -> Self {
+        self.cache_key = format!("{companion}:{}", role_name(&self.selection));
+        self
+    }
+
+    /// The portable generation options every request of this model carries.
+    fn options(&self) -> GenerationOptions {
+        let options = GenerationOptions::default()
+            .cache(CacheRetention::Short)
+            .cache_key(self.cache_key.clone())
+            .on_unsupported(OnUnsupported::Ignore);
+        match reasoning(self.selection.reasoning_effort.as_known()) {
+            Some(reasoning) => options.reasoning(reasoning),
+            None => options,
+        }
+    }
+
     pub(crate) fn openai(&self) -> Result<OpenAI> {
         match &self.adapter {
             Adapter::Compatible(client) => Ok(client.as_ref().clone()),
@@ -477,7 +566,7 @@ impl Model {
         input: &str,
         frame: Option<&ene_rpc::ScreenFrame>,
     ) -> Result<String> {
-        let mut request = CompletionRequest::new(input);
+        let mut request = CompletionRequest::new(input).options(self.options());
         if let Some(frame) = frame.filter(|_| self.metadata.image_input) {
             use base64::Engine as _;
             let image = Image {

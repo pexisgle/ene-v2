@@ -8,5 +8,6 @@ pub mod mind;
 pub mod net;
 pub mod persona;
 pub mod policy;
+pub mod reasoning;
 pub mod speech_chunker;
 pub mod turn_detect;

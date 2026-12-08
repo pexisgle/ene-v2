@@ -37,6 +37,7 @@ pub(crate) struct Dialogue {
     deferred: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Clone)]
 struct Conversation {
     system: String,
     summary: String,
@@ -46,6 +47,9 @@ struct Conversation {
     notices: Vec<String>,
     input: String,
     memories: Vec<w::Memory>,
+    /// The reflex this turn already spoke, which the head answers after the
+    /// latest input rather than in the history.
+    reflex: Option<String>,
 }
 
 impl Actor {
