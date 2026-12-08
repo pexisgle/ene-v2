@@ -5,7 +5,7 @@
 //! records timings, flags and counts alone: no transcript, no prompt and no
 //! credential ever reaches a log line, so a trace can be read and shared.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The milestones of one spoken turn, in the order they usually arrive.
 #[derive(Debug)]
@@ -23,6 +23,10 @@ pub(crate) struct TurnTrace {
     head_first_text: Option<Instant>,
     first_clause_queued: Option<(Instant, usize)>,
     tts_first_audio: Option<(Instant, bool, &'static str)>,
+    /// The longest the voice stayed silent between two sentences of a reply.
+    tts_sentence_gap_max: Option<Duration>,
+    /// How often playback found the device had nothing left to play.
+    tts_underruns: u32,
     /// The client asked for one batch transcription at the commit, so no
     /// interim pass and no speculation ran while the speaker talked.
     batch_only: bool,
@@ -55,6 +59,8 @@ impl TurnTrace {
             head_first_text: None,
             first_clause_queued: None,
             tts_first_audio: None,
+            tts_sentence_gap_max: None,
+            tts_underruns: 0,
             batch_only: false,
             turn_detect_ms: None,
         }
@@ -125,6 +131,20 @@ impl TurnTrace {
         self.tts_first_audio = Some((Instant::now(), cache_hit, adapter));
     }
 
+    /// Records how long the voice stayed silent between two sentences' audio,
+    /// keeping the longest such gap.
+    pub(crate) fn tts_sentence_gap(&mut self, gap: Duration) {
+        self.tts_sentence_gap_max = Some(match self.tts_sentence_gap_max {
+            Some(longest) => longest.max(gap),
+            None => gap,
+        });
+    }
+
+    /// Records that playback found the device had nothing left to play.
+    pub(crate) fn tts_underrun(&mut self) {
+        self.tts_underruns = self.tts_underruns.saturating_add(1);
+    }
+
     /// Milliseconds from the start of the turn, or `None` for a milestone that
     /// never came.
     fn since(&self, at: Option<Instant>) -> Option<u64> {
@@ -152,6 +172,8 @@ impl TurnTrace {
             tts_first_audio_ms = self.since(self.tts_first_audio.map(|(at, ..)| at)),
             tts_cache_hit = self.tts_first_audio.map(|(_, hit, _)| hit),
             tts_adapter = self.tts_first_audio.map(|(_, _, adapter)| adapter),
+            tts_sentence_gap_max_ms = self.tts_sentence_gap_max.map(millis),
+            tts_underruns = self.tts_underruns,
             batch_only = self.batch_only,
             turn_detect_ms = self.turn_detect_ms,
             total_ms = millis(self.started.elapsed()),
@@ -183,6 +205,8 @@ mod tests {
             head_first_text: Some(start + Duration::from_millis(700)),
             first_clause_queued: Some((start + Duration::from_millis(820), 12)),
             tts_first_audio: Some((start + Duration::from_millis(910), false, "voicevox")),
+            tts_sentence_gap_max: Some(Duration::from_millis(90)),
+            tts_underruns: 3,
             batch_only: false,
             turn_detect_ms: Some(14),
         };
@@ -202,6 +226,8 @@ mod tests {
         );
         assert!(!trace.batch_only);
         assert_eq!(trace.turn_detect_ms, Some(14));
+        assert_eq!(trace.tts_sentence_gap_max, Some(Duration::from_millis(90)));
+        assert_eq!(trace.tts_underruns, 3);
     }
 
     #[test]
@@ -222,6 +248,8 @@ mod tests {
         assert!(milestones.iter().all(Option::is_none));
         assert!(!trace.batch_only, "an ordinary turn is not batch-only");
         assert_eq!(trace.turn_detect_ms, None);
+        assert_eq!(trace.tts_sentence_gap_max, None, "no gap was observed");
+        assert_eq!(trace.tts_underruns, 0, "playback never ran dry");
         // An untouched turn still reports, with nothing but its own duration.
         trace.emit();
     }
@@ -239,6 +267,8 @@ mod tests {
         trace.head_first_text();
         trace.first_clause_queued(24);
         trace.tts_first_audio(true, "voicevox");
+        trace.tts_sentence_gap(Duration::from_millis(35));
+        trace.tts_underrun();
         assert_eq!(
             trace.stt_done.map(|(_, hit, complete)| (hit, complete)),
             Some((true, false))
@@ -257,6 +287,27 @@ mod tests {
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),
         ];
         assert!(milestones.iter().all(Option::is_some), "{milestones:?}");
+        assert_eq!(trace.tts_sentence_gap_max, Some(Duration::from_millis(35)));
+        assert_eq!(trace.tts_underruns, 1);
+        trace.emit();
+    }
+
+    #[test]
+    fn the_longest_sentence_gap_and_every_underrun_are_kept() {
+        let mut trace = TurnTrace::new();
+        trace.tts_sentence_gap(Duration::from_millis(120));
+        trace.tts_sentence_gap(Duration::from_millis(40));
+        trace.tts_sentence_gap(Duration::from_millis(85));
+        assert_eq!(
+            trace.tts_sentence_gap_max,
+            Some(Duration::from_millis(120)),
+            "only the longest gap is reported"
+        );
+        assert_eq!(trace.tts_underruns, 0);
+        for _ in 0..4 {
+            trace.tts_underrun();
+        }
+        assert_eq!(trace.tts_underruns, 4);
         trace.emit();
     }
 

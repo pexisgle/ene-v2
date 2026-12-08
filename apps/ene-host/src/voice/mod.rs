@@ -6,6 +6,7 @@
 
 pub(crate) mod latency;
 pub(crate) mod options;
+mod session;
 mod speech;
 mod synthesis;
 mod transcription;
@@ -13,6 +14,7 @@ pub(crate) mod voicevox;
 pub(crate) mod wav;
 
 pub(crate) use ene_rpc::pcm::WIRE_RATE;
+pub(crate) use synthesis::MAX_AUDIO;
 
 /// The rate transcription engines expect, which the desktop capture path also
 /// uses for voice-activity detection.
@@ -121,7 +123,9 @@ fn speech_settings(
 /// One utterance's engine, already resolved and warmed.
 ///
 /// Resolving a model is the slowest step before the first sentence, so a turn
-/// that already knows its engine hands it over ready to speak.
+/// that already knows its engine hands it over ready to speak. Both stages of a
+/// turn speak through the same one, so it is shared rather than taken.
+#[derive(Clone)]
 pub(crate) struct PreparedSpeech {
     pub(crate) model: Model,
     pub(crate) tuning: Tuning,
@@ -143,6 +147,10 @@ pub(crate) fn adapter_of(model: &Model) -> &'static str {
 }
 
 /// What a companion's reply needs to speak, resolved before its engine is.
+///
+/// A turn resolves it on the actor, before it is spawned, and hands it to the
+/// background warm-up of its engine.
+#[derive(Clone)]
 pub(crate) struct SpeechSetup {
     pub(crate) companion: String,
     pub(crate) selection: w::ModelSelection,

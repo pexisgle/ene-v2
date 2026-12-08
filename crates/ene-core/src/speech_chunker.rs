@@ -21,6 +21,20 @@ const FIRST_CLAUSE_UNITS: usize = 16;
 /// Weighted length that opens a steady-state clause: 32 Japanese or 64 ASCII.
 const STEADY_UNITS: usize = 64;
 
+/// Weighted length that forces the first chunk out even without punctuation:
+/// 24 Japanese or 48 ASCII chars. Keeps the start of speech snappy.
+const FIRST_MAX_UNITS: usize = 48;
+
+/// Weighted length that forces a steady-state chunk out without punctuation:
+/// 80 Japanese or 160 ASCII chars. Long enough to keep the prosody calm.
+const STEADY_MAX_UNITS: usize = 160;
+
+/// Single-character Japanese particles that a fallback cut may follow.
+const SHORT_PARTICLES: &[char] = &['は', 'が', 'を', 'に', 'で', 'と', 'も', 'へ', 'や', 'の'];
+
+/// Multi-character Japanese particles that a fallback cut may follow.
+const LONG_PARTICLES: &[&str] = &["から", "まで", "けど", "ので", "のに", "より"];
+
 /// Backticks in a row that open or close a fenced code block.
 const FENCE_TICKS: u8 = 3;
 
@@ -127,37 +141,196 @@ impl SpeechChunker {
     }
 
     /// Byte offset just past the first boundary, if one is ready.
+    ///
+    /// Punctuation always wins. Text that carries no punctuation at all is cut
+    /// by [`long_text_split`] once it grows past the current maximum, so a
+    /// punctuation-free answer still starts speaking early.
     fn find_split(&self) -> Option<usize> {
         let text = self.buffer.as_str();
-        let threshold = if self.emitted {
-            STEADY_UNITS
+        let (threshold, max_units) = if self.emitted {
+            (STEADY_UNITS, STEADY_MAX_UNITS)
         } else {
-            FIRST_CLAUSE_UNITS
+            (FIRST_CLAUSE_UNITS, FIRST_MAX_UNITS)
         };
-        for (i, c) in text.char_indices() {
-            let end = i + c.len_utf8();
-            if c == '.' {
-                if let Some(split) = dotted_boundary(text, i, threshold) {
-                    return Some(split);
-                }
-                continue;
-            }
-            if SENTENCE_ENDS.contains(&c) {
-                return Some(take_tail(text, end));
-            }
-            let long_enough = weighted_len(&text[..end]) >= threshold;
-            if CLAUSE_ENDS.contains(&c) && long_enough && clause_break_valid(text, i, c) {
-                return Some(end);
-            }
+        if let Some(end) = punctuation_split(text, threshold) {
+            return Some(end);
         }
-        None
+        if weighted_len(text) < max_units {
+            return None;
+        }
+        long_text_split(text, max_units, threshold)
     }
+}
+
+/// Byte offset just past the first punctuation boundary, if one is ready.
+fn punctuation_split(text: &str, threshold: usize) -> Option<usize> {
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if c == '.' {
+            if let Some(split) = dotted_boundary(text, i, threshold) {
+                return Some(split);
+            }
+            continue;
+        }
+        if SENTENCE_ENDS.contains(&c) {
+            return Some(take_tail(text, end));
+        }
+        let long_enough = weighted_len(&text[..end]) >= threshold;
+        if CLAUSE_ENDS.contains(&c) && long_enough && clause_break_valid(text, i, c) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Fallback cut for punctuation-free text that reached `max_units`.
+///
+/// Only the prefix that fits `max_units` is considered, and the cut prefers, in
+/// order: the end of the last whitespace run, a Japanese particle, a script
+/// change from hiragana to kanji or katakana, and finally a hard cut that never
+/// breaks a URL, an ASCII word or a number in half.
+fn long_text_split(text: &str, max_units: usize, threshold: usize) -> Option<usize> {
+    let limit = fit_len(text, max_units);
+    if limit == 0 {
+        return None;
+    }
+    let heavy_enough = |end: usize| weighted_len(&text[..end]) >= threshold;
+    if let Some(end) = whitespace_split(text, limit).filter(|end| heavy_enough(*end)) {
+        return Some(end);
+    }
+    if let Some(end) = particle_split(text, limit).filter(|end| heavy_enough(*end)) {
+        return Some(end);
+    }
+    if let Some(end) = script_split(text, limit) {
+        return Some(end);
+    }
+    Some(hard_split(text, limit))
+}
+
+/// Byte length of the longest prefix whose weighted length fits `max_units`.
+fn fit_len(text: &str, max_units: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in text.char_indices() {
+        let weight = unit_len(c);
+        if units + weight > max_units {
+            return i;
+        }
+        units += weight;
+    }
+    text.len()
+}
+
+/// End of the last whitespace run inside `text[..limit]`, so the cut falls
+/// between words and not inside one.
+fn whitespace_split(text: &str, limit: usize) -> Option<usize> {
+    text[..limit]
+        .char_indices()
+        .filter(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .next_back()
+}
+
+/// End of the last Japanese particle inside `text[..limit]`, provided the
+/// character after it is not hiragana, so words like `はな` stay intact.
+fn particle_split(text: &str, limit: usize) -> Option<usize> {
+    let mut cut = None;
+    for (i, _) in text[..limit].char_indices() {
+        let Some(width) = particle_width(&text[i..]) else {
+            continue;
+        };
+        let end = i + width;
+        if end > limit || follows_hiragana(text, end) {
+            continue;
+        }
+        cut = Some(end);
+    }
+    cut
+}
+
+/// Byte width of the Japanese particle that starts `rest`, if there is one.
+fn particle_width(rest: &str) -> Option<usize> {
+    if let Some(long) = LONG_PARTICLES.iter().find(|p| rest.starts_with(**p)) {
+        return Some(long.len());
+    }
+    let first = rest.chars().next()?;
+    SHORT_PARTICLES.contains(&first).then_some(first.len_utf8())
+}
+
+/// Whether the character at `end` is hiragana, i.e. a particle there is likely
+/// part of a word rather than a grammatical joint.
+fn follows_hiragana(text: &str, end: usize) -> bool {
+    text[end..].chars().next().is_some_and(is_hiragana)
+}
+
+fn is_hiragana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{309F}')
+}
+
+/// Start of the last kanji or katakana character that follows hiragana, which
+/// is where Japanese words usually meet grammar.
+fn script_split(text: &str, limit: usize) -> Option<usize> {
+    let mut cut = None;
+    for (i, c) in text[..limit].char_indices() {
+        if !is_kanji_or_katakana(c) {
+            continue;
+        }
+        if text[..i].chars().next_back().is_some_and(is_hiragana) {
+            cut = Some(i);
+        }
+    }
+    cut
+}
+
+fn is_kanji_or_katakana(c: char) -> bool {
+    matches!(
+        c,
+        '\u{30A0}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+/// A cut at `limit`, pushed forward to the next whitespace boundary when it
+/// would break a URL token, an ASCII word or a number in half. The resulting
+/// chunk may exceed `max_units`, because a broken token would be worse.
+fn hard_split(text: &str, limit: usize) -> usize {
+    let mut end = limit;
+    while end < text.len() && !cut_allowed(text, end) {
+        match text[end..].find(char::is_whitespace) {
+            Some(offset) => end += offset,
+            None => return text.len(),
+        }
+    }
+    end
+}
+
+/// Whether `end` is a safe cut point: not inside a URL, not inside a run of
+/// ASCII alphanumerics and not between two digits.
+fn cut_allowed(text: &str, end: usize) -> bool {
+    if end == 0 || end >= text.len() {
+        return true;
+    }
+    let Some((previous_start, previous)) = text[..end].char_indices().next_back() else {
+        return true;
+    };
+    let after = text[end..].chars().next();
+    if after.is_some_and(char::is_whitespace) {
+        return true;
+    }
+    if token_around(text, previous_start).contains("://") || token_around(text, end).contains("://")
+    {
+        return false;
+    }
+    !(previous.is_ascii_alphanumeric() && after.is_some_and(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Speech weight of one character: non-ASCII counts double.
+fn unit_len(c: char) -> usize {
+    if c.is_ascii() { 1 } else { 2 }
 }
 
 /// Length in units where non-ASCII characters count double, matching the
 /// amount of speech a character carries.
 fn weighted_len(s: &str) -> usize {
-    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    s.chars().map(unit_len).sum()
 }
 
 /// Handles `.`: ellipsis breaks a clause, a lone dot ends a sentence, and dots
@@ -323,7 +496,10 @@ fn collapse_whitespace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SpeechChunker, sanitize_for_speech};
+    use super::{FIRST_MAX_UNITS, SpeechChunker, sanitize_for_speech, weighted_len};
+
+    /// Japanese particles a fallback cut is allowed to follow.
+    const PARTICLES: &[char] = &['は', 'が', 'を', 'に', 'で', 'と', 'も', 'へ', 'や', 'の'];
 
     fn collect(chunker: &mut SpeechChunker, deltas: &[&str]) -> Vec<String> {
         let mut chunks = Vec::new();
@@ -331,6 +507,11 @@ mod tests {
             chunks.extend(chunker.push(delta));
         }
         chunks
+    }
+
+    /// The rest of `text` after `first`, sanitized the way `finish` does it.
+    fn first_suffix(text: &str, first: &str) -> String {
+        sanitize_for_speech(&text[first.len()..])
     }
 
     #[test]
@@ -495,6 +676,62 @@ mod tests {
         assert!(!chunker.has_emitted());
         assert_eq!(chunker.push("はい、"), Vec::<String>::new());
         assert_eq!(chunker.finish(), Some("はい、".to_string()));
+    }
+
+    #[test]
+    fn long_japanese_text_without_punctuation_opens_the_first_chunk_early() {
+        let mut chunker = SpeechChunker::new();
+        let text =
+            "私はそのとき急に思い出したので急いで家まで帰ったけど誰もいなかったから待つことにした";
+        let chunks = collect(&mut chunker, &[text]);
+        assert_eq!(
+            chunks.len(),
+            1,
+            "the first chunk must not wait for finish()"
+        );
+        let first = &chunks[0];
+        // The fallback keeps the first chunk short and cuts after a particle.
+        assert!(weighted_len(first) <= FIRST_MAX_UNITS, "{first}");
+        assert!(text.starts_with(first.as_str()), "{first}");
+        let last = first.chars().next_back().expect("non-empty chunk");
+        assert!(PARTICLES.contains(&last), "cut after {last} in {first}");
+        assert_eq!(chunker.finish(), Some(first_suffix(text, first)));
+    }
+
+    #[test]
+    fn long_english_text_without_punctuation_cuts_at_whitespace() {
+        let mut chunker = SpeechChunker::new();
+        let text = "the quick brown fox jumps over the lazy dog again and again";
+        let chunks = collect(&mut chunker, &[text]);
+        let first = chunks.first().expect("a chunk before the turn ends");
+        assert!(weighted_len(first) <= FIRST_MAX_UNITS, "{first}");
+        // Whole words only: the chunk is a prefix that stops at a word break.
+        assert!(text.starts_with(first.as_str()), "{first}");
+        assert!(text[first.len()..].starts_with(' '), "{first}");
+        assert_eq!(chunker.finish(), Some(first_suffix(text, first)));
+    }
+
+    #[test]
+    fn a_long_url_is_never_split_in_the_middle() {
+        let mut chunker = SpeechChunker::new();
+        let url = format!("https://example.com/{}", "a".repeat(200));
+        let text = format!("{url} リンクです");
+        let chunks = collect(&mut chunker, &[text.as_str()]);
+        // The whole URL token is dropped by sanitizing; a mid-token cut would
+        // leave a run of `a` behind and be spoken.
+        assert_eq!(chunks, Vec::<String>::new());
+        assert_eq!(chunker.finish(), Some("リンクです".to_string()));
+    }
+
+    #[test]
+    fn a_long_digit_run_is_never_split() {
+        let mut chunker = SpeechChunker::new();
+        let digits = "1234567890".repeat(6);
+        let text = format!("番号は{digits} の番号です");
+        let chunks = collect(&mut chunker, &[text.as_str()]);
+        let first = chunks.first().expect("a chunk before the turn ends");
+        assert!(first.contains(&digits), "{first}");
+        assert_eq!(chunker.finish(), Some("の番号です".to_string()));
     }
 
     #[test]

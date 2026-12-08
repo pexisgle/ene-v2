@@ -29,10 +29,24 @@ const MAX_QUEUED_SECONDS: usize = 30;
 /// from what the speaker rendered, and a capture worker that stalls for longer
 /// than this loses the oldest reference rather than its own timeline.
 const FAR_REFERENCE_SECONDS: usize = 1;
-/// How often the playback thread looks for a drained utterance while it speaks.
-const ACTIVE_POLL: Duration = Duration::from_millis(60);
+/// How often the playback thread looks for a drained utterance and for a
+/// converter that must be drained while it speaks.
+///
+/// The drain below fires a watermark before the device runs dry, so the check
+/// has to come round well inside that window.
+const ACTIVE_POLL: Duration = Duration::from_millis(20);
 /// The same, while nothing is playing, so an idle thread costs nothing.
 const IDLE_POLL: Duration = Duration::from_millis(250);
+/// How little audio the ring may hold before the resampler is drained into it.
+///
+/// A sentence streams in with a second or two of lead queued, so the queue only
+/// falls this low once the host has paused: that is exactly when the samples the
+/// converter is still holding would otherwise be stranded.
+const LOW_WATERMARK_MS: usize = 120;
+/// How long a starved output decays into silence instead of stepping to zero.
+const RELEASE_MS: u32 = 3;
+/// How long the output fades back in when samples return after a dry spell.
+const ATTACK_MS: u32 = 5;
 
 /// The flags the producer and the output callback exchange without a lock.
 #[derive(Default)]
@@ -55,6 +69,8 @@ pub(crate) struct Playback {
     shared: Arc<Shared>,
     frame: Arc<AvatarFrameState>,
     filter: Option<StreamingResampler>,
+    /// The rate the ring and the converter run at, zero while no stream is open.
+    device_rate: u32,
     /// The far-end reference the capture worker learns the echo path from.
     far_end: FarEndBus,
     /// Samples handed to the ring, so a flush can name how many to discard.
@@ -74,6 +90,7 @@ impl Playback {
             shared: Arc::new(Shared::default()),
             frame,
             filter: None,
+            device_rate: 0,
             far_end,
             queued: 0,
             starved: false,
@@ -154,6 +171,55 @@ impl Playback {
         }
     }
 
+    /// Converts whatever the resampler is still holding once the ring runs low.
+    ///
+    /// The converter only emits whole chunks, so the last 20-40 ms of every
+    /// packet waits inside it until more input arrives. While the host keeps the
+    /// ring full that wait is invisible, but when it pauses between sentences
+    /// the ring runs dry with the end of the sentence still held: the device
+    /// clicks mid-word, and the stranded tail then plays a packet late, as a
+    /// second click. Draining it into the ring keeps the sentence ending where
+    /// it was spoken, and the next packet simply continues through a fresh
+    /// converter.
+    ///
+    /// Reports whether anything was drained. A cleared utterance is never
+    /// drained: [`Self::clear`] resets the converter, so no tail of dropped
+    /// audio is left behind to play.
+    fn drain_low(&mut self) -> Result<bool> {
+        if self.utterance.is_empty() || self.device_rate == 0 {
+            return Ok(false);
+        }
+        let Some(queued) = self.queued_frames() else {
+            return Ok(false);
+        };
+        if queued >= low_watermark(self.device_rate) {
+            return Ok(false);
+        }
+        let Some(filter) = self.filter.as_mut() else {
+            return Ok(false);
+        };
+        if filter.stranded() == 0 {
+            return Ok(false);
+        }
+        let tail = match filter.finish() {
+            Ok(tail) => tail,
+            Err(error) => {
+                // Nothing would ever convert what it still holds, so the state
+                // is dropped rather than replayed on top of the next packet.
+                filter.reset();
+                return Err(error);
+            }
+        };
+        self.enqueue(&tail);
+        Ok(true)
+    }
+
+    /// How many device frames the ring is holding, unplayed.
+    fn queued_frames(&self) -> Option<usize> {
+        let producer = self.producer.as_ref()?;
+        Some(producer.buffer().capacity() - producer.slots())
+    }
+
     /// Opens the output stream, replacing one the device reported as failed.
     fn ensure_stream(&mut self) -> Result<()> {
         if self.shared.failed.swap(false, Ordering::Relaxed) {
@@ -161,6 +227,7 @@ impl Playback {
             // The stream goes first so its callback releases the ring.
             self.stream = None;
             self.producer = None;
+            self.device_rate = 0;
         }
         if self.stream.is_some() {
             return Ok(());
@@ -197,6 +264,7 @@ impl Playback {
         )?;
         stream.play()?;
         self.filter = filter;
+        self.device_rate = rate;
         self.producer = Some(producer);
         self.stream = Some(stream);
         Ok(())
@@ -446,8 +514,12 @@ impl Player {
         self.shared.speaker.load(Ordering::Relaxed)
     }
 
-    /// Lets go of an utterance whose audio has fully played.
+    /// Lets go of an utterance whose audio has fully played, and keeps the
+    /// device fed with the tail the converter is still holding.
     fn poll(&mut self) {
+        if let Err(error) = self.playback.drain_low() {
+            tracing::warn!(%error, "the audio the converter held could not be queued");
+        }
         let _settled = self.playback.settle();
         self.publish();
     }
@@ -472,6 +544,75 @@ impl Player {
 struct OutputRings {
     speaker: Consumer<f32>,
     far: Producer<f32>,
+}
+
+/// The frames one ramp of `millis` covers at `rate`, never fewer than one.
+fn ramp_frames(rate: u32, millis: u32) -> usize {
+    (rate as usize * millis as usize / 1_000).max(1)
+}
+
+/// How little audio the ring may hold before the converter is drained.
+fn low_watermark(rate: u32) -> usize {
+    rate as usize * LOW_WATERMARK_MS / 1_000
+}
+
+/// The ramps the output callback renders a starving device with.
+///
+/// A callback that steps from a playing sample straight to zero and back
+/// clicks at both ends of every gap. The declicker decays from the last sample
+/// it rendered into exact silence over [`RELEASE_MS`] once the ring runs dry,
+/// and fades the samples that follow a dry spell in over [`ATTACK_MS`]. It is
+/// pure and allocation-free, so the callback keeps it on its own stack.
+#[derive(Default)]
+struct Declicker {
+    /// The last sample rendered, which a decay starts from.
+    last: f32,
+    /// Set once the ring ran dry, until samples return.
+    dry: bool,
+    /// Device frames left in the decay into silence.
+    release: usize,
+    /// Device frames left in the fade back in.
+    attack: usize,
+}
+
+impl Declicker {
+    /// Renders one device frame from the sample just popped, when there was one.
+    ///
+    /// A steady stream passes through unchanged. With no sample the output
+    /// decays from the last rendered sample to exact silence within
+    /// [`RELEASE_MS`], and the samples that return after a dry spell are faded
+    /// in within [`ATTACK_MS`], so neither end of a gap steps the waveform.
+    fn render(&mut self, sample: Option<f32>, rate: u32) -> f32 {
+        let Some(sample) = sample else {
+            if !self.dry {
+                self.dry = true;
+                self.attack = 0;
+                self.release = ramp_frames(rate, RELEASE_MS);
+            }
+            if self.release == 0 {
+                return 0.;
+            }
+            // The decay starts one step below the last sample, so a gap never
+            // repeats it, and it reaches exact silence on its last frame.
+            self.release -= 1;
+            return self.last * (self.release as f32 / ramp_frames(rate, RELEASE_MS) as f32);
+        };
+        if self.dry {
+            self.dry = false;
+            self.release = 0;
+            self.attack = ramp_frames(rate, ATTACK_MS);
+        }
+        let rendered = if self.attack == 0 {
+            sample
+        } else {
+            let ramp = ramp_frames(rate, ATTACK_MS);
+            let gain = (ramp - self.attack + 1) as f32 / ramp as f32;
+            self.attack -= 1;
+            sample * gain
+        };
+        self.last = rendered;
+        rendered
+    }
 }
 
 /// Starts a stream whose callback only moves samples out of the ring.
@@ -506,8 +647,10 @@ fn output<T: SizedSample + FromSample<f32>>(
         far: mut far_producer,
     } = rings;
     let channels = usize::from(config.channels).max(1);
+    let rate = config.sample_rate;
     let failure = Arc::clone(&shared);
     let mut played = 0_u64;
+    let mut declick = Declicker::default();
     device.build_output_stream(
         *config,
         move |buffer: &mut [T], _| {
@@ -523,19 +666,26 @@ fn output<T: SizedSample + FromSample<f32>>(
             let count = buffer.len() / channels;
             let mut energy = 0.0;
             for slot in buffer.chunks_mut(channels) {
-                let sample = match consumer.pop() {
+                let popped = match consumer.pop() {
                     Ok(sample) => {
                         played += 1;
-                        // The echo canceller's reference: never a lock, never an
-                        // allocation, and a full ring only drops the reference.
-                        let _published = far_producer.push(sample);
-                        sample
+                        Some(sample)
                     }
-                    Err(_) => 0.0,
+                    Err(_) => None,
                 };
+                let sample = declick.render(popped, rate);
+                // The echo canceller's reference: never a lock, never an
+                // allocation, and a full ring only drops the reference. Every
+                // rendered frame is published, the decays and the fades
+                // included, so the reference stays the timeline the room
+                // actually heard instead of one with the gaps cut out of it.
+                let _published = far_producer.push(sample);
                 energy += sample * sample;
                 slot.fill(sample.to_sample::<T>());
             }
+            // An ended utterance counts as drained only once the ring is empty:
+            // the packet that ended it flushed the converter's tail into the
+            // ring, so an empty ring means nothing is held anywhere.
             if shared.ended.load(Ordering::Acquire) && consumer.is_empty() {
                 shared.ended.store(false, Ordering::Relaxed);
                 shared.drained.store(true, Ordering::Release);
@@ -715,5 +865,285 @@ mod tests {
         handle.clear();
         assert!(!handle.speaking());
         assert_eq!(handle.companion(), "");
+    }
+
+    /// One 440 Hz sample at the wire rate, so a converted packet carries signal.
+    fn tone(index: usize) -> f32 {
+        (std::f64::consts::TAU * 440.0 * index as f64 / f64::from(WIRE_RATE)).sin() as f32 * 0.5
+    }
+
+    /// One sample of a 100 Hz tone, slow enough that the seam between two
+    /// packets is small next to the click a step test looks for.
+    fn soft_tone(index: usize) -> f32 {
+        (std::f64::consts::TAU * 100.0 * index as f64 / f64::from(WIRE_RATE)).sin() as f32 * 0.5
+    }
+
+    /// One packet of a sentence: the tone from `start`, fading into silence
+    /// over its last 10 ms the way the host ends a sentence before it pauses.
+    fn sentence(start: usize, len: usize) -> Vec<f32> {
+        let fade = (WIRE_RATE as usize / 100).max(1);
+        (start..start + len)
+            .map(|index| {
+                let left = (start + len - index).min(fade);
+                soft_tone(index) * left as f32 / fade as f32
+            })
+            .collect()
+    }
+
+    /// Plays `frames` device frames the way the output callback does.
+    fn play(
+        consumer: &mut Consumer<f32>,
+        declick: &mut Declicker,
+        rate: u32,
+        frames: usize,
+    ) -> Vec<f32> {
+        (0..frames)
+            .map(|_| declick.render(consumer.pop().ok(), rate))
+            .collect()
+    }
+
+    /// Everything the ring holds, as the output callback would drain it.
+    fn pop_all(consumer: &mut Consumer<f32>) -> Vec<f32> {
+        let mut samples = Vec::new();
+        while let Ok(sample) = consumer.pop() {
+            samples.push(sample);
+        }
+        samples
+    }
+
+    /// A playback whose ring the test owns, so a drain is observable with no
+    /// output device behind it.
+    fn drained(rate: u32) -> (Playback, Consumer<f32>) {
+        let (producer, consumer) = RingBuffer::new(rate as usize * MAX_QUEUED_SECONDS);
+        let mut playback = Playback::new(Arc::new(AvatarFrameState::default()), FarEndBus::new());
+        playback.begin("ene", "reply");
+        playback.device_rate = rate;
+        playback.filter =
+            (rate != WIRE_RATE).then(|| StreamingResampler::new(WIRE_RATE, rate).unwrap());
+        playback.producer = Some(producer);
+        (playback, consumer)
+    }
+
+    /// The largest jump between two consecutive rendered samples: a click.
+    fn largest_step(rendered: &[f32]) -> f32 {
+        rendered
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0., f32::max)
+    }
+
+    #[test]
+    fn a_starved_output_decays_into_silence_instead_of_stepping_to_zero() {
+        let mut declick = Declicker::default();
+        let mut rendered = Vec::new();
+        for _ in 0..64 {
+            rendered.push(declick.render(Some(0.5), 48_000));
+        }
+        let loud = rendered.len();
+        for _ in 0..400 {
+            rendered.push(declick.render(None, 48_000));
+        }
+        assert!(
+            largest_step(&rendered) <= 0.05,
+            "a click is a step as large as {}",
+            largest_step(&rendered)
+        );
+        let silent = loud
+            + rendered[loud..]
+                .iter()
+                .position(|sample| *sample == 0.)
+                .expect("the decay must reach silence");
+        assert!(
+            silent <= loud + ramp_frames(48_000, RELEASE_MS),
+            "the decay reaches exact silence within the ramp"
+        );
+        let decay = &rendered[loud - 1..=silent];
+        assert!(
+            decay.windows(2).all(|pair| pair[1] <= pair[0]),
+            "the decay must fall: {decay:?}"
+        );
+        assert!(
+            rendered[silent..].iter().all(|sample| *sample == 0.),
+            "a dry ring renders exact silence after the decay"
+        );
+        // The ramp is scaled to the device rate, so a slow device decays longer.
+        assert_eq!(
+            ramp_frames(48_000, RELEASE_MS),
+            2 * ramp_frames(24_000, RELEASE_MS)
+        );
+    }
+
+    #[test]
+    fn samples_returning_after_a_dry_spell_fade_in() {
+        let mut declick = Declicker::default();
+        let mut rendered = Vec::new();
+        for _ in 0..32 {
+            rendered.push(declick.render(Some(0.5), 48_000));
+        }
+        for _ in 0..200 {
+            rendered.push(declick.render(None, 48_000));
+        }
+        let resume = rendered.len();
+        for _ in 0..600 {
+            rendered.push(declick.render(Some(0.5), 48_000));
+        }
+        assert!(
+            largest_step(&rendered) <= 0.05,
+            "a click is a step as large as {}",
+            largest_step(&rendered)
+        );
+        assert!(
+            rendered[resume].abs() < 0.01,
+            "the first sample back is near silence: {}",
+            rendered[resume]
+        );
+        let ramp = ramp_frames(48_000, ATTACK_MS);
+        assert!(
+            rendered[resume..resume + ramp]
+                .windows(2)
+                .all(|pair| pair[1] >= pair[0]),
+            "the fade-in must rise"
+        );
+        assert_eq!(rendered[resume + ramp], 0.5, "the ramp reaches the sample");
+    }
+
+    #[test]
+    fn a_steady_stream_passes_every_sample_through_unchanged() {
+        let mut declick = Declicker::default();
+        for step in 0..1_000 {
+            let sample = (step as f32 * 0.37).sin() * 0.8;
+            assert_eq!(
+                declick.render(Some(sample), 48_000),
+                sample,
+                "an unbroken stream is untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn a_low_ring_drains_what_the_converter_is_holding() {
+        let (mut playback, mut consumer) = drained(48_000);
+        let wire: Vec<f32> = (0..2_048).map(tone).collect();
+        let converted = playback.filter.as_mut().unwrap().push(&wire).unwrap();
+        playback.enqueue(&converted);
+        let expected = wire.len() * 2;
+        assert!(
+            converted.len() < expected,
+            "the rest of the packet waits inside the converter"
+        );
+        assert!(playback.drain_low().unwrap(), "the tail must be drained");
+        let rendered = pop_all(&mut consumer);
+        assert_eq!(
+            rendered.len(),
+            expected,
+            "the whole packet reached the ring"
+        );
+        assert_eq!(
+            playback.queued, expected as u64,
+            "drained audio counts as queued, so a clear can still name it"
+        );
+        assert!(
+            rendered[converted.len()..]
+                .iter()
+                .any(|sample| sample.abs() > 0.05),
+            "the drained tail carries the end of the sentence"
+        );
+        assert!(
+            !playback.drain_low().unwrap(),
+            "a drained converter holds nothing more"
+        );
+    }
+
+    #[test]
+    fn a_ring_that_is_still_fed_leaves_the_converter_alone() {
+        let (mut playback, _consumer) = drained(48_000);
+        let queued = vec![0.25; low_watermark(48_000)];
+        playback.enqueue(&queued);
+        let wire: Vec<f32> = (0..2_048).map(tone).collect();
+        let converted = playback.filter.as_mut().unwrap().push(&wire).unwrap();
+        playback.enqueue(&converted);
+        assert!(
+            !playback.drain_low().unwrap(),
+            "a ring above the watermark keeps streaming through the converter"
+        );
+    }
+
+    #[test]
+    fn draining_and_pushing_again_loses_and_repeats_no_sample() {
+        let (mut playback, mut consumer) = drained(48_000);
+        let mut fed = 0;
+        let mut rendered = Vec::new();
+        for len in [2_048, 777, 1_000, 3, 480] {
+            let wire: Vec<f32> = (0..len).map(tone).collect();
+            let converted = playback.filter.as_mut().unwrap().push(&wire).unwrap();
+            playback.enqueue(&converted);
+            fed += len;
+            // The device plays what is queued, then the tail is drained into it.
+            rendered.extend(pop_all(&mut consumer));
+            assert!(playback.drain_low().unwrap(), "every packet leaves a tail");
+            rendered.extend(pop_all(&mut consumer));
+        }
+        assert!(
+            rendered.len().abs_diff(fed * 2) <= 5,
+            "rendered {} against about {}",
+            rendered.len(),
+            fed * 2
+        );
+        assert!(
+            rendered.iter().filter(|sample| sample.abs() > 0.1).count() > fed,
+            "the signal survives the seams"
+        );
+    }
+
+    #[test]
+    fn a_cleared_utterance_has_no_tail_left_to_play() {
+        let (mut playback, mut consumer) = drained(48_000);
+        let wire: Vec<f32> = (0..2_048).map(tone).collect();
+        let converted = playback.filter.as_mut().unwrap().push(&wire).unwrap();
+        playback.enqueue(&converted);
+        playback.clear();
+        assert!(
+            !playback.drain_low().unwrap(),
+            "the stranded tail of cleared audio must never be played"
+        );
+        assert_eq!(pop_all(&mut consumer).len(), converted.len());
+    }
+
+    #[test]
+    fn a_pause_between_packets_no_longer_clicks() {
+        let (mut playback, mut consumer) = drained(48_000);
+        let mut declick = Declicker::default();
+        let mut heard = Vec::new();
+        let mut pause = 0;
+        // Two sentences of one reply, with the host pausing between them: the
+        // reported bug is a click at both ends of that pause.
+        for start in [0, 2_048] {
+            pause = heard.len();
+            let packet = sentence(start, 2_048);
+            let converted = playback.filter.as_mut().unwrap().push(&packet).unwrap();
+            playback.enqueue(&converted);
+            assert!(
+                playback.drain_low().unwrap(),
+                "the packet's tail is drained"
+            );
+            // The device plays what is queued, then starves before the next packet.
+            let frames = converted.len() + 8_000;
+            heard.extend(play(&mut consumer, &mut declick, 48_000, frames));
+        }
+        assert!(
+            largest_step(&heard) <= 0.05,
+            "a pause must never step the waveform: {}",
+            largest_step(&heard)
+        );
+        let dry = heard[..pause]
+            .iter()
+            .rev()
+            .take_while(|sample| **sample == 0.)
+            .count();
+        assert!(dry >= 4_000, "the pause is silence, not a decay: {dry}");
+        assert!(
+            heard[pause..].iter().any(|sample| sample.abs() > 0.1),
+            "the sentence that follows the pause is still heard"
+        );
     }
 }

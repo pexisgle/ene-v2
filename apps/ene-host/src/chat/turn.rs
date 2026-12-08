@@ -14,9 +14,11 @@ use crate::voice::PreparedSpeech;
 use crate::voice::latency::TurnTrace;
 use anyhow::Context as _;
 use ene_core::speech_chunker::SpeechChunker;
+use futures_util::FutureExt as _;
 use rig_core::{completion::CompletionResponse, message::StopReason};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// How long a turn waits for the embedding recall before it answers from the
@@ -27,7 +29,16 @@ const RECALL_TIMEOUT: Duration = Duration::from_millis(250);
 type RecallRx = tokio::sync::oneshot::Receiver<Option<Vec<w::Memory>>>;
 
 /// The speech engine a turn is warming, which the first clause awaits.
-type PrepareRx = tokio::sync::oneshot::Receiver<Option<PreparedSpeech>>;
+///
+/// The warm-up is one future both stages of a turn await: the reflex opens its
+/// utterance with it, and the head still has the same answer when the reflex
+/// never spoke, so neither pays for an engine of its own.
+type PrepareRx =
+    futures_util::future::Shared<futures_util::future::BoxFuture<'static, Option<PreparedSpeech>>>;
+
+/// How many deltas a reply may queue for its publisher, so a model that streams
+/// faster than the actor answers never stalls the turn.
+const DELTA_QUEUE: usize = 32;
 
 /// The character sequence a grouped companion opens with to stay silent.
 const SILENT_PREFIX: &str = "<silent/>";
@@ -65,6 +76,9 @@ pub(super) struct TurnRunner {
     pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
     /// The fast model this turn opens with, when the companion has one.
     pub(super) reflex: Option<(w::ModelSelection, w::Connection)>,
+    /// The engine this turn speaks through, resolved on the actor before the
+    /// turn was spawned, so no stage of the turn resolves it again.
+    pub(super) speech: Option<crate::voice::SpeechSetup>,
 }
 
 impl TurnRunner {
@@ -100,8 +114,14 @@ impl TurnRunner {
         // the head's recall rewrites the live memories beside it. A turn the
         // head answers alone takes no snapshot at all.
         let answering = self.reflex.as_ref().map(|_| context.clone());
+        // The engine both stages speak through is warmed here, once, before
+        // either starts working: the reflex's first clause and the head's
+        // await the same warm-up instead of paying for one each. The head keeps
+        // its own handle on it, so a reflex that never speaks leaves the engine
+        // it was warmed for in the head's hands.
+        let warm = self.start_speech(dialogue);
         let (reflex, resolved) = tokio::join!(
-            self.reflex_stage(dialogue, answering.as_ref(), &trace),
+            self.reflex_stage(dialogue, answering.as_ref(), &trace, warm.clone()),
             self.prepare(dialogue, context, recalled, &trace),
         );
         let resolved = resolved?;
@@ -124,6 +144,7 @@ impl TurnRunner {
             resolved,
             draft,
             speech,
+            warm,
         };
         self.head(dialogue, context, trace, head).await
     }
@@ -133,15 +154,20 @@ impl TurnRunner {
     /// The reflex's text is persisted with the turn's own id and left in the
     /// head's history, so the head answers what the companion just said instead
     /// of repeating it.
+    ///
+    /// `warm` is the turn's one speech warm-up: the reflex opens its utterance
+    /// with it, and one the reflex never opened stays with the head, which
+    /// holds a handle of its own on the same warm-up.
     async fn reflex_stage(
         &self,
         dialogue: &Arc<Dialogue>,
         snapshot: Option<&Conversation>,
         trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        warm: Option<PrepareRx>,
     ) -> Option<ReflexSpoken> {
         // A turn the head answers alone has no reflex to run.
         let context = snapshot?;
-        let Some((text, speech)) = self.reflex(dialogue, context, trace).await else {
+        let Some((text, speech)) = self.reflex(dialogue, context, trace, warm).await else {
             // Nothing of a reflex the turn gave up on stays: the text it already
             // streamed is cleared, and the audio it queued stops where it is.
             self.discard_reflex(dialogue).await;
@@ -179,6 +205,7 @@ impl TurnRunner {
         dialogue: &Arc<Dialogue>,
         context: &Conversation,
         trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        warm: Option<PrepareRx>,
     ) -> Option<(String, Option<tokio::sync::mpsc::Sender<String>>)> {
         let (selection, connection) = self.reflex.clone()?;
         let dynamic = reflex_prompt(context)?;
@@ -194,6 +221,7 @@ impl TurnRunner {
                     tools,
                     dynamic: &dynamic,
                 },
+                warm,
             )
             .await?;
         let text = reflex_text(&streamed.text)?;
@@ -252,9 +280,10 @@ impl TurnRunner {
         context: &Conversation,
         trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
         ask: ReflexAsk<'_>,
+        warm: Option<PrepareRx>,
     ) -> Option<Streamed> {
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
-        let speaker = Speaker::new(self.start_speech(dialogue), trace.clone(), Stage::Reflex);
+        let speaker = Speaker::new(warm, trace.clone(), Stage::Reflex);
         let stage = async {
             tokio::join!(
                 generate_reflex(
@@ -334,6 +363,7 @@ impl TurnRunner {
             resolved,
             draft,
             speech,
+            warm,
         } = ask;
         let Resolved { model, tools } = resolved;
         let drafted = draft.is_some();
@@ -344,15 +374,11 @@ impl TurnRunner {
             context.observation.as_ref(),
             &context.notices,
         )?;
-        // An utterance the reflex already opened needs no warm-up: the head
-        // speaks through the engine it is holding.
-        let warm = if speech.is_some() {
-            None
-        } else {
-            self.start_speech(dialogue)
-        };
         let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
         let progress = (dialogue.trigger != Trigger::Schedule).then_some(output);
+        // An utterance the reflex already opened needs no warm-up: the head
+        // speaks through the engine it is holding, and the handle it owns is
+        // never awaited, so the warm-up costs nothing twice.
         let speaker = Speaker::new(warm, trace.clone(), Stage::Head).continuing(speech);
         let (generation, observed) = tokio::join!(
             generate(
@@ -402,28 +428,32 @@ impl TurnRunner {
         })
     }
 
-    /// Starts warming the engine this turn speaks through, without waiting for
-    /// it.
+    /// Starts warming the engine this turn speaks through, once, without
+    /// waiting for it.
     ///
-    /// A turn that will not speak starts nothing, and one whose engine cannot
-    /// be prepared speaks through the ordinary path instead. The warm-up stops
-    /// with the turn, and its answer is dropped when the reply never speaks.
+    /// The setup was resolved on the actor before the turn was spawned, so all
+    /// that is left is the engine itself. A turn that will not speak starts
+    /// nothing, a companion without a synthesis model has no setup to warm, and
+    /// one whose engine cannot be prepared speaks through the ordinary path
+    /// instead. The warm-up stops with the turn, and its answer is shared by
+    /// every stage that speaks, so the reply never pays for a second engine.
     fn start_speech(&self, dialogue: &Arc<Dialogue>) -> Option<PrepareRx> {
         if dialogue.trigger == Trigger::Schedule {
             return None;
         }
         let warmup = SpeechWarmup {
-            host: self.host.clone(),
             models: self.models.clone(),
             db: self.db.clone(),
-            companion: dialogue.companion.clone(),
+            setup: self.speech.clone()?,
             cancel: dialogue.cancel.clone(),
         };
         let (prepared, speech) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _closed = prepared.send(warmup.prepare().await);
         });
-        Some(speech)
+        let warm: futures_util::future::BoxFuture<'static, Option<PreparedSpeech>> =
+            Box::pin(speech.map(|prepared| prepared.ok().flatten()));
+        Some(warm.shared())
     }
 
     /// The dialogue's own tools, then the device capabilities it may call.
@@ -503,11 +533,13 @@ struct Resolved {
 }
 
 /// What the head opens with: its resolved model and tools, the draft it may
-/// still answer from, and the utterance a reflex already opened for it.
+/// still answer from, the utterance a reflex already opened for it, and the
+/// turn's one speech warm-up.
 struct HeadAsk {
     resolved: Resolved,
     draft: Option<Draft>,
     speech: Option<tokio::sync::mpsc::Sender<String>>,
+    warm: Option<PrepareRx>,
 }
 
 /// What a completed reflex left for the head.
@@ -517,28 +549,27 @@ struct ReflexSpoken {
     speech: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
-/// The engine one turn speaks through, resolved and warmed in the background.
+/// The engine one turn speaks through, warmed in the background.
+///
+/// The companion's setup was resolved on the actor before the turn was spawned,
+/// so nothing here reaches the actor: it resolves the engine and its style off
+/// the turn's own path.
 struct SpeechWarmup {
-    host: Host,
     models: crate::model::Models,
     db: sqlx::SqlitePool,
-    companion: String,
+    setup: crate::voice::SpeechSetup,
     cancel: CancellationToken,
 }
 
 impl SpeechWarmup {
     async fn prepare(self) -> Option<PreparedSpeech> {
-        let companion = self.companion;
-        let setup = self
-            .host
-            .call(move |actor| {
-                let companion = companion.clone();
-                Box::pin(async move { crate::voice::speech_setup(actor, &companion).await })
-            })
-            .await
-            .ok()??;
-        let prepared =
-            crate::voice::prepare_speech(&self.models, &self.db, setup, &self.cancel).await;
+        let Self {
+            models,
+            db,
+            setup,
+            cancel,
+        } = self;
+        let prepared = crate::voice::prepare_speech(&models, &db, setup, &cancel).await;
         if let Err(error) = &prepared {
             tracing::debug!(%error, "the speech engine was not prepared");
         }
@@ -763,13 +794,60 @@ async fn observe_reply(
     host: &Host,
     dialogue: &Arc<Dialogue>,
     mut receive: tokio::sync::mpsc::Receiver<Option<String>>,
+    speaker: Speaker,
+    speculative: bool,
+) -> Observed {
+    let (queue, published) = tokio::sync::mpsc::channel::<Option<String>>(DELTA_QUEUE);
+    let mut publisher = Publisher {
+        queue,
+        lost: Arc::new(AtomicBool::new(false)),
+        claimed: false,
+    };
+    let publishing = tokio::spawn(publish_deltas(
+        host.clone(),
+        dialogue.clone(),
+        published,
+        publisher.lost.clone(),
+    ));
+    let observed = observe_stream(
+        host,
+        dialogue,
+        &mut receive,
+        speaker,
+        speculative,
+        &mut publisher,
+    )
+    .await;
+    // Closing the queue lets the publisher emit what is still in it, and the
+    // reply reports itself only once every delta has reached the client: the
+    // turn that follows the reply is written after all of them.
+    drop(publisher);
+    let _published = publishing.await;
+    observed
+}
+
+/// Streams one reply into the client and the speech engine.
+///
+/// The listener reads the reply as it streams while the audio follows clause by
+/// clause, so what is shown and what is spoken stay in the order the model
+/// wrote them.
+async fn observe_stream(
+    host: &Host,
+    dialogue: &Arc<Dialogue>,
+    receive: &mut tokio::sync::mpsc::Receiver<Option<String>>,
     mut speaker: Speaker,
     speculative: bool,
+    publisher: &mut Publisher,
 ) -> Observed {
     let mut chunker = SpeechChunker::new();
     let mut silent = String::new();
     let mut first = true;
     while let Some(delta) = receive.recv().await {
+        // The reply that lost its companion while a batch was being published
+        // has nothing left to say or to speak.
+        if publisher.lost() {
+            break;
+        }
         let cleared = delta.is_none();
         if cleared {
             speaker.reset();
@@ -786,26 +864,152 @@ async fn observe_reply(
             first = false;
             speaker.first_token(speculative);
         }
-        if !follows(host, dialogue, text.clone(), cleared).await {
+        if !publisher.publish(host, dialogue, &text, cleared).await {
             break;
         }
         if cleared {
             continue;
         }
-        for chunk in chunker.push(&text) {
-            if !speaker.send(host, dialogue, chunk).await {
-                return speaker.observed();
-            }
+        if !speak(host, dialogue, &mut speaker, &mut chunker, &text, publisher).await {
+            return speaker.observed();
         }
     }
     // A reply that ended without punctuation still speaks: the listener hears
-    // the last clause instead of waiting for a boundary that never came.
+    // the last clause instead of waiting for a boundary that never came. One
+    // whose turn was superseded speaks none of it, and none of the text it had
+    // not finished writing either.
+    let superseded = publisher.lost() || dialogue.cancel.is_cancelled();
     if let Some(rest) = chunker.finish()
+        && !superseded
         && !speaker.send(host, dialogue, rest).await
     {
         tracing::debug!("the speech queue closed before the last clause");
     }
     speaker.observed()
+}
+
+/// Speaks the clauses one delta completed, and answers whether the reply still
+/// has somebody to speak to.
+///
+/// The clause that follows a batch published for a reply that has since lost
+/// its companion is never spoken: the check runs before every clause, not once
+/// per delta.
+async fn speak(
+    host: &Host,
+    dialogue: &Arc<Dialogue>,
+    speaker: &mut Speaker,
+    chunker: &mut SpeechChunker,
+    text: &str,
+    publisher: &Publisher,
+) -> bool {
+    for chunk in chunker.push(text) {
+        if publisher.lost() || !speaker.send(host, dialogue, chunk).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// How one reply publishes its deltas.
+///
+/// The first delta claims the companion on the turn's own path, before any
+/// speech opens; everything after it is handed to [`publish_deltas`], which
+/// shares one actor round trip between the deltas that arrived together.
+struct Publisher {
+    queue: tokio::sync::mpsc::Sender<Option<String>>,
+    /// Set by the publisher once the reply no longer owns its companion.
+    lost: Arc<AtomicBool>,
+    /// Whether the first delta has claimed the companion yet.
+    claimed: bool,
+}
+
+impl Publisher {
+    /// Whether the reply no longer owns its companion.
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Publishes one delta, awaiting the claim of the first one.
+    ///
+    /// `false` means the reply no longer owns its companion: the first delta
+    /// was refused, or the publisher stopped. Both the reply's text and its
+    /// audio stop there.
+    async fn publish(
+        &mut self,
+        host: &Host,
+        dialogue: &Arc<Dialogue>,
+        text: &str,
+        cleared: bool,
+    ) -> bool {
+        if !self.claimed {
+            if !follows(host, dialogue, text.to_owned(), cleared).await {
+                return false;
+            }
+            // A cleared delta resets what the client shows without claiming
+            // anything, so the claim stays for the first text that follows it.
+            self.claimed = !cleared && !text.is_empty();
+            return true;
+        }
+        self.queue
+            .send((!cleared).then(|| text.to_owned()))
+            .await
+            .is_ok()
+    }
+}
+
+/// Publishes one reply's deltas to the client, off the reply's own path.
+///
+/// Every delta still goes through the actor, but the ones that arrived together
+/// share a round trip: consecutive texts are concatenated, and a cleared delta
+/// is published on its own, because it resets what the client shows and nothing
+/// may be merged across it. A reply that lost its companion stops publishing,
+/// which is what tells the observation feeding the speech engine to stop too.
+async fn publish_deltas(
+    host: Host,
+    dialogue: Arc<Dialogue>,
+    mut queue: tokio::sync::mpsc::Receiver<Option<String>>,
+    lost: Arc<AtomicBool>,
+) {
+    loop {
+        let first = tokio::select! {
+            () = dialogue.cancel.cancelled() => return,
+            delta = queue.recv() => delta,
+        };
+        let Some(first) = first else { return };
+        // Everything already queued is published in this one round trip: the
+        // model streams faster than the actor answers, so a batch usually
+        // carries more than one delta.
+        let mut deltas = vec![first];
+        while let Ok(delta) = queue.try_recv() {
+            deltas.push(delta);
+        }
+        for batch in coalesce(deltas) {
+            let cleared = batch.is_none();
+            if !follows(&host, &dialogue, batch.unwrap_or_default(), cleared).await {
+                lost.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+/// The batches one drain of a reply publishes.
+///
+/// Consecutive texts are concatenated into one delta, while a cleared delta is
+/// published on its own: it resets what the client shows, so nothing may be
+/// merged across it.
+fn coalesce(deltas: Vec<Option<String>>) -> Vec<Option<String>> {
+    let mut batches: Vec<Option<String>> = Vec::with_capacity(deltas.len());
+    for delta in deltas {
+        match delta {
+            None => batches.push(None),
+            Some(text) => match batches.last_mut() {
+                Some(Some(batch)) => batch.push_str(&text),
+                _ => batches.push(Some(text)),
+            },
+        }
+    }
+    batches
 }
 
 /// The text a client sees for one delta, after a grouped companion's silent
@@ -914,7 +1118,7 @@ impl Speaker {
         if !self.attempted {
             self.attempted = true;
             let prepared = match self.speech.take() {
-                Some(warming) => warming.await.ok().flatten(),
+                Some(warming) => warming.await,
                 None => None,
             };
             let trace = self.trace.clone();
@@ -1207,5 +1411,95 @@ mod tests {
             visible_delta(Trigger::User, false, &mut typed, "<silent".into()),
             Some("<silent".into())
         );
+    }
+
+    /// The deltas that arrived together are published in one round trip, while
+    /// a cleared delta keeps its own place: it resets the client, so no text is
+    /// ever merged across it.
+    #[test]
+    fn a_batch_coalesces_consecutive_text_and_never_across_a_clear() {
+        let batch = |deltas: &[Option<&str>]| {
+            coalesce(
+                deltas
+                    .iter()
+                    .map(|delta| delta.map(str::to_owned))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            batch(&[Some("こん"), Some("にちは"), Some("、元気？")]),
+            [Some("こんにちは、元気？".to_owned())]
+        );
+        assert_eq!(
+            batch(&[Some("一つ目"), None, Some("二つ目"), Some("の続き")]),
+            [
+                Some("一つ目".to_owned()),
+                None,
+                Some("二つ目の続き".to_owned())
+            ]
+        );
+        // A delta that follows a clear starts a batch of its own, and two
+        // clears in a row stay two.
+        assert_eq!(
+            batch(&[None, None, Some("あと"), None]),
+            [None, None, Some("あと".to_owned()), None]
+        );
+        assert_eq!(batch(&[]), []);
+    }
+
+    /// The turn's one speech warm-up is shared: a reflex that never speaks
+    /// leaves the very engine the turn warmed in the head's hands, instead of
+    /// costing it a resolution and a style load of its own.
+    #[tokio::test]
+    async fn a_warm_up_is_shared_by_both_stages_of_a_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = crate::store::open(root.path()).await?;
+        let models = crate::model::Models::new(db.clone(), root.path().to_owned())?;
+        let connection = w::Connection {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            endpoint: "http://127.0.0.1:9/v1".into(),
+            adapter: "openai-compatible".into(),
+            enabled: true,
+            kind: w::ProviderKind::Model.into(),
+            ..Default::default()
+        };
+        let selection = w::ModelSelection {
+            role: w::model_selection::Role::Synthesis.into(),
+            connection_id: connection.id.clone(),
+            model: "fixture".into(),
+            ..Default::default()
+        };
+        let prepared = crate::voice::prepare_speech(
+            &models,
+            &db,
+            crate::voice::SpeechSetup {
+                companion: "ene".into(),
+                selection,
+                connection,
+                voice: "fixture-voice".into(),
+                tuning: crate::voice::Tuning::default(),
+            },
+            &CancellationToken::new(),
+        )
+        .await?;
+        // The warm-up as a turn builds it: one future, held by both stages.
+        let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
+        let warming: futures_util::future::BoxFuture<'static, Option<PreparedSpeech>> =
+            Box::pin(prepared_rx.map(|prepared| prepared.ok().flatten()));
+        let warm: PrepareRx = warming.shared();
+        let (reflex, head) = (warm.clone(), warm);
+        assert!(
+            prepared_tx.send(Some(prepared)).is_ok(),
+            "the turn still awaits its engine"
+        );
+        let (reflex, head) = tokio::join!(reflex, head);
+        let reflex = reflex.context("the reflex lost the warm-up")?;
+        let head = head.context("the head lost the warm-up")?;
+        assert_eq!(reflex.voice, head.voice);
+        assert_eq!(reflex.adapter, head.adapter);
+        assert_eq!(reflex.tuning.speed, head.tuning.speed);
+        assert_eq!(reflex.model.selection.model, head.model.selection.model);
+        Ok(())
     }
 }

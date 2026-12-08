@@ -66,6 +66,11 @@ pub(crate) struct SynthHints {
     pub(crate) final_chunk: bool,
 }
 
+/// A future a caller holds the synthesis request with, once the engine has
+/// answered its audio query. The gate lets the query start while something
+/// else, such as the audio of the previous chunk, is still playing.
+pub(crate) type SynthGate = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 impl Engine {
     pub(crate) fn new(http: reqwest::Client) -> Self {
         Self {
@@ -511,9 +516,31 @@ pub(crate) fn synthesize_stream<'a>(
     hints: SynthHints,
     cancel: &'a CancellationToken,
 ) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
+    synthesize_stream_gated(model, text, voice, tuning, hints, None, cancel)
+}
+
+/// The same sentence, held behind `gate` once the engine has answered its audio
+/// query, so a caller can let the query run immediately and start the
+/// synthesis itself later.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a sentence and its hints, plus the gate a held caller adds"
+)]
+pub(crate) fn synthesize_stream_gated<'a>(
+    model: &'a crate::model::Model,
+    text: &'a str,
+    voice: &'a str,
+    tuning: &'a super::Tuning,
+    hints: SynthHints,
+    gate: Option<SynthGate>,
+    cancel: &'a CancellationToken,
+) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
     async_stream::try_stream! {
         let speaker = speaker_of(model, voice)?;
-        let query = audio_query(model, speaker, text, tuning, hints).await?;
+        let query = audio_query(model, speaker, text, tuning, hints, cancel).await?;
+        if let Some(gate) = gate {
+            await_gate(gate, cancel).await?;
+        }
         let body = bytes::Bytes::from(serde_json::to_vec(&query)?);
         let answer = synthesis_response(model, speaker, &body, cancel).await?;
         let mut chunks = answer.into_body();
@@ -634,11 +661,16 @@ async fn audio_query(
     text: &str,
     tuning: &super::Tuning,
     hints: SynthHints,
+    cancel: &CancellationToken,
 ) -> Result<serde_json::Value> {
     let query = form_urlencoded_query(speaker, text);
     let request = http::Request::post(format!("{}/audio_query?{query}", model.endpoint))
         .body(bytes::Bytes::new())?;
-    let mut query: serde_json::Value = serde_json::from_slice(&exchange(model, request).await?)?;
+    let body = tokio::select! {
+        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled"))?,
+        body = exchange(model, request) => body?,
+    };
+    let mut query: serde_json::Value = serde_json::from_slice(&body)?;
     let fields = query
         .as_object_mut()
         .context("invalid VOICEVOX audio query")?;
@@ -659,6 +691,14 @@ async fn audio_query(
         fields.insert("postPhonemeLength".into(), POST_PHONEME_LENGTH.into());
     }
     Ok(query)
+}
+
+/// Waits for the caller's gate to open, unless the turn is cancelled first.
+async fn await_gate(gate: SynthGate, cancel: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
+        () = gate => Ok(()),
+    }
 }
 
 /// Waits for the next piece of the answer, unless the turn is cancelled first.
@@ -747,6 +787,13 @@ mod tests {
         }))
     }
 
+    /// An engine that takes seconds to plan a sentence, so a cancelled turn has
+    /// to stop waiting for it.
+    async fn slow_audio_query() -> Json<Value> {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        audio_query().await
+    }
+
     fn record(calls: &Arc<Mutex<Calls>>, body: &Bytes) {
         let mut calls = calls.lock();
         calls.bodies.push(
@@ -802,15 +849,25 @@ mod tests {
 
     /// A local engine, with `/streaming_synthesis` only when `streaming`.
     async fn fixture(streaming_supported: bool) -> Result<Fixture> {
+        fixture_with(streaming_supported, false).await
+    }
+
+    /// The same engine, with an audio query that takes seconds when
+    /// `slow_query`.
+    async fn fixture_with(streaming_supported: bool, slow_query: bool) -> Result<Fixture> {
         let calls = Arc::new(Mutex::new(Calls::default()));
         let mut router = Router::new()
             .route("/version", get(version))
-            .route("/audio_query", axum::routing::post(audio_query))
             .route("/synthesis", axum::routing::post(synthesis))
             .route(
                 "/initialize_speaker",
                 axum::routing::post(initialize_speaker),
             );
+        router = if slow_query {
+            router.route("/audio_query", axum::routing::post(slow_audio_query))
+        } else {
+            router.route("/audio_query", axum::routing::post(audio_query))
+        };
         router = if streaming_supported {
             router.route("/streaming_synthesis", axum::routing::post(streaming))
         } else {
@@ -968,6 +1025,90 @@ mod tests {
             calls.streaming, 1,
             "the unsupported route is remembered per endpoint"
         );
+        drop(calls);
+        fixture.task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_stops_waiting_for_the_audio_query() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let fixture = fixture_with(false, true).await?;
+        let model = model(state.path(), &fixture.endpoint).await?;
+        let tuning = super::super::Tuning::default();
+        let cancel = CancellationToken::new();
+        let mut stream = Box::pin(synthesize_stream(
+            &model,
+            "こんにちは",
+            "",
+            &tuning,
+            SynthHints::default(),
+            &cancel,
+        ));
+        let canceller = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        // The fixture's query takes seconds, so only the cancellation can end
+        // the stream this quickly.
+        let part = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .context("the cancelled query did not end the stream")?;
+        let error = part
+            .context("the stream ended without an answer")?
+            .expect_err("the cancelled sentence has no audio");
+        assert_eq!(error.to_string(), "speech cancelled");
+        waiter.await?;
+        fixture.task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_gate_holds_the_synthesis_until_it_is_released() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let fixture = fixture(true).await?;
+        let model = model(state.path(), &fixture.endpoint).await?;
+        let tuning = super::super::Tuning::default();
+        let cancel = CancellationToken::new();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let gate: SynthGate = Box::pin(async move {
+            let _released = released.await;
+        });
+        let mut stream = Box::pin(synthesize_stream_gated(
+            &model,
+            "こんにちは",
+            "",
+            &tuning,
+            SynthHints::default(),
+            Some(gate),
+            &cancel,
+        ));
+        // The query runs while the gate is shut, but no synthesis is asked for.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), stream.next())
+                .await
+                .is_err(),
+            "a shut gate holds the sentence"
+        );
+        {
+            let calls = fixture.calls.lock();
+            assert_eq!(calls.streaming, 0, "nothing is synthesized behind the gate");
+            assert_eq!(calls.synthesis, 0, "nor is the whole sentence asked for");
+        }
+        release.send(()).expect("the gate is still held");
+        let mut audio = Vec::new();
+        let mut rate = 0;
+        while let Some(part) = stream.next().await {
+            let (pcm, source_rate) = part?;
+            rate = source_rate;
+            audio.extend(pcm);
+        }
+        assert_eq!(audio, pcm(), "the released sentence arrives as a whole");
+        assert_eq!(rate, 24_000);
+        let calls = fixture.calls.lock();
+        assert_eq!(calls.streaming, 1, "the gate held exactly one request");
+        assert_eq!(calls.synthesis, 0);
         drop(calls);
         fixture.task.abort();
         Ok(())

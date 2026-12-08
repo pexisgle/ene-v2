@@ -477,8 +477,8 @@ fn scripted_transcriptions(answers: &[&str]) -> (axum::Router, Arc<Transcription
     (router, script)
 }
 
-/// One speech fixture server: it records when each sentence's request arrived
-/// and answers with `bytes` of PCM whose samples all read `index + 1`, so a
+/// One speech fixture server: it records every request's sentence and arrival
+/// time, and answers with `bytes` of PCM whose samples all read one level, so a
 /// test can tell the sentences of one utterance apart by their audio.
 #[derive(Default)]
 struct SpeechLog {
@@ -486,24 +486,57 @@ struct SpeechLog {
     arrivals: parking_lot::Mutex<Vec<(serde_json::Value, Instant)>>,
 }
 
+/// The sample level the fixture answers one sentence with.
+///
+/// A sentence the fixture was scripted with answers at its own place in the
+/// script - the order the reply wrote the sentences in - so a test names the
+/// level of a sentence without depending on the order its request arrived in.
+/// Only a sentence the script does not name falls back to the order its request
+/// arrived in.
+fn speech_level(script: &[String], input: &serde_json::Value, arrival: usize) -> u8 {
+    let place = script
+        .iter()
+        .position(|sentence| input.as_str() == Some(sentence.as_str()));
+    match place {
+        Some(place) => place + 1,
+        None => script.len() + arrival + 1,
+    }
+    .try_into()
+    .unwrap_or(u8::MAX)
+}
+
+/// The state one speech fixture's handler reads: the log, the sentences it
+/// answers by their place in the script, and the timings of its answer.
+type SpeechParts = (Arc<SpeechLog>, Arc<Vec<String>>, Duration, usize, Duration);
+
+/// The speech fixture one latency test drives, scripted with the sentences its
+/// answers identify: a sentence outside `script` answers at the level its
+/// arrival order earns.
 fn logged_speech(
     log: Arc<SpeechLog>,
+    script: &[&str],
     first_byte_delay: Duration,
     bytes: usize,
     chunk_delay: Duration,
 ) -> axum::Router {
     use axum::{Json, body::Body, extract::State, response::IntoResponse, routing::post};
     use serde_json::Value;
+    let script = Arc::new(
+        script
+            .iter()
+            .map(|sentence| (*sentence).to_owned())
+            .collect::<Vec<_>>(),
+    );
     async fn answer(
-        State(parts): State<(Arc<SpeechLog>, Duration, usize, Duration)>,
+        State(parts): State<SpeechParts>,
         Json(request): Json<Value>,
     ) -> impl IntoResponse {
-        let (log, first_delay, bytes, chunk_delay) = parts;
-        let index = log.requests.fetch_add(1, Counting::Relaxed);
+        let (log, script, first_delay, bytes, chunk_delay) = parts;
+        let arrival = log.requests.fetch_add(1, Counting::Relaxed);
         log.arrivals
             .lock()
             .push((request["input"].clone(), Instant::now()));
-        let sample = u8::try_from(index + 1).unwrap_or(255);
+        let sample = speech_level(&script, &request["input"], arrival);
         let stream = async_stream::stream! {
             tokio::time::sleep(first_delay).await;
             yield Ok::<_, std::io::Error>(bytes::Bytes::from(vec![sample; bytes]));
@@ -516,7 +549,84 @@ fn logged_speech(
     }
     axum::Router::new().route(
         "/v1/audio/speech",
-        post(answer).with_state((log, first_byte_delay, bytes, chunk_delay)),
+        post(answer).with_state((log, script, first_byte_delay, bytes, chunk_delay)),
+    )
+}
+
+/// What one streamed speech fixture has seen: every sentence it was asked for
+/// and when the request arrived, and when each answer's stream ended.
+#[derive(Default)]
+struct StreamedLog {
+    arrived: parking_lot::Mutex<Vec<(String, Instant)>>,
+    finished: parking_lot::Mutex<Vec<(usize, Instant)>>,
+}
+
+/// What a streamed speech fixture had seen when a test last looked.
+struct StreamedSeen {
+    arrived: Vec<(String, Instant)>,
+    finished: Vec<(usize, Instant)>,
+}
+
+impl StreamedLog {
+    /// Everything the fixture has seen so far.
+    fn seen(&self) -> StreamedSeen {
+        StreamedSeen {
+            arrived: self.arrived.lock().clone(),
+            finished: self.finished.lock().clone(),
+        }
+    }
+}
+
+/// A speech fixture that answers each request in `pieces` pieces of
+/// `piece_bytes` - the first `first_byte_delay` after the request, the rest
+/// `piece_delay` apart - and records when each request arrived and when its
+/// answer's stream ended.
+///
+/// Every answer carries one sample level of its own - its place in the order the
+/// requests arrived - so a test can tell two sentences' audio apart.
+fn streamed_speech(
+    log: Arc<StreamedLog>,
+    pieces: usize,
+    piece_bytes: usize,
+    first_byte_delay: Duration,
+    piece_delay: Duration,
+) -> axum::Router {
+    use axum::{Json, body::Body, extract::State, response::IntoResponse, routing::post};
+    use serde_json::Value;
+    type Parts = (Arc<StreamedLog>, usize, usize, Duration, Duration);
+    async fn answer(State(parts): State<Parts>, Json(request): Json<Value>) -> impl IntoResponse {
+        let (log, pieces, piece_bytes, first_byte_delay, piece_delay) = parts;
+        let place = {
+            let mut arrived = log.arrived.lock();
+            let place = arrived.len();
+            arrived.push((
+                request["input"].as_str().unwrap_or_default().to_owned(),
+                Instant::now(),
+            ));
+            place
+        };
+        let level = u8::try_from(place + 1).unwrap_or(u8::MAX);
+        let log = Arc::clone(&log);
+        let stream = async_stream::stream! {
+            tokio::time::sleep(first_byte_delay).await;
+            for piece in 0..pieces {
+                if piece > 0 {
+                    tokio::time::sleep(piece_delay).await;
+                }
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from(vec![level; piece_bytes]));
+            }
+            // The answer is over once the stream stops yielding, which is what
+            // the host's last read of it follows.
+            log.finished.lock().push((place, Instant::now()));
+        };
+        (
+            [("content-type", "application/octet-stream")],
+            Body::from_stream(stream),
+        )
+    }
+    axum::Router::new().route(
+        "/v1/audio/speech",
+        post(answer).with_state((log, pieces, piece_bytes, first_byte_delay, piece_delay)),
     )
 }
 
@@ -574,6 +684,45 @@ async fn audible(
     })
     .await??;
     Ok((packet, Instant::now()))
+}
+
+/// Reads packets off the audio tap until the utterance ends, and answers the
+/// sample levels its sentences spoke at, in the order they were heard.
+///
+/// A sentence that joins another is ramped in, so a packet's level and not its
+/// first sample is what says which sentence it belongs to.
+async fn heard_levels(
+    audio: &mut tokio::sync::broadcast::Receiver<crate::voice::AudioPacket>,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        let mut heard: Vec<u8> = Vec::new();
+        loop {
+            let packet = match audio.recv().await {
+                Ok(packet) => packet,
+                // A test that reads the tap late has missed packets, not the
+                // audio it is waiting for.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if packet.output.end || packet.output.stop {
+                return Ok::<_, anyhow::Error>(heard);
+            }
+            let level = packet
+                .output
+                .pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| i16::from_le_bytes(*sample))
+                .filter(|sample| *sample > 0)
+                .max()
+                .map_or(0, |sample| u8::try_from(sample >> 8).unwrap_or(u8::MAX));
+            if level != 0 && heard.last() != Some(&level) {
+                heard.push(level);
+            }
+        }
+    })
+    .await?
 }
 
 /// Reads the next packet that marks the end or the stop of an utterance.
@@ -784,20 +933,23 @@ async fn lookahead_synthesizes_the_next_sentence_while_the_first_is_playing_and_
 -> Result<()> {
     // 1.5 s of 24 kHz 16-bit mono PCM, one distinct sample byte per sentence.
     const SENTENCE_BYTES: usize = 72_000;
+    let sentences = [
+        "これが一文目のずいぶん長いセンテンスです。",
+        "これが二文目のずいぶん長いセンテンスです。",
+        "これが三文目のずいぶん長いセンテンスです。",
+    ];
     let log = Arc::new(SpeechLog::default());
+    // The fixture answers each sentence at its own place in this script, so the
+    // level a packet carries names the sentence it belongs to.
     let router = logged_speech(
         Arc::clone(&log),
+        &sentences,
         Duration::ZERO,
         SENTENCE_BYTES,
         Duration::ZERO,
     );
     let (fixture, base) = serve(router).await?;
     let mut floor = latency(base, &[Role::Synthesis]).await?;
-    let sentences = [
-        "これが一文目のずいぶん長いセンテンスです。",
-        "これが二文目のずいぶん長いセンテンスです。",
-        "これが三文目のずいぶん長いセンテンスです。",
-    ];
     let queue = floor
         .host
         .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
@@ -809,10 +961,17 @@ async fn lookahead_synthesizes_the_next_sentence_while_the_first_is_playing_and_
     drop(queue);
     let (first, started) = audible(&mut floor.audio).await?;
     // Sentence 2's synthesis request must arrive while sentence 1 is playing.
+    // The request is found by its text: sentence 3's may arrive alongside it.
     let second_arrival = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
-            if let Some((_, at)) = log.arrivals.lock().get(1) {
-                return Ok::<_, anyhow::Error>(*at);
+            let asked = log
+                .arrivals
+                .lock()
+                .iter()
+                .find(|(input, _)| input.as_str() == Some(sentences[1]))
+                .map(|(_, at)| *at);
+            if let Some(at) = asked {
+                return Ok::<_, anyhow::Error>(at);
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -826,6 +985,10 @@ async fn lookahead_synthesizes_the_next_sentence_while_the_first_is_playing_and_
     );
     assert_eq!(log.arrivals.lock()[0].0, sentences[0]);
     // The audio arrives cleanly, one sentence after another, until the end.
+    // Every sentence speaks at a level of its own - its place in the fixture's
+    // script, and not the order its request arrived in - and one that joins
+    // another is ramped in, so a packet's level, and not its first sample, which
+    // a ramp silences, is what says which sentence it belongs to.
     let audio = &mut floor.audio;
     let heard = tokio::time::timeout(ANSWER_TIMEOUT, async {
         let mut heard = vec![first.pcm[0]];
@@ -834,12 +997,17 @@ async fn lookahead_synthesizes_the_next_sentence_while_the_first_is_playing_and_
             if packet.end || packet.stop {
                 return Ok::<_, anyhow::Error>((heard, packet));
             }
-            if packet.pcm.is_empty() {
-                continue;
-            }
-            let sample = packet.pcm[0];
-            if heard.last() != Some(&sample) {
-                heard.push(sample);
+            let level = packet
+                .pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| i16::from_le_bytes(*sample))
+                .filter(|sample| *sample > 0)
+                .max()
+                .map_or(0, |sample| u8::try_from(sample >> 8).unwrap_or(u8::MAX));
+            if level != 0 && heard.last() != Some(&level) {
+                heard.push(level);
             }
         }
     })
@@ -963,6 +1131,7 @@ fn benchmark_router(reply: &str) -> (axum::Router, Arc<AtomicUsize>, Arc<SpeechL
         )
         .merge(logged_speech(
             Arc::clone(&log),
+            &[],
             TTFB,
             24_000,
             Duration::ZERO,
@@ -1316,5 +1485,759 @@ async fn a_single_companion_silent_backchannel_streams_no_text_and_speaks_nothin
     floor.host.shutdown.cancel();
     floor.running.await?;
     fixture.abort();
+    Ok(())
+}
+
+/// A reply whose turn is superseded mid-stream stops speaking.
+///
+/// The reply streams one sentence at a time while the listener interrupts, as a
+/// superseding input does: the turn is cancelled, and nothing of the sentences
+/// the model had not written yet is ever shown or synthesized.
+#[tokio::test]
+async fn a_superseded_reply_stops_speaking() -> Result<()> {
+    const SENTENCES: [&str; 3] = [
+        "これは一つ目のずいぶん長いセンテンスで、まだまだ続きます。",
+        "これは二つ目のずいぶん長いセンテンスで、こちらも続きます。",
+        "これは三つ目のずいぶん長いセンテンスで、ここで終わります。",
+    ];
+    let reply = SENTENCES.concat();
+    let log = Arc::new(SpeechLog::default());
+    let router = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let reply = reply.clone();
+                move || {
+                    let reply = reply.clone();
+                    async move {
+                        (
+                            [("content-type", "text/event-stream")],
+                            chat_sse(&reply, Duration::from_millis(250)),
+                        )
+                    }
+                }
+            }),
+        )
+        .merge(logged_speech(
+            Arc::clone(&log),
+            &[],
+            Duration::ZERO,
+            24_000,
+            Duration::ZERO,
+        ));
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(base, &[Role::Dialogue, Role::Synthesis]).await?;
+    let mut events = floor
+        .host
+        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+        .await?;
+    // One typed message the turn streams and speaks.
+    floor
+        .host
+        .call(|actor| {
+            Box::pin(actor.send(w::SendRequest {
+                companion_id: "ene".into(),
+                text: "ゆっくり話して".into(),
+                ..Default::default()
+            }))
+        })
+        .await?;
+    // The first sentence reaches the device while the rest is still streaming.
+    audible(&mut floor.audio).await?;
+    let speaking = log.requests.load(Counting::Relaxed);
+    assert_eq!(speaking, 1, "the reply must open with its first sentence");
+    // The listener interrupts, which is what a superseding turn does first.
+    floor
+        .host
+        .call(|actor| {
+            Box::pin(async move {
+                actor.cancel_turn("ene").await;
+                Ok::<_, anyhow::Error>(())
+            })
+        })
+        .await?;
+    // The whole of the rest of the reply would have streamed by now.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let spoken: Vec<serde_json::Value> = log
+        .arrivals
+        .lock()
+        .iter()
+        .map(|(input, _)| input.clone())
+        .collect();
+    assert_eq!(
+        log.requests.load(Counting::Relaxed),
+        speaking,
+        "the superseded reply kept speaking: {spoken:?}"
+    );
+    // And the client was shown nothing of the sentence that followed.
+    let mut shown = String::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(Payload::Delta(delta)) = event.payload {
+            shown.push_str(&delta.text);
+        }
+    }
+    assert!(
+        !shown.contains("三つ目"),
+        "the superseded reply kept streaming: {shown}"
+    );
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// A sentence's synthesis waits for the engine stream of the one before it.
+///
+/// The first sentence answers slowly and in pieces, so its first audio and the
+/// end of its answer are far apart. The second sentence's request must not reach
+/// the engine before that answer is over there: two sentences synthesized at
+/// once would split the engine, and the stream the listener is hearing would drop
+/// below real time and break up.
+#[tokio::test]
+async fn the_second_sentence_reaches_the_engine_only_after_the_first_finished_there() -> Result<()>
+{
+    const FIRST_BYTE: Duration = Duration::from_millis(300);
+    const PIECE_GAP: Duration = Duration::from_millis(200);
+    let log = Arc::new(StreamedLog::default());
+    let router = streamed_speech(Arc::clone(&log), 3, 8_000, FIRST_BYTE, PIECE_GAP);
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let sentences = [
+        "これが一文目のセンテンスです。",
+        "これが二文目のセンテンスです。",
+    ];
+    let queue = floor
+        .host
+        .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
+        .await?
+        .context("no speech queue")?;
+    for sentence in sentences {
+        queue.send(sentence.into()).await?;
+    }
+    drop(queue);
+    // The first sentence speaks only after the fixture's own delay.
+    let (first, _first_audio_at) = audible(&mut floor.audio).await?;
+    assert_eq!(first.pcm[0], 1, "the reply opens with its first sentence");
+    // Only once the engine has finished the first sentence is the second asked
+    // for.
+    let seen = tokio::time::timeout(ANSWER_TIMEOUT, async {
+        loop {
+            let seen = log.seen();
+            if seen.arrived.len() > 1 && !seen.finished.is_empty() {
+                return Ok::<_, anyhow::Error>(seen);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    let (asked_at, first_finished) = (seen.arrived[0].1, seen.finished[0].1);
+    let streaming = first_finished.duration_since(asked_at);
+    assert!(
+        streaming >= PIECE_GAP * 2,
+        "the first answer streamed for only {streaming:?}, so its first audio and its end were the same moment"
+    );
+    let second_asked_at = seen.arrived[1].1;
+    assert!(
+        second_asked_at >= first_finished,
+        "sentence 2 was asked for {:?} before the engine finished sentence 1",
+        first_finished.duration_since(second_asked_at)
+    );
+    assert_eq!(seen.arrived[0].0, sentences[0]);
+    // Both sentences play, in the order the reply wrote them.
+    let heard = heard_levels(&mut floor.audio).await?;
+    assert_eq!(heard, [1_u8, 2]);
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// The engine is read at its own pace, not at the pace the device plays.
+///
+/// The first sentence is four seconds of audio answered at once, in pieces small
+/// enough to fill any buffer between the engine and playback. Reading it only as
+/// it plays would hold the end of its engine stream back for seconds; the second
+/// sentence's request must instead arrive while the first sentence has played a
+/// fraction of itself.
+#[tokio::test]
+async fn the_first_sentence_is_drained_while_its_playback_is_still_going() -> Result<()> {
+    /// About 85 ms of 24 kHz 16-bit mono audio, one packet of it.
+    const PIECE_BYTES: usize = 4_096;
+    /// Just over four seconds of audio, so playback is far behind the engine.
+    const PIECES: usize = 48;
+    let log = Arc::new(StreamedLog::default());
+    let router = streamed_speech(
+        Arc::clone(&log),
+        PIECES,
+        PIECE_BYTES,
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let sentences = [
+        "これが一文目のセンテンスです。",
+        "これが二文目のセンテンスです。",
+    ];
+    let queue = floor
+        .host
+        .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
+        .await?
+        .context("no speech queue")?;
+    for sentence in sentences {
+        queue.send(sentence.into()).await?;
+    }
+    drop(queue);
+    // The device starts on the first sentence, which has seconds to play.
+    let (first, started) = audible(&mut floor.audio).await?;
+    assert_eq!(first.pcm[0], 1, "the reply opens with its first sentence");
+    let seen = tokio::time::timeout(Duration::from_millis(1_000), async {
+        loop {
+            let seen = log.seen();
+            if seen.arrived.len() > 1 {
+                return Ok::<_, anyhow::Error>(seen);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("sentence 2 was asked for only once sentence 1 had played out")??;
+    let asked = seen.arrived[1].1.duration_since(started);
+    let playing = Duration::from_secs_f64(
+        (PIECES * PIECE_BYTES) as f64 / f64::from(crate::voice::WIRE_RATE) / 2.,
+    );
+    assert!(
+        asked < playing / 2,
+        "sentence 2 was asked for {asked:?} into sentence 1's {playing:?}, so the engine was read at the device's pace"
+    );
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// A VOICEVOX fixture that records the synthesis bodies it is asked with.
+fn recording_voicevox(bodies: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>) -> axum::Router {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+    Router::new()
+        .route("/version", get(|| async { "0.7.0" }))
+        .route(
+            "/audio_query",
+            post(|| async {
+                Json(json!({
+                    "speedScale": 1.0,
+                    "pitchScale": 0.0,
+                    "intonationScale": 1.0,
+                    "prePhonemeLength": 0.5,
+                    "postPhonemeLength": 0.5,
+                    "outputStereo": false,
+                }))
+            }),
+        )
+        .route(
+            "/synthesis",
+            post(move |Json(query): Json<Value>| {
+                let bodies = Arc::clone(&bodies);
+                async move {
+                    bodies.lock().push(query);
+                    crate::voice::wav::encode_wav(24_000, &[3, 0, 2, 0]).expect("wav")
+                }
+            }),
+        )
+}
+
+/// Points the fixture companion at the VOICEVOX fixture and answers the queue
+/// its sentences go to.
+async fn voicevox_speech_queue(
+    host: &Host,
+    endpoint: String,
+) -> Result<tokio::sync::mpsc::Sender<String>> {
+    host.call(move |actor| {
+        Box::pin(async move {
+            let connection = actor
+                .put_connection(w::ConnectionChange {
+                    connection: Some(w::Connection {
+                        name: "Voice test".into(),
+                        adapter: "voicevox".into(),
+                        endpoint,
+                        enabled: true,
+                        kind: w::ProviderKind::Model.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await?;
+            let mut companion = actor.companion("ene").await?;
+            companion.models.push(w::ModelSelection {
+                role: Role::Synthesis.into(),
+                model: "3".into(),
+                connection_id: connection.id.clone(),
+                ..Default::default()
+            });
+            companion.voice_override = Some(w::VoiceOverride {
+                speaker: Some("3".into()),
+                ..Default::default()
+            })
+            .into();
+            actor
+                .put_companion(w::CompanionChange {
+                    companion: Some(companion).into(),
+                    ..Default::default()
+                })
+                .await?;
+            activate_audio_device(actor, &["ene"]).await?;
+            crate::voice::speech_queue(actor, "ene").await
+        })
+    })
+    .await?
+    .context("no speech queue")
+}
+
+/// A sentence the reply queue closed behind is the utterance's end.
+///
+/// The engine leaves the trailing silence only after a chunk that is not the
+/// end of the utterance, so a last sentence that the queue did not follow must
+/// be synthesized as the end: the listener hears no silence that should not be
+/// there.
+#[tokio::test]
+async fn the_sentence_a_closed_queue_ends_on_is_synthesized_as_the_end() -> Result<()> {
+    let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let router = recording_voicevox(Arc::clone(&bodies));
+    let (fixture, base) = serve(router).await?;
+    let root = tempfile::tempdir()?;
+    let (host, running) = start(root.path()).await?;
+    let mut audio = host
+        .call(|actor| Box::pin(async { Ok(actor.audio.subscribe()) }))
+        .await?;
+    let queue = voicevox_speech_queue(&host, base).await?;
+    queue.send("これが一文目のセンテンスです。".into()).await?;
+    // The first sentence speaks while the reply is still streaming.
+    let first = audible(&mut audio).await?;
+    assert_eq!(first.0.pcm, [3, 0, 2, 0]);
+    queue.send("これが二文目のセンテンスです。".into()).await?;
+    // The queue closes before the sentence it just queued is dispatched.
+    drop(queue);
+    let ended = marker(&mut audio).await?;
+    assert!(ended.end, "the utterance never reached its end");
+    let bodies = std::mem::take(&mut *bodies.lock());
+    assert_eq!(bodies.len(), 2, "each sentence is synthesized once");
+    // The first sentence is followed by another, so the engine trims the
+    // silence it would leave behind it.
+    assert_eq!(bodies[0]["prePhonemeLength"], 0.01);
+    assert_eq!(bodies[0]["postPhonemeLength"], 0.03);
+    // The last one ends the utterance, so neither silence is overridden: the
+    // engine's own trailing silence is the one the end of a reply needs.
+    assert_eq!(bodies[1]["prePhonemeLength"], 0.5);
+    assert_eq!(
+        bodies[1]["postPhonemeLength"], 0.5,
+        "the sentence the queue ended on was not synthesized as the end: {}",
+        bodies[1]
+    );
+    host.shutdown.cancel();
+    running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// A reply whose last sentence was not the utterance's end is closed with
+/// silence, so playback does not cut the reply off where the model stopped.
+#[tokio::test]
+async fn a_reply_that_ends_before_its_last_sentence_is_closed_with_silence() -> Result<()> {
+    /// The silence playback adds: 120 ms of 16-bit mono samples at 24 kHz.
+    const TAIL: usize = 5_760;
+    let log = Arc::new(SpeechLog::default());
+    let router = logged_speech(
+        Arc::clone(&log),
+        &[],
+        Duration::ZERO,
+        24_000,
+        Duration::ZERO,
+    );
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let queue = floor
+        .host
+        .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
+        .await?
+        .context("no speech queue")?;
+    queue.send("これが一文目のセンテンスです。".into()).await?;
+    queue.send("これが二文目のセンテンスです。".into()).await?;
+    // Both sentences were dispatched while the queue was still open, so neither
+    // of them is the utterance's end.
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        while log.requests.load(Counting::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("the second sentence was never dispatched")?;
+    drop(queue);
+    let audio = &mut floor.audio;
+    // The utterance's own audio opens the stream; the stop that closing the
+    // previous one sent came before it.
+    let (first, _first_at) = audible(audio).await?;
+    let (spoken, ended) = tokio::time::timeout(ANSWER_TIMEOUT, async {
+        let mut spoken = first.pcm;
+        loop {
+            let packet = audio.recv().await?.output;
+            if packet.end || packet.stop {
+                return Ok::<_, anyhow::Error>((spoken, packet));
+            }
+            spoken.extend(packet.pcm);
+        }
+    })
+    .await??;
+    assert!(ended.end, "the utterance never reached its end: {ended:?}");
+    let silence = spoken.iter().rev().take_while(|byte| **byte == 0).count();
+    assert!(
+        silence >= TAIL,
+        "only {silence} bytes of silence closed the utterance, not {TAIL}"
+    );
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+// ---- Plugin speech: one streaming session, or one call per sentence. ----
+
+/// The interpreter this platform provides, or `None` when the machine has no
+/// Python for a scripted plugin child.
+fn plugin_python() -> Option<&'static str> {
+    let program = if cfg!(windows) { "python" } else { "python3" };
+    let ready = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    ready.then_some(program)
+}
+
+/// Writes a plugin whose `tts` provider is a scripted child, and answers the
+/// log the child records every method it read in.
+///
+/// The child speaks one clause per `synthesize/text` and one sentence per
+/// `synthesize`, each with audio of its own level, so the log and the device
+/// together say which of the two the host used.
+fn write_plugin_voice(
+    root: &std::path::Path,
+    python: &str,
+    streaming: bool,
+) -> Result<std::path::PathBuf> {
+    /// Every method the child answers, and the audio of each clause.
+    const CHILD: &str = r#"import base64, json, sys
+log = open(sys.argv[1], "a")
+opened = None
+said = 0
+
+
+def sentence():
+    pcm = bytes([1, 0, 2, 0])
+    head = b"RIFF" + (36 + len(pcm)).to_bytes(4, "little") + b"WAVEfmt "
+    head += (16).to_bytes(4, "little") + (1).to_bytes(2, "little")
+    head += (1).to_bytes(2, "little") + (24000).to_bytes(4, "little")
+    head += (48000).to_bytes(4, "little") + (2).to_bytes(2, "little")
+    head += (16).to_bytes(2, "little") + b"data"
+    return head + len(pcm).to_bytes(4, "little") + pcm
+
+
+for line in sys.stdin:
+    message = json.loads(line)
+    name = message.get("method")
+    if name == "synthesize/open":
+        opened = message["id"]
+        log.write("open\n")
+    elif name == "synthesize/text":
+        said += 1
+        level = 0x11 if said == 1 else 0x22
+        log.write("text\n")
+        print(json.dumps({"jsonrpc": "2.0", "method": "synthesize/audio",
+            "params": {"request": opened,
+                "pcm": base64.b64encode(bytes([level]) * 480).decode(),
+                "rate": 24000}}), flush=True)
+    elif name == "synthesize/end":
+        log.write("end\n")
+        print(json.dumps({"jsonrpc": "2.0", "id": opened, "result": {}}), flush=True)
+    elif name == "$/cancelRequest":
+        log.write("cancel\n")
+    elif name == "synthesize":
+        log.write("sentence\n")
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"],
+            "result": {"audio": base64.b64encode(sentence()).decode()}}), flush=True)
+    log.flush()
+"#;
+    let dir = root.join("plugins/acme");
+    std::fs::create_dir_all(&dir)?;
+    let log = dir.join("spoken.log");
+    let manifest = serde_json::json!({
+        "id": "acme",
+        "name": "Acme",
+        "providers": [{
+            "id": "acme-tts",
+            "name": "Acme speech",
+            "kinds": ["tts"],
+            "command": [python, "-u", "-c", CHILD, log.to_string_lossy()],
+            "streaming_tts": streaming,
+        }],
+    });
+    std::fs::write(dir.join("plugin.json"), serde_json::to_string(&manifest)?)?;
+    Ok(log)
+}
+
+/// The methods the plugin's child has recorded, in order.
+fn spoken_methods(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The methods the plugin's child records, once they satisfy `enough`.
+async fn spoken_until(
+    log: &std::path::Path,
+    enough: impl Fn(&[String]) -> bool,
+) -> Result<Vec<String>> {
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        loop {
+            let methods = spoken_methods(log);
+            if enough(&methods) {
+                return methods;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the plugin recorded too little")
+}
+
+/// Enables the plugin, points the companion's synthesis role at it, and gives
+/// the character the fixture voice.
+async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
+    crate::plugins::put_plugin(
+        actor,
+        w::PluginChange {
+            plugin: Some(w::Plugin {
+                id: plugin.into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let connection = actor
+        .put_connection(w::ConnectionChange {
+            connection: Some(w::Connection {
+                name: "fixture".into(),
+                adapter: "plugin".into(),
+                plugin_id: plugin.into(),
+                provider: "acme-tts".into(),
+                enabled: true,
+                kind: w::ProviderKind::Model.into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await?;
+    let mut character = actor.snapshot().await?.characters.remove(0);
+    character.voice = "fixture-voice".into();
+    actor
+        .put_character(w::CharacterChange {
+            character: Some(character).into(),
+            ..Default::default()
+        })
+        .await?;
+    let mut companion = actor.companion("ene").await?;
+    companion.models.push(w::ModelSelection {
+        role: Role::Synthesis.into(),
+        connection_id: connection.id,
+        model: "fixture".into(),
+        ..Default::default()
+    });
+    actor
+        .put_companion(w::CompanionChange {
+            companion: Some(companion).into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// The levels of the packets a device was sent, until the utterance ended.
+async fn heard_plugin_speech(
+    audio: &mut tokio::sync::broadcast::Receiver<crate::voice::AudioPacket>,
+) -> Result<(Vec<u8>, w::AudioOutput)> {
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        let mut levels = Vec::new();
+        loop {
+            let packet = audio.recv().await?.output;
+            if packet.end {
+                return Ok::<_, anyhow::Error>((levels, packet));
+            }
+            // A stop before the first sample belongs to the companion that
+            // spoke before; one after it says this utterance never finished.
+            if packet.stop && !levels.is_empty() {
+                return Err(anyhow::anyhow!("the utterance was stopped: {packet:?}"));
+            }
+            // A packet that joins another is ramped, so its first sample is
+            // silenced; its own level is what says which clause it belongs to.
+            let level = packet
+                .pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| i16::from_le_bytes(*sample))
+                .filter(|sample| *sample > 0)
+                .max()
+                .map_or(0, |sample| u8::try_from(sample >> 8).unwrap_or(u8::MAX));
+            if level != 0 && levels.last() != Some(&level) {
+                levels.push(level);
+            }
+        }
+    })
+    .await
+    .context("the utterance did not end")?
+}
+
+/// Starts a host on the fixture plugin, speaks both sentences, and answers the
+/// audio levels heard and the methods the child recorded.
+async fn speak_through_plugin(
+    root: &std::path::Path,
+    log: &std::path::Path,
+) -> Result<(Vec<u8>, w::AudioOutput, Vec<String>)> {
+    let (host, actor) = start(root).await?;
+    let (mut audio, queue) = host
+        .call(|actor| {
+            Box::pin(async move {
+                seed_plugin_voice(actor, "acme").await?;
+                activate_audio_device(actor, &["ene"]).await?;
+                let audio = actor.audio.subscribe();
+                let queue = crate::voice::speech_queue(actor, "ene")
+                    .await?
+                    .context("no speech queue")?;
+                Ok::<_, anyhow::Error>((audio, queue))
+            })
+        })
+        .await?;
+    queue.send("これが一文目です。".into()).await?;
+    queue.send("これが二文目です。".into()).await?;
+    drop(queue);
+    let (levels, ended) = heard_plugin_speech(&mut audio).await?;
+    let methods = spoken_methods(log);
+    host.shutdown.cancel();
+    actor.await?;
+    Ok((levels, ended, methods))
+}
+
+#[tokio::test]
+async fn a_streaming_plugin_speaks_the_whole_utterance_through_one_session() -> Result<()> {
+    let Some(python) = plugin_python() else {
+        eprintln!("skipped: no Python interpreter for a scripted plugin child");
+        return Ok(());
+    };
+    let root = tempfile::tempdir()?;
+    let log = write_plugin_voice(root.path(), python, true)?;
+    let (levels, ended, _) = speak_through_plugin(root.path(), &log).await?;
+    assert!(ended.end, "the utterance never reached its end: {ended:?}");
+    assert_eq!(levels, [0x11, 0x22], "the clauses played out of order");
+    let methods = spoken_until(&log, |methods| methods.contains(&"end".to_owned())).await?;
+    assert_eq!(
+        methods.iter().filter(|method| *method == "text").count(),
+        2,
+        "every clause reached the session: {methods:?}"
+    );
+    assert!(
+        !methods.contains(&"sentence".to_owned()),
+        "a streaming provider was synthesized sentence by sentence: {methods:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plugin_without_streaming_tts_is_synthesized_sentence_by_sentence() -> Result<()> {
+    let Some(python) = plugin_python() else {
+        eprintln!("skipped: no Python interpreter for a scripted plugin child");
+        return Ok(());
+    };
+    let root = tempfile::tempdir()?;
+    let log = write_plugin_voice(root.path(), python, false)?;
+    let (_, ended, _) = speak_through_plugin(root.path(), &log).await?;
+    assert!(ended.end, "the utterance never reached its end: {ended:?}");
+    let methods = spoken_until(&log, |methods| {
+        methods
+            .iter()
+            .filter(|method| *method == "sentence")
+            .count()
+            == 2
+    })
+    .await?;
+    assert!(
+        !methods.contains(&"open".to_owned()),
+        "a provider without streaming_tts opened a session: {methods:?}"
+    );
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| *method == "sentence")
+            .count(),
+        2,
+        "each sentence is one call: {methods:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_streaming_session_cancels_its_open_request() -> Result<()> {
+    let Some(python) = plugin_python() else {
+        eprintln!("skipped: no Python interpreter for a scripted plugin child");
+        return Ok(());
+    };
+    let root = tempfile::tempdir()?;
+    let log = write_plugin_voice(root.path(), python, true)?;
+    let (host, actor) = start(root.path()).await?;
+    let (mut audio, queue) = host
+        .call(|actor| {
+            Box::pin(async move {
+                seed_plugin_voice(actor, "acme").await?;
+                activate_audio_device(actor, &["ene"]).await?;
+                let audio = actor.audio.subscribe();
+                let queue = crate::voice::speech_queue(actor, "ene")
+                    .await?
+                    .context("no speech queue")?;
+                Ok::<_, anyhow::Error>((audio, queue))
+            })
+        })
+        .await?;
+    for sentence in [
+        "これが一文目です。",
+        "これが二文目です。",
+        "これが三文目です。",
+    ] {
+        queue.send(sentence.into()).await?;
+    }
+    // A stop while the session is still open has to cancel the open request.
+    audible(&mut audio).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            crate::voice::stop_speech(actor, "ene");
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await?;
+    let stopped = spoken_until(&log, |methods| methods.contains(&"cancel".to_owned())).await?;
+    assert!(
+        stopped.contains(&"open".to_owned()),
+        "the session never opened: {stopped:?}"
+    );
+    drop(queue);
+    host.shutdown.cancel();
+    actor.await?;
     Ok(())
 }

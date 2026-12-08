@@ -52,6 +52,7 @@ pub(crate) async fn synthesize(
             hints: super::voicevox::SynthHints::default(),
             cache_hit: None,
         },
+        None,
         cancel,
     );
     tokio::pin!(stream);
@@ -84,10 +85,16 @@ pub(super) struct SpeechParams<'a> {
 }
 
 /// PCM yielded by the provider before the rest of this sentence has been synthesized.
+///
+/// `gate` is the wait a caller holds the sentence's synthesis behind: everything
+/// an engine prepares before it synthesizes - a VOICEVOX audio query, the
+/// request itself - runs at once, and only the synthesis waits. An engine that
+/// answers from the phrase cache waits for nothing at all.
 pub(super) fn samples<'a>(
     model: &'a Model,
     text: &'a str,
     params: SpeechParams<'a>,
+    gate: Option<super::voicevox::SynthGate>,
     cancel: &'a CancellationToken,
 ) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
     let SpeechParams {
@@ -97,7 +104,8 @@ pub(super) fn samples<'a>(
         cache_hit,
     } = params;
     async_stream::try_stream! {
-        let key = phrase_key(model, text, voice, tuning);
+        let mut gate = gate;
+        let key = phrase_key(model, text, voice, tuning, hints);
         let remembered = match &key {
             Some(key) => cached_phrase(key),
             None => None,
@@ -109,6 +117,7 @@ pub(super) fn samples<'a>(
             yield (pcm, rate);
         } else if let Some(plugin) = model.plugin() {
             // A plugin answers a sentence in full, with nothing to stream.
+            await_gate(gate.take(), cancel).await?;
             let clip = tokio::select! {
                 () = cancel.cancelled() => None,
                 clip = plugin.synthesize(&model.selection.model, voice, text, tuning, cancel) => Some(clip),
@@ -118,6 +127,7 @@ pub(super) fn samples<'a>(
                 None => Err(crate::error::denied("speech cancelled"))?,
             }
         } else if model.gemini().is_some() {
+            await_gate(gate.take(), cancel).await?;
             let clip = tokio::select! {
                 () = cancel.cancelled() => None,
                 clip = gemini_speech(model, text, voice, cancel) => Some(clip),
@@ -129,10 +139,19 @@ pub(super) fn samples<'a>(
         } else {
             // VOICEVOX and an OpenAI-compatible server answer in pieces.
             let mut parts: SampleStream<'a> = if model.is_voicevox() {
-                Box::pin(super::voicevox::synthesize_stream(
-                    model, text, voice, tuning, hints, cancel,
+                // The engine holds its own request behind the gate, so its
+                // audio query runs while the previous sentence still plays.
+                Box::pin(super::voicevox::synthesize_stream_gated(
+                    model,
+                    text,
+                    voice,
+                    tuning,
+                    hints,
+                    gate.take(),
+                    cancel,
                 ))
             } else {
+                await_gate(gate.take(), cancel).await?;
                 Box::pin(openai_speech_stream(model, text, voice, tuning, cancel))
             };
             let mut collector = Collector::new(key);
@@ -160,6 +179,25 @@ pub(super) fn samples<'a>(
 }
 
 pub(crate) const MAX_AUDIO: usize = 12 * 1024 * 1024;
+
+/// Waits for the caller's gate to open, unless the turn is cancelled first.
+///
+/// The gate is what a sentence's synthesis waits behind while the sentence the
+/// listener hears is still playing; an engine that has nothing to prepare waits
+/// for it right before its own request.
+async fn await_gate(
+    gate: Option<super::voicevox::SynthGate>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let Some(gate) = gate else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
+        () = gate => Ok(()),
+    }
+}
 
 /// Gemini's buffered speech, decoded off the async runtime.
 async fn gemini_speech(
@@ -402,6 +440,9 @@ const MAX_ENTRIES: usize = 64;
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Everything that decides what a phrase's samples are.
+///
+/// The hints are part of it: they decide the silence an engine leaves around a
+/// chunk, so the same words in another place of the sentence are other samples.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PhraseKey {
     endpoint: String,
@@ -410,6 +451,8 @@ struct PhraseKey {
     speed_bits: u32,
     pitch_bits: u32,
     style: String,
+    first_chunk: bool,
+    final_chunk: bool,
     text: String,
 }
 
@@ -489,7 +532,13 @@ fn phrase_cache() -> &'static Mutex<PhraseCache> {
 
 /// The key a short phrase is remembered under, or `None` when it is too long to
 /// be worth remembering.
-fn phrase_key(model: &Model, text: &str, voice: &str, tuning: &Tuning) -> Option<PhraseKey> {
+fn phrase_key(
+    model: &Model,
+    text: &str,
+    voice: &str,
+    tuning: &Tuning,
+    hints: super::voicevox::SynthHints,
+) -> Option<PhraseKey> {
     let text = text.trim();
     if text.chars().count() > SHORT_PHRASE_CHARS {
         return None;
@@ -501,6 +550,8 @@ fn phrase_key(model: &Model, text: &str, voice: &str, tuning: &Tuning) -> Option
         speed_bits: tuning.speed.to_bits(),
         pitch_bits: tuning.pitch.to_bits(),
         style: tuning.style.clone(),
+        first_chunk: hints.first_chunk,
+        final_chunk: hints.final_chunk,
         text: text.to_owned(),
     })
 }
@@ -591,6 +642,8 @@ mod tests {
             speed_bits: 1.0_f32.to_bits(),
             pitch_bits: 0.0_f32.to_bits(),
             style: String::new(),
+            first_chunk: false,
+            final_chunk: false,
             text: format!("phrase {index}"),
         }
     }
@@ -717,8 +770,25 @@ mod tests {
         tuning: &Tuning,
         cache_hit: Option<&AtomicBool>,
     ) -> Result<(Vec<u8>, u32)> {
+        clip_with_hints(
+            model,
+            text,
+            tuning,
+            super::super::voicevox::SynthHints::default(),
+            cache_hit,
+        )
+        .await
+    }
+
+    /// The same, for a chunk that sits in a particular place of a sentence.
+    async fn clip_with_hints(
+        model: &Model,
+        text: &str,
+        tuning: &Tuning,
+        hints: super::super::voicevox::SynthHints,
+        cache_hit: Option<&AtomicBool>,
+    ) -> Result<(Vec<u8>, u32)> {
         let cancel = CancellationToken::new();
-        let hints = super::super::voicevox::SynthHints::default();
         let mut parts = Box::pin(samples(
             model,
             text,
@@ -728,6 +798,7 @@ mod tests {
                 hints,
                 cache_hit,
             },
+            None,
             &cancel,
         ));
         let mut pcm = Vec::new();
@@ -782,6 +853,7 @@ mod tests {
                 hints,
                 cache_hit: None,
             },
+            None,
             &cancel,
         ));
         // The first piece is what the server had already sent: two samples,
@@ -917,6 +989,94 @@ mod tests {
         clip(&engine, LONG_PHRASE, &tuning, None).await?;
         clip(&engine, LONG_PHRASE, &tuning, None).await?;
         assert_eq!(recorded.requests.load(Ordering::Relaxed), 3);
+        clear_phrase_cache();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_phrase_the_cache_remembers_never_waits_for_the_gate() -> Result<()> {
+        clear_phrase_cache();
+        let recorded = Arc::new(Recorded::default());
+        let router = Router::new()
+            .route("/v1/audio/speech", post(recorded_speech))
+            .with_state(Arc::clone(&recorded));
+        let (endpoint, _served) = serve(router).await?;
+        let root = tempfile::tempdir()?;
+        let engine = model(root.path(), &format!("{endpoint}/v1"), "").await?;
+        let tuning = Tuning::default();
+        let first = clip(&engine, PHRASE, &tuning, None).await?;
+        // A gate that stays shut until this test opens it, as the wait for the
+        // sentence the listener hears does while a later one is dispatched.
+        let (shut, opened) = tokio::sync::oneshot::channel::<()>();
+        let gate: super::super::voicevox::SynthGate = Box::pin(async move {
+            let _opened = opened.await;
+        });
+        let cancel = CancellationToken::new();
+        let mut parts = Box::pin(samples(
+            &engine,
+            PHRASE,
+            SpeechParams {
+                voice: "fixture-voice",
+                tuning: &tuning,
+                hints: super::super::voicevox::SynthHints::default(),
+                cache_hit: None,
+            },
+            Some(gate),
+            &cancel,
+        ));
+        let answered = tokio::time::timeout(Duration::from_millis(500), parts.next())
+            .await
+            .context("the cached phrase waited for the gate")?;
+        let answered = answered.context("the cached phrase stream ended")??;
+        assert_eq!(answered, first, "the cache answers the whole phrase");
+        assert_eq!(
+            recorded.requests.load(Ordering::Relaxed),
+            1,
+            "a remembered phrase costs the engine nothing"
+        );
+        drop(shut);
+        clear_phrase_cache();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_phrase_in_another_place_of_the_sentence_is_asked_for_again() -> Result<()> {
+        clear_phrase_cache();
+        let recorded = Arc::new(Recorded::default());
+        let router = Router::new()
+            .route("/v1/audio/speech", post(recorded_speech))
+            .with_state(Arc::clone(&recorded));
+        let (endpoint, _served) = serve(router).await?;
+        let root = tempfile::tempdir()?;
+        let engine = model(root.path(), &format!("{endpoint}/v1"), "").await?;
+        let tuning = Tuning::default();
+        let first_chunk = super::super::voicevox::SynthHints {
+            first_chunk: true,
+            final_chunk: false,
+        };
+        let first = clip_with_hints(&engine, PHRASE, &tuning, first_chunk, None).await?;
+        assert_eq!(first, (vec![1, 0], RATE));
+        let hit = AtomicBool::new(false);
+        let again = clip_with_hints(&engine, PHRASE, &tuning, first_chunk, Some(&hit)).await?;
+        assert_eq!(again, first);
+        assert!(
+            hit.load(Ordering::Relaxed),
+            "the same place in the sentence is the same phrase"
+        );
+        assert_eq!(recorded.requests.load(Ordering::Relaxed), 1);
+        // The hints decide the silence around the chunk, so the same words
+        // elsewhere in the sentence are other samples.
+        let last_chunk = super::super::voicevox::SynthHints {
+            first_chunk: false,
+            final_chunk: true,
+        };
+        let hit = AtomicBool::new(false);
+        clip_with_hints(&engine, PHRASE, &tuning, last_chunk, Some(&hit)).await?;
+        assert!(
+            !hit.load(Ordering::Relaxed),
+            "another place in the sentence is another phrase"
+        );
+        assert_eq!(recorded.requests.load(Ordering::Relaxed), 2);
         clear_phrase_cache();
         Ok(())
     }

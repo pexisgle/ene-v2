@@ -119,6 +119,20 @@ pub(super) async fn start_dialogue(
     } else {
         None
     };
+    // The engine this turn speaks through is resolved here, while the actor is
+    // still in hand, so the spawned turn warms it without a round trip of its
+    // own. A scheduled turn is never heard, so it resolves nothing.
+    let speech = if trigger == Trigger::Schedule {
+        None
+    } else {
+        match crate::voice::speech_setup(actor, &companion.id).await {
+            Ok(setup) => setup,
+            Err(error) => {
+                tracing::debug!(%error, "the turn started without a speech setup");
+                None
+            }
+        }
+    };
     let db = actor.db.clone();
     let cancel = actor.host.shutdown.child_token();
     actor.conversations.turns.insert(
@@ -137,6 +151,7 @@ pub(super) async fn start_dialogue(
         dialogue: (selection, connection),
         embedding,
         reflex,
+        speech,
     };
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: companion.id,
