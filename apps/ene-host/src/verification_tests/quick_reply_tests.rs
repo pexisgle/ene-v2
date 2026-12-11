@@ -1,5 +1,5 @@
-//! The two-stage spoken turn: a reflex answers at once, then the head answers
-//! what the companion just said.
+//! The two-stage spoken turn: a quick reply answers at once, then the head
+//! answers what the companion just said.
 //!
 //! Every test here drives the turn the microphone path drives - one companion
 //! hearing a transcript, with the trace of the spoken turn - and reads the two
@@ -13,16 +13,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The model the fixture answers reflex requests on, which is how one fixture
-/// tells the turn's two stages apart.
-const REFLEX_MODEL: &str = "reflex-fixture";
+/// The model the fixture answers quick reply requests on, which is how one
+/// fixture tells the turn's two stages apart.
+const QUICK_REPLY_MODEL: &str = "quick_reply-fixture";
 
-/// What the reflex and the head answer in the common fixture.
-const REFLEX_REPLY: &str = "わかった、見てみるね。";
+/// What the quick reply and the head answer in the common fixture.
+const QUICK_REPLY_REPLY: &str = "わかった、見てみるね。";
 const HEAD_REPLY: &str = "調べたところ、明日は晴れのようです。";
 
-/// What the head's latest input introduces the reflex it already spoke with.
-const REFLEX_ECHO: &str = "[あなたが既に口にした即答]";
+/// What the head's latest input introduces the quick reply it already spoke
+/// with.
+const QUICK_REPLY_ECHO: &str = "[あなたが既に口にした即答]";
 
 /// How the fixture answers the requests of one stage.
 #[derive(Clone, Copy)]
@@ -45,16 +46,16 @@ struct Asked {
 
 /// The chat fixture's script, and what it heard while answering it.
 struct Script {
-    reflex: Answer,
+    quick_reply: Answer,
     head: Answer,
     asked: parking_lot::Mutex<Vec<Asked>>,
     arrived: parking_lot::Mutex<Vec<Instant>>,
 }
 
 impl Script {
-    fn new(reflex: Answer, head: Answer) -> Arc<Self> {
+    fn new(quick_reply: Answer, head: Answer) -> Arc<Self> {
         Arc::new(Self {
-            reflex,
+            quick_reply,
             head,
             asked: parking_lot::Mutex::new(Vec::new()),
             arrived: parking_lot::Mutex::new(Vec::new()),
@@ -77,8 +78,8 @@ impl Script {
             messages: request["messages"].to_string(),
         });
         self.arrived.lock().push(Instant::now());
-        let answer = if model == REFLEX_MODEL {
-            self.reflex
+        let answer = if model == QUICK_REPLY_MODEL {
+            self.quick_reply
         } else {
             self.head
         };
@@ -154,7 +155,7 @@ impl Fixture {
 }
 
 /// Points every role of the fixture companion at one connection, and answers
-/// the reflex role on a model of its own.
+/// the quick reply role on a model of its own.
 async fn seed_two_stage(actor: &mut Actor, endpoint: String, roles: &[Role]) -> Result<()> {
     let connection = actor
         .put_connection(w::ConnectionChange {
@@ -176,8 +177,8 @@ async fn seed_two_stage(actor: &mut Actor, endpoint: String, roles: &[Role]) -> 
         .extend(roles.iter().map(|&role| w::ModelSelection {
             role: role.into(),
             connection_id: connection.id.clone(),
-            model: if role == Role::Reflex {
-                REFLEX_MODEL.into()
+            model: if role == Role::QuickReply {
+                QUICK_REPLY_MODEL.into()
             } else {
                 "fixture".into()
             },
@@ -376,9 +377,14 @@ async fn idle(host: &Host) -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_spoken_turn_answers_with_the_reflex_and_then_the_head() -> Result<()> {
-    let script = Script::new(Answer::Now(REFLEX_REPLY), Answer::Now(HEAD_REPLY));
-    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue, Role::Reflex], true).await?;
+async fn a_spoken_turn_answers_with_the_quick_reply_and_then_the_head() -> Result<()> {
+    let script = Script::new(Answer::Now(QUICK_REPLY_REPLY), Answer::Now(HEAD_REPLY));
+    let mut fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        true,
+    )
+    .await?;
     spoken_turn(&fixture.host, "明日の天気を調べて").await?;
     let heard = hear_out(&mut fixture.events).await?;
     assert_eq!(heard.outcome.outcome, w::Outcome::Completed);
@@ -389,14 +395,17 @@ async fn a_spoken_turn_answers_with_the_reflex_and_then_the_head() -> Result<()>
         "the turn asked {:?}",
         asked.iter().map(|asked| &asked.model).collect::<Vec<_>>()
     );
-    assert_eq!(asked[0].model, REFLEX_MODEL, "the reflex answers first");
+    assert_eq!(
+        asked[0].model, QUICK_REPLY_MODEL,
+        "the quick reply answers first"
+    );
     assert_eq!(asked[1].model, "fixture", "then the head answers");
-    // The device declares a gesture and an eye, and the reflex may only reach
-    // the gesture: every other capability is the head's.
+    // The device declares a gesture and an eye, and the quick reply may only
+    // reach the gesture: every other capability is the head's.
     assert_eq!(
         asked[0].tools,
         ["device_body_motion"],
-        "the reflex was offered more than the device's body capabilities"
+        "the quick reply was offered more than the device's body capabilities"
     );
     assert!(
         asked[1]
@@ -409,7 +418,7 @@ async fn a_spoken_turn_answers_with_the_reflex_and_then_the_head() -> Result<()>
     for head_only in ["work", "schedule", "memory", "skill"] {
         assert!(
             !asked[0].tools.iter().any(|tool| tool == head_only),
-            "the reflex was offered {head_only}"
+            "the quick reply was offered {head_only}"
         );
         assert!(
             asked[1].tools.iter().any(|tool| tool == head_only),
@@ -426,23 +435,24 @@ async fn a_spoken_turn_answers_with_the_reflex_and_then_the_head() -> Result<()>
         "a capability outside body.* became a tool: {:?}",
         asked.iter().map(|asked| &asked.tools).collect::<Vec<_>>()
     );
-    // The reflex is told to answer at once, in the tail it shares with no one.
+    // The quick reply is told to answer at once, in the tail it shares with no
+    // one.
     assert!(
         asked[0].messages.contains("これは即答です"),
-        "the reflex was not told to answer at once"
+        "the quick reply was not told to answer at once"
     );
     assert!(
         !asked[1].messages.contains("これは即答です"),
         "the head was told to answer at once"
     );
     // The head answers the input it just took in, and what it already said
-    // follows that input in the same user message: the reflex is not replayed
-    // as a turn of the head's own history.
+    // follows that input in the same user message: the quick reply is not
+    // replayed as a turn of the head's own history.
     let head = messages(&asked[1]);
     assert!(
         head.iter()
-            .all(|(role, text)| role.as_str() != "assistant" || !text.contains(REFLEX_REPLY)),
-        "the reflex was replayed as a history message: {head:?}"
+            .all(|(role, text)| role.as_str() != "assistant" || !text.contains(QUICK_REPLY_REPLY)),
+        "the quick reply was replayed as a history message: {head:?}"
     );
     let (role, last) = head.last().context("the head request carried no message")?;
     assert_eq!(role.as_str(), "user", "the head's request ends with {last}");
@@ -450,43 +460,43 @@ async fn a_spoken_turn_answers_with_the_reflex_and_then_the_head() -> Result<()>
         .find("明日の天気を調べて")
         .context("the latest input is missing from the head's prompt")?;
     let echo_at = last
-        .find(REFLEX_ECHO)
+        .find(QUICK_REPLY_ECHO)
         .context("the head was not shown what it already said")?;
-    let reflex_at = last
-        .find(REFLEX_REPLY)
-        .context("the reflex is missing from the head's prompt")?;
+    let quick_reply_at = last
+        .find(QUICK_REPLY_REPLY)
+        .context("the quick reply is missing from the head's prompt")?;
     let instruction_at = last
         .find("直前の自分の発言は即答です")
-        .context("the head was not told the reflex already spoke")?;
+        .context("the head was not told the quick reply already spoke")?;
     assert!(
-        input_at < echo_at && echo_at < reflex_at,
-        "the reflex did not follow the latest input: {last}"
+        input_at < echo_at && echo_at < quick_reply_at,
+        "the quick reply did not follow the latest input: {last}"
     );
     assert!(
-        reflex_at < instruction_at,
-        "the instruction did not follow the reflex: {last}"
+        quick_reply_at < instruction_at,
+        "the instruction did not follow the quick reply: {last}"
     );
-    // The reflex is shown before the head.
-    let reflex_at = heard
+    // The quick reply is shown before the head.
+    let quick_reply_at = heard
         .shown
         .iter()
         .position(|text| text.contains("わかった"))
-        .context("the reflex never streamed")?;
+        .context("the quick reply never streamed")?;
     let head_at = heard
         .shown
         .iter()
         .position(|text| text.contains("晴れ"))
         .context("the head never streamed")?;
     assert!(
-        reflex_at < head_at,
-        "the head answered before the reflex: {:?}",
+        quick_reply_at < head_at,
+        "the head answered before the quick reply: {:?}",
         heard.shown
     );
     // Both utterances are assistant messages of the one spoken turn.
     let rows = journal(&fixture.host).await?;
     let spoken = assistants(&rows);
     assert_eq!(spoken.len(), 2, "the turn persisted {spoken:?}");
-    assert_eq!(spoken[0].0, REFLEX_REPLY);
+    assert_eq!(spoken[0].0, QUICK_REPLY_REPLY);
     assert_eq!(spoken[1].0, HEAD_REPLY);
     assert_eq!(
         spoken[0].1, spoken[1].1,
@@ -501,12 +511,17 @@ async fn a_spoken_turn_answers_with_the_reflex_and_then_the_head() -> Result<()>
 }
 
 #[tokio::test]
-async fn a_reflex_that_misses_its_budget_leaves_the_head_to_answer_alone() -> Result<()> {
+async fn a_quick_reply_that_misses_its_budget_leaves_the_head_to_answer_alone() -> Result<()> {
     let script = Script::new(
-        Answer::Late(Duration::from_secs(6), REFLEX_REPLY),
+        Answer::Late(Duration::from_secs(6), QUICK_REPLY_REPLY),
         Answer::Now(HEAD_REPLY),
     );
-    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue, Role::Reflex], false).await?;
+    let mut fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        false,
+    )
+    .await?;
     spoken_turn(&fixture.host, "明日の天気を調べて").await?;
     let heard = hear_out(&mut fixture.events).await?;
     assert_eq!(heard.outcome.outcome, w::Outcome::Completed);
@@ -514,37 +529,42 @@ async fn a_reflex_that_misses_its_budget_leaves_the_head_to_answer_alone() -> Re
     assert_eq!(
         arrived.len(),
         2,
-        "the head must answer even when the reflex does not"
+        "the head must answer even when the quick reply does not"
     );
     let waited = arrived[1].duration_since(arrived[0]);
     assert!(
         waited < Duration::from_secs(3),
-        "the head waited {waited:?} for a reflex that missed its 1.5 s budget"
+        "the head waited {waited:?} for a quick reply that missed its 1.5 s budget"
     );
-    // Nothing of the reflex reached the journal.
+    // Nothing of the quick reply reached the journal.
     let rows = journal(&fixture.host).await?;
     assert_eq!(
         assistants(&rows).len(),
         1,
-        "a discarded reflex persists nothing: {rows:?}"
+        "a discarded quick reply persists nothing: {rows:?}"
     );
     assert!(
         rows.iter().all(|(_, text, _)| !text.contains("わかった")),
-        "the discarded reflex was kept: {rows:?}"
+        "the discarded quick reply was kept: {rows:?}"
     );
     fixture.finish().await
 }
 
 #[tokio::test]
-async fn a_failing_reflex_still_leaves_the_head_to_answer() -> Result<()> {
+async fn a_failing_quick_reply_still_leaves_the_head_to_answer() -> Result<()> {
     let script = Script::new(Answer::Fail, Answer::Now(HEAD_REPLY));
-    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue, Role::Reflex], false).await?;
+    let mut fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        false,
+    )
+    .await?;
     spoken_turn(&fixture.host, "明日の天気を調べて").await?;
     let heard = hear_out(&mut fixture.events).await?;
     assert_eq!(
         heard.outcome.outcome,
         w::Outcome::Completed,
-        "a reflex that failed must not fail the turn"
+        "a quick reply that failed must not fail the turn"
     );
     assert_eq!(script.asked.lock().len(), 2, "the head answered after it");
     let rows = journal(&fixture.host).await?;
@@ -552,22 +572,27 @@ async fn a_failing_reflex_still_leaves_the_head_to_answer() -> Result<()> {
     assert_eq!(
         spoken.len(),
         1,
-        "the failed reflex persists nothing: {rows:?}"
+        "the failed quick reply persists nothing: {rows:?}"
     );
     assert_eq!(spoken[0].0, HEAD_REPLY);
     assert!(
         !script.asked.lock()[1]
             .messages
             .contains("直前の自分の発言は即答です"),
-        "the head was told a reflex had spoken"
+        "the head was told a quick reply had spoken"
     );
     fixture.finish().await
 }
 
 #[tokio::test]
-async fn a_silent_head_shows_nothing_and_keeps_only_the_reflex_message() -> Result<()> {
-    let script = Script::new(Answer::Now(REFLEX_REPLY), Answer::Now("<silent/>"));
-    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue, Role::Reflex], false).await?;
+async fn a_silent_head_shows_nothing_and_keeps_only_the_quick_reply_message() -> Result<()> {
+    let script = Script::new(Answer::Now(QUICK_REPLY_REPLY), Answer::Now("<silent/>"));
+    let mut fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        false,
+    )
+    .await?;
     spoken_turn(&fixture.host, "明日の天気を調べて").await?;
     let heard = hear_out(&mut fixture.events).await?;
     assert_eq!(heard.outcome.outcome, w::Outcome::Completed);
@@ -588,14 +613,19 @@ async fn a_silent_head_shows_nothing_and_keeps_only_the_reflex_message() -> Resu
         1,
         "a silent head persists nothing of its own: {rows:?}"
     );
-    assert_eq!(spoken[0].0, REFLEX_REPLY);
+    assert_eq!(spoken[0].0, QUICK_REPLY_REPLY);
     fixture.finish().await
 }
 
 #[tokio::test]
 async fn a_typed_message_answers_with_the_head_alone() -> Result<()> {
-    let script = Script::new(Answer::Now(REFLEX_REPLY), Answer::Now(HEAD_REPLY));
-    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue, Role::Reflex], false).await?;
+    let script = Script::new(Answer::Now(QUICK_REPLY_REPLY), Answer::Now(HEAD_REPLY));
+    let mut fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        false,
+    )
+    .await?;
     fixture
         .host
         .call(|actor| {
@@ -618,9 +648,14 @@ async fn a_typed_message_answers_with_the_head_alone() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_group_of_companions_never_opens_with_a_reflex() -> Result<()> {
-    let script = Script::new(Answer::Now(REFLEX_REPLY), Answer::Now(HEAD_REPLY));
-    let fixture = fixture(Arc::clone(&script), &[Role::Dialogue, Role::Reflex], false).await?;
+async fn a_group_of_companions_never_opens_with_a_quick_reply() -> Result<()> {
+    let script = Script::new(Answer::Now(QUICK_REPLY_REPLY), Answer::Now(HEAD_REPLY));
+    let fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        false,
+    )
+    .await?;
     // A second companion hears the same uttered turn.
     fixture
         .host
@@ -668,8 +703,8 @@ async fn a_group_of_companions_never_opens_with_a_reflex() -> Result<()> {
         .map(|asked| asked.model.clone())
         .collect();
     assert!(
-        !models.iter().any(|model| model == REFLEX_MODEL),
-        "a group of companions opened with a reflex: {models:?}"
+        !models.iter().any(|model| model == QUICK_REPLY_MODEL),
+        "a group of companions opened with a quick reply: {models:?}"
     );
     assert!(
         models.iter().any(|model| model == "fixture"),
@@ -679,14 +714,18 @@ async fn a_group_of_companions_never_opens_with_a_reflex() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_companion_without_a_reflex_model_answers_with_the_head_alone() -> Result<()> {
-    let script = Script::new(Answer::Now(REFLEX_REPLY), Answer::Now(HEAD_REPLY));
+async fn a_companion_without_a_quick_reply_model_answers_with_the_head_alone() -> Result<()> {
+    let script = Script::new(Answer::Now(QUICK_REPLY_REPLY), Answer::Now(HEAD_REPLY));
     let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue], false).await?;
     spoken_turn(&fixture.host, "明日の天気を調べて").await?;
     let heard = hear_out(&mut fixture.events).await?;
     assert_eq!(heard.outcome.outcome, w::Outcome::Completed);
     let asked = script.asked.lock().clone();
-    assert_eq!(asked.len(), 1, "a companion without a reflex asks once");
+    assert_eq!(
+        asked.len(),
+        1,
+        "a companion without a quick reply asks once"
+    );
     assert_eq!(asked[0].model, "fixture");
     assert!(!asked[0].messages.contains("直前の自分の発言は即答です"));
     assert_eq!(assistants(&journal(&fixture.host).await?).len(), 1);

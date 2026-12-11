@@ -13,25 +13,27 @@ const GROUP_INSTRUCTION: &str = "
 const VOICE_BACKCHANNEL_INSTRUCTION: &str = "
 これは音声入力による発話です。「うん」「はい」「なるほど」「ふーん」のような短い相づちや独り言だけで返答を求めていない場合は、ツールを使わず <silent/> とだけ答えるか、一言だけ短く返してください。";
 
-/// What the reflex is told, in the dynamic tail so the static prefix it shares
-/// with the head stays byte for byte the same.
+/// What the quick reply is told, in the dynamic tail so the static prefix it
+/// shares with the head stays byte for byte the same.
 ///
-/// The reflex takes the speaker in and answers at once; it never claims an
+/// The quick reply takes the speaker in and answers at once; it never claims an
 /// effect it has not confirmed, because the head is the one that acts.
-pub(super) const REFLEX_INSTRUCTION: &str = "
+pub(super) const QUICK_REPLY_INSTRUCTION: &str = "
 これは即答です。1〜2文ですぐに返してください。依頼には受け止め（例：わかった、見てみるね）、簡単な問いには短く答えてよい。完了や結果を断言しない。実行と詳しい答えはこのあと自分がよく考えて行う。";
 
-/// What the head is told the reflex was, quoted back after the latest input.
+/// What the head is told the quick reply was, quoted back after the latest
+/// input.
 ///
-/// The reflex follows the input inside the same user message rather than as a
-/// trailing assistant turn: some providers read a trailing assistant turn as a
-/// prefill of the answer instead of as something the companion already said.
-pub(super) const REFLEX_ECHO: &str = "[あなたが既に口にした即答]";
+/// The quick reply follows the input inside the same user message rather than
+/// as a trailing assistant turn: some providers read a trailing assistant turn
+/// as a prefill of the answer instead of as something the companion already
+/// said.
+pub(super) const QUICK_REPLY_ECHO: &str = "[あなたが既に口にした即答]";
 
-/// What the head is told once the reflex has spoken, right after the echo of
-/// what it said: it answers from its own considered turn, corrects the reflex
-/// where it was wrong, and repeats none of it.
-pub(super) const HEAD_AFTER_REFLEX_INSTRUCTION: &str = "
+/// What the head is told once the quick reply has spoken, right after the echo
+/// of what it said: it answers from its own considered turn, corrects the quick
+/// reply where it was wrong, and repeats none of it.
+pub(super) const HEAD_AFTER_QUICK_REPLY_INSTRUCTION: &str = "
 直前の自分の発言は即答です。よく考えた本回答として、必要なら実行し、補足・訂正（間違っていたら自然に言い直す）をしてください。直前と同じことは繰り返さない。付け足すことがなければ <silent/> だけを出力する。";
 
 /// What one dialogue turn is started with.
@@ -108,12 +110,12 @@ pub(super) async fn start_dialogue(
         .selection(&companion, model_selection::Role::Embedding)
         .await
         .ok();
-    // A spoken turn that one companion answers alone opens with its reflex,
-    // when the companion has one. The role has no fallback, so a companion
-    // without a reflex model answers with the head alone.
-    let reflex = if spoken_alone(trigger, single_voice, trace.as_ref()) {
+    // A spoken turn that one companion answers alone opens with its quick
+    // reply, when the companion has one. The role has no fallback, so a
+    // companion without a quick reply model answers with the head alone.
+    let quick_reply = if spoken_alone(trigger, single_voice, trace.as_ref()) {
         actor
-            .selection(&companion, model_selection::Role::Reflex)
+            .selection(&companion, model_selection::Role::QuickReply)
             .await
             .ok()
     } else {
@@ -150,7 +152,7 @@ pub(super) async fn start_dialogue(
         db,
         dialogue: (selection, connection),
         embedding,
-        reflex,
+        quick_reply,
         speech,
     };
     let dialogue = std::sync::Arc::new(Dialogue {
@@ -175,9 +177,9 @@ pub(super) async fn start_dialogue(
 }
 
 /// Whether `start` is a spoken turn that one companion answers alone, which is
-/// the only turn that opens with a reflex: a typed message shows its answer as
-/// it streams anyway, and a group decides who answers first, so both answer
-/// with the head alone.
+/// the only turn that opens with a quick reply: a typed message shows its
+/// answer as it streams anyway, and a group decides who answers first, so both
+/// answer with the head alone.
 fn spoken_alone(
     trigger: Trigger,
     single_voice: bool,
@@ -282,7 +284,7 @@ async fn conversation(
         notices,
         input,
         memories,
-        reflex: None,
+        quick_reply: None,
     })
 }
 

@@ -18,7 +18,7 @@ pub(super) async fn definitions(host: &Host, companion: &str) -> Result<Vec<Tool
 /// device declared them.
 ///
 /// The filter reads the capability's own name, so a caller narrows what it may
-/// call before any declaration becomes a tool: the reflex answers with the
+/// call before any declaration becomes a tool: the quick reply answers with the
 /// device's `body.*` gestures alone.
 pub(super) async fn definitions_matching(
     host: &Host,

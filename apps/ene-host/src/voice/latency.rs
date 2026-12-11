@@ -17,9 +17,10 @@ pub(crate) struct TurnTrace {
     stt_done: Option<(Instant, bool, bool)>,
     retrieve_done: Option<(Instant, bool)>,
     llm_first_token: Option<(Instant, bool)>,
-    /// The reflex's first text, for the fast answer a spoken turn opens with.
-    reflex_first_text: Option<Instant>,
-    /// The head's first text, which follows the reflex when there is one.
+    /// The quick reply's first text, for the fast answer a spoken turn opens
+    /// with.
+    quick_reply_first_text: Option<Instant>,
+    /// The head's first text, which follows the quick reply when there is one.
     head_first_text: Option<Instant>,
     first_clause_queued: Option<(Instant, usize)>,
     tts_first_audio: Option<(Instant, bool, &'static str)>,
@@ -55,7 +56,7 @@ impl TurnTrace {
             stt_done: None,
             retrieve_done: None,
             llm_first_token: None,
-            reflex_first_text: None,
+            quick_reply_first_text: None,
             head_first_text: None,
             first_clause_queued: None,
             tts_first_audio: None,
@@ -110,13 +111,13 @@ impl TurnTrace {
         self.llm_first_token = Some((Instant::now(), speculative_hit));
     }
 
-    /// The reflex produced its first text, before the head has answered.
-    pub(crate) fn reflex_first_text(&mut self) {
-        self.reflex_first_text = Some(Instant::now());
+    /// The quick reply produced its first text, before the head has answered.
+    pub(crate) fn quick_reply_first_text(&mut self) {
+        self.quick_reply_first_text = Some(Instant::now());
     }
 
-    /// The head produced its first text, after the reflex answered when the
-    /// turn had one.
+    /// The head produced its first text, after the quick reply answered when
+    /// the turn had one.
     pub(crate) fn head_first_text(&mut self) {
         self.head_first_text = Some(Instant::now());
     }
@@ -165,7 +166,7 @@ impl TurnTrace {
             retrieve_speculative_hit = self.retrieve_done.map(|(_, hit)| hit),
             llm_first_token_ms = self.since(self.llm_first_token.map(|(at, _)| at)),
             llm_speculative_hit = self.llm_first_token.map(|(_, hit)| hit),
-            reflex_first_text_ms = self.since(self.reflex_first_text),
+            quick_reply_first_text_ms = self.since(self.quick_reply_first_text),
             head_first_text_ms = self.since(self.head_first_text),
             first_clause_ms = self.since(self.first_clause_queued.map(|(at, _)| at)),
             first_clause_chars = self.first_clause_queued.map(|(_, chars)| chars),
@@ -201,7 +202,7 @@ mod tests {
             stt_done: Some((start + Duration::from_millis(520), true, false)),
             retrieve_done: Some((start + Duration::from_millis(540), true)),
             llm_first_token: Some((start + Duration::from_millis(700), false)),
-            reflex_first_text: Some(start + Duration::from_millis(300)),
+            quick_reply_first_text: Some(start + Duration::from_millis(300)),
             head_first_text: Some(start + Duration::from_millis(700)),
             first_clause_queued: Some((start + Duration::from_millis(820), 12)),
             tts_first_audio: Some((start + Duration::from_millis(910), false, "voicevox")),
@@ -217,7 +218,7 @@ mod tests {
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),
             Some(910)
         );
-        assert_eq!(trace.since(trace.reflex_first_text), Some(300));
+        assert_eq!(trace.since(trace.quick_reply_first_text), Some(300));
         assert_eq!(trace.since(trace.head_first_text), Some(700));
         assert_eq!(trace.first_clause_queued.map(|(_, chars)| chars), Some(12));
         assert_eq!(
@@ -240,7 +241,7 @@ mod tests {
             trace.since(trace.stt_done.map(|(at, ..)| at)),
             trace.since(trace.retrieve_done.map(|(at, _)| at)),
             trace.since(trace.llm_first_token.map(|(at, _)| at)),
-            trace.since(trace.reflex_first_text),
+            trace.since(trace.quick_reply_first_text),
             trace.since(trace.head_first_text),
             trace.since(trace.first_clause_queued.map(|(at, _)| at)),
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),
@@ -263,7 +264,7 @@ mod tests {
         trace.stt_done(true, false);
         trace.retrieve_done(false);
         trace.llm_first_token(false);
-        trace.reflex_first_text();
+        trace.quick_reply_first_text();
         trace.head_first_text();
         trace.first_clause_queued(24);
         trace.tts_first_audio(true, "voicevox");
@@ -281,7 +282,7 @@ mod tests {
             trace.since(trace.stt_done.map(|(at, ..)| at)),
             trace.since(trace.retrieve_done.map(|(at, _)| at)),
             trace.since(trace.llm_first_token.map(|(at, _)| at)),
-            trace.since(trace.reflex_first_text),
+            trace.since(trace.quick_reply_first_text),
             trace.since(trace.head_first_text),
             trace.since(trace.first_clause_queued.map(|(at, _)| at)),
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),

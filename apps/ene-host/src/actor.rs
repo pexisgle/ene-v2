@@ -410,22 +410,13 @@ impl Actor {
         companion: &w::Companion,
         role: Role,
     ) -> Result<(w::ModelSelection, w::Connection)> {
-        let candidates: &[Role] = match role {
-            Role::Reflection | Role::Perception => &[role, Role::Dialogue],
-            Role::Policy => &[Role::Policy, Role::Work, Role::Dialogue],
-            Role::Work => &[Role::Work, Role::Dialogue],
-            // The reflex has no fallback: a companion without one answers with
-            // the head alone, so a turn never waits on the head's model twice.
-            Role::Reflex => &[Role::Reflex],
-            _ => &[role],
-        };
+        let mut candidates = std::iter::once(role).chain(role.fallbacks().iter().copied());
         let mut selection = candidates
-            .iter()
             .find_map(|candidate| {
                 companion
                     .models
                     .iter()
-                    .find(|model| model.role == *candidate)
+                    .find(|model| model.role == candidate)
             })
             .cloned()
             .ok_or(ApiError(

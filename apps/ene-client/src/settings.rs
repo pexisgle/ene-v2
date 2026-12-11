@@ -36,7 +36,6 @@ use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
-pub(in crate::settings) use roles::ROLES;
 pub(crate) use setup::SetupStep;
 
 use crate::{
@@ -447,7 +446,7 @@ impl Settings {
     /// The effort levels the model named in the open form offers, empty when
     /// the role's calls carry no effort or the model offers none.
     pub(in crate::settings) fn effort_levels(&self, cx: &App) -> &[w::ReasoningEffort] {
-        if !role_editor::takes_effort(self.role) {
+        if !self.role.reasons() {
             return &[];
         }
         let model = self

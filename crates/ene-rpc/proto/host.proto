@@ -321,9 +321,9 @@ message ModelSelection {
     ROLE_EMBEDDING = 6;
     ROLE_SYNTHESIS = 7;
     ROLE_TRANSCRIPTION = 8;
-    // The reflex role: the fast, small model a turn defers to. It has no
+    // The quick reply role: the fast, small model a turn defers to. It has no
     // fallback, so a companion without one does not use this role.
-    ROLE_REFLEX = 9;
+    ROLE_QUICK_REPLY = 9;
   }
   reserved 4;
   reserved "context_bytes";

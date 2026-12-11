@@ -7,14 +7,19 @@
 //! `voicevox` and `raw` (a local endpoint that turns a WAV body into text).
 //! A plugin's command provider uses the adapter `plugin`.
 use crate::plugins::{Installed, manifest::Modality};
-use ene_rpc::{ProviderKind, ProviderList, ProviderPreset, model_selection::Role};
+use ene_rpc::{ModelKind, ProviderKind, ProviderList, ProviderPreset, model_selection::Role};
 
-const CHAT: &[Role] = &[
-    Role::Dialogue,
-    Role::Work,
-    Role::Reflection,
-    Role::Perception,
-    Role::Policy,
+/// The kinds of model a preset serves, one row per kind.
+const LANGUAGE: &[ModelKind] = &[ModelKind::Language];
+const EMBEDDING: &[ModelKind] = &[ModelKind::Embedding];
+const SYNTHESIS: &[ModelKind] = &[ModelKind::Synthesis];
+const TRANSCRIPTION: &[ModelKind] = &[ModelKind::Transcription];
+
+/// The kinds the host's own local runtime can serve.
+const LOCAL_KINDS: &[ModelKind] = &[
+    ModelKind::Language,
+    ModelKind::Embedding,
+    ModelKind::Transcription,
 ];
 
 const VOICEVOX_VOICES: &[&str] = &[
@@ -36,29 +41,18 @@ const VOICEVOX_VOICES: &[&str] = &[
     "61:中国うさぎ（ノーマル）",
 ];
 
-/// Every role the host's local runtime can fill.
-const LOCAL_ROLES: &[Role] = &[
-    Role::Dialogue,
-    Role::Work,
-    Role::Reflection,
-    Role::Perception,
-    Role::Policy,
-    Role::Embedding,
-    Role::Transcription,
-];
-
 const OPENAI: &str = "https://api.openai.com/v1";
 const SAKURA: &str = "https://api.ai.sakura.ad.jp/v1";
 const GEMINI: &str = "https://generativelanguage.googleapis.com";
 const LOCAL: &str = "http://localhost:8000/v1";
 
-/// (label, adapter, endpoint, signup page, roles)
+/// (label, adapter, endpoint, signup page, model kinds)
 type Row = (
     &'static str,
     &'static str,
     &'static str,
     &'static str,
-    &'static [Role],
+    &'static [ModelKind],
 );
 
 const BUILT_IN: &[Row] = &[
@@ -67,148 +61,142 @@ const BUILT_IN: &[Row] = &[
         "openrouter",
         "https://openrouter.ai/api/v1",
         "https://openrouter.ai/keys",
-        CHAT,
+        LANGUAGE,
     ),
     (
         "OpenAI",
         "openai",
         OPENAI,
         "https://platform.openai.com/api-keys",
-        CHAT,
+        LANGUAGE,
     ),
     (
         "Anthropic",
         "anthropic",
         "https://api.anthropic.com",
         "https://console.anthropic.com/",
-        CHAT,
+        LANGUAGE,
     ),
     (
         "Google Gemini",
         "gemini",
         GEMINI,
         "https://aistudio.google.com/apikey",
-        CHAT,
+        LANGUAGE,
     ),
     (
         "さくらのAI Engine",
         "sakura",
         SAKURA,
         "https://www.sakura.ad.jp/aipf/",
-        CHAT,
+        LANGUAGE,
     ),
     (
         "Ollama（ローカル）",
         "openai-compatible",
         "http://127.0.0.1:11434/v1",
         "",
-        CHAT,
+        LANGUAGE,
     ),
-    ("OpenAI 互換", "openai-compatible", LOCAL, "", CHAT),
+    ("OpenAI 互換", "openai-compatible", LOCAL, "", LANGUAGE),
     (
         "ローカル（ene 管理）",
         crate::local::ADAPTER,
         crate::local::ENDPOINT,
         "",
-        LOCAL_ROLES,
+        LOCAL_KINDS,
     ),
     (
         "さくらのAI Engine Embedding",
         "sakura",
         SAKURA,
         "https://www.sakura.ad.jp/aipf/",
-        &[Role::Embedding],
+        EMBEDDING,
     ),
     (
         "OpenAI Embedding",
         "openai",
         OPENAI,
         "https://platform.openai.com/api-keys",
-        &[Role::Embedding],
+        EMBEDDING,
     ),
     (
         "OpenAI 互換 Embedding",
         "openai-compatible",
         LOCAL,
         "",
-        &[Role::Embedding],
+        EMBEDDING,
     ),
     (
         "VOICEVOX（ローカル）",
         "voicevox",
         "http://127.0.0.1:50021",
         "https://voicevox.hiroshiba.jp/",
-        &[Role::Synthesis],
+        SYNTHESIS,
     ),
     (
         "Irodori-TTS（ローカル）",
         "openai-compatible",
         "http://127.0.0.1:8088/v1",
         "https://github.com/Aratako/Irodori-TTS",
-        &[Role::Synthesis],
+        SYNTHESIS,
     ),
     (
         "さくらのAI Engine TTS",
         "sakura",
         SAKURA,
         "https://www.sakura.ad.jp/aipf/",
-        &[Role::Synthesis],
+        SYNTHESIS,
     ),
     (
         "OpenAI TTS",
         "openai",
         OPENAI,
         "https://platform.openai.com/api-keys",
-        &[Role::Synthesis],
+        SYNTHESIS,
     ),
     (
         "Google Gemini TTS",
         "gemini",
         GEMINI,
         "https://aistudio.google.com/apikey",
-        &[Role::Synthesis],
+        SYNTHESIS,
     ),
-    (
-        "OpenAI 互換 TTS",
-        "openai-compatible",
-        LOCAL,
-        "",
-        &[Role::Synthesis],
-    ),
+    ("OpenAI 互換 TTS", "openai-compatible", LOCAL, "", SYNTHESIS),
     (
         "さくらのAI Engine STT",
         "sakura",
         SAKURA,
         "https://www.sakura.ad.jp/aipf/",
-        &[Role::Transcription],
+        TRANSCRIPTION,
     ),
     (
         "OpenAI Whisper",
         "openai",
         OPENAI,
         "https://platform.openai.com/api-keys",
-        &[Role::Transcription],
+        TRANSCRIPTION,
     ),
     (
         "Google Gemini STT",
         "gemini",
         GEMINI,
         "https://aistudio.google.com/apikey",
-        &[Role::Transcription],
+        TRANSCRIPTION,
     ),
     (
         "ローカル Raw STT",
         "raw",
         "http://127.0.0.1:8080",
         "",
-        &[Role::Transcription],
+        TRANSCRIPTION,
     ),
     (
         "OpenAI 互換 STT",
         "openai-compatible",
         LOCAL,
         "",
-        &[Role::Transcription],
+        TRANSCRIPTION,
     ),
 ];
 
@@ -262,16 +250,16 @@ fn preset(
     adapter: &str,
     endpoint: &str,
     signup: &str,
-    roles: &[Role],
+    kinds: &[ModelKind],
 ) -> ProviderPreset {
-    let embedding = roles.contains(&Role::Embedding);
+    let embedding = kinds.contains(&ModelKind::Embedding);
     ProviderPreset {
         kind: ProviderKind::Model.into(),
         label: label.into(),
         adapter: adapter.into(),
         endpoint: endpoint.into(),
         signup_url: signup.into(),
-        roles: roles.iter().copied().map(Into::into).collect(),
+        roles: roles(kinds).into_iter().map(Into::into).collect(),
         embedding_dimensions: if embedding {
             embedding_width(adapter, endpoint, "")
         } else {
@@ -311,12 +299,18 @@ fn preset(
     }
 }
 
-fn roles(kind: Modality) -> &'static [Role] {
-    match kind {
-        Modality::Llm => CHAT,
-        Modality::Embedding => &[Role::Embedding],
-        Modality::Tts => &[Role::Synthesis],
-        Modality::Stt => &[Role::Transcription],
+/// The roles a preset serving `kinds` fills, in the order the owner sees them.
+fn roles(kinds: &[ModelKind]) -> Vec<Role> {
+    kinds.iter().flat_map(|kind| kind.roles()).collect()
+}
+
+/// The kind of model a plugin's declared modality serves.
+fn kind_of(modality: Modality) -> ModelKind {
+    match modality {
+        Modality::Llm => ModelKind::Language,
+        Modality::Embedding => ModelKind::Embedding,
+        Modality::Tts => ModelKind::Synthesis,
+        Modality::Stt => ModelKind::Transcription,
     }
 }
 
@@ -324,8 +318,8 @@ fn roles(kind: Modality) -> &'static [Role] {
 pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
     let mut presets: Vec<_> = BUILT_IN
         .iter()
-        .map(|(label, adapter, endpoint, signup, roles)| {
-            preset(label, adapter, endpoint, signup, roles)
+        .map(|(label, adapter, endpoint, signup, kinds)| {
+            preset(label, adapter, endpoint, signup, kinds)
         })
         .collect();
     for plugin in plugins {
@@ -341,7 +335,7 @@ pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
                     adapter,
                     &provider.endpoint,
                     &provider.signup_url,
-                    roles(*kind),
+                    &[kind_of(*kind)],
                 );
                 row.suggested_models.clone_from(&provider.models);
                 if adapter == "plugin" {
@@ -421,13 +415,21 @@ mod tests {
                 .iter()
                 .filter(move |row| row.roles.contains(&role.into()))
         };
-        for role in CHAT {
-            assert_eq!(for_role(*role).count(), 8);
+        for role in ModelKind::Language.roles() {
+            assert_eq!(for_role(role).count(), 8, "{role:?}");
             assert_eq!(
-                for_role(*role).next().map(|p| p.adapter.as_str()),
+                for_role(role).next().map(|p| p.adapter.as_str()),
                 Some("openrouter")
             );
         }
+        // Any provider that serves a conversation model serves the quick reply
+        // too.
+        let openai = list
+            .presets
+            .iter()
+            .find(|p| p.label == "OpenAI")
+            .expect("openai");
+        assert!(openai.roles.contains(&Role::QuickReply.into()));
         assert_eq!(
             for_role(Role::Synthesis).next().map(|p| p.adapter.as_str()),
             Some("voicevox")

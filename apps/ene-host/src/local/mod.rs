@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result, bail};
 use budget::{Budget, Level};
 use catalog::{Engine, Spec, Use};
 use connectrpc::ErrorCode;
-use ene_rpc::{self as w, model_selection::Role};
+use ene_rpc::{self as w, ModelKind, model_selection::Role};
 use hardware::{Backend, Hardware};
 use parking_lot::Mutex;
 use recommend::engine_backend;
@@ -159,7 +159,9 @@ impl Local {
         catalog::MODELS
             .iter()
             .filter(|spec| installed.models.contains_key(spec.id))
-            .filter(|spec| role.is_none_or(|role| uses_of(role).iter().any(|u| spec.serves(*u))))
+            .filter(|spec| {
+                role.is_none_or(|role| purpose_of(role).is_some_and(|purpose| spec.serves(purpose)))
+            })
             .map(|spec| spec.id.to_owned())
             .collect()
     }
@@ -1265,7 +1267,9 @@ fn external_server(engine: Engine) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-/// The model roles a local model use fills.
+/// The model roles a local model use fills. These are what a local setup
+/// assigns automatically; the quick reply role is opt-in, so it is not among
+/// them.
 pub(crate) fn roles_of(purpose: Use) -> &'static [Role] {
     match purpose {
         Use::Embedding => &[Role::Embedding],
@@ -1277,18 +1281,15 @@ pub(crate) fn roles_of(purpose: Use) -> &'static [Role] {
 
 /// The local model use behind a requested role.
 fn purpose_of(role: Role) -> Option<Use> {
-    match role {
-        Role::Embedding => Some(Use::Embedding),
-        Role::Perception => Some(Use::Vision),
-        Role::Dialogue | Role::Work | Role::Reflection | Role::Policy => Some(Use::Chat),
-        Role::Transcription => Some(Use::Speech),
-        Role::Unspecified | Role::Synthesis | Role::Reflex => None,
+    if role == Role::Perception {
+        return Some(Use::Vision);
     }
-}
-
-/// The local model uses that can fill `role`.
-fn uses_of(role: Role) -> Vec<Use> {
-    purpose_of(role).into_iter().collect()
+    match role.kind()? {
+        ModelKind::Language => Some(Use::Chat),
+        ModelKind::Embedding => Some(Use::Embedding),
+        ModelKind::Transcription => Some(Use::Speech),
+        ModelKind::Synthesis => None,
+    }
 }
 
 /// Applies a finished setup on the actor: the managed connection, and the

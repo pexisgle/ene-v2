@@ -47,9 +47,9 @@ struct Conversation {
     notices: Vec<String>,
     input: String,
     memories: Vec<w::Memory>,
-    /// The reflex this turn already spoke, which the head answers after the
-    /// latest input rather than in the history.
-    reflex: Option<String>,
+    /// The quick reply this turn already spoke, which the head answers after
+    /// the latest input rather than in the history.
+    quick_reply: Option<String>,
 }
 
 impl Actor {

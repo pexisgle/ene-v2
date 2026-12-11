@@ -45,8 +45,8 @@ impl Model {
     }
 
     /// The request a turn streams one answer from, fitted as `respond` fits it
-    /// and capped to `max_tokens`, which is how the reflex answers in a clause
-    /// or two instead of composing a reply.
+    /// and capped to `max_tokens`, which is how the quick reply answers in a
+    /// clause or two instead of composing a reply.
     ///
     /// Answers the request and the estimate a reply that never reaches
     /// `respond` reports as its usage.

@@ -1,4 +1,4 @@
-//! The inline role assignment editor under the eight-role table.
+//! The inline role assignment editor under the role assignment table.
 //!
 //! Picking a role opens it here: the connection picker chooses the receiver,
 //! the shared searchable picker chooses the model, and an
@@ -121,20 +121,6 @@ fn dimensions_text(dimensions: u32) -> String {
     }
 }
 
-/// The roles whose model calls carry a reasoning effort. The embedding,
-/// synthesis and transcription calls have nothing to reason about.
-pub(super) fn takes_effort(role: Role) -> bool {
-    matches!(
-        role,
-        Role::Dialogue
-            | Role::Work
-            | Role::Perception
-            | Role::Reflection
-            | Role::Policy
-            | Role::Reflex
-    )
-}
-
 /// The name each effort shows, 「既定」 included, lowest first.
 const EFFORT_LABELS: &[(w::ReasoningEffort, &str)] = &[
     (w::ReasoningEffort::Unspecified, "既定"),
@@ -173,7 +159,7 @@ fn effort_of(key: &str) -> w::ReasoningEffort {
 /// offers. A role whose calls do not reason, and a model that offers no
 /// levels, get no options at all, which hides the picker.
 pub(super) fn effort_choices(role: Role, levels: &[w::ReasoningEffort]) -> Vec<Choice> {
-    if !takes_effort(role) || levels.is_empty() {
+    if !role.reasons() || levels.is_empty() {
         return Vec::new();
     }
     std::iter::once(w::ReasoningEffort::Unspecified)
@@ -194,7 +180,7 @@ pub(super) fn effort_after_model_change(
     levels: &[w::ReasoningEffort],
 ) -> w::ReasoningEffort {
     let offered = held == w::ReasoningEffort::Unspecified || levels.contains(&held);
-    if takes_effort(role) && offered {
+    if role.reasons() && offered {
         held
     } else {
         w::ReasoningEffort::Unspecified
@@ -204,7 +190,7 @@ pub(super) fn effort_after_model_change(
 /// The effort a saved selection for `role` carries: the editor's choice for
 /// the roles whose calls reason, and none for the rest.
 fn saved_effort(role: Role, chosen: w::ReasoningEffort) -> w::ReasoningEffort {
-    if takes_effort(role) {
+    if role.reasons() {
         chosen
     } else {
         w::ReasoningEffort::Unspecified
@@ -258,10 +244,17 @@ fn effort_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Op
 }
 
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
+    let theme = Theme::strawberry_milk();
     div()
         .w_full()
         .v_flex()
         .gap(px(10.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(super::roles::face(settings.role).description),
+        )
         .child(fields(settings, cx))
         .children(remove_assignment(settings, cx))
         .child(forms::footer(settings, Form::Role, cx))
@@ -593,21 +586,17 @@ mod tests {
     /// The picker is not offered at all for a call that cannot reason.
     #[test]
     fn only_the_roles_that_reason_show_the_effort_picker() {
-        for role in [
-            Role::Dialogue,
-            Role::Work,
-            Role::Perception,
-            Role::Reflection,
-            Role::Policy,
-            Role::Reflex,
-        ] {
-            assert!(takes_effort(role), "{role:?}");
-            assert!(!effort_choices(role, &[w::ReasoningEffort::High]).is_empty());
+        for role in Role::ASSIGNABLE.iter().copied() {
+            let reasons = role.kind() == Some(w::ModelKind::Language);
+            assert_eq!(role.reasons(), reasons, "{role:?}");
+            assert_eq!(
+                effort_choices(role, &[w::ReasoningEffort::High]).is_empty(),
+                !reasons,
+                "{role:?}"
+            );
         }
-        for role in [Role::Embedding, Role::Synthesis, Role::Transcription] {
-            assert!(!takes_effort(role), "{role:?}");
-            assert!(effort_choices(role, &[w::ReasoningEffort::High]).is_empty());
-        }
+        // The quick reply reasons, so a model in it offers the picker too.
+        assert!(!effort_choices(Role::QuickReply, &[w::ReasoningEffort::High]).is_empty());
     }
 
     /// A model change keeps the effort the new model still offers and drops it

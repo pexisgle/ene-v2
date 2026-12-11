@@ -129,19 +129,11 @@ const PLACEHOLDER_KEY: &str = "placeholder";
 
 /// The name a role gives a prompt-cache key, such as `"dialogue"`.
 fn role_name(selection: &ModelSelection) -> String {
-    match selection.role.as_known() {
-        Some(ModelRole::Dialogue) => "dialogue",
-        Some(ModelRole::Work) => "work",
-        Some(ModelRole::Perception) => "perception",
-        Some(ModelRole::Reflection) => "reflection",
-        Some(ModelRole::Policy) => "policy",
-        Some(ModelRole::Embedding) => "embedding",
-        Some(ModelRole::Synthesis) => "synthesis",
-        Some(ModelRole::Transcription) => "transcription",
-        Some(ModelRole::Reflex) => "reflex",
-        _ => "unspecified",
-    }
-    .to_owned()
+    selection
+        .role
+        .as_known()
+        .map_or("unspecified", ModelRole::name)
+        .to_owned()
 }
 
 /// The rig reasoning setting an effort asks for, or `None` when the selection
