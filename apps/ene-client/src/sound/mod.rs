@@ -15,7 +15,7 @@ pub(crate) use model_assets::{
     voice_model_wiring,
 };
 pub(crate) use playback::PlaybackHandle;
-pub(crate) use vad::{TurnMode, VadPause, VadPreset, VadSensitivity};
+pub(crate) use vad::{VadPause, VadPreset, VadSensitivity};
 
 use std::{
     borrow::Cow,
@@ -54,21 +54,17 @@ impl Meter {
 /// One slice of an utterance, produced by the capture worker.
 pub(crate) enum Segment {
     Start {
+        /// The utterance is a microphone test: it stays on this device.
         diagnostic: bool,
-        /// The utterance is recognized in one piece once its end is detected,
-        /// so no interim transcription is worth streaming.
-        batch_only: bool,
+        /// The speaker holds a key, so a companion talking stops at once.
+        push_to_talk: bool,
     },
     Chunk {
         pcm: Vec<u8>,
-        rate: u32,
-        diagnostic: bool,
     },
-    /// The detector heard a pause: the audio so far is complete enough for the
-    /// host to start recognizing, and the commit may follow with no new audio.
-    Speculative {
-        diagnostic: bool,
-    },
+    /// The speaker paused: everything so far was sent, and the host may
+    /// recognize it before the commit.
+    Pause,
     /// The detector heard a pause worth an end-of-turn evaluation: the capture
     /// worker hands this audio to the Smart Turn thread, whose answer comes
     /// back through [`Capture`]'s result channel, never this stream.
@@ -76,12 +72,7 @@ pub(crate) enum Segment {
         generation: u64,
         audio: Vec<f32>,
     },
-    Commit {
-        diagnostic: bool,
-        /// How long the end-of-turn evaluation took, or zero when the utterance
-        /// ended without one.
-        turn_detect_ms: u32,
-    },
+    Commit,
     Cancel,
 }
 
