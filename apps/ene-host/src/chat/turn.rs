@@ -1507,7 +1507,7 @@ mod tests {
         let quick_reply = quick_reply.context("the quick reply lost the warm-up")?;
         let head = head.context("the head lost the warm-up")?;
         assert_eq!(quick_reply.voice, head.voice);
-        assert_eq!(quick_reply.adapter, head.adapter);
+        assert_eq!(quick_reply.model.protocol(), head.model.protocol());
         assert_eq!(quick_reply.tuning.speed, head.tuning.speed);
         assert_eq!(
             quick_reply.model.selection.model,

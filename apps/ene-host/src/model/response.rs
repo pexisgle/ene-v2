@@ -201,7 +201,7 @@ impl Model {
         request: &CompletionRequest,
         progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
     ) -> Result<CompletionResponse> {
-        if let Some(plugin) = self.plugin() {
+        if let super::Adapter::Plugin(plugin) = &self.adapter {
             return Box::pin(plugin.generate(&self.selection.model, request, progress)).await;
         }
         let adapter = self.completion()?;

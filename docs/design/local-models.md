@@ -18,7 +18,8 @@ ene-host
 - llama.cpp の `llama-server` が対話・画像入力・埋め込みと Qwen3-ASR による音声認識を、whisper.cpp の `whisper-server` が Whisper による音声認識を、speech.cpp（`nyosegawa/speech.cpp`）の `speech serve` が対話用に調整された日本語音声認識モデルを担当します。いずれもホストの子プロセスとして動き、ホストは OpenAI 互換 API（音声認識は llama.cpp と speech.cpp が `/v1/audio/transcriptions`、whisper.cpp が `/inference`）で話します。リリースに `llama-server` がなく統合された `llama` だけがある場合は `llama serve` として、speech.cpp も同様に `speech serve` として起動します。
 - 接続は `adapter` が `local`、`endpoint` が固定値 `local://ene` の 1 件（ID `ene-local`）です。実際のポートは起動のたびに変わるため接続には含めず、埋め込みベクトルの空間や資格情報が再起動で失われないようにします。
 - モデル ID はカタログの ID（例 `gemma-4-e2b`）で、「モデル割り当て」でも通常の接続と同じように選べます。
-- カタログにないローカルモデルは、モデル ID の代わりに指定子で直接指せます。`speech:<spec>` は speech.cpp が自身のカタログと Hugging Face の ID で解決するモデル（例 `speech:reazonspeech-v2`）、`llama:<パス>` と `whisper:<パス>` はホストが重みとして渡す GGUF ファイルのパスです。いずれも「使うときだけ」の層で読み込まれ、カタログ外のファイルは SHA-256 を照合しないため、自分で用意したものであることを前提にします。
+- 使えるのはカタログのモデルだけです。どのエンジンで動かすかはカタログが決め、モデル名から推測しません。
+- モデルを解決するとき、どう話すか（OpenAI 互換・ネイティブ・VOICEVOX・プラグイン・raw・ホストのエンジン）を `model::Adapter` に一度だけ決めます。会話・記憶・音声はこの値で処理を選び、接続の種類の文字列やモデル名を調べません。事前起動も、使うモデルを解決するだけで、ホストのエンジンなら起動し、VOICEVOX なら話者を読み込みます。
 
 ## モデル
 

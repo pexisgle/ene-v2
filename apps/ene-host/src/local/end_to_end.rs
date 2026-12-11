@@ -89,16 +89,10 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
         ..Default::default()
     };
     // Listing needs no server.
-    let listing = models
-        .model(
-            w::ModelSelection {
-                role: Role::Embedding.into(),
-                ..Default::default()
-            },
-            connection(),
-        )
-        .await?;
-    assert_eq!(listing.models().await?, vec!["embeddinggemma-2".to_owned()]);
+    assert_eq!(
+        models.list(Some(Role::Embedding), connection()).await?,
+        vec!["embeddinggemma-2".to_owned()]
+    );
     assert_eq!(
         models.local.models_for(Some(Role::Perception)),
         Vec::<String>::new()

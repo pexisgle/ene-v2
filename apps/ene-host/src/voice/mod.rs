@@ -130,19 +130,15 @@ pub(crate) struct PreparedSpeech {
     pub(crate) model: Model,
     pub(crate) tuning: Tuning,
     pub(crate) voice: String,
-    pub(crate) adapter: &'static str,
 }
 
-/// The name a trace reports the engine by.
-pub(crate) fn adapter_of(model: &Model) -> &'static str {
-    if model.plugin().is_some() {
-        "plugin"
-    } else if model.is_voicevox() {
-        "voicevox"
-    } else if model.gemini().is_some() {
-        "gemini"
-    } else {
-        "openai"
+/// Loads what the first sentence would otherwise wait for: a VOICEVOX style.
+/// A style that will not load costs one round-trip later, never the turn.
+async fn warm(models: &Models, model: &Model, voice: &str) {
+    if let crate::model::Adapter::Voicevox = model.adapter
+        && let Err(error) = models.voicevox.warm_speaker(model, voice).await
+    {
+        tracing::debug!(%error, "the speech engine did not load its style");
     }
 }
 
@@ -207,39 +203,25 @@ pub(crate) async fn prepare_speech(
         model = models.model(selection, connection) => model?,
     };
     let hook = crate::plugins::before_speech(db, &models.state, &companion);
-    let warm = async {
-        if !model.is_voicevox() {
-            return;
-        }
-        if let Err(error) = models.voicevox.warm_speaker(&model, &voice).await {
-            // A style that would not load costs one round-trip, not the turn.
-            tracing::debug!(%error, "the speech engine did not load its style");
-        }
-    };
     let (speed, ()) = tokio::select! {
         () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
-        resolved = futures_util::future::join(hook, warm) => resolved,
+        resolved = futures_util::future::join(hook, warm(models, &model, &voice)) => resolved,
     };
     let tuning = match speed {
         Some(speed) => tuning.with_speed(speed),
         None => tuning,
     };
     Ok(PreparedSpeech {
-        adapter: adapter_of(&model),
         model,
         tuning,
         voice,
     })
 }
 
-/// The engines the companions on one device will need before they speak.
-#[derive(Default)]
-struct Warmup {
-    /// Local dialogue models to load in the background.
-    local: Vec<String>,
-    /// Speech engines whose style is loaded before the first sentence.
-    speech: Vec<SpeechSetup>,
-}
+/// The models the companions on one device will use, resolved ahead so the
+/// first turn finds them ready: resolving starts a host-run engine, and a
+/// voice is loaded where its engine needs it.
+type Warmup = Vec<(w::ModelSelection, w::Connection, String)>;
 
 /// The transcription engine one input stream uses, resolved once per stream.
 ///
@@ -299,52 +281,40 @@ pub(crate) async fn resolve_stt(
     Ok(ResolvedStt { model, companions })
 }
 
-/// Collects the engines a turn on this device will wait for if nobody warms
-/// them first: a local dialogue model and a VOICEVOX style.
+/// Collects the dialogue and speech models the companions on this device use.
 async fn collect_warmup(
     actor: &mut Actor,
     companions: &[w::Companion],
     diagnostic: bool,
 ) -> Warmup {
-    let mut warmup = Warmup::default();
+    let mut warmup = Warmup::new();
     // A diagnostic pass answers the client alone, so nothing will speak.
     if diagnostic {
         return warmup;
     }
     for companion in companions {
-        if let Ok((selection, connection)) = actor.selection(companion, Role::Dialogue).await
-            && connection.adapter == crate::local::ADAPTER
-        {
-            warmup.local.push(selection.model);
+        if let Ok((selection, connection)) = actor.selection(companion, Role::Dialogue).await {
+            warmup.push((selection, connection, String::new()));
         }
-        match speech_setup(actor, &companion.id).await {
-            Ok(Some(setup)) if setup.connection.adapter == "voicevox" => {
-                warmup.speech.push(setup);
-            }
-            Ok(_) | Err(_) => {}
+        if let Ok(Some(setup)) = speech_setup(actor, &companion.id).await {
+            warmup.push((setup.selection, setup.connection, setup.voice));
         }
     }
     warmup
 }
 
-/// Starts the warm-up of `warmup` in the background: a failure costs one
-/// round-trip later, never this turn.
+/// Warms `warmup` in the background: a failure costs one round-trip later,
+/// never this turn.
 fn start_warmup(models: &Models, warmup: Warmup) {
-    for model in warmup.local {
-        models.local.warm(model);
-    }
-    if warmup.speech.is_empty() {
-        return;
-    }
-    let (models, db) = (models.clone(), models.db.clone());
-    drop(tokio::spawn(async move {
-        let cancel = CancellationToken::new();
-        for setup in warmup.speech {
-            if let Err(error) = prepare_speech(&models, &db, setup, &cancel).await {
-                tracing::debug!(%error, "the speech engine was not warmed");
+    for (selection, connection, voice) in warmup {
+        let models = models.clone();
+        drop(tokio::spawn(async move {
+            match models.model(selection, connection).await {
+                Ok(model) => warm(&models, &model, &voice).await,
+                Err(error) => tracing::debug!(%error, "a model was not warmed"),
             }
-        }
-    }));
+        }));
+    }
 }
 
 pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
@@ -416,20 +386,15 @@ pub(crate) async fn speech_queue_with(
     let Ok((selection, connection)) = actor.selection(&companion, Role::Synthesis).await else {
         return Ok(None);
     };
-    let (voice, tuning, model, adapter) = match prepared {
-        Some(prepared) => (
-            prepared.voice,
-            prepared.tuning,
-            Some(prepared.model),
-            Some(prepared.adapter),
-        ),
+    let (voice, tuning, model) = match prepared {
+        Some(prepared) => (prepared.voice, prepared.tuning, Some(prepared.model)),
         None => {
             let character = {
                 let mut db = actor.db.acquire().await?;
                 store::get::<w::Character>(&mut db, "character", &companion.character_id).await?
             };
             let (voice, tuning) = speech_settings(character, &companion.voice_override);
-            (voice, tuning, None, None)
+            (voice, tuning, None)
         }
     };
     // A companion only speaks while it holds the global floor, so taking it
@@ -461,7 +426,6 @@ pub(crate) async fn speech_queue_with(
         voice,
         tuning,
         model,
-        adapter,
         cache_hit: Arc::default(),
         trace,
         cancel,

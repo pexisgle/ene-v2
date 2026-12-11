@@ -2,7 +2,9 @@
 
 use super::wav::encode_wav;
 use super::{TRANSCRIPTION_RATE, options::Options};
-use crate::model::Model;
+use crate::error::invalid;
+use crate::local::catalog::Engine;
+use crate::model::{Adapter, Model};
 use anyhow::{Context, Result, ensure};
 use ene_rpc::pcm::resample_pcm16_mono;
 use rig_core::transcription::TranscriptionRequestBuilder;
@@ -28,44 +30,38 @@ pub(crate) async fn transcribe(
     };
     let options = Options::parse(&model.connection)?;
     let language = options.language();
-    if let Some(plugin) = model.plugin() {
-        let wav = encode_wav_16k(&pcm)?;
-        return plugin
-            .transcribe(&model.selection.model, wav, language, cancel)
-            .await;
-    }
-    if model.connection.adapter == "raw" {
-        return raw_stt(model, &pcm, &options, cancel).await;
-    }
-    if model.connection.adapter == crate::local::ADAPTER {
-        let engine = crate::local::engine_for_model(&model.selection.model);
-        return match engine {
-            crate::local::catalog::Engine::Speech => {
-                speech_stt(model, pcm, language, options.keywords(), cancel).await
-            }
-            crate::local::catalog::Engine::Llama => llama_stt(model, pcm, language, cancel).await,
-            crate::local::catalog::Engine::Whisper => {
-                whisper_stt(model, pcm, language, cancel).await
-            }
-        };
-    }
+    let transcript = match &model.adapter {
+        Adapter::Plugin(plugin) => {
+            let wav = encode_wav_16k(&pcm)?;
+            return plugin
+                .transcribe(&model.selection.model, wav, language, cancel)
+                .await;
+        }
+        Adapter::Raw(_) => return raw_stt(model, &pcm, &options, cancel).await,
+        Adapter::Local(Engine::Speech, _) => {
+            return speech_stt(model, pcm, language, options.keywords(), cancel).await;
+        }
+        Adapter::Local(Engine::Llama, _) => return llama_stt(model, pcm, language, cancel).await,
+        Adapter::Local(Engine::Whisper, _) => {
+            return whisper_stt(model, pcm, language, cancel).await;
+        }
+        Adapter::Voicevox => return Err(invalid("role requires a transcription model")),
+        Adapter::Native(_) | Adapter::Compatible(_) => match model.gemini() {
+            Some(provider) => provider.transcription(&model.selection.model).erase(),
+            None => model
+                .openai()?
+                .transcription(&model.selection.model)
+                .erase(),
+        },
+    };
     let mut request =
         TranscriptionRequestBuilder::new(encode_wav_16k(&pcm)?).filename(Some("input.wav".into()));
     if let Some(language) = language {
         request = request.language(language);
     }
-    let request = request.build();
-    let transcript = if let Some(provider) = model.gemini() {
-        provider.transcription(&model.selection.model).erase()
-    } else {
-        model
-            .openai()?
-            .transcription(&model.selection.model)
-            .erase()
-    };
     let reply = tokio::select! {
         () = cancel.cancelled() => return Err(crate::error::denied("transcription cancelled")),
-        result = transcript.call(request) => result.map_err(crate::model::provider_error)?,
+        result = transcript.call(request.build()) => result.map_err(crate::model::provider_error)?,
     };
     Ok(reply.text)
 }
