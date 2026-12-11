@@ -74,7 +74,7 @@ impl Space {
             "dimensions": dimensions,
             "preprocessing": PREP,
         });
-        if model.plugin().is_some() {
+        if model.connection.adapter == "plugin" {
             canonical["plugin"] =
                 serde_json::json!([model.connection.plugin_id, model.connection.provider]);
         }

@@ -6,7 +6,7 @@
 //! utterance's engine, and an engine without one leaves the utterance to the
 //! sentence pipeline.
 use super::Tuning;
-use crate::model::Model;
+use crate::model::{Adapter, Model};
 use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -30,8 +30,8 @@ pub(super) async fn open(
     cancel: &CancellationToken,
 ) -> Option<TtsSession> {
     // A native engine that streams could open its own session here.
-    let opened = match model.plugin() {
-        Some(plugin) if plugin.streams_speech() => {
+    let opened = match &model.adapter {
+        Adapter::Plugin(plugin) if plugin.streams_speech() => {
             plugin
                 .open_speech(&model.selection.model, voice, tuning, cancel)
                 .await
