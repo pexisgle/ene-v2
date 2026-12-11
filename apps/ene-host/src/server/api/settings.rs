@@ -12,16 +12,13 @@ impl w::SettingsService for Api {
         .await);
     unary!(
         put_connection,
-        w::ConnectionChange,
+        w::Connection,
         w::Connection,
         |actor, req| actor.put_connection(req).await
     );
-    unary!(
-        delete_connection,
-        w::DeleteRequest,
-        w::Empty,
-        |actor, req| actor.delete_record("connection", req).await
-    );
+    unary!(delete_connection, w::Id, w::Empty, |actor, req| actor
+        .delete_record("connection", req)
+        .await);
     async fn set_credential(
         &self,
         _: RequestContext,
@@ -30,22 +27,19 @@ impl w::SettingsService for Api {
         let job = crate::configuration::credential::set(self.0.clone(), request.to_owned_message());
         Response::ok(self.run_job(job).await.map_err(rpc)?)
     }
-    unary!(put_policy, w::PolicyChange, w::Policy, |actor, req| actor
+    unary!(put_policy, w::Policy, w::Policy, |actor, req| actor
         .put_policy(req)
         .await);
-    unary!(put_rule, w::RuleChange, w::Rule, |actor, req| actor
+    unary!(put_rule, w::Rule, w::Rule, |actor, req| actor
         .put_rule(req)
         .await);
-    unary!(delete_rule, w::DeleteRequest, w::Empty, |actor, req| actor
+    unary!(delete_rule, w::Id, w::Empty, |actor, req| actor
         .delete_record("rule", req)
         .await);
-    unary!(answer, w::ApprovalAnswer, w::Empty, |actor, req| {
-        crate::approval::answer(actor, req).await
-    });
     async fn put_plugin(
         &self,
         _: RequestContext,
-        request: ServiceRequest<'_, w::PluginChange>,
+        request: ServiceRequest<'_, w::Plugin>,
     ) -> ServiceResult<w::Plugin> {
         let request = request.to_owned_message();
         let plugin = self
@@ -55,14 +49,8 @@ impl w::SettingsService for Api {
             .map_err(rpc)?;
         Response::ok(plugin)
     }
-    unary!(delete_plugin, w::DeleteRequest, w::Empty, |actor, req| {
+    unary!(delete_plugin, w::Id, w::Empty, |actor, req| {
         crate::plugins::delete_plugin(actor, req).await
-    });
-    unary!(audit_history, w::AuditQuery, w::Audit, |actor, req| {
-        Ok(w::Audit {
-            items: store::audit_history(&actor.db, req.before, req.limit).await?,
-            ..Default::default()
-        })
     });
 
     async fn list_providers(

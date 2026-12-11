@@ -78,6 +78,8 @@ fn send_with(window: &mut Window, text: &str, cx: &mut Context<Window>) {
         );
     let files = files.to_vec();
     if window.submit(Action::Send(request.clone())) {
+        // The host cancels the running reply; the voice already played here stops too.
+        window.playback.interrupt();
         window.draft = Some(Draft {
             input: text.to_owned(),
             files,
@@ -150,7 +152,6 @@ fn mini_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyE
     } else {
         markdown("pod-mini-markdown", speech)
     };
-    let work = layout::running_work(window);
     div()
         .v_flex()
         .gap(px(8.))
@@ -170,19 +171,16 @@ fn mini_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyE
         .when(offers_greeting(window), |this| {
             this.child(greeting_cta(theme, cx))
         })
-        .when_some(work, |this, id| this.child(pod::stop_banner(id, theme, cx)))
         .into_any_element()
 }
 
 fn expanded_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
-    let work = layout::running_work(window);
     div()
         .v_flex()
         .gap(px(8.))
         .flex_1()
         .min_h_0()
         .child(transcript(window, theme, cx))
-        .when_some(work, |this, id| this.child(pod::stop_banner(id, theme, cx)))
         .into_any_element()
 }
 

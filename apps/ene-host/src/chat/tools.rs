@@ -13,7 +13,7 @@ pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
     };
     let work = define(
         "work",
-        "List delegated work, start or update it, or stop a session",
+        "List delegated work, start or update it, or stop a session. Before stop, list the work when you are not sure of its session ID.",
         json!({
             "action": {"enum": ["list", "start", "update", "stop"]},
             "session": {"type": "string"},

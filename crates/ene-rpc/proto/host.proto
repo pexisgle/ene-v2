@@ -10,45 +10,30 @@ message Receipt {
   string id = 1;
   string session_id = 2;
 }
-message Cursor {
-  string epoch = 1;
-  uint64 sequence = 2;
-}
 message Snapshot {
-  Cursor cursor = 1;
+  string host_version = 1;
   repeated Character characters = 2;
   repeated Companion companions = 3;
   repeated Approval approvals = 4;
   repeated Device devices = 5;
   repeated Activation activations = 6;
-  // Active work only. Use WorkService.List for the saved instructions and reports.
-  repeated WorkSession work = 7;
-  string host_version = 8;
-  repeated ActiveTurn active_turns = 9;
+  repeated ActiveTurn active_turns = 7;
 }
-message SubscribeRequest {
-  Cursor after = 1;
-}
+// The first event of every subscription is a snapshot; later ones are changes.
 message Event {
-  reserved 10;
-  reserved "speech_completed";
-  Cursor cursor = 1;
   oneof payload {
-    Snapshot snapshot = 2;
-    Message message = 3;
-    TextDelta delta = 4;
-    TurnState turn = 5;
-    // The affected session and run status, without instructions or reports.
-    WorkSession work = 6;
-    Approval approval = 7;
-    Activation activation = 8;
-    Notice notice = 9;
+    Snapshot snapshot = 1;
+    Message message = 2;
+    TextDelta delta = 3;
+    TurnState turn = 4;
+    Approval approval = 5;
+    Activation activation = 6;
+    Notice notice = 7;
   }
 }
 message Notice {
   string companion_id = 1;
   string text = 2;
-  MemoryChangeResult.Status memory_status = 3;
 }
 message Profile {
   string name = 1;
@@ -98,29 +83,6 @@ message VoiceOverride {
   optional float pitch = 3;
   optional string style = 4;
 }
-message CharacterChange {
-  reserved 1;
-  reserved "mutation";
-  Character character = 2;
-}
-message CompanionChange {
-  reserved 1;
-  reserved "mutation";
-  Companion companion = 2;
-}
-message DeleteRequest {
-  reserved 1;
-  reserved "mutation";
-  string id = 2;
-}
-message PreviewRequest {
-  Profile profile = 1;
-  ModelSelection model = 2;
-  string input = 3;
-}
-message Text {
-  string text = 1;
-}
 message CharacterPackage {
   uint32 version = 1;
   optional Profile profile = 2;
@@ -138,10 +100,8 @@ message ExportRequest {
   string companion_id = 5;
 }
 message ImportRequest {
-  reserved 1;
-  reserved "mutation";
-  CharacterPackage package = 2;
-  string character_id = 3;
+  CharacterPackage package = 1;
+  string character_id = 2;
 }
 message Mind {
   int64 revision = 1;
@@ -152,10 +112,8 @@ message Mind {
   int64 observed_at = 6;
 }
 message MindChange {
-  reserved 1;
-  reserved "mutation";
-  string companion_id = 2;
-  Mind mind = 3;
+  string companion_id = 1;
+  Mind mind = 2;
 }
 message Memory {
   string id = 1;
@@ -176,9 +134,7 @@ message Memories {
   repeated Memory items = 1;
 }
 message MemoryChange {
-  reserved 1;
-  reserved "mutation";
-  Memory memory = 2;
+  Memory memory = 1;
   enum Operation {
     OPERATION_UNSPECIFIED = 0;
     OPERATION_REMEMBER = 1;
@@ -187,7 +143,7 @@ message MemoryChange {
     OPERATION_SHARE = 4;
     OPERATION_ERASE = 5;
   }
-  Operation operation = 3;
+  Operation operation = 2;
 }
 message MemoryChangeResult {
   enum Status {
@@ -199,10 +155,8 @@ message MemoryChangeResult {
   Memory memory = 2;
 }
 message SendRequest {
-  reserved 1;
-  reserved "mutation";
   // Chosen by the client; a resent message with the same id is taken once.
-  string message_id = 4;
+  string message_id = 1;
   string companion_id = 2;
   string text = 3;
 }
@@ -226,11 +180,6 @@ message TextDelta {
   string turn_id = 2;
   string text = 3;
   bool reset = 4;
-}
-message StopRequest {
-  reserved 1;
-  reserved "mutation";
-  string id = 2;
 }
 message TurnState {
   string companion_id = 1;
@@ -260,16 +209,14 @@ message History {
   uint64 next_before = 2;
 }
 enum ProviderKind {
-  reserved 1, 5, 6;
-  reserved "PROVIDER_KIND_OPENAI_COMPATIBLE", "PROVIDER_KIND_NATIVE", "PROVIDER_KIND_VOICEVOX";
   PROVIDER_KIND_UNSPECIFIED = 0;
-  PROVIDER_KIND_MCP_HTTP = 2;
-  PROVIDER_KIND_MCP_STDIO = 3;
+  PROVIDER_KIND_MCP_HTTP = 1;
+  PROVIDER_KIND_MCP_STDIO = 2;
   // A model provider: a built-in `adapter`, or `plugin_id`/`provider` of a host plugin.
-  PROVIDER_KIND_MODEL = 4;
-  PROVIDER_KIND_SEARCH = 7;
+  PROVIDER_KIND_MODEL = 3;
+  PROVIDER_KIND_SEARCH = 4;
   // An ACP agent the work role runs as its harness.
-  PROVIDER_KIND_AGENT = 8;
+  PROVIDER_KIND_AGENT = 5;
 }
 message Connection {
   string id = 1;
@@ -292,7 +239,6 @@ message Connection {
   string secret_env_var = 18;
   map<string, string> headers = 19;
   string auth_header = 20;
-  reserved 21;
 }
 message McpToolScope {
   bool all = 1;
@@ -325,16 +271,14 @@ message ModelSelection {
     // fallback, so a companion without one does not use this role.
     ROLE_QUICK_REPLY = 9;
   }
-  reserved 4;
-  reserved "context_bytes";
   Role role = 1;
   string connection_id = 2;
   string model = 3;
-  uint32 dimensions = 5;
-  optional bool image_input = 6;
+  uint32 dimensions = 4;
+  optional bool image_input = 5;
   // Unset leaves the model's own default; a level the model does not offer is
   // refused when the selection is saved.
-  ReasoningEffort reasoning_effort = 7;
+  ReasoningEffort reasoning_effort = 6;
 }
 message Settings {
   repeated Connection connections = 1;
@@ -343,16 +287,9 @@ message Settings {
   repeated Plugin plugins = 4;
   repeated ProbeResult last_checks = 6;
 }
-message ConnectionChange {
-  reserved 1;
-  reserved "mutation";
-  Connection connection = 2;
-}
 message CredentialChange {
-  reserved 1;
-  reserved "mutation";
-  string connection_id = 2;
-  optional string secret = 3;
+  string connection_id = 1;
+  optional string secret = 2;
 }
 message ModelListRequest {
   string id = 1;
@@ -415,10 +352,9 @@ message ProbeRequest {
   string voice = 3;
 }
 message Policy {
-  reserved 3, 4, 5;
   int64 revision = 1;
   string text = 2;
-  ApprovalMode mode = 6;
+  ApprovalMode mode = 3;
 }
 // An unset mode is the standard one.
 enum ApprovalMode {
@@ -427,30 +363,18 @@ enum ApprovalMode {
   APPROVAL_MODE_FULL = 2;
   APPROVAL_MODE_STANDARD = 3;
 }
-message PolicyChange {
-  reserved 1;
-  reserved "mutation";
-  Policy policy = 2;
-}
 message Rule {
-  reserved 1, 3, 4;
-  string operation = 2;
-  string pattern = 5;
-  RuleEffect effect = 6;
-  string id = 7;
-  int64 revision = 8;
+  string operation = 1;
+  string pattern = 2;
+  RuleEffect effect = 3;
+  string id = 4;
+  int64 revision = 5;
 }
 enum RuleEffect {
-  reserved 4;
   RULE_EFFECT_UNSPECIFIED = 0;
   RULE_EFFECT_ALLOW = 1;
   RULE_EFFECT_DENY = 2;
   RULE_EFFECT_ASK = 3;
-}
-message RuleChange {
-  reserved 1;
-  reserved "mutation";
-  Rule rule = 2;
 }
 message AuditQuery {
   uint64 before = 1;
@@ -467,25 +391,23 @@ message Audit {
   repeated AuditEntry items = 1;
 }
 message Approval {
-  reserved 6, 8, 9, 11;
   string id = 1;
   string companion_id = 2;
   string run_id = 3;
   string operation = 4;
   string receiver = 5;
-  string arguments_json = 7;
-  string device_id = 10;
+  string arguments_json = 6;
+  string device_id = 7;
 }
 message ApprovalAnswer {
-  reserved 1, 3;
-  string id = 2;
+  string id = 1;
   enum Choice {
     CHOICE_UNSPECIFIED = 0;
     CHOICE_ALLOW = 1;
     CHOICE_ALWAYS_ALLOW = 2;
     CHOICE_DENY = 3;
   }
-  Choice choice = 4;
+  Choice choice = 2;
 }
 // A host plugin in the host's plugins folder. `path`, when set on a change,
 // names a folder on the host to copy in.
@@ -495,16 +417,10 @@ message Plugin {
   string path = 3;
   bool enabled = 4;
   string label = 5;
-  reserved 6, 8, 12;
   // What the plugin adds: provider, mcp, agent, hook.
-  repeated string capabilities = 7;
-  string version = 11;
-  string description = 13;
-}
-message PluginChange {
-  reserved 1;
-  reserved "mutation";
-  Plugin plugin = 2;
+  repeated string capabilities = 6;
+  string version = 7;
+  string description = 8;
 }
 
 message WorkSession {
@@ -512,7 +428,6 @@ message WorkSession {
   string companion_id = 2;
   repeated Run runs = 3;
   string device_id = 4;
-  bool closed = 5;
 }
 message Run {
   string id = 1;
@@ -522,30 +437,26 @@ message Run {
   int64 started_at = 5;
 }
 message WorkInput {
-  reserved 1;
-  reserved "mutation";
-  string companion_id = 2;
-  string session_id = 3;
-  string instruction = 4;
-  string device_id = 5;
+  string companion_id = 1;
+  string session_id = 2;
+  string instruction = 3;
+  string device_id = 4;
 }
 message WorkList {
   repeated WorkSession items = 1;
 }
 
 message AudioInput {
-  reserved 7;
-  reserved "request_key";
   string device_id = 1;
   uint64 generation = 2;
   bytes pcm = 3;
   uint32 sample_rate = 4;
   bool commit = 5;
   bool interrupt = 6;
-  bool diagnostic = 8;
-  bool speculative = 9;
-  bool batch_only = 10;
-  uint32 turn_detect_ms = 11;
+  bool diagnostic = 7;
+  bool speculative = 8;
+  bool batch_only = 9;
+  uint32 turn_detect_ms = 10;
 }
 message Transcription {
   string text = 1;
@@ -567,15 +478,11 @@ message AudioOutput {
   bool end = 7;
 }
 message SpeakRequest {
-  reserved 1;
-  reserved "mutation";
-  string companion_id = 2;
-  string text = 3;
+  string companion_id = 1;
+  string text = 2;
 }
 
 message Capability {
-  reserved 5, 7;
-  reserved "tool_name", "output_schema_json";
   string name = 1;
   string schema_json = 2;
   string description = 3;
@@ -585,7 +492,7 @@ message Capability {
     APPROVAL_STANDARD = 1;
     APPROVAL_ALWAYS_CONFIRM = 2;
   }
-  Approval approval = 6;
+  Approval approval = 5;
 }
 message Device {
   string id = 1;
@@ -597,22 +504,13 @@ message Device {
   repeated string granted_names = 7;
 }
 message DeviceCapabilityChange {
-  reserved 1;
-  reserved "mutation";
-  string device_id = 2;
-  repeated string names = 3;
-}
-message DeviceChange {
-  reserved 1;
-  reserved "mutation";
-  Device device = 2;
+  string device_id = 1;
+  repeated string names = 2;
 }
 message ActivationRequest {
-  reserved 1;
-  reserved "mutation";
-  string device_id = 2;
-  string companion_id = 3;
-  bool only_if_unassigned = 4;
+  string device_id = 1;
+  string companion_id = 2;
+  bool only_if_unassigned = 3;
 }
 message Activation {
   string device_id = 1;
@@ -784,51 +682,46 @@ message LocalSetupRequest {
 }
 
 service HostService {
-  rpc GetSnapshot(Empty) returns (Snapshot);
-  rpc Subscribe(SubscribeRequest) returns (stream Event);
-  rpc PutCharacter(CharacterChange) returns (Character);
-  rpc DeleteCharacter(DeleteRequest) returns (Empty);
-  rpc PutCompanion(CompanionChange) returns (Companion);
-  rpc DeleteCompanion(DeleteRequest) returns (Empty);
-  rpc Preview(PreviewRequest) returns (Text);
+  rpc Subscribe(Empty) returns (stream Event);
+  rpc PutCharacter(Character) returns (Character);
+  rpc DeleteCharacter(Id) returns (Empty);
+  rpc PutCompanion(Companion) returns (Companion);
+  rpc DeleteCompanion(Id) returns (Empty);
   rpc ExportCharacter(ExportRequest) returns (CharacterPackage);
   rpc ImportCharacter(ImportRequest) returns (Character);
-  rpc GetMind(Id) returns (Mind);
-  rpc PutMind(MindChange) returns (Mind);
-  rpc SearchMemories(MemoryQuery) returns (Memories);
-  rpc ChangeMemory(MemoryChange) returns (MemoryChangeResult);
 }
 
 service ChatService {
   rpc Send(SendRequest) returns (Receipt);
-  rpc Stop(StopRequest) returns (Empty);
   rpc GetHistory(HistoryRequest) returns (History);
+  rpc Answer(ApprovalAnswer) returns (Empty);
+}
+
+// Developer tools: the host's inner state, not a product feature.
+service DebugService {
+  rpc ListWork(Empty) returns (WorkList);
+  rpc GetMind(Id) returns (Mind);
+  rpc PutMind(MindChange) returns (Mind);
+  rpc SearchMemories(MemoryQuery) returns (Memories);
+  rpc ChangeMemory(MemoryChange) returns (MemoryChangeResult);
+  rpc AuditHistory(AuditQuery) returns (Audit);
 }
 
 service SettingsService {
   rpc Get(Empty) returns (Settings);
   rpc ResetHistory(Empty) returns (Empty);
-  rpc PutConnection(ConnectionChange) returns (Connection);
-  rpc DeleteConnection(DeleteRequest) returns (Empty);
+  rpc PutConnection(Connection) returns (Connection);
+  rpc DeleteConnection(Id) returns (Empty);
   rpc SetCredential(CredentialChange) returns (Empty);
   rpc ListProviders(Empty) returns (ProviderList);
   rpc Models(ModelListRequest) returns (ModelList);
   rpc McpTools(Id) returns (ModelList);
   rpc Probe(ProbeRequest) returns (ProbeResult);
-  rpc PutPolicy(PolicyChange) returns (Policy);
-  rpc PutRule(RuleChange) returns (Rule);
-  rpc DeleteRule(DeleteRequest) returns (Empty);
-  rpc AuditHistory(AuditQuery) returns (Audit);
-  rpc Answer(ApprovalAnswer) returns (Empty);
-  rpc PutPlugin(PluginChange) returns (Plugin);
-  rpc DeletePlugin(DeleteRequest) returns (Empty);
-}
-
-service WorkService {
-  rpc List(Empty) returns (WorkList);
-  rpc Send(WorkInput) returns (Receipt);
-  rpc Stop(StopRequest) returns (Empty);
-  rpc Close(StopRequest) returns (Empty);
+  rpc PutPolicy(Policy) returns (Policy);
+  rpc PutRule(Rule) returns (Rule);
+  rpc DeleteRule(Id) returns (Empty);
+  rpc PutPlugin(Plugin) returns (Plugin);
+  rpc DeletePlugin(Id) returns (Empty);
 }
 
 service VoiceService {
@@ -838,7 +731,7 @@ service VoiceService {
 }
 
 service ClientService {
-  rpc RegisterDevice(DeviceChange) returns (Device);
+  rpc RegisterDevice(Device) returns (Device);
   rpc SetCapabilities(DeviceCapabilityChange) returns (Device);
   rpc Activate(ActivationRequest) returns (Activation);
   rpc ReportPerception(Perception) returns (Empty);

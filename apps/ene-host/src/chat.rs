@@ -82,6 +82,8 @@ impl Actor {
         )
         .await?;
         crate::approval::answer_in_conversation(self, &companion.id, &request.text).await?;
+        // A typed message interrupts the voice at once, with no backchannel check.
+        crate::voice::stop_speech(self, &companion.id);
         dialogue::start_dialogue(
             self,
             companion,
@@ -237,12 +239,6 @@ impl Actor {
             },
         )
         .await
-    }
-
-    pub(crate) async fn stop_chat(&mut self, request: w::StopRequest) -> Result<w::Empty> {
-        self.cancel_turn(&request.id).await;
-        crate::voice::stop_speech(self, &request.id);
-        Ok(w::Empty::default())
     }
 
     pub(crate) async fn cancel_turn(&mut self, companion: &str) {

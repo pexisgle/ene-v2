@@ -176,16 +176,7 @@ fn toggle_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
         true,
         &Theme::strawberry_milk(),
         widgets::deferred(cx, move |window, _, cx| {
-            window.apply_settings(
-                Action::PutConnection(
-                    w::ConnectionChange {
-                        connection: Some(toggled.clone()).into(),
-                        ..Default::default()
-                    },
-                    None,
-                ),
-                cx,
-            );
+            window.apply_settings(Action::PutConnection(toggled.clone(), None), cx);
         }),
     )
 }
@@ -340,7 +331,7 @@ fn delete_cell(connection: &w::Connection, cx: &Context<Window>) -> action_menu:
         move |window, gpui, cx| {
             window.confirm_action(
                 Confirmation::delete("接続先を削除しますか？", name.clone()).detail(consequence),
-                Action::DeleteConnection(w::DeleteRequest {
+                Action::DeleteConnection(w::Id {
                     id: id.clone(),
                     ..Default::default()
                 }),

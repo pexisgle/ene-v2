@@ -8,20 +8,14 @@ async fn register_echo_tool(
 ) -> Result<tokio::sync::broadcast::Receiver<w::Event>> {
     seed_models(actor, endpoint, &[Role::Work, Role::Dialogue], None).await?;
     actor
-        .put_connection(w::ConnectionChange {
-            connection: Some(w::Connection {
-                name: "echo".into(),
-                enabled: true,
-                kind: w::ProviderKind::McpStdio.into(),
-                command: if cfg!(windows) { "python" } else { "python3" }.into(),
-                args: vec![
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py").into(),
-                ],
-                mcp_tools: Some(w::McpToolScope {
-                    names: vec!["echo".into()],
-                    ..Default::default()
-                })
-                .into(),
+        .put_connection(w::Connection {
+            name: "echo".into(),
+            enabled: true,
+            kind: w::ProviderKind::McpStdio.into(),
+            command: if cfg!(windows) { "python" } else { "python3" }.into(),
+            args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py").into()],
+            mcp_tools: Some(w::McpToolScope {
+                names: vec!["echo".into()],
                 ..Default::default()
             })
             .into(),
@@ -29,13 +23,9 @@ async fn register_echo_tool(
         })
         .await?;
     actor
-        .put_rule(w::RuleChange {
-            rule: Some(w::Rule {
-                operation: "echo".into(),
-                effect: w::RuleEffect::Ask.into(),
-                ..Default::default()
-            })
-            .into(),
+        .put_rule(w::Rule {
+            operation: "echo".into(),
+            effect: w::RuleEffect::Ask.into(),
             ..Default::default()
         })
         .await?;
@@ -75,11 +65,14 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
         .await?;
     let receipt = host
         .call(|actor| {
-            Box::pin(actor.send_work(w::WorkInput {
-                companion_id: "ene".into(),
-                instruction: "Echo hello.".into(),
-                ..Default::default()
-            }))
+            Box::pin(actor.submit_work(
+                w::WorkInput {
+                    companion_id: "ene".into(),
+                    instruction: "Echo hello.".into(),
+                    ..Default::default()
+                },
+                None,
+            ))
         })
         .await?;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {

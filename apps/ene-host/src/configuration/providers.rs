@@ -67,10 +67,7 @@ async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
     let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
     host.call(|actor| {
         Box::pin(async move {
-            let change = |connection: Connection| ene_rpc::ConnectionChange {
-                connection: Some(connection).into(),
-                ..Default::default()
-            };
+            let change = |connection: Connection| connection;
             let destination = "SELECT destination FROM credentials WHERE connection_id='mcp'";
             let saved = actor
                 .put_connection(change(Connection {

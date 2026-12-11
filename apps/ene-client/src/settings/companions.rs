@@ -23,7 +23,7 @@ pub(super) fn render(
     );
     let create_panel = settings
         .creating(Form::Character)
-        .then(|| character_form::render(settings, snapshot, cx));
+        .then(|| character_form::render(settings, cx));
     let import_open = settings.creating(Form::Package);
     let companions = snapshot
         .companions
@@ -454,7 +454,7 @@ fn delete_button(companion: &w::Companion, cx: &Context<Window>) -> action_menu:
         move |window, gpui, cx| {
             window.confirm_action(
                 Confirmation::delete("コンパニオンを削除しますか？", name.clone()),
-                Action::DeleteCompanion(w::DeleteRequest {
+                Action::DeleteCompanion(w::Id {
                     id: id.clone(),
                     ..Default::default()
                 }),

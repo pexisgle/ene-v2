@@ -68,7 +68,6 @@ pub(crate) struct Window {
     watch_available: bool,
     actions: mpsc::Sender<Action>,
     snapshot: w::Snapshot,
-    cursor: Option<w::Cursor>,
     companion: String,
     conversations: conversations::Conversations,
     connected: bool,
@@ -204,7 +203,6 @@ impl Window {
             access,
             watch_available: false,
             snapshot: w::Snapshot::default(),
-            cursor: None,
             companion: String::new(),
             conversations: conversations::Conversations::default(),
             connected: false,
@@ -429,6 +427,11 @@ impl Window {
 
     pub(crate) fn start_voice_setup(&mut self, style: String, cx: &mut Context<Self>) {
         if let Some(companion) = layout::onboarding_companion(self)
+            && let Some(character) = self
+                .snapshot
+                .characters
+                .iter()
+                .find(|item| item.id == companion.character_id)
             && let Some(preset) = self
                 .settings
                 .presets
@@ -437,35 +440,14 @@ impl Window {
         {
             self.start_setup(
                 Action::SetupVoice {
-                    companion: companion.id.clone(),
+                    companion: Box::new(companion.clone()),
+                    character: Box::new(character.clone()),
                     style,
                     preset: preset.clone(),
                 },
                 cx,
             );
         }
-    }
-
-    pub(crate) fn preview_character(
-        &mut self,
-        row: Option<String>,
-        profile: w::Profile,
-        model: w::ModelSelection,
-        cx: &mut Context<Self>,
-    ) {
-        let id = uuid::Uuid::new_v4();
-        let request = w::PreviewRequest {
-            profile: Some(profile).into(),
-            model: Some(model).into(),
-            input: "初対面です。簡単に自己紹介をお願いします。".into(),
-            ..Default::default()
-        };
-        if self.submit(Action::Preview(id, request)) {
-            self.settings.preview_pending = Some(id);
-            self.settings.preview_row = row;
-            self.settings.preview_reply.clear();
-        }
-        cx.notify();
     }
 
     pub(crate) fn set_device_access(
@@ -489,11 +471,11 @@ impl Window {
 
     pub(crate) fn save_connection_draft(
         &mut self,
-        query: w::ConnectionChange,
+        query: w::Connection,
         secret: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let key = query.connection.id.clone();
+        let key = query.id.clone();
         if self.connected
             && self.settings.pending_connection_write.is_none()
             && self.submit(Action::PutConnection(query, secret))
@@ -892,10 +874,9 @@ fn activity_of(status: layout::PodStatus) -> crate::overlay::core::behavior::Act
         layout::PodState::Approval => Activity::Approval,
         layout::PodState::Listening => Activity::Listening,
         layout::PodState::Sending | layout::PodState::Streaming => Activity::Thinking,
-        layout::PodState::Onboarding
-        | layout::PodState::Working
-        | layout::PodState::Speaking
-        | layout::PodState::Idle => Activity::Idle,
+        layout::PodState::Onboarding | layout::PodState::Speaking | layout::PodState::Idle => {
+            Activity::Idle
+        }
     }
 }
 

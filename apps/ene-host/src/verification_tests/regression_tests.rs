@@ -86,19 +86,14 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
         Box::pin(async move {
             let mut other = actor.companion("ene").await?;
             other.id = "other".into();
-            actor
-                .put_companion(w::CompanionChange {
-                    companion: Some(other).into(),
-                    ..Default::default()
-                })
-                .await?;
+            actor.put_companion(other).await?;
             for device in ["one", "two"] {
                 crate::device::register_device(
                     actor,
-                    device_change(w::Device {
+                    w::Device {
                         id: device.into(),
                         ..Default::default()
-                    }),
+                    },
                 )
                 .await?;
             }
@@ -168,12 +163,7 @@ async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -
                 model: "work-model".into(),
                 ..Default::default()
             });
-            let companion = actor
-                .put_companion(w::CompanionChange {
-                    companion: Some(companion).into(),
-                    ..Default::default()
-                })
-                .await?;
+            let companion = actor.put_companion(companion).await?;
             let (policy_sel, _) = actor
                 .selection(&companion, w::model_selection::Role::Policy)
                 .await?;
@@ -292,35 +282,10 @@ async fn overdue_cron_schedule_advances_from_now_without_catchup_storm() -> Resu
 }
 
 #[tokio::test]
-async fn subscribe_with_recent_cursor_replays_delta_events() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let (initial, _) = actor.subscribe_since(None).await?;
-            assert_eq!(initial.len(), 1);
-            assert!(matches!(initial[0].payload, Some(Payload::Snapshot(_))));
-            let cursor = initial[0].cursor.as_option().cloned();
-            actor.emit(Payload::Notice(Box::new(w::Notice {
-                companion_id: "ene".into(),
-                text: "delta-1".into(),
-                ..Default::default()
-            })));
-            let (replayed, _) = actor.subscribe_since(cursor).await?;
-            assert_eq!(replayed.len(), 1);
-            assert!(matches!(replayed[0].payload, Some(Payload::Notice(_))));
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> Result<()> {
     let (_root, host, running) = boot().await?;
     host.call(|actor| Box::pin(async {
-        let (_, mut first) = actor.subscribe_since(None).await?;
+        let (_, mut first) = actor.subscribe().await?;
         actor.conversations.turns.insert("ene".into(), crate::actor::Turn {
             id: "reply".into(), cancel: actor.host.shutdown.child_token(), partial_text: String::new(),
         });
@@ -334,15 +299,13 @@ async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> R
         actor.emit_delta(delta("old", "ignored stale reply", false));
         actor.emit_delta(delta("reply", "while offline", false));
 
-        let (initial, mut reconnected) = actor.subscribe_since(None).await?;
-        let [event] = initial.as_slice() else { anyhow::bail!("expected an initial snapshot") };
+        let (event, mut reconnected) = actor.subscribe().await?;
         let Some(Payload::Snapshot(snapshot)) = &event.payload else { anyhow::bail!("expected an initial snapshot") };
         assert_eq!(snapshot.active_turns, [w::ActiveTurn {
             companion_id: "ene".into(), turn_id: "reply".into(), partial_text: "while offline".into(), ..Default::default()
         }]);
         actor.emit_delta(delta("reply", " after reconnect", false));
         let update = reconnected.try_recv()?;
-        assert_eq!(update.cursor.sequence, event.cursor.sequence + 1);
         assert!(matches!(update.payload, Some(Payload::Delta(delta)) if delta.turn_id == "reply" && delta.text == " after reconnect"));
         actor.cancel_turn("ene").await;
         assert_eq!(actor.snapshot().await?.active_turns, []);
@@ -365,33 +328,25 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
         .call(move |actor| {
             Box::pin(async move {
                 let search = actor
-                    .put_connection(w::ConnectionChange {
-                        connection: Some(w::Connection {
-                            id: "searx".into(),
-                            name: "SearXNG".into(),
-                            kind: w::ProviderKind::Search.into(),
-                            adapter: "searxng".into(),
-                            endpoint: base_clone,
-                            enabled: true,
-                            ..Default::default()
-                        })
-                        .into(),
+                    .put_connection(w::Connection {
+                        id: "searx".into(),
+                        name: "SearXNG".into(),
+                        kind: w::ProviderKind::Search.into(),
+                        adapter: "searxng".into(),
+                        endpoint: base_clone,
+                        enabled: true,
                         ..Default::default()
                     })
                     .await?;
                 crate::web_search::probe(&actor.models, &search, &cancel).await?;
 
                 let stdio_no_var = actor
-                    .put_connection(w::ConnectionChange {
-                        connection: Some(w::Connection {
-                            id: "stdio-no-var".into(),
-                            name: "Stdio No Var".into(),
-                            kind: w::ProviderKind::McpStdio.into(),
-                            command: "echo".into(),
-                            enabled: true,
-                            ..Default::default()
-                        })
-                        .into(),
+                    .put_connection(w::Connection {
+                        id: "stdio-no-var".into(),
+                        name: "Stdio No Var".into(),
+                        kind: w::ProviderKind::McpStdio.into(),
+                        command: "echo".into(),
+                        enabled: true,
                         ..Default::default()
                     })
                     .await?;

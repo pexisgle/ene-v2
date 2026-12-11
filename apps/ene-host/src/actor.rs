@@ -11,7 +11,7 @@ use ene_rpc::{self as w, event::Payload, model_selection::Role};
 use futures_util::future::BoxFuture;
 use sqlx::SqlitePool;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -153,9 +153,7 @@ pub(crate) struct Actor {
     pub work: HashMap<String, crate::work::Work>,
     /// The approval cards a client may answer and the revision they belong to.
     pub approvals: Approvals,
-    pub cursor: w::Cursor,
     pub events: broadcast::Sender<w::Event>,
-    pub replay: VecDeque<w::Event>,
     pub activations: BTreeMap<CompanionId, w::Activation>,
     pub audio: broadcast::Sender<crate::voice::AudioPacket>,
     /// The floor and the active devices, published for the audio hot paths.
@@ -208,12 +206,7 @@ impl Actor {
             character_reactions: HashMap::new(),
             work: HashMap::new(),
             approvals: Approvals::default(),
-            cursor: w::Cursor {
-                epoch: id(),
-                ..Default::default()
-            },
             events: broadcast::channel(256).0,
-            replay: VecDeque::with_capacity(256),
             activations: BTreeMap::new(),
             audio,
             audio_route: route,
@@ -460,57 +453,29 @@ impl Actor {
     }
 
     pub(crate) fn emit(&mut self, payload: Payload) {
-        self.cursor.sequence += 1;
-        let event = w::Event {
-            cursor: Some(self.cursor.clone()).into(),
+        let _no_receivers = self.events.send(w::Event {
             payload: Some(payload),
             ..Default::default()
-        };
-        if self.replay.len() >= 256 {
-            self.replay.pop_front();
-        }
-        self.replay.push_back(event.clone());
-        let _no_receivers = self.events.send(event);
+        });
     }
 
-    pub(crate) async fn subscribe_since(
-        &self,
-        after: Option<w::Cursor>,
-    ) -> Result<(Vec<w::Event>, broadcast::Receiver<w::Event>)> {
+    /// Subscribes to the events that follow a snapshot taken in the same step,
+    /// so no change between the two is lost.
+    pub(crate) async fn subscribe(&self) -> Result<(w::Event, broadcast::Receiver<w::Event>)> {
         let receiver = self.events.subscribe();
-        if let Some(after) = after
-            && !after.epoch.is_empty()
-            && after.epoch == self.cursor.epoch
-            && after.sequence <= self.cursor.sequence
-        {
-            if after.sequence == self.cursor.sequence {
-                return Ok((Vec::new(), receiver));
-            }
-            if let Some(oldest) = self.replay.front()
-                && oldest.cursor.sequence <= after.sequence.saturating_add(1)
-            {
-                let events = self
-                    .replay
-                    .iter()
-                    .filter(|event| event.cursor.sequence > after.sequence)
-                    .cloned()
-                    .collect();
-                return Ok((events, receiver));
-            }
-        }
-        let snapshot = self.snapshot().await?;
-        let event = w::Event {
-            cursor: snapshot.cursor.clone(),
-            payload: Some(Payload::Snapshot(Box::new(snapshot))),
-            ..Default::default()
-        };
-        Ok((vec![event], receiver))
+        let snapshot = Payload::Snapshot(Box::new(self.snapshot().await?));
+        Ok((
+            w::Event {
+                payload: Some(snapshot),
+                ..Default::default()
+            },
+            receiver,
+        ))
     }
 
     pub(crate) async fn snapshot(&self) -> Result<w::Snapshot> {
         let mut db = self.db.acquire().await?;
         Ok(w::Snapshot {
-            cursor: Some(self.cursor.clone()).into(),
             characters: store::list(&mut db, "character").await?,
             companions: store::list(&mut db, "companion").await?,
             approvals: self
@@ -528,7 +493,6 @@ impl Actor {
                 .collect(),
             devices: self.devices.values().cloned().collect(),
             activations: self.activations.values().cloned().collect(),
-            work: crate::work::active_work(self.work.values()),
             host_version: env!("CARGO_PKG_VERSION").into(),
             active_turns: self.active_turns(),
             ..Default::default()
@@ -536,10 +500,7 @@ impl Actor {
     }
 
     pub(crate) async fn announce_snapshot(&mut self) -> Result<()> {
-        let mut snapshot = self.snapshot().await?;
-        if let Some(cursor) = snapshot.cursor.as_option_mut() {
-            cursor.sequence += 1;
-        }
+        let snapshot = self.snapshot().await?;
         self.emit(Payload::Snapshot(Box::new(snapshot)));
         Ok(())
     }

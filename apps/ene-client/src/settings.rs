@@ -148,8 +148,6 @@ pub(crate) struct Settings {
     pub(crate) presets: Vec<w::ProviderPreset>,
     pub(crate) models: BTreeMap<(String, i32), ListedModels>,
     pub(crate) mcp_tools: Vec<String>,
-    pub(crate) preview_reply: String,
-    pub(crate) preview_row: Option<String>,
     /// The saved remote HTTPS endpoint, when one is configured.
     pub(crate) remote_current: Option<String>,
     pub(crate) voice: voice::VoiceTest,
@@ -168,7 +166,6 @@ pub(crate) struct Settings {
     /// The inputs are entities of their own, so without these the open body
     /// would keep whatever it derived from their values when the form opened.
     _field_watchers: Vec<Subscription>,
-    pub(super) preview_pending: Option<uuid::Uuid>,
     pub(super) connection: w::Connection,
     pub(super) character: w::Character,
     pub(super) companion: w::Companion,
@@ -226,8 +223,6 @@ impl Settings {
             presets: Vec::new(),
             models: BTreeMap::new(),
             mcp_tools: Vec::new(),
-            preview_reply: String::new(),
-            preview_row: None,
             remote_current: None,
             voice: voice::VoiceTest::new(window, cx),
             panels: Panels::default(),
@@ -240,7 +235,6 @@ impl Settings {
             form_error: None,
             fields: Vec::new(),
             _field_watchers: Vec::new(),
-            preview_pending: None,
             connection: w::Connection::default(),
             character: w::Character::default(),
             companion: w::Companion::default(),
@@ -396,9 +390,6 @@ impl Settings {
 
     pub(crate) fn clear_editor_results(&mut self) {
         self.mcp_tools.clear();
-        self.preview_reply.clear();
-        self.preview_row = None;
-        self.preview_pending = None;
     }
 
     /// The kind of editor the studio is showing, if any.

@@ -292,12 +292,7 @@ mod tests {
                         ..Default::default()
                     })
                     .into();
-                    actor
-                        .put_character(w::CharacterChange {
-                            character: Some(character).into(),
-                            ..Default::default()
-                        })
-                        .await
+                    actor.put_character(character).await
                 })
             })
             .await?;

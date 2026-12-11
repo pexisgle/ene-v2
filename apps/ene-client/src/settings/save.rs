@@ -101,10 +101,7 @@ pub(super) fn save_form(
             } else {
                 let mut plugin = installed.cloned().unwrap_or_default();
                 plugin.path = drafts.text(0);
-                Ok(Action::PutPlugin(w::PluginChange {
-                    plugin: Some(plugin).into(),
-                    ..Default::default()
-                }))
+                Ok(Action::PutPlugin(plugin))
             }
         }
         Form::ClientPlugin => {
@@ -166,13 +163,7 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
         })
         .into();
     let secret = Some(drafts.unmask(API_KEY)).filter(|key| !key.is_empty());
-    Ok(Action::PutConnection(
-        w::ConnectionChange {
-            connection: Some(connection).into(),
-            ..Default::default()
-        },
-        secret,
-    ))
+    Ok(Action::PutConnection(connection, secret))
 }
 
 fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
@@ -215,10 +206,7 @@ fn character_action(drafts: &Drafts<'_>) -> Action {
         ..Default::default()
     })
     .into();
-    Action::PutCharacter(w::CharacterChange {
-        character: Some(character).into(),
-        ..Default::default()
-    })
+    Action::PutCharacter(character)
 }
 
 fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {
@@ -292,10 +280,7 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
             previous,
         ));
     }
-    Ok(Action::PutCompanion(w::CompanionChange {
-        companion: Some(companion).into(),
-        ..Default::default()
-    }))
+    Ok(Action::PutCompanion(companion))
 }
 
 /// The vector width an embedding assignment pins, `0` for every other role.
@@ -319,21 +304,14 @@ fn policy_action(drafts: &Drafts<'_>) -> Action {
     let settings = drafts.settings;
     let mut policy = (*settings.data.policy).clone();
     policy.text = drafts.text(0);
-    Action::Policy(w::PolicyChange {
-        policy: Some(policy).into(),
-        ..Default::default()
-    })
+    Action::Policy(policy)
 }
 
 fn rule_action(drafts: &Drafts<'_>) -> Action {
-    Action::PutRule(w::RuleChange {
-        rule: Some(w::Rule {
-            operation: drafts.text(0),
-            pattern: drafts.text(1),
-            effect: drafts.settings.rule_effect.into(),
-            ..Default::default()
-        })
-        .into(),
+    Action::PutRule(w::Rule {
+        operation: drafts.text(0),
+        pattern: drafts.text(1),
+        effect: drafts.settings.rule_effect.into(),
         ..Default::default()
     })
 }
@@ -363,10 +341,7 @@ fn package_action(drafts: &Drafts<'_>) -> Option<Action> {
 pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Action {
     let mut next = companion.clone();
     next.resident = resident;
-    Action::PutCompanion(w::CompanionChange {
-        companion: Some(next).into(),
-        ..Default::default()
-    })
+    Action::PutCompanion(next)
 }
 
 #[cfg(test)]

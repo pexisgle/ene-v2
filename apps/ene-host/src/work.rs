@@ -5,8 +5,7 @@ mod status;
 mod tools;
 
 use runner::run_work;
-pub(crate) use status::active_work;
-use status::{halt_session, session_status};
+use status::halt_session;
 
 use crate::{
     actor::{Actor, Host, Turn, id, now},
@@ -18,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::{mind::Prompt, policy::Action};
-use ene_rpc::{self as w, event::Payload, model_selection::Role};
+use ene_rpc::{self as w, model_selection::Role};
 use rig_core::{
     completion::ToolDefinition,
     message::{ToolCall, ToolName},
@@ -94,20 +93,15 @@ impl Actor {
             if changed {
                 store::put(&mut db, "work", &id, &session).await?;
             }
-            if !session.closed
-                && session
-                    .runs
-                    .iter()
-                    .any(|run| run.outcome == w::Outcome::Unspecified)
+            if session
+                .runs
+                .iter()
+                .any(|run| run.outcome == w::Outcome::Unspecified)
             {
                 self.work.insert(id, Work::new(session));
             }
         }
         Ok(())
-    }
-
-    pub(crate) async fn send_work(&mut self, request: w::WorkInput) -> Result<w::Receipt> {
-        self.submit_work(request, None).await
     }
 
     pub(crate) async fn submit_work(
@@ -159,9 +153,6 @@ impl Actor {
             .get(companion.id.as_str())
             .map(|active| active.device_id.as_str());
         bind_device(&mut session, &request.device_id, active);
-        if session.closed {
-            return Err(conflict("work session is closed"));
-        }
         if session
             .runs
             .iter()
@@ -238,7 +229,6 @@ impl Actor {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let status = session_status(&session, Some(&operation.run));
         store::put(&mut *self.db.acquire().await?, "work", session_id, &session).await?;
         let work = self
             .work
@@ -252,7 +242,6 @@ impl Actor {
         });
         work.last_activity = Instant::now();
         work.warned = false;
-        self.emit(Payload::Work(Box::new(status)));
         let host = self.host.clone();
         let models = self.models.clone();
         let session_id = session_id.to_owned();
@@ -340,7 +329,6 @@ impl Actor {
         store::put(&mut db, "work", session_id, &session).await?;
         work.active = None;
         work.session = session;
-        let status = session_status(&work.session, Some(run_id));
         if !work
             .session
             .runs
@@ -353,56 +341,22 @@ impl Actor {
         self.approvals
             .pending
             .retain(|_, pending| pending.card.run_id != run_id);
-        self.emit(Payload::Work(Box::new(status)));
         self.conversations
             .report(companion, format!("[Work outcome] {report}"));
         Ok(())
     }
 
-    /// Stops a work session's runs, or closes the session when `close` is set.
-    pub(crate) async fn end_work(
-        &mut self,
-        request: w::StopRequest,
-        close: bool,
-    ) -> Result<w::Empty> {
-        if close {
-            self.close_session(&request.id).await?;
-        } else {
-            self.stop_session(&request.id, None).await?;
-        }
-        Ok(w::Empty::default())
-    }
-
     pub(crate) async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()> {
+        // Reporting success here would hide a wrong ID from the model.
         let Some(work) = self.work.get(session) else {
-            return Ok(());
+            return Err(missing(
+                "no running work has this session ID; check it with list",
+            ));
         };
         if scope.is_some_and(|scope| scope != work.session.companion_id) {
             return Err(denied("work belongs to another companion"));
         }
-        halt_session(self, session, false).await
-    }
-
-    async fn close_session(&mut self, session: &str) -> Result<()> {
-        if self.work.contains_key(session) {
-            return halt_session(self, session, true).await;
-        }
-        let mut db = self.db.acquire().await?;
-        let Some(mut session_value) =
-            store::get::<w::WorkSession>(&mut db, "work", session).await?
-        else {
-            return Ok(());
-        };
-        if session_value.closed {
-            return Ok(());
-        }
-        session_value.closed = true;
-        store::put(&mut db, "work", session, &session_value).await?;
-        drop(db);
-        let status = session_status(&session_value, None);
-        self.emit(Payload::Work(Box::new(status)));
-        self.announce_snapshot().await?;
-        Ok(())
+        halt_session(self, session).await
     }
 
     pub(crate) async fn tick_work(&mut self) {
@@ -511,11 +465,14 @@ mod tests {
             .call(|actor| {
                 Box::pin(async move {
                     actor
-                        .send_work(w::WorkInput {
-                            companion_id: "ene".into(),
-                            instruction: "summarize the notes".into(),
-                            ..Default::default()
-                        })
+                        .submit_work(
+                            w::WorkInput {
+                                companion_id: "ene".into(),
+                                instruction: "summarize the notes".into(),
+                                ..Default::default()
+                            },
+                            None,
+                        )
                         .await
                 })
             })
@@ -553,7 +510,7 @@ mod tests {
                     instruction: "check a fixture".into(),
                     ..Default::default()
                 };
-                let accepted = actor.send_work(request).await?;
+                let accepted = actor.submit_work(request, None).await?;
                 assert!(actor.work["retry"].active.is_none());
                 assert_eq!(
                     actor.work["retry"].session.runs[0].outcome,
@@ -647,11 +604,7 @@ mod tests {
                 )
                 .execute(&actor.db)
                 .await?;
-                let request = w::StopRequest {
-                    id: "session".into(),
-                    ..Default::default()
-                };
-                assert!(actor.end_work(request.clone(), false).await.is_err());
+                assert!(actor.stop_session("session", None).await.is_err());
                 assert!(cancel.is_cancelled());
                 assert!(actor.work["session"].active.is_none());
                 assert!(
@@ -665,8 +618,11 @@ mod tests {
                 sqlx::query("DROP TRIGGER fail_stop")
                     .execute(&actor.db)
                     .await?;
-                actor.end_work(request, false).await?;
+                actor.stop_session("session", None).await?;
                 assert!(!actor.work.contains_key("session"));
+                // A finished or unknown session is an error, so a wrong ID is visible.
+                assert!(actor.stop_session("session", None).await.is_err());
+                assert!(actor.stop_session("unknown", None).await.is_err());
                 let mut db = actor.db.acquire().await?;
                 let saved: w::WorkSession = store::get(&mut db, "work", "session")
                     .await?

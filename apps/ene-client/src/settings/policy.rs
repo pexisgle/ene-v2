@@ -70,10 +70,7 @@ fn mode_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyEleme
             ButtonStyle::new(if mode == current { Tone::Primary } else { Tone::Ghost }),
             theme,
             widgets::deferred(cx, move |window, gpui, cx| {
-                let action = Action::Policy(w::PolicyChange {
-                    policy: Some(changed.clone()).into(),
-                    ..Default::default()
-                });
+                let action = Action::Policy(changed.clone());
                 if mode == w::ApprovalMode::Full {
                     window.confirm_action(
                         Confirmation::new("全承認にしますか？", "全承認にする", Icon::Shield)
@@ -133,17 +130,13 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
             theme,
             widgets::deferred(cx, move |window, _, cx| {
                 let action = match &allowed {
-                    Some(id) => Action::DeleteRule(w::DeleteRequest {
+                    Some(id) => Action::DeleteRule(w::Id {
                         id: id.clone(),
                         ..Default::default()
                     }),
-                    None => Action::PutRule(w::RuleChange {
-                        rule: Some(w::Rule {
-                            operation: "work.*".into(),
-                            effect: w::RuleEffect::Allow.into(),
-                            ..Default::default()
-                        })
-                        .into(),
+                    None => Action::PutRule(w::Rule {
+                        operation: "work.*".into(),
+                        effect: w::RuleEffect::Allow.into(),
                         ..Default::default()
                     }),
                 };
@@ -243,7 +236,7 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                         window.confirm_action(
                             Confirmation::new("ルールを解除しますか？", "解除する", Icon::Shield)
                                 .subject(label.clone()),
-                            Action::DeleteRule(w::DeleteRequest {
+                            Action::DeleteRule(w::Id {
                                 id: id.clone(),
                                 ..Default::default()
                             }),
