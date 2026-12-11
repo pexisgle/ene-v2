@@ -340,8 +340,7 @@ impl Actor {
         }
         let mut tx = self.db.begin().await?;
         for seed in seeds {
-            let mut character = seed.character;
-            store::put_setting(&mut tx, &mut character).await?;
+            store::put(&mut tx, "character", &seed.character.id, &seed.character).await?;
             if let Some(mut companion) = seed.companion {
                 store::put_setting(&mut tx, &mut companion).await?;
             }

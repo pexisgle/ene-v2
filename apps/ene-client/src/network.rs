@@ -139,7 +139,6 @@ pub(crate) enum Action {
     SetupModel(w::Companion, w::ModelSelection),
     SetupVoice {
         companion: Box<w::Companion>,
-        character: Box<w::Character>,
         style: String,
         preset: w::ProviderPreset,
     },
@@ -160,7 +159,6 @@ pub(crate) enum Action {
     DeleteRule(w::Id),
     PutPlugin(w::Plugin),
     DeletePlugin(w::Id),
-    PutCharacter(w::Character),
     DeleteCharacter(w::Id),
     PutCompanion(w::Companion),
     DeleteCompanion(w::Id),

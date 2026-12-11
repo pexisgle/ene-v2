@@ -65,14 +65,6 @@ pub(super) async fn validate_delete(
     kind: &str,
     id: &str,
 ) -> Result<()> {
-    if kind == "character"
-        && store::list::<w::Companion>(db, "companion")
-            .await?
-            .iter()
-            .any(|value| value.character_id == id)
-    {
-        return Err(conflict("character is used by a companion"));
-    }
     if kind == "companion" && actor.conversations.turns.contains_key(id) {
         return Err(conflict("companion has an active turn"));
     }

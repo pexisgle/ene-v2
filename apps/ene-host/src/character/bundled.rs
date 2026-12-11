@@ -49,18 +49,22 @@ fn seed(folder: &str, bundled: BundledCharacter) -> Seed {
         companion,
         profile,
     } = bundled;
+    let (name, profile) = crate::character::profile(profile);
     let character = w::Character {
         id: id.clone(),
-        profile: Some(crate::character::profile(profile)).into(),
+        name,
+        profile: Some(profile).into(),
         // The host may serve a remote desktop, so the avatar is named relative
         // to the assets folder and each desktop resolves it in its own copy.
         avatar: format!("assets/characters/{folder}/{}", avatar.replace('\\', "/")),
         ..Default::default()
     };
+    // The companion starts as a copy and never follows the material again.
     let companion = companion.map(|companion| w::Companion {
         id,
-        character_id: character.id.clone(),
         name: companion.name,
+        profile: character.profile.clone(),
+        avatar: character.avatar.clone(),
         ..Default::default()
     });
     Seed {
@@ -114,10 +118,7 @@ mod tests {
             .find(|seed| seed.character.id == "ene")
             .expect("assets/characters/ene");
         assert_eq!(ene.character.avatar, "assets/characters/ene/ENE.vrm");
-        assert_eq!(
-            ene.character.profile.as_option().map(|p| p.name.as_str()),
-            Some("エネ")
-        );
+        assert_eq!(ene.character.name.as_str(), "エネ");
         let companion = ene.companion.as_ref().expect("default companion");
         assert_eq!(
             (companion.id.as_str(), companion.name.as_str()),

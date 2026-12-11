@@ -7,9 +7,9 @@
 mod action_menu;
 mod administration;
 mod chapters;
-mod character_form;
 mod character_template;
 mod characters;
+mod companion_form;
 mod companions;
 mod connection_row;
 mod connections;
@@ -68,7 +68,6 @@ const REMOTE_TOKEN: &str = "Owner Bearer トークン";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Form {
     Provider,
-    Character,
     Companion,
     Credential,
     Role,
@@ -167,7 +166,6 @@ pub(crate) struct Settings {
     /// would keep whatever it derived from their values when the form opened.
     _field_watchers: Vec<Subscription>,
     pub(super) connection: w::Connection,
-    pub(super) character: w::Character,
     pub(super) companion: w::Companion,
     pub(super) role: Role,
     /// The reasoning effort the open role editor saves with the assignment.
@@ -236,7 +234,6 @@ impl Settings {
             fields: Vec::new(),
             _field_watchers: Vec::new(),
             connection: w::Connection::default(),
-            character: w::Character::default(),
             companion: w::Companion::default(),
             role: Role::Dialogue,
             reasoning_effort: w::ReasoningEffort::Unspecified,
@@ -402,6 +399,11 @@ impl Settings {
         self.editor
             .as_ref()
             .is_some_and(|(open, row)| *open == form && row == target)
+    }
+
+    /// The saved row the open form edits, empty while creating one.
+    pub(super) fn target(&self) -> &str {
+        self.editor.as_ref().map_or("", |(_, row)| row.as_str())
     }
 
     /// True when the open form creates a new item of this kind.

@@ -1,7 +1,7 @@
 use crate::{
     actor::{Actor, id},
     configuration::validate_profile,
-    error::{invalid, missing},
+    error::invalid,
     store,
 };
 use anyhow::Result;
@@ -30,45 +30,24 @@ impl CharacterExport {
     }
 }
 
+/// Packs the chosen parts of a companion for distribution. Conversations,
+/// memories and keys are never part of it.
 pub(crate) async fn prepare_character_export(
     actor: &Actor,
     request: w::ExportRequest,
 ) -> Result<CharacterExport> {
-    if !request.companion_id.is_empty() {
-        if !request.id.is_empty() || !request.avatar || request.profile || request.voice {
-            return Err(invalid(
-                "companion export supports only the avatar override",
-            ));
-        }
-        let companion = actor.companion(&request.companion_id).await?;
-        let model = companion
-            .avatar_override
-            .as_option()
-            .and_then(|body| body.model.as_deref())
-            .filter(|model| !model.is_empty())
-            .ok_or_else(|| missing("companion avatar override not found"))?;
-        return Ok(CharacterExport {
-            package: w::CharacterPackage {
-                version: 1,
-                ..Default::default()
-            },
-            avatar: Some(PathBuf::from(model)),
-        });
-    }
-    let mut db = actor.db.acquire().await?;
-    let character = store::get::<w::Character>(&mut db, "character", &request.id)
-        .await?
-        .ok_or_else(|| missing("character not found"))?;
+    let companion = actor.companion(&request.companion_id).await?;
     let package = w::CharacterPackage {
         version: 1,
+        name: companion.name,
         profile: if request.profile {
-            character.profile
+            companion.profile
         } else {
             Default::default()
         },
-        voice: request.voice.then_some(character.voice),
+        voice: request.voice.then_some(companion.voice),
         voice_tuning: if request.voice {
-            character.voice_tuning
+            companion.voice_tuning
         } else {
             Default::default()
         },
@@ -76,15 +55,14 @@ pub(crate) async fn prepare_character_export(
     };
     Ok(CharacterExport {
         package,
-        avatar: (request.avatar && !character.avatar.is_empty())
-            .then(|| PathBuf::from(character.avatar)),
+        avatar: (request.avatar && !companion.avatar.is_empty())
+            .then(|| PathBuf::from(companion.avatar)),
     })
 }
 
 /// A validated character import whose avatar is already stored by content,
 /// so a large model is never hashed or written on the host actor.
 pub(crate) struct CharacterImport {
-    character_id: String,
     package: w::CharacterPackage,
     avatar: Option<PathBuf>,
 }
@@ -92,16 +70,19 @@ pub(crate) struct CharacterImport {
 impl CharacterImport {
     /// Checks the package and stores its avatar under `avatars`. This blocks
     /// on hashing and file IO, so it runs on a blocking thread.
-    pub(crate) fn prepare(avatars: &Path, mut request: w::ImportRequest) -> Result<Self> {
-        let mut package = request
-            .package
-            .take()
-            .ok_or_else(|| invalid("character package required"))?;
+    pub(crate) fn prepare(avatars: &Path, mut package: w::CharacterPackage) -> Result<Self> {
         if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
             return Err(invalid("unsupported character package"));
         }
-        if package.profile.is_set() {
-            validate_profile(&package.profile)?;
+        if package.name.trim().is_empty()
+            || (!package.profile.is_set() && package.avatar.is_empty() && package.voice.is_none())
+        {
+            return Err(invalid(
+                "a character needs a name and a mind, avatar or voice",
+            ));
+        }
+        if let Some(profile) = package.profile.as_option() {
+            validate_profile(profile)?;
         }
         let avatar = std::mem::take(&mut package.avatar);
         let avatar = if avatar.is_empty() {
@@ -109,11 +90,7 @@ impl CharacterImport {
         } else {
             Some(store_avatar(avatars, &avatar)?)
         };
-        Ok(Self {
-            character_id: request.character_id,
-            package,
-            avatar,
-        })
+        Ok(Self { package, avatar })
     }
 }
 
@@ -131,47 +108,26 @@ fn store_avatar(avatars: &Path, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Registers a package as a new material; an import never overwrites one.
 pub(crate) async fn import_character(
     actor: &mut Actor,
     import: CharacterImport,
 ) -> Result<w::Character> {
-    let CharacterImport {
-        character_id,
-        package,
-        avatar,
-    } = import;
-    let mut db = actor.db.acquire().await?;
-    let mut character = if character_id.is_empty() {
-        w::Character {
-            id: id(),
-            profile: Some(w::Profile {
-                name: "コンパニオン".into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        }
-    } else {
-        store::get(&mut db, "character", &character_id)
-            .await?
-            .ok_or_else(|| missing("character not found"))?
+    let CharacterImport { package, avatar } = import;
+    let character = w::Character {
+        id: id(),
+        name: package.name,
+        profile: package.profile,
+        avatar: avatar.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+        voice: package.voice.unwrap_or_default(),
+        voice_tuning: package.voice_tuning,
+        ..Default::default()
     };
-    if package.profile.is_set() {
-        character.profile = package.profile;
-    }
-    if let Some(voice) = package.voice {
-        character.voice = voice;
-    }
-    if package.voice_tuning.is_set() {
-        character.voice_tuning = package.voice_tuning;
-    }
-    if let Some(path) = avatar {
-        character.avatar = path.to_string_lossy().into_owned();
-    }
+    let mut db = actor.db.acquire().await?;
+    store::put(&mut db, "character", &character.id, &character).await?;
     drop(db);
-    let saved = crate::configuration::save_setting(&actor.db, character).await?;
     actor.announce_snapshot().await?;
-    Ok(saved)
+    Ok(character)
 }
 
 async fn export_avatar(package: &mut w::CharacterPackage, path: &Path) {
@@ -241,9 +197,8 @@ fn can_redistribute(data: &[u8]) -> bool {
     })
 }
 
-pub(crate) fn profile(persona: ene_core::persona::Persona) -> w::Profile {
-    w::Profile {
-        name: persona.name,
+pub(crate) fn profile(persona: ene_core::persona::Persona) -> (String, w::Profile) {
+    let profile = w::Profile {
         persona: persona.persona,
         speech: persona.speech,
         facets: persona.facets,
@@ -251,12 +206,13 @@ pub(crate) fn profile(persona: ene_core::persona::Persona) -> w::Profile {
         background: persona.background,
         expressions: persona.expressions,
         ..Default::default()
-    }
+    };
+    (persona.name, profile)
 }
 
-pub(crate) fn persona(profile: w::Profile) -> ene_core::persona::Persona {
+pub(crate) fn persona(name: String, profile: w::Profile) -> ene_core::persona::Persona {
     ene_core::persona::Persona {
-        name: profile.name,
+        name,
         persona: profile.persona,
         speech: profile.speech,
         facets: profile.facets,
@@ -274,25 +230,19 @@ mod tests {
     async fn packages_preserve_voice_tuning_and_respect_the_export_scope() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (host, running) = Actor::start(dir.path().to_owned()).await?;
-        let character = host
+        let companion = host
             .call(|actor| {
                 Box::pin(async move {
-                    let mut character = actor
-                        .snapshot()
-                        .await?
-                        .characters
-                        .into_iter()
-                        .find(|character| character.id == "ene")
-                        .ok_or_else(|| missing("default character not found"))?;
-                    character.voice = "fixture-speaker".into();
-                    character.voice_tuning = Some(w::VoiceTuning {
+                    let mut companion = actor.companion("ene").await?;
+                    companion.voice = "fixture-speaker".into();
+                    companion.voice_tuning = Some(w::VoiceTuning {
                         speed: 1.3,
                         pitch: -0.1,
                         style: "fixture style".into(),
                         ..Default::default()
                     })
                     .into();
-                    actor.put_character(character).await
+                    actor.put_companion(companion).await
                 })
             })
             .await?;
@@ -301,7 +251,7 @@ mod tests {
                 Box::pin(prepare_character_export(
                     actor,
                     w::ExportRequest {
-                        id: "ene".into(),
+                        companion_id: "ene".into(),
                         voice: true,
                         ..Default::default()
                     },
@@ -315,7 +265,7 @@ mod tests {
                 Box::pin(prepare_character_export(
                     actor,
                     w::ExportRequest {
-                        id: "ene".into(),
+                        companion_id: "ene".into(),
                         profile: true,
                         ..Default::default()
                     },
@@ -325,19 +275,43 @@ mod tests {
             .finish()
             .await;
         assert!(profile.voice.is_none() && !profile.voice_tuning.is_set());
-        assert_eq!(voice.voice.as_deref(), Some(character.voice.as_str()));
-        let import = CharacterImport::prepare(
-            &dir.path().join("avatars"),
-            w::ImportRequest {
-                package: Some(voice).into(),
-                ..Default::default()
-            },
-        )?;
+        assert_eq!(voice.voice.as_deref(), Some(companion.voice.as_str()));
+        let import = CharacterImport::prepare(&dir.path().join("avatars"), voice)?;
         let imported = host
             .call(move |actor| Box::pin(import_character(actor, import)))
             .await?;
-        assert_eq!(imported.voice_tuning, character.voice_tuning);
-        assert_eq!(imported.voice, character.voice);
+        assert_eq!(imported.voice_tuning, companion.voice_tuning);
+        assert_eq!(imported.voice, companion.voice);
+        assert_eq!(imported.name, companion.name);
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_companion_keeps_its_copy_and_refuses_a_stale_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let companion = actor.companion("ene").await?;
+                let material = w::Id {
+                    id: "ene".into(),
+                    ..Default::default()
+                };
+                actor.delete_record("character", material).await?;
+                assert_eq!(actor.companion("ene").await?, companion);
+                let mut renamed = companion.clone();
+                renamed.name = "新しい名前".into();
+                actor.put_companion(renamed).await?;
+                let mut stale = companion;
+                stale.name = "古い名前".into();
+                assert!(actor.put_companion(stale).await.is_err());
+                assert_eq!(actor.companion("ene").await?.name, "新しい名前");
+                Ok(())
+            })
+        })
+        .await?;
         host.shutdown.cancel();
         running.await?;
         Ok(())
@@ -354,14 +328,11 @@ mod tests {
         bytes
     }
 
-    fn avatar_import(avatar: Vec<u8>) -> w::ImportRequest {
-        w::ImportRequest {
-            package: Some(w::CharacterPackage {
-                version: 1,
-                avatar,
-                ..Default::default()
-            })
-            .into(),
+    fn avatar_import(avatar: Vec<u8>) -> w::CharacterPackage {
+        w::CharacterPackage {
+            version: 1,
+            name: "fixture".into(),
+            avatar,
             ..Default::default()
         }
     }

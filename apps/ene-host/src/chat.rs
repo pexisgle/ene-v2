@@ -16,7 +16,6 @@ use crate::{
     error::{invalid, missing},
     memory::{ReflectionProgress, reflection_memories},
     model::truncate,
-    store,
 };
 use anyhow::Result;
 use ene_core::mind::{Message, Prompt, Record, Role};

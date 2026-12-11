@@ -1,20 +1,11 @@
-//! The non-character editor bodies: provider, credential, role, rule, policy,
-//! plugin and character-package forms.
+//! The plain editor bodies: provider, credential, role, rule, policy, plugin
+//! and character-package forms.
 //!
 //! Every body is drawn inside the hairline fence of the row it belongs to; the
 //! caller decides where that is, this module only knows what the fields are.
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
-
-/// Field index of the companion editor's avatar override.
-///
-/// Companions render most of their fields plainly, so only the two that carry a
-/// custom control are named; both follow the order `companions::companion_fields`
-/// emits.
-const COMPANION_AVATAR: usize = 1;
-/// Field index of the companion editor's voice override.
-const COMPANION_SPEAKER: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Detail {
@@ -32,8 +23,7 @@ impl Detail {
     ) -> impl IntoElement {
         let label = match self {
             Self::Personality => "性格・会話例・背景",
-            Self::Avatar if settings.open_form() == Some(Form::Character) => "アバター",
-            Self::Avatar => "アバターと配置",
+            Self::Avatar => "アバター",
             Self::Voice => "声と読み上げ",
         };
         let open = settings.panels.detail == Some(self);
@@ -60,37 +50,12 @@ impl Detail {
 
 /// Fields plus extras plus the confirm/close footer.
 pub(super) fn form_body(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
-    let field = |index| match (form, index) {
-        (Form::Companion, COMPANION_AVATAR) => {
-            character_form::avatar_field(settings, index, "", cx)
-        }
-        (Form::Companion, COMPANION_SPEAKER) => {
-            character_form::voice_field(settings, index, true, cx)
-        }
-        _ => plain_field(settings, index),
-    };
-    let editing_companion = form == Form::Companion && !settings.creating(form);
     div()
         .w_full()
         .v_flex()
         .gap(px(10.))
         .child(extras(settings, form, cx))
-        .when(editing_companion, |body| {
-            body.child(field(0))
-                .child(Detail::Avatar.section(
-                    settings,
-                    cx,
-                    (COMPANION_AVATAR..COMPANION_SPEAKER).map(field),
-                ))
-                .child(Detail::Voice.section(
-                    settings,
-                    cx,
-                    (COMPANION_SPEAKER..settings.fields.len()).map(field),
-                ))
-        })
-        .when(!editing_companion, |body| {
-            body.children((0..settings.fields.len()).map(field))
-        })
+        .children((0..settings.fields.len()).map(|index| plain_field(settings, index)))
         .child(footer(settings, form, cx))
         .into_any_element()
 }
@@ -137,7 +102,7 @@ fn extras(settings: &Settings, form: Form, cx: &Context<Window>) -> AnyElement {
                 .child(div().h_flex().gap(px(4.)).children(choices))
                 .into_any_element()
         }
-        Form::Package if !settings.character.id.is_empty() => export_scope(settings, cx),
+        Form::Package if !settings.target().is_empty() => export_scope(settings, cx),
         Form::Plugin | Form::ClientPlugin => block.child(pick_path(true, cx)).into_any_element(),
         Form::Package => block.child(pick_path(false, cx)).into_any_element(),
         _ => block.into_any_element(),

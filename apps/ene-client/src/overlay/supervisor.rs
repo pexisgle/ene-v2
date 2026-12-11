@@ -266,11 +266,6 @@ mod tests {
         let snapshot = w::Snapshot {
             companions: vec![w::Companion {
                 id: "companion".into(),
-                character_id: "character".into(),
-                ..Default::default()
-            }],
-            characters: vec![w::Character {
-                id: "character".into(),
                 avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],

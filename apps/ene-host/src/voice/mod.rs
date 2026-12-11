@@ -40,7 +40,7 @@ pub(crate) struct AudioPacket {
     pub output: w::AudioOutput,
 }
 
-/// `Character.voice_tuning` clamped to the ranges the engines accept.
+/// `Companion.voice_tuning` clamped to the ranges the engines accept.
 #[derive(Clone, Debug)]
 pub(crate) struct Tuning {
     pub(crate) speed: f32,
@@ -81,19 +81,6 @@ impl Tuning {
         }
     }
 
-    fn with_override(mut self, value: &w::VoiceOverride) -> Self {
-        if let Some(speed) = value.speed {
-            self.speed = speed;
-        }
-        if let Some(pitch) = value.pitch {
-            self.pitch = pitch;
-        }
-        if let Some(style) = &value.style {
-            self.style = style.trim().to_owned();
-        }
-        self
-    }
-
     /// A late-binding plugin may retune the speed while the floor is held.
     pub(crate) fn with_speed(mut self, speed: f32) -> Self {
         if speed.is_finite() && (0.5..=2.0).contains(&speed) {
@@ -103,21 +90,11 @@ impl Tuning {
     }
 }
 
-fn speech_settings(
-    character: Option<w::Character>,
-    overrides: &w::VoiceOverride,
-) -> (String, Tuning) {
-    let (default_voice, tuning) = character.map_or_else(
-        || (String::new(), Tuning::default()),
-        |character| {
-            (
-                character.voice,
-                Tuning::from_character(character.voice_tuning.as_option()),
-            )
-        },
-    );
-    let voice = overrides.speaker.clone().unwrap_or(default_voice);
-    (voice, tuning.with_override(overrides))
+fn speech_settings(companion: &w::Companion) -> (String, Tuning) {
+    (
+        companion.voice.clone(),
+        Tuning::from_character(companion.voice_tuning.as_option()),
+    )
 }
 
 /// One utterance's engine, already resolved and warmed.
@@ -167,11 +144,7 @@ pub(crate) async fn speech_setup(
     let Ok((selection, connection)) = actor.selection(&companion, Role::Synthesis).await else {
         return Ok(None);
     };
-    let character = {
-        let mut db = actor.db.acquire().await?;
-        store::get::<w::Character>(&mut db, "character", &companion.character_id).await?
-    };
-    let (voice, tuning) = speech_settings(character, &companion.voice_override);
+    let (voice, tuning) = speech_settings(&companion);
     Ok(Some(SpeechSetup {
         companion: companion_id.to_owned(),
         selection,
@@ -389,11 +362,7 @@ pub(crate) async fn speech_queue_with(
     let (voice, tuning, model) = match prepared {
         Some(prepared) => (prepared.voice, prepared.tuning, Some(prepared.model)),
         None => {
-            let character = {
-                let mut db = actor.db.acquire().await?;
-                store::get::<w::Character>(&mut db, "character", &companion.character_id).await?
-            };
-            let (voice, tuning) = speech_settings(character, &companion.voice_override);
+            let (voice, tuning) = speech_settings(&companion);
             (voice, tuning, None)
         }
     };
@@ -594,39 +563,4 @@ pub(crate) async fn submit_voice_transcript(
         is_final: true,
         ..Default::default()
     })
-}
-
-#[cfg(test)]
-mod companion_voice_tests {
-    use super::*;
-
-    #[test]
-    fn a_companion_overrides_individual_voice_values_without_changing_the_character() {
-        let character = w::Character {
-            voice: "character voice".into(),
-            voice_tuning: Some(w::VoiceTuning {
-                speed: 1.25,
-                pitch: 0.1,
-                style: "character style".into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        };
-        let (voice, tuning) = speech_settings(
-            Some(character.clone()),
-            &w::VoiceOverride {
-                speaker: Some("companion voice".into()),
-                pitch: Some(0.0),
-                ..Default::default()
-            },
-        );
-        assert_eq!(voice, "companion voice");
-        assert_eq!(tuning.speed, 1.25);
-        assert_eq!(tuning.pitch, 0.0);
-        assert_eq!(tuning.style, "character style");
-        let (voice, tuning) = speech_settings(Some(character), &w::VoiceOverride::default());
-        assert_eq!(voice, "character voice");
-        assert_eq!(tuning.pitch, 0.1);
-    }
 }
