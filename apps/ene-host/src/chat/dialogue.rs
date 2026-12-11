@@ -1,14 +1,70 @@
-use crate::chat::turn::TurnRunner;
+use crate::chat::turn::{SpeculativeTurn, TurnRunner};
+use crate::voice::latency::TurnTrace;
+use std::sync::Arc;
 
 use super::*;
+
+/// What a spoken utterance tells a companion about who else is listening.
+const GROUP_INSTRUCTION: &str = "
+音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければ、また「うん」「はい」のような短い相づちや独り言だけで返答を求めていない場合も、ツールを使わず <silent/> とだけ答えてください。";
+
+/// What a spoken utterance tells the one companion who hears it: there is no
+/// group to stay quiet for, so only a backchannel that asks for no answer is.
+const VOICE_BACKCHANNEL_INSTRUCTION: &str = "
+これは音声入力による発話です。「うん」「はい」「なるほど」「ふーん」のような短い相づちや独り言だけで返答を求めていない場合は、ツールを使わず <silent/> とだけ答えるか、一言だけ短く返してください。";
+
+/// What the quick reply is told, in the dynamic tail so the static prefix it
+/// shares with the head stays byte for byte the same.
+///
+/// The quick reply takes the speaker in and answers at once; it never claims an
+/// effect it has not confirmed, because the head is the one that acts.
+pub(super) const QUICK_REPLY_INSTRUCTION: &str = "
+これは即答です。1〜2文ですぐに返してください。依頼には受け止め（例：わかった、見てみるね）、簡単な問いには短く答えてよい。完了や結果を断言しない。実行と詳しい答えはこのあと自分がよく考えて行う。";
+
+/// What the head is told the quick reply was, quoted back after the latest
+/// input.
+///
+/// The quick reply follows the input inside the same user message rather than
+/// as a trailing assistant turn: some providers read a trailing assistant turn
+/// as a prefill of the answer instead of as something the companion already
+/// said.
+pub(super) const QUICK_REPLY_ECHO: &str = "[あなたが既に口にした即答]";
+
+/// What the head is told once the quick reply has spoken, right after the echo
+/// of what it said: it answers from its own considered turn, corrects the quick
+/// reply where it was wrong, and repeats none of it.
+pub(super) const HEAD_AFTER_QUICK_REPLY_INSTRUCTION: &str = "
+直前の自分の発言は即答です。よく考えた本回答として、必要なら実行し、補足・訂正（間違っていたら自然に言い直す）をしてください。直前と同じことは繰り返さない。付け足すことがなければ <silent/> だけを出力する。";
+
+/// What one dialogue turn is started with.
+///
+/// A spoken turn brings the timings of the listening half and, when it drafted
+/// an answer before committing, the draft itself.
+#[derive(Default)]
+pub(super) struct TurnStart {
+    pub(super) turn: String,
+    pub(super) input: String,
+    pub(super) trigger: Trigger,
+    /// A spoken utterance that one companion alone hears, which is told how
+    /// to answer a backchannel instead of how to stay quiet for a group.
+    pub(super) single_voice: bool,
+    pub(super) trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+    pub(super) speculative: Option<SpeculativeTurn>,
+}
 
 pub(super) async fn start_dialogue(
     actor: &mut Actor,
     companion: w::Companion,
-    turn: String,
-    input: String,
-    trigger: Trigger,
+    start: TurnStart,
 ) -> Result<()> {
+    let TurnStart {
+        turn,
+        input,
+        trigger,
+        single_voice,
+        trace,
+        speculative,
+    } = start;
     actor.cancel_turn(&companion.id).await;
     let connection = actor
         .selection(&companion, model_selection::Role::Dialogue)
@@ -31,15 +87,54 @@ pub(super) async fn start_dialogue(
         .catalog
         .context(&connection, &selection.model)
         .unwrap_or(16_000);
-    let mut context =
-        conversation(actor, &companion, &turn, input, history_budget as usize).await?;
+    let notices = actor.conversations.take_notices(&companion.id);
+    let mut context = conversation(
+        actor,
+        &companion,
+        &turn,
+        input,
+        history_budget as usize,
+        notices,
+    )
+    .await?;
     if trigger == Trigger::Group {
-        context.system.push_str("\n音声は他のコンパニオンにも届いています。自分宛てか、話題と自分の人格から判断してください。自分宛てでなければツールを使わず <silent/> とだけ答えてください。");
+        // A spoken turn one companion hears alone is told how to answer a
+        // backchannel; a group is told how to stay quiet for the others.
+        context.system.push_str(if single_voice {
+            VOICE_BACKCHANNEL_INSTRUCTION
+        } else {
+            GROUP_INSTRUCTION
+        });
     }
     let embedding = actor
         .selection(&companion, model_selection::Role::Embedding)
         .await
         .ok();
+    // A spoken turn that one companion answers alone opens with its quick
+    // reply, when the companion has one. The role has no fallback, so a
+    // companion without a quick reply model answers with the head alone.
+    let quick_reply = if spoken_alone(trigger, single_voice, trace.as_ref()) {
+        actor
+            .selection(&companion, model_selection::Role::QuickReply)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    // The engine this turn speaks through is resolved here, while the actor is
+    // still in hand, so the spawned turn warms it without a round trip of its
+    // own. A scheduled turn is never heard, so it resolves nothing.
+    let speech = if trigger == Trigger::Schedule {
+        None
+    } else {
+        match crate::voice::speech_setup(actor, &companion.id).await {
+            Ok(setup) => setup,
+            Err(error) => {
+                tracing::debug!(%error, "the turn started without a speech setup");
+                None
+            }
+        }
+    };
     let db = actor.db.clone();
     let cancel = actor.host.shutdown.child_token();
     actor.conversations.turns.insert(
@@ -57,6 +152,8 @@ pub(super) async fn start_dialogue(
         db,
         dialogue: (selection, connection),
         embedding,
+        quick_reply,
+        speech,
     };
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: companion.id,
@@ -67,7 +164,7 @@ pub(super) async fn start_dialogue(
         deferred: Default::default(),
     });
     actor.jobs.spawn(async move {
-        let result = runner.reply(&dialogue, &mut context).await;
+        let result = Box::pin(runner.answer(&dialogue, &mut context, trace, speculative)).await;
         let memories = context.memories;
         let _closed = runner
             .host
@@ -79,12 +176,83 @@ pub(super) async fn start_dialogue(
     Ok(())
 }
 
+/// Whether `start` is a spoken turn that one companion answers alone, which is
+/// the only turn that opens with a quick reply: a typed message shows its
+/// answer as it streams anyway, and a group decides who answers first, so both
+/// answer with the head alone.
+fn spoken_alone(
+    trigger: Trigger,
+    single_voice: bool,
+    trace: Option<&Arc<parking_lot::Mutex<TurnTrace>>>,
+) -> bool {
+    trigger == Trigger::Group && single_voice && trace.is_some()
+}
+
+/// The turn a spoken transcript is about to start, drafted before it commits.
+///
+/// The draft is built from the conversation as it stands: the committed turn
+/// adds the user message afterwards and asks the same question, so the draft's
+/// answer is the one it would have streamed itself.
+pub(super) async fn speculative_plan(
+    actor: &mut Actor,
+    companion: &w::Companion,
+    text: String,
+) -> Result<SpeculativePlan> {
+    let (selection, connection) = actor
+        .selection(companion, model_selection::Role::Dialogue)
+        .await?;
+    let history_budget = actor
+        .models
+        .catalog
+        .context(&connection, &selection.model)
+        .unwrap_or(16_000);
+    // The draft leaves the queued notices to the committed turn: dropping a
+    // draft must not take a notice with it, so a turn that has one answers
+    // without the draft.
+    let mut context = conversation(
+        actor,
+        companion,
+        &id(),
+        text,
+        history_budget as usize,
+        Vec::new(),
+    )
+    .await?;
+    // A draft is only ever made for the one companion that hears the spoken
+    // turn, so it answers with the same single-companion instruction the
+    // committed turn will.
+    context.system.push_str(VOICE_BACKCHANNEL_INSTRUCTION);
+    let embedding = actor
+        .selection(companion, model_selection::Role::Embedding)
+        .await
+        .ok();
+    Ok(SpeculativePlan {
+        models: actor.models.clone(),
+        db: actor.db.clone(),
+        companion_id: companion.id.clone(),
+        dialogue: (selection, connection),
+        embedding,
+        context,
+    })
+}
+
+/// Everything a draft answers from, resolved before the client commits.
+pub(super) struct SpeculativePlan {
+    pub(super) models: crate::model::Models,
+    pub(super) db: sqlx::SqlitePool,
+    pub(super) companion_id: String,
+    pub(super) dialogue: (w::ModelSelection, w::Connection),
+    pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
+    pub(super) context: Conversation,
+}
+
 async fn conversation(
     actor: &mut Actor,
     companion: &w::Companion,
     turn: &str,
     input: String,
     history_budget: usize,
+    notices: Vec<String>,
 ) -> Result<Conversation> {
     let character = {
         let mut db = actor.db.acquire().await?;
@@ -99,7 +267,6 @@ async fn conversation(
         .observations
         .get(&companion.id)
         .and_then(|current| current.value.clone());
-    let notices = actor.conversations.take_notices(&companion.id);
     let journal = actor.journal(&companion.id).await?;
     journal.restore_summary().await?;
     let summary = journal
@@ -117,6 +284,7 @@ async fn conversation(
         notices,
         input,
         memories,
+        quick_reply: None,
     })
 }
 
@@ -263,13 +431,13 @@ async fn notify_character(actor: &mut Actor, companion: &str, text: &str) {
 }
 
 impl Conversation {
-    pub(super) fn prompt<'a>(&'a self, dynamic: &'a str) -> Prompt<'a> {
+    pub(super) fn prompt<'a>(&'a self, dynamic: &'a str, input: &'a str) -> Prompt<'a> {
         Prompt {
             system: &self.system,
             summary: &self.summary,
             history: &self.history,
             dynamic,
-            input: &self.input,
+            input,
         }
     }
 }

@@ -22,7 +22,10 @@ use crate::{
     network::{Action, Update},
     overlay::renderer::Renderer,
     settings::{Chapter, Settings, SetupStep},
-    sound::{Capture, Playback, VoiceDiagnostics, VoiceEvent},
+    sound::{
+        Capture, PlaybackHandle, Signal, TurnMode, VadPause, VadPreset, VadSensitivity,
+        VoiceDiagnostics, VoiceEvent, VoiceModelWiring,
+    },
     ui::{
         icons::{Icon, icon},
         theme::{Theme, companion_palette, resolve_ui_font_family},
@@ -94,8 +97,12 @@ pub(crate) struct Window {
     config: PathBuf,
     local: Local,
     renderer: Option<Renderer>,
-    playback: Playback,
+    playback: PlaybackHandle,
+    /// The hint the recognizer sets when it knows where the turn ends.
+    early_commit: Signal,
     capture: Option<Capture>,
+    /// The hot-swap slot the background voice model loader fills.
+    models: VoiceModelWiring,
     voice: VoiceDiagnostics,
     events: mpsc::UnboundedSender<VoiceEvent>,
     last_size: gpui::Size<gpui::Pixels>,
@@ -118,7 +125,9 @@ pub(crate) struct WindowInit {
     pub local: Local,
     pub managed_host: bool,
     pub events: mpsc::UnboundedSender<VoiceEvent>,
-    pub frame: std::sync::Arc<crate::overlay::core::frame::AvatarFrameState>,
+    pub playback: PlaybackHandle,
+    pub early_commit: Signal,
+    pub models: VoiceModelWiring,
 }
 
 struct Draft {
@@ -139,7 +148,9 @@ impl Window {
             local,
             managed_host,
             events,
-            frame,
+            playback,
+            early_commit,
+            models,
         } = init;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("メッセージを入力…"));
         let input_subscription = cx.subscribe_in(
@@ -188,7 +199,6 @@ impl Window {
             }
         })
         .detach();
-        let playback = Playback::new(frame);
         Self {
             actions,
             access,
@@ -220,7 +230,9 @@ impl Window {
             local,
             renderer,
             playback,
+            early_commit,
             capture: None,
+            models,
             voice: VoiceDiagnostics::default(),
             events,
             bubble: None,
@@ -565,6 +577,82 @@ impl Window {
         }
     }
 
+    /// Changes how eagerly automatic detection opens an utterance.
+    pub(crate) fn set_vad_sensitivity(
+        &mut self,
+        sensitivity: VadSensitivity,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_vad(
+            VadPreset {
+                sensitivity,
+                ..self.local.vad
+            },
+            cx,
+        );
+    }
+
+    /// Changes how long a pause keeps an utterance open.
+    pub(crate) fn set_vad_pause(&mut self, pause: VadPause, cx: &mut Context<Self>) {
+        self.set_vad(
+            VadPreset {
+                pause,
+                ..self.local.vad
+            },
+            cx,
+        );
+    }
+
+    /// Turns the early pause hint on or off, so a recognized turn ends as soon
+    /// as the recognizer is sure of it.
+    pub(crate) fn set_vad_speculative(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.set_vad(
+            VadPreset {
+                speculative: enabled,
+                ..self.local.vad
+            },
+            cx,
+        );
+    }
+
+    /// Turns the echo canceller on or off, so the speaker's reply never opens
+    /// the gate as if the user had spoken.
+    pub(crate) fn set_vad_aec(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.set_vad(
+            VadPreset {
+                aec_enabled: enabled,
+                ..self.local.vad
+            },
+            cx,
+        );
+    }
+
+    /// Picks how the gate decides an utterance is finished.
+    pub(crate) fn set_vad_turn_mode(&mut self, turn_mode: TurnMode, cx: &mut Context<Self>) {
+        self.set_vad(
+            VadPreset {
+                turn_mode,
+                ..self.local.vad
+            },
+            cx,
+        );
+    }
+
+    /// Persists a detection preset and hands it to the running microphone.
+    fn set_vad(&mut self, preset: VadPreset, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.local.vad, preset);
+        if self.local.save(&self.config).is_err() {
+            self.local.vad = previous;
+            self.notice = "音声検出の設定を保存できませんでした。".into();
+            cx.notify();
+            return;
+        }
+        if let Some(capture) = &self.capture {
+            capture.signals.set_vad(preset);
+        }
+        cx.notify();
+    }
+
     /// Asks every configured voice connection for its speakers.
     pub(crate) fn request_speakers(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<String> = self
@@ -595,7 +683,13 @@ impl Window {
         }
         self.settings.voice.recording = recording;
         if let Some(capture) = self.capture.as_ref() {
-            capture.signals.automatic.store(false, Ordering::Relaxed);
+            if recording {
+                // The test drives the gate itself; auto detection comes back after.
+                let automatic = capture.signals.automatic.swap(false, Ordering::Relaxed);
+                self.settings.voice.start_test(automatic);
+            } else if self.settings.voice.stop_test() {
+                capture.signals.automatic.store(true, Ordering::Relaxed);
+            }
             capture
                 .signals
                 .diagnostic

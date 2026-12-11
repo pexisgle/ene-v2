@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ene_rpc::Connection;
 use rig_core::{
-    completion::{CompletionRequest, CompletionResponse, FinishReason, Usage},
+    completion::{CompletionRequest, CompletionResponse, FinishReason, Reasoning, Usage},
     message::{
         AssistantContent, DocumentSourceKind, Image, Message, MimeType as _, Origin, ToolCall,
         ToolFunction, ToolName, ToolResultContent, UserContent,
@@ -18,11 +18,33 @@ use rig_core::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a speech session may stay open: one whole utterance, not one call.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+/// How many clauses the host hands the child before it waits for it.
+const TEXT_DEPTH: usize = 8;
+/// How many notifications the child may queue before the host reads one.
+const NOTES_DEPTH: usize = 8;
+/// How many pieces of audio playback may fall behind by.
+const AUDIO_DEPTH: usize = 4;
+/// Encoded audio larger than this is decoded off the async runtime.
+const LARGE_AUDIO: usize = 64 * 1024;
+/// The notification a session's audio arrives in.
+const AUDIO_NOTE: &str = "synthesize/audio";
+
+/// The lower-case word a provider plugin reads the requested effort by; `None`
+/// when the selection left the model's own default standing.
+fn reasoning_effort(reasoning: Option<Reasoning>) -> Option<&'static str> {
+    match reasoning? {
+        Reasoning::Off => Some("off"),
+        Reasoning::Effort(effort) => Some(effort.as_str()),
+        _ => None,
+    }
+}
 
 /// Running provider processes, one per plugin provider.
 #[derive(Clone, Default)]
@@ -40,6 +62,8 @@ pub(crate) struct PluginProvider {
     peer: Peer,
     provider: String,
     connection: Value,
+    /// Whether the command speaks through `synthesize/open` sessions.
+    streaming_tts: bool,
 }
 
 impl PluginProvider {
@@ -80,20 +104,37 @@ impl PluginProvider {
                 "credential": models.credential(connection).await?,
                 "options": options,
             }),
+            streaming_tts: provider.streaming_tts,
         })
+    }
+
+    /// Whether the command takes an utterance as a session of clauses.
+    pub(crate) fn streams_speech(&self) -> bool {
+        self.streaming_tts
+    }
+
+    /// The provider and connection every call of this process carries.
+    fn common(&self, mut params: Value) -> Value {
+        params["provider"] = json!(self.provider);
+        params["connection"] = self.connection.clone();
+        params
     }
 
     async fn call(
         &self,
         method: &str,
-        mut params: Value,
+        params: Value,
         notifications: Option<mpsc::Sender<(String, Value)>>,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        params["provider"] = json!(self.provider);
-        params["connection"] = self.connection.clone();
         self.peer
-            .call(method, params, notifications, CALL_TIMEOUT, cancel)
+            .call(
+                method,
+                self.common(params),
+                notifications,
+                CALL_TIMEOUT,
+                cancel,
+            )
             .await
     }
 
@@ -131,8 +172,11 @@ impl PluginProvider {
                     "parameters": tool.parameters})
             })
             .collect();
-        let params = json!({"model": model, "messages": messages, "tools": tools,
+        let mut params = json!({"model": model, "messages": messages, "tools": tools,
             "max_tokens": request.max_tokens});
+        if let Some(effort) = reasoning_effort(request.options.reasoning) {
+            params["reasoning_effort"] = json!(effort);
+        }
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let (send, mut deltas) = mpsc::channel(32);
@@ -176,6 +220,56 @@ impl PluginProvider {
         let Audio { audio } = decode("synthesize", reply)?;
         tokio::task::spawn_blocking(move || crate::voice::wav::decode_wav(&STANDARD.decode(audio)?))
             .await?
+    }
+
+    /// Opens the session one utterance speaks through: clauses go in as they
+    /// are written, and the audio the child sends comes back as it arrives.
+    ///
+    /// The request stays open for the whole utterance and is only answered once
+    /// the host has ended it, so a sentence costs no round-trip of its own.
+    pub(crate) async fn open_speech(
+        &self,
+        model: &str,
+        voice: &str,
+        tuning: &crate::voice::Tuning,
+        cancel: &CancellationToken,
+    ) -> Result<SpeechStream> {
+        ensure!(self.streaming_tts, "this provider does not stream speech");
+        let params = self.common(
+            json!({"model": model, "voice": voice, "speed": tuning.speed,
+            "pitch": tuning.pitch, "style": tuning.style}),
+        );
+        let (notes, incoming) = mpsc::channel(NOTES_DEPTH);
+        let (id, answer) = self
+            .peer
+            .start_call(
+                "synthesize/open",
+                params,
+                Some(notes),
+                STREAM_TIMEOUT,
+                cancel.clone(),
+            )
+            .await?;
+        let (input, texts) = mpsc::channel(TEXT_DEPTH);
+        let (sounds, audio) = mpsc::channel(AUDIO_DEPTH);
+        // The session ends when the utterance does, whichever side notices it
+        // first: the clauses stopping, the child answering, or an error.
+        let closing = CancellationToken::new();
+        // Clauses reach the child as they are queued; a closed sender is what
+        // ends the utterance.
+        drop(tokio::spawn(forward_text(
+            self.peer.clone(),
+            id,
+            texts,
+            closing.clone(),
+        )));
+        drop(tokio::spawn(collect_audio(
+            incoming,
+            Box::pin(answer),
+            sounds,
+            closing,
+        )));
+        Ok(SpeechStream { input, audio })
     }
 
     pub(crate) async fn transcribe(
@@ -222,6 +316,136 @@ impl PluginProvider {
             .await?;
         Ok(decode::<Vectors>("embed", reply)?.vectors)
     }
+}
+
+/// A provider's streaming speech session: clauses in, PCM out.
+pub(crate) struct SpeechStream {
+    /// The utterance's clauses, in the order they are written. Dropping it ends
+    /// the utterance.
+    pub(crate) input: mpsc::Sender<String>,
+    /// The child's audio as it arrives, as 16-bit mono PCM and its rate.
+    pub(crate) audio: mpsc::Receiver<Result<(Vec<u8>, u32)>>,
+}
+
+/// Sends the utterance's clauses to the child, and ends it once they stop.
+async fn forward_text(
+    peer: Peer,
+    request: u64,
+    mut texts: mpsc::Receiver<String>,
+    closing: CancellationToken,
+) {
+    loop {
+        let text = tokio::select! {
+            biased;
+            () = closing.cancelled() => break,
+            text = texts.recv() => text,
+        };
+        let sent = match text {
+            Some(text) => {
+                peer.notify("synthesize/text", json!({"request": request, "text": text}))
+                    .await
+            }
+            // The utterance said everything it had to say.
+            None => {
+                let _ended = peer
+                    .notify("synthesize/end", json!({"request": request}))
+                    .await;
+                break;
+            }
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+}
+
+/// Hands the child's audio to playback, and closes the stream once it answers.
+///
+/// The request's own result says the child has sent all the audio it will: an
+/// error there reaches playback as the utterance's last piece, so a session
+/// that never started stops the utterance instead of leaving it waiting.
+async fn collect_audio(
+    mut incoming: mpsc::Receiver<(String, Value)>,
+    mut answer: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
+    sounds: mpsc::Sender<Result<(Vec<u8>, u32)>>,
+    closing: CancellationToken,
+) {
+    let mut budget = 0;
+    let mut outcome = loop {
+        tokio::select! {
+            () = closing.cancelled() => break Ok(()),
+            reply = &mut answer => break reply.map(drop),
+            note = incoming.recv() => {
+                let Some((method, params)) = note else { break Ok(()) };
+                if let Err(error) = pass_audio(&method, &params, &sounds, &mut budget).await {
+                    break Err(error);
+                }
+            }
+        }
+    };
+    if outcome.is_ok() {
+        // Everything the child sent before its answer still belongs to the
+        // utterance, so it is read out before the stream closes.
+        while let Ok((method, params)) = incoming.try_recv() {
+            if let Err(error) = pass_audio(&method, &params, &sounds, &mut budget).await {
+                outcome = Err(error);
+                break;
+            }
+        }
+    }
+    if let Err(error) = outcome {
+        let _closed = sounds.send(Err(error)).await;
+    }
+    // A finished session says nothing more.
+    closing.cancel();
+}
+
+/// Validates one notification from a session and passes its audio on.
+async fn pass_audio(
+    method: &str,
+    params: &Value,
+    sounds: &mpsc::Sender<Result<(Vec<u8>, u32)>>,
+    budget: &mut usize,
+) -> Result<()> {
+    if method != AUDIO_NOTE {
+        return Ok(());
+    }
+    let (pcm, rate) = audio_part(params).await?;
+    *budget += pcm.len();
+    ensure!(
+        *budget <= crate::voice::MAX_AUDIO,
+        "speech exceeds audio budget"
+    );
+    // A playback that already stopped needs nothing more.
+    let _closed = sounds.send(Ok((pcm, rate))).await;
+    Ok(())
+}
+
+/// The 16-bit mono PCM one audio notification carries, and its rate.
+async fn audio_part(params: &Value) -> Result<(Vec<u8>, u32)> {
+    let encoded = params
+        .get("pcm")
+        .and_then(Value::as_str)
+        .context("the plugin sent no audio")?;
+    let rate = params
+        .get("rate")
+        .and_then(Value::as_u64)
+        .and_then(|rate| u32::try_from(rate).ok())
+        .filter(|rate| (8000..=192_000).contains(rate))
+        .context("the plugin sent an unsupported sample rate")?;
+    // A long piece is decoded off the async runtime, where it would otherwise
+    // hold up every other speech task.
+    let pcm = if encoded.len() > LARGE_AUDIO {
+        let encoded = encoded.to_owned();
+        tokio::task::spawn_blocking(move || STANDARD.decode(encoded)).await?
+    } else {
+        STANDARD.decode(encoded)
+    }?;
+    ensure!(
+        pcm.len().is_multiple_of(2),
+        "the plugin ended its audio inside a sample"
+    );
+    Ok((pcm, rate))
 }
 
 /// Appends one history message in chat shape; a user turn holding tool
@@ -390,6 +614,139 @@ mod tests {
             "m",
         )?;
         assert_eq!(reply.tool_calls().count(), 1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// The interpreter this platform provides, or `None` when the machine has
+    /// no Python for a scripted plugin child.
+    fn python() -> Option<&'static str> {
+        let program = if cfg!(windows) { "python" } else { "python3" };
+        let ready = std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        ready.then_some(program)
+    }
+
+    /// A plugin whose `tts` provider is a script that answers one clause per
+    /// `synthesize/text` with audio of its own, and the request itself once the
+    /// host ends the utterance.
+    async fn streaming_provider(
+        state: &std::path::Path,
+        python: &str,
+        streaming: bool,
+    ) -> Result<PluginProvider> {
+        let dir = state.join("plugins/acme");
+        std::fs::create_dir_all(&dir)?;
+        let script = r#"import base64, json, sys
+opened = None
+said = 0
+for line in sys.stdin:
+    message = json.loads(line)
+    name = message.get("method")
+    if name == "synthesize/open":
+        opened = message["id"]
+    elif name == "synthesize/text":
+        said += 1
+        pcm = base64.b64encode(bytes([1, 0, 2, 0]) if said == 1 else bytes([3, 0])).decode()
+        print(json.dumps({"jsonrpc": "2.0", "method": "synthesize/audio",
+            "params": {"request": opened, "pcm": pcm, "rate": 24000}}), flush=True)
+    elif name == "synthesize/end":
+        print(json.dumps({"jsonrpc": "2.0", "id": opened, "result": {}}), flush=True)
+"#;
+        let manifest = json!({"id": "acme", "name": "Acme", "providers": [{
+            "id": "acme-tts", "name": "Acme speech", "kinds": ["tts"],
+            "command": [python, "-u", "-c", script], "streaming_tts": streaming}]});
+        std::fs::write(dir.join("plugin.json"), serde_json::to_string(&manifest)?)?;
+        let db = crate::store::open(state).await?;
+        super::super::sync(&db, state).await?;
+        sqlx::query(
+            "UPDATE records SET body=json_set(body,'$.enabled',json('true')) WHERE kind='plugin'",
+        )
+        .execute(&db)
+        .await?;
+        let models = Models::new(db, state.to_owned())?;
+        let connection = Connection {
+            id: "acme-tts".into(),
+            name: "Acme".into(),
+            adapter: "plugin".into(),
+            plugin_id: "acme".into(),
+            provider: "acme-tts".into(),
+            enabled: true,
+            kind: ene_rpc::ProviderKind::Model.into(),
+            ..Default::default()
+        };
+        PluginProvider::bind(&models, &connection).await
+    }
+
+    #[tokio::test]
+    async fn a_session_takes_clauses_and_answers_audio_before_it_ends() -> Result<()> {
+        let Some(python) = python() else {
+            eprintln!("skipped: no Python interpreter for a scripted plugin child");
+            return Ok(());
+        };
+        let state = tempfile::tempdir()?;
+        let provider = streaming_provider(state.path(), python, true).await?;
+        assert!(
+            provider.streams_speech(),
+            "the provider declares its session"
+        );
+        let mut stream = provider
+            .open_speech(
+                "fixture",
+                "fixture-voice",
+                &crate::voice::Tuning::default(),
+                &CancellationToken::new(),
+            )
+            .await?;
+        stream.input.send("一つ目".into()).await?;
+        // The first clause's audio arrives while the utterance is still open.
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.audio.recv())
+            .await?
+            .context("no audio")??;
+        assert_eq!(first, (vec![1, 0, 2, 0], 24_000));
+        stream.input.send("二つ目".into()).await?;
+        let second = tokio::time::timeout(Duration::from_secs(10), stream.audio.recv())
+            .await?
+            .context("no second audio")??;
+        assert_eq!(
+            second,
+            (vec![3, 0], 24_000),
+            "the clauses came out of order"
+        );
+        // The utterance ends with its clauses, and the open request answers.
+        drop(stream.input);
+        let rest = tokio::time::timeout(Duration::from_secs(10), stream.audio.recv()).await?;
+        assert!(rest.is_none(), "the session never ended: {rest:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_the_flag_opens_no_session() -> Result<()> {
+        let Some(python) = python() else {
+            eprintln!("skipped: no Python interpreter for a scripted plugin child");
+            return Ok(());
+        };
+        let state = tempfile::tempdir()?;
+        let provider = streaming_provider(state.path(), python, false).await?;
+        assert!(!provider.streams_speech());
+        let opened = provider
+            .open_speech(
+                "fixture",
+                "fixture-voice",
+                &crate::voice::Tuning::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            opened.is_err(),
+            "a provider without the flag has no session"
+        );
         Ok(())
     }
 }

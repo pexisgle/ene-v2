@@ -78,6 +78,7 @@ struct Local {
     plugin_rows: Vec<plugins::Row>,
     workspace: Option<PathBuf>,
     avatar_scale: f32,
+    vad: crate::sound::VadPreset,
 }
 
 impl Default for Local {
@@ -92,6 +93,7 @@ impl Default for Local {
             plugin_rows: Vec::new(),
             workspace: None,
             avatar_scale: 100.0,
+            vad: crate::sound::VadPreset::default(),
         }
     }
 }
@@ -260,6 +262,25 @@ fn launch_renderer(
     .ok()
 }
 
+/// Starts the output thread and the hint the recognizer sets.
+///
+/// The device lives on its own thread, so a reply never touches the render loop,
+/// and the echo guard reads the same meter the lips do. Warming it here means
+/// the first reply plays without opening a device first.
+fn start_audio(
+    frame: &std::sync::Arc<overlay::core::frame::AvatarFrameState>,
+    speaker: bool,
+    updates: &mpsc::Sender<network::Update>,
+) -> (sound::PlaybackHandle, sound::Signal) {
+    let playback =
+        sound::PlaybackHandle::spawn(std::sync::Arc::clone(frame), speaker, updates.clone());
+    if speaker {
+        playback.warm();
+    }
+    let hint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (playback, hint)
+}
+
 /// Logs to stderr, at `info` unless `RUST_LOG` says otherwise.
 fn init_tracing() {
     let _subscriber = tracing_subscriber::fmt()
@@ -314,6 +335,7 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
+    let (playback, early_commit) = start_audio(&frame, local.speaker, &updates);
     let (actions, requests) = mpsc::channel(64);
     let desktop = plugins::Desktop {
         renderer: renderer.clone(),
@@ -330,9 +352,7 @@ fn main() -> Result<()> {
         &args.plugin,
     )?;
     if missing || selected.unavailable {
-        let _sent = updates.try_send(network::Update::Notice(
-            "一部の端末プラグインを読み込めません。設定を確認してください。".into(),
-        ));
+        warn_unavailable_plugins(&updates);
     }
     local.plugin_rows = selected.rows;
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
@@ -340,17 +360,16 @@ fn main() -> Result<()> {
         local.eyes,
         local.input || args.allow_input,
     ));
-    let capabilities = workspace
-        .as_ref()
-        .map_or_else(Vec::new, workspace::Workspace::specs);
-    let device = w::Device {
-        id: args.device_id(&local),
-        label: args.client_name.clone(),
-        capabilities,
-        eyes_enabled: local.eyes,
-        ..Default::default()
-    };
+    let device = device_identity(&args, &local, workspace.as_ref());
     let (voice_events, voice_audio) = mpsc::unbounded_channel();
+    // The pinned Silero and Smart Turn models download themselves: the
+    // microphone runs on the bundled earshot detector until they verify, and
+    // the capture worker hot-swaps them in the moment they do.
+    let models = sound::voice_model_wiring();
+    let _sent = voice_events.send(sound::VoiceEvent::EngineStatus(
+        sound::PREPARING_LABEL.to_owned(),
+    ));
+    spawn_voice_model_loader(&runtime, &config, models.clone(), voice_events.clone());
     let network = Network {
         discovery: paths.discovery,
         connection_override: args.connection.is_some(),
@@ -368,6 +387,8 @@ fn main() -> Result<()> {
         avatar_model: paths.model,
         workspace: workspace.map(std::sync::Arc::new),
         voice: Some(voice_audio),
+        playback: playback.clone(),
+        early_commit: std::sync::Arc::clone(&early_commit),
         perception: interactions,
         watch: network::WatchState::default(),
         #[cfg(target_os = "linux")]
@@ -390,12 +411,88 @@ fn main() -> Result<()> {
             local,
             managed_host: paths.local_host.is_some(),
             events: voice_events,
-            frame,
+            playback,
+            early_commit,
+            models,
         },
         tray_actions,
         open_settings: args.open_settings,
     });
     stop.cancel();
+    shutdown(tray, overlay_joined.as_ref(), &network_joined, runtime);
+    Ok(())
+}
+
+/// The identity and capabilities this device announces to the host.
+fn device_identity(
+    args: &Args,
+    local: &Local,
+    workspace: Option<&workspace::Workspace>,
+) -> w::Device {
+    let capabilities = workspace.map_or_else(Vec::new, workspace::Workspace::specs);
+    w::Device {
+        id: args.device_id(local),
+        label: args.client_name.clone(),
+        capabilities,
+        eyes_enabled: local.eyes,
+        ..Default::default()
+    }
+}
+
+/// Warns the user in the UI when some desktop plugins failed to load.
+fn warn_unavailable_plugins(updates: &mpsc::Sender<network::Update>) {
+    let _sent = updates.try_send(network::Update::Notice(
+        "一部の端末プラグインを読み込めません。設定を確認してください。".into(),
+    ));
+}
+
+/// Spawns the background task that downloads, verifies and installs the
+/// pinned voice models.
+///
+/// The capture worker polls the wiring's slot, so the task only fills it and
+/// raises the ready flag; a failure reports the offline engine label instead.
+fn spawn_voice_model_loader(
+    runtime: &tokio::runtime::Runtime,
+    config: &Path,
+    models: sound::VoiceModelWiring,
+    events: mpsc::UnboundedSender<sound::VoiceEvent>,
+) {
+    let models_dir = config.with_file_name("models");
+    runtime.spawn(async move {
+        let loaded = match sound::ensure_voice_models(models_dir).await {
+            Ok(paths) => {
+                match tokio::task::spawn_blocking(move || sound::load_voice_models(&paths)).await {
+                    Ok(Ok(engines)) => Ok(engines),
+                    Ok(Err(error)) => Err(error),
+                    Err(join) => Err(anyhow::anyhow!("the voice model loader stopped: {join}")),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        match loaded {
+            Ok(engines) => {
+                *models.slot.lock() = Some(engines);
+                models
+                    .ready
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the voice models could not be loaded");
+                let _closed = events.send(sound::VoiceEvent::EngineStatus(
+                    sound::OFFLINE_LABEL.to_owned(),
+                ));
+            }
+        }
+    });
+}
+
+/// Stops every worker, waiting for the ones that own a thread or a stream.
+fn shutdown(
+    tray: ene_platform_os::tray::TrayHandle,
+    overlay_joined: Option<&std::sync::mpsc::Receiver<()>>,
+    network_joined: &std::sync::mpsc::Receiver<()>,
+    runtime: tokio::runtime::Runtime,
+) {
     // Joining the tray thread is what removes the icon from the shell.
     drop(tray);
     if let Some(joined) = overlay_joined {
@@ -403,7 +500,6 @@ fn main() -> Result<()> {
     }
     let _finished = network_joined.recv_timeout(std::time::Duration::from_secs(6));
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -454,6 +550,60 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         write_json_atomic(&path, &local)?;
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_settings_file_round_trips_the_vad_preset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop-v2.json");
+        let mut local = Local::load(&path)?;
+        local.vad = crate::sound::VadPreset {
+            sensitivity: crate::sound::VadSensitivity::High,
+            pause: crate::sound::VadPause::Long,
+            speculative: false,
+            aec_enabled: false,
+            turn_mode: crate::sound::TurnMode::Speculative,
+        };
+        local.save(&path)?;
+        assert_eq!(Local::load(&path)?.vad, local.vad);
+        let saved = serde_json::to_value(&local)?;
+        assert_eq!(saved["vad"]["sensitivity"], "high");
+        assert_eq!(saved["vad"]["pause"], "long");
+        assert_eq!(saved["vad"]["speculative"], false);
+        assert_eq!(saved["vad"]["aec_enabled"], false);
+        assert_eq!(saved["vad"]["turn_mode"], "speculative");
+        let sensitivity = serde_json::from_value::<crate::sound::VadSensitivity>("normal".into())?;
+        assert_eq!(sensitivity, crate::sound::VadSensitivity::Normal);
+        let turn_mode = serde_json::from_value::<crate::sound::TurnMode>("smart_turn".into())?;
+        assert_eq!(turn_mode, crate::sound::TurnMode::SmartTurn);
+        Ok(())
+    }
+
+    #[test]
+    fn a_settings_file_without_a_vad_preset_still_loads() -> Result<()> {
+        let local = Local::parse(br#"{"id":"device-1","avatar_scale":120.0}"#)?;
+        assert_eq!(local.vad, crate::sound::VadPreset::default());
+        assert!((local.avatar_scale - 120.0).abs() < f32::EPSILON);
+        let partial = Local::parse(br#"{"vad":{"sensitivity":"low"}}"#)?;
+        assert_eq!(
+            partial.vad,
+            crate::sound::VadPreset {
+                sensitivity: crate::sound::VadSensitivity::Low,
+                ..crate::sound::VadPreset::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_vad_preset_written_before_the_new_fields_loads_with_their_defaults() -> Result<()> {
+        // A settings file from before AEC3 and Smart Turn existed.
+        let older =
+            Local::parse(br#"{"vad":{"sensitivity":"high","pause":"long","speculative":false}}"#)?;
+        assert!(!older.vad.speculative);
+        assert!(older.vad.aec_enabled, "the canceller defaults back on");
+        assert_eq!(older.vad.turn_mode, crate::sound::TurnMode::SmartTurn);
         Ok(())
     }
 }

@@ -1,17 +1,28 @@
 //! Streaming speech-to-text: one `VoiceService/Input` stream per utterance.
 
 use super::{Clients, Duration, HttpClient, Update, subscription, w};
-use crate::sound::{Segment, VoiceDiagnostics, VoiceEvent};
+use crate::sound::{PlaybackHandle, Segment, Signal, VoiceDiagnostics, VoiceEvent};
+use std::sync::atomic::Ordering;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-/// Audio chunks one utterance may buffer before the host has to catch up.
-const FEED_CAPACITY: usize = 64;
+/// Audio chunks one utterance may buffer before the host has to catch up: 256
+/// chunks are 25.6 s, so a slow local recognizer delays the interim text
+/// instead of aborting the utterance.
+const FEED_CAPACITY: usize = 256;
 
 /// What the audio side feeds an open utterance.
 enum Feed {
-    Chunk { pcm: Vec<u8>, sample_rate: u32 },
-    Commit,
+    Chunk {
+        pcm: Vec<u8>,
+        sample_rate: u32,
+    },
+    /// The detector heard a pause, so the audio so far is worth recognizing.
+    Speculative,
+    Commit {
+        /// How long the end-of-turn evaluation took, reported to the host.
+        turn_detect_ms: u32,
+    },
 }
 
 /// What the stream reports back once the host answered.
@@ -35,23 +46,51 @@ struct Sources {
     activations: watch::Receiver<Vec<super::w::Activation>>,
     device: String,
     reports: mpsc::UnboundedSender<Report>,
+    /// The output device, so a barge-in stops the reply without a detour.
+    playback: PlaybackHandle,
+    /// Set by the recognizer when it already knows where the turn ends.
+    early_commit: Signal,
+}
+
+impl Sources {
+    /// A hint names one pause, so a conversation that ended drops it.
+    fn clear_hint(&self) {
+        self.early_commit.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What the desktop hands the voice worker.
+pub(super) struct Wiring {
+    pub events: mpsc::UnboundedReceiver<VoiceEvent>,
+    pub clients: watch::Receiver<Option<Clients>>,
+    pub activations: watch::Receiver<Vec<w::Activation>>,
+    pub device: String,
+    pub playback: PlaybackHandle,
+    pub early_commit: Signal,
+    pub updates: mpsc::Sender<Update>,
+    pub stop: CancellationToken,
 }
 
 /// Forwards microphone segments into the host and diagnostics into the UI.
-pub(super) async fn worker(
-    mut events: mpsc::UnboundedReceiver<VoiceEvent>,
-    clients: watch::Receiver<Option<Clients>>,
-    activations: watch::Receiver<Vec<super::w::Activation>>,
-    device: String,
-    updates: mpsc::Sender<Update>,
-    stop: CancellationToken,
-) {
+pub(super) async fn worker(wiring: Wiring) {
+    let Wiring {
+        mut events,
+        clients,
+        activations,
+        device,
+        playback,
+        early_commit,
+        updates,
+        stop,
+    } = wiring;
     let (reports, mut reported) = mpsc::unbounded_channel();
     let sources = Sources {
         clients,
         activations,
         device,
         reports,
+        playback,
+        early_commit,
     };
     let mut state = State::default();
     loop {
@@ -107,11 +146,22 @@ impl State {
                 self.diagnostics.auto_vad = meter.automatic;
                 self.diagnostics.gate_open = meter.gate;
             }
+            VoiceEvent::EngineStatus(label) => {
+                self.diagnostics.engine_label = label;
+            }
             VoiceEvent::Segment(segment) => {
-                if matches!(segment, Segment::Start { diagnostic: false })
-                    && sources.clients.borrow().is_some()
-                {
-                    let _closed = updates.send(Update::BargeIn).await;
+                if matches!(
+                    segment,
+                    Segment::Start {
+                        diagnostic: false,
+                        ..
+                    }
+                ) {
+                    // The reply stops here, before the host even hears of it.
+                    sources.playback.interrupt();
+                    if sources.clients.borrow().is_some() {
+                        let _closed = updates.send(Update::BargeIn).await;
+                    }
                 }
                 self.segment(segment, sources).await;
             }
@@ -121,7 +171,13 @@ impl State {
 
     async fn segment(&mut self, segment: Segment, sources: &Sources) {
         match segment {
-            Segment::Start { diagnostic } => self.start(diagnostic, sources),
+            Segment::Start {
+                diagnostic,
+                batch_only,
+            } => {
+                sources.clear_hint();
+                self.start(diagnostic, batch_only, sources);
+            }
             Segment::Chunk {
                 pcm,
                 rate,
@@ -147,23 +203,43 @@ impl State {
                     Err(reason) => self.fail(reason),
                 }
             }
-            Segment::Commit { diagnostic } => {
+            Segment::Speculative { diagnostic } => {
+                if diagnostic != self.diagnostic {
+                    return;
+                }
+                let Some(feed) = self.feed.as_ref() else {
+                    return;
+                };
+                // A hint is optional: losing it only costs the early start.
+                let _sent = feed.try_send(Feed::Speculative);
+            }
+            Segment::Commit {
+                diagnostic,
+                turn_detect_ms,
+            } => {
+                sources.clear_hint();
                 if diagnostic != self.diagnostic {
                     self.stop();
                     return;
                 }
                 self.diagnostics.stt_status = "認識中".into();
                 if let Some(feed) = self.feed.take()
-                    && feed.send(Feed::Commit).await.is_err()
+                    && feed.send(Feed::Commit { turn_detect_ms }).await.is_err()
                 {
                     self.fail("認識要求を送信できませんでした");
                 }
             }
-            Segment::Cancel => self.stop(),
+            Segment::Cancel => {
+                sources.clear_hint();
+                self.stop();
+            }
+            // The capture worker routes a TurnEval to the Smart Turn thread
+            // itself, so it never travels over this stream.
+            Segment::TurnEval { .. } => {}
         }
     }
 
-    fn start(&mut self, diagnostic: bool, sources: &Sources) {
+    fn start(&mut self, diagnostic: bool, batch_only: bool, sources: &Sources) {
         self.stop();
         self.diagnostic = diagnostic;
         self.diagnostics.gate_open = true;
@@ -192,11 +268,15 @@ impl State {
                 device_id: sources.device.clone(),
                 generation,
                 diagnostic,
+                batch_only,
                 ..Default::default()
             },
             self.utterance,
             feeds,
-            sources.reports.clone(),
+            Feedback {
+                reports: sources.reports.clone(),
+                early_commit: sources.early_commit.clone(),
+            },
             cancel,
         ));
     }
@@ -285,6 +365,20 @@ impl State {
     }
 }
 
+/// What one utterance reports back: its transcriptions, and the host's hint
+/// that the turn is complete.
+struct Feedback {
+    reports: mpsc::UnboundedSender<Report>,
+    early_commit: Signal,
+}
+
+impl Feedback {
+    /// Ends the utterance here, in the one place the reports are sent.
+    fn ended(&self, utterance: u64, error: Option<String>) {
+        let _closed = self.reports.send(Report::Ended { utterance, error });
+    }
+}
+
 /// How the sending half of an utterance finished.
 enum Sent {
     /// The commit reached the host; wait for the final transcriptions.
@@ -302,11 +396,11 @@ async fn stream(
     binding: w::AudioInput,
     utterance: u64,
     feeds: mpsc::Receiver<Feed>,
-    reports: mpsc::UnboundedSender<Report>,
+    feedback: Feedback,
     cancel: CancellationToken,
 ) {
-    let error = talk(voice, binding, utterance, feeds, &reports, &cancel).await;
-    let _closed = reports.send(Report::Ended { utterance, error });
+    let error = talk(voice, binding, utterance, feeds, &feedback, &cancel).await;
+    feedback.ended(utterance, error);
 }
 
 /// Runs one utterance until it commits, fails or is cancelled.
@@ -315,7 +409,7 @@ async fn talk(
     binding: w::AudioInput,
     utterance: u64,
     mut feeds: mpsc::Receiver<Feed>,
-    reports: &mpsc::UnboundedSender<Report>,
+    feedback: &Feedback,
     cancel: &CancellationToken,
 ) -> Option<String> {
     let stream = tokio::select! {
@@ -352,10 +446,21 @@ async fn talk(
                         return Sent::Ended(Some("音声を送信できませんでした".into()));
                     }
                 }
-                Feed::Commit => {
+                Feed::Speculative => {
+                    let hint = w::AudioInput {
+                        sample_rate: rate,
+                        speculative: true,
+                        ..binding.clone()
+                    };
+                    if send.send(hint).await.is_err() {
+                        return Sent::Ended(Some("音声を送信できませんでした".into()));
+                    }
+                }
+                Feed::Commit { turn_detect_ms } => {
                     let commit = w::AudioInput {
                         sample_rate: rate,
                         commit: true,
+                        turn_detect_ms,
                         ..binding
                     };
                     if let Err(error) = send.send(commit).await {
@@ -374,13 +479,16 @@ async fn talk(
             match receive.message::<w::Transcription>().await {
                 Ok(Some(transcription)) => {
                     let message = transcription.to_owned_message();
+                    if !message.is_final && message.turn_complete_hint {
+                        feedback.early_commit.store(true, Ordering::Relaxed);
+                    }
                     let report = Report::Text {
                         utterance,
                         text: message.text,
                         is_final: message.is_final,
                         diagnostic,
                     };
-                    if reports.send(report).is_err() {
+                    if feedback.reports.send(report).is_err() {
                         return None;
                     }
                 }
@@ -414,7 +522,7 @@ pub(super) async fn audio_worker(
     clients: Clients,
     device: String,
     mut enabled: watch::Receiver<bool>,
-    updates: mpsc::Sender<Update>,
+    playback: PlaybackHandle,
     stop: CancellationToken,
 ) {
     loop {
@@ -423,13 +531,9 @@ pub(super) async fn audio_worker(
             let stream = async {
                 let mut stream = clients.voice.output(subscription(&device)).await?;
                 while let Some(message) = stream.message::<w::AudioOutput>().await? {
-                    if updates
-                        .send(Update::Audio(message.to_owned_message()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    // The playback thread owns the device, so a packet never
+                    // passes through the render loop.
+                    playback.push(&message.to_owned_message());
                 }
                 Ok::<_, connectrpc::ConnectError>(())
             };
@@ -438,12 +542,7 @@ pub(super) async fn audio_worker(
                 changed = enabled.changed() => { if changed.is_err() { break; } }
                 _ = stream => tokio::time::sleep(Duration::from_millis(500)).await,
             }
-            let _closed = updates
-                .send(Update::Audio(w::AudioOutput {
-                    stop: true,
-                    ..Default::default()
-                }))
-                .await;
+            playback.interrupt();
         } else {
             tokio::select! {
                 () = stop.cancelled() => break,
@@ -457,6 +556,11 @@ pub(super) async fn audio_worker(
 mod tests {
     use super::*;
     use anyhow::Context as _;
+
+    /// The hint a recognizer sets when it knows the turn is complete.
+    fn hint() -> Signal {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
     use connectrpc::{Response, Router, Server, ServiceStream, bidi_streaming_handler_fn};
     use futures_util::StreamExt as _;
 
@@ -469,7 +573,11 @@ mod tests {
                 let replies: ServiceStream<w::Transcription> = Box::pin(requests.map(|request| {
                     let input = request?;
                     Ok(w::Transcription {
-                        text: if input.commit { "finished" } else { "partial" }.into(),
+                        text: if input.commit {
+                            format!("finished {}:{}", input.turn_detect_ms, input.batch_only)
+                        } else {
+                            "partial".into()
+                        },
                         is_final: input.commit,
                         ..Default::default()
                     })
@@ -492,6 +600,7 @@ mod tests {
             device_id: "desktop".into(),
             generation: 1,
             diagnostic: true,
+            batch_only: true,
             ..Default::default()
         };
         let capture = tokio::spawn(stream(
@@ -499,7 +608,10 @@ mod tests {
             binding,
             1,
             feeds,
-            reports,
+            Feedback {
+                reports,
+                early_commit: hint(),
+            },
             CancellationToken::new(),
         ));
         feed.send(Feed::Chunk {
@@ -522,7 +634,7 @@ mod tests {
             matches!(displayed.try_recv()?, Update::Transcription { text, is_final: false, diagnostic: true } if text == "partial")
         );
 
-        feed.send(Feed::Commit).await?;
+        feed.send(Feed::Commit { turn_detect_ms: 42 }).await?;
         let final_reply = tokio::time::timeout(Duration::from_secs(5), reported.recv())
             .await?
             .context("final transcription")?;
@@ -532,7 +644,7 @@ mod tests {
                 text,
                 is_final: true,
                 ..
-            } if text == "finished"
+            } if text == "finished 42:true"
         ));
         state.stop();
         state.report(final_reply, &updates).await;
@@ -563,7 +675,10 @@ mod tests {
             },
             3,
             feeds,
-            reports,
+            Feedback {
+                reports,
+                early_commit: hint(),
+            },
             CancellationToken::new(),
         ));
         let report = tokio::time::timeout(Duration::from_secs(5), reported.recv())

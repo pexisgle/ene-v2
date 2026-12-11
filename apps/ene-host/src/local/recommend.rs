@@ -87,12 +87,26 @@ pub(crate) fn fallback(hardware: &Hardware, backend: Backend) -> Option<Backend>
 }
 
 /// The build `engine` uses where llama.cpp uses `backend`: whisper.cpp
-/// publishes CUDA builds for Windows only and CPU builds otherwise.
+/// publishes CUDA builds for Windows only and CPU builds otherwise, and
+/// speech.cpp publishes Vulkan builds for the desktop systems, Metal for
+/// Apple silicon and CPU builds for Linux.
 pub(crate) fn engine_backend(engine: Engine, hardware: &Hardware, backend: Backend) -> Backend {
+    let desktop = matches!(hardware.os.as_str(), "windows" | "linux") && hardware.arch == "x86_64";
     match engine {
         Engine::Llama => backend,
         Engine::Whisper if backend == Backend::Cuda && hardware.os == "windows" => Backend::Cuda,
         Engine::Whisper => Backend::Cpu,
+        Engine::Speech
+            if hardware.os == "macos"
+                && hardware.arch == "aarch64"
+                && backend == Backend::Metal =>
+        {
+            Backend::Metal
+        }
+        Engine::Speech if desktop && (backend == Backend::Vulkan || hardware.vulkan) => {
+            Backend::Vulkan
+        }
+        Engine::Speech => Backend::Cpu,
     }
 }
 
@@ -106,6 +120,8 @@ struct Pools {
     unified: bool,
     /// whisper.cpp has a GPU build here.
     whisper_gpu: bool,
+    /// speech.cpp has a GPU build here.
+    speech_gpu: bool,
 }
 
 impl Pools {
@@ -118,6 +134,7 @@ impl Pools {
             on_demand_gpu: gpu(budget.on_demand_gpu_mb),
             unified: hardware.shared_memory(),
             whisper_gpu: engine_backend(Engine::Whisper, hardware, backend) != Backend::Cpu,
+            speech_gpu: engine_backend(Engine::Speech, hardware, backend) != Backend::Cpu,
         }
     }
 
@@ -133,6 +150,7 @@ impl Pools {
         let gpu_build = match spec.engine {
             Engine::Llama => true,
             Engine::Whisper => self.whisper_gpu,
+            Engine::Speech => self.speech_gpu,
         };
         if gpu_build && spec.memory_mb <= *gpu {
             *gpu -= spec.memory_mb;
@@ -497,7 +515,59 @@ mod tests {
     }
 
     #[test]
-    fn speech_runs_on_any_gpu_through_llama_cpp_and_stays_small_on_a_cpu() {
+    fn speech_runs_vulkan_on_the_desktop_and_metal_on_apple_silicon() {
+        let metal = machine("macos", 16, Some(10), false);
+        assert_eq!(
+            engine_backend(Engine::Speech, &metal, Backend::Metal),
+            Backend::Metal
+        );
+        let amd = machine("linux", 16, Some(8), false);
+        assert_eq!(
+            engine_backend(Engine::Speech, &amd, Backend::Vulkan),
+            Backend::Vulkan
+        );
+        // The machine's Vulkan support is enough; the placement's build is
+        // not required to be Vulkan itself.
+        assert_eq!(
+            engine_backend(Engine::Speech, &amd, Backend::Cpu),
+            Backend::Vulkan
+        );
+        let mut nvidia = machine("windows", 16, Some(8), true);
+        assert_eq!(
+            engine_backend(Engine::Speech, &nvidia, Backend::Cuda),
+            Backend::Vulkan
+        );
+        nvidia.vulkan = false;
+        assert_eq!(
+            engine_backend(Engine::Speech, &nvidia, Backend::Cuda),
+            Backend::Cpu
+        );
+        let cpu = machine("linux", 8, None, false);
+        assert_eq!(
+            engine_backend(Engine::Speech, &cpu, Backend::Cpu),
+            Backend::Cpu
+        );
+    }
+
+    #[test]
+    fn speech_takes_the_gpu_wherever_it_has_a_gpu_build() {
+        let speech_gpu = |os, nvidia| {
+            let hardware = machine(os, 16, Some(8), nvidia);
+            let backend = backends(&hardware)[0];
+            let budget = Budget::of(&hardware, Level::Light);
+            Pools::of(&hardware, backend, &budget).speech_gpu
+        };
+        assert!(speech_gpu("windows", true));
+        assert!(speech_gpu("linux", false));
+        assert!(speech_gpu("macos", false));
+        // A machine without a GPU has no build to take.
+        let hardware = machine("linux", 16, None, false);
+        let budget = Budget::of(&hardware, Level::Light);
+        assert!(!Pools::of(&hardware, Backend::Cpu, &budget).speech_gpu);
+    }
+
+    #[test]
+    fn speech_runs_on_any_gpu_through_speech_cpp_and_stays_small_on_a_cpu() {
         for (os, nvidia) in [("linux", false), ("windows", false), ("macos", false)] {
             let plan = plan(
                 &machine(os, 16, Some(8), nvidia),
@@ -506,8 +576,12 @@ mod tests {
                 &[],
             );
             let choice = plan.choices[0];
-            assert_eq!(choice.model.id, "qwen3-asr-1.7b", "{os}");
-            assert!(choice.gpu, "{os}");
+            assert_eq!(
+                choice.model.id, "parakeet-tdt-ctc-0.6b-ja-dialogue",
+                "{os}: {plan:?}"
+            );
+            assert_eq!(choice.model.engine, Engine::Speech, "{os}");
+            assert!(choice.gpu, "{os}: {plan:?}");
         }
         let plan = plan(
             &machine("linux", 16, None, false),

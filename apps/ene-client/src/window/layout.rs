@@ -129,7 +129,7 @@ pub(super) fn pod_status(window: &Window) -> PodStatus {
         approvals: approvals_pending(window),
         onboarding: onboarding_companion(window).is_some(),
         working: running_work(window).is_some(),
-        speaking: !window.playback.utterance.is_empty(),
+        speaking: window.playback.speaking(),
         sending: window.draft.as_ref().is_some_and(|draft| draft.sending),
         streaming: window.conversation().running(),
         listening: !window.voice.interim_text.is_empty() || window.voice.gate_open,

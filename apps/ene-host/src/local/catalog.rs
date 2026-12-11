@@ -16,15 +16,18 @@ pub(crate) enum Engine {
     Llama,
     /// `whisper-server` from whisper.cpp: transcription.
     Whisper,
+    /// `speech serve` from speech.cpp: Japanese transcription.
+    Speech,
 }
 
 impl Engine {
-    pub(crate) const ALL: [Self; 2] = [Self::Llama, Self::Whisper];
+    pub(crate) const ALL: [Self; 3] = [Self::Llama, Self::Whisper, Self::Speech];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Llama => "llama.cpp",
             Self::Whisper => "whisper.cpp",
+            Self::Speech => "speech.cpp",
         }
     }
 
@@ -33,6 +36,7 @@ impl Engine {
         match self {
             Self::Llama => "ggml-org/llama.cpp",
             Self::Whisper => "ggml-org/whisper.cpp",
+            Self::Speech => "nyosegawa/speech.cpp",
         }
     }
 
@@ -41,6 +45,7 @@ impl Engine {
         match self {
             Self::Llama => "llama-server",
             Self::Whisper => "whisper-server",
+            Self::Speech => "speech",
         }
     }
 
@@ -50,6 +55,7 @@ impl Engine {
         match self {
             Self::Llama => Some(("llama", "serve")),
             Self::Whisper => None,
+            Self::Speech => Some(("speech", "serve")),
         }
     }
 
@@ -58,6 +64,7 @@ impl Engine {
         match self {
             Self::Llama => "ENE_HOST_LLAMA_SERVER",
             Self::Whisper => "ENE_HOST_WHISPER_SERVER",
+            Self::Speech => "ENE_HOST_SPEECH_SERVER",
         }
     }
 }
@@ -155,6 +162,7 @@ const MIB: u64 = 1024 * 1024;
 
 const APACHE: (&str, &str) = ("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0");
 const MIT: (&str, &str) = ("MIT", "https://opensource.org/licenses/MIT");
+const CC_BY_4_0: (&str, &str) = ("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/");
 
 const fn file(
     repo: &'static str,
@@ -203,6 +211,8 @@ const GEMMA4_26B: &str = "1ca99aae748b4b01f609fa51eb23682ee5f00b85";
 const WHISPER: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
 const QWEN3_ASR_06B: &str = "b98bf4381df3b400b929dcaff0dc83b6dafe221b";
 const QWEN3_ASR_17B: &str = "3b2c29585c2180452ccb14d3b6b58127f352400d";
+const PARAKEET_JA: &str = "e61a8410766c464040e5c03bdafa75e39f885548";
+const HAAS_JA: &str = "9bae5028027c100f1541400de0d6c5c0ed30d2e5";
 
 pub(crate) const MODELS: &[Spec] = &[
     Spec {
@@ -287,6 +297,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 3900,
         context: 8192,
         rank: 2,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -334,6 +345,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 5800,
         context: 8192,
         rank: 4,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -357,6 +369,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 8500,
         context: 8192,
         rank: 5,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -380,6 +393,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 16_800,
         context: 8192,
         rank: 6,
+        reasoning_off: true,
         ..BASE
     },
     Spec {
@@ -403,6 +417,7 @@ pub(crate) const MODELS: &[Spec] = &[
         memory_mb: 22_800,
         context: 8192,
         rank: 7,
+        reasoning_off: true,
         ..BASE
     },
     // whisper.cpp holds a fixed amount beside its weights: the encoder's
@@ -515,6 +530,46 @@ pub(crate) const MODELS: &[Spec] = &[
         rank: 5,
         ..BASE
     },
+    // speech.cpp's own Japanese dialogue models: 0.6B models tuned for
+    // conversational speech, which interim transcriptions repeat while the
+    // person talks. Both stay small enough for a CPU and run on any GPU
+    // through speech.cpp's Vulkan and Metal builds.
+    Spec {
+        id: "parakeet-tdt-ctc-0.6b-ja-dialogue",
+        label: "Parakeet TDT-CTC 0.6B Japanese Dialogue (Q8_0)",
+        engine: Engine::Speech,
+        uses: &[Use::Speech],
+        weights: file(
+            "sakasegawa/parakeet-tdt_ctc-0.6b-ja-dialogue-GGUF",
+            PARAKEET_JA,
+            "parakeet-tdt_ctc-0.6B-ja-dialogue-Q8_0.gguf",
+            "d0239343a9148010e54e55e24b703395a356a06d50980494b3f2d15ac26d3ab3",
+            661_012_608,
+        ),
+        memory_mb: 900,
+        rank: 7,
+        license: CC_BY_4_0.0,
+        license_url: CC_BY_4_0.1,
+        ..BASE
+    },
+    Spec {
+        id: "haas-ja-v1.0-dialogue",
+        label: "Haas-ja v1.0 Dialogue (Q8_0)",
+        engine: Engine::Speech,
+        uses: &[Use::Speech],
+        weights: file(
+            "sakasegawa/Haas-ja-v1.0-dialogue-GGUF",
+            HAAS_JA,
+            "Haas-616M-ja-dialogue-v1.0-Q8_0.gguf",
+            "6869ab9ecabf62709041282ddf4602531e16462f5377bb9ece1f5e01de4a0cdf",
+            656_381_472,
+        ),
+        memory_mb: 950,
+        rank: 6,
+        license: APACHE.0,
+        license_url: APACHE.1,
+        ..BASE
+    },
 ];
 
 pub(crate) fn spec(id: &str) -> Option<&'static Spec> {
@@ -552,7 +607,7 @@ mod tests {
                 "{}",
                 spec.id
             );
-            if spec.engine == Engine::Whisper {
+            if matches!(spec.engine, Engine::Whisper | Engine::Speech) {
                 assert_eq!(spec.uses, &[Use::Speech], "{}", spec.id);
             }
             for file in spec.files() {

@@ -4,6 +4,11 @@ mod reflection;
 mod tools;
 mod turn;
 
+pub(crate) use turn::{SpeculativeTurn, start_speculative_turn};
+
+use crate::voice::latency::TurnTrace;
+use std::sync::Arc;
+
 use tools::{dialogue_tools, execute_tool};
 
 use crate::{
@@ -32,6 +37,7 @@ pub(crate) struct Dialogue {
     deferred: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Clone)]
 struct Conversation {
     system: String,
     summary: String,
@@ -41,6 +47,9 @@ struct Conversation {
     notices: Vec<String>,
     input: String,
     memories: Vec<w::Memory>,
+    /// The quick reply this turn already spoke, which the head answers after
+    /// the latest input rather than in the history.
+    quick_reply: Option<String>,
 }
 
 impl Actor {
@@ -73,8 +82,17 @@ impl Actor {
         )
         .await?;
         crate::approval::answer_in_conversation(self, &companion.id, &request.text).await?;
-        dialogue::start_dialogue(self, companion, turn.clone(), request.text, Trigger::User)
-            .await?;
+        dialogue::start_dialogue(
+            self,
+            companion,
+            dialogue::TurnStart {
+                turn: turn.clone(),
+                input: request.text,
+                trigger: Trigger::User,
+                ..Default::default()
+            },
+        )
+        .await?;
         Ok(w::Receipt {
             id: turn,
             ..Default::default()
@@ -90,13 +108,43 @@ impl Actor {
 
     pub(crate) async fn trigger(&mut self, companion_id: &str, text: String) -> Result<()> {
         let companion = self.companion(companion_id).await?;
-        dialogue::start_dialogue(self, companion, id(), text, Trigger::Event).await
+        dialogue::start_dialogue(
+            self,
+            companion,
+            dialogue::TurnStart {
+                turn: id(),
+                input: text,
+                trigger: Trigger::Event,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
+    #[allow(
+        dead_code,
+        reason = "a grouped utterance with no trace or draft to carry"
+    )]
     pub(crate) async fn send_group(
         &mut self,
         companions: Vec<w::Companion>,
         text: String,
+    ) -> Result<w::Receipt> {
+        self.send_group_with_trace(companions, text, None, None)
+            .await
+    }
+
+    /// Starts the same grouped utterance, carrying the timings of the spoken
+    /// turn that produced it and, when one is running, its speculative draft.
+    ///
+    /// The trace and the draft reach the turn a companion claims, so a draft
+    /// never answers for a companion it was not made for.
+    pub(crate) async fn send_group_with_trace(
+        &mut self,
+        companions: Vec<w::Companion>,
+        text: String,
+        trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        mut speculative: Option<SpeculativeTurn>,
     ) -> Result<w::Receipt> {
         let group = id();
         let response = w::Receipt {
@@ -104,6 +152,9 @@ impl Actor {
             ..Default::default()
         };
         self.conversations.groups.insert(group.clone(), None);
+        // One companion hears this spoken turn alone, so it is told how to
+        // answer a backchannel rather than how to stay quiet for a group.
+        let single_voice = companions.len() == 1;
         if Self::validate_input(&text).is_ok() {
             for companion in companions {
                 let message = Message {
@@ -118,9 +169,14 @@ impl Actor {
                 dialogue::start_dialogue(
                     self,
                     companion,
-                    group.clone(),
-                    text.clone(),
-                    Trigger::Group,
+                    dialogue::TurnStart {
+                        turn: group.clone(),
+                        input: text.clone(),
+                        trigger: Trigger::Group,
+                        single_voice,
+                        trace: trace.clone(),
+                        speculative: speculative.take(),
+                    },
                 )
                 .await?;
             }
@@ -170,7 +226,17 @@ impl Actor {
         text: String,
     ) -> Result<()> {
         let companion = self.companion(companion_id).await?;
-        dialogue::start_dialogue(self, companion, turn_id, text, Trigger::Schedule).await
+        dialogue::start_dialogue(
+            self,
+            companion,
+            dialogue::TurnStart {
+                turn: turn_id,
+                input: text,
+                trigger: Trigger::Schedule,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub(crate) async fn stop_chat(&mut self, request: w::StopRequest) -> Result<w::Empty> {
@@ -381,8 +447,9 @@ fn wire_message(companion: &str, message: &Message, index: usize) -> w::Message 
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Trigger {
+    #[default]
     User,
     Group,
     Event,

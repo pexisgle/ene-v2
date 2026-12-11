@@ -1,6 +1,7 @@
 //! Microphone capture, hold-to-talk and playback state owned by the pod.
 
 use super::*;
+use std::sync::Arc;
 
 /// Whether the microphone is armed to listen on its own.
 pub(super) fn auto_mic(window: &Window) -> bool {
@@ -45,7 +46,7 @@ pub(super) fn stop_or_cancel(window: &mut Window, cx: &mut Context<Window>) {
         cx.notify();
         return;
     }
-    if window.conversation().running() || !window.playback.utterance.is_empty() {
+    if window.conversation().running() || window.playback.speaking() {
         window.playback.clear();
         stop_response(window);
         cx.notify();
@@ -54,9 +55,7 @@ pub(super) fn stop_or_cancel(window: &mut Window, cx: &mut Context<Window>) {
 
 pub(super) fn toggle_speaker(window: &mut Window) {
     window.local.speaker = !window.local.speaker;
-    if !window.local.speaker {
-        window.playback.clear();
-    }
+    window.playback.set_speaker(window.local.speaker);
     window.submit(Action::Speaker(window.local.speaker));
     window.persist();
 }
@@ -64,7 +63,15 @@ pub(super) fn toggle_speaker(window: &mut Window) {
 /// Opens the microphone on first use, reporting why it could not be opened.
 pub(super) fn microphone(window: &mut Window) -> Option<&Capture> {
     if window.capture.is_none() {
-        match Capture::open(window.playback.amplitude(), window.events.clone()) {
+        let opened = Capture::open(
+            window.playback.far_end(),
+            window.playback.amplitude(),
+            window.local.vad,
+            Arc::clone(&window.early_commit),
+            window.models.clone(),
+            window.events.clone(),
+        );
+        match opened {
             Ok(capture) => window.capture = Some(capture),
             Err(error) => {
                 window.notice = "マイクを開けません。".into();
@@ -97,9 +104,13 @@ pub(crate) fn stop_voice_test(window: &mut Window) {
         return;
     }
     window.settings.voice.recording = false;
+    let restore_auto = window.settings.voice.stop_test();
     if let Some(capture) = &window.capture {
         capture.signals.diagnostic.store(false, Ordering::Relaxed);
         capture.signals.held.store(false, Ordering::Relaxed);
+        if restore_auto {
+            capture.signals.automatic.store(true, Ordering::Relaxed);
+        }
     }
     window.playback.interrupt();
 }

@@ -11,12 +11,27 @@ fn available<'a>(actor: &'a Actor, companion: &str) -> &'a [w::Capability] {
 }
 
 pub(super) async fn definitions(host: &Host, companion: &str) -> Result<Vec<ToolDefinition>> {
+    definitions_matching(host, companion, |_| true).await
+}
+
+/// The tool definitions of the capabilities `keep` accepts, in the order the
+/// device declared them.
+///
+/// The filter reads the capability's own name, so a caller narrows what it may
+/// call before any declaration becomes a tool: the quick reply answers with the
+/// device's `body.*` gestures alone.
+pub(super) async fn definitions_matching(
+    host: &Host,
+    companion: &str,
+    keep: impl Fn(&w::Capability) -> bool,
+) -> Result<Vec<ToolDefinition>> {
     let companion = companion.to_owned();
     let capabilities = host
         .call(move |actor| Box::pin(async move { Ok(available(actor, &companion).to_vec()) }))
         .await?;
     capabilities
         .into_iter()
+        .filter(keep)
         .filter_map(|cap| Some((dialogue_tool(&cap)?, cap)))
         .map(|(name, cap)| {
             let mut description = cap.description;

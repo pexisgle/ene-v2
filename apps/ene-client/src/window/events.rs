@@ -45,11 +45,9 @@ pub(super) fn apply_update(
         Update::Models {
             connection,
             role,
-            revision,
-            ids,
+            list,
         } => {
-            this.settings
-                .receive_models(connection, revision, role, ids);
+            this.settings.receive_models(connection, role, list);
         }
         Update::ConnectionWrite { key, saved_id } => {
             this.settings.finish_connection_write(&key, saved_id)
@@ -82,11 +80,8 @@ pub(super) fn apply_update(
             this.notice = "既定のホスト接続先を保存しました。".into();
         }
         Update::BargeIn => this.playback.interrupt(),
-        Update::Audio(audio) => {
-            if !play(this, &audio, cx) {
-                return;
-            }
-        }
+        Update::Speaking => {}
+        Update::AudioError(message) => this.notice = message,
         Update::Notice(text) => this.notice = text,
         Update::SendResult { message_id, error } => {
             if let Some(draft) = &mut this.draft
@@ -120,48 +115,6 @@ pub(super) fn apply_update(
         }
     }
     cx.notify();
-}
-
-/// Plays one audio packet, reporting whether the pod's state changed.
-fn play(this: &mut Window, audio: &w::AudioOutput, cx: &mut Context<Window>) -> bool {
-    if !this.local.speaker {
-        return false;
-    }
-    let speaking = !this.playback.utterance.is_empty();
-    match this.playback.push(audio) {
-        Err(_) => this.notice = "音声出力を開けません。".into(),
-        Ok(()) if audio.end => settle_playback(cx),
-        Ok(()) => return !speaking,
-    }
-    true
-}
-
-/// Polls until the last utterance has played, then drops its speaking state;
-/// the output callback cannot redraw the pod itself.
-fn settle_playback(cx: &mut Context<Window>) {
-    cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(200))
-                .await;
-            let Ok(done) = this.update(cx, |this, cx| {
-                if this.playback.utterance.is_empty() {
-                    return true;
-                }
-                let settled = this.playback.settle();
-                if settled {
-                    cx.notify();
-                }
-                settled
-            }) else {
-                return;
-            };
-            if done {
-                return;
-            }
-        }
-    })
-    .detach();
 }
 
 fn transcription(this: &mut Window, text: String, is_final: bool, diagnostic: bool) {
@@ -270,7 +223,8 @@ fn apply_event(this: &mut Window, event: w::Event) {
             };
         }
         Some(Payload::Activation(active)) => {
-            if active.companion_id == this.playback.companion && active.device_id != this.local.id {
+            if active.companion_id == this.playback.companion() && active.device_id != this.local.id
+            {
                 this.playback.clear();
             }
             this.snapshot

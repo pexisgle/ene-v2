@@ -1264,7 +1264,393 @@ async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
     Ok(())
 }
 
+/// The names of the tools one captured chat request offers.
+fn tool_names(request: &serde_json::Value) -> Vec<String> {
+    request["tools"].as_array().map_or_default(|tools| {
+        tools
+            .iter()
+            .filter_map(|tool| {
+                tool.get("function")
+                    .and_then(|function| function["name"].as_str())
+                    .or_else(|| tool["name"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect()
+    })
+}
+
+/// Points the companion's dialogue selection at one reasoning effort.
+async fn choose_dialogue_effort(actor: &mut Actor, effort: w::ReasoningEffort) -> Result<()> {
+    let mut companion = actor.companion("ene").await?;
+    for model in &mut companion.models {
+        if model.role.as_known() == Some(Role::Dialogue) {
+            model.reasoning_effort = effort.into();
+        }
+    }
+    actor
+        .put_companion(w::CompanionChange {
+            companion: Some(companion).into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// The dialogue request asks for the effort its selection names, and for none
+/// when the selection leaves the model's default standing.
+#[tokio::test]
+async fn the_dialogue_request_carries_its_reasoning_effort() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let body = Arc::new(Mutex::new(serde_json::Value::Null));
+    let (fixture, base) = serve(streamed_reply_router(body.clone())).await?;
+    let (_root, host, running) = boot().await?;
+    let mut events = host
+        .call(move |actor| {
+            Box::pin(async move {
+                seed_streamed_dialogue(actor, base).await?;
+                Ok(actor.events.subscribe())
+            })
+        })
+        .await?;
+    let say = |text: &'static str| {
+        let host = host.clone();
+        async move {
+            host.call(move |actor| {
+                Box::pin(actor.send(w::SendRequest {
+                    companion_id: "ene".into(),
+                    text: text.into(),
+                    ..Default::default()
+                }))
+            })
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    say("Hello").await?;
+    collect_streamed_reply(&mut events).await?;
+    let asked = body.lock().expect("captured request").clone();
+    assert!(
+        asked.get("reasoning_effort").is_none(),
+        "an unset effort must send none: {asked}"
+    );
+    // A chosen effort reaches the provider, and the cache key names the
+    // conversation it belongs to.
+    host.call(|actor| {
+        Box::pin(async move { choose_dialogue_effort(actor, w::ReasoningEffort::High).await })
+    })
+    .await?;
+    say("Hello again").await?;
+    collect_streamed_reply(&mut events).await?;
+    let asked = body.lock().expect("captured request").clone();
+    assert_eq!(asked["reasoning_effort"], "high", "{asked}");
+    assert_eq!(asked["prompt_cache_key"], "ene:dialogue", "{asked}");
+    stop(&host, running).await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// The committed turn offers the dialogue's own tools as well as the device
+/// capabilities it may call.
+#[tokio::test]
+async fn the_committed_turn_offers_the_dialogue_tools() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let body = Arc::new(Mutex::new(serde_json::Value::Null));
+    let (fixture, base) = serve(streamed_reply_router(body.clone())).await?;
+    let (_root, host, running) = boot().await?;
+    let mut events = host
+        .call(move |actor| {
+            Box::pin(async move {
+                seed_streamed_dialogue(actor, base).await?;
+                Ok(actor.events.subscribe())
+            })
+        })
+        .await?;
+    host.call(|actor| {
+        Box::pin(actor.send(w::SendRequest {
+            companion_id: "ene".into(),
+            text: "Hello".into(),
+            ..Default::default()
+        }))
+    })
+    .await?;
+    collect_streamed_reply(&mut events).await?;
+    let asked = body.lock().expect("captured request").clone();
+    let names = tool_names(&asked);
+    for expected in ["work", "schedule", "memory", "skill"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "the dialogue request must offer `{expected}`: {names:?}"
+        );
+    }
+    stop(&host, running).await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// An effort the model does not offer is refused where it is saved.
+#[tokio::test]
+async fn a_reasoning_effort_the_model_does_not_offer_is_refused() -> Result<()> {
+    let (_root, host, running) = boot().await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            seed_models(
+                actor,
+                "http://127.0.0.1:9/v1".into(),
+                &[Role::Dialogue],
+                None,
+            )
+            .await?;
+            // An OpenAI-compatible provider offers the portable middle only.
+            choose_dialogue_effort(actor, w::ReasoningEffort::High).await
+        })
+    })
+    .await?;
+    let refused = host
+        .call(|actor| {
+            Box::pin(async move { choose_dialogue_effort(actor, w::ReasoningEffort::Max).await })
+        })
+        .await
+        .expect_err("an effort the provider does not offer is refused");
+    assert_eq!(
+        refused.downcast_ref::<ApiError>().map(|error| error.0),
+        Some(ErrorCode::InvalidArgument),
+        "{refused}"
+    );
+    stop(&host, running).await?;
+    Ok(())
+}
+
+/// The Authorization header one captured chat request carried.
+fn authorized_reply_router(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> axum::Router {
+    use axum::{Router, routing::post};
+
+    Router::new().route(
+        "/v1/chat/completions",
+        post(
+            move |headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    seen.lock().expect("recorded authorization").push(authorization);
+                    (
+                        [("content-type", "text/event-stream")],
+                        concat!(
+                            "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+                            "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
+                            "\"content\":\"The streamed companion reply\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+                            "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                    )
+                }
+            },
+        ),
+    )
+}
+
+/// A connection whose key is written again authenticates its next request with
+/// the new key: the resolved credential is never reused across the change.
+#[tokio::test]
+async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    // The in-memory credential store keeps the test off the owner's keychain.
+    crate::keyring::use_session_store();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fixture, base) = serve(authorized_reply_router(seen.clone())).await?;
+    let (_root, host, running) = boot().await?;
+    let (mut events, connection_id) = host
+        .call(move |actor| {
+            Box::pin(async move {
+                seed_streamed_dialogue(actor, base).await?;
+                let companion = actor.companion("ene").await?;
+                let connection_id = companion.models[0].connection_id.clone();
+                Ok::<_, anyhow::Error>((actor.events.subscribe(), connection_id))
+            })
+        })
+        .await?;
+    let key = |secret: &'static str| {
+        let host = host.clone();
+        let connection_id = connection_id.clone();
+        async move {
+            crate::configuration::credential::set(
+                host,
+                w::CredentialChange {
+                    connection_id,
+                    secret: Some(secret.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+    let say = |text: &'static str| {
+        let host = host.clone();
+        async move {
+            host.call(move |actor| {
+                Box::pin(actor.send(w::SendRequest {
+                    companion_id: "ene".into(),
+                    text: text.into(),
+                    ..Default::default()
+                }))
+            })
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    key("first-key").await?;
+    say("Hello").await?;
+    collect_streamed_reply(&mut events).await?;
+    key("second-key").await?;
+    say("Hello again").await?;
+    collect_streamed_reply(&mut events).await?;
+    let seen = seen.lock().expect("recorded authorization").clone();
+    assert_eq!(
+        seen,
+        vec![
+            "Bearer first-key".to_owned(),
+            "Bearer second-key".to_owned()
+        ]
+    );
+    stop(&host, running).await?;
+    fixture.abort();
+    Ok(())
+}
+
+/// A speech engine that is slow to warm delays the voice, not the reply.
+#[tokio::test]
+async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()> {
+    use axum::{Router, routing::post};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::Notify;
+
+    let warming = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let answered = Arc::new(parking_lot::Mutex::new(None::<Instant>));
+    let router = Router::new()
+        // The engine probe the speech warm-up makes before the first clause.
+        .route(
+            "/version",
+            axum::routing::get({
+                let (warming, release) = (warming.clone(), release.clone());
+                move || {
+                    let (warming, release) = (warming.clone(), release.clone());
+                    async move {
+                        warming.notify_one();
+                        release.notified().await;
+                        "0.7.0"
+                    }
+                }
+            }),
+        )
+        .route("/initialize_speaker", post(|| async { "true" }))
+        .route(
+            "/v1/chat/completions",
+            post({
+                let answered = answered.clone();
+                move || {
+                    let answered = answered.clone();
+                    async move {
+                        *answered.lock() = Some(Instant::now());
+                        (
+                            [("content-type", "text/event-stream")],
+                            concat!(
+                                "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+                                "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
+                                "\"content\":\"The streamed companion reply\"},\"finish_reason\":null}]}\n\n",
+                                "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+                                "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            ),
+                        )
+                    }
+                }
+            }),
+        );
+    let (fixture, base) = serve(router).await?;
+    let (_root, host, running) = boot().await?;
+    let mut events = host
+        .call({
+            let base = base.clone();
+            move |actor| {
+                Box::pin(async move {
+                    seed_models(actor, format!("{base}/v1"), &[Role::Dialogue], None).await?;
+                    let speech = actor
+                        .put_connection(w::ConnectionChange {
+                            connection: Some(w::Connection {
+                                name: "slow speech".into(),
+                                adapter: "voicevox".into(),
+                                endpoint: base,
+                                enabled: true,
+                                kind: w::ProviderKind::Model.into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        })
+                        .await?;
+                    let mut companion = actor.companion("ene").await?;
+                    companion.models.push(w::ModelSelection {
+                        role: Role::Synthesis.into(),
+                        connection_id: speech.id,
+                        model: "3".into(),
+                        ..Default::default()
+                    });
+                    actor
+                        .put_companion(w::CompanionChange {
+                            companion: Some(companion).into(),
+                            ..Default::default()
+                        })
+                        .await?;
+                    Ok(actor.events.subscribe())
+                })
+            }
+        })
+        .await?;
+    host.call(|actor| {
+        Box::pin(actor.send(w::SendRequest {
+            companion_id: "ene".into(),
+            text: "Hello".into(),
+            ..Default::default()
+        }))
+    })
+    .await?;
+    // The engine warm-up is stuck until this test lets it answer: the reply
+    // reaches the provider while the engine is still loading, rather than
+    // behind the probe's own timeout.
+    tokio::time::timeout(Duration::from_secs(4), warming.notified()).await?;
+    let asked = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(at) = *answered.lock() {
+                return Ok::<_, anyhow::Error>(at);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("the reply waited for the speech warm-up")??;
+    assert!(asked < Instant::now());
+    release.notify_one();
+    let (reply, _) = collect_streamed_reply(&mut events).await?;
+    assert_eq!(reply, "The streamed companion reply");
+    stop(&host, running).await?;
+    fixture.abort();
+    Ok(())
+}
+
 mod mcp_tests;
+mod quick_reply_tests;
+mod real_speech_bench;
 mod regression_tests;
 mod screen_tests;
 mod voice_tests;

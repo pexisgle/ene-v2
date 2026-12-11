@@ -283,13 +283,14 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
             .cloned()
             .unwrap_or_default();
         companion.models.retain(|model| model.role != settings.role);
-        companion.models.push(w::ModelSelection {
-            role: settings.role.into(),
-            connection_id: settings.connection.id.clone(),
+        companion.models.push(super::role_editor::selection(
+            settings.role,
+            settings.connection.id.clone(),
             model,
-            dimensions: dimensions(drafts, settings.role),
-            ..previous
-        });
+            dimensions(drafts, settings.role),
+            settings.reasoning_effort,
+            previous,
+        ));
     }
     Ok(Action::PutCompanion(w::CompanionChange {
         companion: Some(companion).into(),

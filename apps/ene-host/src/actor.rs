@@ -13,6 +13,7 @@ use sqlx::SqlitePool;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -25,11 +26,62 @@ pub(crate) use crate::state::Turn;
 
 pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, ()> + Send>;
 
+/// Who may speak and over what, as the last actor transition left it.
+///
+/// A snapshot lets the two hot paths of playback - the packets one utterance
+/// sends and the packets one device subscribes to - read the floor and the
+/// active devices without a round-trip through the actor. Every transition
+/// still happens on the single actor, which publishes the next snapshot as it
+/// finishes the job that changed it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AudioRoute {
+    pub floor: Option<(String, String)>,
+    /// `(companion_id, device_id, generation)` for each currently active companion.
+    pub activations: Vec<(String, String, u64)>,
+}
+
+impl AudioRoute {
+    /// Whether `companion`'s `utterance_id` still holds the floor on the very
+    /// device and generation it started on.
+    pub(crate) fn holds_floor(
+        &self,
+        companion: &str,
+        utterance_id: &str,
+        device_id: &str,
+        generation: u64,
+    ) -> bool {
+        let holds = self
+            .floor
+            .as_ref()
+            .is_some_and(|(floor, id)| floor == companion && id == utterance_id);
+        holds
+            && self
+                .activations
+                .iter()
+                .any(|(active, device, active_generation)| {
+                    active == companion && device == device_id && *active_generation == generation
+                })
+    }
+
+    /// Whether `device_id` is still active at `generation`.
+    pub(crate) fn device_active(&self, device_id: &str, generation: u64) -> bool {
+        self.activations
+            .iter()
+            .any(|(_, device, active_generation)| {
+                device == device_id && *active_generation == generation
+            })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Host {
     send: mpsc::Sender<Job>,
     pub shutdown: CancellationToken,
-    pub workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
+    pub workspace: Option<Arc<crate::workspace::Workspace>>,
+    /// The floor and the active devices as the actor last published them.
+    pub audio_route: tokio::sync::watch::Receiver<Arc<AudioRoute>>,
+    /// The packets every audio subscriber reads.
+    pub audio: broadcast::Sender<crate::voice::AudioPacket>,
 }
 
 impl Host {
@@ -106,6 +158,8 @@ pub(crate) struct Actor {
     pub replay: VecDeque<w::Event>,
     pub activations: BTreeMap<CompanionId, w::Activation>,
     pub audio: broadcast::Sender<crate::voice::AudioPacket>,
+    /// The floor and the active devices, published for the audio hot paths.
+    pub audio_route: tokio::sync::watch::Sender<Arc<AudioRoute>>,
     /// Who may speak and over what.
     pub speech: Speech,
     pub devices: HashMap<ClientId, w::Device>,
@@ -133,10 +187,14 @@ impl Actor {
     ) -> Result<(Host, tokio::task::JoinHandle<()>)> {
         let db = store::open(&state).await?;
         let (send, mut receive) = mpsc::channel::<Job>(128);
+        let (route, audio_route) = tokio::sync::watch::channel(Arc::new(AudioRoute::default()));
+        let audio = broadcast::channel(64).0;
         let host = Host {
             send,
             shutdown: CancellationToken::new(),
-            workspace: crate::workspace::Workspace::from_env()?.map(std::sync::Arc::new),
+            workspace: crate::workspace::Workspace::from_env()?.map(Arc::new),
+            audio_route,
+            audio: audio.clone(),
         };
         let shutdown = host.shutdown.clone();
         let models = Models::new(db.clone(), state.clone())?;
@@ -157,7 +215,8 @@ impl Actor {
             events: broadcast::channel(256).0,
             replay: VecDeque::with_capacity(256),
             activations: BTreeMap::new(),
-            audio: broadcast::channel(64).0,
+            audio,
+            audio_route: route,
             speech: Speech::default(),
             devices: HashMap::new(),
             device_ops: HashMap::new(),
@@ -185,7 +244,10 @@ impl Actor {
                     () = shutdown.cancelled() => return,
                     result = &mut ready => if result.is_ok() { break; } else { return; },
                     job = receive.recv() => match job {
-                        Some(job) => job(&mut actor).await,
+                        Some(job) => {
+                            job(&mut actor).await;
+                            actor.sync_audio_route();
+                        }
                         None => return,
                     },
                 }
@@ -197,7 +259,10 @@ impl Actor {
                 tokio::select! {
                     () = shutdown.cancelled() => break,
                     job = receive.recv() => match job {
-                        Some(job) => job(&mut actor).await,
+                        Some(job) => {
+                            job(&mut actor).await;
+                            actor.sync_audio_route();
+                        }
                         None => break,
                     },
                     outcome = actor.jobs.join_next(), if !actor.jobs.is_empty() => {
@@ -309,6 +374,8 @@ impl Actor {
             self.activations
                 .insert(CompanionId::try_from(active.companion_id.clone())?, active);
         }
+        // The restored activations are the first route an audio subscriber reads.
+        self.sync_audio_route();
         for companion in companions {
             self.journal(&companion.id).await?;
         }
@@ -343,19 +410,13 @@ impl Actor {
         companion: &w::Companion,
         role: Role,
     ) -> Result<(w::ModelSelection, w::Connection)> {
-        let candidates: &[Role] = match role {
-            Role::Reflection | Role::Perception => &[role, Role::Dialogue],
-            Role::Policy => &[Role::Policy, Role::Work, Role::Dialogue],
-            Role::Work => &[Role::Work, Role::Dialogue],
-            _ => &[role],
-        };
+        let mut candidates = std::iter::once(role).chain(role.fallbacks().iter().copied());
         let mut selection = candidates
-            .iter()
             .find_map(|candidate| {
                 companion
                     .models
                     .iter()
-                    .find(|model| model.role == *candidate)
+                    .find(|model| model.role == candidate)
             })
             .cloned()
             .ok_or(ApiError(
@@ -368,6 +429,34 @@ impl Actor {
             return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
         }
         Ok((selection, connection))
+    }
+
+    /// Publishes the floor and the active devices for the audio hot paths.
+    ///
+    /// Every job that changes either is followed by this call, so a snapshot
+    /// only ever lags the actor by the transition that is running right now.
+    pub(crate) fn sync_audio_route(&self) {
+        let next = Arc::new(AudioRoute {
+            floor: self.speech.floor.clone(),
+            activations: self
+                .activations
+                .iter()
+                .map(|(companion, active)| {
+                    (
+                        companion.as_str().to_owned(),
+                        active.device_id.clone(),
+                        active.generation,
+                    )
+                })
+                .collect(),
+        });
+        {
+            let current = self.audio_route.borrow();
+            if **current == *next {
+                return;
+            }
+        }
+        let _no_receivers = self.audio_route.send(next);
     }
 
     pub(crate) fn emit(&mut self, payload: Payload) {

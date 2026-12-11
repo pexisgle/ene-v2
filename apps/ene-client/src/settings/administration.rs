@@ -34,7 +34,7 @@ pub(super) fn device_chapter(
             &theme,
             cx,
         ))
-        .child(settings.voice.card(voice, &theme, cx))
+        .child(settings.voice.card(voice, studio.local.vad, &theme, cx))
         .child(policy::card(settings, &theme, cx))
         .child(plugins_section::plugins_and_danger(
             settings,

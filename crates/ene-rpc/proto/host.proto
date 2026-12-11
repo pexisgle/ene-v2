@@ -298,6 +298,18 @@ message McpToolScope {
   bool all = 1;
   repeated string names = 2;
 }
+// How much a model reasons before it answers. An unset effort leaves the
+// provider's own default.
+enum ReasoningEffort {
+  REASONING_EFFORT_UNSPECIFIED = 0;
+  REASONING_EFFORT_OFF = 1;
+  REASONING_EFFORT_MINIMAL = 2;
+  REASONING_EFFORT_LOW = 3;
+  REASONING_EFFORT_MEDIUM = 4;
+  REASONING_EFFORT_HIGH = 5;
+  REASONING_EFFORT_XHIGH = 6;
+  REASONING_EFFORT_MAX = 7;
+}
 message ModelSelection {
   enum Role {
     ROLE_UNSPECIFIED = 0;
@@ -309,6 +321,9 @@ message ModelSelection {
     ROLE_EMBEDDING = 6;
     ROLE_SYNTHESIS = 7;
     ROLE_TRANSCRIPTION = 8;
+    // The quick reply role: the fast, small model a turn defers to. It has no
+    // fallback, so a companion without one does not use this role.
+    ROLE_QUICK_REPLY = 9;
   }
   reserved 4;
   reserved "context_bytes";
@@ -317,6 +332,9 @@ message ModelSelection {
   string model = 3;
   uint32 dimensions = 5;
   optional bool image_input = 6;
+  // Unset leaves the model's own default; a level the model does not offer is
+  // refused when the selection is saved.
+  ReasoningEffort reasoning_effort = 7;
 }
 message Settings {
   repeated Connection connections = 1;
@@ -340,9 +358,17 @@ message ModelListRequest {
   string id = 1;
   ModelSelection.Role role = 2;
 }
+// The reasoning effort levels one listed model offers.
+message ModelReasoning {
+  string id = 1;
+  // The levels the model offers, lowest first. Empty when it offers none.
+  repeated ReasoningEffort levels = 2;
+}
 message ModelList {
   repeated string ids = 1;
   int64 connection_revision = 2;
+  // One entry per id in `ids`, in the same order.
+  repeated ModelReasoning reasoning = 3;
 }
 message ProviderList {
   repeated ProviderPreset presets = 1;
@@ -517,11 +543,15 @@ message AudioInput {
   bool commit = 5;
   bool interrupt = 6;
   bool diagnostic = 8;
+  bool speculative = 9;
+  bool batch_only = 10;
+  uint32 turn_detect_ms = 11;
 }
 message Transcription {
   string text = 1;
   string id = 2;
   bool is_final = 3;
+  bool turn_complete_hint = 4;
 }
 message AudioSubscription {
   string device_id = 1;

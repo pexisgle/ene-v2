@@ -153,7 +153,7 @@ impl Network {
             clients.clone(),
             device.clone(),
             speaking.subscribe(),
-            state.updates.clone(),
+            self.playback.clone(),
             scope.clone(),
         ));
         workers.spawn(observe_enabled(

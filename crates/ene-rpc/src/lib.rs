@@ -33,6 +33,9 @@ pub use client::{connect_remote, validate_remote_endpoint};
 
 pub mod pcm;
 
+mod roles;
+pub use roles::ModelKind;
+
 /// The JSON record for protected host discovery and remote settings.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct HostTarget {

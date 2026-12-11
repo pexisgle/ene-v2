@@ -116,7 +116,7 @@ fn live_speech(window: &Window) -> Option<Speech> {
     if chat::thinking(window) {
         return Some(Speech::Thinking);
     }
-    if !window.playback.utterance.is_empty() {
+    if window.playback.speaking() {
         return latest_reply(window).map(|text| Speech::Text {
             text,
             streaming: false,

@@ -376,10 +376,10 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
             let purpose = if preset.kind == w::ProviderKind::Agent {
                 Some("作業エージェント".to_owned())
             } else {
-                ROLES
+                Role::ASSIGNABLE
                     .iter()
-                    .find(|(role, _)| preset.roles.contains(&(*role).into()))
-                    .map(|(_, label)| (*label).to_owned())
+                    .find(|role| preset.roles.contains(&(**role).into()))
+                    .map(|role| super::roles::face(*role).label.to_owned())
             };
             Choice {
                 value: preset.label.clone(),

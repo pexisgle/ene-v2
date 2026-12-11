@@ -55,8 +55,9 @@
     // 宣言だけ：既知の API 形式（openai / anthropic / gemini / voicevox）
     { "id": "acme-llm", "name": "Acme", "kinds": ["llm", "embedding"], "api": "openai",
       "endpoint": "https://api.acme.ai/v1", "signup_url": "https://acme.ai/keys" },
-    // 独自 API は子プロセスで実装する
-    { "id": "acme-tts", "name": "Acme 音声", "kinds": ["tts"], "command": ["./acme-tts"] }
+    // 独自 API は子プロセスで実装する。読み上げを一文ずつ受け取るなら streaming_tts
+    { "id": "acme-tts", "name": "Acme 音声", "kinds": ["tts"], "command": ["./acme-tts"],
+      "streaming_tts": true }
   ],
   "mcp_servers": { "acme": { "command": ["./acme-mcp"], "env": { "ACME_MODE": "fast" } } },
   "agents": [{ "id": "acme-agent", "name": "Acme 調査", "command": ["./agent"] }],
@@ -67,6 +68,7 @@
 `kinds` は `llm`・`embedding`・`tts`・`stt` から選びます。各プロバイダーは `api` か `command` のどちらか一方を持ちます。`api` の `openai` は OpenAI のプロトコルを話す独自サーバーを表し、接続の `adapter` は `openai-compatible` になります。
 `command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か PATH 上のコマンドです。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
 子プロセスはプラグインフォルダーで起動し、ホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
+`streaming_tts` は任意で、既定は false です。読み上げのプロバイダーがこれを true にすると、ホストは一文ごとの `synthesize` ではなく、発話全体を一つの `synthesize/open` のセッションで読み上げます（下記）。
 
 `mcp_servers` は有効な間、ホストの作業に stdio の MCP サーバーとして加わります。`agents` は設定画面のプリセットに並び、選ぶとその ACP エージェントを動かす接続（種類 `AGENT`）になります。
 
@@ -88,11 +90,15 @@
 | `models/list` | なし | `{models: [{id}]}` |
 | `generate` | `model`、`messages`、`tools`、`max_tokens` | `{text, tool_calls: [{id, name, arguments}], stop, usage: {input_tokens, output_tokens}}` |
 | `synthesize` | `model`、`voice`、`text`、`speed`、`pitch`、`style` | `{audio}`（base64 の WAV） |
+| `synthesize/open` | `model`、`voice`、`speed`、`pitch`、`style` | `{}`（`synthesize/end` を受け取ってから） |
 | `transcribe` | `model`、`audio`（base64 の 16 kHz WAV）、`language` | `{text}` |
 | `embed` | `model`、`inputs`、`dimensions` | `{vectors}` |
 
 `messages` はよくあるチャット形式です。`role` は `system`・`user`・`assistant`・`tool` で、`user` の `content` は `{type: "text", text}` と `{type: "image", media_type, data}` の配列、`assistant` は `content` と `tool_calls`、`tool` は `tool_call_id`・`name`・`is_error`・`content` を持ちます。
 生成の途中経過は `generate/delta` 通知 `{request, text}` で送ります。`request` は元のリクエストの `id` です。`stop` が `"length"` なら長さ切れとして扱います。
+
+`synthesize/open` は読み上げのセッションで、`streaming_tts` を宣言したプロバイダーだけが使われます。ホストはこのリクエストを発話の間ずっと開いたままにし、文ができるたびに `synthesize/text` 通知 `{request, text}` で届け、発話の終わりに `synthesize/end` 通知 `{request}` を送ります。`request` は開いたリクエストの `id` です。子プロセスは音声を `synthesize/audio` 通知 `{request, pcm, rate}` で返します。`pcm` は 16 ビット little-endian モノラルの PCM を base64 にしたもので、長さは偶数、`rate` は 8000〜192000 の標本化周波数です。
+子プロセスは `synthesize/end` を受け取ったら、それまでの音声をすべて送ってから結果 `{}` を返します。ホストは結果を受け取るまでに届いた音声をすべて再生します。取り消しはほかの呼び出しと同じ `$/cancelRequest` で、セッションのタイムアウトだけは長く、600 秒です。セッションを開けなかったとき、または `streaming_tts` のないプロバイダーでは、これまでどおり一文ごとの `synthesize` で読み上げます。
 
 ### ハーネス：ACP ＋ `_ene/*` 拡張
 

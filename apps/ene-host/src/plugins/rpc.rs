@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    future::Future,
     path::Path,
     sync::{
         Arc,
@@ -107,6 +108,27 @@ impl Peer {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        let (_, answer) = self
+            .start_call(method, params, notifications, timeout, cancel.clone())
+            .await?;
+        answer.await
+    }
+
+    /// Sends `method` and answers the call's id with the future that waits for
+    /// its result.
+    ///
+    /// A call that stays open for as long as a session lasts - speech that
+    /// takes text clause by clause - needs its id before the child answers, so
+    /// the request is written here and the answer is left to the caller. The
+    /// answer borrows nothing from this peer, so it can be waited on anywhere.
+    pub(crate) async fn start_call(
+        &self,
+        method: &str,
+        params: Value,
+        notifications: Option<mpsc::Sender<(String, Value)>>,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<(u64, impl Future<Output = Result<Value>> + use<>)> {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         self.0.calls.lock().insert(
@@ -116,28 +138,44 @@ impl Peer {
                 notifications,
             },
         );
-        let forget = || self.0.calls.lock().remove(&id);
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = self.0.send(&message).await {
-            forget();
+            self.0.calls.lock().remove(&id);
             return Err(error);
         }
-        let outcome = tokio::select! {
-            () = cancel.cancelled() => Err(anyhow!("plugin call cancelled")),
-            () = self.0.closed.cancelled() => Err(anyhow!("the plugin process exited")),
-            result = tokio::time::timeout(timeout, answer) => match result {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(anyhow!("the plugin process exited")),
-                Err(_) => Err(anyhow!("the plugin did not answer in time")),
-            },
+        let peer = self.clone();
+        let answer = async move {
+            let outcome = tokio::select! {
+                () = cancel.cancelled() => Err(anyhow!("plugin call cancelled")),
+                () = peer.0.closed.cancelled() => Err(anyhow!("the plugin process exited")),
+                result = tokio::time::timeout(timeout, answer) => match result {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err(anyhow!("the plugin process exited")),
+                    Err(_) => Err(anyhow!("the plugin did not answer in time")),
+                },
+            };
+            if outcome.is_err() && peer.0.calls.lock().remove(&id).is_some() && !peer.is_closed() {
+                let _ignored = peer
+                    .0
+                    .send(&json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}))
+                    .await;
+            }
+            outcome
         };
-        if outcome.is_err() && forget().is_some() && !self.is_closed() {
-            let _ignored = self
-                .0
-                .send(&json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}))
-                .await;
+        Ok((id, answer))
+    }
+
+    /// Sends `method` as a notification: a message no child answers.
+    ///
+    /// A notification belongs to a call through its own `params.request`, which
+    /// is what lets a child route a session's text to the request it opened.
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        if self.is_closed() {
+            bail!("the plugin process exited");
         }
-        outcome
+        self.0
+            .send(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .await
     }
 }
 
@@ -258,6 +296,142 @@ done"#;
             )
             .await;
         assert!(error.is_err());
+        Ok(())
+    }
+}
+
+/// The tests a scripted child runs on both Windows and Linux: a plugin process
+/// is the same protocol everywhere, so these do not hide behind a shell.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    /// The interpreter this platform provides, or `None` when the machine has
+    /// no Python for a fake plugin child.
+    fn python() -> Option<&'static str> {
+        let program = if cfg!(windows) { "python" } else { "python3" };
+        let ready = std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        ready.then_some(program)
+    }
+
+    /// A child that prints each message it sends on a line of its own, as the
+    /// protocol asks.
+    fn spawn(program: &str, script: &str, dir: &Path, extra: &[String]) -> Result<Peer> {
+        let mut args = vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()];
+        args.extend_from_slice(extra);
+        Peer::spawn(program, &args, dir, &[])
+    }
+
+    #[tokio::test]
+    async fn an_open_call_learns_its_id_and_answers_after_the_notifications() -> Result<()> {
+        let Some(python) = python() else {
+            eprintln!("skipped: no Python interpreter for a scripted plugin child");
+            return Ok(());
+        };
+        // A session child: it remembers the id of the request it opened, sends
+        // one audio notification per clause, and answers only once the host
+        // ends the utterance.
+        let script = r#"import json, sys
+opened = None
+for line in sys.stdin:
+    message = json.loads(line)
+    name = message.get("method")
+    if name == "synthesize/open":
+        opened = message["id"]
+    elif name == "synthesize/text":
+        print(json.dumps({"jsonrpc": "2.0", "method": "synthesize/audio",
+            "params": {"request": opened, "pcm": "AQACAA==", "rate": 24000}}), flush=True)
+    elif name == "synthesize/end":
+        print(json.dumps({"jsonrpc": "2.0", "id": opened, "result": {}}), flush=True)
+"#;
+        let dir = tempfile::tempdir()?;
+        let peer = spawn(python, script, dir.path(), &[])?;
+        let (send, mut notes) = mpsc::channel(4);
+        let (id, answer) = peer
+            .start_call(
+                "synthesize/open",
+                json!({}),
+                Some(send),
+                Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(id, 1, "a fresh process answers its first request with id 1");
+        peer.notify(
+            "synthesize/text",
+            json!({"request": id, "text": "こんにちは"}),
+        )
+        .await?;
+        let (method, params) = notes.recv().await.context("no audio")?;
+        assert_eq!(method, "synthesize/audio");
+        assert_eq!(
+            (params["request"].as_u64(), &params["pcm"]),
+            (Some(id), &json!("AQACAA==")),
+            "the audio names the request it answers: {params}"
+        );
+        // The request stays open until the utterance ends.
+        tokio::pin!(answer);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut answer)
+                .await
+                .is_err(),
+            "the open request answered before the utterance ended"
+        );
+        peer.notify("synthesize/end", json!({"request": id}))
+            .await?;
+        let result = tokio::time::timeout(Duration::from_secs(10), answer).await??;
+        assert_eq!(result, json!({}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_asks_the_child_to_stop() -> Result<()> {
+        let Some(python) = python() else {
+            eprintln!("skipped: no Python interpreter for a scripted plugin child");
+            return Ok(());
+        };
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("seen");
+        // The child records every line it reads, and answers none of them.
+        let script = r#"import sys
+log = open(sys.argv[1], "a")
+for line in sys.stdin:
+    log.write(line)
+    log.flush()
+"#;
+        let peer = spawn(
+            python,
+            script,
+            dir.path(),
+            &[log.to_string_lossy().into_owned()],
+        )?;
+        let cancel = CancellationToken::new();
+        let (_, answer) = peer
+            .start_call(
+                "synthesize/open",
+                json!({}),
+                None,
+                Duration::from_secs(30),
+                cancel.clone(),
+            )
+            .await?;
+        cancel.cancel();
+        assert!(answer.await.is_err(), "a cancelled call answers an error");
+        let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if text.contains("$/cancelRequest") {
+                    return text;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the child was never asked to cancel the call")?;
+        assert!(seen.contains("synthesize/open"), "{seen}");
         Ok(())
     }
 }

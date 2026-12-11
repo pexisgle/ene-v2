@@ -171,7 +171,7 @@ fn transcript(window: &Window, theme: &Theme) -> gpui::Div {
 
 /// Interrupts a reply that is still being written or read aloud.
 fn stop_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
-    if !window.conversation().running() && window.playback.utterance.is_empty() {
+    if !window.conversation().running() && !window.playback.speaking() {
         return None;
     }
     let pod = cx.entity();
