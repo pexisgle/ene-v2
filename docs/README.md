@@ -34,8 +34,15 @@ ene の目的と共通の言葉を押さえたいときは、まず次の 2 つ�
 | [ホスト API](api.md) | ホストとクライアント間の通信仕様 |
 | [心と記憶](design/mind.md) | 人格設定、記憶、心の状態、記憶の整理、会話の圧縮、スキル記憶の設計 |
 | [作業実行の設計](design/work.md) | 作業セッション、実行ターン、スケジュール、操作の確認制御、ホスト接続保護の設計 |
+| [クライアントから作業の概念をなくす変更計画](design/work-service-removal.md) | `WorkService`・返事の停止・プレビューの削除方針、決定事項、作業項目（未実装） |
 | [クライアント設計](design/client.md) | 端末能力、知覚、身体表現、音声対話、デスクトップクライアントの統合設計 |
+| [キャラクターとコンパニオンの API を作り直す変更計画](design/host-service.md) | `HostService` の作り直し、素材としてのキャラクター、姿の受け渡し、状態の通知、エラーの種類（未実装） |
+| [端末の接続を 1 本にまとめる変更計画](design/device-connection.md) | `ClientService` の作り直し、操作の取り消し、切断の扱い、目と窓の見張りの改善（未実装） |
+| [設定の API を作り直す変更計画](design/settings-service.md) | `SettingsService` の作り直し、許可の範囲、外部との接続、プラグインの追加、履歴の消去（未実装） |
+| [画面操作をクライアントプラグインにする変更計画](design/computer-use.md) | 画面操作の特別扱いの廃止、cua-driver と computer-use-linux の導入、クライアントプラグインの MCP 対応（未実装） |
+| [音声入力と割り込みを作り直す変更計画](design/voice-input.md) | 音声入力 API の簡素化、割り込みの判定、話を聞きながらの返答準備（未実装） |
 | [ローカル推論ランタイム](design/local-models.md) | llama.cpp / whisper.cpp の管理ダウンロード、ハードウェアに応じた推奨、更新と実行 |
+| [モデルプロバイダを統一する変更計画](design/model-providers.md) | クラウド・ローカル推論・VOICEVOX の扱いと設定項目の統一（未実装） |
 | [プラグイン拡張](design/plugins.md) | 拡張領域、プロバイダーのプラグイン化、フック整合性、隔離とプライバシー保護の設計 |
 
 ## 調査資料
