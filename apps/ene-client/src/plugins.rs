@@ -10,7 +10,7 @@ pub(crate) use catalog::{Catalog, Change, Preferences, Row};
 
 use crate::overlay::{core::avatar::Command, renderer::Renderer};
 use anyhow::{Context as _, Result, ensure};
-use ene_rpc::{Capability, capability::Approval};
+use ene_rpc::Capability;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -317,12 +317,8 @@ impl ClientPlugin {
                     name: self.capability_name(&tool.name),
                     schema_json: schema.to_string(),
                     description: tool.description.clone(),
-                    approval: if tool.confirm {
-                        Approval::AlwaysConfirm
-                    } else {
-                        Approval::Standard
-                    }
-                    .into(),
+                    read_only: !tool.confirm,
+                    dialogue: true,
                     ..Default::default()
                 }
             })

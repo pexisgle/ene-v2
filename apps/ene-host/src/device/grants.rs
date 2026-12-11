@@ -155,12 +155,9 @@ pub(crate) async fn set(
     update(actor, id, device).await
 }
 
-/// The dialogue tool name of a body capability, which the model calls directly.
+/// The dialogue tool name of a capability the dialogue model may call.
 pub(crate) fn dialogue_tool(capability: &w::Capability) -> Option<String> {
-    capability
-        .name
-        .starts_with("body.")
-        .then(|| tool_name(&capability.name))
+    capability.dialogue.then(|| tool_name(&capability.name))
 }
 
 pub(crate) fn tool_name(name: &str) -> String {
@@ -183,6 +180,7 @@ fn body_capabilities_with_the_same_tool_name_are_rejected() {
     let motion = w::Capability {
         name: "body.look_at".into(),
         schema_json: "{}".into(),
+        dialogue: true,
         ..Default::default()
     };
     let shadow = w::Capability {

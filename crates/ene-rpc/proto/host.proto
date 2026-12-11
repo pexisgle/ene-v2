@@ -487,12 +487,10 @@ message Capability {
   string schema_json = 2;
   string description = 3;
   repeated string presets = 4;
-  enum Approval {
-    APPROVAL_UNSPECIFIED = 0;
-    APPROVAL_STANDARD = 1;
-    APPROVAL_ALWAYS_CONFIRM = 2;
-  }
-  Approval approval = 5;
+  // Changes nothing, so a granted call needs no approval.
+  bool read_only = 5;
+  // Also offered to the dialogue model; otherwise work alone may call it.
+  bool dialogue = 6;
 }
 message Device {
   string id = 1;

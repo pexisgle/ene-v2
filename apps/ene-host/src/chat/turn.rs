@@ -241,13 +241,13 @@ impl TurnRunner {
 
     /// The tools a quick reply answer may use.
     ///
-    /// Only the device's `body.*` gestures reach the quick reply: work,
+    /// Only the device's dialogue capabilities reach the quick reply: work,
     /// schedules, memories and skills are the head's. An execution still runs
     /// through the head's own path, so the approval a gesture needs is bound to
     /// this turn exactly as it always was.
     async fn quick_reply_tools(&self, dialogue: &Arc<Dialogue>) -> Vec<ToolDefinition> {
         super::capabilities::definitions_matching(&self.host, &dialogue.companion, |capability| {
-            capability.name.starts_with("body.")
+            capability.dialogue
         })
         .await
         .unwrap_or_else(|error| {
