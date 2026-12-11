@@ -33,6 +33,8 @@
 
 ## 能力の性質を申告する
 
+`read_only` と `dialogue` は実装済みです（2026-12-11）。ホストは `body.`・`eye.`・`work.` の名前ではなく、この 2 つで承認の要否と会話から使えるかを決めます。残る名前の判定は、この計画で消す `desktop.input` と、管理された端末の既定の許可だけです。`immediate` と `group` はまだありません。
+
 ```proto
 message Capability {
   string name = 1;

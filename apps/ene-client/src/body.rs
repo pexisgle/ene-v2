@@ -22,6 +22,8 @@ fn capability(name: &str, description: &str, schema: &Value) -> w::Capability {
         name: name.into(),
         description: description.into(),
         schema_json: schema.to_string(),
+        read_only: true,
+        dialogue: true,
         ..Default::default()
     }
 }
