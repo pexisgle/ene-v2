@@ -30,7 +30,6 @@ pub(super) enum PodState {
     Offline,
     Approval,
     Onboarding,
-    Working,
     Speaking,
     Sending,
     Streaming,
@@ -46,7 +45,6 @@ impl PodState {
             Self::Offline => "未接続",
             Self::Approval => "確認待ち",
             Self::Onboarding => "初期設定",
-            Self::Working => "作業中",
             Self::Speaking => "発話中",
             Self::Sending => "送信中",
             Self::Streaming => "返答を考え中",
@@ -60,11 +58,9 @@ impl PodState {
         match self {
             PodState::Approval | PodState::Offline => theme.danger,
             PodState::Connecting | PodState::Sending | PodState::Streaming => theme.amber,
-            PodState::Onboarding
-            | PodState::Working
-            | PodState::Speaking
-            | PodState::Listening
-            | PodState::Idle => theme.mint,
+            PodState::Onboarding | PodState::Speaking | PodState::Listening | PodState::Idle => {
+                theme.mint
+            }
         }
     }
 }
@@ -76,7 +72,6 @@ pub(super) struct PodStatus {
     pub ever_connected: bool,
     pub approvals: bool,
     pub onboarding: bool,
-    pub working: bool,
     pub speaking: bool,
     pub sending: bool,
     pub streaming: bool,
@@ -98,9 +93,6 @@ impl PodStatus {
         }
         if self.onboarding {
             return PodState::Onboarding;
-        }
-        if self.working {
-            return PodState::Working;
         }
         if self.speaking {
             return PodState::Speaking;
@@ -128,27 +120,11 @@ pub(super) fn pod_status(window: &Window) -> PodStatus {
         ever_connected: window.ever_connected,
         approvals: approvals_pending(window),
         onboarding: onboarding_companion(window).is_some(),
-        working: running_work(window).is_some(),
         speaking: window.playback.speaking(),
         sending: window.draft.as_ref().is_some_and(|draft| draft.sending),
         streaming: window.conversation().running(),
         listening: !window.voice.interim_text.is_empty() || window.voice.gate_open,
     }
-}
-
-/// The companion id this device is actively driving, if any.
-pub(super) fn running_work(window: &Window) -> Option<String> {
-    window
-        .snapshot
-        .work
-        .iter()
-        .filter(|work| work.companion_id == window.companion)
-        .find(|work| {
-            work.runs
-                .iter()
-                .any(|run| run.outcome == w::Outcome::Running)
-        })
-        .map(|work| work.id.clone())
 }
 
 /// The companion whose dialogue model is still unset, if setup is owed.
@@ -180,7 +156,6 @@ fn dock_rows(window: &Window) -> usize {
     [
         !window.notice.is_empty(),
         window.draft.as_ref().is_some_and(|draft| !draft.sending),
-        running_work(window).is_some(),
         chat::offers_greeting(window),
     ]
     .into_iter()
@@ -315,7 +290,6 @@ mod tests {
             ever_connected: state == PodState::Offline,
             approvals: state == PodState::Approval,
             onboarding: state == PodState::Onboarding,
-            working: state == PodState::Working,
             speaking: state == PodState::Speaking,
             sending: state == PodState::Sending,
             streaming: state == PodState::Streaming,
@@ -324,12 +298,11 @@ mod tests {
     }
 
     /// Every badge state in resolution order.
-    const STATES: [PodState; 10] = [
+    const STATES: [PodState; 9] = [
         PodState::Connecting,
         PodState::Offline,
         PodState::Approval,
         PodState::Onboarding,
-        PodState::Working,
         PodState::Speaking,
         PodState::Sending,
         PodState::Streaming,
@@ -337,7 +310,7 @@ mod tests {
         PodState::Idle,
     ];
 
-    /// The badge must be able to say all ten states, each with its own word.
+    /// The badge must be able to say all nine states, each with its own word.
     #[test]
     fn every_pod_state_has_its_own_status_word() {
         let mut words: Vec<&str> = STATES.iter().map(|state| state.word()).collect();
@@ -365,7 +338,6 @@ mod tests {
     fn with_live_flag(mut status: PodStatus, state: PodState) -> PodStatus {
         status.approvals |= state == PodState::Approval;
         status.onboarding |= state == PodState::Onboarding;
-        status.working |= state == PodState::Working;
         status.speaking |= state == PodState::Speaking;
         status.sending |= state == PodState::Sending;
         status.streaming |= state == PodState::Streaming;

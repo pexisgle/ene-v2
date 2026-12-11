@@ -36,10 +36,7 @@ impl Network {
     ) -> Result<()> {
         let mut avatar_status = self.renderer.as_ref().map(Renderer::status);
         let (device, watch_available) = self.register_session(&clients, &state.updates).await?;
-        let mut stream = clients
-            .state
-            .subscribe(w::SubscribeRequest::default())
-            .await?;
+        let mut stream = clients.state.subscribe(w::Empty::default()).await?;
         let first = stream
             .message::<w::Event>()
             .await?

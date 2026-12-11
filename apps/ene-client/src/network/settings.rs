@@ -80,10 +80,7 @@ pub(super) async fn save_connection(
 ) -> Result<w::Connection> {
     Ok(clients
         .settings
-        .put_connection(w::ConnectionChange {
-            connection: Some(connection).into(),
-            ..Default::default()
-        })
+        .put_connection(connection)
         .await?
         .into_owned())
 }
@@ -121,7 +118,8 @@ pub(super) fn require_probe(
 
 pub(super) async fn setup_voice(
     clients: &Clients,
-    companion_id: &str,
+    mut companion: w::Companion,
+    mut character: w::Character,
     style: String,
     preset: w::ProviderPreset,
 ) -> Result<()> {
@@ -188,43 +186,16 @@ pub(super) async fn setup_voice(
         .await?
         .into_owned();
     require_probe(&checked)?;
-    let snapshot = clients
-        .state
-        .get_snapshot(w::Empty::default())
-        .await?
-        .into_owned();
-    let mut companion = snapshot
-        .companions
-        .into_iter()
-        .find(|item| item.id == companion_id)
-        .context("companion unavailable")?;
-    let mut character = snapshot
-        .characters
-        .into_iter()
-        .find(|item| item.id == companion.character_id)
-        .context("character unavailable")?;
     if character.voice != style {
         character.voice = style;
-        clients
-            .state
-            .put_character(w::CharacterChange {
-                character: Some(character).into(),
-                ..Default::default()
-            })
-            .await?;
+        clients.state.put_character(character).await?;
     }
     if !companion.models.contains(&selection) {
         companion
             .models
             .retain(|entry| entry.role != selection.role);
         companion.models.push(selection);
-        clients
-            .state
-            .put_companion(w::CompanionChange {
-                companion: Some(companion).into(),
-                ..Default::default()
-            })
-            .await?;
+        clients.state.put_companion(companion).await?;
     }
     Ok(())
 }

@@ -73,14 +73,16 @@ pub(super) async fn validate_delete(
     {
         return Err(conflict("character is used by a companion"));
     }
-    if kind == "companion"
-        && (actor.conversations.turns.contains_key(id)
-            || actor
-                .work
-                .values()
-                .any(|work| work.session.companion_id == id))
-    {
+    if kind == "companion" && actor.conversations.turns.contains_key(id) {
         return Err(conflict("companion has an active turn"));
+    }
+    if kind == "companion"
+        && actor
+            .work
+            .values()
+            .any(|work| work.session.companion_id == id)
+    {
+        return Err(conflict("companion has running work"));
     }
     if kind == "plugin" {
         sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('removed_bundle',?,1,'true') ON CONFLICT(kind,id) DO NOTHING")

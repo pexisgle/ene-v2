@@ -352,13 +352,7 @@ fn remove_assignment(settings: &Settings, cx: &Context<Window>) -> Option<AnyEle
                 cx,
                 move |window, _, cx| {
                     window.editor().close_form();
-                    window.apply_settings(
-                        Action::PutCompanion(w::CompanionChange {
-                            companion: Some(companion.clone()).into(),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
+                    window.apply_settings(Action::PutCompanion(companion.clone()), cx);
                 },
             ))
             .into_any_element(),

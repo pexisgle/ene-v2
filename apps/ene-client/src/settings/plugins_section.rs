@@ -150,13 +150,7 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                             true,
                             theme,
                             widgets::deferred(cx, move |window, _, cx| {
-                                window.apply_settings(
-                                    Action::PutPlugin(w::PluginChange {
-                                        plugin: Some(changed.clone()).into(),
-                                        ..Default::default()
-                                    }),
-                                    cx,
-                                );
+                                window.apply_settings(Action::PutPlugin(changed.clone()), cx);
                             }),
                         ))
                         .child(widgets::action_button(
@@ -180,7 +174,7 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
                                         "プラグインを削除しますか？",
                                         label.clone(),
                                     ),
-                                    Action::DeletePlugin(w::DeleteRequest {
+                                    Action::DeletePlugin(w::Id {
                                         id: id.clone(),
                                         ..Default::default()
                                     }),
