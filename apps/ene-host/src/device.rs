@@ -201,8 +201,7 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    let read_only = helpers::read_only(capability, &args)
-        && declared.approval != w::capability::Approval::AlwaysConfirm;
+    let read_only = helpers::read_only(declared, &args);
     Ok(
         Action::new(format!("device/{}", device.id), capability, args)?
             .read_only(read_only)
@@ -467,6 +466,7 @@ mod tests {
                             capabilities: vec![w::Capability {
                                 name: "work.read".into(),
                                 schema_json: json!({"type":"object"}).to_string(),
+                                read_only: true,
                                 ..Default::default()
                             }],
                             ..Default::default()

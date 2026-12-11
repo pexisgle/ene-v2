@@ -195,11 +195,14 @@ async fn activate_fixture_device(actor: &mut Actor) -> Result<()> {
                 w::Capability {
                     name: "body.motion".into(),
                     schema_json: r#"{"type":"object"}"#.into(),
+                    read_only: true,
+                    dialogue: true,
                     ..Default::default()
                 },
                 w::Capability {
                     name: "eye.watch".into(),
                     schema_json: r#"{"type":"object"}"#.into(),
+                    read_only: true,
                     ..Default::default()
                 },
             ],

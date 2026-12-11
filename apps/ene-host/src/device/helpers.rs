@@ -7,13 +7,14 @@ use ene_rpc as w;
 use serde_json::Value;
 
 /// Whether a capability call changes nothing on the device, so it needs no
-/// approval: reads, screenshots, perception and the avatar's own gestures.
-pub(super) fn read_only(capability: &str, arguments: &serde_json::Map<String, Value>) -> bool {
-    match capability {
-        "desktop.input" => arguments.get("action").and_then(Value::as_str) == Some("screenshot"),
-        "work.read" | "work.grep" | "work.find" | "work.ls" => true,
-        name => name.starts_with("eye.") || name.starts_with("body."),
-    }
+/// approval: what the capability declares, or a screenshot.
+pub(super) fn read_only(
+    capability: &w::Capability,
+    arguments: &serde_json::Map<String, Value>,
+) -> bool {
+    capability.read_only
+        || (capability.name == "desktop.input"
+            && arguments.get("action").and_then(Value::as_str) == Some("screenshot"))
 }
 
 /// A frame is only accepted for a completed read or a screenshot, and only when

@@ -48,6 +48,8 @@ pub(crate) fn body_operation_stream(
             capabilities: vec![w::Capability {
                 name: "body.motion".into(),
                 schema_json: "{}".into(),
+                read_only: true,
+                dialogue: true,
                 ..Default::default()
             }],
             ..Default::default()
@@ -307,7 +309,7 @@ async fn cancelling_dialogue_removes_its_pending_approval_and_publishes_the_snap
             cancel: cancel.clone(),
             partial_text: String::new(),
         });
-        let action = Action::new("fixture-desktop", "body.plugin.fixture", Default::default())?
+        let action = Action::new("fixture-desktop", "body.motion", Default::default())?
             .on_device("fixture-desktop", generation);
         let mut pending = crate::approval::ask(actor, &Operation {
             companion: "ene".into(),
@@ -407,11 +409,21 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
         w::Device {
             id: "fixture-desktop".into(),
             eyes_enabled: true,
-            capabilities: vec![w::Capability {
-                name: "eye.watch".into(),
-                schema_json: r#"{"type":"object"}"#.into(),
-                ..Default::default()
-            }],
+            capabilities: vec![
+                w::Capability {
+                    name: "eye.watch".into(),
+                    schema_json: r#"{"type":"object"}"#.into(),
+                    read_only: true,
+                    ..Default::default()
+                },
+                w::Capability {
+                    name: "body.motion".into(),
+                    schema_json: r#"{"type":"object"}"#.into(),
+                    read_only: true,
+                    dialogue: true,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         },
     )
@@ -420,7 +432,7 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
         actor,
         w::DeviceCapabilityChange {
             device_id: "fixture-desktop".into(),
-            names: vec!["eye.watch".into()],
+            names: vec!["eye.watch".into(), "body.motion".into()],
             ..Default::default()
         },
     )
