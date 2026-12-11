@@ -1,4 +1,4 @@
-//! Optional starter personas for a new character.
+//! Optional starter personas for a new companion.
 
 use super::*;
 

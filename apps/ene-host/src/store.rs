@@ -123,7 +123,6 @@ macro_rules! setting {
     };
 }
 
-setting!(Character, "character");
 setting!(Companion, "companion");
 setting!(Connection, "connection");
 setting!(Plugin, "plugin");

@@ -45,47 +45,20 @@ impl Actor {
         })
     }
 
-    pub(crate) async fn put_character(&mut self, request: w::Character) -> Result<w::Character> {
-        let mut value = request;
-        let profile = value
-            .profile
-            .as_option()
-            .ok_or_else(|| invalid("profile required"))?;
-        validate_profile(profile)?;
-        if value.id.is_empty() {
-            value.id = id();
-        }
-        identifier(&value.id)?;
-        let saved = save_setting(&self.db, value).await?;
-        self.announce_snapshot().await?;
-        Ok(saved)
-    }
-
+    /// Saves a companion whole. A write based on an older revision is
+    /// refused, so two editors never silently undo each other.
     pub(crate) async fn put_companion(&mut self, request: w::Companion) -> Result<w::Companion> {
         let mut value = request;
         if value.id.is_empty() {
             value.id = id();
         }
         identifier(&value.id)?;
+        companion::validate(&value)?;
         let mut db = self.db.acquire().await?;
-        let character = store::get::<w::Character>(&mut db, "character", &value.character_id)
-            .await?
-            .ok_or_else(|| missing("character not found"))?;
-        if value.name.trim().is_empty() {
-            value.name = character.profile.name.clone();
+        let stored = store::get::<w::Companion>(&mut db, "companion", &value.id).await?;
+        if stored.map_or(0, |stored| stored.revision) != value.revision {
+            return Err(conflict("companion changed since it was read"));
         }
-        if (!value.avatar_override.is_set() || !value.voice_override.is_set())
-            && let Some(previous) =
-                store::get::<w::Companion>(&mut db, "companion", &value.id).await?
-        {
-            if !value.avatar_override.is_set() {
-                value.avatar_override = previous.avatar_override;
-            }
-            if !value.voice_override.is_set() {
-                value.voice_override = previous.voice_override;
-            }
-        }
-        companion::validate_overrides(&value)?;
         let mut roles = std::collections::HashSet::new();
         for model in &value.models {
             if model.model.is_empty()
@@ -265,8 +238,8 @@ fn validate_effort(
 }
 
 pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
-    if profile.name.trim().is_empty() || serde_json::to_vec(profile)?.len() > 16_000 {
-        return Err(invalid("profile must have a name and fit within 16 KiB"));
+    if serde_json::to_vec(profile)?.len() > 16_000 {
+        return Err(invalid("profile must fit within 16 KiB"));
     }
     Ok(())
 }

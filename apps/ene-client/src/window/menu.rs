@@ -258,10 +258,7 @@ fn avatar_controls(window: &Window, theme: &Theme, cx: &Context<Window>) -> Opti
         .companions
         .iter()
         .find(|c| c.id == window.companion)?;
-    let scale = companion
-        .avatar_override
-        .size_percent
-        .unwrap_or(window.local.avatar_scale);
+    let scale = companion.size_percent.unwrap_or(window.local.avatar_scale);
     let step_button = |button_id, label, kind, step| {
         let id = companion.id.clone();
         circle_icon_button(
@@ -332,14 +329,10 @@ fn resize_companion(window: &mut Window, id: &str, step: f32) {
     else {
         return;
     };
-    let mut avatar = std::mem::take(&mut companion.avatar_override)
-        .into_option()
-        .unwrap_or_default();
-    let current = avatar.size_percent.unwrap_or(window.local.avatar_scale);
+    let current = companion.size_percent.unwrap_or(window.local.avatar_scale);
     let next = (current + step).clamp(50.0, 200.0);
     if next != current {
-        avatar.size_percent = Some(next);
-        companion.avatar_override = Some(avatar).into();
+        companion.size_percent = Some(next);
         window.submit(Action::PutCompanion(companion));
     }
 }

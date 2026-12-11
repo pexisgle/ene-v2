@@ -1,54 +1,21 @@
-//! The character list of `コンパニオン`: identity, actions and the inline
-//! persona editor.
+//! The character list of `コンパニオン`: registered materials a companion can
+//! copy from. They never change, so a row only names its parts and deletes.
 
 use super::*;
-use crate::ui::widgets::ButtonStyle;
 
-/// One character card: identity, actions and the inline persona editor.
-pub(super) fn row(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    character: &w::Character,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let id = character.id.clone();
-    let editing = settings.editing(Form::Character, &id);
-    let row = div()
-        .w_full()
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .gap(px(12.))
-        .child(div().flex_1().min_w_0().child(identity(character, theme)))
-        .child(actions(snapshot, character, editing, cx));
-    let editor = editing.then(|| character_form::render(settings, cx));
-    widgets::card(theme)
-        .child(row)
-        .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
-        .when(settings.editing(Form::Package, &id), |card| {
-            card.child(widgets::expansion_fence(
-                theme,
-                forms::form_body(settings, Form::Package, cx),
-            ))
-        })
-        .into_any_element()
-}
-
-/// The name above the persona and avatar summary.
-fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
-    let avatar = if character.avatar.is_empty() {
-        "アバター未設定".to_owned()
-    } else {
-        format!("VRM: {}", character.avatar)
-    };
-    let persona = character.profile.persona.clone();
-    let summary = if persona.is_empty() {
-        avatar
-    } else {
-        format!("{persona} ・ {avatar}")
-    };
-    div()
+/// One character card: its name, the parts it holds and its menu.
+pub(super) fn row(character: &w::Character, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    let parts = [
+        (character.profile.is_set(), "心"),
+        (!character.avatar.is_empty(), "姿"),
+        (!character.voice.is_empty(), "声"),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| present.then_some(name))
+    .collect::<Vec<_>>()
+    .join("・");
+    let identity = div()
+        .flex_1()
         .min_w_0()
         .v_flex()
         .gap(px(2.))
@@ -58,100 +25,37 @@ fn identity(character: &w::Character, theme: &Theme) -> AnyElement {
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme.ink)
                 .truncate()
-                .child(character.profile.name.clone()),
+                .child(character.name.clone()),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.ink_muted)
                 .truncate()
-                .child(summary),
-        )
-        .into_any_element()
-}
-
-/// Keep editing on the row and occasional operations in its menu.
-fn actions(
-    snapshot: &w::Snapshot,
-    character: &w::Character,
-    editing: bool,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let in_use = snapshot
-        .companions
-        .iter()
-        .any(|companion| companion.character_id == character.id);
-    let mut commands = Vec::new();
-    commands.push(export_button(character, cx));
-    commands.push(delete_button(character, in_use, cx));
-    div()
-        .flex_none()
+                .child(parts),
+        );
+    let row = div()
+        .w_full()
+        .px(px(16.))
+        .py(px(12.))
         .h_flex()
-        .gap(px(6.))
-        .child(edit_button(character, editing, cx))
+        .gap(px(12.))
+        .child(identity)
         .child(action_menu::menu(
             format!("character-actions-{}", character.id),
-            format!("{}の操作", character.profile.name),
-            commands,
-        ))
-        .into_any_element()
+            format!("{}の操作", character.name),
+            vec![delete_button(character, cx)],
+        ));
+    widgets::card(theme).child(row).into_any_element()
 }
 
-/// Opens and closes the inline persona editor of this character.
-fn edit_button(character: &w::Character, editing: bool, cx: &Context<Window>) -> AnyElement {
+/// Deletes the character once the confirmation card is answered. Companions
+/// that copied from it keep their copies.
+fn delete_button(character: &w::Character, cx: &Context<Window>) -> action_menu::Command {
     let id = character.id.clone();
-    widgets::action_button(
-        format!("{id}-character"),
-        if editing { "閉じる" } else { "編集" },
-        ButtonStyle::new(if editing { Tone::Soft } else { Tone::Ghost }),
-        cx,
-        {
-            let target = id;
-            let character = character.clone();
-            move |window, gpui, cx| {
-                if window.editor().editing(Form::Character, &target) {
-                    window.editor().close_form();
-                } else {
-                    character_form::open(window, character.clone(), gpui, cx);
-                }
-                cx.notify();
-            }
-        },
-    )
-}
-
-/// Opens the package form that writes this character out to disk.
-fn export_button(character: &w::Character, cx: &Context<Window>) -> action_menu::Command {
-    action_menu::Command::new("書き出し", Icon::Download, cx, {
-        let character = character.clone();
-        move |window, gpui, cx| {
-            let subject = character.id.clone();
-            let settings = window.editor();
-            settings.character = character.clone();
-            settings.export_profile = true;
-            settings.export_avatar = true;
-            settings.export_voice = true;
-            let specs = [FieldSpec::line("保存先ファイルパス", String::new())];
-            settings.open(Form::Package, subject, specs, gpui, cx);
-            cx.notify();
-        }
-    })
-}
-
-/// Deletes the character once the confirmation card is answered.
-fn delete_button(
-    character: &w::Character,
-    in_use: bool,
-    cx: &Context<Window>,
-) -> action_menu::Command {
-    let id = character.id.clone();
-    let name = character.profile.name.clone();
+    let name = character.name.clone();
     action_menu::Command::new(
-        if in_use {
-            "使用中のため削除不可"
-        } else {
-            "キャラクターを削除"
-        },
+        "キャラクターを削除",
         Icon::Trash,
         cx,
         move |window, gpui, cx| {
@@ -166,5 +70,4 @@ fn delete_button(
             );
         },
     )
-    .enabled(!in_use)
 }

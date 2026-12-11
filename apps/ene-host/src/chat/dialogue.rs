@@ -254,12 +254,6 @@ async fn conversation(
     history_budget: usize,
     notices: Vec<String>,
 ) -> Result<Conversation> {
-    let character = {
-        let mut db = actor.db.acquire().await?;
-        store::get::<w::Character>(&mut db, "character", &companion.character_id)
-            .await?
-            .ok_or_else(|| missing("character not found"))?
-    };
     let mut mind = crate::memory::mind(actor, &companion.id).await?;
     ene_core::mind::expire_emotion(&mut mind.emotion, mind.observed_at, now());
     let memories = crate::memory::recall(actor, &companion.id, &input).await?;
@@ -275,8 +269,8 @@ async fn conversation(
         .map_or("", |summary| summary.text.as_str());
     let history = journal.prompt_history(turn, history_budget).await?;
     Ok(Conversation {
-        system: crate::character::persona(character.profile.into_option().unwrap_or_default())
-            .dialogue_prompt(&companion.name),
+        system: crate::character::persona(companion.name.clone(), (*companion.profile).clone())
+            .dialogue_prompt(),
         summary: summary.into(),
         history,
         state: mind,
