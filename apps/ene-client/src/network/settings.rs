@@ -119,7 +119,6 @@ pub(super) fn require_probe(
 pub(super) async fn setup_voice(
     clients: &Clients,
     mut companion: w::Companion,
-    mut character: w::Character,
     style: String,
     preset: w::ProviderPreset,
 ) -> Result<()> {
@@ -186,11 +185,8 @@ pub(super) async fn setup_voice(
         .await?
         .into_owned();
     require_probe(&checked)?;
-    if character.voice != style {
-        character.voice = style;
-        clients.state.put_character(character).await?;
-    }
-    if !companion.models.contains(&selection) {
+    if companion.voice != style || !companion.models.contains(&selection) {
+        companion.voice = style;
         companion
             .models
             .retain(|entry| entry.role != selection.role);

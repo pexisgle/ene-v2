@@ -29,16 +29,9 @@ pub struct Persona {
 }
 
 impl Persona {
-    pub fn dialogue_prompt(&self, companion: &str) -> String {
-        format!(
-            "{SYSTEM}\nコンパニオン名: {companion}\n人格設定: {}",
-            self.prompt()
-        )
-    }
-
-    pub fn prompt(&self) -> String {
+    pub fn dialogue_prompt(&self) -> String {
         let mut prompt = format!(
-            "名前: {}\n人格の核: {}\n話し方: {}\n",
+            "{SYSTEM}\n人格設定:\n名前: {}\n人格の核: {}\n話し方: {}\n",
             self.name, self.persona, self.speech
         );
         for (label, items) in [

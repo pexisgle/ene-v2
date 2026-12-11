@@ -36,18 +36,18 @@ message Notice {
   string text = 2;
 }
 message Profile {
-  string name = 1;
-  string persona = 2;
-  string speech = 3;
-  repeated string facets = 4;
-  repeated string examples = 5;
-  repeated string background = 6;
-  repeated string expressions = 7;
+  string persona = 1;
+  string speech = 2;
+  repeated string facets = 3;
+  repeated string examples = 4;
+  repeated string background = 5;
+  repeated string expressions = 6;
 }
+// A registered material: any of a mind, an avatar and a voice. It never changes.
 message Character {
   string id = 1;
-  int64 revision = 2;
-  Profile profile = 3;
+  string name = 2;
+  optional Profile profile = 3;
   string avatar = 4;
   string voice = 5;
   VoiceTuning voice_tuning = 6;
@@ -57,51 +57,34 @@ message VoiceTuning {
   float pitch = 2;
   string style = 3;
 }
+// A companion owns copies of its mind, avatar and voice.
 message Companion {
   string id = 1;
   int64 revision = 2;
-  string character_id = 3;
-  string name = 4;
+  string name = 3;
+  Profile profile = 4;
   repeated ModelSelection models = 5;
   bool resident = 6;
-  AvatarOverride avatar_override = 7;
-  VoiceOverride voice_override = 8;
-}
-message AvatarOverride {
-  optional string model = 1;
-  optional string monitor = 2;
-  AvatarPosition position = 3;
-  optional float size_percent = 4;
-}
-message AvatarPosition {
-  float x = 1;
-  float y = 2;
-}
-message VoiceOverride {
-  optional string speaker = 1;
-  optional float speed = 2;
-  optional float pitch = 3;
-  optional string style = 4;
+  string avatar = 7;
+  string voice = 8;
+  VoiceTuning voice_tuning = 9;
+  // Where the avatar stands is each desktop's own choice and stays there.
+  optional float size_percent = 10;
 }
 message CharacterPackage {
   uint32 version = 1;
-  optional Profile profile = 2;
-  bytes avatar = 3;
-  optional string voice = 4;
-  repeated string warnings = 5;
+  string name = 2;
+  optional Profile profile = 3;
+  bytes avatar = 4;
+  optional string voice = 5;
   VoiceTuning voice_tuning = 6;
+  repeated string warnings = 7;
 }
 message ExportRequest {
-  string id = 1;
+  string companion_id = 1;
   bool profile = 2;
   bool avatar = 3;
   bool voice = 4;
-  // An avatar-only export of this companion's VRM override.
-  string companion_id = 5;
-}
-message ImportRequest {
-  CharacterPackage package = 1;
-  string character_id = 2;
 }
 message Mind {
   int64 revision = 1;
@@ -681,12 +664,11 @@ message LocalSetupRequest {
 
 service HostService {
   rpc Subscribe(Empty) returns (stream Event);
-  rpc PutCharacter(Character) returns (Character);
   rpc DeleteCharacter(Id) returns (Empty);
   rpc PutCompanion(Companion) returns (Companion);
   rpc DeleteCompanion(Id) returns (Empty);
   rpc ExportCharacter(ExportRequest) returns (CharacterPackage);
-  rpc ImportCharacter(ImportRequest) returns (Character);
+  rpc ImportCharacter(CharacterPackage) returns (Character);
 }
 
 service ChatService {

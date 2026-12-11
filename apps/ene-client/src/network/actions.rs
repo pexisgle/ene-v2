@@ -19,7 +19,6 @@ pub(super) async fn call(
         | Action::DeletePlugin(_) => call_write(clients, updates, action).await,
         Action::Answer(_)
         | Action::DeviceCapabilities(_)
-        | Action::PutCharacter(_)
         | Action::DeleteCharacter(_)
         | Action::PutCompanion(_)
         | Action::DeleteCompanion(_) => call_plain(clients, action).await,
@@ -86,7 +85,6 @@ async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
         Action::DeviceCapabilities(query) => {
             clients.device.set_capabilities(query).await.map(drop)?;
         }
-        Action::PutCharacter(query) => clients.state.put_character(query).await.map(drop)?,
         Action::DeleteCharacter(query) => clients.state.delete_character(query).await.map(drop)?,
         Action::PutCompanion(query) => clients.state.put_companion(query).await.map(drop)?,
         Action::DeleteCompanion(query) => clients.state.delete_companion(query).await.map(drop)?,
@@ -136,11 +134,10 @@ async fn call_setup(
         }
         Action::SetupVoice {
             companion,
-            character,
             style,
             preset,
         } => {
-            setup_voice(clients, *companion, *character, style, preset).await?;
+            setup_voice(clients, *companion, style, preset).await?;
             reload(clients, updates).await
         }
         Action::SetupSearch { connection, secret } => {
@@ -293,14 +290,8 @@ async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() as u64 <= LIMIT, "character file too large");
-    let package = serde_json::from_slice(&bytes)?;
-    clients
-        .state
-        .import_character(w::ImportRequest {
-            package: Some(package).into(),
-            ..Default::default()
-        })
-        .await?;
+    let package: w::CharacterPackage = serde_json::from_slice(&bytes)?;
+    clients.state.import_character(package).await?;
     Ok(())
 }
 

@@ -427,11 +427,6 @@ impl Window {
 
     pub(crate) fn start_voice_setup(&mut self, style: String, cx: &mut Context<Self>) {
         if let Some(companion) = layout::onboarding_companion(self)
-            && let Some(character) = self
-                .snapshot
-                .characters
-                .iter()
-                .find(|item| item.id == companion.character_id)
             && let Some(preset) = self
                 .settings
                 .presets
@@ -441,7 +436,6 @@ impl Window {
             self.start_setup(
                 Action::SetupVoice {
                     companion: Box::new(companion.clone()),
-                    character: Box::new(character.clone()),
                     style,
                     preset: preset.clone(),
                 },

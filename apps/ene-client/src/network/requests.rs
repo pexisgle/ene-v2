@@ -69,7 +69,6 @@ async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action
 #[derive(Clone, Copy)]
 enum Saving {
     Connection,
-    Character,
     Companion,
     Rule,
     Other,
@@ -79,7 +78,6 @@ impl Saving {
     fn of(action: &Action) -> Self {
         match action {
             Action::PutConnection(..) | Action::SetupSearch { .. } => Self::Connection,
-            Action::PutCharacter(_) => Self::Character,
             Action::PutCompanion(_) => Self::Companion,
             Action::PutRule(_) => Self::Rule,
             _ => Self::Other,
@@ -106,15 +104,15 @@ fn explain(saving: Saving, message: &str) -> &str {
         (Saving::Connection, "provider options must be a JSON object") => {
             "詳細設定には JSON オブジェクトを入力してください。"
         }
-        (Saving::Character, "profile must have a name and fit within 16 KiB") => {
-            "キャラクターの名前を入力してください。プロフィール全体は 16 KiB 以内に収めてください。"
+        (Saving::Companion, "companion name required") => "名前を入力してください。",
+        (Saving::Companion, "profile must fit within 16 KiB") => {
+            "性格の設定は 16 KiB 以内に収めてください。"
         }
-        (Saving::Companion, "character not found") => "キャラクターを選んでください。",
-        (Saving::Companion, "invalid companion avatar override") => {
-            "「アバターと配置」の値を確認してください。表示サイズは 50〜200 で指定します。"
+        (Saving::Companion, "invalid companion settings") => {
+            "アバターと声の値を確認してください。表示サイズは 50〜200 で指定します。"
         }
-        (Saving::Companion, "invalid companion voice override") => {
-            "「声と読み上げ」の値を確認してください。話速は 0.5〜2.0、音高は -0.15〜0.15 で指定します。"
+        (Saving::Companion, "companion changed since it was read") => {
+            "ほかの画面で変更されています。開き直してから保存してください。"
         }
         (Saving::Companion, "model role must be assigned once") => "モデル ID を指定してください。",
         (Saving::Companion, "provider not found") => "接続先を選んでください。",

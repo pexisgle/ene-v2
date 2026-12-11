@@ -14,7 +14,6 @@ type MenuHandler = dyn Fn(&mut GpuiWindow, &mut App);
 pub(super) struct Command {
     label: &'static str,
     icon: Icon,
-    enabled: bool,
     press: Rc<MenuHandler>,
 }
 
@@ -28,21 +27,14 @@ impl Command {
         Self {
             label,
             icon,
-            enabled: true,
             press: Rc::new(widgets::deferred(cx, press)),
         }
-    }
-
-    pub(super) fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
     }
 
     fn item(&self) -> PopupMenuItem {
         let press = self.press.clone();
         PopupMenuItem::new(self.label)
             .icon(self.icon)
-            .disabled(!self.enabled)
             .on_click(move |_, window, cx| {
                 // Let the menu restore focus before the action opens an editor or a confirmation.
                 let press = press.clone();
