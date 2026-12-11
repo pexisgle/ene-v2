@@ -35,12 +35,8 @@ pub(super) fn apply_update(
             this.persist();
         }
         Update::Voice(diagnostics) => this.voice = diagnostics,
-        Update::Transcription {
-            text,
-            is_final,
-            diagnostic,
-        } => {
-            transcription(this, text, is_final, diagnostic);
+        Update::Transcription { text, is_final } => {
+            this.voice.interim_text = if is_final { String::new() } else { text };
         }
         Update::Models {
             connection,
@@ -65,7 +61,6 @@ pub(super) fn apply_update(
             this.settings.remote_current = endpoint;
             this.notice = "既定のホスト接続先を保存しました。".into();
         }
-        Update::BargeIn => this.playback.interrupt(),
         Update::Speaking => {}
         Update::AudioError(message) => this.notice = message,
         Update::Notice(text) => this.notice = text,
@@ -101,17 +96,6 @@ pub(super) fn apply_update(
         }
     }
     cx.notify();
-}
-
-fn transcription(this: &mut Window, text: String, is_final: bool, diagnostic: bool) {
-    if is_final {
-        this.voice.interim_text.clear();
-        if diagnostic {
-            this.settings.voice.transcript = text;
-        }
-    } else {
-        this.voice.interim_text = text;
-    }
 }
 
 fn connection(

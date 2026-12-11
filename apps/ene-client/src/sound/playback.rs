@@ -47,6 +47,11 @@ const LOW_WATERMARK_MS: usize = 120;
 const RELEASE_MS: u32 = 3;
 /// How long the output fades back in when samples return after a dry spell.
 const ATTACK_MS: u32 = 5;
+/// How loud a reply stays while the user speaks over it.
+const DUCK_GAIN: f32 = 0.25;
+/// How far the gain moves toward its target each device frame: about 10 ms
+/// from full to ducked at 48 kHz, quick but without a click.
+const DUCK_STEP: f32 = 0.002;
 
 /// The flags the producer and the output callback exchange without a lock.
 #[derive(Default)]
@@ -61,6 +66,8 @@ struct Shared {
     failed: AtomicBool,
     /// Set by the callback once an ended utterance has fully played.
     drained: AtomicBool,
+    /// Set while the user speaks, so the reply plays on quietly.
+    ducked: AtomicBool,
 }
 
 pub(crate) struct Playback {
@@ -282,6 +289,10 @@ impl Playback {
         true
     }
 
+    pub(crate) fn duck(&self, on: bool) {
+        self.shared.ducked.store(on, Ordering::Relaxed);
+    }
+
     pub(crate) fn interrupt(&mut self) {
         if !self.utterance.is_empty() {
             self.interrupted.clone_from(&self.utterance);
@@ -313,6 +324,7 @@ enum Command {
     Warm,
     Push(Box<AudioOutput>),
     Interrupt,
+    Duck(bool),
     Clear,
     SetSpeaker(bool),
     Shutdown,
@@ -407,6 +419,11 @@ impl PlaybackHandle {
         self.send(Command::Interrupt);
     }
 
+    /// Lowers the reply while the user speaks, or brings it back.
+    pub(crate) fn duck(&self, on: bool) {
+        self.send(Command::Duck(on));
+    }
+
     pub(crate) fn clear(&self) {
         self.send(Command::Clear);
     }
@@ -473,6 +490,7 @@ impl Player {
             Command::Warm => self.warm(),
             Command::Push(packet) => self.push(&packet),
             Command::Interrupt => self.playback.interrupt(),
+            Command::Duck(on) => self.playback.duck(on),
             Command::Clear => self.playback.clear(),
             Command::SetSpeaker(enabled) => self.speaker(enabled),
             Command::Shutdown => {}
@@ -651,6 +669,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     let failure = Arc::clone(&shared);
     let mut played = 0_u64;
     let mut declick = Declicker::default();
+    let mut gain = 1.0_f32;
     device.build_output_stream(
         *config,
         move |buffer: &mut [T], _| {
@@ -665,6 +684,11 @@ fn output<T: SizedSample + FromSample<f32>>(
             }
             let count = buffer.len() / channels;
             let mut energy = 0.0;
+            let target = if shared.ducked.load(Ordering::Relaxed) {
+                DUCK_GAIN
+            } else {
+                1.0
+            };
             for slot in buffer.chunks_mut(channels) {
                 let popped = match consumer.pop() {
                     Ok(sample) => {
@@ -673,7 +697,8 @@ fn output<T: SizedSample + FromSample<f32>>(
                     }
                     Err(_) => None,
                 };
-                let sample = declick.render(popped, rate);
+                gain += (target - gain).clamp(-DUCK_STEP, DUCK_STEP);
+                let sample = declick.render(popped, rate) * gain;
                 // The echo canceller's reference: never a lock, never an
                 // allocation, and a full ring only drops the reference. Every
                 // rendered frame is published, the decays and the fades

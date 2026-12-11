@@ -117,8 +117,6 @@ pub(crate) struct Network {
     pub voice: Option<mpsc::UnboundedReceiver<crate::sound::VoiceEvent>>,
     /// The output device, which lives on its own thread.
     pub playback: crate::sound::PlaybackHandle,
-    /// Set when the recognizer already knows where the current turn ends.
-    pub early_commit: crate::sound::Signal,
     /// Avatar interactions the renderer saw, such as a click.
     pub perception: tokio::sync::broadcast::Sender<crate::overlay::renderer::AvatarTouch>,
     /// The `eye.watch` rule the host registered.
@@ -203,7 +201,6 @@ pub(crate) enum Update {
     Transcription {
         text: String,
         is_final: bool,
-        diagnostic: bool,
     },
     /// Model or speaker ids, attributed to the connection that served them,
     /// with the effort levels each model offers.
@@ -225,7 +222,6 @@ pub(crate) enum Update {
     Speaking,
     /// The audio output device could not be opened.
     AudioError(String),
-    BargeIn,
     Notice(String),
     SendResult {
         message_id: String,
@@ -281,7 +277,6 @@ impl Network {
                 activations: activation.subscribe(),
                 device: self.device.id.clone(),
                 playback: self.playback.clone(),
-                early_commit: self.early_commit.clone(),
                 updates: updates.clone(),
                 stop: self.stop.clone(),
             }));

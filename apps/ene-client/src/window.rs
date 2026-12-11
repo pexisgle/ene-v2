@@ -23,8 +23,8 @@ use crate::{
     overlay::renderer::Renderer,
     settings::{Chapter, Settings, SetupStep},
     sound::{
-        Capture, PlaybackHandle, Signal, TurnMode, VadPause, VadPreset, VadSensitivity,
-        VoiceDiagnostics, VoiceEvent, VoiceModelWiring,
+        Capture, PlaybackHandle, VadPause, VadPreset, VadSensitivity, VoiceDiagnostics, VoiceEvent,
+        VoiceModelWiring,
     },
     ui::{
         icons::{Icon, icon},
@@ -97,8 +97,6 @@ pub(crate) struct Window {
     local: Local,
     renderer: Option<Renderer>,
     playback: PlaybackHandle,
-    /// The hint the recognizer sets when it knows where the turn ends.
-    early_commit: Signal,
     capture: Option<Capture>,
     /// The hot-swap slot the background voice model loader fills.
     models: VoiceModelWiring,
@@ -125,7 +123,6 @@ pub(crate) struct WindowInit {
     pub managed_host: bool,
     pub events: mpsc::UnboundedSender<VoiceEvent>,
     pub playback: PlaybackHandle,
-    pub early_commit: Signal,
     pub models: VoiceModelWiring,
 }
 
@@ -148,7 +145,6 @@ impl Window {
             managed_host,
             events,
             playback,
-            early_commit,
             models,
         } = init;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("メッセージを入力…"));
@@ -228,7 +224,6 @@ impl Window {
             local,
             renderer,
             playback,
-            early_commit,
             capture: None,
             models,
             voice: VoiceDiagnostics::default(),
@@ -579,35 +574,12 @@ impl Window {
         );
     }
 
-    /// Turns the early pause hint on or off, so a recognized turn ends as soon
-    /// as the recognizer is sure of it.
-    pub(crate) fn set_vad_speculative(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.set_vad(
-            VadPreset {
-                speculative: enabled,
-                ..self.local.vad
-            },
-            cx,
-        );
-    }
-
     /// Turns the echo canceller on or off, so the speaker's reply never opens
     /// the gate as if the user had spoken.
     pub(crate) fn set_vad_aec(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.set_vad(
             VadPreset {
                 aec_enabled: enabled,
-                ..self.local.vad
-            },
-            cx,
-        );
-    }
-
-    /// Picks how the gate decides an utterance is finished.
-    pub(crate) fn set_vad_turn_mode(&mut self, turn_mode: TurnMode, cx: &mut Context<Self>) {
-        self.set_vad(
-            VadPreset {
-                turn_mode,
                 ..self.local.vad
             },
             cx,
