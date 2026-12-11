@@ -94,7 +94,7 @@ pub(crate) struct Models {
 pub(crate) struct Model {
     pub selection: ModelSelection,
     pub connection: Connection,
-    adapter: Adapter,
+    pub(crate) adapter: Adapter,
     pub(crate) metadata: catalog::ModelMetadata,
     input_limit: Option<u32>,
     pub(crate) http: DynHttpClient,
@@ -103,19 +103,27 @@ pub(crate) struct Model {
     cache_key: String,
 }
 
+/// How a model is spoken to, decided once when it is resolved. Every role
+/// (completion, embedding, speech, transcription) dispatches on this one value,
+/// so the code that uses a model never asks which provider serves it.
 #[derive(Clone)]
-enum Adapter {
+pub(crate) enum Adapter {
+    /// A server that speaks OpenAI's protocol.
     Compatible(Box<OpenAI>),
+    /// A provider Rig knows natively (OpenAI, Anthropic, Gemini, OpenRouter).
     Native(Box<Native>),
+    /// A VOICEVOX-compatible speech engine.
     Voicevox,
+    /// A plugin's own JSON-RPC process.
     Plugin(Box<PluginProvider>),
-    /// The host's own local runtime before a model is chosen: it lists the
-    /// installed models and serves nothing.
-    LocalCatalog(crate::local::Local),
+    /// An OpenAI-compatible server whose transcription takes a raw WAV body.
+    Raw(Box<OpenAI>),
+    /// One of the host's own engines, reached over OpenAI's protocol.
+    Local(crate::local::catalog::Engine, Box<OpenAI>),
 }
 
 #[derive(Clone)]
-struct Native {
+pub(crate) struct Native {
     provider: ProviderId,
     config: ProviderConfig,
 }
@@ -349,8 +357,11 @@ impl Models {
                 Adapter::Voicevox
             }
             "sakura" if synthesis => Adapter::Voicevox,
-            "openai-compatible" | "sakura" | "raw" => Adapter::Compatible(Box::new(
+            "openai-compatible" | "sakura" => Adapter::Compatible(Box::new(
                 compatible_config(&base, connection.adapter == "sakura").connect(http.clone()),
+            )),
+            "raw" => Adapter::Raw(Box::new(
+                compatible_config(&base, false).connect(http.clone()),
             )),
             other => {
                 let provider = rig_id(other)
@@ -393,23 +404,6 @@ impl Models {
         connection: Connection,
     ) -> Result<Model> {
         let mut metadata = catalog::ModelMetadata::default();
-        if selection.model.is_empty() {
-            return Ok(Model {
-                cache_key: role_name(&selection),
-                selection,
-                connection,
-                adapter: Adapter::LocalCatalog(self.local.clone()),
-                metadata,
-                input_limit: None,
-                http: DynHttpClient::new(transport::ConnectionHttp::new(
-                    &Connection::default(),
-                    &url::Url::parse("http://127.0.0.1/")?,
-                    None,
-                    self.http.clone(),
-                )?),
-                endpoint: String::new(),
-            });
-        }
         let spec = crate::local::catalog::spec(&selection.model)
             .ok_or_else(|| invalid("unknown local model"))?;
         let running = self
@@ -438,14 +432,35 @@ impl Models {
             cache_key: role_name(&selection),
             selection,
             connection,
-            adapter: Adapter::Compatible(Box::new(
-                compatible_config(&base, false).connect(http.clone()),
-            )),
+            adapter: Adapter::Local(
+                spec.engine,
+                Box::new(compatible_config(&base, false).connect(http.clone())),
+            ),
             metadata,
             input_limit: None,
             http,
             endpoint: base,
         })
+    }
+
+    /// The models `connection` offers for `role`. The host's own runtime lists
+    /// its installed models without starting any of them.
+    pub(crate) async fn list(
+        &self,
+        role: Option<ModelRole>,
+        connection: Connection,
+    ) -> Result<Vec<String>> {
+        let role = role.filter(|role| *role != ModelRole::Unspecified);
+        if connection.adapter == crate::local::ADAPTER {
+            return Ok(self.local.models_for(role));
+        }
+        let selection = ModelSelection {
+            role: role.unwrap_or(ModelRole::Unspecified).into(),
+            ..Default::default()
+        };
+        let model = self.model(selection, connection).await?;
+        self.verify_openrouter_key(&model).await?;
+        model.models().await
     }
 
     pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
@@ -489,9 +504,24 @@ impl Model {
         }
     }
 
+    /// The name a trace reports this model's protocol by.
+    pub(crate) fn protocol(&self) -> &'static str {
+        match &self.adapter {
+            Adapter::Plugin(_) => "plugin",
+            Adapter::Voicevox => "voicevox",
+            Adapter::Local(..) => "local",
+            Adapter::Native(native) if matches!(native.config, ProviderConfig::Gemini(_)) => {
+                "gemini"
+            }
+            _ => "openai",
+        }
+    }
+
     pub(crate) fn openai(&self) -> Result<OpenAI> {
         match &self.adapter {
-            Adapter::Compatible(client) => Ok(client.as_ref().clone()),
+            Adapter::Compatible(client) | Adapter::Raw(client) | Adapter::Local(_, client) => {
+                Ok(client.as_ref().clone())
+            }
             Adapter::Native(native) => match &native.config {
                 ProviderConfig::OpenAi(config) => Ok(config.clone().connect(self.http.clone())),
                 _ => Err(invalid("role requires an OpenAI-compatible provider")),
@@ -508,17 +538,6 @@ impl Model {
             return Some(config.clone().connect(self.http.clone()));
         }
         None
-    }
-
-    pub(crate) fn is_voicevox(&self) -> bool {
-        matches!(self.adapter, Adapter::Voicevox)
-    }
-
-    pub(crate) fn plugin(&self) -> Option<&PluginProvider> {
-        match &self.adapter {
-            Adapter::Plugin(provider) => Some(provider),
-            _ => None,
-        }
     }
 
     fn completion(&self) -> Result<rig_core::DynModel<rig_core::operation::Completion>> {
@@ -587,14 +606,6 @@ impl Model {
         match &self.adapter {
             Adapter::Plugin(plugin) => return plugin.models().await,
             Adapter::Voicevox => return crate::voice::voicevox::voices(self).await,
-            Adapter::LocalCatalog(local) => {
-                let role = self
-                    .selection
-                    .role
-                    .as_known()
-                    .filter(|role| *role != ModelRole::Unspecified);
-                return Ok(local.models_for(role));
-            }
             _ => {}
         }
         let list = if let Adapter::Native(native) = &self.adapter {
@@ -636,7 +647,7 @@ impl Model {
         query: bool,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<f64>>> {
-        if self.connection.adapter == crate::local::ADAPTER
+        if let Adapter::Local(..) = self.adapter
             && let Some(spec) = crate::local::catalog::spec(&self.selection.model)
         {
             let prefix = if query {
@@ -655,7 +666,7 @@ impl Model {
         let dimensions = usize::try_from(self.selection.dimensions).unwrap_or(0);
         let pinned = (dimensions > 0).then_some(dimensions);
         let count = inputs.len();
-        let vectors: Vec<Vec<f64>> = if let Some(plugin) = self.plugin() {
+        let vectors: Vec<Vec<f64>> = if let Adapter::Plugin(plugin) = &self.adapter {
             plugin
                 .embed(&self.selection.model, inputs, dimensions, cancel)
                 .await?

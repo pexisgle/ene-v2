@@ -23,64 +23,6 @@ pub(crate) struct Endpoint {
     pub key: Option<String>,
 }
 
-/// A model outside the catalog that the operator named directly: a
-/// `speech:`/`llama:`/`whisper:` prefix or a bare weights path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CustomModel {
-    pub engine: Engine,
-    /// The argument the server takes for the model: a path, or a model spec
-    /// speech.cpp resolves itself.
-    pub arg: String,
-    /// The file on disk when the argument names one.
-    pub local_file: Option<PathBuf>,
-}
-
-/// Resolves an operator-supplied model. An argument is refused when it is
-/// empty or starts with `-`, so no server flag can be injected through a
-/// model name.
-pub(crate) fn resolve_custom_model(model: &str) -> Option<CustomModel> {
-    let argument =
-        |spec: &str| (!spec.is_empty() && !spec.starts_with('-')).then(|| spec.to_owned());
-    let owned = |spec: &str| {
-        let file = PathBuf::from(spec);
-        file.is_file().then_some(file)
-    };
-    if let Some(spec) = model.strip_prefix("speech:") {
-        let arg = argument(spec)?;
-        // speech.cpp also serves its own catalog and Hugging Face ids, which
-        // name no file on disk.
-        let local_file = owned(spec);
-        return Some(CustomModel {
-            engine: Engine::Speech,
-            arg,
-            local_file,
-        });
-    }
-    for (prefix, engine) in [("llama:", Engine::Llama), ("whisper:", Engine::Whisper)] {
-        if let Some(path) = model.strip_prefix(prefix) {
-            let arg = argument(path)?;
-            return Some(CustomModel {
-                engine,
-                arg,
-                local_file: Some(PathBuf::from(path)),
-            });
-        }
-    }
-    let engine = if model.ends_with(".gguf") {
-        Engine::Llama
-    } else if model.ends_with(".bin") {
-        Engine::Whisper
-    } else {
-        return None;
-    };
-    let arg = argument(model)?;
-    Some(CustomModel {
-        engine,
-        arg,
-        local_file: Some(PathBuf::from(model)),
-    })
-}
-
 pub(super) struct Launch {
     /// The model the server runs: a catalog id or the operator's own name,
     /// and the key the server is kept under.
@@ -88,13 +30,8 @@ pub(super) struct Launch {
     pub engine: Engine,
     /// Approximate resident memory while loaded.
     pub memory_mb: u64,
-    /// The catalog entry, when the model is one of ours.
-    pub spec: Option<&'static Spec>,
-    /// A model speech.cpp resolves itself, such as a Hugging Face id; its
-    /// weights are a positional argument there instead of a file we hold.
-    pub model_arg: Option<String>,
-    /// Where speech.cpp keeps the models it downloads itself.
-    pub speech_model_dir: Option<PathBuf>,
+    /// The model's catalog entry.
+    pub spec: &'static Spec,
     pub program: PathBuf,
     /// The subcommand that makes a combined executable serve.
     pub subcommand: Option<&'static str>,
@@ -387,12 +324,11 @@ pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<St
     // speech.cpp takes its model as a positional argument after `serve`,
     // spells its thread count in full and takes no key.
     if launch.engine == Engine::Speech {
-        let model = launch.model_arg.clone().or_else(|| {
+        args.extend(
             files
                 .next()
-                .map(|weights| weights.to_string_lossy().into_owned())
-        });
-        args.extend(model);
+                .map(|weights| weights.to_string_lossy().into_owned()),
+        );
         args.extend([
             "--host".into(),
             "127.0.0.1".into(),
@@ -443,38 +379,33 @@ fn llama_arguments(
     args: &mut Vec<String>,
 ) {
     let spec = launch.spec;
-    let embedding = spec.is_some_and(|spec| spec.serves(Use::Embedding));
-    let speech = spec.is_some_and(|spec| spec.serves(Use::Speech));
+    let embedding = spec.serves(Use::Embedding);
+    let speech = spec.serves(Use::Speech);
     let push = |args: &mut Vec<String>, items: &[&str]| {
         args.extend(items.iter().map(|item| (*item).to_owned()));
     };
     if let Some(projector) = projector {
         args.extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
-        if spec.is_some_and(|spec| spec.serves(Use::Vision)) {
+        if spec.serves(Use::Vision) {
             args.extend(["--image-max-tokens".into(), IMAGE_MAX_TOKENS.to_string()]);
         }
     }
     if let Some(key) = key {
         args.extend(["--api-key".into(), key.to_owned()]);
     }
-    let context = match spec {
-        Some(spec) if embedding => spec.context.min(2048),
-        Some(spec) if speech =>
-        // A 30 s utterance is about 375 audio tokens plus its transcript;
-        // anything wider only grows the compute buffers the model holds.
-        {
-            spec.context.min(1024)
-        }
-        Some(spec) if spec.serves(Use::Chat) && !launch.resident => spec.context,
-        Some(spec) => spec.context.min(4096),
-        // An operator's own model names no context; a conversation's worth
-        // keeps its compute buffers small.
-        None => 4096,
+    // A 30 s utterance is about 375 audio tokens plus its transcript; anything
+    // wider only grows the compute buffers the model holds.
+    let context = if embedding {
+        spec.context.min(2048)
+    } else if speech {
+        spec.context.min(1024)
+    } else if spec.serves(Use::Chat) && !launch.resident {
+        spec.context
+    } else {
+        spec.context.min(4096)
     };
     args.extend(["-c".into(), context.to_string()]);
-    if let Some(spec) = spec {
-        args.extend(["--alias".into(), spec.id.into()]);
-    }
+    args.extend(["--alias".into(), spec.id.into()]);
     // One request at a time and the weights mapped so the system may reclaim
     // them. A resident model yields the CPU to whatever the person is doing;
     // an interactive one keeps its priority, since a 60 fps avatar must not
@@ -538,7 +469,7 @@ fn llama_arguments(
             args,
             &["-fa", "on", "--jinja", "-ctk", "q8_0", "-ctv", "q8_0"],
         );
-        if spec.is_some_and(|spec| spec.reasoning_off) {
+        if spec.reasoning_off {
             push(args, &["-rea", "off"]);
         }
     }
@@ -569,10 +500,6 @@ fn spawn(launch: &Launch) -> Result<Server> {
             command.env("LD_LIBRARY_PATH", super::hardware::library_path(dir));
             #[cfg(target_os = "macos")]
             command.env("DYLD_LIBRARY_PATH", dir);
-        }
-        // speech.cpp resolves the model ids it downloads into this folder.
-        if let Some(dir) = &launch.speech_model_dir {
-            command.env("SPEECH_MODEL_DIR", dir);
         }
     });
     ene_workspace::process::contain(&mut command);
@@ -609,9 +536,7 @@ mod tests {
             id: spec.id.to_owned(),
             engine: spec.engine,
             memory_mb: spec.memory_mb,
-            spec: Some(spec),
-            model_arg: None,
-            speech_model_dir: None,
+            spec,
             program: PathBuf::from("/opt/llama-server"),
             subcommand: None,
             files: files.iter().map(PathBuf::from).collect(),
@@ -794,76 +719,6 @@ mod tests {
         // speech.cpp authenticates by loopback alone: no key is ever sent.
         assert!(!args.iter().any(|arg| arg == "--api-key"));
         assert!(!has(&args, "--api-key k"));
-    }
-
-    #[test]
-    fn a_speech_spec_speech_cpp_resolves_itself_is_passed_by_name() {
-        let mut custom = launch("haas-ja-v1.0-dialogue", &[], false, false);
-        custom.id = "speech:reazonspeech-v2".into();
-        custom.model_arg = Some("reazonspeech-v2".into());
-        custom.subcommand = Some("serve");
-        let args = arguments(&custom, 4107, None);
-        assert!(
-            has(&args, "serve reazonspeech-v2 --host 127.0.0.1 --port 4107"),
-            "{args:?}"
-        );
-    }
-
-    #[test]
-    fn an_operators_own_llama_model_serves_with_plain_defaults() {
-        let mut custom = launch("gemma-4-e4b", &["/m/custom.gguf"], true, false);
-        custom.id = "llama:/m/custom.gguf".into();
-        custom.spec = None;
-        custom.engine = Engine::Llama;
-        let args = arguments(&custom, 4108, None);
-        for expected in [
-            "-m /m/custom.gguf",
-            "--host 127.0.0.1 --port 4108",
-            "-c 4096",
-            "--cache-ram 512",
-            "--poll 0 -np 1",
-            "-fit on",
-        ] {
-            assert!(has(&args, expected), "{expected}: {args:?}");
-        }
-        assert!(!has(&args, "--alias"));
-        assert!(!has(&args, "-rea off"));
-        assert!(!has(&args, "--embedding"));
-    }
-
-    #[test]
-    fn custom_models_resolve_by_prefix_and_path() {
-        let speech = resolve_custom_model("speech:reazonspeech-v2").expect("custom");
-        assert_eq!(speech.engine, Engine::Speech);
-        assert_eq!(speech.arg, "reazonspeech-v2");
-        assert!(speech.local_file.is_none());
-        let llama = resolve_custom_model("llama:/m/w.gguf").expect("custom");
-        assert_eq!(llama.engine, Engine::Llama);
-        assert_eq!(llama.local_file, Some(PathBuf::from("/m/w.gguf")));
-        let whisper = resolve_custom_model("whisper:/m/s.bin").expect("custom");
-        assert_eq!(whisper.engine, Engine::Whisper);
-        assert_eq!(whisper.local_file, Some(PathBuf::from("/m/s.bin")));
-        let bare = resolve_custom_model("/m/w.gguf").expect("custom");
-        assert_eq!(bare.engine, Engine::Llama);
-        assert_eq!(bare.local_file, Some(PathBuf::from("/m/w.gguf")));
-        let bin = resolve_custom_model("/m/s.bin").expect("custom");
-        assert_eq!(bin.engine, Engine::Whisper);
-        // Empty and flag-looking arguments are refused, so no server flag can
-        // be injected through a model name.
-        for model in [
-            "speech:",
-            "speech:-x",
-            "llama:",
-            "llama:-m",
-            "whisper:",
-            "whisper:-",
-            "",
-        ] {
-            assert_eq!(resolve_custom_model(model), None, "{model:?}");
-        }
-        // A name that names neither a path nor a prefixed model resolves to
-        // nothing; the catalog is consulted before this.
-        assert_eq!(resolve_custom_model("gemma-4-e2b"), None);
     }
 
     fn occupant(

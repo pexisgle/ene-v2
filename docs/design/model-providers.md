@@ -1,6 +1,6 @@
 # モデルプロバイダを統一する変更計画
 
-この文書は、クラウド・ローカル推論・VOICEVOX・プラグインを同じ「プロバイダ」として扱う変更の設計をまとめた計画です。**まだ実装していません**（2026-12-10 時点）。実装が終わったら、内容を [ローカル推論ランタイム](local-models.md) と [ホスト API](../api.md) へ移して、この文書を削除します。
+この文書は、クラウド・ローカル推論・VOICEVOX・プラグインを同じ「プロバイダ」として扱う変更の設計をまとめた計画です。ホスト内部で、使う側が `plugin()`・`is_voicevox()`・接続の種類の文字列を調べずに済むようにし、`engine_for_model` と `speech:`・`llama:` などの指定子を削除しました（2026-12-11）。`ProviderService`・`SettingField`・VOICEVOX の導入などは**まだ実装していません**。実装が終わったら、内容を [ローカル推論ランタイム](local-models.md) と [ホスト API](../api.md) へ移して、この文書を削除します。
 
 対象はモデルを提供する接続です。MCP・Web 検索・ACP エージェントの接続は含みません。作業の役割にはエージェントも割り当てられます（[作業の担当](settings-service.md#作業の担当)）。
 
@@ -20,19 +20,13 @@
 | 問題 | 場所 |
 | --- | --- |
 | プロバイダを表す型がなく、役割が `Connection`・`ProviderPreset`・`Adapter`・`Model` に分散している | `apps/ene-host/src/model.rs` |
-| モデル一覧を取るだけのために、使えない `Model`（`Adapter::LocalCatalog`）を作る | 同上 |
-| `adapter == "local"` の分岐が、モデル作成・埋め込み・音声認識・事前起動に散らばる | `model.rs`、`voice/transcription.rs`、`voice/mod.rs` |
 | `local` と VOICEVOX は、どちらもホストがサーバーを起動するのに、起動処理が 2 つある | `local/supervisor.rs`、`voice/voicevox.rs` |
-| プラグインだけ `PluginProvider` として分かれ、使う側が `model.plugin()` を調べて別の処理をする | `model.rs`、`model/response.rs`、`voice/` の各所 |
 | 宣言だけのプラグイン（`api`）は組み込みの接続になり、プラグインを無効にしても動き続ける。独自 API（`command`）のプラグインは止まる | `model/presets.rs` |
 | 同じサービスが役割ごとに別の項目として並ぶ（OpenAI、さくら、OpenAI 互換は 4 つずつ） | `model/presets.rs` |
 | クライアントにも `local` と VOICEVOX 専用の分岐や画面がある | `settings/local_models.rs`、`connection_row.rs`、`onboarding.rs`、`window.rs` など |
 | 声の設定（話者・速さ・音高・style）の意味がエンジンごとに違い、効かない設定も入力できる（[声の設定](#声の設定音声合成)） | `voice/synthesis.rs`、`voice/voicevox.rs` |
 | 設定の置き場所が接続とモデル割り当てしかなく、モデルごとに違う設定（`keywords`、`extra_body` など）も接続に入る | `voice/options.rs` |
 | VOICEVOX だけ利用者が入れたものを使うため、版や場所の違いで動かないことがある | `voice/voicevox.rs` |
-| `speech:<名前>` のモデルは speech.cpp 自身がダウンロードし、進捗の表示・検証・削除ができない | `local/mod.rs`、`local/supervisor.rs` |
-| エンジンをモデル名から逆引きし、知らない名前は whisper.cpp として扱う | `local/mod.rs` の `engine_for_model` |
-| `llama:<パス>` などの指定子が、手前の検査で拒否されて動かない | `model.rs` の `local_model` |
 
 ## 考え方：「どこで動くか」と「どう話すか」を分ける
 
