@@ -162,9 +162,31 @@ impl SpeechChunker {
     }
 }
 
+/// The longest a tag such as `<happy>` or `[laughs]` may be; a longer run
+/// after `<` or `[` is ordinary text.
+const MAX_TAG: usize = 64;
+
+/// Whether byte `at` falls inside a tag a speech model reads, so a cut there
+/// would hand the engine half a tag.
+fn in_tag(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    let Some(open) = before.rfind(['<', '[']) else {
+        return false;
+    };
+    let close = if before.as_bytes()[open] == b'<' {
+        '>'
+    } else {
+        ']'
+    };
+    at - open <= MAX_TAG && !before[open..].contains(close)
+}
+
 /// Byte offset just past the first punctuation boundary, if one is ready.
 fn punctuation_split(text: &str, threshold: usize) -> Option<usize> {
     for (i, c) in text.char_indices() {
+        if in_tag(text, i) {
+            continue;
+        }
         let end = i + c.len_utf8();
         if c == '.' {
             if let Some(split) = dotted_boundary(text, i, threshold) {
@@ -190,7 +212,11 @@ fn punctuation_split(text: &str, threshold: usize) -> Option<usize> {
 /// change from hiragana to kanji or katakana, and finally a hard cut that never
 /// breaks a URL, an ASCII word or a number in half.
 fn long_text_split(text: &str, max_units: usize, threshold: usize) -> Option<usize> {
-    let limit = fit_len(text, max_units);
+    let mut limit = fit_len(text, max_units);
+    // A tag still being written is never cut; the text before it may be.
+    while limit > 0 && in_tag(text, limit) {
+        limit = text[..limit].rfind(['<', '[']).unwrap_or(0);
+    }
     if limit == 0 {
         return None;
     }
@@ -225,7 +251,7 @@ fn fit_len(text: &str, max_units: usize) -> usize {
 fn whitespace_split(text: &str, limit: usize) -> Option<usize> {
     text[..limit]
         .char_indices()
-        .filter(|(_, c)| c.is_whitespace())
+        .filter(|(i, c)| c.is_whitespace() && !in_tag(text, *i))
         .map(|(i, c)| i + c.len_utf8())
         .next_back()
 }
@@ -239,7 +265,7 @@ fn particle_split(text: &str, limit: usize) -> Option<usize> {
             continue;
         };
         let end = i + width;
-        if end > limit || follows_hiragana(text, end) {
+        if end > limit || follows_hiragana(text, end) || in_tag(text, end) {
             continue;
         }
         cut = Some(end);
@@ -274,7 +300,7 @@ fn script_split(text: &str, limit: usize) -> Option<usize> {
         if !is_kanji_or_katakana(c) {
             continue;
         }
-        if text[..i].chars().next_back().is_some_and(is_hiragana) {
+        if text[..i].chars().next_back().is_some_and(is_hiragana) && !in_tag(text, i) {
             cut = Some(i);
         }
     }
@@ -496,6 +522,24 @@ fn collapse_whitespace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tag_is_never_cut_in_two() {
+        let mut chunker = super::SpeechChunker::new();
+        let mut chunks = chunker.push("ありがとうございます<whisper, very softly>またね。");
+        chunks.extend(chunker.finish());
+        assert_eq!(
+            chunks,
+            ["ありがとうございます<whisper, very softly>またね。"]
+        );
+        let mut chunker = super::SpeechChunker::new();
+        let long = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ";
+        let chunks = chunker.push(&format!("{long}[laughs gently and"));
+        assert!(
+            chunks.iter().all(|chunk| !chunk.contains('[')),
+            "{chunks:?}"
+        );
+    }
+
     use super::{FIRST_MAX_UNITS, SpeechChunker, sanitize_for_speech, weighted_len};
 
     /// Japanese particles a fallback cut is allowed to follow.

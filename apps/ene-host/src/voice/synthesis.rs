@@ -305,7 +305,15 @@ fn openai_speech_stream<'a>(
 }
 
 /// The fields a model's `extra_body` may not replace.
-const RESERVED: [&str; 4] = ["model", "input", "voice", "response_format"];
+/// The guide keys are ene's own and never reach the engine either.
+const RESERVED: [&str; 6] = [
+    "model",
+    "input",
+    "voice",
+    "response_format",
+    "speech_guide",
+    "speech_markup",
+];
 
 /// The `/audio/speech` request one sentence becomes.
 fn speech_request(
