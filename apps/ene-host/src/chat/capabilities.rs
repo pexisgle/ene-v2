@@ -94,6 +94,7 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
         cancel: host.shutdown.child_token(),
         trigger: Trigger::Group,
         deferred: Default::default(),
+        guide: Default::default(),
     });
     let mut stream = host
         .call({

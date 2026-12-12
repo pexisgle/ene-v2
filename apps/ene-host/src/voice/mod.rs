@@ -138,6 +138,13 @@ pub(crate) struct SpeechSetup {
     pub(crate) tuning: Tuning,
 }
 
+impl SpeechSetup {
+    /// How this voice's speech model wants a reply written.
+    pub(crate) fn guide(&self) -> ene_core::speech_guide::SpeechGuide {
+        ene_core::speech_guide::SpeechGuide::from_params(&self.tuning.params)
+    }
+}
+
 /// Resolves the synthesis role and the voice one companion speaks with.
 ///
 /// A companion without a synthesis model has nothing to set up, which is how a

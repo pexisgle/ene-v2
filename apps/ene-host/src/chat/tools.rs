@@ -284,6 +284,7 @@ mod tests {
                     direct: Some("save my skill".into()),
                     cancel: Default::default(),
                     deferred: Default::default(),
+                    guide: Default::default(),
                 };
                 let first = dialogue("first");
                 let second = dialogue("second");
