@@ -5,6 +5,7 @@
 mod catalog;
 mod js;
 mod manifest;
+mod mcp;
 pub(crate) mod native;
 pub(crate) use catalog::{Catalog, Change, Preferences, Row};
 
@@ -252,6 +253,8 @@ struct Inner {
     revision: String,
     dir: PathBuf,
     tools: Vec<js::Tool>,
+    /// Tools the plugin's MCP servers offer; the servers stop with it.
+    mcp: Vec<mcp::Tool>,
     interprets: bool,
     inbox: std::sync::mpsc::Sender<js::Message>,
 }
@@ -288,10 +291,17 @@ impl ClientPlugin {
                 .transpose()?,
         })
         .await?;
+        let mcp = mcp::start(&dir, &manifest.mcp_servers).await?;
+        ensure!(
+            mcp.iter()
+                .all(|tool| started.tools.iter().all(|own| own.name != *tool.spec.name)),
+            "a JavaScript tool and an MCP tool share a name"
+        );
         Ok(Self(Arc::new(Inner {
             id: manifest.id,
             revision,
             dir,
+            mcp,
             tools: started.tools,
             interprets: started.interprets,
             inbox,
@@ -299,37 +309,53 @@ impl ClientPlugin {
     }
 
     fn capability_name(&self, tool: &str) -> String {
-        format!("body.plugin.{}.{tool}", self.0.id)
+        format!("plugin.{}.{tool}", self.0.id)
     }
 
     /// The tools this plugin registered, as device capabilities. The schema
     /// carries the plugin's revision, so an edited plugin needs approval anew.
+    /// A server's tools work only in tasks, and are read-only only when the
+    /// server says so.
     pub(crate) fn capabilities(&self) -> Vec<Capability> {
-        self.0
-            .tools
-            .iter()
-            .map(|tool| {
-                let mut schema = tool.parameters.clone();
-                if let Some(object) = schema.as_object_mut() {
-                    object.insert("$comment".into(), json!(self.0.revision));
-                }
-                Capability {
-                    name: self.capability_name(&tool.name),
-                    schema_json: schema.to_string(),
-                    description: tool.description.clone(),
-                    read_only: !tool.confirm,
-                    dialogue: true,
-                    ..Default::default()
-                }
-            })
-            .collect()
+        let own = self.0.tools.iter().map(|tool| {
+            let capability = self.capability(&tool.name, tool.parameters.clone());
+            Capability {
+                description: tool.description.clone(),
+                read_only: !tool.confirm,
+                dialogue: true,
+                ..capability
+            }
+        });
+        let served = self.0.mcp.iter().map(|tool| {
+            let capability = self.capability(&tool.spec.name, tool.schema());
+            Capability {
+                description: tool.spec.description.as_deref().unwrap_or_default().into(),
+                read_only: tool.read_only(),
+                ..capability
+            }
+        });
+        own.chain(served).collect()
+    }
+
+    fn capability(&self, tool: &str, mut schema: Value) -> Capability {
+        if let Some(object) = schema.as_object_mut() {
+            object.insert("$comment".into(), json!(self.0.revision));
+        }
+        Capability {
+            name: self.capability_name(tool),
+            schema_json: schema.to_string(),
+            group: format!("plugin.{}", self.0.id),
+            immediate: true,
+            ..Default::default()
+        }
     }
 
     pub(crate) fn serves(&self, capability: &str) -> bool {
-        self.0
-            .tools
-            .iter()
-            .any(|tool| self.capability_name(&tool.name) == capability)
+        let names = self.0.tools.iter().map(|tool| tool.name.as_str());
+        let served = self.0.mcp.iter().map(|tool| &*tool.spec.name);
+        names
+            .chain(served)
+            .any(|tool| self.capability_name(tool) == capability)
     }
 
     pub(crate) fn serves_perception(&self) -> bool {
@@ -366,7 +392,15 @@ impl ClientPlugin {
         arguments: Value,
         companion: &str,
         cancel: &CancellationToken,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<ene_rpc::ScreenFrame>)> {
+        if let Some(tool) = self
+            .0
+            .mcp
+            .iter()
+            .find(|tool| self.capability_name(&tool.spec.name) == capability)
+        {
+            return tool.call(arguments, cancel).await;
+        }
         let tool = self
             .0
             .tools
@@ -374,13 +408,15 @@ impl ClientPlugin {
             .find(|tool| self.capability_name(&tool.name) == capability)
             .context("capability unsupported")?;
         let context = json!({"companion": companion});
-        self.call(
-            Some(tool.name.clone()),
-            vec![arguments, context],
-            TOOL_TIMEOUT,
-            cancel,
-        )
-        .await
+        let value = self
+            .call(
+                Some(tool.name.clone()),
+                vec![arguments, context],
+                TOOL_TIMEOUT,
+                cancel,
+            )
+            .await?;
+        Ok((value, None))
     }
 
     /// Asks the plugin to describe the front window; it answers with

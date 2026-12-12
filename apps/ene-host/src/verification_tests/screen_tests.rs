@@ -26,9 +26,9 @@ fn screen_fixture_router() -> axum::Router {
             } else {
                 assert!(request["tools"].as_array().is_some_and(|tools| tools
                     .iter()
-                    .any(|tool| tool["function"]["name"] == "desktop")));
+                    .any(|tool| tool["function"]["name"] == "device_desktop_input")));
                 json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
-                    {"id":"capture","type":"function","function":{"name":"desktop","arguments":"{\"action\":\"screenshot\"}"}}
+                    {"id":"capture","type":"function","function":{"name":"device_desktop_input","arguments":"{\"action\":\"screenshot\"}"}}
                 ]}})
             };
             Json(json!({"id":"fixture","object":"chat.completion","created":1,"model":"fixture","choices":[choice]}))

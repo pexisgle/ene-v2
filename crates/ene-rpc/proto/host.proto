@@ -507,6 +507,9 @@ message Approval {
   // The rule "always allow" saves, as shown on the card. Unset when the card
   // offers no such button.
   Rule always = 8;
+  // Whether the card offers "allow for this run": a run's call that no ask
+  // rule matched and that is not a command.
+  bool for_run = 9;
 }
 message ApprovalAnswer {
   string id = 1;
@@ -515,6 +518,8 @@ message ApprovalAnswer {
     CHOICE_ALLOW = 1;
     CHOICE_ALWAYS_ALLOW = 2;
     CHOICE_DENY = 3;
+    // Allows the same operation on the same receiver for the rest of the run.
+    CHOICE_ALLOW_FOR_RUN = 4;
   }
   Choice choice = 2;
 }
@@ -612,6 +617,10 @@ message Capability {
   bool read_only = 5;
   // Also offered to the dialogue model; otherwise work alone may call it.
   bool dialogue = 6;
+  // What the person grants with one switch. Empty means the name alone.
+  string group = 7;
+  // Ends with the connection instead of waiting for the device to return.
+  bool immediate = 8;
 }
 // A device as the host sees it: one that is connected, or reconnecting.
 message Device {
