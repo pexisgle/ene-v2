@@ -450,30 +450,50 @@ impl Models {
         })
     }
 
-    /// The models `connection` offers for `role`. The host's own runtime lists
-    /// its installed models without starting any of them.
+    /// The models `connection` offers for `role`, each with the settings it
+    /// takes. The host's own runtime lists its catalog, downloaded or not,
+    /// without starting any of it.
     pub(crate) async fn list(
         &self,
         role: Option<ModelRole>,
-        model: &str,
         connection: Connection,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ene_rpc::ModelInfo>> {
         let role = role.filter(|role| *role != ModelRole::Unspecified);
+        if connection.adapter == crate::local::ADAPTER {
+            return Ok(match role {
+                Some(role) => self.local.models(role).await,
+                None => Vec::new(),
+            });
+        }
         let selection = ModelSelection {
             role: role.unwrap_or(ModelRole::Unspecified).into(),
             connection_id: connection.id.clone(),
-            model: model.to_owned(),
             ..Default::default()
         };
-        if !model.is_empty() {
-            return self.model(selection, connection).await?.voices().await;
-        }
-        if connection.adapter == crate::local::ADAPTER {
-            return Ok(self.local.models_for(role));
-        }
-        let model = self.model(selection, connection).await?;
+        let model = self.model(selection, connection.clone()).await?;
         self.verify_openrouter_key(&model).await?;
-        model.models().await
+        let ids = model.models().await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let metadata = self.catalog.metadata(&connection, &id);
+                let width =
+                    presets::embedding_width(&connection.adapter, &connection.endpoint, &id);
+                ene_rpc::ModelInfo {
+                    settings: role.map_or_else(Vec::new, |role| {
+                        fields(
+                            role,
+                            &self.catalog.reasoning_levels(&connection, &id),
+                            width,
+                        )
+                    }),
+                    image_input: metadata.image_input,
+                    embedding_dimensions: width,
+                    id,
+                    ..Default::default()
+                }
+            })
+            .collect())
     }
 
     pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
@@ -816,4 +836,68 @@ async fn openai_is_rigs_native_provider_and_compatible_servers_name_their_api() 
     .connection;
     assert_eq!(CompatibleApi::of(&sakura)?, CompatibleApi::Chat);
     Ok(())
+}
+
+/// The settings a model takes in `role`: how deeply it reasons when it offers
+/// levels, the width an embedding returns, and the language speech is heard
+/// in. Each is saved under its key in the assignment's `params_json`.
+pub(crate) fn fields(
+    role: ModelRole,
+    levels: &[ReasoningEffort],
+    dimensions: u32,
+) -> Vec<ene_rpc::SettingField> {
+    use ene_rpc::{SettingChoice, SettingField, setting_field::Type};
+    const EFFORTS: [(ReasoningEffort, &str, &str); 7] = [
+        (ReasoningEffort::Off, "off", "オフ"),
+        (ReasoningEffort::Minimal, "minimal", "最小"),
+        (ReasoningEffort::Low, "low", "低"),
+        (ReasoningEffort::Medium, "medium", "中"),
+        (ReasoningEffort::High, "high", "高"),
+        (ReasoningEffort::Xhigh, "xhigh", "特高"),
+        (ReasoningEffort::Max, "max", "最大"),
+    ];
+    let choice = |value: &str, label: &str| SettingChoice {
+        value: value.into(),
+        label: label.into(),
+        ..Default::default()
+    };
+    let mut fields = Vec::new();
+    if role.reasons() && !levels.is_empty() {
+        fields.push(SettingField {
+            key: "reasoning_effort".into(),
+            label: "推論の深さ".into(),
+            r#type: Type::Choice.into(),
+            choices: std::iter::once(choice("", "既定"))
+                .chain(
+                    EFFORTS
+                        .iter()
+                        .filter(|(effort, ..)| levels.contains(effort))
+                        .map(|(_, value, label)| choice(value, label)),
+                )
+                .collect(),
+            ..Default::default()
+        });
+    }
+    if role == ModelRole::Embedding {
+        fields.push(SettingField {
+            key: "dimensions".into(),
+            label: "次元数".into(),
+            r#type: Type::Number.into(),
+            default_value: if dimensions == 0 {
+                String::new()
+            } else {
+                dimensions.to_string()
+            },
+            ..Default::default()
+        });
+    }
+    if role == ModelRole::Transcription {
+        fields.push(SettingField {
+            key: "language".into(),
+            label: "言語（例: ja）".into(),
+            r#type: Type::Text.into(),
+            ..Default::default()
+        });
+    }
+    fields
 }

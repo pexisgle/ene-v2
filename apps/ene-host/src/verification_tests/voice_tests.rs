@@ -254,8 +254,8 @@ async fn voicevox_device(
         .await?;
     let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
-    let voices = w::SettingsServiceClient::new(http.clone(), config.clone())
-        .models(w::ModelListRequest {
+    let voices = w::ProviderServiceClient::new(http.clone(), config.clone())
+        .get_model(w::ModelListRequest {
             id,
             role: Role::Synthesis.into(),
             model: "voicevox".into(),
@@ -264,7 +264,7 @@ async fn voicevox_device(
         .await?
         .into_owned();
     anyhow::ensure!(
-        voices.ids.iter().any(|id| id.starts_with("3:")),
+        voices.voices.iter().any(|id| id.starts_with("3:")),
         "missing advertised voice"
     );
     let voice = w::VoiceServiceClient::new(http, config);

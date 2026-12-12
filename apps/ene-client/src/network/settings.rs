@@ -23,7 +23,7 @@ pub(super) async fn reload_providers(
     clients: &Clients,
     updates: &mpsc::Sender<Update>,
 ) -> Result<()> {
-    let providers = clients.settings.list_providers(w::Empty::default()).await?;
+    let providers = clients.providers.list(w::Empty::default()).await?;
     updates
         .send(Update::Providers(providers.into_owned()))
         .await?;

@@ -95,7 +95,7 @@ pub(super) fn row(
                     .when_some(
                         settings.models.get(&(id.clone(), Role::Unspecified as i32)),
                         |body, listed| {
-                            let count = listed.ids.len();
+                            let count = listed.len();
                             let message = if count == 0 {
                                 "候補がありません。モデル ID は「モデル割り当て」で入力できます。"
                                     .to_owned()

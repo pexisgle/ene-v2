@@ -41,6 +41,7 @@ impl Actor {
             policy: Some(policy).into(),
             rules,
             plugins: crate::plugins::sync(&self.db, &self.state).await?,
+            resource_level: self.models.local.level_name().into(),
             ..Default::default()
         })
     }

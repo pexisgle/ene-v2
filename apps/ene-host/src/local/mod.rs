@@ -42,15 +42,6 @@ pub(crate) const CONNECTION_ID: &str = "ene-local";
 pub(crate) const ENDPOINT: &str = "local://ene";
 pub(crate) const ADAPTER: &str = "local";
 
-/// Every use the settings page plans for.
-const EVERY_USE: [Use; 5] = [
-    Use::Embedding,
-    Use::Vision,
-    Use::Chat,
-    Use::Speech,
-    Use::Synthesis,
-];
-
 /// Memory a CPU model leaves free for everything else when it starts.
 const START_RESERVE_MB: u64 = 1024;
 /// One mebibyte, as the launch estimates weigh a model.
@@ -89,7 +80,8 @@ struct ModelInstall {
 
 #[derive(Clone, Debug, Default)]
 struct Job {
-    id: String,
+    /// The model being installed; empty while the engines update.
+    model: String,
     generation: u64,
     stage: String,
     done: u64,
@@ -116,7 +108,8 @@ struct Inner {
 #[derive(Debug)]
 pub(crate) struct Applied {
     pub generation: u64,
-    pub choices: Vec<(Use, &'static Spec)>,
+    pub role: Role,
+    pub spec: &'static Spec,
     pub companion_id: String,
 }
 
@@ -159,19 +152,6 @@ impl Local {
         std::fs::write(&temporary, serde_json::to_vec_pretty(&installed)?)?;
         std::fs::rename(temporary, self.root().join("installed.json"))?;
         Ok(())
-    }
-
-    /// The installed models that serve `role`, or all of them for no role.
-    pub(crate) fn models_for(&self, role: Option<Role>) -> Vec<String> {
-        let installed = self.0.installed.lock();
-        catalog::MODELS
-            .iter()
-            .filter(|spec| installed.models.contains_key(spec.id))
-            .filter(|spec| {
-                role.is_none_or(|role| purpose_of(role).is_some_and(|purpose| spec.serves(purpose)))
-            })
-            .map(|spec| spec.id.to_owned())
-            .collect()
     }
 
     /// Starts the server for `model` when it is not running and returns where
@@ -297,6 +277,10 @@ impl Local {
         self.0.servers.stop(|_| true).await;
     }
 
+    pub(crate) fn level_name(&self) -> &'static str {
+        self.level().name()
+    }
+
     fn level(&self) -> Level {
         self.0.installed.lock().level
     }
@@ -342,143 +326,69 @@ impl Local {
         hardware
     }
 
-    /// Everything the settings page shows.
-    pub(crate) async fn status(&self) -> w::LocalRuntime {
-        let hardware = self.hardware().await;
-        let level = self.level();
-        let plan = recommend::plan(&hardware, level, &EVERY_USE, &[]);
-        let servers = self.servers().await;
-        let installed = self.0.installed.lock().clone();
-        let latest = self.0.latest.lock().clone();
-        let target = |backend| source::Target {
-            os: hardware.os.clone(),
-            arch: hardware.arch.clone(),
-            backend,
-            cuda: hardware.cuda,
+    /// The catalog models that serve `role`, each with where its install
+    /// stands and whether this machine is recommended to run it.
+    pub(crate) async fn models(&self, role: Role) -> Vec<w::ModelInfo> {
+        let Some(purpose) = purpose_of(role) else {
+            return Vec::new();
         };
-        let engines = Engine::ALL
-            .into_iter()
-            .map(|engine| {
-                let install = installed.engines.get(&engine);
-                let external = external_server(engine).ok().flatten().is_some();
-                w::LocalEngine {
-                    engine: engine.name().into(),
-                    version: install.map_or_else(String::new, |install| install.tag.clone()),
-                    backend: install
-                        .map_or(plan.backend, |install| install.backend)
-                        .name()
-                        .into(),
-                    latest_version: latest.get(&engine).cloned().unwrap_or_default(),
-                    external,
-                    available: external
-                        || install.is_some()
-                        || prebuilt(
-                            engine,
-                            &target(engine_backend(engine, &hardware, plan.backend)),
-                        ),
-                    ..Default::default()
-                }
-            })
-            .collect();
+        let hardware = self.hardware().await;
+        let plan = recommend::plan(&hardware, self.level(), &[purpose], &[]);
+        let installed = self.0.installed.lock().clone();
         let job = self.0.job.lock().clone();
-        w::LocalRuntime {
-            hardware: Some(w::LocalHardware {
-                os: hardware.os.clone(),
-                arch: hardware.arch.clone(),
-                memory_mb: hardware.memory_mb,
-                available_memory_mb: hardware.available_mb,
-                cpus: hardware.cpus,
-                gpus: hardware
-                    .gpus
-                    .iter()
-                    .map(|gpu| w::LocalGpu {
-                        name: gpu.name.clone(),
-                        memory_mb: gpu.memory_mb,
-                        free_memory_mb: gpu.free_mb,
-                        vendor: gpu.vendor.name().into(),
-                        integrated: gpu.integrated,
-                        ..Default::default()
-                    })
-                    .collect(),
-                vulkan: hardware.vulkan,
-                cuda: hardware.cuda.map_or(0, |(major, _)| major),
-                cuda_version: hardware
-                    .cuda
-                    .map_or_else(String::new, |(major, minor)| format!("{major}.{minor}")),
-                disk_free_mb: hardware.disk_free_mb,
-                ..Default::default()
-            })
-            .into(),
-            engines,
-            catalog: catalog::MODELS
-                .iter()
-                .map(|spec| w::LocalModel {
+        catalog::MODELS
+            .iter()
+            .filter(|spec| spec.serves(purpose))
+            .map(|spec| {
+                use w::install_state::Status;
+                let mine = job.model == spec.id;
+                let status = if mine && job.running {
+                    Status::Running
+                } else if installed.models.contains_key(spec.id) {
+                    Status::Ready
+                } else {
+                    Status::Available
+                };
+                w::ModelInfo {
                     id: spec.id.into(),
                     label: spec.label.into(),
-                    roles: spec
-                        .uses
-                        .iter()
-                        .flat_map(|purpose| roles_of(*purpose))
-                        .map(|role| (*role).into())
-                        .collect(),
-                    download_mb: spec.download_mb(),
-                    memory_mb: spec.memory_mb,
+                    settings: crate::model::fields(role, &[], spec.dimensions),
+                    image_input: spec.serves(Use::Vision),
+                    embedding_dimensions: spec.dimensions,
+                    install: Some(w::InstallState {
+                        status: status.into(),
+                        download_mb: spec.download_mb(),
+                        memory_mb: spec.memory_mb,
+                        recommended: plan.choices.iter().any(|c| c.model.id == spec.id),
+                        done_mb: if mine { job.done >> 20 } else { 0 },
+                        error: if mine {
+                            job.error.clone()
+                        } else {
+                            String::new()
+                        },
+                        stage: if mine && job.running {
+                            job.stage.clone()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    })
+                    .into(),
                     license: spec.license.into(),
                     license_url: spec.license_url.into(),
-                    installed: installed.models.contains_key(spec.id),
-                    embedding_dimensions: spec.dimensions,
-                    image_input: spec.serves(Use::Vision),
-                    engine: spec.engine.name().into(),
                     ..Default::default()
-                })
-                .collect(),
-            recommendation: Some(recommendation(&plan)).into(),
-            job: Some(job_message(&job)).into(),
-            connection_id: if installed.models.is_empty() {
-                String::new()
-            } else {
-                CONNECTION_ID.into()
-            },
-            resource_level: level.name().into(),
-            budget: Some(w::LocalBudget {
-                resident_memory_mb: plan.budget.resident_cpu_mb,
-                resident_gpu_mb: plan.budget.resident_gpu_mb,
-                on_demand_memory_mb: plan.budget.on_demand_cpu_mb,
-                on_demand_gpu_mb: plan.budget.on_demand_gpu_mb,
-                idle_seconds: u32::try_from(plan.budget.idle.as_secs()).unwrap_or(u32::MAX),
-                ..Default::default()
-            })
-            .into(),
-            servers,
-            ..Default::default()
-        }
-    }
-
-    /// The running servers and the memory each holds now.
-    async fn servers(&self) -> Vec<w::LocalServer> {
-        let running = self.0.servers.list().await;
-        let pids: Vec<u32> = running.iter().filter_map(|server| server.pid).collect();
-        let memory = tokio::task::spawn_blocking(move || hardware::process_memory_mb(&pids))
-            .await
-            .unwrap_or_default();
-        running
-            .into_iter()
-            .map(|server| w::LocalServer {
-                model_id: server.model,
-                memory_mb: server
-                    .pid
-                    .and_then(|pid| memory.iter().find(|(id, _)| *id == pid))
-                    .map_or(0, |(_, mb)| *mb),
-                gpu: server.gpu,
-                resident: server.resident,
-                ready: server.ready,
-                ..Default::default()
+                }
             })
             .collect()
     }
 
     /// Claims the single job slot for a new job.
-    fn begin(&self, stage: &str, shutdown: &CancellationToken) -> Result<(u64, CancellationToken)> {
+    fn begin(
+        &self,
+        model: &str,
+        stage: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<(u64, CancellationToken)> {
         let mut job = self.0.job.lock();
         if job.running {
             bail!(ApiError(
@@ -488,7 +398,7 @@ impl Local {
         }
         let cancel = shutdown.child_token();
         *job = Job {
-            id: crate::actor::id(),
+            model: model.into(),
             generation: job.generation + 1,
             stage: stage.into(),
             running: true,
@@ -496,10 +406,6 @@ impl Local {
             ..Job::default()
         };
         Ok((job.generation, cancel))
-    }
-
-    pub(crate) fn job(&self) -> w::LocalJob {
-        job_message(&self.0.job.lock())
     }
 
     /// Whether `generation` is still the job the operator is waiting for.
@@ -551,69 +457,31 @@ impl Local {
         }
     }
 
-    /// Starts a setup job and returns at once with its handle; `run` resolves
-    /// when the installs finish, with what the actor should apply.
+    /// Starts installing `model` for `role` and returns at once; the future
+    /// resolves when the install finishes, with what the actor should apply.
     pub(crate) fn setup(
         &self,
-        request: w::LocalSetupRequest,
+        role: Role,
+        model: &str,
+        companion_id: String,
         shutdown: &CancellationToken,
-    ) -> Result<(
-        w::LocalJob,
-        impl Future<Output = Result<Applied>> + Send + 'static,
-    )> {
-        let mut wanted = Vec::new();
-        for role in &request.roles {
-            let role = role
-                .as_known()
-                .ok_or_else(|| invalid("unknown model role"))?;
-            wanted.extend(purpose_of(role));
+    ) -> Result<impl Future<Output = Result<Applied>> + Send + 'static> {
+        let spec = catalog::spec(model).ok_or_else(|| missing("unknown local model"))?;
+        let purpose = purpose_of(role).ok_or_else(|| invalid("role cannot run locally"))?;
+        if !spec.serves(purpose) {
+            return Err(invalid("local model cannot serve this role"));
         }
-        let mut forced = Vec::new();
-        for choice in &request.choices {
-            let role = choice
-                .role
-                .as_known()
-                .ok_or_else(|| invalid("unknown model role"))?;
-            let spec =
-                catalog::spec(&choice.model_id).ok_or_else(|| missing("unknown local model"))?;
-            let purpose = purpose_of(role).ok_or_else(|| invalid("role cannot run locally"))?;
-            if !spec.serves(purpose) {
-                return Err(invalid("local model cannot serve this role"));
-            }
-            forced.push((purpose, spec));
-            wanted.push(purpose);
-        }
-        if wanted.is_empty() {
-            return Err(invalid("choose at least one role to run locally"));
-        }
-        let backend = if request.backend.is_empty() {
-            None
-        } else {
-            Some(Backend::parse(&request.backend).ok_or_else(|| invalid("unknown backend"))?)
-        };
-        if !request.resource_level.is_empty() {
-            let level = Level::parse(&request.resource_level)
-                .ok_or_else(|| invalid("unknown resource level"))?;
-            if self.0.job.lock().running {
-                bail!(ApiError(
-                    ErrorCode::Aborted,
-                    "another local runtime job is running"
-                ));
-            }
-            self.0.installed.lock().level = level;
-        }
-        let (generation, cancel) = self.begin("preparing", shutdown)?;
-        let job = self.job();
+        let (generation, cancel) = self.begin(spec.id, "preparing", shutdown)?;
         let local = self.clone();
-        let companion_id = request.companion_id;
-        let run = async move {
+        Ok(async move {
             let outcome = local
-                .run_setup(generation, &wanted, &forced, backend, &cancel)
+                .run_setup(generation, &[purpose], &[(purpose, spec)], &cancel)
                 .await;
             match outcome {
-                Ok(choices) => Ok(Applied {
+                Ok(()) => Ok(Applied {
                     generation,
-                    choices,
+                    role,
+                    spec,
                     companion_id,
                 }),
                 Err(error) => {
@@ -621,8 +489,7 @@ impl Local {
                     Err(error)
                 }
             }
-        };
-        Ok((job, run))
+        })
     }
 
     async fn run_setup(
@@ -630,15 +497,13 @@ impl Local {
         generation: u64,
         wanted: &[Use],
         forced: &[(Use, &'static Spec)],
-        backend: Option<Backend>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<(Use, &'static Spec)>> {
+    ) -> Result<()> {
         self.stage(generation, "detecting hardware", 0);
         *self.0.hardware.lock() = None;
         let hardware = self.hardware().await;
         let mut plan = recommend::plan(&hardware, self.level(), wanted, forced);
-        // An explicit choice wins; otherwise a build already installed stays
-        // while the machine can still run it.
+        // A build already installed stays while the machine can still run it.
         let installed = self
             .0
             .installed
@@ -647,7 +512,7 @@ impl Local {
             .get(&Engine::Llama)
             .map(|install| install.backend)
             .filter(|installed| plan.backends.contains(installed));
-        if let Some(backend) = backend.or(installed) {
+        if let Some(backend) = installed {
             plan.backend = backend;
         }
         if plan.choices.is_empty() {
@@ -740,11 +605,7 @@ impl Local {
         for id in &seen {
             self.ensure(id, cancel).await?;
         }
-        Ok(plan
-            .choices
-            .iter()
-            .map(|choice| (choice.purpose, choice.model))
-            .collect())
+        Ok(())
     }
 
     async fn install_engine(
@@ -908,31 +769,13 @@ impl Local {
         }
     }
 
-    /// Looks up the newest release of every installed engine.
-    pub(crate) async fn check_updates(&self) -> Result<()> {
-        let hardware = self.hardware().await;
-        let installed = self.0.installed.lock().engines.clone();
-        for (engine, install) in installed {
-            let target = source::Target {
-                os: hardware.os.clone(),
-                arch: hardware.arch.clone(),
-                backend: install.backend,
-                cuda: hardware.cuda,
-            };
-            let release = source::release(&self.0.http, engine, None, &target).await?;
-            self.0.latest.lock().insert(engine, release.tag);
-        }
-        Ok(())
-    }
-
     /// Starts updating every installed engine to its newest release. A build
     /// that does not start is discarded and the installed one kept.
     pub(crate) fn update(
         &self,
         shutdown: &CancellationToken,
-    ) -> Result<(w::LocalJob, impl Future<Output = ()> + Send + 'static)> {
-        let (generation, cancel) = self.begin("checking for updates", shutdown)?;
-        let job = self.job();
+    ) -> Result<impl Future<Output = ()> + Send + 'static> {
+        let (generation, cancel) = self.begin("", "checking for updates", shutdown)?;
         let local = self.clone();
         let run = async move {
             let outcome: Result<()> = async {
@@ -964,7 +807,7 @@ impl Local {
             .await;
             local.finish(generation, outcome.as_ref().err());
         };
-        Ok((job, run))
+        Ok(run)
     }
 
     /// Deletes an installed model and stops its server.
@@ -1063,45 +906,6 @@ fn sees_device(report: &str, backend: Backend) -> bool {
     })
 }
 
-fn job_message(job: &Job) -> w::LocalJob {
-    w::LocalJob {
-        id: job.id.clone(),
-        stage: job.stage.clone(),
-        done_bytes: job.done,
-        total_bytes: job.total,
-        running: job.running,
-        error: job.error.clone(),
-        ..Default::default()
-    }
-}
-
-fn recommendation(plan: &recommend::Plan) -> w::LocalRecommendation {
-    w::LocalRecommendation {
-        backend: plan.backend.name().into(),
-        backends: plan
-            .backends
-            .iter()
-            .map(|backend| backend.name().into())
-            .collect(),
-        choices: plan
-            .choices
-            .iter()
-            .flat_map(|choice| {
-                roles_of(choice.purpose).iter().map(|role| w::LocalChoice {
-                    role: (*role).into(),
-                    model_id: choice.model.id.into(),
-                    gpu: choice.gpu,
-                    resident: choice.resident,
-                    ..Default::default()
-                })
-            })
-            .collect(),
-        download_mb: plan.download_mb,
-        notes: plan.notes.clone(),
-        ..Default::default()
-    }
-}
-
 fn prebuilt(engine: Engine, target: &source::Target) -> bool {
     // Every build names its assets the same way; stand-in names check the
     // platform without asking GitHub.
@@ -1182,19 +986,6 @@ fn external_server(engine: Engine) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-/// The model roles a local model use fills. These are what a local setup
-/// assigns automatically; the quick reply role is opt-in, so it is not among
-/// them.
-pub(crate) fn roles_of(purpose: Use) -> &'static [Role] {
-    match purpose {
-        Use::Embedding => &[Role::Embedding],
-        Use::Vision => &[Role::Perception],
-        Use::Chat => &[Role::Dialogue, Role::Work, Role::Reflection],
-        Use::Speech => &[Role::Transcription],
-        Use::Synthesis => &[Role::Synthesis],
-    }
-}
-
 /// The local model use behind a requested role.
 fn purpose_of(role: Role) -> Option<Use> {
     if role == Role::Perception {
@@ -1208,9 +999,9 @@ fn purpose_of(role: Role) -> Option<Use> {
     }
 }
 
-/// Applies a finished setup on the actor: the managed connection, and the
-/// companion's roles when one was named. A setup that was cancelled or
-/// replaced while it downloaded changes nothing.
+/// Applies a finished install on the actor: the companion's role gets the
+/// model when one was named. An install that was cancelled or replaced while
+/// it downloaded changes nothing.
 pub(crate) async fn apply(actor: &mut crate::actor::Actor, applied: Applied) -> Result<()> {
     let local = actor.models.local.clone();
     if !local.current(applied.generation) {
@@ -1219,16 +1010,9 @@ pub(crate) async fn apply(actor: &mut crate::actor::Actor, applied: Applied) -> 
         ));
     }
     let outcome = async {
-        let existing = {
-            let mut db = actor.db.acquire().await?;
-            crate::store::get::<w::Connection>(&mut db, "connection", CONNECTION_ID).await?
-        };
-        if existing.is_none_or(|existing| !existing.enabled || existing.endpoint != ENDPOINT) {
-            actor.put_connection(connection()).await?;
-        }
         if !applied.companion_id.is_empty() {
             let mut companion = actor.companion(&applied.companion_id).await?;
-            assign(&mut companion.models, &applied.choices);
+            assign(&mut companion.models, applied.role, applied.spec);
             actor.put_companion(companion).await?;
         }
         Ok(())
@@ -1238,11 +1022,11 @@ pub(crate) async fn apply(actor: &mut crate::actor::Actor, applied: Applied) -> 
     outcome
 }
 
-/// The managed connection the setup creates.
+/// The connection to the host's own runtime, present from the start.
 pub(crate) fn connection() -> w::Connection {
     w::Connection {
         id: CONNECTION_ID.into(),
-        name: "ローカル（ene 管理）".into(),
+        name: "この PC（ene 管理）".into(),
         kind: w::ProviderKind::Model.into(),
         adapter: ADAPTER.into(),
         endpoint: ENDPOINT.into(),
@@ -1251,20 +1035,15 @@ pub(crate) fn connection() -> w::Connection {
     }
 }
 
-/// The selections a finished setup gives a companion, replacing those of the
-/// same roles and keeping the rest.
-pub(crate) fn assign(models: &mut Vec<w::ModelSelection>, choices: &[(Use, &'static Spec)]) {
-    for (purpose, spec) in choices {
-        for role in roles_of(*purpose) {
-            models.retain(|model| model.role != *role);
-            models.push(w::ModelSelection {
-                role: (*role).into(),
-                connection_id: CONNECTION_ID.into(),
-                model: spec.id.into(),
-                ..Default::default()
-            });
-        }
-    }
+/// Gives `role` the installed model, keeping the other roles.
+pub(crate) fn assign(models: &mut Vec<w::ModelSelection>, role: Role, spec: &Spec) {
+    models.retain(|model| model.role != role);
+    models.push(w::ModelSelection {
+        role: role.into(),
+        connection_id: CONNECTION_ID.into(),
+        model: spec.id.into(),
+        ..Default::default()
+    });
 }
 
 #[cfg(test)]
@@ -1275,7 +1054,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_setup_assigns_each_role_once_and_keeps_the_others() {
+    fn an_install_assigns_its_role_once_and_keeps_the_others() {
         let mut models = vec![
             w::ModelSelection {
                 role: Role::Dialogue.into(),
@@ -1284,19 +1063,15 @@ mod tests {
                 ..Default::default()
             },
             w::ModelSelection {
-                role: Role::Synthesis.into(),
-                connection_id: "voicevox".into(),
-                model: "3".into(),
+                role: Role::Embedding.into(),
+                connection_id: "cloud".into(),
+                model: "old".into(),
                 ..Default::default()
             },
         ];
         let embedding = catalog::spec("embeddinggemma-2").expect("catalog");
-        let vision = catalog::spec("qwen3.5-0.8b").expect("catalog");
-        assign(
-            &mut models,
-            &[(Use::Embedding, embedding), (Use::Vision, vision)],
-        );
-        assert_eq!(models.len(), 4);
+        assign(&mut models, Role::Embedding, embedding);
+        assert_eq!(models.len(), 2);
         let find = |role: Role| {
             models
                 .iter()
@@ -1305,7 +1080,7 @@ mod tests {
         };
         assert_eq!(find(Role::Dialogue).connection_id, "cloud");
         assert_eq!(find(Role::Embedding).model, "embeddinggemma-2");
-        assert_eq!(find(Role::Perception).connection_id, CONNECTION_ID);
+        assert_eq!(find(Role::Embedding).connection_id, CONNECTION_ID);
     }
 
     #[test]

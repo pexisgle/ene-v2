@@ -15,7 +15,6 @@ pub(super) fn apply_update(
             this.settings.replace_data(settings);
             this.sync_setup(window, cx);
         }
-        Update::LocalRuntime(runtime) => this.settings.local_runtime = Some(*runtime),
         Update::Providers(catalog) => {
             this.settings.presets = catalog.presets;
             this.sync_setup(window, cx);

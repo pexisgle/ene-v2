@@ -362,7 +362,7 @@ fn key_field(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                 move |_, cx| cx.open_url(&url),
             ))
         });
-    widgets::labeled_field(label, row, theme)
+    widgets::labeled_field(*label, row, theme)
 }
 
 fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
