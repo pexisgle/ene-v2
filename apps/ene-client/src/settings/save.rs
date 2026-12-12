@@ -192,26 +192,17 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
         })
         .into();
     } else {
-        let model = drafts.text(0);
-        let previous = companion
-            .models
-            .iter()
-            .find(|m| {
-                m.role == settings.role
-                    && m.connection_id == settings.connection.id
-                    && m.model == model
-            })
-            .cloned()
-            .unwrap_or_default();
-        companion.models.retain(|model| model.role != settings.role);
-        companion.models.push(super::role_editor::selection(
+        let selection = super::role_editor::selection(
             settings.role,
             settings.connection.id.clone(),
-            model,
+            drafts.text(0),
             dimensions(drafts, settings.role),
             settings.reasoning_effort,
-            previous,
-        ));
+            &drafts.text(2),
+        )
+        .ok_or("モデルの設定の JSON を確認してください。")?;
+        companion.models.retain(|model| model.role != settings.role);
+        companion.models.push(selection);
     }
     Ok(Action::PutCompanion(companion))
 }
