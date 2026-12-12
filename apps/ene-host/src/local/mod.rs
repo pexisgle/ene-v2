@@ -340,7 +340,13 @@ impl Local {
         let plan = recommend::plan(
             &hardware,
             level,
-            &[Use::Embedding, Use::Vision, Use::Chat, Use::Speech],
+            &[
+                Use::Embedding,
+                Use::Vision,
+                Use::Chat,
+                Use::Speech,
+                Use::Synthesis,
+            ],
             &[],
         );
         let servers = self.servers().await;
