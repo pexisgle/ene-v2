@@ -9,9 +9,11 @@ use crate::{
 };
 use anyhow::Result;
 use ene_core::policy::{
-    Action, DialogueAnswer, Gate, Mode, Rule, RuleEffect, assessment, dialogue_answer, gate,
+    Action, DialogueAnswer, Gate, Mode, Rule, RuleEffect, always_arguments, assessment,
+    dialogue_answer, gate, ruled,
 };
 use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
+use serde_json::{Map, Value};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -21,8 +23,7 @@ const ASSESSMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Pending {
     pub card: w::Approval,
-    action: Action,
-    response: oneshot::Sender<bool>,
+    pub(crate) response: oneshot::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -38,6 +39,7 @@ pub(crate) struct Authorization {
     action: Action,
     companion: String,
     run: String,
+    revision: u64,
 }
 
 impl Authorization {
@@ -53,6 +55,7 @@ impl Authorization {
             || self.companion != operation.companion
             || self.run != operation.run
             || self.action != *action
+            || self.revision != actor.approvals.revision
         {
             return Err(denied("operation is no longer authorized"));
         }
@@ -74,18 +77,19 @@ impl Host {
         operation: &Operation,
         action: Action,
     ) -> Result<Authorization> {
-        let authorization = Authorization {
-            action: action.clone(),
-            companion: operation.companion.clone(),
-            run: operation.run.clone(),
-        };
-        let (decision, assessment) = {
+        let (decision, assessment, revision) = {
             let operation = operation.clone();
             let action = action.clone();
             self.call(move |actor| {
                 Box::pin(async move { decide(actor, &operation, &action).await })
             })
             .await?
+        };
+        let authorization = Authorization {
+            action: action.clone(),
+            companion: operation.companion.clone(),
+            run: operation.run.clone(),
+            revision,
         };
         let ask_person = match decision {
             Gate::Allow => false,
@@ -144,7 +148,7 @@ async fn decide(
     actor: &mut Actor,
     operation: &Operation,
     action: &Action,
-) -> Result<(Gate, Option<Assessment>)> {
+) -> Result<(Gate, Option<Assessment>, u64)> {
     check_operation(actor, &operation.companion, &operation.run, action)?;
     let mut db = actor.db.acquire().await?;
     let (policy, rules) = crate::configuration::policy_rules(&mut db).await?;
@@ -168,7 +172,7 @@ async fn decide(
     } else {
         None
     };
-    Ok((decision, assessment))
+    Ok((decision, assessment, actor.approvals.revision))
 }
 
 /// Asks the policy model; anything short of a confident allow asks a person.
@@ -201,6 +205,9 @@ pub(crate) async fn ask(
         return Err(denied("operation cancelled"));
     }
     check_operation(actor, &operation.companion, &operation.run, &action)?;
+    let (_, rules) = crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+    // An ask rule wins over any allow, so "always allow" would not take effect.
+    let asked = with_rules(&rules, |rules| ruled(&action, rules)) == Some(RuleEffect::Ask);
     let card = w::Approval {
         id: id(),
         companion_id: operation.companion.clone(),
@@ -211,6 +218,7 @@ pub(crate) async fn ask(
         device_id: action
             .device()
             .map_or_else(String::new, |(device, _)| device.clone()),
+        always: (!asked).then(|| always_rule(&action)).transpose()?.into(),
         ..Default::default()
     };
     store::audit(
@@ -226,14 +234,10 @@ pub(crate) async fn ask(
         format!("[Approval pending] {}", card.operation),
     );
     actor.emit(Payload::Approval(Box::new(card.clone())));
-    actor.approvals.pending.insert(
-        card.id.clone(),
-        Pending {
-            card,
-            action,
-            response,
-        },
-    );
+    actor
+        .approvals
+        .pending
+        .insert(card.id.clone(), Pending { card, response });
     Ok(receive)
 }
 
@@ -277,6 +281,15 @@ pub(crate) async fn answer_in_conversation(
 }
 
 async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> Result<()> {
+    if choice == Choice::AlwaysAllow
+        && actor
+            .approvals
+            .pending
+            .get(id)
+            .is_some_and(|pending| pending.card.always.as_option().is_none())
+    {
+        return Err(invalid("this approval offers no standing rule"));
+    }
     let pending = actor
         .approvals
         .pending
@@ -284,19 +297,14 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
         .ok_or_else(|| missing("approval no longer pending"))?;
     let allow = choice != Choice::Deny;
     let mut tx = actor.db.begin().await?;
-    if choice == Choice::AlwaysAllow {
-        let mut rule = w::Rule {
-            operation: pending.action.operation().to_owned(),
-            effect: w::RuleEffect::Allow.into(),
-            ..Default::default()
-        };
-        rule.id = crate::configuration::rule_id(&rule)?;
-        if store::get::<w::Rule>(&mut tx, "rule", &rule.id)
+    // The rule saved is the one the card showed, unchanged.
+    if choice == Choice::AlwaysAllow
+        && let Some(mut rule) = pending.card.always.clone().into_option()
+        && store::get::<w::Rule>(&mut tx, "rule", &rule.id)
             .await?
             .is_none()
-        {
-            store::put_setting(&mut tx, &mut rule).await?;
-        }
+    {
+        store::put_setting(&mut tx, &mut rule).await?;
     }
     let decision = if allow { "allowed" } else { "denied" };
     store::audit(&mut tx, &pending.card.operation, decision, source).await?;
@@ -341,24 +349,94 @@ fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -
 }
 
 pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -> Gate {
-    let rules: Vec<_> = rules
-        .iter()
-        .map(|rule| Rule {
-            operation: &rule.operation,
-            pattern: &rule.pattern,
-            effect: match rule.effect.as_known() {
-                Some(w::RuleEffect::Allow) => RuleEffect::Allow,
-                Some(w::RuleEffect::Ask) => RuleEffect::Ask,
-                _ => RuleEffect::Deny,
-            },
-        })
-        .collect();
     let mode = match policy.mode.as_known() {
         Some(w::ApprovalMode::Auto) => Mode::Auto,
         Some(w::ApprovalMode::Full) => Mode::Full,
         _ => Mode::Standard,
     };
-    gate(action, &rules, mode)
+    with_rules(rules, |rules| gate(action, rules, mode))
+}
+
+/// Reads saved rules for the policy. An allow whose arguments do not parse is
+/// dropped rather than read as allowing any arguments.
+fn with_rules<T>(rules: &[w::Rule], read: impl FnOnce(&[Rule<'_>]) -> T) -> T {
+    let arguments: Vec<Option<Map<String, Value>>> = rules
+        .iter()
+        .map(|rule| serde_json::from_str(&rule.arguments_json).ok())
+        .collect();
+    let rules: Vec<_> = rules
+        .iter()
+        .zip(&arguments)
+        .filter_map(|(rule, arguments)| {
+            let effect = match rule.effect.as_known() {
+                Some(w::RuleEffect::Allow) => RuleEffect::Allow,
+                Some(w::RuleEffect::Ask) => RuleEffect::Ask,
+                _ => RuleEffect::Deny,
+            };
+            let unreadable = !rule.arguments_json.is_empty() && arguments.is_none();
+            (!unreadable || effect != RuleEffect::Allow).then_some(Rule {
+                receiver: &rule.receiver,
+                operation: &rule.operation,
+                pattern: &rule.pattern,
+                arguments: arguments.as_ref(),
+                effect,
+            })
+        })
+        .collect();
+    read(&rules)
+}
+
+/// The rule "always allow" saves for `action`: the same receiver and
+/// operation, and for a command the same arguments too.
+fn always_rule(action: &Action) -> Result<w::Rule> {
+    let mut rule = w::Rule {
+        receiver: action.receiver().to_owned(),
+        operation: action.operation().to_owned(),
+        arguments_json: always_arguments(action)
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_default(),
+        effect: w::RuleEffect::Allow.into(),
+        ..Default::default()
+    };
+    rule.id = crate::configuration::rule_id(&rule)?;
+    Ok(rule)
+}
+
+/// Withdraws what was allowed for the receivers under `prefix` (`mcp/<id>`
+/// covers `mcp/<id>` and `mcp/<id>.<tool server>`): their cards are refused,
+/// approvals already given fail their last check, and their allow rules go,
+/// or every rule when `all`.
+pub(crate) async fn revoke(actor: &mut Actor, prefixes: &[String], all: bool) -> Result<()> {
+    let covered = |receiver: &str| {
+        prefixes.iter().any(|prefix| {
+            receiver == prefix
+                || receiver
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
+    actor.approvals.revision += 1;
+    let refused: Vec<String> = actor
+        .approvals
+        .pending
+        .values()
+        .filter(|pending| covered(&pending.card.receiver))
+        .map(|pending| pending.card.id.clone())
+        .collect();
+    for id in refused {
+        if let Some(pending) = actor.approvals.pending.remove(&id) {
+            let _closed = pending.response.send(false);
+        }
+    }
+    let mut tx = actor.db.begin().await?;
+    for rule in store::list::<w::Rule>(&mut tx, "rule").await? {
+        if covered(&rule.receiver) && (all || rule.effect == w::RuleEffect::Allow) {
+            store::delete(&mut tx, "rule", &rule.id).await?;
+        }
+    }
+    tx.commit().await?;
+    actor.announce_snapshot().await
 }
 
 #[cfg(test)]
@@ -381,14 +459,7 @@ mod tests {
             operation: "work.write".into(),
             ..Default::default()
         };
-        Ok((
-            Pending {
-                card,
-                action: action("work.write")?,
-                response,
-            },
-            answered,
-        ))
+        Ok((Pending { card, response }, answered))
     }
 
     #[test]
@@ -442,6 +513,125 @@ mod tests {
                 assert!(first_answer.try_recv()?);
                 assert!(answer_in_conversation(actor, "ene", "やめて").await?);
                 assert!(actor.approvals.pending.keys().eq(["card-c"]));
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    fn card(
+        id: &str,
+        receiver: &str,
+        always: Option<w::Rule>,
+    ) -> (Pending, oneshot::Receiver<bool>) {
+        let (response, answered) = oneshot::channel();
+        let card = w::Approval {
+            id: id.into(),
+            companion_id: "ene".into(),
+            receiver: receiver.into(),
+            operation: "shell.run".into(),
+            always: always.into(),
+            ..Default::default()
+        };
+        (Pending { card, response }, answered)
+    }
+
+    #[tokio::test]
+    async fn the_rule_saved_is_the_one_the_card_showed() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let run = |command: &str| {
+                    let Some(arguments) = json!({"command": command, "note": "x"})
+                        .as_object()
+                        .cloned()
+                    else {
+                        anyhow::bail!("object");
+                    };
+                    Action::new("mcp/server-a", "shell.run", arguments)
+                };
+                let shown = always_rule(&run("ls")?)?;
+                let (pending, answered) = card("card", "mcp/server-a", Some(shown.clone()));
+                actor.approvals.pending.insert("card".into(), pending);
+                resolve(actor, "card", Choice::AlwaysAllow, "card").await?;
+                assert!(answered.await?);
+                let (policy, saved) =
+                    crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+                let [rule] = saved.as_slice() else {
+                    anyhow::bail!("one rule expected, found {saved:?}");
+                };
+                assert_eq!(
+                    w::Rule {
+                        revision: 0,
+                        ..rule.clone()
+                    },
+                    shown
+                );
+                assert_eq!(evaluate(&run("ls")?, &policy, &saved), Gate::Allow);
+                assert_eq!(evaluate(&run("rm -rf /")?, &policy, &saved), Gate::Ask);
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moving_a_connection_withdraws_its_allows_and_waiting_cards() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let connection = actor
+                    .put_connection(w::Connection {
+                        name: "files".into(),
+                        kind: w::ProviderKind::McpHttp.into(),
+                        endpoint: "https://files.example/mcp".into(),
+                        enabled: true,
+                        trust_read_only: true,
+                        ..Default::default()
+                    })
+                    .await?;
+                let receiver = format!("mcp/{}", connection.id);
+                actor
+                    .put_rule(w::Rule {
+                        receiver: receiver.clone(),
+                        operation: "read".into(),
+                        effect: w::RuleEffect::Allow.into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                let (waiting, answered) = card("card", &receiver, None);
+                actor.approvals.pending.insert("card".into(), waiting);
+
+                let renamed = actor
+                    .put_connection(w::Connection {
+                        name: "my files".into(),
+                        ..connection
+                    })
+                    .await?;
+                assert_eq!(
+                    actor.settings().await?.rules.len(),
+                    1,
+                    "a new name keeps them"
+                );
+                assert!(actor.approvals.pending.contains_key("card"));
+
+                let moved = actor
+                    .put_connection(w::Connection {
+                        endpoint: "https://elsewhere.example/mcp".into(),
+                        ..renamed
+                    })
+                    .await?;
+                assert_eq!(actor.settings().await?.rules.len(), 0);
+                assert!(!answered.await?, "the waiting card is refused");
+                assert!(!moved.trust_read_only, "trust does not follow a new server");
                 Ok(())
             })
         })

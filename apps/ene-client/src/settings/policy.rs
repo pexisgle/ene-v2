@@ -187,13 +187,20 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
         .into_any_element()
 }
 
-/// How a rule reads in the list: `operation(pattern)`.
-fn rule_label(rule: &w::Rule) -> String {
-    if rule.pattern.is_empty() {
-        rule.operation.clone()
-    } else {
-        format!("{}({})", rule.operation, rule.pattern)
+/// How a rule reads: `receiver: operation(pattern) arguments`, leaving out
+/// what it does not narrow.
+pub(crate) fn rule_label(rule: &w::Rule) -> String {
+    let mut label = rule.operation.clone();
+    if !rule.pattern.is_empty() {
+        label = format!("{label}({})", rule.pattern);
     }
+    if !rule.receiver.is_empty() {
+        label = format!("{}: {label}", rule.receiver);
+    }
+    if !rule.arguments_json.is_empty() {
+        label = format!("{label} {}", rule.arguments_json);
+    }
+    label
 }
 
 fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
@@ -270,6 +277,7 @@ fn add_rule_button(add_open: bool, cx: &Context<Window>) -> AnyElement {
             let specs = [
                 FieldSpec::line("操作名（例: work.* / web_search）", String::new()),
                 FieldSpec::line("対象のパターン（任意。例: src/** / *.env）", String::new()),
+                FieldSpec::line("相手（任意。例: mcp/接続ID。空ならすべて）", String::new()),
             ];
             let settings = window.editor();
             settings.open(Form::Rule, String::new(), specs, gpui, cx);

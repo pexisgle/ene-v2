@@ -140,10 +140,9 @@ pub(crate) enum Action {
         style: String,
         preset: w::ProviderPreset,
     },
-    /// Saves a connection, then the key it was created with, if any.
+    /// Saves a connection with its new key, if any; an empty key removes it.
     PutConnection(w::Connection, Option<String>),
     DeleteConnection(w::Id),
-    Credential(w::CredentialChange),
     /// Creates or updates the active web search connection, then its key.
     SetupSearch {
         connection: w::Connection,
@@ -155,12 +154,14 @@ pub(crate) enum Action {
     Policy(w::Policy),
     PutRule(w::Rule),
     DeleteRule(w::Id),
-    PutPlugin(w::Plugin),
+    PutPlugin(w::PluginChange),
+    /// Sends the zip of a plugin folder for the host to install, disabled.
+    InstallPlugin(PathBuf),
     DeletePlugin(w::Id),
     DeleteCharacter(w::Id),
     PutCompanion(w::Companion),
     DeleteCompanion(w::Id),
-    ResetHistory,
+    EraseHistory,
     AvatarScale(f32),
     Speak(String, String),
     Import(PathBuf),

@@ -1,5 +1,7 @@
-use crate::store;
+use crate::{actor::Actor, store};
 use anyhow::Result;
+use ene_rpc as w;
+use sqlx::SqlitePool;
 use std::{fs, path::Path};
 
 const MARKER: &str = "reset-history";
@@ -23,7 +25,51 @@ pub(super) async fn reset_pending(state: &Path, requested: bool) -> Result<()> {
     if requested {
         request(state)?;
     }
+    delete(&db).await?;
+    db.close().await;
+    fs::remove_file(marker)?;
+    Ok(())
+}
 
+/// Erases every companion's conversations, work, memories, minds and skills
+/// while the host runs; characters, settings, schedules and the audit log stay.
+///
+/// Everything in flight is stopped and forgotten first. The answers that are
+/// still on their way find their turn, run or reflection gone and are dropped,
+/// so nothing begun before the erasure is saved after it.
+pub(crate) async fn erase(actor: &mut Actor) -> Result<()> {
+    request(&actor.state)?;
+    let companions: Vec<String> = actor
+        .conversations
+        .turns
+        .keys()
+        .chain(actor.speech.speaking.keys())
+        .chain(actor.character_reactions.keys())
+        .cloned()
+        .collect();
+    for companion in companions {
+        actor.cancel_turn(&companion).await;
+        crate::voice::stop_speech(actor, &companion);
+    }
+    for (_, work) in actor.work.drain() {
+        if let Some(run) = work.active {
+            run.cancel.cancel();
+        }
+    }
+    actor.approvals.revision += 1;
+    for (_, pending) in std::mem::take(&mut actor.approvals.pending) {
+        let _closed = pending.response.send(false);
+    }
+    actor.conversations = Default::default();
+    actor.talked.clear();
+    let erased = delete(&actor.db).await;
+    fs::remove_file(actor.state.join(MARKER))?;
+    actor.emit(w::event::Payload::HistoryErased(Box::default()));
+    actor.announce_snapshot().await?;
+    erased
+}
+
+async fn delete(db: &SqlitePool) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::raw_sql(
         "DELETE FROM records WHERE kind IN ('work','mind','acp_session');
@@ -38,11 +84,7 @@ pub(super) async fn reset_pending(state: &Path, requested: bool) -> Result<()> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    store::flush_erasure(&db).await?;
-    db.close().await;
-
-    fs::remove_file(marker)?;
-    Ok(())
+    store::flush_erasure(db).await
 }
 
 #[cfg(test)]
@@ -110,6 +152,51 @@ mod tests {
                 .await?,
             2
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn erasing_history_keeps_the_host_running_and_tells_every_client() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        let mut events = host
+            .call(|actor| {
+                Box::pin(async move {
+                    sqlx::raw_sql(
+                        "INSERT INTO records VALUES('mind','ene',1,'{}');
+                         INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');",
+                    )
+                    .execute(&actor.db)
+                    .await?;
+                    Ok(actor.events.subscribe())
+                })
+            })
+            .await?;
+        host.call(|actor| Box::pin(erase(actor))).await?;
+        let erased = loop {
+            if let Some(w::event::Payload::HistoryErased(_)) = events.recv().await?.payload {
+                break true;
+            }
+        };
+        assert!(erased);
+        let (messages, companions) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let messages: i64 = sqlx::query_scalar(
+                        "SELECT (SELECT count(*) FROM conversation_messages) + (SELECT count(*) FROM records WHERE kind='mind')",
+                    )
+                    .fetch_one(&actor.db)
+                    .await?;
+                    Ok((messages, actor.settings().await.is_ok()))
+                })
+            })
+            .await?;
+        assert_eq!(messages, 0);
+        assert!(companions);
+        assert!(!state.path().join(MARKER).exists());
+        assert!(!host.shutdown.is_cancelled());
+        host.shutdown.cancel();
+        running.await?;
         Ok(())
     }
 }

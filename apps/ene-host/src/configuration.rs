@@ -55,10 +55,6 @@ impl Actor {
         identifier(&value.id)?;
         companion::validate(&value)?;
         let mut db = self.db.acquire().await?;
-        let stored = store::get::<w::Companion>(&mut db, "companion", &value.id).await?;
-        if stored.map_or(0, |stored| stored.revision) != value.revision {
-            return Err(conflict("companion changed since it was read"));
-        }
         let mut roles = std::collections::HashSet::new();
         for model in &value.models {
             if model.model.is_empty()
@@ -103,6 +99,11 @@ impl Actor {
             return Err(invalid("provider options must be a JSON object"));
         }
         crate::model::CompatibleApi::of(&value)?;
+        let stored = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
+        let moved = stored.is_some_and(|stored| destination(&stored) != destination(&value));
+        if moved {
+            value.trust_read_only = false;
+        }
         drop(db);
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         if value.kind == w::ProviderKind::Search && value.enabled {
@@ -125,6 +126,9 @@ impl Actor {
         // The connection's key and its revision both may have changed.
         self.models.forget_credential(&value.id);
         self.models.mcp.evict(&value.id).await;
+        if moved {
+            crate::approval::revoke(self, &receivers(&value.id), false).await?;
+        }
         Ok(value)
     }
 
@@ -135,7 +139,10 @@ impl Actor {
         }
         let mut db = self.db.acquire().await?;
         let previous: Option<w::Policy> = store::get(&mut db, "policy", "owner").await?;
-        value.revision = previous.map_or(0, |policy| policy.revision) + 1;
+        if previous.map_or(0, |policy| policy.revision) != value.revision {
+            return Err(conflict("the policy changed since it was read"));
+        }
+        value.revision += 1;
         drop(db);
         save(&self.db, "policy", "owner", value).await
     }
@@ -149,6 +156,11 @@ impl Actor {
             || value.operation.contains(char::is_whitespace)
             || value.pattern.len() > 256
             || !ene_core::policy::valid_pattern(&value.pattern)
+            || value.receiver.len() > 256
+            || value.arguments_json.len() > 64 * 1024
+            || !(value.arguments_json.is_empty()
+                || serde_json::from_str::<serde_json::Value>(&value.arguments_json)
+                    .is_ok_and(|arguments| arguments.is_object()))
         {
             return Err(invalid("valid rule operation and pattern required"));
         }
@@ -192,6 +204,7 @@ impl Actor {
             "connection" => {
                 self.models.forget_credential(&request.id);
                 self.models.mcp.evict(&request.id).await;
+                crate::approval::revoke(self, &receivers(&request.id), true).await?;
             }
             "character" => self.announce_snapshot().await?,
             "companion" => {
@@ -214,6 +227,26 @@ impl Actor {
         }
         Ok(response)
     }
+}
+
+/// Where a connection sends what it is asked: everything but its name, its
+/// switches, the tools it offers and how its key is kept. A change here makes
+/// what was allowed for it ask again.
+fn destination(connection: &w::Connection) -> w::Connection {
+    w::Connection {
+        name: String::new(),
+        revision: 0,
+        enabled: false,
+        credential_configured: false,
+        mcp_tools: Default::default(),
+        trust_read_only: false,
+        ..connection.clone()
+    }
+}
+
+/// The receivers a connection's tools and agent are approved as.
+pub(crate) fn receivers(connection: &str) -> [String; 2] {
+    [format!("mcp/{connection}"), format!("agent/{connection}")]
 }
 
 /// Refuses an effort the model does not offer.

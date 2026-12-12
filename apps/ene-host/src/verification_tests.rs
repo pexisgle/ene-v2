@@ -196,7 +196,7 @@ async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_recreated_rule_takes_a_new_revision_and_the_last_write_wins() -> Result<()> {
+async fn a_recreated_rule_takes_a_new_revision_and_a_stale_write_is_refused() -> Result<()> {
     let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async {
@@ -215,7 +215,21 @@ async fn a_recreated_rule_takes_a_new_revision_and_the_last_write_wins() -> Resu
             let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
             assert_eq!(old.id, replacement.id);
             assert_ne!(old.revision, replacement.revision);
-            let last = actor.put_rule(change(w::RuleEffect::Allow)).await?;
+            let stale = actor.put_rule(change(w::RuleEffect::Allow)).await;
+            assert!(
+                stale.is_err(),
+                "a write based on an older revision is refused"
+            );
+            assert_eq!(
+                actor.settings().await?.rules,
+                std::slice::from_ref(&replacement)
+            );
+            let last = actor
+                .put_rule(w::Rule {
+                    revision: replacement.revision,
+                    ..change(w::RuleEffect::Allow)
+                })
+                .await?;
             assert_eq!(actor.settings().await?.rules, [last]);
             Ok(())
         })
@@ -1405,10 +1419,13 @@ async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
         let host = host.clone();
         let connection_id = connection_id.clone();
         async move {
-            crate::configuration::credential::set(
+            let connection = host
+                .call(move |actor| Box::pin(async move { actor.connection(&connection_id).await }))
+                .await?;
+            crate::configuration::credential::put(
                 host,
-                w::CredentialChange {
-                    connection_id,
+                w::ConnectionChange {
+                    connection: connection.into(),
                     secret: Some(secret.into()),
                     ..Default::default()
                 },

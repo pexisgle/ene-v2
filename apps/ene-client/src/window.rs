@@ -720,17 +720,27 @@ impl Window {
         .detach();
     }
 
-    /// Asks before clearing the history; the request itself is refused unless
-    /// this client manages a local host.
+    /// Asks before erasing the history of the host this window talks to,
+    /// naming that host.
     pub(crate) fn confirm_reset(&self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        let host = if self.managed_host {
+            "このパソコンのホスト".to_owned()
+        } else {
+            self.settings
+                .remote_current
+                .clone()
+                .unwrap_or_else(|| "接続中のホスト".into())
+        };
         self.confirm_action(
             Confirmation::new(
                 "会話・作業履歴と記憶を消去しますか？",
                 "消去する",
                 Icon::Trash,
             )
-            .detail("実行中の作業は終了します。消去した履歴と記憶は復元できません。"),
-            Action::ResetHistory,
+            .detail(format!(
+                "{host} の全コンパニオンの会話・作業履歴、記憶、スキルを消去します。実行中の作業は止まります。消去した内容は復元できません。"
+            )),
+            Action::EraseHistory,
             window,
             cx,
         );

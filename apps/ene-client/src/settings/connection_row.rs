@@ -259,6 +259,7 @@ fn key_cell(settings: &Settings, connection: &w::Connection, cx: &Context<Window
 fn revoke_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
     let id = connection.id.clone();
     let name = connection.name.clone();
+    let stored = connection.clone();
     widgets::action_button(
         format!("{id}-revoke"),
         "キーを削除",
@@ -268,11 +269,7 @@ fn revoke_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {
             window.confirm_action(
                 Confirmation::delete("API キーを削除しますか？", name.clone())
                     .detail("次の認証にはキーの再登録が必要です。"),
-                Action::Credential(w::CredentialChange {
-                    connection_id: id.clone(),
-                    secret: None,
-                    ..Default::default()
-                }),
+                Action::PutConnection(stored.clone(), Some(String::new())),
                 gpui,
                 cx,
             );

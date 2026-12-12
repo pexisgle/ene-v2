@@ -348,10 +348,10 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
             })
         })
         .await?;
-    let err = crate::configuration::credential::set(
+    let err = crate::configuration::credential::put(
         host.clone(),
-        w::CredentialChange {
-            connection_id: stdio_no_var.id,
+        w::ConnectionChange {
+            connection: stdio_no_var.into(),
             secret: Some("secret".into()),
             ..Default::default()
         },
