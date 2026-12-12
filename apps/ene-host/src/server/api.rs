@@ -786,6 +786,28 @@ mod tests {
             .await
             .expect_err("an unused ID reads nothing");
         assert_eq!(unused.code, connectrpc::ErrorCode::NotFound);
+        // The fixture grants no redistribution: it is shown, but never exported.
+        let mut subscription = client.subscribe(w::Empty::default()).await?;
+        let Some(first) = subscription.message::<w::Event>().await? else {
+            anyhow::bail!("missing first snapshot");
+        };
+        let Some(Payload::Snapshot(snapshot)) = first.to_owned_message().payload else {
+            anyhow::bail!("wrong initial event kind");
+        };
+        drop(subscription);
+        let mut companion = snapshot.companions[0].clone();
+        companion.avatar = character.avatar;
+        client.put_companion(companion.clone()).await?;
+        let exported = client
+            .export_character(w::ExportRequest {
+                companion_id: companion.id,
+                avatar: true,
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        assert!(exported.avatar.is_empty());
+        assert_eq!(exported.warnings.len(), 1);
         shutdown.await?;
         Ok(())
     }
