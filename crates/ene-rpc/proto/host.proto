@@ -480,57 +480,98 @@ message Capability {
   // Also offered to the dialogue model; otherwise work alone may call it.
   bool dialogue = 6;
 }
+// A device as the host sees it: one that is connected, or reconnecting.
 message Device {
   string id = 1;
   string label = 2;
-  repeated Capability capabilities = 3;
-  bool eyes_enabled = 4;
-  repeated Capability declared_capabilities = 5;
-  int64 grants_revision = 6;
-  repeated string granted_names = 7;
+  repeated DeviceCapability capabilities = 3;
 }
-message DeviceCapabilityChange {
+message DeviceCapability {
+  Capability capability = 1;
+  bool granted = 2;
+}
+message CapabilityGrant {
   string device_id = 1;
-  repeated string names = 2;
+  string name = 2;
+  bool granted = 3;
 }
 message ActivationRequest {
   string device_id = 1;
   string companion_id = 2;
-  bool only_if_unassigned = 3;
 }
 message Activation {
   string device_id = 1;
   uint64 generation = 2;
   string companion_id = 3;
 }
-message Perception {
-  string device_id = 1;
-  uint64 generation = 2;
-  string observation = 3;
-  string interpretation = 4;
-  ScreenFrame frame = 5;
+
+// What a device sends on its one connection.
+message DeviceMessage {
+  oneof payload {
+    // First on every connection, and again whenever it changes.
+    DeviceHello hello = 1;
+    // Asks to begin an offered operation.
+    Id claim = 2;
+    OperationResult result = 3;
+    Perception perception = 4;
+    Touch touch = 5;
+    // Proves the device is still there; silence counts as a disconnect.
+    Empty ping = 6;
+  }
+}
+// What the host sends on that connection.
+message HostMessage {
+  oneof payload {
+    // Offered only after the call was approved.
+    DeviceOperation operation = 1;
+    // The claim was accepted: run it, once.
+    Id start = 2;
+    // Drop the operation, or stop it if it is running.
+    Id cancel = 3;
+    // Replaces every window watch of this device.
+    WatchRules watch = 4;
+    Empty ping = 5;
+  }
+}
+message DeviceHello {
+  string id = 1;
+  string label = 2;
+  repeated Capability capabilities = 3;
+  // Claimed operations whose result the host has not received yet.
+  repeated string unfinished = 4;
 }
 message DeviceOperation {
   string id = 1;
-  string device_id = 7;
   string capability = 2;
   string arguments_json = 3;
-  uint64 generation = 4;
-  string companion_id = 5;
-  string run_id = 6;
+  string companion_id = 4;
+  string run_id = 5;
 }
-message DeviceClaim {
-  string device_id = 1;
-  uint64 generation = 2;
-  string operation_id = 3;
+message OperationResult {
+  string id = 1;
+  Outcome outcome = 2;
+  string result_json = 3;
+  ScreenFrame frame = 4;
 }
-message DeviceResult {
-  string device_id = 1;
-  uint64 generation = 2;
-  string operation_id = 3;
-  Outcome outcome = 4;
-  string result_json = 5;
-  ScreenFrame frame = 6;
+message Perception {
+  string observation = 1;
+  string interpretation = 2;
+  ScreenFrame frame = 3;
+  // The window watches this sample matched.
+  repeated string fired = 4;
+}
+message Touch {
+  string companion_id = 1;
+  // `head` or `body`; empty when unknown.
+  string region = 2;
+}
+message WatchRules {
+  repeated WatchRule rules = 1;
+}
+message WatchRule {
+  string id = 1;
+  // The arguments of the `eye.watch` call that set it.
+  string arguments_json = 2;
 }
 message ScreenFrame {
   string id = 1;
@@ -716,13 +757,11 @@ service VoiceService {
 }
 
 service ClientService {
-  rpc RegisterDevice(Device) returns (Device);
-  rpc SetCapabilities(DeviceCapabilityChange) returns (Device);
+  // A device is usable while this stream is open, and for a short grace
+  // after it drops.
+  rpc Connect(stream DeviceMessage) returns (stream HostMessage);
+  rpc SetCapability(CapabilityGrant) returns (Device);
   rpc Activate(ActivationRequest) returns (Activation);
-  rpc ReportPerception(Perception) returns (Empty);
-  rpc Operations(AudioSubscription) returns (stream DeviceOperation);
-  rpc Claim(DeviceClaim) returns (DeviceOperation);
-  rpc Complete(DeviceResult) returns (Empty);
 }
 
 service LocalRuntimeService {

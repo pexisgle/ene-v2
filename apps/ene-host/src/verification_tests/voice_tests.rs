@@ -45,14 +45,7 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
 /// Registers the audio fixture device and activates each companion on it. Returns
 /// the generation of the last activation.
 async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
-    crate::device::register_device(
-        actor,
-        w::Device {
-            id: "test-audio".into(),
-            ..Default::default()
-        },
-    )
-    .await?;
+    crate::device::connect(actor, "test-audio", vec![]).await?;
     let mut generation = 0;
     for companion in companions {
         generation = crate::device::activate(

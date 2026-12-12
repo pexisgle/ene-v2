@@ -187,36 +187,24 @@ async fn seed_two_stage(actor: &mut Actor, endpoint: String, roles: &[Role]) -> 
 /// Registers the fixture device, grants its gesture, and activates the
 /// companion on it, which is what puts a `body.*` capability in the prompt.
 async fn activate_fixture_device(actor: &mut Actor) -> Result<()> {
-    crate::device::register_device(
+    crate::device::connect(
         actor,
-        w::Device {
-            id: "fixture-desktop".into(),
-            capabilities: vec![
-                w::Capability {
-                    name: "body.motion".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    read_only: true,
-                    dialogue: true,
-                    ..Default::default()
-                },
-                w::Capability {
-                    name: "eye.watch".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    read_only: true,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        },
-    )
-    .await?;
-    crate::device::grants::set(
-        actor,
-        w::DeviceCapabilityChange {
-            device_id: "fixture-desktop".into(),
-            names: vec!["body.motion".into(), "eye.watch".into()],
-            ..Default::default()
-        },
+        "fixture-desktop",
+        vec![
+            w::Capability {
+                name: "body.motion".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                read_only: true,
+                dialogue: true,
+                ..Default::default()
+            },
+            w::Capability {
+                name: "eye.watch".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                read_only: true,
+                ..Default::default()
+            },
+        ],
     )
     .await?;
     crate::device::activate(

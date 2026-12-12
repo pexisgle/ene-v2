@@ -258,8 +258,9 @@ async fn conversation(
     ene_core::mind::expire_emotion(&mut mind.emotion, mind.observed_at, now());
     let memories = crate::memory::recall(actor, &companion.id, &input).await?;
     let observation = actor
-        .observations
-        .get(&companion.id)
+        .activations
+        .get(companion.id.as_str())
+        .and_then(|active| actor.observations.get(&active.device_id))
         .and_then(|current| current.value.clone());
     let journal = actor.journal(&companion.id).await?;
     journal.restore_summary().await?;

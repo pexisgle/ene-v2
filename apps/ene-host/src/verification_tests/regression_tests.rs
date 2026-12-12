@@ -89,14 +89,7 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
             other.revision = 0;
             actor.put_companion(other).await?;
             for device in ["one", "two"] {
-                crate::device::register_device(
-                    actor,
-                    w::Device {
-                        id: device.into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+                crate::device::connect(actor, device, vec![]).await?;
             }
             let first = crate::device::activate(actor, activation("ene", "one")).await?;
             let other = crate::device::activate(actor, activation("other", "two")).await?;
