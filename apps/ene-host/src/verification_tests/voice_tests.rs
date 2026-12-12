@@ -1942,15 +1942,7 @@ async fn spoken_until(
 /// Enables the plugin, points the companion's synthesis role at it, and gives
 /// the character the fixture voice.
 async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
-    crate::plugins::put_plugin(
-        actor,
-        w::Plugin {
-            id: plugin.into(),
-            enabled: true,
-            ..Default::default()
-        },
-    )
-    .await?;
+    crate::plugins::switch(actor, plugin.into(), true).await?;
     let connection = actor
         .put_connection(w::Connection {
             name: "fixture".into(),

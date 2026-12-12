@@ -29,6 +29,8 @@ message Event {
     Approval approval = 5;
     Activation activation = 6;
     Notice notice = 7;
+    // Every companion's history was erased; clients clear what they show.
+    Empty history_erased = 8;
   }
 }
 message Notice {
@@ -222,6 +224,9 @@ message Connection {
   string secret_env_var = 18;
   map<string, string> headers = 19;
   string auth_header = 20;
+  // Whether an MCP server's own read-only hint is believed. Changing where
+  // the connection points turns it off.
+  bool trust_read_only = 21;
 }
 message McpToolScope {
   bool all = 1;
@@ -270,8 +275,10 @@ message Settings {
   repeated Plugin plugins = 4;
   repeated ProbeResult last_checks = 6;
 }
-message CredentialChange {
-  string connection_id = 1;
+// A connection to save with, when `secret` is set, its new API key; an
+// empty secret removes the key.
+message ConnectionChange {
+  Connection connection = 1;
   optional string secret = 2;
 }
 message ModelListRequest {
@@ -328,6 +335,12 @@ message ProbeResult {
   Status status = 3;
   string message = 4;
   uint32 embedding_dimensions = 5;
+  // An MCP server's tools, each with the server's own read-only claim.
+  repeated McpTool tools = 6;
+}
+message McpTool {
+  string name = 1;
+  bool read_only = 2;
 }
 message ProbeRequest {
   string connection_id = 1;
@@ -346,12 +359,17 @@ enum ApprovalMode {
   APPROVAL_MODE_FULL = 2;
   APPROVAL_MODE_STANDARD = 3;
 }
+// A rule covers one receiver (empty: every receiver), one operation, the
+// targets its pattern matches (empty: all), and, when `arguments_json` is set,
+// only a call with exactly those arguments.
 message Rule {
   string operation = 1;
   string pattern = 2;
   RuleEffect effect = 3;
   string id = 4;
   int64 revision = 5;
+  string receiver = 6;
+  string arguments_json = 7;
 }
 enum RuleEffect {
   RULE_EFFECT_UNSPECIFIED = 0;
@@ -381,6 +399,9 @@ message Approval {
   string receiver = 5;
   string arguments_json = 6;
   string device_id = 7;
+  // The rule "always allow" saves, as shown on the card. Unset when the card
+  // offers no such button.
+  Rule always = 8;
 }
 message ApprovalAnswer {
   string id = 1;
@@ -392,18 +413,25 @@ message ApprovalAnswer {
   }
   Choice choice = 2;
 }
-// A host plugin in the host's plugins folder. `path`, when set on a change,
-// names a folder on the host to copy in.
+// A host plugin in the host's plugins folder.
 message Plugin {
+  reserved 3;
   string id = 1;
   int64 revision = 2;
-  string path = 3;
   bool enabled = 4;
   string label = 5;
   // What the plugin adds: provider, mcp, agent, hook.
   repeated string capabilities = 6;
   string version = 7;
   string description = 8;
+}
+
+// Switches a plugin, or installs one from the zip of its folder; the id comes
+// from its plugin.json. An installed plugin starts disabled.
+message PluginChange {
+  string id = 1;
+  optional bool enabled = 2;
+  optional bytes archive = 3;
 }
 
 message WorkSession {
@@ -735,18 +763,16 @@ service DebugService {
 
 service SettingsService {
   rpc Get(Empty) returns (Settings);
-  rpc ResetHistory(Empty) returns (Empty);
-  rpc PutConnection(Connection) returns (Connection);
+  rpc EraseHistory(Empty) returns (Empty);
+  rpc PutConnection(ConnectionChange) returns (Connection);
   rpc DeleteConnection(Id) returns (Empty);
-  rpc SetCredential(CredentialChange) returns (Empty);
   rpc ListProviders(Empty) returns (ProviderList);
   rpc Models(ModelListRequest) returns (ModelList);
-  rpc McpTools(Id) returns (ModelList);
   rpc Probe(ProbeRequest) returns (ProbeResult);
   rpc PutPolicy(Policy) returns (Policy);
   rpc PutRule(Rule) returns (Rule);
   rpc DeleteRule(Id) returns (Empty);
-  rpc PutPlugin(Plugin) returns (Plugin);
+  rpc PutPlugin(PluginChange) returns (Plugin);
   rpc DeletePlugin(Id) returns (Empty);
 }
 

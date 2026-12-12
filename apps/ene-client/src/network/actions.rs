@@ -1,5 +1,5 @@
 use super::connection::save_remote_host;
-use super::settings::{probe, reload, reload_providers, setup_search, setup_voice};
+use super::settings::{probe, reload, reload_providers, save, setup_search, setup_voice};
 use super::*;
 
 pub(super) async fn call(
@@ -11,11 +11,11 @@ pub(super) async fn call(
     match action {
         Action::PutConnection(..)
         | Action::DeleteConnection(_)
-        | Action::Credential(_)
         | Action::Policy(_)
         | Action::PutRule(_)
         | Action::DeleteRule(_)
         | Action::PutPlugin(_)
+        | Action::InstallPlugin(_)
         | Action::DeletePlugin(_) => call_write(clients, updates, action).await,
         Action::Answer(_)
         | Action::Grant(_)
@@ -34,40 +34,32 @@ async fn call_write(
     match action {
         Action::PutConnection(query, secret) => {
             let key = query.id.clone();
-            let result = clients
-                .settings
-                .put_connection(query)
-                .await
-                .map(|reply| reply.into_owned().id);
+            let result = save(clients, query, secret).await;
             updates
                 .send(Update::ConnectionWrite {
                     key,
-                    saved_id: result.as_ref().ok().cloned(),
+                    saved_id: result.as_ref().ok().map(|saved| saved.id.clone()),
                 })
                 .await?;
-            let connection_id = result?;
-            if let Some(secret) = secret {
-                let change = w::CredentialChange {
-                    connection_id,
-                    secret: Some(secret),
-                    ..Default::default()
-                };
-                if let Err(error) = clients.settings.set_credential(change).await {
-                    // The connection is saved; show it before reporting the key.
-                    reload(clients, updates).await?;
-                    return Err(error.into());
-                }
-            }
+            result?;
         }
         Action::DeleteConnection(query) => {
             clients.settings.delete_connection(query).await.map(drop)?;
         }
-        Action::Credential(query) => clients.settings.set_credential(query).await.map(drop)?,
         Action::Policy(query) => clients.settings.put_policy(query).await.map(drop)?,
         Action::PutRule(query) => clients.settings.put_rule(query).await.map(drop)?,
         Action::DeleteRule(query) => clients.settings.delete_rule(query).await.map(drop)?,
         Action::PutPlugin(query) => {
             clients.settings.put_plugin(query).await?;
+            reload_providers(clients, updates).await?;
+        }
+        Action::InstallPlugin(folder) => {
+            let archive = tokio::task::spawn_blocking(move || zip_folder(&folder)).await??;
+            let change = w::PluginChange {
+                archive: Some(archive),
+                ..Default::default()
+            };
+            clients.settings.put_plugin(change).await?;
             reload_providers(clients, updates).await?;
         }
         Action::DeletePlugin(query) => {
@@ -77,6 +69,36 @@ async fn call_write(
         _ => return Ok(()),
     }
     reload(clients, updates).await
+}
+
+/// Packs a plugin folder, with paths relative to it, for the host to unpack.
+fn zip_folder(folder: &Path) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                let name = path
+                    .strip_prefix(folder)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let options = zip::write::SimpleFileOptions::default();
+                #[cfg(unix)]
+                let options = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    options.unix_permissions(std::fs::metadata(&path)?.permissions().mode())
+                };
+                zip.start_file(name, options)?;
+                zip.write_all(&std::fs::read(&path)?)?;
+            }
+        }
+    }
+    Ok(zip.finish()?.into_inner())
 }
 
 async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
@@ -177,15 +199,16 @@ async fn fetch_mcp_tools(
     updates: &mpsc::Sender<Update>,
     id: String,
 ) -> Result<()> {
-    let tools = clients
+    let tested = clients
         .settings
-        .mcp_tools(w::Id {
-            id: id.clone(),
+        .probe(w::ProbeRequest {
+            connection_id: id.clone(),
             ..Default::default()
         })
         .await?
         .into_owned();
-    updates.send(Update::McpTools(id, tools.ids)).await?;
+    let names = tested.tools.into_iter().map(|tool| tool.name).collect();
+    updates.send(Update::McpTools(id, names)).await?;
     Ok(())
 }
 

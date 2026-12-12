@@ -14,7 +14,13 @@ pub(super) async fn request(
 ) -> Result<()> {
     match action {
         Action::AvatarScale(scale) => resize(scale, live).await,
-        Action::ResetHistory => reset_history(network, live).await,
+        Action::EraseHistory => {
+            live.clients
+                .settings
+                .erase_history(w::Empty::default())
+                .await?;
+            Ok(())
+        }
         Action::Activate(companion) => {
             let request = w::ActivationRequest {
                 device_id: live.device.clone(),
@@ -116,12 +122,9 @@ fn explain(saving: Saving, message: &str) -> &str {
         (Saving::Companion, "invalid companion settings") => {
             "アバターと声の値を確認してください。表示サイズは 50〜200 で指定します。"
         }
-        (Saving::Companion, "companion changed since it was read") => {
-            "ほかの画面で変更されています。開き直してから保存してください。"
-        }
         (Saving::Companion, "model role must be assigned once") => "モデル ID を指定してください。",
         (Saving::Companion, "provider not found") => "接続先を選んでください。",
-        (Saving::Rule, "valid rule operation pattern required") => {
+        (Saving::Rule, "valid rule operation and pattern required") => {
             "ルールを適用する操作を、空白を含めずに入力してください。"
         }
         (_, "companion has an active turn") => {
@@ -133,6 +136,13 @@ fn explain(saving: Saving, message: &str) -> &str {
         (_, "system keychain unavailable") => {
             "OS のキーチェーンを使えないため API キーを保存できません。キーチェーンを有効にするか、環境変数で指定してください。"
         }
+        (_, "the setting changed since it was read") => {
+            "ほかの端末で変更されました。開き直してから保存してください。"
+        }
+        (_, "the archive holds no valid plugin") => {
+            "フォルダーに正しい plugin.json がないか、展開できないファイルが含まれています。"
+        }
+        (_, "the plugin archive is too large") => "プラグインが大きすぎます（32 MiB まで）。",
         (_, "host operation failed") => "操作に失敗しました。",
         _ => message,
     }
@@ -142,17 +152,6 @@ async fn resize(scale: f32, live: &Session<'_>) -> Result<()> {
     if let Some(avatars) = &live.state.avatars {
         avatars.resize(scale);
         live.state.updates.send(Update::AvatarScale(scale)).await?;
-    }
-    Ok(())
-}
-
-/// Clears the host history, which only the local host keeps.
-async fn reset_history(network: &Network, live: &Session<'_>) -> Result<()> {
-    if network.local_host.is_some() && live.local {
-        live.clients
-            .settings
-            .reset_history(w::Empty::default())
-            .await?;
     }
     Ok(())
 }

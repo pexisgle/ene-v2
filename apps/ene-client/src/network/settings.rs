@@ -35,27 +35,9 @@ pub(super) async fn setup_search(
     connection: w::Connection,
     secret: Option<String>,
 ) -> Result<()> {
-    let saved = save_connection(clients, connection).await?;
-    if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
-        save_credential(clients, &saved, secret).await?;
-    }
+    let secret = secret.filter(|value| !value.trim().is_empty());
+    save(clients, connection, secret).await?;
     Ok(())
-}
-
-async fn save_credential(
-    clients: &Clients,
-    connection: &w::Connection,
-    secret: String,
-) -> Result<(), connectrpc::ConnectError> {
-    clients
-        .settings
-        .set_credential(w::CredentialChange {
-            connection_id: connection.id.clone(),
-            secret: Some(secret),
-            ..Default::default()
-        })
-        .await
-        .map(drop)
 }
 
 /// Reports whether the host can reach the connection behind a model.
@@ -78,11 +60,22 @@ pub(super) async fn save_connection(
     clients: &Clients,
     connection: w::Connection,
 ) -> Result<w::Connection> {
-    Ok(clients
-        .settings
-        .put_connection(connection)
-        .await?
-        .into_owned())
+    save(clients, connection, None).await
+}
+
+/// Writes a connection together with its new key, when there is one; an
+/// empty key removes the stored one.
+pub(super) async fn save(
+    clients: &Clients,
+    connection: w::Connection,
+    secret: Option<String>,
+) -> Result<w::Connection> {
+    let change = w::ConnectionChange {
+        connection: connection.into(),
+        secret,
+        ..Default::default()
+    };
+    Ok(clients.settings.put_connection(change).await?.into_owned())
 }
 
 pub(super) fn require_probe(

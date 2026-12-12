@@ -1,7 +1,7 @@
 mod access;
 mod api;
 mod auth;
-mod history;
+pub(crate) mod history;
 
 use crate::{actor::Actor, cli::HostArgs};
 use anyhow::Result;

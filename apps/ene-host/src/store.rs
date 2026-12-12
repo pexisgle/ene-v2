@@ -106,6 +106,7 @@ pub(crate) async fn put<T: Serialize + Sync>(
 pub(crate) trait Setting: Serialize + Sync {
     const KIND: &'static str;
     fn id(&self) -> &str;
+    fn revision(&self) -> i64;
     fn set_revision(&mut self, revision: i64);
 }
 
@@ -115,6 +116,9 @@ macro_rules! setting {
             const KIND: &'static str = $kind;
             fn id(&self) -> &str {
                 &self.id
+            }
+            fn revision(&self) -> i64 {
+                self.revision
             }
             fn set_revision(&mut self, revision: i64) {
                 self.revision = revision;
@@ -129,11 +133,23 @@ setting!(Plugin, "plugin");
 setting!(Rule, "rule");
 
 /// Writes a setting with the next settings revision, replacing what was
-/// stored. The last write wins.
+/// stored. A write based on another revision than the stored one (0 for a new
+/// record) is refused, so two editors never silently undo each other.
 pub(crate) async fn put_setting<T: Setting>(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     value: &mut T,
 ) -> Result<()> {
+    let stored: Option<i64> =
+        sqlx::query_scalar("SELECT revision FROM records WHERE kind=? AND id=?")
+            .bind(T::KIND)
+            .bind(value.id())
+            .fetch_optional(&mut **tx)
+            .await?;
+    if stored.unwrap_or(0) != value.revision() {
+        return Err(crate::error::conflict(
+            "the setting changed since it was read",
+        ));
+    }
     let revision = sqlx::query_scalar(
         "UPDATE settings_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
     )

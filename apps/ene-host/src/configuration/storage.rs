@@ -8,7 +8,12 @@ pub(crate) fn identifier(value: &str) -> Result<&str> {
 }
 
 pub(crate) fn rule_id(rule: &w::Rule) -> Result<String> {
-    store::fingerprint(&(&rule.operation, &rule.pattern))
+    store::fingerprint(&(
+        &rule.receiver,
+        &rule.operation,
+        &rule.pattern,
+        &rule.arguments_json,
+    ))
 }
 
 /// Stage external settings data off the actor. Once the actor publishes it,

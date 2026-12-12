@@ -112,6 +112,9 @@ impl Conversations {
 #[derive(Default)]
 pub(crate) struct Approvals {
     pub pending: BTreeMap<String, Pending>,
+    /// Counts the times a receiver changed; an approval given before the
+    /// latest change fails its last check.
+    pub revision: u64,
 }
 
 impl Approvals {

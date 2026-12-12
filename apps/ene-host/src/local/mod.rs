@@ -9,7 +9,7 @@
 //! the job is still the current one.
 pub(crate) mod budget;
 pub(crate) mod catalog;
-mod download;
+pub(crate) mod download;
 pub(crate) mod hardware;
 pub(crate) mod recommend;
 mod source;

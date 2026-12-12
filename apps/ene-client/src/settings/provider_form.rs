@@ -463,6 +463,30 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                 .h_flex()
                 .justify_between()
                 .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.ink_muted)
+                        .child("サーバーが「読み取り専用」と示すツールは確認せずに使う"),
+                )
+                .child(crate::ui::widgets::toggle_switch(
+                    "mcp-trust-read-only",
+                    settings.connection.trust_read_only,
+                    true,
+                    theme,
+                    widgets::deferred(cx, |window, _, cx| {
+                        let connection = &mut window.editor().connection;
+                        connection.trust_read_only = !connection.trust_read_only;
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .h_flex()
+                .justify_between()
+                .gap(px(8.))
                 .child(widgets::action_button(
                     "mcp-fetch-tools",
                     "MCP ツールを取得",

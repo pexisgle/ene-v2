@@ -9,7 +9,6 @@ use crate::ui::widgets::ButtonStyle;
 pub(super) fn plugins_and_danger(
     settings: &Settings,
     local: &crate::Local,
-    managed: bool,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
@@ -77,7 +76,7 @@ pub(super) fn plugins_and_danger(
                 })
                 .children(client_plugins(local, theme, cx)),
         )
-        .child(danger_card(managed, theme, cx))
+        .child(danger_card(theme, cx))
         .into_any_element()
 }
 
@@ -91,8 +90,11 @@ fn host_plugins(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec
             let label = plugin.label.clone();
             let update_id = id.clone();
             let enabled = plugin.enabled;
-            let mut changed = plugin.clone();
-            changed.enabled = !enabled;
+            let changed = w::PluginChange {
+                id: plugin.id.clone(),
+                enabled: Some(!enabled),
+                ..Default::default()
+            };
             div()
                 .w_full()
                 .border_t_1()
@@ -337,7 +339,7 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
         .collect()
 }
 
-fn danger_card(managed: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+fn danger_card(theme: &Theme, cx: &Context<Window>) -> AnyElement {
     div()
         .w_full()
         .rounded(px(14.))
@@ -363,15 +365,13 @@ fn danger_card(managed: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement
                     div()
                         .text_xs()
                         .text_color(theme.danger_fg)
-                        .child("会話・作業履歴と記憶を初期化します（接続設定は保持）"),
+                        .child("会話・作業履歴、記憶、スキルを初期化します（接続設定は保持）"),
                 ),
         )
         .child(widgets::action_button(
             "reset-history",
             "履歴を消去",
-            ButtonStyle::new(Tone::Danger)
-                .icon(Icon::Trash)
-                .enabled(managed),
+            ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
             cx,
             |window, gpui, cx| window.confirm_reset(gpui, cx),
         ))

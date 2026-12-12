@@ -1,7 +1,8 @@
 //! Approval cards inside the bubble: risk, arguments and the three answers.
 //!
 //! Approve is the only solid berry action. Deny is a soft pastel refusal, and
-//! `次回から常に承認` is a ghost pill below both so a mis-click cannot grant a
+//! `次回から常に承認`, shown only when the host offers a rule, names exactly
+//! what that rule allows. It is a ghost pill below both so a mis-click cannot grant a
 //! standing permission.
 
 use super::*;
@@ -111,7 +112,9 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .child(arguments_toggle(card, expanded, &theme, cx))
         .when(expanded, |this| this.child(arguments_block(card, &theme)))
         .child(answers(card, window, &theme, cx))
-        .child(standing_answer(card, window, &theme, cx))
+        .when_some(card.always.as_option(), |this, rule| {
+            this.child(standing_answer(card, rule, window, &theme, cx))
+        })
         .into_any_element()
 }
 
@@ -230,6 +233,7 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
 /// The standing permission, which also clears the screen for a local capture.
 fn standing_answer(
     card: &w::Approval,
+    rule: &w::Rule,
     window: &Window,
     theme: &Theme,
     cx: &Context<Window>,
@@ -249,12 +253,10 @@ fn standing_answer(
             ButtonStyle::new(Tone::Ghost),
             cx,
         ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("同じ操作名に「許可」ルールを保存します"),
-        )
+        .child(div().text_xs().text_color(theme.ink_muted).child(format!(
+            "「{}」を許可するルールを保存します",
+            crate::settings::rule_label(rule)
+        )))
         .into_any_element()
 }
 
