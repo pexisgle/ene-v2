@@ -368,7 +368,13 @@ impl Actor {
             self.seed(seeds).await?;
         }
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;
+        let local =
+            store::get::<w::Connection>(&mut db, "connection", crate::local::CONNECTION_ID).await?;
         drop(db);
+        // The host's own runtime is a provider from the start.
+        if local.is_none() {
+            self.put_connection(crate::local::connection()).await?;
+        }
         for active in activations {
             self.activations
                 .insert(CompanionId::try_from(active.companion_id.clone())?, active);

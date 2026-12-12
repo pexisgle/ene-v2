@@ -189,16 +189,17 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
     let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
     // Asking the engine for its voices proves it answers before a turn starts.
-    let voices = w::SettingsServiceClient::new(http.clone(), config.clone())
-        .models(w::ModelListRequest {
+    let voices = w::ProviderServiceClient::new(http.clone(), config.clone())
+        .get_model(w::ModelListRequest {
             id: engine_id,
             role: Role::Synthesis.into(),
+            model: "voicevox".into(),
             ..Default::default()
         })
         .await?
         .into_owned();
     anyhow::ensure!(
-        voices.ids.iter().any(|id| id.starts_with("3:")),
+        voices.voices.iter().any(|id| id.starts_with("3:")),
         "the engine does not advertise speaker 3"
     );
     Ok(Bench {

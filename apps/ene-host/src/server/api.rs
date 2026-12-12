@@ -27,7 +27,7 @@ pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
     let router = w::DebugServiceExt::register(api.clone(), router);
     let router = w::VoiceServiceExt::register(api.clone(), router);
     let router = w::ClientServiceExt::register(api.clone(), router);
-    let router = w::LocalRuntimeServiceExt::register(api, router);
+    let router = w::ProviderServiceExt::register(api, router);
     let router = router.with_route_limits(
         "/ene.host.v2.HostService/ImportCharacter",
         connectrpc::Limits::default()
@@ -103,7 +103,7 @@ macro_rules! unary {
     };
 }
 
-mod local;
+mod provider;
 mod settings;
 
 impl w::HostService for Api {

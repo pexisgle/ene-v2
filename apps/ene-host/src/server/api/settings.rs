@@ -43,56 +43,24 @@ impl w::SettingsService for Api {
         crate::plugins::delete_plugin(actor, req).await
     });
 
-    async fn list_providers(
+    async fn put_resource_level(
         &self,
         _: RequestContext,
-        _: ServiceRequest<'_, w::Empty>,
-    ) -> ServiceResult<w::ProviderList> {
-        let list = self
+        request: ServiceRequest<'_, w::ResourceLevel>,
+    ) -> ServiceResult<w::Settings> {
+        let level = request.to_owned_message().level;
+        let local = self
             .0
-            .call(|actor| {
-                Box::pin(async {
-                    let plugins = crate::plugins::enabled(&actor.db, &actor.state).await?;
-                    Ok(crate::model::presets::list(&plugins))
-                })
-            })
+            .call(|actor| Box::pin(async { Ok(actor.models.local.clone()) }))
             .await
             .map_err(rpc)?;
-        Response::ok(list)
-    }
-
-    async fn models(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, w::ModelListRequest>,
-    ) -> ServiceResult<w::ModelList> {
-        let query = request.to_owned_message();
-        let id = query.id;
-        let (models, connection) = self.connection(id).await?;
-        let connection_revision = connection.revision;
-        let ids = models
-            .list(query.role.as_known(), &query.model, connection.clone())
+        guarded(&self.0, async move { local.set_level(&level).await }).await?;
+        let settings = self
+            .0
+            .call(|actor| Box::pin(actor.settings()))
             .await
             .map_err(rpc)?;
-        let reasoning = ids
-            .iter()
-            .map(|id| w::ModelReasoning {
-                id: id.clone(),
-                levels: models
-                    .catalog
-                    .reasoning_levels(&connection, id)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-                ..Default::default()
-            })
-            .collect();
-        Response::ok(w::ModelList {
-            ids,
-            connection_revision,
-            reasoning,
-            ..Default::default()
-        })
+        Response::ok(settings)
     }
 
     async fn probe(
@@ -238,7 +206,7 @@ async fn check(
             }
         }
     } else {
-        models.list(None, "", connection).await.map_err(rpc)?;
+        models.list(None, connection).await.map_err(rpc)?;
     }
     Ok(w::ProbeResult::default())
 }

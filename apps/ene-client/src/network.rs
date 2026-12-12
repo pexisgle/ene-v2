@@ -9,7 +9,7 @@
 mod actions;
 mod avatar_models;
 mod connection;
-mod local_runtime;
+mod install;
 mod observation;
 mod operations;
 mod requests;
@@ -168,21 +168,14 @@ pub(crate) enum Action {
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
-    /// Reads or drives the host's local inference runtime.
-    Local(LocalAction),
-}
-
-/// What the desktop asks of the host's local inference runtime.
-#[derive(Clone)]
-pub(crate) enum LocalAction {
-    Refresh,
-    Setup(w::LocalSetupRequest),
-    CheckUpdates,
-    Update,
-    Remove(String),
-    Cancel,
-    /// Changes how much of the machine the local models may use.
-    SetLevel(String),
+    /// Downloads a model the host runs itself, or with no model updates its
+    /// engines, and follows the download until it ends.
+    Install(w::InstallRequest),
+    CancelInstall(w::ModelRef),
+    /// Deletes a downloaded model, then lists the role's models again.
+    Uninstall(w::ModelRef, w::model_selection::Role),
+    /// Changes how much of the machine the host's own models may use.
+    ResourceLevel(String),
 }
 
 pub(crate) enum Update {
@@ -202,8 +195,7 @@ pub(crate) enum Update {
     },
     /// The voices a model speaks in.
     Voices(Vec<String>),
-    /// Model ids, attributed to the connection that served them, with the
-    /// effort levels each model offers.
+    /// The models one connection offers for one role.
     Models {
         connection: String,
         role: w::model_selection::Role,
@@ -229,8 +221,6 @@ pub(crate) enum Update {
     },
     SetupFinished,
     SetupFailed(String),
-    /// The host's local runtime: hardware, installs and the running job.
-    LocalRuntime(Box<w::LocalRuntime>),
 }
 
 struct ConnectionState {

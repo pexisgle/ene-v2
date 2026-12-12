@@ -111,7 +111,7 @@ pub(super) fn section_heading(
 
 /// Labelled form field: a muted bold caption over the control.
 pub(crate) fn labeled_field(
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     field: impl IntoElement,
     theme: &Theme,
 ) -> AnyElement {
@@ -125,7 +125,7 @@ pub(crate) fn labeled_field(
                 .text_xs()
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme.ink_muted)
-                .child(label),
+                .child(label.into()),
         )
         .child(field)
         .into_any_element()

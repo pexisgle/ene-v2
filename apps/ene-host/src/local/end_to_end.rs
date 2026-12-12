@@ -88,15 +88,23 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
         model: "embeddinggemma-2".into(),
         ..Default::default()
     };
-    // Listing needs no server.
-    assert_eq!(
-        models.list(Some(Role::Embedding), "", connection()).await?,
-        vec!["embeddinggemma-2".to_owned()]
-    );
-    assert_eq!(
-        models.local.models_for(Some(Role::Perception)),
-        Vec::<String>::new()
-    );
+    // Listing needs no server, and names what is installed.
+    let listed = models.list(Some(Role::Embedding), connection()).await?;
+    let ready: Vec<_> = listed
+        .iter()
+        .filter(|model| {
+            model
+                .install
+                .as_option()
+                .is_some_and(|install| install.status == w::install_state::Status::Ready)
+        })
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(ready, ["embeddinggemma-2"]);
+    // Cancelling a download never removes what is already installed.
+    models.local.cancel();
+    let after = models.list(Some(Role::Embedding), connection()).await?;
+    assert_eq!(after, listed);
 
     let model = models.model(selection.clone(), connection()).await?;
     assert_eq!(model.metadata.embedding_dimensions, 768);
@@ -113,14 +121,7 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
     for expected in ["--prio -1", "--device none", "--embedding", "-t "] {
         assert!(args.contains(expected), "{expected}: {args}");
     }
-    let status = models.local.status().await;
-    assert_eq!(status.resource_level, "light");
-    assert!(
-        status
-            .servers
-            .iter()
-            .any(|server| server.model_id == "embeddinggemma-2" && server.resident && !server.gpu)
-    );
+    assert_eq!(models.local.level_name(), "light");
 
     models.local.stop_all().await;
     Ok(())
@@ -131,17 +132,18 @@ async fn a_setup_job_refuses_a_second_one_and_ends_when_cancelled() -> Result<()
     let state = tempfile::tempdir()?;
     let local = Local::new(state.path())?;
     let shutdown = CancellationToken::new();
-    let (generation, cancel) = local.begin("testing", &shutdown)?;
+    let (generation, cancel) = local.begin("m", "testing", &shutdown)?;
     assert!(local.current(generation));
-    assert!(local.begin("again", &shutdown).is_err());
+    assert!(local.begin("m", "again", &shutdown).is_err());
     local.cancel();
     assert!(cancel.is_cancelled());
     // A cancelled job's result is no longer applied.
     assert!(!local.current(generation));
     local.finish(generation, Some(&anyhow::anyhow!("cancelled")));
-    assert!(!local.job().running);
-    assert_eq!(local.job().error, "local runtime job failed");
-    assert!(local.begin("next", &shutdown).is_ok());
+    let job = local.0.job.lock().clone();
+    assert!(!job.running);
+    assert_eq!(job.error, "local runtime job failed");
+    assert!(local.begin("m", "next", &shutdown).is_ok());
     Ok(())
 }
 

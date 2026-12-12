@@ -137,7 +137,29 @@ async fn call_custom(
             updates.send(Update::RemoteHost(saved)).await?;
             Ok(())
         }
-        Action::Local(local) => super::local_runtime::run(clients, updates, local).await,
+        Action::Install(request) => super::install::run(clients, updates, request).await,
+        Action::CancelInstall(target) => {
+            clients.providers.cancel_install(target).await?;
+            Ok(())
+        }
+        Action::Uninstall(target, role) => {
+            let id = target.connection_id.clone();
+            clients.providers.uninstall(target).await?;
+            fetch_models(clients, updates, id, role).await
+        }
+        Action::ResourceLevel(level) => {
+            let settings = clients
+                .settings
+                .put_resource_level(w::ResourceLevel {
+                    level,
+                    ..Default::default()
+                })
+                .await?;
+            updates
+                .send(Update::Settings(settings.into_owned()))
+                .await?;
+            Ok(())
+        }
         _ => anyhow::bail!("connection action routed to an RPC worker"),
     }
 }
@@ -161,15 +183,15 @@ async fn call_setup(
     }
 }
 
-async fn fetch_models(
+pub(super) async fn fetch_models(
     clients: &Clients,
     updates: &mpsc::Sender<Update>,
     id: String,
     role: w::model_selection::Role,
 ) -> Result<()> {
     let models = clients
-        .settings
-        .models(w::ModelListRequest {
+        .providers
+        .list_models(w::ModelListRequest {
             role: role.into(),
             id: id.clone(),
             ..Default::default()
@@ -192,8 +214,8 @@ async fn fetch_voices(
     model: w::ModelSelection,
 ) -> Result<()> {
     let voices = clients
-        .settings
-        .models(w::ModelListRequest {
+        .providers
+        .get_model(w::ModelListRequest {
             id: model.connection_id,
             role: model.role,
             model: model.model,
@@ -201,7 +223,7 @@ async fn fetch_voices(
         })
         .await?
         .into_owned();
-    updates.send(Update::Voices(voices.ids)).await?;
+    updates.send(Update::Voices(voices.voices)).await?;
     Ok(())
 }
 
