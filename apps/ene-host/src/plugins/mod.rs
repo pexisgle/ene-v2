@@ -186,7 +186,7 @@ pub(crate) async fn put_plugin(host: &Host, change: w::PluginChange) -> Result<w
         return Err(invalid("a new plugin starts disabled"));
     }
     if archive.len() > ARCHIVE_BYTES {
-        return Err(invalid("the plugin archive is too large"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::PluginTooLarge));
     }
     let _one_at_a_time = INSTALLING.lock().await;
     let state = host
@@ -204,7 +204,7 @@ pub(crate) async fn put_plugin(host: &Host, change: w::PluginChange) -> Result<w
         Err(error) => {
             let _gone = tokio::fs::remove_dir_all(&staging).await;
             tracing::warn!(%error, "plugin archive rejected");
-            return Err(invalid("the archive holds no valid plugin"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::InvalidPlugin));
         }
     };
     let id = manifest.id.clone();

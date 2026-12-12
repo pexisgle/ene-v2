@@ -791,6 +791,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_call_carries_a_reason_the_client_can_read() -> Result<()> {
+        let (endpoint, shutdown) = test_server().await?;
+        let (http, config) = w::connect(&endpoint, "test-token")?;
+        let client = w::HostServiceClient::new(http, config);
+        let refused = client
+            .put_companion(w::Companion {
+                id: "ene".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("a companion needs a name");
+        assert_eq!(refused.code, connectrpc::ErrorCode::InvalidArgument);
+        assert_eq!(w::error_reason(&refused), w::ErrorReason::NameRequired);
+        let plain = client
+            .get_avatar(w::Id::default())
+            .await
+            .expect_err("no avatar has an empty ID");
+        assert_eq!(w::error_reason(&plain), w::ErrorReason::Unspecified);
+        shutdown.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn authenticated_h2c_clients_receive_an_initial_snapshot() -> Result<()> {
         let (endpoint, shutdown) = test_server().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;

@@ -1,4 +1,4 @@
-use super::{Actor, Result, conflict, invalid, store, w};
+use super::{Actor, Result, invalid, store, w};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -71,7 +71,7 @@ pub(super) async fn validate_delete(
     id: &str,
 ) -> Result<()> {
     if kind == "companion" && actor.conversations.turns.contains_key(id) {
-        return Err(conflict("companion has an active turn"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionTalking));
     }
     if kind == "companion"
         && actor
@@ -79,7 +79,7 @@ pub(super) async fn validate_delete(
             .values()
             .any(|work| work.session.companion_id == id)
     {
-        return Err(conflict("companion has running work"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionWorking));
     }
     if kind == "plugin" {
         sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('removed_bundle',?,1,'true') ON CONFLICT(kind,id) DO NOTHING")
