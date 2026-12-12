@@ -1,7 +1,7 @@
 //! Applying ordered client commands to renderer state.
 
 use super::{Control, Reply};
-use crate::overlay::core::avatar::{CharacterConfig, Command, PlacementChanges};
+use crate::overlay::core::avatar::{CharacterConfig, Command};
 use anyhow::{Context, Result, ensure};
 use ene_vrm_wgpu::character::{
     AvatarState, Character, valid_position, valid_size, validate_config,
@@ -11,13 +11,9 @@ impl Control {
     pub(super) fn command(&mut self, command: Command, request: Option<u64>) -> Result<Reply> {
         match command {
             Command::Add { character, config } => self.add(character, config)?,
-            Command::Update {
-                character,
-                config,
-                placement,
-            } => {
+            Command::Update { character, config } => {
                 let index = self.index(&character)?;
-                self.update(index, config, placement)?;
+                self.update(index, config)?;
             }
             Command::Motion {
                 character,
@@ -150,21 +146,12 @@ impl Control {
         Ok(())
     }
 
-    /// Applies an update without moving fields the change did not bind, so a
-    /// rejected config leaves the renderer exactly as it was.
-    fn update(
-        &mut self,
-        index: usize,
-        mut config: CharacterConfig,
-        placement: PlacementChanges,
-    ) -> Result<()> {
+    /// Applies an update where the avatar already stands, so a rejected config
+    /// leaves the renderer exactly as it was.
+    fn update(&mut self, index: usize, mut config: CharacterConfig) -> Result<()> {
         let actor = &mut self.characters[index];
-        if !placement.monitor {
-            config.monitor.clone_from(&actor.config.monitor);
-        }
-        if !placement.position {
-            config.position = actor.config.position;
-        }
+        config.monitor.clone_from(&actor.config.monitor);
+        config.position = actor.config.position;
         validate_config(&config)?;
         let error = matches!(actor.state, AvatarState::Error(_));
         let reload = error || config.model != actor.config.model;
@@ -173,19 +160,12 @@ impl Control {
             actor.reload(&self.loader, None, &mut self.renderer);
         } else {
             actor.config.size_percent = config.size_percent;
-            actor.config.monitor = config.monitor;
-            actor.config.position = config.position;
         }
-        // An explicit rebinding, or a new model, replaces whatever seat the
-        // character held on a foreground window.
+        // A new model replaces whatever seat the character held on a
+        // foreground window.
         #[cfg(windows)]
-        if reload || placement.monitor || placement.position {
+        if reload {
             self.perches.remove(&actor.key);
-        }
-        if (placement.monitor || placement.position)
-            && let Some(layout) = &mut self.layout
-        {
-            layout.rebind(&actor.id, placement, &actor.config);
         }
         Ok(())
     }

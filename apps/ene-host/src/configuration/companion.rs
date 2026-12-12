@@ -9,9 +9,6 @@ pub(super) fn validate(value: &w::Companion) -> Result<()> {
     if !(value.avatar.is_empty() || crate::character::is_avatar_id(&value.avatar))
         || value.voices.len() > 32
         || !value.voices.iter().all(valid_voice)
-        || value
-            .size_percent
-            .is_some_and(|value| !(50.0..=200.0).contains(&value))
     {
         return Err(crate::error::reject(ene_rpc::ErrorReason::InvalidCompanion));
     }

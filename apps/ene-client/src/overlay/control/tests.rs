@@ -1,7 +1,7 @@
 use super::*;
 use crate::overlay::{
-    core::avatar::{AvatarStatus, CharacterConfig, PlacementChanges},
-    desktop::{Output, Placement},
+    core::avatar::{AvatarStatus, CharacterConfig},
+    desktop::Output,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -69,12 +69,10 @@ fn commands_are_ordered_and_invalid_changes_are_atomic() {
     let replies = h.batch(vec![
         add(),
         Command::Update {
-            placement: Default::default(),
             character: "a".into(),
             config: config.clone(),
         },
         Command::Update {
-            placement: Default::default(),
             character: "a".into(),
             config: CharacterConfig::for_model("bad"),
         },
@@ -125,30 +123,22 @@ fn updating_size_keeps_the_last_renderer_placement() {
                 size_percent: 120.,
                 ..CharacterConfig::for_model("a.vrm")
             },
-            placement: Default::default(),
         },
     ]);
     let resized = &h.scene.characters[0].config;
     assert_eq!(resized.position, Some([10., 20.]));
     assert_eq!(resized.size_percent, 120.);
-    for (position, expected) in [(Some([30., 40.]), [30., 40.]), (None, [50., 80.])] {
-        h.batch(vec![Command::Update {
-            character: "a".into(),
-            config: CharacterConfig {
-                position,
-                ..CharacterConfig::for_model("a.vrm")
-            },
-            placement: PlacementChanges {
-                position: true,
-                ..Default::default()
-            },
-        }]);
-        let config = &h.scene.characters[0].config;
-        assert_eq!(config.monitor.as_deref(), Some("screen"));
-        assert_eq!(config.position, position);
-        let placement = Placement::new(config, &h.scene.outputs, 0.).unwrap();
-        assert_eq!(placement.origin.to_array(), expected);
-    }
+    h.batch(vec![Command::Update {
+        character: "a".into(),
+        config: CharacterConfig {
+            monitor: Some("other".into()),
+            position: Some([30., 40.]),
+            ..CharacterConfig::for_model("a.vrm")
+        },
+    }]);
+    let config = &h.scene.characters[0].config;
+    assert_eq!(config.monitor.as_deref(), Some("screen"));
+    assert_eq!(config.position, Some([10., 20.]));
 }
 
 #[test]

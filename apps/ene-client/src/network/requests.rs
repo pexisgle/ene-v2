@@ -13,7 +13,7 @@ pub(super) async fn request(
     live: &mut Session<'_>,
 ) -> Result<()> {
     match action {
-        Action::AvatarScale(scale) => resize(scale, live).await,
+        Action::AvatarScale(companion, percent) => resize(companion, percent, live).await,
         Action::EraseHistory => {
             live.clients
                 .settings
@@ -113,11 +113,14 @@ fn explain(reason: w::ErrorReason) -> &'static str {
     }
 }
 
-async fn resize(scale: f32, live: &Session<'_>) -> Result<()> {
+async fn resize(companion: Option<String>, percent: f32, live: &Session<'_>) -> Result<()> {
     if let Some(avatars) = &live.state.avatars {
-        avatars.resize(scale);
-        live.state.updates.send(Update::AvatarScale(scale)).await?;
+        avatars.resize(companion.clone(), percent);
     }
+    live.state
+        .updates
+        .send(Update::AvatarScale(companion, percent))
+        .await?;
     Ok(())
 }
 

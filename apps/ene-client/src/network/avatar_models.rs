@@ -14,7 +14,7 @@ pub(crate) struct AvatarModels {
 #[derive(Clone)]
 struct Desired {
     appearance: Option<Arc<Appearance>>,
-    scale: f32,
+    sizes: AvatarSizes,
 }
 
 /// Only the avatar fields of a host snapshot.
@@ -35,7 +35,6 @@ fn avatar_fields(snapshot: &w::Snapshot) -> Vec<w::Companion> {
         .map(|companion| w::Companion {
             id: companion.id.clone(),
             avatar: companion.avatar.clone(),
-            size_percent: companion.size_percent,
             ..Default::default()
         })
         .collect();
@@ -48,11 +47,11 @@ impl AvatarModels {
         renderer: Renderer,
         assets: PathBuf,
         model: Option<PathBuf>,
-        scale: f32,
+        sizes: AvatarSizes,
     ) -> Self {
         let (desired, changes) = watch::channel(Desired {
             appearance: None,
-            scale,
+            sizes,
         });
         Self {
             desired,
@@ -81,8 +80,9 @@ impl AvatarModels {
         });
     }
 
-    pub(super) fn resize(&self, scale: f32) {
-        self.desired.send_modify(|desired| desired.scale = scale);
+    pub(super) fn resize(&self, companion: Option<String>, percent: f32) {
+        self.desired
+            .send_modify(|desired| desired.sizes.set(companion, percent));
     }
 
     pub(super) fn disconnect(&self) {
@@ -109,7 +109,7 @@ async fn reconcile(
     let mut downloaded = HashMap::new();
     let mut retry = false;
     loop {
-        let Desired { appearance, scale } = changes.borrow_and_update().clone();
+        let Desired { appearance, sizes } = changes.borrow_and_update().clone();
         let generation = status.borrow_and_update().generation;
         if !source
             .as_ref()
@@ -145,7 +145,7 @@ async fn reconcile(
                     &mut installed,
                     ModelSources {
                         assets: &assets,
-                        scale,
+                        sizes: &sizes,
                         override_model: model.as_deref(),
                         downloaded: &downloaded,
                     },
@@ -277,7 +277,7 @@ mod tests {
     async fn appearance_changes_are_independent_of_other_host_events() -> Result<()> {
         let (desired, mut published) = watch::channel(Desired {
             appearance: None,
-            scale: 100.0,
+            sizes: AvatarSizes::default(),
         });
         let avatars = AvatarModels {
             desired,
@@ -294,9 +294,9 @@ mod tests {
         avatars.snapshot(&snapshot, None);
         assert!(!published.has_changed()?);
 
-        avatars.resize(120.0);
+        avatars.resize(Some("ene".into()), 120.0);
         let resized = published.borrow_and_update().clone();
-        assert_eq!(resized.scale, 120.0);
+        assert_eq!(resized.sizes.of("ene"), 120.0);
         assert!(Arc::ptr_eq(
             &first,
             &resized.appearance.context("resized appearance")?
@@ -317,7 +317,7 @@ mod tests {
     async fn only_avatar_fields_invalidate_downloads() -> Result<()> {
         let (desired, mut published) = watch::channel(Desired {
             appearance: None,
-            scale: 100.0,
+            sizes: AvatarSizes::default(),
         });
         let avatars = AvatarModels {
             desired,

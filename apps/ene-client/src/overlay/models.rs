@@ -1,6 +1,6 @@
 use crate::motions::{Catalog, Clip, Role};
 use crate::overlay::{
-    core::avatar::{CharacterConfig, Command, PlacementChanges},
+    core::avatar::{CharacterConfig, Command},
     renderer::{Renderer, normalize_path},
 };
 use anyhow::Result;
@@ -35,11 +35,7 @@ impl AvatarBinding {
             ..Default::default()
         };
         match previous {
-            Some(_) => Command::Update {
-                character,
-                config,
-                placement: PlacementChanges::default(),
-            },
+            Some(_) => Command::Update { character, config },
             None => Command::Add { character, config },
         }
     }
@@ -63,7 +59,7 @@ impl InstalledModels {
 
 pub(crate) struct ModelSources<'a> {
     pub(crate) assets: &'a Path,
-    pub(crate) scale: f32,
+    pub(crate) sizes: &'a crate::network::AvatarSizes,
     pub(crate) override_model: Option<&'a Path>,
     /// Avatars fetched from the host, by ID.
     pub(crate) downloaded: &'a HashMap<String, Option<PathBuf>>,
@@ -77,7 +73,7 @@ impl ModelSources<'_> {
         };
         Some(AvatarBinding {
             model: normalize_path(&model)?,
-            scale: companion.size_percent.unwrap_or(self.scale),
+            scale: self.sizes.of(&companion.id),
         })
     }
 }
@@ -149,16 +145,17 @@ mod tests {
         let special = w::Companion {
             id: "special".into(),
             avatar: "b".repeat(64),
-            size_percent: Some(125.0),
             ..Default::default()
         };
         let downloaded = HashMap::from([
             ("a".repeat(64), Some(default.clone())),
             ("b".repeat(64), Some(custom.clone())),
         ]);
+        let mut sizes = crate::network::AvatarSizes::default();
+        sizes.set(Some("special".into()), 125.0);
         let sources = ModelSources {
             assets: dir.path(),
-            scale: 100.,
+            sizes: &sizes,
             override_model: None,
             downloaded: &downloaded,
         };
@@ -181,9 +178,11 @@ mod tests {
             normalize_path(&custom).as_deref()
         );
         assert_eq!(second.scale, 125.0);
-        assert_eq!(first.scale, sources.scale);
+        assert_eq!(first.scale, sizes.default);
+        let mut larger = sizes.clone();
+        larger.set(None, 150.0);
         let resized = ModelSources {
-            scale: 150.0,
+            sizes: &larger,
             ..sources
         }
         .binding(&bundled)
