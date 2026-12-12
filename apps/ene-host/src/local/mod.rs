@@ -42,6 +42,15 @@ pub(crate) const CONNECTION_ID: &str = "ene-local";
 pub(crate) const ENDPOINT: &str = "local://ene";
 pub(crate) const ADAPTER: &str = "local";
 
+/// Every use the settings page plans for.
+const EVERY_USE: [Use; 5] = [
+    Use::Embedding,
+    Use::Vision,
+    Use::Chat,
+    Use::Speech,
+    Use::Synthesis,
+];
+
 /// Memory a CPU model leaves free for everything else when it starts.
 const START_RESERVE_MB: u64 = 1024;
 /// One mebibyte, as the launch estimates weigh a model.
@@ -337,18 +346,7 @@ impl Local {
     pub(crate) async fn status(&self) -> w::LocalRuntime {
         let hardware = self.hardware().await;
         let level = self.level();
-        let plan = recommend::plan(
-            &hardware,
-            level,
-            &[
-                Use::Embedding,
-                Use::Vision,
-                Use::Chat,
-                Use::Speech,
-                Use::Synthesis,
-            ],
-            &[],
-        );
+        let plan = recommend::plan(&hardware, level, &EVERY_USE, &[]);
         let servers = self.servers().await;
         let installed = self.0.installed.lock().clone();
         let latest = self.0.latest.lock().clone();
