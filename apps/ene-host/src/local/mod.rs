@@ -42,6 +42,15 @@ pub(crate) const CONNECTION_ID: &str = "ene-local";
 pub(crate) const ENDPOINT: &str = "local://ene";
 pub(crate) const ADAPTER: &str = "local";
 
+/// Every use the settings page plans for.
+const EVERY_USE: [Use; 5] = [
+    Use::Embedding,
+    Use::Vision,
+    Use::Chat,
+    Use::Speech,
+    Use::Synthesis,
+];
+
 /// Memory a CPU model leaves free for everything else when it starts.
 const START_RESERVE_MB: u64 = 1024;
 /// One mebibyte, as the launch estimates weigh a model.
@@ -337,12 +346,7 @@ impl Local {
     pub(crate) async fn status(&self) -> w::LocalRuntime {
         let hardware = self.hardware().await;
         let level = self.level();
-        let plan = recommend::plan(
-            &hardware,
-            level,
-            &[Use::Embedding, Use::Vision, Use::Chat, Use::Speech],
-            &[],
-        );
+        let plan = recommend::plan(&hardware, level, &EVERY_USE, &[]);
         let servers = self.servers().await;
         let installed = self.0.installed.lock().clone();
         let latest = self.0.latest.lock().clone();
@@ -692,7 +696,7 @@ impl Local {
                 if !prebuilt(engine, &target) {
                     bail!(ApiError(
                         ErrorCode::FailedPrecondition,
-                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER, ENE_HOST_WHISPER_SERVER or ENE_HOST_SPEECH_SERVER"
+                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER, ENE_HOST_WHISPER_SERVER, ENE_HOST_SPEECH_SERVER or ENE_HOST_VOICEVOX_ENGINE"
                     ));
                 }
                 match self
@@ -787,8 +791,21 @@ impl Local {
         if staging.exists() {
             tokio::fs::remove_dir_all(&staging).await?;
         }
-        for archive in &archives {
-            download::extract(archive.clone(), staging.clone()).await?;
+        // A package split into numbered parts is one archive again once the
+        // parts are joined in order.
+        if archives.len() > 1
+            && archives
+                .iter()
+                .all(|path| path.extension().is_some_and(|e| e == "vvppp"))
+        {
+            let joined = downloads.join(format!("{}.vvpp", engine.name()));
+            download::join(&archives, &joined).await?;
+            archives.push(joined.clone());
+            download::extract(joined, staging.clone()).await?;
+        } else {
+            for archive in &archives {
+                download::extract(archive.clone(), staging.clone()).await?;
+            }
         }
         let server = prepare_server(&staging, engine, target.backend).await?;
         if dir.exists() {
@@ -1115,6 +1132,11 @@ fn prebuilt(engine: Engine, target: &source::Target) -> bool {
         "speech-0.12.0-linux-x64-vulkan.zip",
         "speech-0.12.0-linux-x64-cpu.zip",
         "speech-0.12.0-macos-arm64-metal.zip",
+        "voicevox_engine-windows-cpu-0.0.0.vvpp",
+        "voicevox_engine-linux-cpu-x64-0.0.0.001.vvppp",
+        "voicevox_engine-linux-cpu-arm64-0.0.0.001.vvppp",
+        "voicevox_engine-macos-arm64-0.0.0.vvpp",
+        "voicevox_engine-macos-x64-0.0.0.001.vvppp",
     ];
     source::select(engine, target, &names).is_some()
 }
@@ -1169,6 +1191,7 @@ pub(crate) fn roles_of(purpose: Use) -> &'static [Role] {
         Use::Vision => &[Role::Perception],
         Use::Chat => &[Role::Dialogue, Role::Work, Role::Reflection],
         Use::Speech => &[Role::Transcription],
+        Use::Synthesis => &[Role::Synthesis],
     }
 }
 
@@ -1181,7 +1204,7 @@ fn purpose_of(role: Role) -> Option<Use> {
         ModelKind::Language => Some(Use::Chat),
         ModelKind::Embedding => Some(Use::Embedding),
         ModelKind::Transcription => Some(Use::Speech),
-        ModelKind::Synthesis => None,
+        ModelKind::Synthesis => Some(Use::Synthesis),
     }
 }
 
@@ -1238,12 +1261,6 @@ pub(crate) fn assign(models: &mut Vec<w::ModelSelection>, choices: &[(Use, &'sta
                 role: (*role).into(),
                 connection_id: CONNECTION_ID.into(),
                 model: spec.id.into(),
-                dimensions: if *purpose == Use::Embedding {
-                    spec.dimensions
-                } else {
-                    0
-                },
-                image_input: (*purpose == Use::Vision).then_some(true),
                 ..Default::default()
             });
         }
@@ -1287,8 +1304,7 @@ mod tests {
                 .expect("role")
         };
         assert_eq!(find(Role::Dialogue).connection_id, "cloud");
-        assert_eq!(find(Role::Embedding).dimensions, 768);
-        assert_eq!(find(Role::Perception).image_input, Some(true));
+        assert_eq!(find(Role::Embedding).model, "embeddinggemma-2");
         assert_eq!(find(Role::Perception).connection_id, CONNECTION_ID);
     }
 

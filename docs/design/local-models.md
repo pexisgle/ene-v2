@@ -99,6 +99,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
 - GPU の検出: NVIDIA は `nvidia-smi`、それ以外は Linux の `/sys/class/drm`（PCI ベンダーと AMD の専用メモリ）、Windows のディスプレイアダプターのレジストリ（ドライバー名とメモリ）から読みます。専用メモリが 2 GB 未満のものと Intel の Arc 以外は内蔵 GPU とみなし、メインメモリと一つの予算で数えます。導入後は llama.cpp 自身の報告（Vulkan の `uma` を含む）で置き換えます。Intel Arc の Linux でのメモリ量は導入後にわかります。
 - whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドを導入します。AMD・Intel の GPU 向けビルドは配布されていないため、その環境では CPU で動かし、GPU で音声認識をしたい場合は Qwen3-ASR を推奨します。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
 - speech.cpp は Linux と Windows（CPU・Vulkan）と macOS（Metal）のビルドを導入します。Vulkan と Metal でどの GPU でも動くため、speech.cpp のモデルは GPU の有無を問わず候補になります。
+- VOICEVOX は GitHub の `VOICEVOX/voicevox_engine` から CPU 版を導入します（Windows x64・Linux x64/arm64・macOS）。大きな版は複数の部品に分かれているため、つなげてから展開します。全話者を含むエンジンを 1 つのモデル `voicevox` として扱い、話者は声として選びます。鍵を受け付けないため 127.0.0.1 だけで待ち受けます。GPU 版は使いません（作者が CPU 版をおすすめしているため）。利用者が入れた VOICEVOX は探さず、別の PC の VOICEVOX は「VOICEVOX 互換」の接続で URL を指定します。
 - モデルはカタログに書いたコミットの URL から取得し、カタログの SHA-256 とサイズで照合します。Hugging Face が報告する SHA-256 が異なる場合は取得しません。
 - ダウンロードは `<名前>.partial` に書き、途中から再開できます。サイズと SHA-256 が一致したときだけ本来の名前に置き換えます。リダイレクトは HTTPS かつホストが到達してよいアドレスに限ります。
 - 展開は一時フォルダーで行い、フォルダーの外を指す項目やリンクを拒否します。サーバーの `--version` が動くことを確かめてから切り替えます。
@@ -128,7 +129,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
 | 環境変数 | 用途 |
 | --- | --- |
 | `ENE_HOST_LOCAL_DIR` | 上記 `local/` の代わりに使う絶対パス（大容量ディスク向け） |
-| `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` / `ENE_HOST_SPEECH_SERVER` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う |
+| `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` / `ENE_HOST_SPEECH_SERVER` / `ENE_HOST_VOICEVOX_ENGINE` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う |
 
 `--reset-history` はローカルランタイムを消しません。
 

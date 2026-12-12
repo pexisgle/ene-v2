@@ -36,6 +36,9 @@ pub mod pcm;
 mod roles;
 pub use roles::ModelKind;
 
+mod params;
+pub use params::ModelParams;
+
 /// The JSON record for protected host discovery and remote settings.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct HostTarget {

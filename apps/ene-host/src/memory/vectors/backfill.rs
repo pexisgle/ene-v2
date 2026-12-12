@@ -25,7 +25,7 @@ pub(crate) async fn backfill_once(
     companion: &str,
     cancel: &CancellationToken,
 ) -> Result<usize> {
-    let pinned = model.selection.dimensions as usize;
+    let pinned = model.params.dimensions() as usize;
     let mut stored = 0;
     let mut space = if pinned != 0 {
         Space::of(model, pinned)?

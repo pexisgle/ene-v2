@@ -262,11 +262,11 @@ message ModelSelection {
   Role role = 1;
   string connection_id = 2;
   string model = 3;
-  uint32 dimensions = 4;
-  optional bool image_input = 5;
-  // Unset leaves the model's own default; a level the model does not offer is
-  // refused when the selection is saved.
-  ReasoningEffort reasoning_effort = 6;
+  // How this assignment uses its model, as a JSON object: `reasoning_effort`
+  // ("off" … "max"), `dimensions`, `image_input`, `language`, `keywords` and
+  // `extra_body`, the fields a request carries as they are. The connection's
+  // own `options_json` says only how to reach the provider.
+  string params_json = 4;
 }
 message Settings {
   repeated Connection connections = 1;
@@ -284,6 +284,8 @@ message ConnectionChange {
 message ModelListRequest {
   string id = 1;
   ModelSelection.Role role = 2;
+  // Names one model to list the voices it speaks in instead.
+  string model = 3;
 }
 // The reasoning effort levels one listed model offers.
 message ModelReasoning {

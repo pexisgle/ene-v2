@@ -107,6 +107,8 @@ pub(crate) fn engine_backend(engine: Engine, hardware: &Hardware, backend: Backe
             Backend::Vulkan
         }
         Engine::Speech => Backend::Cpu,
+        // VOICEVOX's CPU build is the one its authors recommend.
+        Engine::Voicevox => Backend::Cpu,
     }
 }
 
@@ -151,6 +153,7 @@ impl Pools {
             Engine::Llama => true,
             Engine::Whisper => self.whisper_gpu,
             Engine::Speech => self.speech_gpu,
+            Engine::Voicevox => false,
         };
         if gpu_build && spec.memory_mb <= *gpu {
             *gpu -= spec.memory_mb;
@@ -259,6 +262,7 @@ pub(crate) fn plan(
                 Use::Vision => "この資源レベルでは「目」のローカルモデルが収まりません。資源レベルを上げると使えます。".into(),
                 Use::Embedding => "この資源レベルでは埋め込みモデルが収まりません。".into(),
                 Use::Speech => "この資源レベルでは音声認識モデルが収まりません。".into(),
+                Use::Synthesis => "この資源レベルでは音声合成エンジンが収まりません。".into(),
             }),
         }
     }

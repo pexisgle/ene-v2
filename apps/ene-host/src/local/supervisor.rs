@@ -183,6 +183,7 @@ impl Supervisor {
         let path = match engine {
             Engine::Llama | Engine::Speech => "/health",
             Engine::Whisper => "/",
+            Engine::Voicevox => "/version",
         };
         self.http
             .get(format!("{}{path}", endpoint.url))
@@ -321,6 +322,16 @@ const IMAGE_MAX_TOKENS: u32 = 280;
 pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = launch.subcommand.iter().map(|s| (*s).to_owned()).collect();
     let mut files = launch.files.iter();
+    // VOICEVOX takes no key, so it listens on loopback alone.
+    if launch.engine == Engine::Voicevox {
+        args.extend([
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+        ]);
+        return args;
+    }
     // speech.cpp takes its model as a positional argument after `serve`,
     // spells its thread count in full and takes no key.
     if launch.engine == Engine::Speech {
@@ -355,8 +366,8 @@ pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<St
     match launch.engine {
         Engine::Llama => llama_arguments(launch, files.next(), key, &mut args),
         Engine::Whisper => whisper_arguments(launch, &mut args),
-        // Reached only through the branch above.
-        Engine::Speech => {}
+        // Reached only through the branches above.
+        Engine::Speech | Engine::Voicevox => {}
     }
     args
 }
@@ -552,6 +563,12 @@ mod tests {
 
     fn has(args: &[String], expected: &str) -> bool {
         args.join(" ").contains(expected)
+    }
+
+    #[test]
+    fn voicevox_listens_on_loopback_with_no_key() {
+        let args = arguments(&launch("voicevox", &[], false, false), 4200, Some("k"));
+        assert_eq!(args, ["--host", "127.0.0.1", "--port", "4200"]);
     }
 
     #[test]

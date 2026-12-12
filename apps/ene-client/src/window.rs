@@ -420,25 +420,6 @@ impl Window {
         cx.notify();
     }
 
-    pub(crate) fn start_voice_setup(&mut self, style: String, cx: &mut Context<Self>) {
-        if let Some(companion) = layout::onboarding_companion(self)
-            && let Some(preset) = self
-                .settings
-                .presets
-                .iter()
-                .find(|p| p.adapter == "voicevox")
-        {
-            self.start_setup(
-                Action::SetupVoice {
-                    companion: Box::new(companion.clone()),
-                    style,
-                    preset: preset.clone(),
-                },
-                cx,
-            );
-        }
-    }
-
     pub(crate) fn set_device_access(
         &mut self,
         eyes: Option<bool>,
@@ -601,23 +582,24 @@ impl Window {
         cx.notify();
     }
 
-    /// Asks every configured voice connection for its speakers.
+    /// Asks the companion's speech model for its voices.
     pub(crate) fn request_speakers(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self
-            .settings
-            .data
-            .connections
+        let model = self
+            .snapshot
+            .companions
             .iter()
-            .filter(|connection| connection.adapter == "voicevox")
-            .map(|connection| connection.id.clone())
-            .collect();
-        if ids.is_empty() {
-            self.notice = "VOICEVOX の接続を先に追加してください。".into();
-            cx.notify();
-            return;
-        }
-        for id in ids {
-            self.submit(Action::Models(id, w::model_selection::Role::Synthesis));
+            .find(|item| item.id == self.companion)
+            .and_then(|item| {
+                item.models
+                    .iter()
+                    .find(|model| model.role == w::model_selection::Role::Synthesis)
+            })
+            .cloned();
+        match model {
+            Some(model) => {
+                self.submit(Action::Voices(model));
+            }
+            None => self.notice = "読み上げのモデルを先に選んでください。".into(),
         }
         cx.notify();
     }

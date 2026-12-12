@@ -258,6 +258,7 @@ async fn voicevox_device(
         .models(w::ModelListRequest {
             id,
             role: Role::Synthesis.into(),
+            model: "voicevox".into(),
             ..Default::default()
         })
         .await?

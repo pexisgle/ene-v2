@@ -370,15 +370,19 @@ async fn seed_models(
         })
         .await?;
     let mut companion = actor.companion("ene").await?;
-    companion
-        .models
-        .extend(roles.iter().map(|&role| w::ModelSelection {
+    companion.models.extend(roles.iter().map(|&role| {
+        w::ModelSelection {
             role: role.into(),
             connection_id: connection.id.clone(),
             model: "fixture".into(),
-            image_input,
+            params_json: w::ModelParams {
+                image_input,
+                ..Default::default()
+            }
+            .to_json(),
             ..Default::default()
-        }));
+        }
+    }));
     actor.put_companion(companion).await
 }
 
@@ -1228,7 +1232,9 @@ async fn choose_dialogue_effort(actor: &mut Actor, effort: w::ReasoningEffort) -
     let mut companion = actor.companion("ene").await?;
     for model in &mut companion.models {
         if model.role.as_known() == Some(Role::Dialogue) {
-            model.reasoning_effort = effort.into();
+            let mut params = w::ModelParams::of(model);
+            params.set_effort(effort);
+            model.params_json = params.to_json();
         }
     }
     actor.put_companion(companion).await?;
@@ -1480,22 +1486,21 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     let release = Arc::new(Notify::new());
     let answered = Arc::new(parking_lot::Mutex::new(None::<Instant>));
     let router = Router::new()
-        // The engine probe the speech warm-up makes before the first clause.
+        // The style the speech warm-up loads before the first clause.
         .route(
-            "/version",
-            axum::routing::get({
+            "/initialize_speaker",
+            post({
                 let (warming, release) = (warming.clone(), release.clone());
                 move || {
                     let (warming, release) = (warming.clone(), release.clone());
                     async move {
                         warming.notify_one();
                         release.notified().await;
-                        "0.7.0"
+                        "true"
                     }
                 }
             }),
         )
-        .route("/initialize_speaker", post(|| async { "true" }))
         .route(
             "/v1/chat/completions",
             post({
@@ -1559,8 +1564,8 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     })
     .await?;
     // The engine warm-up is stuck until this test lets it answer: the reply
-    // reaches the provider while the engine is still loading, rather than
-    // behind the probe's own timeout.
+    // reaches the provider while the engine is still loading the style,
+    // rather than behind the warm-up's own timeout.
     tokio::time::timeout(Duration::from_secs(4), warming.notified()).await?;
     let asked = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
