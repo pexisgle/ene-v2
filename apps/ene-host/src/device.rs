@@ -27,8 +27,8 @@ use tokio::{
 pub(crate) const GRACE: Duration = Duration::from_secs(30);
 /// How long an offered operation may wait for its result.
 const DEADLINE: Duration = Duration::from_secs(180);
-/// How often each side proves it is still there.
-pub(crate) const PING: Duration = Duration::from_secs(10);
+/// How often each side proves it is still there; tests keep the same ratio.
+pub(crate) const PING: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 10_000 });
 /// Silence past this counts as a dropped connection; tests wait less.
 pub(crate) const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 25 });
 
