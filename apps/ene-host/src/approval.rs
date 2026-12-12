@@ -152,7 +152,10 @@ async fn decide(
     check_operation(actor, &operation.companion, &operation.run, action)?;
     let mut db = actor.db.acquire().await?;
     let (policy, rules) = crate::configuration::policy_rules(&mut db).await?;
-    let decision = evaluate(action, &policy, &rules);
+    let mut decision = evaluate(action, &policy, &rules);
+    if matches!(decision, Gate::Ask | Gate::Assess) && for_run(actor, &rules, operation, action) {
+        decision = Gate::Allow;
+    }
     if decision == Gate::Deny {
         store::audit(&mut db, action.operation(), "denied", "rule").await?;
     }
@@ -219,6 +222,7 @@ pub(crate) async fn ask(
             .device()
             .map_or_else(String::new, |(device, _)| device.clone()),
         always: (!asked).then(|| always_rule(&action)).transpose()?.into(),
+        for_run: !asked && !operation.run.is_empty() && always_arguments(&action).is_none(),
         ..Default::default()
     };
     store::audit(
@@ -290,6 +294,15 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
     {
         return Err(invalid("this approval offers no standing rule"));
     }
+    if choice == Choice::AllowForRun
+        && actor
+            .approvals
+            .pending
+            .get(id)
+            .is_some_and(|pending| !pending.card.for_run)
+    {
+        return Err(invalid("this approval cannot cover the run"));
+    }
     let pending = actor
         .approvals
         .pending
@@ -309,8 +322,42 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
     let decision = if allow { "allowed" } else { "denied" };
     store::audit(&mut tx, &pending.card.operation, decision, source).await?;
     tx.commit().await?;
+    if choice == Choice::AllowForRun {
+        let card = &pending.card;
+        actor.approvals.for_run.push(crate::state::RunGrant {
+            companion: card.companion_id.clone(),
+            run: card.run_id.clone(),
+            receiver: card.receiver.clone(),
+            operation: card.operation.clone(),
+            device: card.device_id.clone(),
+            revision: actor.approvals.revision,
+        });
+    }
     let _closed = pending.response.send(allow);
     actor.announce_snapshot().await
+}
+
+/// Whether "allow for this run" covers `action`. An ask rule still asks.
+fn for_run(actor: &Actor, rules: &[w::Rule], operation: &Operation, action: &Action) -> bool {
+    with_rules(rules, |rules| ruled(action, rules)) != Some(RuleEffect::Ask)
+        && actor
+            .approvals
+            .for_run
+            .contains(&run_grant(actor, operation, action))
+}
+
+/// The run grant that would cover `action` now.
+fn run_grant(actor: &Actor, operation: &Operation, action: &Action) -> crate::state::RunGrant {
+    crate::state::RunGrant {
+        companion: operation.companion.clone(),
+        run: operation.run.clone(),
+        receiver: action.receiver().to_owned(),
+        operation: action.operation().to_owned(),
+        device: action
+            .device()
+            .map_or_else(String::new, |(device, _)| device.clone()),
+        revision: actor.approvals.revision,
+    }
 }
 
 /// Whether the run (or the device activation) the call belongs to is still live.
@@ -537,6 +584,67 @@ mod tests {
             ..Default::default()
         };
         (Pending { card, response }, answered)
+    }
+
+    #[tokio::test]
+    async fn allowing_for_the_run_covers_only_that_run_and_operation() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let operation = |run: &str| Operation {
+                    companion: "ene".into(),
+                    run: run.into(),
+                    brief: String::new(),
+                    cancel: CancellationToken::new(),
+                };
+                let click = |name: &str| Action::new("mcp/server-a", name, Map::new());
+                let (mut pending, answered) = card("card", "mcp/server-a", None);
+                pending.card.operation = "click".into();
+                pending.card.run_id = "run".into();
+                actor.approvals.pending.insert("card".into(), pending);
+                assert!(
+                    resolve(actor, "card", Choice::AllowForRun, "card")
+                        .await
+                        .is_err(),
+                    "a card that does not offer it refuses it"
+                );
+                actor
+                    .approvals
+                    .pending
+                    .get_mut("card")
+                    .ok_or_else(|| anyhow::anyhow!("still pending"))?
+                    .card
+                    .for_run = true;
+                resolve(actor, "card", Choice::AllowForRun, "card").await?;
+                assert!(answered.await?);
+
+                assert!(for_run(actor, &[], &operation("run"), &click("click")?));
+                assert!(!for_run(actor, &[], &operation("other"), &click("click")?));
+                assert!(!for_run(actor, &[], &operation("run"), &click("type")?));
+                let ask = w::Rule {
+                    operation: "click".into(),
+                    effect: w::RuleEffect::Ask.into(),
+                    ..Default::default()
+                };
+                assert!(!for_run(actor, &[ask], &operation("run"), &click("click")?));
+                actor.approvals.revision += 1;
+                assert!(
+                    !for_run(actor, &[], &operation("run"), &click("click")?),
+                    "a changed receiver ends it"
+                );
+                actor.approvals.revoke("ene", "run");
+                assert!(
+                    actor.approvals.for_run.is_empty(),
+                    "the run's end clears it"
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
     }
 
     #[tokio::test]

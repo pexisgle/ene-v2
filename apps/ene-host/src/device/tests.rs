@@ -9,6 +9,8 @@ fn capability(name: &str) -> w::Capability {
         name: name.into(),
         schema_json: json!({"type": "object"}).to_string(),
         read_only: true,
+        // A gesture means nothing once its moment has passed.
+        immediate: name.starts_with("body."),
         ..Default::default()
     }
 }
@@ -414,6 +416,48 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
                 }
             }
             assert_eq!(latest.context("watch list")?.len(), 1);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_grant_covers_every_tool_of_a_group() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let tool = |name: &str| w::Capability {
+                group: "plugin.party".into(),
+                ..capability(name)
+            };
+            let greeting = w::DeviceHello {
+                id: "laptop".into(),
+                capabilities: vec![tool("plugin.party.spin"), tool("plugin.party.wave")],
+                ..Default::default()
+            };
+            let (sender, _inbox) = mpsc::unbounded_channel();
+            hello(actor, next_number(), sender, greeting).await?;
+            let grant = |name: &str| w::CapabilityGrant {
+                device_id: "laptop".into(),
+                name: name.into(),
+                granted: true,
+                ..Default::default()
+            };
+            // A single tool is not a grant on its own; the group is.
+            assert!(
+                grants::set(actor, grant("plugin.party.spin"))
+                    .await
+                    .is_err()
+            );
+            let device = grants::set(actor, grant("plugin.party")).await?;
+            assert!(device.capabilities.iter().all(|entry| entry.granted));
+            let laptop = &actor.devices["laptop"];
+            assert!(laptop.offers("plugin.party.spin") && laptop.offers("plugin.party.wave"));
             Ok(())
         })
     })

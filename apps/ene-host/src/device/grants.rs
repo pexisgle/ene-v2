@@ -51,15 +51,17 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
     let mut names = HashSet::new();
     let mut aliases = HashSet::new();
     for capability in capabilities {
-        let alias = dialogue_tool(capability);
+        // Work sees every capability as a tool, so no two may share a name.
+        let alias = tool_name(&capability.name);
         if capability.name.is_empty()
             || capability.name.len() > 100
             || capability.presets.len() > 128
             || capability.presets.iter().any(|name| name.len() > 128)
             || !names.insert(&capability.name)
+            || capability.group.len() > 100
             || capability.schema_json.len() > 8000
             || !tool_schema(&serde_json::from_str(&capability.schema_json)?)
-            || alias.is_some_and(|name| !aliases.insert(name))
+            || !aliases.insert(alias)
         {
             return Err(invalid("invalid capability declaration"));
         }
@@ -87,7 +89,7 @@ pub(crate) async fn set(actor: &mut Actor, request: w::CapabilityGrant) -> Resul
         .devices
         .get_mut(&id)
         .ok_or_else(|| missing("the device is not connected"))?;
-    if request.granted && !device.declared.iter().any(|c| c.name == request.name) {
+    if request.granted && !device.declared.iter().any(|c| key(c) == request.name) {
         return Err(invalid("capability is not declared by this device"));
     }
     device.granted.retain(|name| *name != request.name);
@@ -105,6 +107,15 @@ pub(crate) async fn set(actor: &mut Actor, request: w::CapabilityGrant) -> Resul
     super::retire(actor, id.as_str());
     actor.announce_snapshot().await?;
     Ok(wire)
+}
+
+/// What a grant names for a capability: its group, or the name alone.
+pub(crate) fn key(capability: &w::Capability) -> &str {
+    if capability.group.is_empty() {
+        &capability.name
+    } else {
+        &capability.group
+    }
 }
 
 /// The dialogue tool name of a capability the dialogue model may call.

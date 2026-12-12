@@ -212,6 +212,16 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
             ButtonStyle::new(Tone::Primary).icon(Icon::Check),
             cx,
         ))
+        .when(card.for_run, |row| {
+            row.child(answer_button(
+                card,
+                window,
+                w::approval_answer::Choice::AllowForRun,
+                "この作業の間は許可",
+                ButtonStyle::new(Tone::Ghost).icon(Icon::Check),
+                cx,
+            ))
+        })
         .child(answer_button(
             card,
             window,
