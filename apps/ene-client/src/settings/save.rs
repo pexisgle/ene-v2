@@ -196,32 +196,13 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
             settings.role,
             settings.connection.id.clone(),
             drafts.text(0),
-            dimensions(drafts, settings.role),
-            settings.reasoning_effort,
-            &drafts.text(2),
+            &drafts.text(1),
         )
         .ok_or("モデルの設定の JSON を確認してください。")?;
         companion.models.retain(|model| model.role != settings.role);
         companion.models.push(selection);
     }
     Ok(Action::PutCompanion(companion))
-}
-
-/// The vector width an embedding assignment pins, `0` for every other role.
-fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
-    if role != Role::Embedding {
-        return 0;
-    }
-    let fixed = super::role_editor::model_dimensions(
-        &drafts.settings.presets,
-        &drafts.settings.connection,
-        &drafts.text(0),
-    );
-    if fixed != 0 {
-        fixed
-    } else {
-        drafts.text(1).parse::<u32>().unwrap_or_default()
-    }
 }
 
 fn policy_action(drafts: &Drafts<'_>) -> Action {

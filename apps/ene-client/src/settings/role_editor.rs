@@ -62,193 +62,136 @@ pub(super) fn open(
     }
     .cloned()
     .unwrap_or_default();
-    let model = assigned
-        .as_ref()
-        .map_or_else(String::new, |selection| selection.model.clone());
-    let mut params = assigned.as_ref().map_or_default(w::ModelParams::of);
-    let dimensions = if assigned.is_some() {
-        params.dimensions()
-    } else {
-        embedding_preset(&settings.presets, &connection).map_or(0, |p| p.embedding_dimensions)
-    };
+    let (model, params) =
+        assigned.map_or_default(|selection| (selection.model, selection.params_json));
     settings.role = role;
     settings.connection = connection;
     settings.companion = companion.clone();
-    settings.reasoning_effort = params.effort();
-    // The effort and the width have their own controls; the rest of the
-    // model's settings are edited as they are saved.
-    params.reasoning_effort = None;
-    params.dimensions = None;
     let specs = [
         FieldSpec::line("モデル ID", model),
-        FieldSpec::line("次元数（埋め込みのみ）", dimensions_text(dimensions)),
-        FieldSpec::multi(
-            "モデルの設定（JSON。例: {\"language\":\"ja\"}）",
-            params.to_json(),
-            2,
-        ),
+        FieldSpec::multi("モデルの設定（JSON。例: {\"language\":\"ja\"}）", params, 2),
     ];
     settings.open(Form::Role, companion.id.clone(), specs, gpui, cx);
 }
 
-fn embedding_preset<'a>(
-    presets: &'a [w::ProviderPreset],
-    connection: &w::Connection,
-) -> Option<&'a w::ProviderPreset> {
-    presets.iter().find(|preset| {
-        preset.roles.contains(&Role::Embedding.into())
-            && preset.kind == connection.kind
-            && preset.plugin_id == connection.plugin_id
-            && preset.provider == connection.provider
-            && preset.adapter == connection.adapter
-            && preset.endpoint.trim_end_matches('/') == connection.endpoint.trim_end_matches('/')
+/// The settings JSON with `field` set to `value`, or without it when the
+/// value is empty; `None` when the JSON cannot be read.
+fn with_setting(json: &str, field: &w::SettingField, value: &str) -> Option<String> {
+    let mut map: serde_json::Map<String, serde_json::Value> = if json.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_str(json).ok()?
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        map.remove(&field.key);
+    } else if field.r#type == w::setting_field::Type::Number {
+        map.insert(field.key.clone(), serde_json::from_str(value).ok()?);
+    } else {
+        map.insert(field.key.clone(), value.into());
+    }
+    Some(if map.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Object(map).to_string()
     })
 }
 
-pub(super) fn model_dimensions(
-    presets: &[w::ProviderPreset],
-    connection: &w::Connection,
-    model: &str,
-) -> u32 {
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    embedding_preset(presets, connection)
-        .and_then(|p| p.model_embedding_dimensions.get(&name))
-        .copied()
-        .unwrap_or_default()
-}
-
-fn dimensions_text(dimensions: u32) -> String {
-    if dimensions == 0 {
-        String::new()
-    } else {
-        dimensions.to_string()
+/// The settings JSON once the model changes: the keys only the old model took
+/// go, and the new model's defaults fill the keys it takes that are unset.
+fn for_model(json: &str, old: &[w::SettingField], new: &[w::SettingField]) -> String {
+    let mut json = json.to_owned();
+    for field in old.iter().filter(|f| !new.iter().any(|n| n.key == f.key)) {
+        json = with_setting(&json, field, "").unwrap_or(json);
     }
-}
-
-/// The name each effort shows, 「既定」 included, lowest first.
-const EFFORT_LABELS: &[(w::ReasoningEffort, &str)] = &[
-    (w::ReasoningEffort::Unspecified, "既定"),
-    (w::ReasoningEffort::Off, "オフ"),
-    (w::ReasoningEffort::Minimal, "最小"),
-    (w::ReasoningEffort::Low, "低"),
-    (w::ReasoningEffort::Medium, "中"),
-    (w::ReasoningEffort::High, "高"),
-    (w::ReasoningEffort::Xhigh, "特高"),
-    (w::ReasoningEffort::Max, "最大"),
-];
-
-/// The name one effort shows in the picker.
-fn effort_label(effort: w::ReasoningEffort) -> &'static str {
-    EFFORT_LABELS
-        .iter()
-        .find(|(known, _)| *known == effort)
-        .map_or("既定", |(_, label)| *label)
-}
-
-/// The picker value of one effort, the level's own number.
-fn effort_key(effort: w::ReasoningEffort) -> String {
-    (effort as i32).to_string()
-}
-
-/// The effort one picker value names.
-fn effort_of(key: &str) -> w::ReasoningEffort {
-    let value = key.parse::<i32>().unwrap_or_default();
-    EFFORT_LABELS
-        .iter()
-        .find(|(effort, _)| *effort as i32 == value)
-        .map_or(w::ReasoningEffort::Unspecified, |(effort, _)| *effort)
-}
-
-/// The options of the effort picker: 「既定」 and then the levels the model
-/// offers. A role whose calls do not reason, and a model that offers no
-/// levels, get no options at all, which hides the picker.
-pub(super) fn effort_choices(role: Role, levels: &[w::ReasoningEffort]) -> Vec<Choice> {
-    if !role.reasons() || levels.is_empty() {
-        return Vec::new();
+    for field in new.iter().filter(|f| !f.default_value.is_empty()) {
+        let unset = serde_json::from_str::<serde_json::Value>(&json)
+            .ok()
+            .is_none_or(|value| value.get(&field.key).is_none());
+        if unset {
+            json = with_setting(&json, field, &field.default_value).unwrap_or(json);
+        }
     }
-    std::iter::once(w::ReasoningEffort::Unspecified)
-        .chain(levels.iter().copied())
-        .map(|effort| Choice {
-            value: effort_key(effort),
-            label: effort_label(effort).to_owned(),
-            detail: None,
-        })
-        .collect()
+    json
 }
 
-/// The effort to keep when the model changes: the held one while the new
-/// model offers it, and 「既定」 once it does not.
-pub(super) fn effort_after_model_change(
-    role: Role,
-    held: w::ReasoningEffort,
-    levels: &[w::ReasoningEffort],
-) -> w::ReasoningEffort {
-    let offered = held == w::ReasoningEffort::Unspecified || levels.contains(&held);
-    if role.reasons() && offered {
-        held
-    } else {
-        w::ReasoningEffort::Unspecified
-    }
-}
-
-/// The effort a saved selection for `role` carries: the editor's choice for
-/// the roles whose calls reason, and none for the rest.
-fn saved_effort(role: Role, chosen: w::ReasoningEffort) -> w::ReasoningEffort {
-    if role.reasons() {
-        chosen
-    } else {
-        w::ReasoningEffort::Unspecified
-    }
-}
-
-/// The selection the open editor saves: the editor's effort and width over
-/// the other settings written as JSON, or `None` when that JSON cannot be read.
+/// The selection the open editor saves, or `None` when its JSON cannot be read.
 pub(super) fn selection(
     role: Role,
     connection_id: String,
     model: String,
-    dimensions: u32,
-    effort: w::ReasoningEffort,
     params: &str,
 ) -> Option<w::ModelSelection> {
-    let mut params = w::ModelParams::parse(params).ok()?;
-    params.set_effort(saved_effort(role, effort));
-    params.dimensions = (dimensions != 0).then_some(dimensions);
     Some(w::ModelSelection {
         role: role.into(),
         connection_id,
         model,
-        params_json: params.to_json(),
+        params_json: w::ModelParams::parse(params).ok()?.to_json(),
         ..Default::default()
     })
 }
 
-/// How deeply each call of the role reasons, over the levels the chosen model
-/// offers.
-fn effort_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
-    let choices = effort_choices(settings.role, settings.effort_levels(cx));
-    if choices.is_empty() {
-        return None;
-    }
-    let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
-        window.editor().reasoning_effort = effort_of(value);
-        cx.notify();
-    });
-    Some(widgets::labeled_field(
-        "推論の深さ",
-        Picker {
-            id: "role-effort",
-            selected: effort_key(settings.reasoning_effort),
-            placeholder: "推論の深さを選ぶ",
-            choices,
-            on_select: select,
-        },
-        theme,
-    ))
+/// The listed model the open form names.
+fn chosen<'a>(settings: &'a Settings, cx: &App) -> Option<&'a w::ModelInfo> {
+    let id = settings.fields.first()?.1.text(cx);
+    settings
+        .listed(&settings.connection.id)
+        .iter()
+        .find(|model| model.id == id)
+}
+
+/// A picker for each choice the chosen model takes, written into its JSON.
+fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
+    let Some(model) = chosen(settings, cx) else {
+        return Vec::new();
+    };
+    let json = settings
+        .fields
+        .get(1)
+        .map_or_else(String::new, |(_, field)| field.text(cx));
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    model
+        .settings
+        .iter()
+        .filter(|field| field.r#type == w::setting_field::Type::Choice)
+        .map(|field| {
+            let key = field.clone();
+            let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
+                let editor = window.editor();
+                let json = editor
+                    .fields
+                    .get(1)
+                    .map_or_else(String::new, |(_, field)| field.text(cx));
+                if let Some(json) = with_setting(&json, &key, value) {
+                    editor.set_field_value(1, json, gpui, cx);
+                }
+                cx.notify();
+            });
+            widgets::labeled_field(
+                field.label.clone(),
+                Picker {
+                    id: "role-setting",
+                    selected: saved
+                        .get(&field.key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    placeholder: "選ぶ",
+                    choices: field
+                        .choices
+                        .iter()
+                        .map(|choice| Choice {
+                            value: choice.value.clone(),
+                            label: choice.label.clone(),
+                            detail: None,
+                        })
+                        .collect(),
+                    on_select: select,
+                },
+                theme,
+            )
+        })
+        .collect()
 }
 
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
@@ -269,7 +212,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .into_any_element()
 }
 
-/// The receiver, the model and its width, without the save buttons.
+/// The receiver, the model and its settings, without the save buttons.
 pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let choices: Vec<_> = settings
@@ -298,21 +241,14 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         {
             settings.set_field_value(0, String::new(), gpui, cx);
             settings.set_field_value(1, String::new(), gpui, cx);
-            settings.reasoning_effort = w::ReasoningEffort::Unspecified;
             settings.connection = connection;
             cx.notify();
         }
     });
-    let dimensions = (settings.role == Role::Embedding).then(|| {
-        widgets::labeled_field(
-            "次元数（埋め込み）",
-            settings
-                .fields
-                .get(1)
-                .map_or_else(|| div().into_any_element(), |(_, field)| field.render()),
-            &theme,
-        )
-    });
+    let settings_json = settings
+        .fields
+        .get(1)
+        .map(|(_, field)| widgets::labeled_field("モデルの設定（詳細）", field.render(), &theme));
     div()
         .w_full()
         .v_flex()
@@ -337,9 +273,22 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             )
         })
         .child(model_picker(settings, &theme, cx))
-        .children(effort_picker(settings, &theme, cx))
-        .children(dimensions)
-        .child(connection_tools(settings, &theme, cx))
+        .children(install_row(settings, &theme, cx))
+        .children(choice_settings(settings, &theme, cx))
+        .children(settings_json)
+        .child(widgets::action_button(
+            "role-fetch-models",
+            "モデル一覧を取得",
+            ButtonStyle::new(Tone::Ghost)
+                .icon(Icon::RefreshCw)
+                .enabled(!settings.connection.id.is_empty()),
+            cx,
+            {
+                let id = settings.connection.id.clone();
+                let role = settings.role;
+                move |window, _, cx| window.apply_settings(Action::Models(id.clone(), role), cx)
+            },
+        ))
         .into_any_element()
 }
 
@@ -367,19 +316,36 @@ fn remove_assignment(settings: &Settings, cx: &Context<Window>) -> Option<AnyEle
     )
 }
 
+/// How far a model the host downloads is, in a few words.
+fn install_text(install: &w::InstallState) -> String {
+    use w::install_state::Status;
+    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    match install.status.as_known() {
+        Some(Status::Ready) => "導入済み".into(),
+        Some(Status::Running) if install.download_mb > 0 => format!(
+            "ダウンロード中 {} / {}",
+            gb(install.done_mb),
+            gb(install.download_mb)
+        ),
+        Some(Status::Running) => "準備中".into(),
+        _ if install.recommended => format!("おすすめ・{}", gb(install.download_mb)),
+        _ => gb(install.download_mb),
+    }
+}
+
 /// The model ID field plus the shared searchable picker over the fetched list.
 fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
     let field = settings
         .fields
         .first()
         .map_or_else(|| div().into_any_element(), |(_, field)| field.render());
-    let choices: Vec<Choice> = settings.models_for(&settings.connection.id);
+    let listed = settings.listed(&settings.connection.id);
     let mut block = div()
         .w_full()
         .v_flex()
         .gap(px(6.))
         .child(widgets::labeled_field("モデル ID", field, theme));
-    if choices.is_empty() {
+    if listed.is_empty() {
         return block
             .child(
                 div()
@@ -389,18 +355,32 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
             )
             .into_any_element();
     }
+    let choices = listed
+        .iter()
+        .map(|model| Choice {
+            value: model.id.clone(),
+            label: if model.label.is_empty() {
+                model.id.clone()
+            } else {
+                model.label.clone()
+            },
+            detail: model.install.as_option().map(install_text),
+        })
+        .collect();
     let selected = settings
         .fields
         .first()
         .map_or_else(String::new, |(_, field)| field.text(cx));
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
         let editor = window.editor();
+        let old = chosen(editor, cx).map_or_else(Vec::new, |model| model.settings.clone());
         editor.set_field_value(0, value.clone(), gpui, cx);
-        let width = model_dimensions(&editor.presets, &editor.connection, value);
-        if editor.role == Role::Embedding && width > 0 {
-            editor.set_field_value(1, dimensions_text(width), gpui, cx);
-        }
-        editor.sync_effort(cx);
+        let new = chosen(editor, cx).map_or_else(Vec::new, |model| model.settings.clone());
+        let json = editor
+            .fields
+            .get(1)
+            .map_or_else(String::new, |(_, field)| field.text(cx));
+        editor.set_field_value(1, for_model(&json, &old, &new), gpui, cx);
         cx.notify();
     });
     block = block.child(widgets::labeled_field(
@@ -417,39 +397,56 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
     block.into_any_element()
 }
 
-/// The fetch button and, for embeddings, the width the engine defaults to.
-fn connection_tools(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let id = settings.connection.id.clone();
+/// Download, cancel or delete for a model the host runs itself.
+fn install_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
+    use w::install_state::Status;
+    let model = chosen(settings, cx)?;
+    let install = model.install.as_option()?;
+    let target = w::ModelRef {
+        connection_id: settings.connection.id.clone(),
+        model_id: model.id.clone(),
+        ..Default::default()
+    };
     let role = settings.role;
-    let enabled = !id.is_empty();
-    let hint = (settings.role == Role::Embedding)
-        .then(|| embedding_preset(&settings.presets, &settings.connection))
-        .flatten()
-        .map(|p| p.embedding_dimensions)
-        .filter(|&width| width > 0);
-    div()
-        .w_full()
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .when_some(hint, |row, width| {
-            row.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.ink_muted)
-                    .child(format!("この接続の既定次元数は {width} です。")),
-            )
-        })
-        .child(widgets::action_button(
-            "role-fetch-models",
-            "モデル一覧を取得",
-            ButtonStyle::new(Tone::Ghost)
-                .icon(Icon::RefreshCw)
-                .enabled(enabled),
-            cx,
-            move |window, _, cx| window.apply_settings(Action::Models(id.clone(), role), cx),
-        ))
-        .into_any_element()
+    let (label, action) = match install.status.as_known() {
+        Some(Status::Running) => ("取り消す", Action::CancelInstall(target)),
+        Some(Status::Ready) => ("削除", Action::Uninstall(target, role)),
+        _ => (
+            "ダウンロードして割り当てる",
+            Action::Install(w::InstallRequest {
+                target: Some(target).into(),
+                assign_to: settings.companion.id.clone(),
+                role: role.into(),
+                ..Default::default()
+            }),
+        ),
+    };
+    let mut status = install_text(install);
+    if !install.stage.is_empty() {
+        status = format!("{status}（{}）", install.stage);
+    }
+    if !install.error.is_empty() {
+        status = format!("{status}　前回の失敗: {}", super::explain(&install.error));
+    }
+    if !model.license.is_empty() {
+        status = format!("{status}　ライセンス: {}", model.license);
+    }
+    Some(
+        div()
+            .w_full()
+            .h_flex()
+            .justify_between()
+            .gap(px(8.))
+            .child(div().text_xs().text_color(theme.ink_muted).child(status))
+            .child(widgets::action_button(
+                "role-install",
+                label,
+                Tone::Soft,
+                cx,
+                move |window, _, cx| window.apply_settings(action.clone(), cx),
+            ))
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]
@@ -511,167 +508,54 @@ mod tests {
         }
     }
 
+    fn same_json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).expect("json")
+    }
+
     #[test]
-    fn compatible_servers_only_inherit_dimensions_for_their_own_endpoint() {
-        let presets = [w::ProviderPreset {
-            kind: w::ProviderKind::Model.into(),
-            adapter: "openai-compatible".into(),
-            endpoint: "https://provider.example/v1".into(),
-            roles: vec![Role::Embedding.into()],
-            ..Default::default()
-        }];
-        let mut connection = w::Connection {
-            kind: w::ProviderKind::Model.into(),
-            adapter: "openai-compatible".into(),
-            endpoint: "http://localhost:11434/v1".into(),
+    fn a_setting_writes_its_key_and_an_empty_value_removes_it() {
+        let number = w::SettingField {
+            key: "dimensions".into(),
+            r#type: w::setting_field::Type::Number.into(),
             ..Default::default()
         };
-        assert!(embedding_preset(&presets, &connection).is_none());
-        connection.endpoint = "https://provider.example/v1/".into();
-        assert!(embedding_preset(&presets, &connection).is_some());
-    }
-
-    #[test]
-    fn embedding_defaults_and_model_widths_come_from_the_selected_host_adapter() {
-        let presets = [w::ProviderPreset {
-            adapter: "host-adapter".into(),
-            roles: vec![Role::Embedding.into()],
-            embedding_dimensions: 128,
-            model_embedding_dimensions: [("model".into(), 384)].into_iter().collect(),
-            ..Default::default()
-        }];
-        let configured = w::Connection {
-            adapter: "host-adapter".into(),
+        let choice = w::SettingField {
+            key: "reasoning_effort".into(),
+            r#type: w::setting_field::Type::Choice.into(),
             ..Default::default()
         };
+        let json = with_setting(r#"{"language":"ja"}"#, &number, "768").expect("json");
         assert_eq!(
-            embedding_preset(&presets, &configured)
-                .unwrap()
-                .embedding_dimensions,
-            128
+            same_json(&json),
+            same_json(r#"{"dimensions":768,"language":"ja"}"#)
         );
-        assert_eq!(model_dimensions(&presets, &configured, "vendor/MODEL"), 384);
+        let json = with_setting(&json, &choice, "low").expect("json");
         assert_eq!(
-            model_dimensions(&presets, &w::Connection::default(), "vendor/MODEL"),
-            0
+            same_json(&json),
+            same_json(r#"{"dimensions":768,"language":"ja","reasoning_effort":"low"}"#)
         );
-        assert_eq!(model_dimensions(&presets, &configured, "unknown"), 0);
+        let json = with_setting(&json, &choice, "").expect("json");
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"dimensions":768,"language":"ja"}"#)
+        );
+        assert!(with_setting("not json", &choice, "low").is_none());
     }
 
-    /// A model that offers no levels gets no picker, and one that offers them
-    /// gets 「既定」 above them.
     #[test]
-    fn the_effort_picker_shows_only_the_levels_the_model_offers() {
-        assert!(effort_choices(Role::Dialogue, &[]).is_empty());
-        let levels = [
-            w::ReasoningEffort::Off,
-            w::ReasoningEffort::Low,
-            w::ReasoningEffort::High,
-        ];
-        let choices = effort_choices(Role::Dialogue, &levels);
+    fn a_new_model_drops_the_settings_only_the_old_one_took_and_gains_its_defaults() {
+        let field = |key: &str, default: &str| w::SettingField {
+            key: key.into(),
+            r#type: w::setting_field::Type::Number.into(),
+            default_value: default.into(),
+            ..Default::default()
+        };
+        let old = [field("reasoning_effort", "")];
+        let new = [field("dimensions", "1024")];
+        let json = for_model(r#"{"reasoning_effort":"low","language":"ja"}"#, &old, &new);
         assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.label.as_str())
-                .collect::<Vec<_>>(),
-            ["既定", "オフ", "低", "高"]
-        );
-        // Picking one and reading it back names the same effort.
-        for (index, choice) in choices.iter().enumerate() {
-            let expected = std::iter::once(w::ReasoningEffort::Unspecified)
-                .chain(levels.iter().copied())
-                .nth(index);
-            assert_eq!(effort_of(&choice.value), expected.unwrap());
-        }
-    }
-
-    /// The picker is not offered at all for a call that cannot reason.
-    #[test]
-    fn only_the_roles_that_reason_show_the_effort_picker() {
-        for role in Role::ASSIGNABLE.iter().copied() {
-            let reasons = role.kind() == Some(w::ModelKind::Language);
-            assert_eq!(role.reasons(), reasons, "{role:?}");
-            assert_eq!(
-                effort_choices(role, &[w::ReasoningEffort::High]).is_empty(),
-                !reasons,
-                "{role:?}"
-            );
-        }
-        // The quick reply reasons, so a model in it offers the picker too.
-        assert!(!effort_choices(Role::QuickReply, &[w::ReasoningEffort::High]).is_empty());
-    }
-
-    /// A model change keeps the effort the new model still offers and drops it
-    /// back to 「既定」 once it does not.
-    #[test]
-    fn a_model_change_keeps_only_an_effort_the_new_model_offers() {
-        let levels = [
-            w::ReasoningEffort::Low,
-            w::ReasoningEffort::High,
-            w::ReasoningEffort::Max,
-        ];
-        assert_eq!(
-            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::High, &levels),
-            w::ReasoningEffort::High
-        );
-        assert_eq!(
-            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::Unspecified, &levels),
-            w::ReasoningEffort::Unspecified
-        );
-        assert_eq!(
-            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::Minimal, &levels),
-            w::ReasoningEffort::Unspecified
-        );
-        // A model that lists nothing offers nothing to keep.
-        assert_eq!(
-            effort_after_model_change(Role::Dialogue, w::ReasoningEffort::High, &[]),
-            w::ReasoningEffort::Unspecified
-        );
-    }
-
-    /// The editor's effort and width reach the selection it saves over the
-    /// settings written as JSON, and JSON that cannot be read saves nothing.
-    #[test]
-    fn the_saved_selection_carries_the_editors_effort() {
-        let saved = selection(
-            Role::Dialogue,
-            "connection".into(),
-            "model".into(),
-            0,
-            w::ReasoningEffort::High,
-            r#"{"image_input":true}"#,
-        )
-        .expect("selection");
-        assert_eq!(saved.role.as_known(), Some(Role::Dialogue));
-        assert_eq!(saved.connection_id, "connection");
-        assert_eq!(saved.model, "model");
-        let params = w::ModelParams::of(&saved);
-        assert_eq!(params.effort(), w::ReasoningEffort::High);
-        assert_eq!(params.image_input, Some(true));
-        // A role whose call does not reason saves no effort, whatever the
-        // editor still holds from the role it showed before.
-        let embedding = selection(
-            Role::Embedding,
-            "connection".into(),
-            "model".into(),
-            384,
-            w::ReasoningEffort::High,
-            "",
-        )
-        .expect("selection");
-        let params = w::ModelParams::of(&embedding);
-        assert_eq!(params.effort(), w::ReasoningEffort::Unspecified);
-        assert_eq!(params.dimensions(), 384);
-        assert!(
-            selection(
-                Role::Dialogue,
-                String::new(),
-                String::new(),
-                0,
-                w::ReasoningEffort::Unspecified,
-                "{"
-            )
-            .is_none()
+            same_json(&json),
+            same_json(r#"{"dimensions":1024,"language":"ja"}"#)
         );
     }
 }
