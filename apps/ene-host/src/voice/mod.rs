@@ -40,45 +40,48 @@ pub(crate) struct AudioPacket {
     pub output: w::AudioOutput,
 }
 
-/// `Companion.voice_tuning` clamped to the ranges the engines accept.
+/// How one utterance sounds: the shared speed, and the model's own settings,
+/// which only that model's engine reads.
 #[derive(Clone, Debug)]
 pub(crate) struct Tuning {
     pub(crate) speed: f32,
-    pub(crate) pitch: f32,
-    pub(crate) style: String,
+    pub(crate) params: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
             speed: 1.0,
-            pitch: 0.0,
-            style: String::new(),
+            params: serde_json::Map::new(),
         }
     }
 }
 
 impl Tuning {
-    /// Reads a character's tuning, clamping what an engine cannot honour.
-    pub(crate) fn from_character(tuning: Option<&w::VoiceTuning>) -> Self {
-        let Some(tuning) = tuning else {
+    /// Reads a stored voice, clamping the speed an engine cannot honour.
+    pub(crate) fn from_voice(voice: Option<&w::Voice>) -> Self {
+        let Some(voice) = voice else {
             return Self::default();
         };
-        let speed = if tuning.speed.is_finite() && tuning.speed > 0.0 {
-            tuning.speed.clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
-        let pitch = if tuning.pitch.is_finite() {
-            tuning.pitch.clamp(-0.15, 0.15)
-        } else {
-            0.0
-        };
-        Self {
-            speed,
-            pitch,
-            style: tuning.style.trim().to_owned(),
+        Self::default()
+            .with_speed(voice.speed.unwrap_or(1.0).clamp(0.5, 2.0))
+            .with_params(&voice.params_json)
+    }
+
+    fn with_params(mut self, json: &str) -> Self {
+        if let Ok(serde_json::Value::Object(params)) = serde_json::from_str(json) {
+            self.params = params;
         }
+        self
+    }
+
+    /// A number the engine reads from `params`, kept inside its range.
+    pub(crate) fn number(&self, key: &str, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
+        #[allow(clippy::cast_possible_truncation)]
+        let value = self.params.get(key)?.as_f64()? as f32;
+        value
+            .is_finite()
+            .then(|| value.clamp(*range.start(), *range.end()))
     }
 
     /// A late-binding plugin may retune the speed while the floor is held.
@@ -90,10 +93,13 @@ impl Tuning {
     }
 }
 
-fn speech_settings(companion: &w::Companion) -> (String, Tuning) {
+/// The speaker and tuning a companion has for `model`. A model it has no
+/// voice for speaks in the engine's default speaker.
+fn speech_settings(companion: &w::Companion, model: &str) -> (String, Tuning) {
+    let voice = companion.voices.iter().find(|voice| voice.model == model);
     (
-        companion.voice.clone(),
-        Tuning::from_character(companion.voice_tuning.as_option()),
+        voice.map_or_else(String::new, |voice| voice.voice.clone()),
+        Tuning::from_voice(voice),
     )
 }
 
@@ -144,7 +150,7 @@ pub(crate) async fn speech_setup(
     let Ok((selection, connection)) = actor.selection(&companion, Role::Synthesis).await else {
         return Ok(None);
     };
-    let (voice, tuning) = speech_settings(&companion);
+    let (voice, tuning) = speech_settings(&companion, &selection.model);
     Ok(Some(SpeechSetup {
         companion: companion_id.to_owned(),
         selection,
@@ -418,7 +424,7 @@ pub(crate) async fn speech_queue_with(
     let (voice, tuning, model) = match prepared {
         Some(prepared) => (prepared.voice, prepared.tuning, Some(prepared.model)),
         None => {
-            let (voice, tuning) = speech_settings(&companion);
+            let (voice, tuning) = speech_settings(&companion, &selection.model);
             (voice, tuning, None)
         }
     };

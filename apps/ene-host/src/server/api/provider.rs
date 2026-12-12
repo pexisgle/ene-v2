@@ -53,7 +53,7 @@ impl w::ProviderService for Api {
         .await?;
         Response::ok(w::ModelInfo {
             id: query.model,
-            voices,
+            voices: voices.into(),
             ..Default::default()
         })
     }

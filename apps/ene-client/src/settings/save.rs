@@ -183,14 +183,24 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
         })
         .into();
         companion.avatar = drafts.text(7);
-        companion.voice = drafts.text(8);
-        companion.voice_tuning = Some(w::VoiceTuning {
-            speed: tuning(&drafts.text(9), 1.0, 0.5, 2.0),
-            pitch: tuning(&drafts.text(10), 0.0, -0.15, 0.15),
-            style: drafts.text(11),
+        let params_json = drafts.text(10);
+        if !params_json.trim().is_empty()
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&params_json)
+                .is_err()
+        {
+            return Err("声の設定の JSON を確認してください。");
+        }
+        // The voice belongs to the speech model the companion speaks with now;
+        // the voices it keeps for other models stay as they are.
+        let model = super::companion_form::speech_model(&companion);
+        companion.voices.retain(|voice| voice.model != model);
+        companion.voices.push(w::Voice {
+            model,
+            voice: drafts.text(8),
+            speed: Some(tuning(&drafts.text(9), 1.0, 0.5, 2.0)),
+            params_json,
             ..Default::default()
-        })
-        .into();
+        });
     } else {
         let selection = super::role_editor::selection(
             settings.role,

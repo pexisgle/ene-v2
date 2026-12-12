@@ -45,11 +45,10 @@ pub(crate) async fn prepare_character_export(
         } else {
             Default::default()
         },
-        voice: request.voice.then_some(companion.voice),
-        voice_tuning: if request.voice {
-            companion.voice_tuning
+        voices: if request.voice {
+            companion.voices
         } else {
-            Default::default()
+            Vec::new()
         },
         ..Default::default()
     };
@@ -75,7 +74,7 @@ impl CharacterImport {
             return Err(invalid("unsupported character package"));
         }
         if package.name.trim().is_empty()
-            || (!package.profile.is_set() && package.avatar.is_empty() && package.voice.is_none())
+            || (!package.profile.is_set() && package.avatar.is_empty() && package.voices.is_empty())
         {
             return Err(invalid(
                 "a character needs a name and a mind, avatar or voice",
@@ -119,8 +118,7 @@ pub(crate) async fn import_character(
         name: package.name,
         profile: package.profile,
         avatar: avatar.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
-        voice: package.voice.unwrap_or_default(),
-        voice_tuning: package.voice_tuning,
+        voices: package.voices,
         ..Default::default()
     };
     let mut db = actor.db.acquire().await?;
@@ -227,21 +225,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn packages_preserve_voice_tuning_and_respect_the_export_scope() -> Result<()> {
+    async fn packages_preserve_voices_and_respect_the_export_scope() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (host, running) = Actor::start(dir.path().to_owned()).await?;
         let companion = host
             .call(|actor| {
                 Box::pin(async move {
                     let mut companion = actor.companion("ene").await?;
-                    companion.voice = "fixture-speaker".into();
-                    companion.voice_tuning = Some(w::VoiceTuning {
-                        speed: 1.3,
-                        pitch: -0.1,
-                        style: "fixture style".into(),
+                    companion.voices = vec![w::Voice {
+                        model: "fixture-model".into(),
+                        voice: "fixture-speaker".into(),
+                        speed: Some(1.3),
+                        params_json: r#"{"pitch":-0.1}"#.into(),
                         ..Default::default()
-                    })
-                    .into();
+                    }];
                     actor.put_companion(companion).await
                 })
             })
@@ -274,14 +271,13 @@ mod tests {
             .await?
             .finish()
             .await;
-        assert!(profile.voice.is_none() && !profile.voice_tuning.is_set());
-        assert_eq!(voice.voice.as_deref(), Some(companion.voice.as_str()));
+        assert_eq!(profile.voices, Vec::<w::Voice>::new());
+        assert_eq!(voice.voices, companion.voices);
         let import = CharacterImport::prepare(&dir.path().join("avatars"), voice)?;
         let imported = host
             .call(move |actor| Box::pin(import_character(actor, import)))
             .await?;
-        assert_eq!(imported.voice_tuning, companion.voice_tuning);
-        assert_eq!(imported.voice, companion.voice);
+        assert_eq!(imported.voices, companion.voices);
         assert_eq!(imported.name, companion.name);
         host.shutdown.cancel();
         running.await?;

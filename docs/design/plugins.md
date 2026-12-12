@@ -89,8 +89,8 @@
 | --- | --- | --- |
 | `models/list` | なし | `{models: [{id}]}` |
 | `generate` | `model`、`messages`、`tools`、`max_tokens` | `{text, tool_calls: [{id, name, arguments}], stop, usage: {input_tokens, output_tokens}}` |
-| `synthesize` | `model`、`voice`、`text`、`speed`、`pitch`、`style` | `{audio}`（base64 の WAV） |
-| `synthesize/open` | `model`、`voice`、`speed`、`pitch`、`style` | `{}`（`synthesize/end` を受け取ってから） |
+| `synthesize` | `model`、`voice`、`text`、`speed`、`params`（コンパニオンの声の設定。保存された JSON をそのまま渡す） | `{audio}`（base64 の WAV） |
+| `synthesize/open` | `model`、`voice`、`speed`、`params` | `{}`（`synthesize/end` を受け取ってから） |
 | `transcribe` | `model`、`audio`（base64 の 16 kHz WAV）、`language` | `{text}` |
 | `embed` | `model`、`inputs`、`dimensions` | `{vectors}` |
 
