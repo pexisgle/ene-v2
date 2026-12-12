@@ -1486,22 +1486,21 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     let release = Arc::new(Notify::new());
     let answered = Arc::new(parking_lot::Mutex::new(None::<Instant>));
     let router = Router::new()
-        // The engine probe the speech warm-up makes before the first clause.
+        // The style the speech warm-up loads before the first clause.
         .route(
-            "/version",
-            axum::routing::get({
+            "/initialize_speaker",
+            post({
                 let (warming, release) = (warming.clone(), release.clone());
                 move || {
                     let (warming, release) = (warming.clone(), release.clone());
                     async move {
                         warming.notify_one();
                         release.notified().await;
-                        "0.7.0"
+                        "true"
                     }
                 }
             }),
         )
-        .route("/initialize_speaker", post(|| async { "true" }))
         .route(
             "/v1/chat/completions",
             post({
@@ -1565,8 +1564,8 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     })
     .await?;
     // The engine warm-up is stuck until this test lets it answer: the reply
-    // reaches the provider while the engine is still loading, rather than
-    // behind the probe's own timeout.
+    // reaches the provider while the engine is still loading the style,
+    // rather than behind the warm-up's own timeout.
     tokio::time::timeout(Duration::from_secs(4), warming.notified()).await?;
     let asked = tokio::time::timeout(Duration::from_secs(1), async {
         loop {

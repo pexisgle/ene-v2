@@ -289,6 +289,32 @@ pub(crate) fn select(engine: Engine, target: &Target, names: &[&str]) -> Option<
             }
             _ => None,
         },
+        // VOICEVOX publishes one CPU package per platform, split into numbered
+        // parts when it is too large for one release asset.
+        Engine::Voicevox => {
+            let prefix = match (os, target.backend) {
+                ("windows", Backend::Cpu) if arch == "x64" => {
+                    "voicevox_engine-windows-cpu-".to_owned()
+                }
+                ("linux", Backend::Cpu) => format!("voicevox_engine-linux-cpu-{arch}-"),
+                ("macos", Backend::Cpu | Backend::Metal) => {
+                    format!("voicevox_engine-macos-{arch}-")
+                }
+                _ => return None,
+            };
+            let mut parts: Vec<String> = names
+                .iter()
+                .filter(|name| {
+                    name.strip_prefix(&prefix).is_some_and(|rest| {
+                        rest.starts_with(|c: char| c.is_ascii_digit())
+                            && (rest.ends_with(".vvpp") || rest.ends_with(".vvppp"))
+                    })
+                })
+                .map(|name| (*name).to_owned())
+                .collect();
+            parts.sort();
+            (!parts.is_empty()).then_some(parts)
+        }
     }
 }
 
@@ -592,6 +618,43 @@ mod tests {
         assert_eq!(nightly_tag(b"  "), None);
         assert_eq!(nightly_tag(b"../../etc"), None);
         assert_eq!(nightly_tag(b"b1 b2"), None);
+    }
+
+    #[test]
+    fn voicevox_brings_every_part_of_its_cpu_package_in_order() {
+        const VOICEVOX: &[&str] = &[
+            "voicevox_engine-linux-cpu-x64-0.26.2.002.vvppp",
+            "voicevox_engine-linux-cpu-x64-0.26.2.001.vvppp",
+            "voicevox_engine-linux-cpu-arm64-0.26.2.001.vvppp",
+            "voicevox_engine-linux-nvidia-x64-0.26.2.001.vvppp",
+            "voicevox_engine-macos-arm64-0.26.2.vvpp",
+            "voicevox_engine-windows-cpu-0.26.2.vvpp",
+            "voicevox_engine-windows-directml-0.26.2.vvpp",
+        ];
+        let pick = |os, arch, backend| {
+            names(select(
+                Engine::Voicevox,
+                &target(os, arch, backend, None),
+                VOICEVOX,
+            ))
+        };
+        assert_eq!(
+            pick("linux", "x86_64", Backend::Cpu),
+            [
+                "voicevox_engine-linux-cpu-x64-0.26.2.001.vvppp",
+                "voicevox_engine-linux-cpu-x64-0.26.2.002.vvppp"
+            ]
+        );
+        assert_eq!(
+            pick("windows", "x86_64", Backend::Cpu),
+            ["voicevox_engine-windows-cpu-0.26.2.vvpp"]
+        );
+        assert_eq!(
+            pick("macos", "aarch64", Backend::Metal),
+            ["voicevox_engine-macos-arm64-0.26.2.vvpp"]
+        );
+        // Only the CPU package is used, even where a GPU build is published.
+        assert_eq!(pick("linux", "x86_64", Backend::Cuda), Vec::<String>::new());
     }
 
     #[test]

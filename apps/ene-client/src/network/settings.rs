@@ -55,14 +55,6 @@ pub(super) async fn probe(
     Ok(())
 }
 
-/// Writes a connection, creating it when it still has no revision.
-pub(super) async fn save_connection(
-    clients: &Clients,
-    connection: w::Connection,
-) -> Result<w::Connection> {
-    save(clients, connection, None).await
-}
-
 /// Writes a connection together with its new key, when there is one; an
 /// empty key removes the stored one.
 pub(super) async fn save(
@@ -107,84 +99,4 @@ pub(super) fn require_probe(
         ),
     };
     Err(connectrpc::ConnectError::new(code, message))
-}
-
-pub(super) async fn setup_voice(
-    clients: &Clients,
-    mut companion: w::Companion,
-    style: String,
-    preset: w::ProviderPreset,
-) -> Result<()> {
-    let settings = clients
-        .settings
-        .get(w::Empty::default())
-        .await?
-        .into_owned();
-    let mut saved = settings
-        .connections
-        .into_iter()
-        .find(|entry| {
-            entry.kind == preset.kind
-                && entry.adapter == preset.adapter
-                && entry.plugin_id == preset.plugin_id
-                && entry.provider == preset.provider
-                && entry.endpoint.trim_end_matches('/') == preset.endpoint.trim_end_matches('/')
-        })
-        .unwrap_or_else(|| w::Connection {
-            plugin_id: preset.plugin_id,
-            provider: preset.provider,
-            name: preset.label,
-            kind: preset.kind,
-            endpoint: preset.endpoint,
-            adapter: preset.adapter,
-            options_json: preset.options_json,
-            ..Default::default()
-        });
-    if !saved.enabled {
-        saved.enabled = true;
-        saved = save_connection(clients, saved).await?;
-    }
-    let style = if style.is_empty() {
-        clients
-            .settings
-            .models(w::ModelListRequest {
-                id: saved.id.clone(),
-                role: w::model_selection::Role::Synthesis.into(),
-                ..Default::default()
-            })
-            .await?
-            .into_owned()
-            .ids
-            .into_iter()
-            .next()
-            .context("no voices available")?
-    } else {
-        style
-    };
-    let selection = w::ModelSelection {
-        role: w::model_selection::Role::Synthesis.into(),
-        connection_id: saved.id.clone(),
-        model: "voicevox".into(),
-        ..Default::default()
-    };
-    let checked = clients
-        .settings
-        .probe(w::ProbeRequest {
-            connection_id: saved.id,
-            voice: style.clone(),
-            model: Some(selection.clone()).into(),
-            ..Default::default()
-        })
-        .await?
-        .into_owned();
-    require_probe(&checked)?;
-    if companion.voice != style || !companion.models.contains(&selection) {
-        companion.voice = style;
-        companion
-            .models
-            .retain(|entry| entry.role != selection.role);
-        companion.models.push(selection);
-        clients.state.put_companion(companion).await?;
-    }
-    Ok(())
 }

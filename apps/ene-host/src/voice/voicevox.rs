@@ -1,34 +1,21 @@
-//! Starts the operator's local VOICEVOX engine before the VOICEVOX plugin
-//! speaks to it.
+//! Speaks through a VOICEVOX-compatible engine: the host's own local one, or
+//! any other the operator points a connection at.
 //!
 //! A spoken answer waits for this engine, so everything here keeps that wait
-//! short: the engine is started once and its liveness is trusted for a while,
-//! a style is loaded before the first sentence needs it, and the samples of a
-//! long sentence arrive as the engine produces them.
-use crate::voice::options::Options;
+//! short: a style is loaded before the first sentence needs it, and the
+//! samples of a long sentence arrive as the engine produces them.
 use anyhow::{Context as _, Result, ensure};
-use ene_rpc::Connection;
 use futures_util::{Stream, StreamExt as _};
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Component, Path, PathBuf},
-    process::Stdio,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
-/// How long a confirmed live engine is trusted before it is asked again.
-const VERIFIED_TTL: Duration = Duration::from_secs(15);
-/// How long an already listening engine is given to answer its own version.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long one readiness probe may take.
-const READY_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a started engine may take to become healthy.
-const START_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long loading one style may take.
+const WARM_TIMEOUT: Duration = Duration::from_secs(2);
 /// The audio the engine streams in one piece of a long sentence, in seconds.
 const SEGMENT_LENGTH: &str = "0.3";
 /// The silence the engine leaves before a first chunk, and after one that is
@@ -39,23 +26,8 @@ const POST_PHONEME_LENGTH: f64 = 0.03;
 #[derive(Clone)]
 pub(crate) struct Engine {
     http: reqwest::Client,
-    process: Arc<AsyncMutex<Option<Process>>>,
-    /// When each endpoint last answered its version, so a sentence is not held
-    /// up by a round-trip that told the host nothing new.
-    verified: Arc<Mutex<HashMap<String, Instant>>>,
-    /// The styles this engine has already loaded.
+    /// The styles each engine has already loaded.
     initialized_speakers: Arc<Mutex<HashSet<(String, u64)>>>,
-}
-
-struct Process {
-    endpoint: String,
-    child: Box<dyn process_wrap::tokio::ChildWrapper>,
-}
-
-impl Process {
-    fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
 }
 
 /// Where one chunk of a sentence sits in it, which decides how much silence the
@@ -75,154 +47,12 @@ impl Engine {
     pub(crate) fn new(http: reqwest::Client) -> Self {
         Self {
             http,
-            process: Arc::default(),
-            verified: Arc::default(),
             initialized_speakers: Arc::default(),
         }
     }
 
-    /// Ensures the operator's local engine is ready before handing its URL to a guest.
-    pub(crate) async fn ensure_local(&self, connection: &Connection) -> Result<()> {
-        let url = endpoint(connection)?;
-        if !loopback_http(&url) {
-            return Ok(());
-        }
-        let base = url.as_str().trim_end_matches('/');
-        if self.recently_verified(base) {
-            return Ok(());
-        }
-        // Any HTTP response means a service is listening. Compatibility engines need
-        // only implement the synthesis endpoints.
-        match self.answer(base, PROBE_TIMEOUT).await {
-            Ok(_answer) => {
-                self.verify(base);
-                Ok(())
-            }
-            Err(error) if error.is_connect() => {
-                self.start_local(&url, base, &Options::parse(connection)?)
-                    .await
-            }
-            Err(error) => Err(error.without_url().into()),
-        }
-    }
-
-    /// Starts the engine for `url`, a loopback HTTP endpoint whose text is `base`.
-    async fn start_local(&self, url: &Url, base: &str, options: &Options) -> Result<()> {
-        let mut process = self.process.lock().await;
-        if self.answered(base).await {
-            return Ok(());
-        }
-        let alive = process
-            .as_mut()
-            .is_some_and(|process| process.endpoint == base && process.alive());
-        if alive {
-            return self.await_ready(&mut process, base).await;
-        }
-        let program = engine_path(options.engine_path.clone())?
-            .ok_or_else(|| crate::error::missing("VOICEVOX engine not installed"))?;
-        // A CPU-only build refuses `--use_gpu`, so the build's own path decides
-        // unless the options do.
-        let gpu = options
-            .use_gpu
-            .unwrap_or_else(|| !is_cpu_only_engine_path(&program));
-        let started = self
-            .start_engine(&mut process, base, url, &program, gpu)
-            .await;
-        if started.is_ok() || !gpu || options.use_gpu.is_some() {
-            return started;
-        }
-        // The build has no GPU and exited on the flag; the same program serves
-        // the CPU alone, which is far better than an engine that never starts.
-        tracing::info!("the VOICEVOX engine did not take --use_gpu; starting without it");
-        self.start_engine(&mut process, base, url, &program, false)
-            .await
-    }
-
-    /// Spawns `program` for `url` and waits until it answers.
-    async fn start_engine(
-        &self,
-        process: &mut Option<Process>,
-        base: &str,
-        url: &Url,
-        program: &Path,
-        gpu: bool,
-    ) -> Result<()> {
-        *process = Some(Process {
-            endpoint: base.to_owned(),
-            child: spawn_engine(program, url, gpu)?,
-        });
-        self.await_ready(process, base).await
-    }
-
-    /// Waits until the started engine answers its version endpoint.
-    async fn await_ready(&self, process: &mut Option<Process>, base: &str) -> Result<()> {
-        tokio::time::timeout(START_TIMEOUT, async {
-            loop {
-                if self.answered(base).await {
-                    return Ok(());
-                }
-                ensure!(
-                    process.as_mut().is_some_and(Process::alive),
-                    "VOICEVOX engine exited"
-                );
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        })
-        .await?
-    }
-
-    /// Whether the engine at `base` answered its version endpoint, which it
-    /// does once it can synthesize.
-    async fn answered(&self, base: &str) -> bool {
-        if self
-            .answer(base, READY_TIMEOUT)
-            .await
-            .is_ok_and(|answer| answer.status().is_success())
-        {
-            self.verify(base);
-            return true;
-        }
-        false
-    }
-
-    /// Asks the engine at `base` for its version.
-    async fn answer(&self, base: &str, timeout: Duration) -> reqwest::Result<reqwest::Response> {
-        self.http
-            .get(format!("{base}/version"))
-            .timeout(timeout)
-            .send()
-            .await
-    }
-
-    fn recently_verified(&self, base: &str) -> bool {
-        self.verified
-            .lock()
-            .get(base)
-            .is_some_and(|verified| verified.elapsed() < VERIFIED_TTL)
-    }
-
-    fn verify(&self, base: &str) {
-        self.verified.lock().insert(base.to_owned(), Instant::now());
-    }
-
-    /// Forgets that `base` answered, so the next use asks it again.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "a failed synthesis asks the engine again")
-    )]
-    pub(crate) fn invalidate(&self, base: &str) {
-        self.verified.lock().remove(base);
-    }
-
     /// Loads a style in the engine before the first sentence needs it, so the
     /// engine's own initialisation does not delay the voice.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the voice turn warms its speaker before it speaks"
-        )
-    )]
     pub(crate) async fn warm_speaker(
         &self,
         model: &crate::model::Model,
@@ -237,12 +67,7 @@ impl Engine {
             "{}/initialize_speaker?speaker={speaker}&skip_reinit=true",
             model.endpoint
         );
-        let answer = self
-            .http
-            .post(url)
-            .timeout(READY_TIMEOUT.max(PROBE_TIMEOUT))
-            .send()
-            .await;
+        let answer = self.http.post(url).timeout(WARM_TIMEOUT).send().await;
         ensure!(
             answer.is_ok_and(|answer| answer.status().is_success()),
             "the speech engine could not load that style"
@@ -250,176 +75,6 @@ impl Engine {
         self.initialized_speakers.lock().insert(key);
         Ok(())
     }
-}
-
-fn loopback_http(url: &Url) -> bool {
-    url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-}
-
-fn endpoint(connection: &Connection) -> Result<Url> {
-    let mut url = crate::model::check_endpoint(&connection.endpoint)?;
-    if url.port().is_none()
-        && loopback_http(&url)
-        && !connection
-            .endpoint
-            .split("://")
-            .nth(1)
-            .and_then(|rest| rest.split('/').next())
-            .is_some_and(|authority| authority.ends_with(":80"))
-    {
-        url.set_port(Some(50021))
-            .map_err(|()| crate::error::invalid("invalid VOICEVOX port"))?;
-    }
-    Ok(url)
-}
-
-/// An operator-supplied engine is only honoured as an absolute file path
-/// without indirection, so a relative, directory or parent segment cannot
-/// redirect the spawn to something else.
-fn valid_engine_path(path: &Path) -> bool {
-    path.is_absolute()
-        && path.components().all(|component| {
-            matches!(
-                component,
-                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
-            )
-        })
-        && path.is_file()
-}
-
-/// Whether a build's path names one that computes on the CPU alone, as WinGet's
-/// packages and some archives do.
-fn is_cpu_only_engine_path(program: &Path) -> bool {
-    let path = program.to_string_lossy().to_ascii_lowercase();
-    [".cpu", "-cpu", "_cpu"]
-        .into_iter()
-        .any(|marker| path.contains(marker))
-}
-
-/// Orders WinGet's VOICEVOX packages so a build that can use a GPU is tried
-/// before one that only computes on the CPU, and the newer of each kind first.
-#[cfg(any(windows, test))]
-fn sort_winget_packages(installed: &mut [(bool, PathBuf)]) {
-    installed
-        .sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
-}
-
-/// Resolves the engine program to spawn.
-///
-/// A path the operator supplied, through the connection options or an
-/// environment variable, must name an existing absolute file: a stale entry is
-/// reported instead of silently spawning an engine the operator did not pick.
-fn engine_path(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
-    let configured = explicit.into_iter().chain(
-        ["ENE_VOICEVOX_ENGINE", "VOICEVOX_ENGINE_PATH"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from),
-    );
-    let mut paths = Vec::new();
-    for path in configured {
-        ensure!(
-            valid_engine_path(&path),
-            "a configured VOICEVOX engine is not an absolute file"
-        );
-        paths.push(path);
-    }
-    #[cfg(windows)]
-    for dir in ["LOCALAPPDATA", "ProgramFiles"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-    {
-        let dir = PathBuf::from(dir);
-        paths.push(dir.join("Programs/VOICEVOX/vv-engine/run.exe"));
-        paths.push(dir.join("VOICEVOX/vv-engine/run.exe"));
-    }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let root = PathBuf::from(local).join("Microsoft/WinGet/Packages");
-        if let Ok(entries) = std::fs::read_dir(root) {
-            let mut installed: Vec<_> = entries
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("HiroshibaKazuyuki.VOICEVOX")
-                })
-                .map(|entry| {
-                    (
-                        entry.file_name().to_string_lossy().contains(".CPU"),
-                        entry.path().join("VOICEVOX/vv-engine/run.exe"),
-                    )
-                })
-                .collect();
-            sort_winget_packages(&mut installed);
-            paths.extend(installed.into_iter().map(|(_, path)| path));
-        }
-    }
-    #[cfg(not(windows))]
-    paths.extend(
-        [
-            "/opt/voicevox/vv-engine/run",
-            "/usr/local/bin/voicevox_engine",
-            "/Applications/VOICEVOX.app/Contents/Resources/vv-engine/run",
-        ]
-        .map(PathBuf::from),
-    );
-    #[cfg(not(windows))]
-    if let Some(dirs) = directories::BaseDirs::new() {
-        paths.push(
-            dirs.home_dir()
-                .join("Applications/VOICEVOX.app/Contents/Resources/vv-engine/run"),
-        );
-        paths.push(dirs.home_dir().join("voicevox/vv-engine/run"));
-        paths.push(dirs.data_local_dir().join("VOICEVOX/vv-engine/run"));
-        paths.push(dirs.data_local_dir().join("voicevox/vv-engine/run"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&path).map(|dir| {
-            dir.join(if cfg!(windows) {
-                "voicevox_engine.exe"
-            } else {
-                "voicevox_engine"
-            })
-        }));
-    }
-    Ok(paths.into_iter().find(|path| path.is_file()))
-}
-
-/// Spawns `program` on `url`'s loopback port, in its own folder, with `gpu`
-/// deciding whether the engine may lift its work onto the GPU.
-fn spawn_engine(
-    program: &Path,
-    url: &Url,
-    gpu: bool,
-) -> Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
-    use process_wrap::tokio::CommandWrap;
-    let port = url
-        .port_or_known_default()
-        .context("missing HTTP port")?
-        .to_string();
-    let host = url
-        .host_str()
-        .unwrap_or("127.0.0.1")
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let mut args = vec!["--host".to_owned(), host, "--port".to_owned(), port];
-    if gpu {
-        args.push("--use_gpu".into());
-    }
-    let mut command = CommandWrap::with_new(program, |command| {
-        command
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(parent) = program.parent().filter(|path| !path.as_os_str().is_empty()) {
-            command.current_dir(parent);
-        }
-    });
-    ene_workspace::process::contain(&mut command);
-    Ok(command.spawn()?)
 }
 
 /// Sends one request through the connection's client and reads the whole body.
@@ -469,14 +124,12 @@ pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<String>> {
 
 /// The style number `voice`, or else the model, names.
 fn speaker_of(model: &crate::model::Model, voice: &str) -> Result<u64> {
-    let chosen = if voice.trim().is_empty() {
-        &model.selection.model
-    } else {
-        voice
-    };
-    match chosen.split(':').next().unwrap_or("").trim() {
-        "" => Ok(3),
-        id => id.parse().context("invalid VOICEVOX style"),
+    let id = |text: &str| text.split(':').next().unwrap_or("").trim().to_owned();
+    match id(voice).as_str() {
+        // The host's own engine is chosen by name, so a model that names no
+        // style speaks in the first one.
+        "" => Ok(id(&model.selection.model).parse().unwrap_or(3)),
+        style => style.parse().context("invalid VOICEVOX style"),
     }
 }
 
@@ -735,7 +388,7 @@ fn form_urlencoded_query(speaker: u64, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, body::Body, extract::State, response::IntoResponse, routing::get};
+    use axum::{Json, Router, body::Body, extract::State, response::IntoResponse};
     use bytes::Bytes;
     use http::StatusCode;
     use serde_json::{Value, json};
@@ -743,7 +396,6 @@ mod tests {
     /// What a fixture engine was asked to do.
     #[derive(Default)]
     struct Calls {
-        version: usize,
         streaming: usize,
         synthesis: usize,
         initialized: Vec<String>,
@@ -756,12 +408,6 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
     }
 
-    impl Fixture {
-        fn base(&self) -> &str {
-            self.endpoint.trim_end_matches('/')
-        }
-    }
-
     /// The PCM a fixture speaks, and the WAV it answers with.
     fn pcm() -> Vec<u8> {
         (0..64u8).collect()
@@ -769,11 +415,6 @@ mod tests {
 
     fn wav() -> Vec<u8> {
         super::super::wav::encode_wav(24_000, &pcm()).expect("wav")
-    }
-
-    async fn version(State(calls): State<Arc<Mutex<Calls>>>) -> &'static str {
-        calls.lock().version += 1;
-        "0.7.0"
     }
 
     async fn audio_query() -> Json<Value> {
@@ -857,7 +498,6 @@ mod tests {
     async fn fixture_with(streaming_supported: bool, slow_query: bool) -> Result<Fixture> {
         let calls = Arc::new(Mutex::new(Calls::default()));
         let mut router = Router::new()
-            .route("/version", get(version))
             .route("/synthesis", axum::routing::post(synthesis))
             .route(
                 "/initialize_speaker",
@@ -886,8 +526,8 @@ mod tests {
         })
     }
 
-    fn connection(endpoint: &str) -> Connection {
-        Connection {
+    fn connection(endpoint: &str) -> ene_rpc::Connection {
+        ene_rpc::Connection {
             id: "voicevox".into(),
             name: "fixture".into(),
             endpoint: endpoint.into(),
@@ -913,67 +553,6 @@ mod tests {
 
     fn engine() -> Result<Engine> {
         Ok(Engine::new(crate::net::client_builder().build()?))
-    }
-
-    #[test]
-    fn a_build_that_can_use_a_gpu_is_tried_before_one_that_cannot() {
-        let mut installed = vec![
-            (
-                true,
-                PathBuf::from("C:/winget/HiroshibaKazuyuki.VOICEVOX.CPU_1.0/vv-engine/run.exe"),
-            ),
-            (
-                false,
-                PathBuf::from("C:/winget/HiroshibaKazuyuki.VOICEVOX_1.0/vv-engine/run.exe"),
-            ),
-            (
-                true,
-                PathBuf::from("C:/winget/HiroshibaKazuyuki.VOICEVOX.CPU_1.1/vv-engine/run.exe"),
-            ),
-            (
-                false,
-                PathBuf::from("C:/winget/HiroshibaKazuyuki.VOICEVOX_0.9/vv-engine/run.exe"),
-            ),
-        ];
-        sort_winget_packages(&mut installed);
-        let kinds: Vec<bool> = installed.iter().map(|(cpu, _)| *cpu).collect();
-        assert_eq!(kinds, [false, false, true, true]);
-        // The newer package of each kind comes first.
-        assert!(installed[0].1 > installed[1].1);
-        assert!(installed[2].1 > installed[3].1);
-    }
-
-    #[test]
-    fn a_cpu_only_build_is_recognized_by_its_path() {
-        for path in [
-            "C:/winget/HiroshibaKazuyuki.VOICEVOX.CPU_1.0/vv-engine/run.exe",
-            "C:/voicevox-engine-cpu/run.exe",
-            "C:/voicevox_cpu/run.exe",
-        ] {
-            assert!(is_cpu_only_engine_path(Path::new(path)), "{path}");
-        }
-        for path in [
-            "C:/winget/HiroshibaKazuyuki.VOICEVOX_1.0/vv-engine/run.exe",
-            "C:/Programs/VOICEVOX/vv-engine/run.exe",
-            "C:/gpu/run.exe",
-        ] {
-            assert!(!is_cpu_only_engine_path(Path::new(path)), "{path}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_live_engine_answers_one_version_probe_per_ttl() -> Result<()> {
-        let fixture = fixture(false).await?;
-        let engine = engine()?;
-        let connection = connection(&fixture.endpoint);
-        engine.ensure_local(&connection).await?;
-        engine.ensure_local(&connection).await?;
-        assert_eq!(fixture.calls.lock().version, 1, "the ttl still holds");
-        engine.invalidate(fixture.base());
-        engine.ensure_local(&connection).await?;
-        assert_eq!(fixture.calls.lock().version, 2, "the entry was forgotten");
-        fixture.task.abort();
-        Ok(())
     }
 
     #[tokio::test]
@@ -1181,35 +760,6 @@ mod tests {
             ]
         );
         fixture.task.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_local_engine_uses_the_effective_http_port() -> Result<()> {
-        for (address, port) in [
-            ("http://localhost", 50021),
-            ("http://localhost:80", 80),
-            ("http://localhost:10000", 10000),
-        ] {
-            let url = endpoint(&Connection {
-                endpoint: address.into(),
-                ..Default::default()
-            })?;
-            assert_eq!(url.port_or_known_default(), Some(port));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn only_an_absolute_file_names_the_engine() -> Result<()> {
-        assert!(valid_engine_path(&std::env::current_exe()?));
-        assert!(!valid_engine_path(Path::new("run.exe")));
-        assert!(!valid_engine_path(
-            &std::env::current_exe()?.with_file_name("missing-run")
-        ));
-        assert!(!valid_engine_path(
-            &std::env::current_exe()?.join("../missing-run")
-        ));
         Ok(())
     }
 }

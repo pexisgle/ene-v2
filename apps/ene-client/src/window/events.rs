@@ -38,6 +38,7 @@ pub(super) fn apply_update(
         Update::Transcription { text, is_final } => {
             this.voice.interim_text = if is_final { String::new() } else { text };
         }
+        Update::Voices(voices) => this.settings.voices = voices,
         Update::Models {
             connection,
             role,

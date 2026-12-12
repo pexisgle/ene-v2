@@ -354,10 +354,7 @@ impl Models {
         let base = endpoint.as_str().trim_end_matches('/').to_owned();
         let adapter = match connection.adapter.as_str() {
             "plugin" => Adapter::Plugin(Box::new(PluginProvider::bind(self, &connection).await?)),
-            "voicevox" => {
-                self.voicevox.ensure_local(&connection).await?;
-                Adapter::Voicevox
-            }
+            "voicevox" => Adapter::Voicevox,
             "sakura" if synthesis => Adapter::Voicevox,
             "openai-compatible" | "sakura" => Adapter::Compatible(Box::new(
                 compatible_config(&base, connection.adapter == "sakura").connect(http.clone()),
@@ -414,10 +411,10 @@ impl Models {
             .local
             .ensure(&selection.model, &CancellationToken::new())
             .await?;
-        let base = if spec.engine == crate::local::catalog::Engine::Whisper {
-            running.url
-        } else {
-            format!("{}/v1", running.url)
+        use crate::local::catalog::Engine;
+        let base = match spec.engine {
+            Engine::Whisper | Engine::Voicevox => running.url,
+            Engine::Llama | Engine::Speech => format!("{}/v1", running.url),
         };
         let endpoint = url::Url::parse(&base)?;
         let http = DynHttpClient::new(transport::ConnectionHttp::new(
@@ -438,10 +435,14 @@ impl Models {
             params,
             selection,
             connection,
-            adapter: Adapter::Local(
-                spec.engine,
-                Box::new(compatible_config(&base, false).connect(http.clone())),
-            ),
+            adapter: if spec.engine == Engine::Voicevox {
+                Adapter::Voicevox
+            } else {
+                Adapter::Local(
+                    spec.engine,
+                    Box::new(compatible_config(&base, false).connect(http.clone())),
+                )
+            },
             metadata,
             input_limit: None,
             http,
@@ -454,16 +455,22 @@ impl Models {
     pub(crate) async fn list(
         &self,
         role: Option<ModelRole>,
+        model: &str,
         connection: Connection,
     ) -> Result<Vec<String>> {
         let role = role.filter(|role| *role != ModelRole::Unspecified);
+        let selection = ModelSelection {
+            role: role.unwrap_or(ModelRole::Unspecified).into(),
+            connection_id: connection.id.clone(),
+            model: model.to_owned(),
+            ..Default::default()
+        };
+        if !model.is_empty() {
+            return self.model(selection, connection).await?.voices().await;
+        }
         if connection.adapter == crate::local::ADAPTER {
             return Ok(self.local.models_for(role));
         }
-        let selection = ModelSelection {
-            role: role.unwrap_or(ModelRole::Unspecified).into(),
-            ..Default::default()
-        };
         let model = self.model(selection, connection).await?;
         self.verify_openrouter_key(&model).await?;
         model.models().await
@@ -608,10 +615,20 @@ impl Model {
         Ok(output)
     }
 
+    /// The voices this model speaks in; none when it names no list, so any
+    /// voice may be typed.
+    pub(crate) async fn voices(&self) -> Result<Vec<String>> {
+        match self.adapter {
+            Adapter::Voicevox => crate::voice::voicevox::voices(self).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
         match &self.adapter {
             Adapter::Plugin(plugin) => return plugin.models().await,
-            Adapter::Voicevox => return crate::voice::voicevox::voices(self).await,
+            // An engine is its one model; its speakers are voices.
+            Adapter::Voicevox => return Ok(vec!["voicevox".into()]),
             _ => {}
         }
         let list = if let Adapter::Native(native) = &self.adapter {

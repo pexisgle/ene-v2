@@ -65,10 +65,7 @@ pub(super) fn open(
     let model = assigned
         .as_ref()
         .map_or_else(String::new, |selection| selection.model.clone());
-    let mut params = assigned
-        .as_ref()
-        .map(w::ModelParams::of)
-        .unwrap_or_default();
+    let mut params = assigned.as_ref().map_or_default(w::ModelParams::of);
     let dimensions = if assigned.is_some() {
         params.dimensions()
     } else {

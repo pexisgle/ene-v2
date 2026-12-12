@@ -284,6 +284,8 @@ message ConnectionChange {
 message ModelListRequest {
   string id = 1;
   ModelSelection.Role role = 2;
+  // Names one model to list the voices it speaks in instead.
+  string model = 3;
 }
 // The reasoning effort levels one listed model offers.
 message ModelReasoning {

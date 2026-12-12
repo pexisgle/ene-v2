@@ -135,11 +135,6 @@ pub(crate) enum Action {
     ClientPlugin(crate::plugins::Change),
     Workspace(PathBuf),
     SetupModel(w::Companion, w::ModelSelection),
-    SetupVoice {
-        companion: Box<w::Companion>,
-        style: String,
-        preset: w::ProviderPreset,
-    },
     /// Saves a connection with its new key, if any; an empty key removes it.
     PutConnection(w::Connection, Option<String>),
     DeleteConnection(w::Id),
@@ -149,6 +144,8 @@ pub(crate) enum Action {
         secret: Option<String>,
     },
     Models(String, w::model_selection::Role),
+    /// Lists the voices one model speaks in.
+    Voices(w::ModelSelection),
     McpTools(String),
     Probe(w::ProbeRequest),
     Policy(w::Policy),
@@ -203,8 +200,10 @@ pub(crate) enum Update {
         text: String,
         is_final: bool,
     },
-    /// Model or speaker ids, attributed to the connection that served them,
-    /// with the effort levels each model offers.
+    /// The voices a model speaks in.
+    Voices(Vec<String>),
+    /// Model ids, attributed to the connection that served them, with the
+    /// effort levels each model offers.
     Models {
         connection: String,
         role: w::model_selection::Role,

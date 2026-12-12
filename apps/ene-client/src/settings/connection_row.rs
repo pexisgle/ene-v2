@@ -13,8 +13,6 @@ pub(super) fn row(
     let id = connection.id.clone();
     let editing = settings.editing(Form::Provider, &id);
     let keying = settings.editing(Form::Credential, &id);
-    // A speech connection's model list is a speaker list.
-    let voice = connection.adapter == "voicevox";
     let description = row_description(connection);
     let open = settings.expanded_connection.as_deref() == Some(id.as_str());
     let target = id.clone();
@@ -95,23 +93,10 @@ pub(super) fn row(
                 widgets::inset_section(theme)
                     .child(row_actions(connection, editing, cx))
                     .when_some(
-                        settings.models.get(&(
-                            id.clone(),
-                            if voice {
-                                Role::Synthesis
-                            } else {
-                                Role::Unspecified
-                            } as i32,
-                        )),
+                        settings.models.get(&(id.clone(), Role::Unspecified as i32)),
                         |body, listed| {
                             let count = listed.ids.len();
-                            let message = if voice {
-                                if count == 0 {
-                                    "話者が見つかりませんでした。".to_owned()
-                                } else {
-                                    format!("{count} 件の話者を取得しました。")
-                                }
-                            } else if count == 0 {
+                            let message = if count == 0 {
                                 "候補がありません。モデル ID は「モデル割り当て」で入力できます。"
                                     .to_owned()
                             } else {
@@ -145,11 +130,10 @@ fn row_description(connection: &w::Connection) -> String {
 
 fn row_actions(connection: &w::Connection, editing: bool, cx: &Context<Window>) -> AnyElement {
     let id = connection.id.clone();
-    let voice = connection.adapter == "voicevox";
     let offers_models = connection.kind == w::ProviderKind::Model;
     let mut commands = vec![edit_cell(connection, editing, cx)];
     if offers_models {
-        commands.push(models_cell(&id, voice, cx));
+        commands.push(models_cell(&id, cx));
     }
     commands.push(delete_cell(connection, cx));
     div()
@@ -200,28 +184,14 @@ fn probe_cell(id: &str, cx: &Context<Window>) -> AnyElement {
     )
 }
 
-fn models_cell(id: &str, voice: bool, cx: &Context<Window>) -> action_menu::Command {
+fn models_cell(id: &str, cx: &Context<Window>) -> action_menu::Command {
     let target = id.to_owned();
     action_menu::Command::new(
-        if voice {
-            "話者一覧を取得"
-        } else {
-            "モデル一覧を取得"
-        },
+        "モデル一覧を取得",
         Icon::RefreshCw,
         cx,
         move |window, _, cx| {
-            window.apply_settings(
-                Action::Models(
-                    target.clone(),
-                    if voice {
-                        Role::Synthesis
-                    } else {
-                        Role::Unspecified
-                    },
-                ),
-                cx,
-            );
+            window.apply_settings(Action::Models(target.clone(), Role::Unspecified), cx);
         },
     )
 }
