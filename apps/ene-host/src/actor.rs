@@ -358,6 +358,10 @@ impl Actor {
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
         crate::configuration::providers::split_openai_compatible(&self.db).await?;
+        let bundled: Vec<std::path::PathBuf> = seeds
+            .iter()
+            .map(|seed| seed.character.avatar.clone().into())
+            .collect();
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         if companions.is_empty()
@@ -367,6 +371,10 @@ impl Actor {
         {
             self.seed(seeds).await?;
         }
+        drop(db);
+        std::fs::create_dir_all(self.state.join("avatars"))?;
+        crate::character::settle_avatars(self, &bundled).await?;
+        let mut db = self.db.acquire().await?;
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;
         let local =
             store::get::<w::Connection>(&mut db, "connection", crate::local::CONNECTION_ID).await?;

@@ -314,7 +314,7 @@ impl Network {
         connection: &watch::Sender<Option<Clients>>,
         state: &mut ConnectionState,
     ) -> Option<bool> {
-        let (clients, local) = match Clients::connect(
+        let (clients, _) = match Clients::connect(
             &self.discovery,
             &self.remote_config,
             self.connection_override,
@@ -328,7 +328,7 @@ impl Network {
             }
         };
         connection.send_replace(Some(clients.clone()));
-        let result = Box::pin(self.connected(clients, local, state)).await;
+        let result = Box::pin(self.connected(clients, state)).await;
         connection.send_replace(None);
         state.activation.send_replace(Vec::new());
         state.avatars.iter().for_each(AvatarModels::disconnect);

@@ -189,14 +189,7 @@ impl Actor {
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id).await?;
         if kind == "companion" {
-            sqlx::query("DELETE FROM schedules WHERE companion_id=?")
-                .bind(&request.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM records WHERE kind='activation' AND id=?")
-                .bind(&request.id)
-                .execute(&mut *tx)
-                .await?;
+            storage::forget_companion(&mut tx, &request.id).await?;
         }
         let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
         let response = w::Empty::default();
@@ -212,8 +205,12 @@ impl Actor {
                 crate::voice::stop_speech(self, &request.id);
                 crate::character::reactions::cancel_character_event(self, &request.id);
                 self.activations.remove(request.id.as_str());
-                let mut db = self.db.acquire().await?;
-                store::delete(&mut db, "watch", &request.id).await?;
+                // A reflection still on its way finds its companion gone.
+                self.conversations.reflecting.remove(&request.id);
+                self.conversations.unanswered.remove(&request.id);
+                self.talked.remove(&request.id);
+                self.work
+                    .retain(|_, work| work.session.companion_id != request.id);
                 self.announce_snapshot().await?;
             }
             _ => {}

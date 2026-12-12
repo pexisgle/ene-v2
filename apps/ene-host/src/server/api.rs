@@ -133,6 +133,25 @@ impl w::HostService for Api {
             .map_err(rpc)?;
         Response::ok(guarded(&self.0, async move { Ok(export.finish().await) }).await?)
     }
+    async fn get_avatar(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::Id>,
+    ) -> ServiceResult<w::Avatar> {
+        let id = request.to_owned_message().id;
+        let path = self
+            .0
+            .call(move |actor| {
+                Box::pin(async move { crate::character::avatar_file(actor, &id).await })
+            })
+            .await
+            .map_err(rpc)?;
+        let data = guarded(&self.0, crate::character::read_avatar_file(path)).await?;
+        Response::ok(w::Avatar {
+            data,
+            ..Default::default()
+        })
+    }
     async fn import_character(
         &self,
         _: RequestContext,
@@ -738,17 +757,35 @@ mod tests {
     async fn a_character_import_accepts_an_avatar_above_the_default_body_size() -> Result<()> {
         let (endpoint, shutdown) = test_server().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
-        let client = w::HostServiceClient::new(http, config);
+        let client =
+            w::HostServiceClient::new(http, config.with_default_max_message_size(48 * 1024 * 1024));
+        let model = large_vrm(8 * 1024 * 1024);
         let character = client
             .import_character(w::CharacterPackage {
                 version: 1,
                 name: "fixture".into(),
-                avatar: large_vrm(8 * 1024 * 1024),
+                avatar: model.clone(),
                 ..Default::default()
             })
             .await?
             .into_owned();
-        assert!(character.avatar.ends_with(".vrm"));
+        assert_eq!(character.avatar.len(), 64);
+        let avatar = client
+            .get_avatar(w::Id {
+                id: character.avatar.clone(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        assert_eq!(avatar.data, model);
+        let unused = client
+            .get_avatar(w::Id {
+                id: "0".repeat(64),
+                ..Default::default()
+            })
+            .await
+            .expect_err("an unused ID reads nothing");
+        assert_eq!(unused.code, connectrpc::ErrorCode::NotFound);
         shutdown.await?;
         Ok(())
     }

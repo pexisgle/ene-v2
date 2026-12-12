@@ -106,7 +106,7 @@ async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
         Action::Answer(query) => clients.chat.answer(query).await.map(drop)?,
         Action::Grant(query) => clients.device.set_capability(query).await.map(drop)?,
         Action::DeleteCharacter(query) => clients.state.delete_character(query).await.map(drop)?,
-        Action::PutCompanion(query) => clients.state.put_companion(query).await.map(drop)?,
+        Action::PutCompanion(query) => put_companion(clients, query).await?,
         Action::DeleteCompanion(query) => clients.state.delete_companion(query).await.map(drop)?,
         _ => {}
     }
@@ -336,6 +336,36 @@ async fn setup_model(
 }
 
 /// Reads one character package from disk and imports it.
+/// Saves a companion. A VRM file picked in the editor is first imported as an
+/// avatar-only material, and the companion takes that avatar's ID.
+async fn put_companion(clients: &Clients, mut companion: w::Companion) -> Result<()> {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let avatar = companion.avatar.trim();
+    let is_id = avatar.len() == 64 && avatar.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !avatar.is_empty() && !is_id {
+        let path = PathBuf::from(avatar);
+        let name = path.file_stem().map_or_else(
+            || "VRM".to_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let bytes = tokio::fs::read(&path).await?;
+        ensure!(bytes.len() <= LIMIT, "avatar file too large");
+        let material = clients
+            .state
+            .import_character(w::CharacterPackage {
+                version: 1,
+                name,
+                avatar: bytes,
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        companion.avatar = material.avatar;
+    }
+    clients.state.put_companion(companion).await?;
+    Ok(())
+}
+
 async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 48 * 1024 * 1024;

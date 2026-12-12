@@ -92,13 +92,18 @@ fn specs(companion: &w::Companion) -> Vec<FieldSpec> {
     ]
 }
 
-const BUNDLED_AVATAR: &str = "assets/characters/ene/ENE.vrm";
-
+/// A new companion starts with the avatar of the first material that has one.
 pub(super) fn open_new(window: &mut Window, gpui: &mut GpuiWindow, cx: &mut Context<Window>) {
+    let avatar = window
+        .characters()
+        .iter()
+        .map(|material| material.avatar.clone())
+        .find(|avatar| !avatar.is_empty())
+        .unwrap_or_default();
     open(
         window,
         w::Companion {
-            avatar: BUNDLED_AVATAR.into(),
+            avatar,
             ..Default::default()
         },
         gpui,
@@ -239,45 +244,25 @@ fn avatar_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
                         .text_color(theme.ink_muted)
                         .child(*label),
                 )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(6.))
-                        .child(widgets::action_button(
-                            "pick-vrm",
-                            "ファイルを選ぶ",
-                            ButtonStyle::new(Tone::Soft),
-                            cx,
-                            move |window, gpui, cx| {
-                                window.pick_path_for_field(
-                                    index,
-                                    gpui::PathPromptOptions {
-                                        files: true,
-                                        directories: false,
-                                        multiple: false,
-                                        prompt: Some("VRM ファイルを選ぶ".into()),
-                                    },
-                                    gpui,
-                                    cx,
-                                );
+                .child(div().h_flex().gap(px(6.)).child(widgets::action_button(
+                    "pick-vrm",
+                    "ファイルを選ぶ",
+                    ButtonStyle::new(Tone::Soft),
+                    cx,
+                    move |window, gpui, cx| {
+                        window.pick_path_for_field(
+                            index,
+                            gpui::PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some("VRM ファイルを選ぶ".into()),
                             },
-                        ))
-                        .child(widgets::action_button(
-                            "reset-vrm",
-                            "標準に戻す",
-                            ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
+                            gpui,
                             cx,
-                            move |window, gpui, cx| {
-                                window.editor().set_field_value(
-                                    index,
-                                    BUNDLED_AVATAR.into(),
-                                    gpui,
-                                    cx,
-                                );
-                                cx.notify();
-                            },
-                        )),
-                ),
+                        );
+                    },
+                ))),
         )
         .child(input.render())
         .into_any_element()

@@ -1606,3 +1606,53 @@ mod real_speech_bench;
 mod regression_tests;
 mod screen_tests;
 mod voice_tests;
+
+#[tokio::test]
+async fn deleting_a_companion_removes_only_what_it_owned() -> Result<()> {
+    let (_root, host, running) = boot().await?;
+    let counts = host
+        .call(|actor| {
+            Box::pin(async move {
+                actor
+                    .put_companion(w::Companion {
+                        id: "mika".into(),
+                        name: "Mika".into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                for companion in ["ene", "mika"] {
+                    for statement in [
+                        "INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES(?1,0,'m','t','user','hello',0,?1 || '-m')",
+                        "INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used) VALUES(?1 || '-own',?1,0,1,'own',5,'{}',0,0),(?1 || '-shared',?1,1,1,'shared',5,'{}',0,0)",
+                        "INSERT INTO skills VALUES(?1,'skill','overview','steps')",
+                        "INSERT INTO records VALUES('mind',?1,1,'{}')",
+                        "INSERT INTO records VALUES('work',?1 || '-work',1,json_object('companionId',?1))",
+                    ] {
+                        sqlx::query(statement).bind(companion).execute(&actor.db).await?;
+                    }
+                }
+                actor.conversations.reflecting.insert("mika".into(), 1);
+                actor
+                    .delete_record("companion", w::Id { id: "mika".into(), ..Default::default() })
+                    .await?;
+                assert!(!actor.conversations.reflecting.contains_key("mika"));
+                let mut counts = Vec::new();
+                for statement in [
+                    "SELECT count(*) FROM conversation_messages",
+                    "SELECT count(*) FROM memories WHERE shared=0",
+                    "SELECT count(*) FROM memories WHERE shared=1",
+                    "SELECT count(*) FROM skills",
+                    "SELECT count(*) FROM records WHERE kind IN ('mind','work')",
+                ] {
+                    let (count,): (i64,) = sqlx::query_as(statement).fetch_one(&actor.db).await?;
+                    counts.push(count);
+                }
+                Ok(counts)
+            })
+        })
+        .await?;
+    // Ene keeps all of its rows; Mika's own rows go and its shared fact stays.
+    assert_eq!(counts, [1, 1, 2, 1, 2]);
+    stop(&host, running).await?;
+    Ok(())
+}
