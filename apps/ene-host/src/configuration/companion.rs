@@ -1,10 +1,9 @@
-use crate::error::invalid;
 use anyhow::Result;
 use ene_rpc as w;
 
 pub(super) fn validate(value: &w::Companion) -> Result<()> {
     if value.name.trim().is_empty() {
-        return Err(invalid("companion name required"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::NameRequired));
     }
     super::validate_profile(&value.profile)?;
     if !(value.avatar.is_empty() || crate::character::is_avatar_id(&value.avatar))
@@ -14,7 +13,7 @@ pub(super) fn validate(value: &w::Companion) -> Result<()> {
             .size_percent
             .is_some_and(|value| !(50.0..=200.0).contains(&value))
     {
-        return Err(invalid("invalid companion settings"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::InvalidCompanion));
     }
     Ok(())
 }

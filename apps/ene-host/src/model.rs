@@ -208,7 +208,7 @@ impl CompatibleApi {
             return Ok(Self::Chat);
         }
         let options: serde_json::Value = serde_json::from_str(options)
-            .map_err(|_| invalid("provider options must be a JSON object"))?;
+            .map_err(|_| crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject))?;
         match options.get("api") {
             None => Ok(Self::Chat),
             Some(serde_json::Value::String(api)) if api == "chat" => Ok(Self::Chat),
