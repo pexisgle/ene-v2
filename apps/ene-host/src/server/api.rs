@@ -806,7 +806,7 @@ mod tests {
             })
             .await?
             .into_owned();
-        assert!(exported.avatar.is_empty());
+        assert_eq!(exported.avatar.len(), 0, "the avatar is left out");
         assert_eq!(exported.warnings.len(), 1);
         shutdown.await?;
         Ok(())
