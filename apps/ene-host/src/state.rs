@@ -42,6 +42,10 @@ pub(crate) struct Conversations {
     /// The message count a running reflection already covers, so one
     /// companion never starts two reflections over the same transcript.
     pub reflecting: HashMap<String, u64>,
+    /// The spoken input each companion's running turn answers, `(turn, text)`,
+    /// while that turn has shown, said and done nothing: a speaker who goes on
+    /// talking is then still saying the same thing.
+    pub unanswered: HashMap<String, (String, String)>,
 }
 
 impl Conversations {
@@ -129,4 +133,7 @@ impl Approvals {
 pub(crate) struct Speech {
     pub speaking: HashMap<String, CancellationToken>,
     pub floor: Option<(String, String)>,
+    /// How many input streams are open on each device: a voice that has not
+    /// started there waits until the speaker is done.
+    pub listening: HashMap<String, usize>,
 }
