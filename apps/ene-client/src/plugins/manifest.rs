@@ -21,6 +21,24 @@ pub(crate) struct Manifest {
     /// Motion name to a `.vrma` file in the plugin folder.
     #[serde(default)]
     pub motions: BTreeMap<String, String>,
+    /// MCP servers whose listed tools become this plugin's capabilities.
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServer>,
+}
+
+/// An MCP server a plugin starts over standard input and output.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct McpServer {
+    /// The program and its arguments; `./` names a file in the plugin folder.
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Where it runs (`windows`, `macos`, `linux`, `linux-x11`,
+    /// `linux-wayland`); empty means everywhere.
+    #[serde(default)]
+    pub when: Vec<String>,
+    /// The tools offered to companions. Any other tool is never called.
+    pub tools: Vec<String>,
 }
 
 fn default_main() -> String {
@@ -43,6 +61,15 @@ impl Manifest {
         inside(dir, &manifest.main)?;
         for file in manifest.motions.values().chain(manifest.native.values()) {
             inside(dir, file)?;
+        }
+        for server in manifest.mcp_servers.values() {
+            let program = server
+                .command
+                .first()
+                .context("an MCP server needs a command")?;
+            if program.starts_with("./") {
+                inside(dir, program)?;
+            }
         }
         Ok(manifest)
     }

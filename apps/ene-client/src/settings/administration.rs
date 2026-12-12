@@ -374,8 +374,22 @@ fn capabilities_block(
 ) -> AnyElement {
     // The device this desktop is registered as, when the snapshot knows it.
     let device = snapshot.devices.iter().find(|device| device.id == local.id);
-    let capabilities = device.map_or(&[][..], |device| device.capabilities.as_slice());
-    let granted = capabilities.iter().filter(|entry| entry.granted).count();
+    // One switch per group: a plugin's tools are granted together.
+    let mut capabilities: Vec<(String, bool)> = Vec::new();
+    for entry in device.map_or(&[][..], |device| device.capabilities.as_slice()) {
+        let capability = entry.capability.as_option();
+        let key = capability.map_or("", |capability| {
+            if capability.group.is_empty() {
+                &capability.name
+            } else {
+                &capability.group
+            }
+        });
+        if !capabilities.iter().any(|(seen, _)| seen == key) {
+            capabilities.push((key.to_owned(), entry.granted));
+        }
+    }
+    let granted = capabilities.iter().filter(|(_, granted)| *granted).count();
     let summary = if capabilities.is_empty() {
         "登録なし".to_owned()
     } else {
@@ -417,10 +431,10 @@ fn capabilities_block(
             |body, device| {
                 body.child(
                     widgets::checklist("capability-list").children(capabilities.iter().map(
-                        |entry| {
+                        |(name, granted)| {
                             let id = device.id.clone();
-                            let name = entry.capability.name.clone();
-                            let granted = entry.granted;
+                            let name = name.clone();
+                            let granted = *granted;
                             widgets::checkbox(
                                 format!("capability-{name}"),
                                 capability_label(&name),
@@ -459,7 +473,10 @@ fn capability_label(name: &str) -> String {
         "body.expression" => "アバターの表情を変える",
         "body.perch" => "アバターの位置と姿勢を変える",
         "body.motion" => "アバターのモーションを再生する",
-        _ => return name.to_owned(),
+        _ => match name.strip_prefix("plugin.") {
+            Some(plugin) => return format!("プラグイン「{plugin}」のツール（{name}）"),
+            None => return name.to_owned(),
+        },
     };
     format!("{label}（{name}）")
 }

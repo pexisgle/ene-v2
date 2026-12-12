@@ -2507,6 +2507,7 @@ dependencies = [
  "private-fs",
  "regex",
  "reqwest",
+ "rmcp",
  "rquickjs",
  "rtrb",
  "rustix 1.1.6",

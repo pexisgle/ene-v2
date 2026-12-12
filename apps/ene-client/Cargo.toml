@@ -28,6 +28,7 @@ ene-rpc = { workspace = true, features = ["client-tls"] }
 ene-workspace = { workspace = true, features = ["image"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
 reqwest.workspace = true
+rmcp.workspace = true
 flume.workspace = true
 glam = "0.34"
 gpui.workspace = true

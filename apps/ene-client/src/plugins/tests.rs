@@ -58,20 +58,20 @@ async fn tools_run_with_their_arguments_and_move_the_avatar() -> Result<()> {
     )
     .await?;
     let capabilities = plugin.capabilities();
-    assert_eq!(capabilities[0].name, "body.plugin.party.double");
+    assert_eq!(capabilities[0].name, "plugin.party.double");
     assert!(capabilities[0].schema_json.contains("$comment"));
     assert!(capabilities[0].read_only && !capabilities[1].read_only);
     let cancel = CancellationToken::new();
-    let value = plugin
-        .run_tool("body.plugin.party.double", json!({"n": 21}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.party.double", json!({"n": 21}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!({"value": 42, "companion": "ene"}));
     let effect = shown.recv().await.context("expression")?;
     assert_eq!(effect.character.as_deref(), Some("ene"));
     assert!(matches!(effect.action, Action::Expression(Some(ref name)) if name == "happy"));
 
-    let value = plugin
-        .run_tool("body.plugin.party.later", json!({}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.party.later", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!("waved"));
     let effect = shown.recv().await.context("motion")?;
@@ -100,12 +100,12 @@ async fn a_runaway_or_failing_call_is_stopped_and_the_plugin_keeps_serving() -> 
     let cancel = CancellationToken::new();
     assert!(
         plugin
-            .run_tool("body.plugin.party.spin", json!({}), "ene", &cancel)
+            .run_tool("plugin.party.spin", json!({}), "ene", &cancel)
             .await
             .is_err()
     );
     let error = plugin
-        .run_tool("body.plugin.party.fail", json!({}), "ene", &cancel)
+        .run_tool("plugin.party.fail", json!({}), "ene", &cancel)
         .await
         .expect_err("rejected");
     assert!(error.to_string().contains("broken"));
@@ -167,8 +167,8 @@ async fn the_reference_example_cheers_and_interprets() -> Result<()> {
     let (effects, mut shown) = mpsc::unbounded_channel();
     let plugin = ClientPlugin::start(dir, effects).await?;
     let cancel = CancellationToken::new();
-    let value = plugin
-        .run_tool("body.plugin.reference.cheer", json!({}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.reference.cheer", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!({"cheered": true}));
     let mut actions = Vec::new();
@@ -251,8 +251,8 @@ async fn scene_objects_are_added_moved_removed_and_cleared_on_stop() -> Result<(
     .await?;
     std::fs::write(dir.path().join("hat.glb"), b"glTF")?;
     let cancel = CancellationToken::new();
-    let value = plugin
-        .run_tool("body.plugin.party.hat", json!({}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.party.hat", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!({"hat": "party/1", "refused": true}));
     let mut next = async || shown.recv().await.context("effect");
@@ -297,8 +297,8 @@ async fn speech_goes_to_the_host_for_the_named_character() -> Result<()> {
     )
     .await?;
     let cancel = CancellationToken::new();
-    let value = plugin
-        .run_tool("body.plugin.party.greet", json!({}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.party.greet", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!("refused"));
     let effect = shown.recv().await.context("effect")?;
@@ -358,8 +358,8 @@ async fn particles_take_options_and_a_shader_from_the_plugin_folder() -> Result<
         "fn shade(p: Particle) -> vec4f { return p.colour; }",
     )?;
     let cancel = CancellationToken::new();
-    let value = plugin
-        .run_tool("body.plugin.party.sparkle", json!({}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.party.sparkle", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value, json!([true, true, true, true]));
     let mut next = async || shown.recv().await.context("effect");
@@ -409,8 +409,8 @@ async fn frame_handlers_run_until_they_unsubscribe() -> Result<()> {
     )
     .await?;
     let cancel = CancellationToken::new();
-    let value = plugin
-        .run_tool("body.plugin.party.count", json!({}), "ene", &cancel)
+    let (value, _) = plugin
+        .run_tool("plugin.party.count", json!({}), "ene", &cancel)
         .await?;
     assert_eq!(value["frames"], 3);
     let total = value["total"].as_f64().context("total")?;
@@ -469,5 +469,56 @@ async fn plugins_hear_clicks_and_drags() -> Result<()> {
         }
     }
     assert_eq!(faces, ["head", "surprised", "relaxed"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Result<()> {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    if rmcp::transport::which_command(python).is_err() {
+        eprintln!("skipped: the stdio MCP fixture needs {python}");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let server = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ene-host/tests/fixtures/mcp_echo.py"
+    );
+    let manifest = |tools: Value| {
+        json!({"id": "party", "name": "party", "mcp_servers": {
+            "echo": {"command": [python, server], "tools": tools},
+            "elsewhere": {"command": ["missing-program"], "when": ["nowhere"], "tools": ["echo"]},
+        }})
+    };
+    std::fs::write(dir.path().join("main.js"), "export function start() {}")?;
+    std::fs::write(
+        dir.path().join("plugin.json"),
+        manifest(json!(["echo"])).to_string(),
+    )?;
+    let (effects, _shown) = mpsc::unbounded_channel();
+    let plugin = ClientPlugin::start(dir.path().to_owned(), effects).await?;
+    let capabilities = plugin.capabilities();
+    assert_eq!(capabilities.len(), 1);
+    let echo = &capabilities[0];
+    assert_eq!(echo.name, "plugin.party.echo");
+    assert_eq!(echo.group, "plugin.party");
+    assert!(echo.immediate && !echo.dialogue && !echo.read_only);
+    let cancel = CancellationToken::new();
+    let (value, frame) = plugin
+        .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!({"text": "ECHO: hi"}));
+    assert!(frame.is_none());
+    drop(plugin);
+
+    // A tool the plugin does not list is never offered.
+    std::fs::write(
+        dir.path().join("plugin.json"),
+        manifest(json!(["other"])).to_string(),
+    )?;
+    let (effects, _shown) = mpsc::unbounded_channel();
+    let plugin = ClientPlugin::start(dir.path().to_owned(), effects).await?;
+    assert_eq!(plugin.capabilities().len(), 0);
+    assert!(!plugin.serves("plugin.party.echo"));
     Ok(())
 }

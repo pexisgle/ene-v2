@@ -7,5 +7,5 @@ ene-client --plugin plugins/examples/reference
 ```
 
 または設定の「端末プラグイン」の「追加・更新」でこのフォルダーを指定します。
-ツールはホストへ `body.plugin.reference.cheer` という `端末能力` として申告されます。
+ツールはホストへ `plugin.reference.cheer` という `端末能力` として申告され、`plugin.reference` をまとめて許可すると使えます。
 API の一覧は [プラグイン拡張の設計](../../../docs/design/plugins.md#クライアントプラグイン) にあります。
