@@ -425,13 +425,12 @@ fn device_identity(
     args: &Args,
     local: &Local,
     workspace: Option<&workspace::Workspace>,
-) -> w::Device {
+) -> w::DeviceHello {
     let capabilities = workspace.map_or_else(Vec::new, workspace::Workspace::specs);
-    w::Device {
+    w::DeviceHello {
         id: args.device_id(local),
         label: args.client_name.clone(),
         capabilities,
-        eyes_enabled: local.eyes,
         ..Default::default()
     }
 }

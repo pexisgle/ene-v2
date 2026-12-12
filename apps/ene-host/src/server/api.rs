@@ -250,7 +250,7 @@ impl w::ClientService for Api {
         set_capability,
         w::CapabilityGrant,
         w::Device,
-        |actor, req| { crate::device::grants::set(actor, req).await }
+        |actor, req| crate::device::grants::set(actor, req).await
     );
     unary!(
         activate,

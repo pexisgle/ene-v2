@@ -375,13 +375,8 @@ fn capabilities_block(
 ) -> AnyElement {
     // The device this desktop is registered as, when the snapshot knows it.
     let device = snapshot.devices.iter().find(|device| device.id == local.id);
-    let capabilities = device.map_or(&[][..], |device| device.declared_capabilities.as_slice());
-    let granted = device.map_or(0, |device| {
-        capabilities
-            .iter()
-            .filter(|capability| device.granted_names.contains(&capability.name))
-            .count()
-    });
+    let capabilities = device.map_or(&[][..], |device| device.capabilities.as_slice());
+    let granted = capabilities.iter().filter(|entry| entry.granted).count();
     let summary = if capabilities.is_empty() {
         "登録なし".to_owned()
     } else {
@@ -423,25 +418,20 @@ fn capabilities_block(
             |body, device| {
                 body.child(
                     widgets::checklist("capability-list").children(capabilities.iter().map(
-                        |capability| {
+                        |entry| {
                             let id = device.id.clone();
-                            let name = capability.name.clone();
-                            let granted = device.granted_names.contains(&name);
-                            let mut names = device.granted_names.clone();
-                            if granted {
-                                names.retain(|current| current != &name);
-                            } else {
-                                names.push(name.clone());
-                            }
+                            let name = entry.capability.name.clone();
+                            let granted = entry.granted;
                             widgets::checkbox(
                                 format!("capability-{name}"),
                                 capability_label(&name),
                                 granted,
                                 widgets::deferred(cx, move |window, _, cx| {
                                     window.apply_settings(
-                                        Action::DeviceCapabilities(w::DeviceCapabilityChange {
+                                        Action::Grant(w::CapabilityGrant {
                                             device_id: id.clone(),
-                                            names: names.clone(),
+                                            name: name.clone(),
+                                            granted: !granted,
                                             ..Default::default()
                                         }),
                                         cx,

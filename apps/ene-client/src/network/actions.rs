@@ -18,7 +18,7 @@ pub(super) async fn call(
         | Action::PutPlugin(_)
         | Action::DeletePlugin(_) => call_write(clients, updates, action).await,
         Action::Answer(_)
-        | Action::DeviceCapabilities(_)
+        | Action::Grant(_)
         | Action::DeleteCharacter(_)
         | Action::PutCompanion(_)
         | Action::DeleteCompanion(_) => call_plain(clients, action).await,
@@ -82,9 +82,7 @@ async fn call_write(
 async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
     match action {
         Action::Answer(query) => clients.chat.answer(query).await.map(drop)?,
-        Action::DeviceCapabilities(query) => {
-            clients.device.set_capabilities(query).await.map(drop)?;
-        }
+        Action::Grant(query) => clients.device.set_capability(query).await.map(drop)?,
         Action::DeleteCharacter(query) => clients.state.delete_character(query).await.map(drop)?,
         Action::PutCompanion(query) => clients.state.put_companion(query).await.map(drop)?,
         Action::DeleteCompanion(query) => clients.state.delete_companion(query).await.map(drop)?,
