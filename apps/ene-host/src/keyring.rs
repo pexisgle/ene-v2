@@ -71,11 +71,7 @@ pub(crate) fn entry(account: &str) -> Result<Entry, Error> {
 fn native(error: Error) -> anyhow::Error {
     match error {
         Error::NoStorageAccess(_) | Error::PlatformFailure(_) | Error::NoDefaultStore => {
-            crate::error::ApiError(
-                connectrpc::ErrorCode::FailedPrecondition,
-                "system keychain unavailable",
-            )
-            .into()
+            crate::error::reject(ene_rpc::ErrorReason::KeychainUnavailable)
         }
         other => other.into(),
     }

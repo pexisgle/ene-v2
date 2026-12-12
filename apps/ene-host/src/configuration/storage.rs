@@ -1,4 +1,4 @@
-use super::{Actor, Result, conflict, invalid, store, w};
+use super::{Actor, Result, invalid, store, w};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -71,7 +71,7 @@ pub(super) async fn validate_delete(
     id: &str,
 ) -> Result<()> {
     if kind == "companion" && actor.conversations.turns.contains_key(id) {
-        return Err(conflict("companion has an active turn"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionTalking));
     }
     if kind == "companion"
         && actor
@@ -79,7 +79,7 @@ pub(super) async fn validate_delete(
             .values()
             .any(|work| work.session.companion_id == id)
     {
-        return Err(conflict("companion has running work"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionWorking));
     }
     if kind == "plugin" {
         sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('removed_bundle',?,1,'true') ON CONFLICT(kind,id) DO NOTHING")
@@ -88,6 +88,33 @@ pub(super) async fn validate_delete(
             .bind(id)
             .execute(&mut *db)
             .await?;
+    }
+    Ok(())
+}
+
+/// Removes everything a companion alone owns: its conversation, summaries,
+/// private memories, mind, skills, schedules, work and activation. Facts it
+/// shared with every companion and the audit log stay.
+pub(super) async fn forget_companion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+) -> Result<()> {
+    for statement in [
+        "DELETE FROM conversation_messages WHERE companion_id=?1",
+        "DELETE FROM conversation_summaries WHERE companion_id=?1",
+        "DELETE FROM conversation_injections WHERE companion_id=?1",
+        "DELETE FROM memory_embeddings WHERE memory_id IN \
+         (SELECT id FROM memories WHERE companion_id=?1 AND shared=0)",
+        "DELETE FROM memories WHERE companion_id=?1 AND shared=0",
+        "DELETE FROM skills WHERE companion_id=?1",
+        "DELETE FROM reflection_checkpoints WHERE companion_id=?1",
+        "DELETE FROM schedule_deliveries WHERE schedule_id IN \
+         (SELECT id FROM schedules WHERE companion_id=?1)",
+        "DELETE FROM schedules WHERE companion_id=?1",
+        "DELETE FROM records WHERE kind IN ('activation','mind','watch') AND id=?1",
+        "DELETE FROM records WHERE kind='work' AND json_extract(body,'$.companionId')=?1",
+    ] {
+        sqlx::query(statement).bind(id).execute(&mut **tx).await?;
     }
     Ok(())
 }

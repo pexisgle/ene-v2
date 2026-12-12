@@ -32,7 +32,7 @@ pub(crate) fn load(assets: &Path) -> Vec<Seed> {
                 .map_err(anyhow::Error::from)
                 .and_then(|text| BundledCharacter::parse(&text));
             match parsed {
-                Ok(bundled) => Some(seed(&folder, bundled)),
+                Ok(bundled) => Some(seed(&assets.join("characters").join(&folder), bundled)),
                 Err(error) => {
                     tracing::warn!(%folder, %error, "skipping a bundled character");
                     None
@@ -42,7 +42,7 @@ pub(crate) fn load(assets: &Path) -> Vec<Seed> {
         .collect()
 }
 
-fn seed(folder: &str, bundled: BundledCharacter) -> Seed {
+fn seed(folder: &Path, bundled: BundledCharacter) -> Seed {
     let BundledCharacter {
         id,
         avatar,
@@ -54,9 +54,8 @@ fn seed(folder: &str, bundled: BundledCharacter) -> Seed {
         id: id.clone(),
         name,
         profile: Some(profile).into(),
-        // The host may serve a remote desktop, so the avatar is named relative
-        // to the assets folder and each desktop resolves it in its own copy.
-        avatar: format!("assets/characters/{folder}/{}", avatar.replace('\\', "/")),
+        // The host stores this file under its ID when it starts.
+        avatar: folder.join(avatar).to_string_lossy().into_owned(),
         ..Default::default()
     };
     // The companion starts as a copy and never follows the material again.
@@ -117,7 +116,7 @@ mod tests {
             .iter()
             .find(|seed| seed.character.id == "ene")
             .expect("assets/characters/ene");
-        assert_eq!(ene.character.avatar, "assets/characters/ene/ENE.vrm");
+        assert!(std::path::Path::new(&ene.character.avatar).ends_with("characters/ene/ENE.vrm"));
         assert_eq!(ene.character.name.as_str(), "エネ");
         let companion = ene.companion.as_ref().expect("default companion");
         assert_eq!(
@@ -145,7 +144,10 @@ mod tests {
         }
         let seeds = load(dir.path());
         assert_eq!(seeds.len(), 1);
-        assert_eq!(seeds[0].character.avatar, "assets/characters/b/b.vrm");
+        assert_eq!(
+            std::path::PathBuf::from(&seeds[0].character.avatar),
+            dir.path().join("characters/b/b.vrm")
+        );
         assert!(seeds[0].companion.is_none());
         Ok(())
     }

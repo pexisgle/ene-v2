@@ -77,7 +77,8 @@ struct Local {
     #[serde(skip)]
     plugin_rows: Vec<plugins::Row>,
     workspace: Option<PathBuf>,
-    avatar_scale: f32,
+    #[serde(flatten)]
+    avatar: network::AvatarSizes,
     vad: crate::sound::VadPreset,
 }
 
@@ -92,7 +93,7 @@ impl Default for Local {
             desktop_plugins: plugins::Preferences::default(),
             plugin_rows: Vec::new(),
             workspace: None,
-            avatar_scale: 100.0,
+            avatar: network::AvatarSizes::default(),
             vad: crate::sound::VadPreset::default(),
         }
     }
@@ -382,7 +383,7 @@ fn main() -> Result<()> {
         plugin_catalog,
         stop: stop.clone(),
         speaker: local.speaker,
-        avatar_scale: local.avatar_scale,
+        avatar_sizes: local.avatar.clone(),
         avatar_model: paths.model,
         workspace: workspace.map(std::sync::Arc::new),
         voice: Some(voice_audio),
@@ -540,9 +541,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("desktop-v2.json");
         let mut local = Local::load(&path)?;
-        local.avatar_scale = 140.0;
+        local.avatar.set(Some("ene".into()), 140.0);
         local.save(&path)?;
-        assert_eq!(Local::load(&path)?.avatar_scale, 140.0);
+        assert_eq!(Local::load(&path)?.avatar.of("ene"), 140.0);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         write_json_atomic(&path, &local)?;
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
@@ -574,7 +575,7 @@ mod tests {
     fn a_settings_file_without_a_vad_preset_still_loads() -> Result<()> {
         let local = Local::parse(br#"{"id":"device-1","avatar_scale":120.0}"#)?;
         assert_eq!(local.vad, crate::sound::VadPreset::default());
-        assert!((local.avatar_scale - 120.0).abs() < f32::EPSILON);
+        assert!((local.avatar.of("ene") - 120.0).abs() < f32::EPSILON);
         let partial = Local::parse(br#"{"vad":{"sensitivity":"low"}}"#)?;
         assert_eq!(
             partial.vad,

@@ -54,8 +54,10 @@ pub(crate) async fn prepare_character_export(
     };
     Ok(CharacterExport {
         package,
-        avatar: (request.avatar && !companion.avatar.is_empty())
-            .then(|| PathBuf::from(companion.avatar)),
+        avatar: request
+            .avatar
+            .then(|| avatar_path(&actor.state.join("avatars"), &companion.avatar))
+            .flatten(),
     })
 }
 
@@ -63,7 +65,7 @@ pub(crate) async fn prepare_character_export(
 /// so a large model is never hashed or written on the host actor.
 pub(crate) struct CharacterImport {
     package: w::CharacterPackage,
-    avatar: Option<PathBuf>,
+    avatar: Option<String>,
 }
 
 impl CharacterImport {
@@ -93,18 +95,103 @@ impl CharacterImport {
     }
 }
 
-/// Writes a VRM under its content digest, once.
-fn store_avatar(avatars: &Path, bytes: &[u8]) -> Result<PathBuf> {
+/// Writes a VRM under its content digest, once, and answers that digest:
+/// the avatar's ID everywhere, on any host and any desktop.
+fn store_avatar(avatars: &Path, bytes: &[u8]) -> Result<String> {
     if model_metadata(bytes).is_none() {
         return Err(invalid("invalid VRM asset"));
     }
-    let path = avatars.join(format!("{}.vrm", hex::encode(Sha256::digest(bytes))));
+    let digest = hex::encode(Sha256::digest(bytes));
+    let path = avatars.join(format!("{digest}.vrm"));
     if !path.try_exists()? {
         let staging = avatars.join(format!("{}.tmp", id()));
         std::fs::write(&staging, bytes)?;
         std::fs::rename(&staging, &path)?;
     }
-    Ok(path)
+    Ok(digest)
+}
+
+pub(crate) fn is_avatar_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Where an avatar ID is stored; nothing for a string that is not an ID.
+fn avatar_path(avatars: &Path, id: &str) -> Option<PathBuf> {
+    is_avatar_id(id).then(|| avatars.join(format!("{id}.vrm")))
+}
+
+/// The stored model of an avatar a material or companion uses. Any other ID,
+/// or a string that is not one, reads nothing.
+pub(crate) async fn avatar_file(actor: &Actor, id: &str) -> Result<PathBuf> {
+    let mut db = actor.db.acquire().await?;
+    let used = store::list::<w::Character>(&mut db, "character")
+        .await?
+        .iter()
+        .any(|character| character.avatar == id)
+        || store::list::<w::Companion>(&mut db, "companion")
+            .await?
+            .iter()
+            .any(|companion| companion.avatar == id);
+    avatar_path(&actor.state.join("avatars"), id)
+        .filter(|_| used)
+        .ok_or_else(|| crate::error::missing("avatar not found"))
+}
+
+pub(crate) async fn read_avatar_file(path: PathBuf) -> Result<Vec<u8>> {
+    read_avatar(&path).await
+}
+
+/// Stores every avatar that is still named by a file path (bundled ones, and
+/// those saved by earlier versions) under its ID, then deletes the stored
+/// models nothing uses any more. `bundled` are the host's own copies, which an
+/// earlier version named relative to the assets folder.
+pub(crate) async fn settle_avatars(actor: &Actor, bundled: &[PathBuf]) -> Result<()> {
+    let avatars = actor.state.join("avatars");
+    let mut tx = actor.db.begin().await?;
+    let mut used = std::collections::HashSet::new();
+    for mut character in store::list::<w::Character>(&mut tx, "character").await? {
+        if adopt(&avatars, &mut character.avatar, bundled) {
+            store::put(&mut tx, "character", &character.id.clone(), &character).await?;
+        }
+        used.insert(character.avatar);
+    }
+    for mut companion in store::list::<w::Companion>(&mut tx, "companion").await? {
+        if adopt(&avatars, &mut companion.avatar, bundled) {
+            store::put_setting(&mut tx, &mut companion).await?;
+        }
+        used.insert(companion.avatar);
+    }
+    tx.commit().await?;
+    for entry in std::fs::read_dir(&avatars)?.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name
+            .strip_suffix(".vrm")
+            .is_some_and(|id| used.contains(id))
+        {
+            let _removed = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Turns a path into an ID; answers whether `avatar` changed.
+fn adopt(avatars: &Path, avatar: &mut String, bundled: &[PathBuf]) -> bool {
+    if avatar.is_empty() || is_avatar_id(avatar) {
+        return false;
+    }
+    let path = match avatar.strip_prefix("assets/") {
+        Some(rest) => bundled.iter().find(|path| path.ends_with(rest)).cloned(),
+        None => Some(PathBuf::from(&*avatar)),
+    };
+    *avatar = path
+        .and_then(|path| std::fs::read(path).ok())
+        .filter(|bytes| bytes.len() <= MAX_AVATAR_BYTES)
+        .and_then(|bytes| store_avatar(avatars, &bytes).ok())
+        .unwrap_or_default();
+    true
 }
 
 /// Registers a package as a new material; an import never overwrites one.
@@ -117,7 +204,7 @@ pub(crate) async fn import_character(
         id: id(),
         name: package.name,
         profile: package.profile,
-        avatar: avatar.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+        avatar: avatar.unwrap_or_default(),
         voices: package.voices,
         ..Default::default()
     };
@@ -313,6 +400,55 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn avatars_are_stored_by_id_and_unused_ones_go_at_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bundled = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/characters/ene/ENE.vrm"),
+        )?;
+        let id = hex::encode(Sha256::digest(&bundled));
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        let avatar = host
+            .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
+            .await?;
+        assert_eq!(avatar, id);
+        // A name an earlier version saved, and files nothing uses.
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut companion = actor.companion("ene").await?;
+                companion.avatar = "assets/characters/ene/ENE.vrm".into();
+                let mut tx = actor.db.begin().await?;
+                store::put_setting(&mut tx, &mut companion).await?;
+                tx.commit().await?;
+                Ok(())
+            })
+        })
+        .await?;
+        let avatars = dir.path().join("avatars");
+        std::fs::write(avatars.join(format!("{}.vrm", "0".repeat(64))), b"unused")?;
+        std::fs::write(avatars.join("left.tmp"), b"partial")?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        let avatar = host
+            .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
+            .await?;
+        assert_eq!(avatar, id);
+        let mut left: Vec<_> = std::fs::read_dir(&avatars)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [format!("{id}.vrm")]);
+        let missing = host
+            .call(|actor| Box::pin(async move { avatar_file(actor, "../ene.db").await }))
+            .await;
+        assert!(missing.is_err());
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
     fn vrm() -> Vec<u8> {
         let json = br#"{"extensions":{"VRMC_vrm":{"meta":{"name":"test"}}}}"#;
         let total = 20 + json.len();
@@ -339,9 +475,11 @@ mod tests {
         let model = vrm();
         let first = CharacterImport::prepare(avatars.path(), avatar_import(model.clone()))?;
         let second = CharacterImport::prepare(avatars.path(), avatar_import(model.clone()))?;
-        let path = first.avatar.clone().unwrap_or_default();
-        assert_eq!(second.avatar, Some(path.clone()));
-        assert_eq!(std::fs::read(&path)?, model);
+        let id = first.avatar.clone().unwrap_or_default();
+        assert_eq!(second.avatar, Some(id.clone()));
+        assert_eq!(id, hex::encode(Sha256::digest(&model)));
+        let path = avatar_path(avatars.path(), &id).unwrap_or_default();
+        assert_eq!(std::fs::read(path)?, model);
         assert_eq!(first.package.avatar, Vec::<u8>::new());
         assert_eq!(std::fs::read_dir(avatars.path())?.count(), 1);
         let invalid =

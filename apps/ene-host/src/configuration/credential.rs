@@ -1,6 +1,6 @@
 use crate::{
     actor::{Actor, Host, id},
-    error::{invalid, missing},
+    error::invalid,
     store,
 };
 use anyhow::Result;
@@ -78,7 +78,7 @@ async fn publish(
     let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
     let mut connection = store::get::<w::Connection>(&mut tx, "connection", connection_id)
         .await?
-        .ok_or_else(|| missing("provider not found"))?;
+        .ok_or_else(|| crate::error::reject(ene_rpc::ErrorReason::ProviderNotFound))?;
     connection.credential_configured = slot.is_some();
     store::put_setting(&mut tx, &mut connection).await?;
     let retired = sqlx::query_scalar::<_, String>(

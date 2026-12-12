@@ -10,6 +10,7 @@ client = ["connectrpc/client", "dep:http", "dep:url"]
 client-tls = ["client", "connectrpc/client-tls", "dep:ene-core", "dep:rustls-platform-verifier"]
 
 [dependencies]
+base64.workspace = true
 buffa.workspace = true
 serde.workspace = true
 serde_json.workspace = true

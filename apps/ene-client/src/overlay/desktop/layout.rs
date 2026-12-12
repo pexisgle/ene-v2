@@ -1,6 +1,6 @@
 //! Durable renderer placement, scoped to the Desktop client that owns it.
 
-use crate::overlay::core::avatar::{CharacterConfig, PlacementChanges};
+use crate::overlay::core::avatar::CharacterConfig;
 use ene_vrm_wgpu::character::valid_position;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,10 @@ impl From<&CharacterConfig> for Location {
     }
 }
 
+/// One companion's place on this desktop. Older files also hold a `binding`
+/// the host once set, which is ignored.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Saved {
-    binding: Location,
     local: Location,
 }
 
@@ -114,64 +115,23 @@ impl Layout {
         })
     }
 
-    pub(crate) fn restore(&mut self, character: &str, config: &mut CharacterConfig) {
-        let binding = Location::from(&*config);
-        if let Some(saved) = self.layouts.get(character)
-            && saved.binding == binding
-        {
+    /// Puts a companion back where it last stood on this desktop.
+    pub(crate) fn restore(&self, character: &str, config: &mut CharacterConfig) {
+        if let Some(saved) = self.layouts.get(character) {
             config.monitor.clone_from(&saved.local.monitor);
             config.position = saved.local.position;
-            return;
-        }
-        let replaced = self.layouts.insert(
-            character.to_owned(),
-            Saved {
-                local: binding.clone(),
-                binding,
-            },
-        );
-        if replaced.is_some() {
-            self.queue_save();
-        }
-    }
-
-    /// An explicit binding change supersedes the saved local placement it changed.
-    pub(crate) fn rebind(
-        &mut self,
-        character: &str,
-        update: PlacementChanges,
-        applied: &CharacterConfig,
-    ) {
-        if let Some(saved) = self.layouts.get_mut(character) {
-            let next = Saved {
-                binding: Location {
-                    monitor: if update.monitor {
-                        applied.monitor.clone()
-                    } else {
-                        saved.binding.monitor.clone()
-                    },
-                    position: if update.position {
-                        applied.position
-                    } else {
-                        saved.binding.position
-                    },
-                },
-                local: Location::from(applied),
-            };
-            if *saved != next {
-                *saved = next;
-                self.queue_save();
-            }
         }
     }
 
     pub(crate) fn moved(&mut self, character: &str, config: &CharacterConfig) {
-        if let Some(saved) = self.layouts.get_mut(character) {
-            let location = Location::from(config);
-            if saved.local != location {
-                saved.local = location;
-                self.queue_save();
-            }
+        let local = Location::from(config);
+        if self
+            .layouts
+            .get(character)
+            .is_none_or(|saved| saved.local != local)
+        {
+            self.layouts.insert(character.to_owned(), Saved { local });
+            self.queue_save();
         }
     }
 
