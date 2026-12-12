@@ -20,7 +20,7 @@ pub(super) fn read_only(
 /// A frame is only accepted for a completed read or a screenshot, and only when
 /// it looks like a bounded JPEG.
 pub(super) fn frame(
-    result: &w::DeviceResult,
+    result: &w::OperationResult,
     frame: &w::ScreenFrame,
     capability: &str,
     arguments_json: &str,
