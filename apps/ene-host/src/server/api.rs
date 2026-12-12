@@ -270,12 +270,15 @@ impl w::ClientService for Api {
             let (sender, mut outbox) = tokio::sync::mpsc::unbounded_channel();
             let mut connection = Connection::new(host.clone(), sender);
             let mut ping = tokio::time::interval(PING);
+            let mut heard = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     () = host.shutdown.cancelled() => break,
-                    message = tokio::time::timeout(SILENCE, requests.next()) => {
-                        // Silence, an error or the end all drop the device.
-                        let Ok(Some(Ok(message))) = message else { break };
+                    // Silence, an error or the end all drop the device.
+                    () = tokio::time::sleep_until(heard + SILENCE) => break,
+                    message = requests.next() => {
+                        let Some(Ok(message)) = message else { break };
+                        heard = tokio::time::Instant::now();
                         if let Err(error) = connection.receive(message.to_owned_message()).await {
                             tracing::debug!(%error, "a device message was refused");
                         }
