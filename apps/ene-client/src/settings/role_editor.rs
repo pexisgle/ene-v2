@@ -65,20 +65,31 @@ pub(super) fn open(
     let model = assigned
         .as_ref()
         .map_or_else(String::new, |selection| selection.model.clone());
-    let dimensions = assigned.as_ref().map_or_else(
-        || embedding_preset(&settings.presets, &connection).map_or(0, |p| p.embedding_dimensions),
-        |selection| selection.dimensions,
-    );
+    let mut params = assigned
+        .as_ref()
+        .map(w::ModelParams::of)
+        .unwrap_or_default();
+    let dimensions = if assigned.is_some() {
+        params.dimensions()
+    } else {
+        embedding_preset(&settings.presets, &connection).map_or(0, |p| p.embedding_dimensions)
+    };
     settings.role = role;
     settings.connection = connection;
     settings.companion = companion.clone();
-    settings.reasoning_effort = assigned
-        .as_ref()
-        .and_then(|selection| selection.reasoning_effort.as_known())
-        .unwrap_or(w::ReasoningEffort::Unspecified);
+    settings.reasoning_effort = params.effort();
+    // The effort and the width have their own controls; the rest of the
+    // model's settings are edited as they are saved.
+    params.reasoning_effort = None;
+    params.dimensions = None;
     let specs = [
         FieldSpec::line("モデル ID", model),
         FieldSpec::line("次元数（埋め込みのみ）", dimensions_text(dimensions)),
+        FieldSpec::multi(
+            "モデルの設定（JSON。例: {\"language\":\"ja\"}）",
+            params.to_json(),
+            2,
+        ),
     ];
     settings.open(Form::Role, companion.id.clone(), specs, gpui, cx);
 }
@@ -197,26 +208,26 @@ fn saved_effort(role: Role, chosen: w::ReasoningEffort) -> w::ReasoningEffort {
     }
 }
 
-/// The selection the open editor saves.
-///
-/// `previous` is the assignment it replaces, which carries the fields the
-/// editor does not show; everything the editor shows is overwritten.
+/// The selection the open editor saves: the editor's effort and width over
+/// the other settings written as JSON, or `None` when that JSON cannot be read.
 pub(super) fn selection(
     role: Role,
     connection_id: String,
     model: String,
     dimensions: u32,
     effort: w::ReasoningEffort,
-    previous: w::ModelSelection,
-) -> w::ModelSelection {
-    w::ModelSelection {
+    params: &str,
+) -> Option<w::ModelSelection> {
+    let mut params = w::ModelParams::parse(params).ok()?;
+    params.set_effort(saved_effort(role, effort));
+    params.dimensions = (dimensions != 0).then_some(dimensions);
+    Some(w::ModelSelection {
         role: role.into(),
         connection_id,
         model,
-        dimensions,
-        reasoning_effort: saved_effort(role, effort).into(),
-        ..previous
-    }
+        params_json: params.to_json(),
+        ..Default::default()
+    })
 }
 
 /// How deeply each call of the role reasons, over the levels the chosen model
@@ -621,31 +632,25 @@ mod tests {
         );
     }
 
-    /// The editor's effort reaches the selection it saves, and the fields the
-    /// editor does not show survive the save.
+    /// The editor's effort and width reach the selection it saves over the
+    /// settings written as JSON, and JSON that cannot be read saves nothing.
     #[test]
     fn the_saved_selection_carries_the_editors_effort() {
-        let previous = w::ModelSelection {
-            image_input: Some(true),
-            reasoning_effort: w::ReasoningEffort::Low.into(),
-            ..Default::default()
-        };
         let saved = selection(
             Role::Dialogue,
             "connection".into(),
             "model".into(),
             0,
             w::ReasoningEffort::High,
-            previous.clone(),
-        );
+            r#"{"image_input":true}"#,
+        )
+        .expect("selection");
         assert_eq!(saved.role.as_known(), Some(Role::Dialogue));
         assert_eq!(saved.connection_id, "connection");
         assert_eq!(saved.model, "model");
-        assert_eq!(
-            saved.reasoning_effort.as_known(),
-            Some(w::ReasoningEffort::High)
-        );
-        assert_eq!(saved.image_input, Some(true));
+        let params = w::ModelParams::of(&saved);
+        assert_eq!(params.effort(), w::ReasoningEffort::High);
+        assert_eq!(params.image_input, Some(true));
         // A role whose call does not reason saves no effort, whatever the
         // editor still holds from the role it showed before.
         let embedding = selection(
@@ -654,12 +659,22 @@ mod tests {
             "model".into(),
             384,
             w::ReasoningEffort::High,
-            previous,
+            "",
+        )
+        .expect("selection");
+        let params = w::ModelParams::of(&embedding);
+        assert_eq!(params.effort(), w::ReasoningEffort::Unspecified);
+        assert_eq!(params.dimensions(), 384);
+        assert!(
+            selection(
+                Role::Dialogue,
+                String::new(),
+                String::new(),
+                0,
+                w::ReasoningEffort::Unspecified,
+                "{"
+            )
+            .is_none()
         );
-        assert_eq!(
-            embedding.reasoning_effort.as_known(),
-            Some(w::ReasoningEffort::Unspecified)
-        );
-        assert_eq!(embedding.dimensions, 384);
     }
 }

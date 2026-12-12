@@ -1238,12 +1238,6 @@ pub(crate) fn assign(models: &mut Vec<w::ModelSelection>, choices: &[(Use, &'sta
                 role: (*role).into(),
                 connection_id: CONNECTION_ID.into(),
                 model: spec.id.into(),
-                dimensions: if *purpose == Use::Embedding {
-                    spec.dimensions
-                } else {
-                    0
-                },
-                image_input: (*purpose == Use::Vision).then_some(true),
                 ..Default::default()
             });
         }
@@ -1287,8 +1281,7 @@ mod tests {
                 .expect("role")
         };
         assert_eq!(find(Role::Dialogue).connection_id, "cloud");
-        assert_eq!(find(Role::Embedding).dimensions, 768);
-        assert_eq!(find(Role::Perception).image_input, Some(true));
+        assert_eq!(find(Role::Embedding).model, "embeddinggemma-2");
         assert_eq!(find(Role::Perception).connection_id, CONNECTION_ID);
     }
 

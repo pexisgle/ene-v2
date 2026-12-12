@@ -29,7 +29,7 @@ pub(crate) async fn transcribe(
             .context("audio resampling task failed")??
     };
     let options = Options::parse(&model.connection)?;
-    let language = options.language();
+    let language = model.params.language().map(str::to_owned);
     let transcript = match &model.adapter {
         Adapter::Plugin(plugin) => {
             let wav = encode_wav_16k(&pcm)?;
@@ -39,7 +39,7 @@ pub(crate) async fn transcribe(
         }
         Adapter::Raw(_) => return raw_stt(model, &pcm, &options, cancel).await,
         Adapter::Local(Engine::Speech, _) => {
-            return speech_stt(model, pcm, language, options.keywords(), cancel).await;
+            return speech_stt(model, pcm, language, &model.params.keywords, cancel).await;
         }
         Adapter::Local(Engine::Llama, _) => return llama_stt(model, pcm, language, cancel).await,
         Adapter::Local(Engine::Whisper, _) => {

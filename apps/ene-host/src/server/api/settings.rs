@@ -208,8 +208,8 @@ async fn check(
                     .map_err(rpc)?;
             }
             Some(Role::Embedding) => {
-                let expected = if model.selection.dimensions != 0 {
-                    model.selection.dimensions
+                let expected = if model.params.dimensions() != 0 {
+                    model.params.dimensions()
                 } else {
                     model.metadata.embedding_dimensions
                 };

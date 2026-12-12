@@ -96,6 +96,8 @@ pub(crate) struct Model {
     pub connection: Connection,
     pub(crate) adapter: Adapter,
     pub(crate) metadata: catalog::ModelMetadata,
+    /// How this assignment uses the model, read once from its `params_json`.
+    pub(crate) params: ene_rpc::ModelParams,
     input_limit: Option<u32>,
     pub(crate) http: DynHttpClient,
     pub(crate) endpoint: String,
@@ -377,7 +379,8 @@ impl Models {
         let mut metadata = self.catalog.metadata(&connection, &selection.model);
         metadata.embedding_dimensions =
             presets::embedding_width(&connection.adapter, &connection.endpoint, &selection.model);
-        if let Some(accepts_images) = selection
+        let params = ene_rpc::ModelParams::of(&selection);
+        if let Some(accepts_images) = params
             .image_input
             .filter(|value| !*value || self.catalog.spec(&connection, &selection.model).is_none())
         {
@@ -386,6 +389,7 @@ impl Models {
         let input_limit = self.catalog.context(&connection, &selection.model);
         Ok(Model {
             cache_key: role_name(&selection),
+            params,
             selection,
             connection,
             metadata,
@@ -425,11 +429,13 @@ impl Models {
         metadata.context_window = spec.context;
         metadata.image_input = spec.serves(crate::local::catalog::Use::Vision);
         metadata.embedding_dimensions = spec.dimensions;
-        if selection.image_input == Some(false) {
+        let params = ene_rpc::ModelParams::of(&selection);
+        if params.image_input == Some(false) {
             metadata.image_input = false;
         }
         Ok(Model {
             cache_key: role_name(&selection),
+            params,
             selection,
             connection,
             adapter: Adapter::Local(
@@ -498,7 +504,7 @@ impl Model {
             .cache(CacheRetention::Short)
             .cache_key(self.cache_key.clone())
             .on_unsupported(OnUnsupported::Ignore);
-        match reasoning(self.selection.reasoning_effort.as_known()) {
+        match reasoning(Some(self.params.effort())) {
             Some(reasoning) => options.reasoning(reasoning),
             None => options,
         }
@@ -663,7 +669,7 @@ impl Model {
         }
         // The operator may pin the width a model should answer with; zero means
         // the provider decides, and recall reads the width from the answer.
-        let dimensions = usize::try_from(self.selection.dimensions).unwrap_or(0);
+        let dimensions = usize::try_from(self.params.dimensions()).unwrap_or(0);
         let pinned = (dimensions > 0).then_some(dimensions);
         let count = inputs.len();
         let vectors: Vec<Vec<f64>> = if let Adapter::Plugin(plugin) = &self.adapter {

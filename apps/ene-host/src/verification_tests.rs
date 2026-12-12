@@ -370,15 +370,19 @@ async fn seed_models(
         })
         .await?;
     let mut companion = actor.companion("ene").await?;
-    companion
-        .models
-        .extend(roles.iter().map(|&role| w::ModelSelection {
+    companion.models.extend(roles.iter().map(|&role| {
+        w::ModelSelection {
             role: role.into(),
             connection_id: connection.id.clone(),
             model: "fixture".into(),
-            image_input,
+            params_json: w::ModelParams {
+                image_input,
+                ..Default::default()
+            }
+            .to_json(),
             ..Default::default()
-        }));
+        }
+    }));
     actor.put_companion(companion).await
 }
 
@@ -1228,7 +1232,9 @@ async fn choose_dialogue_effort(actor: &mut Actor, effort: w::ReasoningEffort) -
     let mut companion = actor.companion("ene").await?;
     for model in &mut companion.models {
         if model.role.as_known() == Some(Role::Dialogue) {
-            model.reasoning_effort = effort.into();
+            let mut params = w::ModelParams::of(model);
+            params.set_effort(effort);
+            model.params_json = params.to_json();
         }
     }
     actor.put_companion(companion).await?;
