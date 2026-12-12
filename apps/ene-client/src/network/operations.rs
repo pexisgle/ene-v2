@@ -149,9 +149,10 @@ impl Store {
     /// Begins a claimed operation, once.
     pub(super) fn start(&self, key: &str) -> Option<(w::DeviceOperation, CancellationToken)> {
         let mut inner = self.inner.lock();
-        let Some(Entry::Offered(operation)) = inner.entries.remove(key) else {
+        let Some(Entry::Offered(operation)) = inner.entries.get(key) else {
             return None;
         };
+        let operation = operation.clone();
         let cancel = CancellationToken::new();
         let immediate =
             operation.capability == "desktop.input" || operation.capability.starts_with("body.");
