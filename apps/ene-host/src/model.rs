@@ -637,11 +637,39 @@ impl Model {
 
     /// The voices this model speaks in; none when it names no list, so any
     /// voice may be typed.
-    pub(crate) async fn voices(&self) -> Result<Vec<String>> {
-        match self.adapter {
-            Adapter::Voicevox => crate::voice::voicevox::voices(self).await,
-            _ => Ok(Vec::new()),
-        }
+    /// The speakers this speech model offers and the settings a voice may
+    /// carry. Only VOICEVOX lists its speakers; any other engine takes the
+    /// speaker's name as it is typed.
+    pub(crate) async fn voices(&self) -> Result<ene_rpc::VoiceCatalog> {
+        let instructions = || ene_rpc::SettingField {
+            key: "instructions".into(),
+            label: "話し方の指示".into(),
+            r#type: ene_rpc::setting_field::Type::Text.into(),
+            ..Default::default()
+        };
+        Ok(match self.adapter {
+            Adapter::Voicevox => ene_rpc::VoiceCatalog {
+                voices: crate::voice::voicevox::voices(self).await?,
+                speed: true,
+                settings: crate::voice::voicevox::settings(),
+                ..Default::default()
+            },
+            Adapter::Plugin(_) => ene_rpc::VoiceCatalog {
+                custom_voice: true,
+                speed: true,
+                ..Default::default()
+            },
+            _ if self.gemini().is_some() => ene_rpc::VoiceCatalog {
+                custom_voice: true,
+                ..Default::default()
+            },
+            _ => ene_rpc::VoiceCatalog {
+                custom_voice: true,
+                speed: true,
+                settings: vec![instructions()],
+                ..Default::default()
+            },
+        })
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {

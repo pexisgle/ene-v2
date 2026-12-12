@@ -223,7 +223,11 @@ async fn fetch_voices(
         })
         .await?
         .into_owned();
-    updates.send(Update::Voices(voices.voices)).await?;
+    updates
+        .send(Update::Voices(
+            voices.voices.into_option().unwrap_or_default(),
+        ))
+        .await?;
     Ok(())
 }
 

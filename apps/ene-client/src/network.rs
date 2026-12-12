@@ -194,7 +194,7 @@ pub(crate) enum Update {
         is_final: bool,
     },
     /// The voices a model speaks in.
-    Voices(Vec<String>),
+    Voices(w::VoiceCatalog),
     /// The models one connection offers for one role.
     Models {
         connection: String,
