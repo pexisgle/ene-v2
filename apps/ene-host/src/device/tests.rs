@@ -163,7 +163,7 @@ async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects
             .await
             .is_err()
     );
-    assert!(sent(&mut fixture.inbox).is_empty());
+    assert_eq!(sent(&mut fixture.inbox).len(), 0);
     let (id, answer) = fixture.offer("work.read").await?;
     assert_eq!(ids(&sent(&mut fixture.inbox)), [("operation", id.clone())]);
     let number = fixture.number;
@@ -187,8 +187,8 @@ async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects
             })
         })
         .await?;
-    assert!(sent(&mut inbox).is_empty());
-    assert!(sent(&mut later).is_empty());
+    assert_eq!(sent(&mut inbox).len(), 0);
+    assert_eq!(sent(&mut later).len(), 0);
     fixture
         .host
         .call(move |actor| Box::pin(async move { result(actor, "laptop", finished(&id)) }))
