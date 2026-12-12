@@ -508,6 +508,10 @@ mod tests {
         }
     }
 
+    fn same_json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).expect("json")
+    }
+
     #[test]
     fn a_setting_writes_its_key_and_an_empty_value_removes_it() {
         let number = w::SettingField {
@@ -521,14 +525,20 @@ mod tests {
             ..Default::default()
         };
         let json = with_setting(r#"{"language":"ja"}"#, &number, "768").expect("json");
-        assert_eq!(json, r#"{"dimensions":768,"language":"ja"}"#);
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"dimensions":768,"language":"ja"}"#)
+        );
         let json = with_setting(&json, &choice, "low").expect("json");
         assert_eq!(
-            json,
-            r#"{"dimensions":768,"language":"ja","reasoning_effort":"low"}"#
+            same_json(&json),
+            same_json(r#"{"dimensions":768,"language":"ja","reasoning_effort":"low"}"#)
         );
         let json = with_setting(&json, &choice, "").expect("json");
-        assert_eq!(json, r#"{"dimensions":768,"language":"ja"}"#);
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"dimensions":768,"language":"ja"}"#)
+        );
         assert!(with_setting("not json", &choice, "low").is_none());
     }
 
@@ -543,6 +553,9 @@ mod tests {
         let old = [field("reasoning_effort", "")];
         let new = [field("dimensions", "1024")];
         let json = for_model(r#"{"reasoning_effort":"low","language":"ja"}"#, &old, &new);
-        assert_eq!(json, r#"{"dimensions":1024,"language":"ja"}"#);
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"dimensions":1024,"language":"ja"}"#)
+        );
     }
 }
