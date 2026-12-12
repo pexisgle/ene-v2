@@ -32,6 +32,9 @@ enum Answer {
     Now(&'static str),
     /// Stream this text only once `delay` has passed.
     Late(Duration, &'static str),
+    /// Search the memories at once, then stream this text once `delay` has
+    /// passed.
+    Act(Duration, &'static str),
     /// Fail the request.
     Fail,
 }
@@ -83,9 +86,13 @@ impl Script {
         } else {
             self.head
         };
+        let acted = request["messages"].to_string().contains(r#""role":"tool""#);
         let (text, delay) = match answer {
+            Answer::Act(..) if !acted => {
+                return ([("content-type", "text/event-stream")], search_call()).into_response();
+            }
             Answer::Now(text) => (Some(text), None),
-            Answer::Late(delay, text) => (Some(text), Some(delay)),
+            Answer::Late(delay, text) | Answer::Act(delay, text) => (Some(text), Some(delay)),
             Answer::Fail => (None, None),
         };
         if let Some(delay) = delay {
@@ -122,6 +129,34 @@ fn sse(text: &str) -> String {
         ),
         chunk(serde_json::json!({}), Some("stop")),
         "data: [DONE]\n\n"
+    )
+}
+
+/// The event stream of an answer that searches the memories.
+fn search_call() -> String {
+    let call = serde_json::json!({
+        "index": 0,
+        "id": "call-1",
+        "type": "function",
+        "function": {"name": "memory", "arguments": r#"{"action":"search","text":"雨"}"#},
+    });
+    let event = |delta: serde_json::Value, finish: Option<&str>| {
+        let event = serde_json::json!({
+            "id": "fixture",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "fixture",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        });
+        format!("data: {event}\n\n")
+    };
+    format!(
+        "{}{}data: [DONE]\n\n",
+        event(
+            serde_json::json!({"role": "assistant", "tool_calls": [call]}),
+            None
+        ),
+        event(serde_json::json!({}), Some("tool_calls")),
     )
 }
 
@@ -250,6 +285,15 @@ async fn fixture(script: Arc<Script>, roles: &[Role], device: bool) -> Result<Fi
 /// Utters one spoken turn at the companion, as a committed transcript does when
 /// one companion alone hears it.
 async fn spoken_turn(host: &Host, text: &str) -> Result<()> {
+    spoken_turn_with(host, text, None).await
+}
+
+/// Utters one spoken turn that opens with `draft`, when it was written for it.
+async fn spoken_turn_with(
+    host: &Host,
+    text: &str,
+    draft: Option<crate::chat::Draft>,
+) -> Result<()> {
     let text = text.to_owned();
     host.call(move |actor| {
         Box::pin(async move {
@@ -258,7 +302,7 @@ async fn spoken_turn(host: &Host, text: &str) -> Result<()> {
                 crate::voice::latency::TurnTrace::new(),
             ));
             actor
-                .send_group_with_trace(vec![companion], text, Some(trace), None)
+                .send_group_with_trace(vec![companion], text, Some(trace), draft)
                 .await?;
             Ok(())
         })
@@ -338,6 +382,44 @@ fn assistants(rows: &[(String, String, String)]) -> Vec<(String, String)> {
     rows.iter()
         .filter(|(role, ..)| role == "assistant")
         .map(|(_, text, turn)| (text.clone(), turn.clone()))
+        .collect()
+}
+
+/// Drafts the quick reply for `text`, as a pause in the speaker's utterance
+/// does.
+async fn draft(host: &Host, text: &str) -> Result<crate::chat::Draft> {
+    let companion = host
+        .call(|actor| Box::pin(async move { actor.companion("ene").await }))
+        .await?;
+    crate::chat::start_draft(host, companion, text.to_owned()).await
+}
+
+/// Waits until the fixture has answered `count` requests.
+async fn asked(script: &Script, count: usize) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while script.asked.lock().len() < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Reads turns until one completes, past the ones a later input replaced.
+async fn completed(events: &mut tokio::sync::broadcast::Receiver<w::Event>) -> Result<Heard> {
+    loop {
+        let heard = hear_out(events).await?;
+        if heard.outcome.outcome == w::Outcome::Completed {
+            return Ok(heard);
+        }
+    }
+}
+
+/// The user messages of one journal.
+fn users(rows: &[(String, String, String)]) -> Vec<String> {
+    rows.iter()
+        .filter(|(role, ..)| role == "user")
+        .map(|(_, text, _)| text.clone())
         .collect()
 }
 
@@ -707,5 +789,128 @@ async fn a_companion_without_a_quick_reply_model_answers_with_the_head_alone() -
     assert_eq!(asked[0].model, "fixture");
     assert!(!asked[0].messages.contains("直前の自分の発言は即答です"));
     assert_eq!(assistants(&journal(&fixture.host).await?).len(), 1);
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn a_draft_writes_the_quick_reply_unseen_and_only_the_turn_for_its_words_opens_with_it()
+-> Result<()> {
+    let script = Script::new(Answer::Now(QUICK_REPLY_REPLY), Answer::Now(HEAD_REPLY));
+    let mut fixture = fixture(
+        Arc::clone(&script),
+        &[Role::Dialogue, Role::QuickReply],
+        false,
+    )
+    .await?;
+    let written = draft(&fixture.host, "明日の天気を調べて").await?;
+    asked(&script, 1).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing of a draft is shown or kept before its turn exists.
+    while let Ok(event) = fixture.events.try_recv() {
+        assert!(
+            !matches!(event.payload, Some(Payload::Delta(_) | Payload::Message(_))),
+            "the draft reached the client: {event:?}"
+        );
+    }
+    assert_eq!(
+        journal(&fixture.host).await?.len(),
+        0,
+        "the draft was saved"
+    );
+    spoken_turn_with(&fixture.host, "明日の天気を調べて", Some(written)).await?;
+    let heard = completed(&mut fixture.events).await?;
+    let models: Vec<String> = script
+        .asked
+        .lock()
+        .iter()
+        .map(|asked| asked.model.clone())
+        .collect();
+    assert_eq!(
+        models,
+        [QUICK_REPLY_MODEL, "fixture"],
+        "the turn asked the quick reply again instead of taking the draft"
+    );
+    assert!(
+        heard.shown.iter().any(|text| text.contains("わかった")),
+        "{:?}",
+        heard.shown
+    );
+    let spoken = assistants(&journal(&fixture.host).await?);
+    let texts: Vec<&str> = spoken.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(texts, [QUICK_REPLY_REPLY, HEAD_REPLY]);
+    // A draft written for other words answers nothing: the turn asks afresh.
+    let stale = draft(&fixture.host, "今日は雨だね").await?;
+    asked(&script, 3).await?;
+    spoken_turn_with(&fixture.host, "明日の天気を調べて", Some(stale)).await?;
+    completed(&mut fixture.events).await?;
+    let models: Vec<String> = script
+        .asked
+        .lock()
+        .iter()
+        .map(|asked| asked.model.clone())
+        .collect();
+    assert_eq!(
+        models[3..],
+        [QUICK_REPLY_MODEL, "fixture"],
+        "a stale draft answered the turn"
+    );
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn a_remark_made_before_the_answer_folds_into_the_input_nobody_answered_yet() -> Result<()> {
+    let script = Script::new(
+        Answer::Now(QUICK_REPLY_REPLY),
+        Answer::Late(Duration::from_millis(600), HEAD_REPLY),
+    );
+    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue], false).await?;
+    spoken_turn(&fixture.host, "今日は雨だったんだよね").await?;
+    asked(&script, 1).await?;
+    spoken_turn(&fixture.host, "そして明日は晴れるって").await?;
+    completed(&mut fixture.events).await?;
+    let rows = journal(&fixture.host).await?;
+    assert_eq!(
+        users(&rows),
+        ["今日は雨だったんだよね\nそして明日は晴れるって"],
+        "the history kept the two halves apart"
+    );
+    assert_eq!(assistants(&rows).len(), 1, "both halves were answered");
+    let last = script
+        .asked
+        .lock()
+        .last()
+        .cloned()
+        .context("nothing was asked")?;
+    let (_, input) = messages(&last)
+        .pop()
+        .context("the request carried nothing")?;
+    assert!(
+        input.contains("今日は雨") && input.contains("明日は晴れる"),
+        "the answer was asked for half the input: {input}"
+    );
+    // An answered input stays as it was: what follows is a new one.
+    spoken_turn(&fixture.host, "ありがとう").await?;
+    completed(&mut fixture.events).await?;
+    assert_eq!(users(&journal(&fixture.host).await?).len(), 2);
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn a_remark_after_the_turn_acted_is_a_new_input() -> Result<()> {
+    let script = Script::new(
+        Answer::Now(QUICK_REPLY_REPLY),
+        Answer::Act(Duration::from_millis(600), HEAD_REPLY),
+    );
+    let mut fixture = fixture(Arc::clone(&script), &[Role::Dialogue], false).await?;
+    spoken_turn(&fixture.host, "今日は雨だったんだよね").await?;
+    // The second request carries the search's result: the turn has acted.
+    asked(&script, 2).await?;
+    spoken_turn(&fixture.host, "そして明日は晴れるって").await?;
+    completed(&mut fixture.events).await?;
+    assert_eq!(
+        users(&journal(&fixture.host).await?),
+        ["今日は雨だったんだよね", "そして明日は晴れるって"],
+        "an input the turn had acted on was rewritten"
+    );
     fixture.finish().await
 }

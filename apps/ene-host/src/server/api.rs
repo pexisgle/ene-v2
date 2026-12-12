@@ -383,9 +383,12 @@ struct SttSession {
     buffer: Vec<u8>,
     pass: Option<Pass>,
     /// What the last pass heard, the bytes it covered, and the draft it began.
-    heard: Option<(usize, String, Option<crate::chat::SpeculativeTurn>)>,
+    heard: Option<(usize, String, Option<crate::chat::Draft>)>,
     interrupted: bool,
     finished: bool,
+    /// Holds back a voice that has not started on this device while the
+    /// speaker talks.
+    _listening: Option<crate::voice::Listening>,
 }
 
 impl SttSession {
@@ -401,6 +404,7 @@ impl SttSession {
             heard: None,
             interrupted: false,
             finished: false,
+            _listening: None,
         }
     }
 
@@ -444,6 +448,11 @@ impl SttSession {
                 .await
                 .map_err(rpc)?;
         let push_to_talk = start.push_to_talk;
+        self._listening = Some(
+            crate::voice::Listening::start(&self.host, start.device_id.clone())
+                .await
+                .map_err(rpc)?,
+        );
         self.start = Some((start, resolved));
         if push_to_talk {
             self.interrupt().await?;
@@ -484,7 +493,7 @@ impl SttSession {
         }
         let (model, rate) = (resolved.model.clone(), start.sample_rate);
         self.cancel_pass();
-        self.trace.lock().speculative_started();
+        self.trace.lock().pass_started();
         let pcm = self.buffer.clone();
         let token = self.host.shutdown.child_token();
         let cancel = token.clone();
@@ -523,26 +532,28 @@ impl SttSession {
         Ok(vec![answer])
     }
 
-    /// Starts the draft the finished turn reuses, when one companion listens.
-    async fn draft(&self, text: &str) -> Option<crate::chat::SpeculativeTurn> {
+    /// Starts the draft the finished turn opens with, when one companion
+    /// listens.
+    async fn draft(&self, text: &str) -> Option<crate::chat::Draft> {
         let companions = &self.start.as_ref()?.1.companions;
         let [companion] = companions.as_slice() else {
             return None;
         };
-        crate::chat::start_speculative_turn(&self.host, companion.clone(), text.to_owned())
+        crate::chat::start_draft(&self.host, companion.clone(), text.to_owned())
             .await
             .inspect_err(|error| tracing::debug!(%error, "the draft was not started"))
             .ok()
     }
 
     /// The speaker finished: answers with the final transcript and hands it to
-    /// the companions, unless it was only a backchannel while one was speaking.
+    /// the companions, unless it was only a backchannel while one was speaking
+    /// or preparing a reply, which then goes on as it was.
     async fn end(&mut self) -> Result<Vec<w::Transcription>, ConnectError> {
         self.trace.lock().commit_received();
         let start = self.started()?.0.clone();
         let (text, hit, draft) = self.transcript().await?;
         self.trace.lock().stt_done(hit);
-        if ene_core::utterance::is_backchannel(&text) && self.speaking().await? {
+        if ene_core::utterance::is_backchannel(&text) && self.busy().await? {
             return Ok(vec![w::Transcription {
                 text,
                 is_final: true,
@@ -567,7 +578,7 @@ impl SttSession {
     /// The final transcript, reusing the pass that already covers all of it.
     async fn transcript(
         &mut self,
-    ) -> Result<(String, bool, Option<crate::chat::SpeculativeTurn>), ConnectError> {
+    ) -> Result<(String, bool, Option<crate::chat::Draft>), ConnectError> {
         let covered = self.buffer.len();
         if let Some((at, text, draft)) = self.heard.take()
             && at == covered
@@ -613,13 +624,11 @@ impl SttSession {
             .map_err(rpc)
     }
 
-    /// Whether a companion is still speaking on this device.
-    async fn speaking(&self) -> Result<bool, ConnectError> {
+    /// Whether a companion on this device is speaking or preparing a reply.
+    async fn busy(&self) -> Result<bool, ConnectError> {
         let device = self.started()?.0.device_id.clone();
         self.host
-            .call(move |actor| {
-                Box::pin(async move { Ok(crate::voice::speaking_on(actor, &device).is_some()) })
-            })
+            .call(move |actor| Box::pin(async move { Ok(crate::voice::busy_on(actor, &device)) }))
             .await
             .map_err(rpc)
     }

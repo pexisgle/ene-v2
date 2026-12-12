@@ -229,6 +229,29 @@ impl Journal {
         Ok(rows.into_iter().collect())
     }
 
+    /// Replaces the last message when it is the user message of `turn`, which
+    /// is how a spoken input nobody answered yet takes in what the speaker went
+    /// on to say. `false` when the last message is anything else.
+    pub(crate) async fn rewrite_last(&self, turn: &str, message: &Message) -> Result<bool> {
+        let Some(last) = self.length.checked_sub(1) else {
+            return Ok(false);
+        };
+        let rewritten = sqlx::query(
+            "UPDATE conversation_messages SET id=?,turn_id=?,text=?,time=?
+             WHERE companion_id=? AND position=? AND turn_id=? AND role='user'",
+        )
+        .bind(&message.id)
+        .bind(&message.turn_id)
+        .bind(&message.text)
+        .bind(message.time)
+        .bind(&self.companion)
+        .bind(i64::try_from(last)?)
+        .bind(turn)
+        .execute(&self.db)
+        .await?;
+        Ok(rewritten.rows_affected() == 1)
+    }
+
     pub(crate) async fn append(&mut self, record: Record) -> Result<()> {
         ensure!(
             !self.shutdown.is_cancelled(),

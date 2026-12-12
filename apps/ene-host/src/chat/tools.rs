@@ -73,6 +73,15 @@ pub(super) async fn execute_tool(
 ) -> Result<String> {
     let input = call.function.arguments;
     let name = call.function.name;
+    // A turn that acted has answered: what the speaker says next is new.
+    let companion = dialogue.companion.clone();
+    host.call(move |actor| {
+        Box::pin(async move {
+            actor.conversations.unanswered.remove(&companion);
+            Ok(())
+        })
+    })
+    .await?;
     if name.as_str().starts_with("device_") {
         return super::capabilities::invoke(&host, &dialogue, name.as_str(), input).await;
     }

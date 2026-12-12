@@ -119,6 +119,19 @@ impl Utterance {
     }
 }
 
+impl Utterance {
+    /// Waits until nobody is talking on this utterance's device, so a voice
+    /// starts only once the speaker is done. `false` when it was cancelled
+    /// meanwhile.
+    async fn wait_for_speaker(&self) -> bool {
+        let mut route = self.host.audio_route.clone();
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            free = route.wait_for(|route| !route.listening.contains(&self.device_id)) => free.is_ok(),
+        }
+    }
+}
+
 /// The engine one utterance speaks through.
 struct Engine {
     model: Arc<Model>,
@@ -711,6 +724,9 @@ impl<'a> Pacing<'a> {
                 "speech exceeds audio budget"
             );
             if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            if !self.started && !self.utterance.wait_for_speaker().await {
                 return Ok(false);
             }
             let duration = audio_duration(packet.len());

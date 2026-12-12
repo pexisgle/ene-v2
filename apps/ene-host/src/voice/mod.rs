@@ -285,6 +285,67 @@ pub(crate) fn speaking_on(actor: &Actor, device: &str) -> Option<String> {
     (active.device_id == device).then(|| companion.clone())
 }
 
+/// Whether a companion on `device` is speaking or still preparing its reply.
+pub(crate) fn busy_on(actor: &Actor, device: &str) -> bool {
+    speaking_on(actor, device).is_some()
+        || actor.conversations.turns.iter().any(|(companion, turn)| {
+            !turn.cancel.is_cancelled()
+                && actor
+                    .activations
+                    .get(companion.as_str())
+                    .is_some_and(|active| active.device_id == device)
+        })
+}
+
+/// One open input stream on a device. While any is open, a voice that has not
+/// started there waits, so a reply never starts talking over the speaker;
+/// one already playing keeps playing until the speaker is judged to interrupt.
+pub(crate) struct Listening {
+    host: Host,
+    device: String,
+}
+
+impl Listening {
+    pub(crate) async fn start(host: &Host, device: String) -> Result<Self> {
+        let listening = device.clone();
+        host.call(move |actor| {
+            Box::pin(async move {
+                *actor.speech.listening.entry(listening).or_default() += 1;
+                actor.sync_audio_route();
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(Self {
+            host: host.clone(),
+            device,
+        })
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let device = std::mem::take(&mut self.device);
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            let _stopped = host
+                .call(move |actor| {
+                    Box::pin(async move {
+                        if let Some(open) = actor.speech.listening.get_mut(&device) {
+                            *open -= 1;
+                            if *open == 0 {
+                                actor.speech.listening.remove(&device);
+                            }
+                        }
+                        actor.sync_audio_route();
+                        Ok::<(), anyhow::Error>(())
+                    })
+                })
+                .await;
+        });
+    }
+}
+
 pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
     if let Some(previous) = actor.speech.speaking.remove(companion) {
         previous.cancel();
@@ -452,7 +513,7 @@ pub(crate) async fn submit_voice_transcript(
     (device, generation): (String, u64),
     text: String,
     trace: Option<Arc<parking_lot::Mutex<latency::TurnTrace>>>,
-    speculative: Option<crate::chat::SpeculativeTurn>,
+    draft: Option<crate::chat::Draft>,
 ) -> Result<w::Transcription> {
     // A transcript with nothing actionable - bare punctuation or a noise tag
     // like "[雑音]" - answers the client without ever starting a turn.
@@ -485,7 +546,7 @@ pub(crate) async fn submit_voice_transcript(
                         .is_some_and(|active| active.device_id == device)
                 });
                 actor
-                    .send_group_with_trace(companions, text, trace, speculative)
+                    .send_group_with_trace(companions, text, trace, draft)
                     .await
             })
         })
