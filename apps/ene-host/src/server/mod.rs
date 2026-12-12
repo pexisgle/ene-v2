@@ -45,7 +45,6 @@ pub async fn run(args: HostArgs) -> Result<()> {
     if args.reset_history {
         return Ok(());
     }
-    std::fs::create_dir_all(state.join("avatars"))?;
     let seeds = crate::character::bundled::assets_dir(args.assets_dir.as_deref())
         .map_or_else(Vec::new, |assets| crate::character::bundled::load(&assets));
     let (host, actor) = Actor::start_with(state.clone(), seeds).await?;

@@ -86,6 +86,10 @@ message CharacterPackage {
   repeated string warnings = 7;
   repeated Voice voices = 8;
 }
+// A stored VRM, read by the SHA-256 ID that materials and companions name.
+message Avatar {
+  bytes data = 1;
+}
 message ExportRequest {
   string companion_id = 1;
   bool profile = 2;
@@ -693,6 +697,7 @@ service HostService {
   rpc DeleteCompanion(Id) returns (Empty);
   rpc ExportCharacter(ExportRequest) returns (CharacterPackage);
   rpc ImportCharacter(CharacterPackage) returns (Character);
+  rpc GetAvatar(Id) returns (Avatar);
 }
 
 service ChatService {

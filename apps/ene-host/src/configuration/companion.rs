@@ -7,7 +7,7 @@ pub(super) fn validate(value: &w::Companion) -> Result<()> {
         return Err(invalid("companion name required"));
     }
     super::validate_profile(&value.profile)?;
-    if value.avatar.len() > 4096
+    if !(value.avatar.is_empty() || crate::character::is_avatar_id(&value.avatar))
         || value.voices.len() > 32
         || !value.voices.iter().all(valid_voice)
         || value

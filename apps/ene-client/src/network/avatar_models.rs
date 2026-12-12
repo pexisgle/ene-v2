@@ -1,8 +1,8 @@
 use super::*;
-use crate::overlay::models::{InstalledModels, ModelSources, bundled};
+use crate::overlay::models::{InstalledModels, ModelSources};
 use connectrpc::ErrorCode;
 use sha2::{Digest as _, Sha256};
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 type Host = w::HostServiceClient<HttpClient>;
 
@@ -24,7 +24,7 @@ struct Desired {
 /// avatar download.
 struct Appearance {
     snapshot: w::Snapshot,
-    remote: Option<Host>,
+    host: Option<Host>,
 }
 
 /// The fields model resolution reads, taken out of a full host snapshot.
@@ -60,7 +60,7 @@ impl AvatarModels {
         }
     }
 
-    pub(crate) fn snapshot(&self, snapshot: &w::Snapshot, remote: Option<&Host>) {
+    pub(crate) fn snapshot(&self, snapshot: &w::Snapshot, host: Option<&Host>) {
         let companions = avatar_fields(snapshot);
         self.desired.send_if_modified(|desired| {
             if desired
@@ -75,7 +75,7 @@ impl AvatarModels {
                     companions,
                     ..Default::default()
                 },
-                remote: remote.cloned(),
+                host: host.cloned(),
             }));
             true
         });
@@ -121,10 +121,10 @@ async fn reconcile(
             retry = model.is_none()
                 && appearance
                     .as_ref()
-                    .is_some_and(|target| target.remote.is_some());
+                    .is_some_and(|target| target.host.is_some());
         }
         if let (Some(appearance), Some(generation)) = (appearance, generation) {
-            if retry && let Some(remote) = &appearance.remote {
+            if retry && let Some(host) = &appearance.host {
                 retry = tokio::select! {
                     biased;
                     changed = changes.changed() => {
@@ -135,7 +135,7 @@ async fn reconcile(
                         if changed.is_err() { return; }
                         continue;
                     },
-                    retry = resolve(remote, &appearance.snapshot, &mut downloaded) => retry,
+                    retry = resolve(host, &appearance.snapshot, &mut downloaded) => retry,
                 };
             }
             let _result = renderer
@@ -145,7 +145,6 @@ async fn reconcile(
                     &mut installed,
                     ModelSources {
                         assets: &assets,
-                        local: appearance.remote.is_none(),
                         scale,
                         override_model: model.as_deref(),
                         downloaded: &downloaded,
@@ -164,8 +163,11 @@ async fn reconcile(
     }
 }
 
+/// Fetches each avatar the companions use that is not cached yet. The same
+/// for the host on this PC and on another: an avatar is read by its ID and
+/// kept under it, and a body that does not match the ID is never used.
 async fn resolve(
-    clients: &Host,
+    host: &Host,
     snapshot: &w::Snapshot,
     downloaded: &mut HashMap<String, Option<PathBuf>>,
 ) -> bool {
@@ -174,19 +176,14 @@ async fn resolve(
     };
     let cache = dirs.cache_dir().join("avatars");
     let mut retry = false;
-    let mut visited = HashSet::new();
     for companion in &snapshot.companions {
-        let name = companion.avatar.trim();
-        if name.is_empty()
-            || bundled(name).is_some()
-            || downloaded.contains_key(&companion.id)
-            || !visited.insert(companion.id.clone())
-        {
+        let id = companion.avatar.trim();
+        if id.is_empty() || downloaded.contains_key(id) {
             continue;
         }
-        match fetch(clients, &cache, &companion.id).await {
+        match fetch(host, &cache, id).await {
             Ok(path) => {
-                downloaded.insert(companion.id.clone(), path);
+                downloaded.insert(id.to_owned(), path);
             }
             Err(_) => retry = true,
         }
@@ -194,16 +191,23 @@ async fn resolve(
     retry
 }
 
-async fn fetch(clients: &Host, cache: &Path, companion: &str) -> Result<Option<PathBuf>> {
-    let result = clients
-        .export_character(w::ExportRequest {
-            companion_id: companion.into(),
-            avatar: true,
+async fn fetch(host: &Host, cache: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let name = format!("{id}.vrm");
+    let path = cache.join(&name);
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    if path.is_file() {
+        return Ok(Some(path));
+    }
+    let result = host
+        .get_avatar(w::Id {
+            id: id.into(),
             ..Default::default()
         })
         .await;
-    let package = match result {
-        Ok(package) => package.into_owned(),
+    let data = match result {
+        Ok(avatar) => avatar.into_owned().data,
         Err(error) => match error.code {
             ErrorCode::InvalidArgument
             | ErrorCode::NotFound
@@ -213,26 +217,15 @@ async fn fetch(clients: &Host, cache: &Path, companion: &str) -> Result<Option<P
             _ => return Err(error.into()),
         },
     };
-    if package.avatar.is_empty() || package.avatar.len() > 32 * 1024 * 1024 {
+    if hex::encode(Sha256::digest(&data)) != id {
         return Ok(None);
     }
-    let name = format!(
-        "{}.vrm",
-        base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            Sha256::digest(&package.avatar)
-        )
-    );
     let cache = cache.to_owned();
     tokio::task::spawn_blocking(move || {
         if let Some(parent) = cache.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let dir = private_fs::PrivateDir::ensure(&cache)?;
-        let path = cache.join(&name);
-        if !path.is_file() {
-            dir.write_atomic_durable(&name, &package.avatar)?;
-        }
+        private_fs::PrivateDir::ensure(&cache)?.write_atomic_durable(&name, &data)?;
         Ok(Some(path))
     })
     .await?
@@ -265,7 +258,7 @@ mod tests {
         let snapshot = w::Snapshot {
             companions: vec![w::Companion {
                 id: "custom".into(),
-                avatar: "custom.vrm".into(),
+                avatar: "a".repeat(64),
                 ..Default::default()
             }],
             ..Default::default()
@@ -274,7 +267,8 @@ mod tests {
         assert!(resolve(&host, &snapshot, &mut downloaded).await);
         assert!(!resolve(&host, &snapshot, &mut downloaded).await);
         server.await??;
-        assert_eq!(downloaded.get("custom"), Some(&None));
+        // The empty body does not match the ID, so it is never used.
+        assert_eq!(downloaded.get(&"a".repeat(64)), Some(&None));
         assert!(!resolve(&host, &snapshot, &mut downloaded).await);
         Ok(())
     }
