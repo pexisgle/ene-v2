@@ -45,6 +45,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
 rquickjs = { version = "0.15", features = ["loader"] }
 
 [lints]

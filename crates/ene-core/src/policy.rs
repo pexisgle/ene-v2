@@ -142,12 +142,29 @@ impl Action {
     }
 }
 
-/// A saved rule: `operation(pattern)` with an effect.
+/// A saved rule: `receiver: operation(pattern)` with an effect, and, when
+/// `arguments` is set, only for a call with exactly those arguments.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Rule<'a> {
+    /// Empty covers every receiver.
+    pub receiver: &'a str,
     pub operation: &'a str,
     pub pattern: &'a str,
+    pub arguments: Option<&'a Map<String, Value>>,
     pub effect: RuleEffect,
+}
+
+/// Argument keys that make a call a command, which "always allow" covers only
+/// with the very same arguments.
+const COMMAND_KEYS: &[&str] = &["command", "cmd", "script"];
+
+/// The arguments an "always allow" of `action` is bound to: all of them for a
+/// command, none (any arguments) otherwise.
+pub fn always_arguments(action: &Action) -> Option<&Map<String, Value>> {
+    COMMAND_KEYS
+        .iter()
+        .any(|key| action.arguments.contains_key(*key))
+        .then_some(&action.arguments)
 }
 
 impl Rule<'_> {
@@ -155,7 +172,12 @@ impl Rule<'_> {
     /// target and never one that climbs out with `..`; an ask or deny pattern
     /// needs only one, so a call cannot hide a target from it.
     pub fn matches(&self, action: &Action) -> bool {
-        if !operation_matches(self.operation, &action.operation) {
+        if !operation_matches(self.operation, &action.operation)
+            || !(self.receiver.is_empty() || self.receiver == action.receiver)
+            || self
+                .arguments
+                .is_some_and(|arguments| *arguments != action.arguments)
+        {
             return false;
         }
         if self.pattern.is_empty() {
@@ -202,13 +224,17 @@ pub enum Gate {
     Deny,
 }
 
-pub fn gate(action: &Action, rules: &[Rule<'_>], mode: Mode) -> Gate {
-    let strongest = rules
+/// The strongest effect among the rules that cover `action`.
+pub fn ruled(action: &Action, rules: &[Rule<'_>]) -> Option<RuleEffect> {
+    rules
         .iter()
         .filter(|rule| rule.matches(action))
         .map(|rule| rule.effect)
-        .max();
-    match strongest {
+        .max()
+}
+
+pub fn gate(action: &Action, rules: &[Rule<'_>], mode: Mode) -> Gate {
+    match ruled(action, rules) {
         Some(RuleEffect::Deny) => Gate::Deny,
         Some(RuleEffect::Ask) => Gate::Ask,
         Some(RuleEffect::Allow) => Gate::Allow,
@@ -275,10 +301,42 @@ mod tests {
 
     fn rule<'a>(operation: &'a str, pattern: &'a str, effect: RuleEffect) -> Rule<'a> {
         Rule {
+            receiver: "",
             operation,
             pattern,
+            arguments: None,
             effect,
         }
+    }
+
+    #[test]
+    fn an_allow_covers_only_its_receiver_and_a_command_only_its_arguments() -> Result<()> {
+        let mcp = |receiver: &str, arguments: Value| -> Result<Action> {
+            let Value::Object(arguments) = arguments else {
+                anyhow::bail!("object required");
+            };
+            Action::new(receiver, "create_issue", arguments)
+        };
+        let issue = mcp("mcp/a", json!({"title": "x"}))?;
+        assert_eq!(always_arguments(&issue), None);
+        let allow_a = Rule {
+            receiver: "mcp/a",
+            ..rule("create_issue", "", RuleEffect::Allow)
+        };
+        assert_eq!(gate(&issue, &[allow_a], Mode::Standard), Gate::Allow);
+        let elsewhere = mcp("mcp/b", json!({"title": "x"}))?;
+        assert_eq!(gate(&elsewhere, &[allow_a], Mode::Standard), Gate::Ask);
+        let ls = action("work.run", json!({"command": "ls"}))?;
+        let bound = always_arguments(&ls).cloned();
+        let allow_ls = Rule {
+            receiver: "workspace/local",
+            arguments: bound.as_ref(),
+            ..rule("work.run", "", RuleEffect::Allow)
+        };
+        assert_eq!(gate(&ls, &[allow_ls], Mode::Standard), Gate::Allow);
+        let rm = action("work.run", json!({"command": "rm -rf ."}))?;
+        assert_eq!(gate(&rm, &[allow_ls], Mode::Standard), Gate::Ask);
+        Ok(())
     }
 
     #[test]

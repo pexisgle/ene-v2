@@ -209,9 +209,28 @@ fn contained(relative: &Path) -> bool {
 }
 
 fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    unzip(
+        std::fs::File::open(archive)?,
+        destination,
+        usize::MAX,
+        u64::MAX,
+    )
+}
+
+/// Unpacks a zip into `destination`, refusing entries that leave it, links,
+/// and archives with more than `files` entries or `bytes` unpacked.
+pub(crate) fn unzip(
+    archive: impl std::io::Read + std::io::Seek,
+    destination: &Path,
+    files: usize,
+    bytes: u64,
+) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(archive)?;
+    anyhow::ensure!(zip.len() <= files, "the archive holds too many files");
+    let mut budget = bytes;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
+        anyhow::ensure!(!entry.is_symlink(), "the archive holds a link");
         let relative = entry
             .enclosed_name()
             .filter(|path| contained(path))
@@ -225,7 +244,11 @@ fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = std::fs::File::create(&path)?;
-        std::io::copy(&mut entry, &mut file)?;
+        let mut limited = std::io::Read::take(&mut entry, budget.saturating_add(1));
+        let written = std::io::copy(&mut limited, &mut file)?;
+        budget = budget
+            .checked_sub(written)
+            .context("the archive unpacks too large")?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt as _;
