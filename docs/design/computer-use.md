@@ -2,7 +2,7 @@
 
 この文書は、画面操作（ComputerUse）の専用コードをなくし、[cua-driver](https://github.com/trycua/cua) と [computer-use-linux](https://github.com/agent-sh/computer-use-linux) を使うクライアントプラグインに置き換える変更の計画です。**まだ実装していません**（2026-12-11 時点）。実装が終わったら、残すべき内容を [プラグイン拡張](plugins.md)・[クライアント設計](client.md)・[作業実行の設計](work.md) へ移して、この文書を削除します。
 
-[端末の接続を 1 本にまとめる変更計画](device-connection.md) と [設定の API を作り直す変更計画](settings-service.md) の後に実装します。
+[設定の API を作り直す変更計画](settings-service.md) の後に実装します。端末との接続の形は [クライアント設計](client.md#端末とホストの接続) を参照してください。
 
 ## 方針
 

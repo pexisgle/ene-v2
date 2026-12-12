@@ -83,8 +83,8 @@ impl DeviceAccess {
         }
     }
 
-    fn declare(&self, device: &mut w::Device, watch_supported: bool) {
-        device.eyes_enabled = self.eyes;
+    /// Declares the eyes and the screen input only while they are on here.
+    fn declare(&self, device: &mut w::DeviceHello, watch_supported: bool) {
         device
             .capabilities
             .retain(|cap| cap.name != "eye.watch" && cap.name != "desktop.input");
@@ -103,7 +103,7 @@ pub(crate) struct Network {
     pub remote_config: PathBuf,
     pub local_host: Option<PathBuf>,
     pub assets: PathBuf,
-    pub device: w::Device,
+    pub device: w::DeviceHello,
     pub access: watch::Receiver<DeviceAccess>,
     pub renderer: Option<Renderer>,
     pub plugins: std::sync::Arc<[crate::plugins::ClientPlugin]>,
@@ -166,7 +166,7 @@ pub(crate) enum Action {
     Import(PathBuf),
     Export(w::ExportRequest, PathBuf),
     Activate(String),
-    DeviceCapabilities(w::DeviceCapabilityChange),
+    Grant(w::CapabilityGrant),
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
@@ -238,6 +238,7 @@ struct ConnectionState {
     requests: mpsc::Receiver<Action>,
     activation: watch::Sender<Vec<w::Activation>>,
     avatars: Option<AvatarModels>,
+    operations: operations::Store,
 }
 
 impl Network {
@@ -295,6 +296,7 @@ impl Network {
             requests,
             activation,
             avatars,
+            operations: operations::Store::default(),
         };
         while !self.stop.is_cancelled() {
             match self.attempt(&connection, &mut state).await {

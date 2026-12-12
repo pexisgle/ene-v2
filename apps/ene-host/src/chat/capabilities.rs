@@ -112,7 +112,17 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
                             partial_text: String::new(),
                         },
                     );
-                    crate::verification_tests::body_operation_stream(actor)
+                    let body = w::Capability {
+                        name: "body.motion".into(),
+                        schema_json: "{}".into(),
+                        read_only: true,
+                        dialogue: true,
+                        ..Default::default()
+                    };
+                    let (_, mut stream) =
+                        crate::device::connect(actor, "desktop", vec![body]).await?;
+                    while stream.try_recv().is_ok() {}
+                    Ok(stream)
                 })
             }
         })

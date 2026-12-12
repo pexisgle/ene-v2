@@ -160,10 +160,14 @@ pub(crate) struct Actor {
     pub audio_route: tokio::sync::watch::Sender<Arc<AudioRoute>>,
     /// Who may speak and over what.
     pub speech: Speech,
-    pub devices: HashMap<ClientId, w::Device>,
+    pub devices: HashMap<ClientId, crate::device::Device>,
     pub device_ops: HashMap<String, crate::device::Dispatch>,
-    pub operations: HashMap<(String, u64), broadcast::Sender<w::DeviceOperation>>,
+    /// The newest screen report of each device.
     pub observations: HashMap<String, crate::device::perception::Observation>,
+    /// When the person last spoke to each companion.
+    pub talked: HashMap<String, tokio::time::Instant>,
+    /// When each companion last reacted to a touch.
+    pub touched: HashMap<String, tokio::time::Instant>,
     pub eye_generation: u64,
     pub device_grants: Vec<String>,
     pub managed_device: Option<ClientId>,
@@ -214,8 +218,9 @@ impl Actor {
             devices: HashMap::new(),
             device_ops: HashMap::new(),
             device_frames: HashMap::new(),
-            operations: HashMap::new(),
             observations: HashMap::new(),
+            talked: HashMap::new(),
+            touched: HashMap::new(),
             eye_generation: 0,
             managed_device: std::env::var("ENE_HOST_LOCAL_DEVICE_ID")
                 .ok()
@@ -490,7 +495,11 @@ impl Actor {
                 })
                 .map(|pending| pending.card.clone())
                 .collect(),
-            devices: self.devices.values().cloned().collect(),
+            devices: self
+                .devices
+                .iter()
+                .map(|(id, device)| device.wire(id.as_str()))
+                .collect(),
             activations: self.activations.values().cloned().collect(),
             host_version: env!("CARGO_PKG_VERSION").into(),
             active_turns: self.active_turns(),
@@ -520,7 +529,7 @@ impl Actor {
             self.trigger(&companion, text).await?;
         }
         crate::schedule::tick_schedule(self).await?;
-        crate::device::expire_dispatches(self);
+        crate::device::expire(self).await?;
         let now = tokio::time::Instant::now();
         self.observations
             .retain(|_, observation| observation.expires > now);

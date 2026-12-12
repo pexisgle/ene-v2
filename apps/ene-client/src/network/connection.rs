@@ -30,13 +30,6 @@ pub(super) struct Clients {
 }
 
 impl Clients {
-    pub(super) async fn register_device(
-        &self,
-        device: w::Device,
-    ) -> Result<w::Device, connectrpc::ConnectError> {
-        Ok(self.device.register_device(device).await?.into_owned())
-    }
-
     pub(super) fn connect(
         file: &Path,
         remote: &Path,
