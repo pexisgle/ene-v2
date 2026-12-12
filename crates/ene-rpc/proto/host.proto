@@ -75,7 +75,7 @@ message Companion {
   reserved 8, 9;
   repeated Voice voices = 11;
   // Where the avatar stands is each desktop's own choice and stays there.
-  optional float size_percent = 10;
+  reserved 10;
 }
 message CharacterPackage {
   uint32 version = 1;

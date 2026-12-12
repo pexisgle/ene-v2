@@ -29,8 +29,8 @@ pub(super) fn apply_update(
             this.persist();
             this.notice = "作業フォルダーを変更しました。".into();
         }
-        Update::AvatarScale(scale) => {
-            this.local.avatar_scale = scale;
+        Update::AvatarScale(companion, percent) => {
+            this.local.avatar.set(companion, percent);
             this.persist();
         }
         Update::Voice(diagnostics) => this.voice = diagnostics,

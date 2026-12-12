@@ -273,8 +273,12 @@ mod tests {
         };
         let mut status = renderer.status();
         let model = assets.join("characters/ene/ENE.vrm");
-        let avatars =
-            crate::network::AvatarModels::launch(renderer.clone(), assets, Some(model), 100.0);
+        let avatars = crate::network::AvatarModels::launch(
+            renderer.clone(),
+            assets,
+            Some(model),
+            crate::network::AvatarSizes::default(),
+        );
         avatars.snapshot(&snapshot, None);
         for generation in [1, 2] {
             tokio::time::timeout(

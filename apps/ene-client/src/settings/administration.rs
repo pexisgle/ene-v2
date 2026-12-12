@@ -270,14 +270,14 @@ fn switch_row(
 }
 
 fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let scale = local.avatar_scale;
+    let scale = local.avatar.default;
     let choices = [75, 100, 125, 150]
         .into_iter()
         .map(|percent| Choice::plain(format!("{percent}%")))
         .collect();
     let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
         if let Ok(percent) = value.trim_end_matches('%').parse::<f32>() {
-            window.apply_settings(Action::AvatarScale(percent), cx);
+            window.apply_settings(Action::AvatarScale(None, percent), cx);
         }
     });
     div()
