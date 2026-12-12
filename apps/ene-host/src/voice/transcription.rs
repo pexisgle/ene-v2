@@ -45,7 +45,9 @@ pub(crate) async fn transcribe(
         Adapter::Local(Engine::Whisper, _) => {
             return whisper_stt(model, pcm, language, cancel).await;
         }
-        Adapter::Voicevox => return Err(invalid("role requires a transcription model")),
+        Adapter::Voicevox | Adapter::Local(Engine::Voicevox, _) => {
+            return Err(invalid("role requires a transcription model"));
+        }
         Adapter::Native(_) | Adapter::Compatible(_) => match model.gemini() {
             Some(provider) => provider.transcription(&model.selection.model).erase(),
             None => model

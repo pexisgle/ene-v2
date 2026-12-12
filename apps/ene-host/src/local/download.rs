@@ -190,7 +190,8 @@ pub(crate) async fn extract(archive: PathBuf, destination: PathBuf) -> Result<()
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if name.ends_with(".zip") {
+        // A VOICEVOX package is a zip under its own name.
+        if name.ends_with(".zip") || name.ends_with(".vvpp") {
             extract_zip(&archive, &destination)
         } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
             extract_tar(&archive, &destination)
@@ -200,6 +201,17 @@ pub(crate) async fn extract(archive: PathBuf, destination: PathBuf) -> Result<()
     })
     .await
     .context("extraction task failed")?
+}
+
+/// Joins the numbered parts of one archive, in order, into `into`.
+pub(crate) async fn join(parts: &[PathBuf], into: &Path) -> Result<()> {
+    let mut joined = tokio::fs::File::create(into).await?;
+    for part in parts {
+        let mut part = tokio::fs::File::open(part).await?;
+        tokio::io::copy(&mut part, &mut joined).await?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut joined).await?;
+    Ok(())
 }
 
 fn contained(relative: &Path) -> bool {
@@ -319,6 +331,18 @@ pub(crate) fn find_executable(root: &Path, stem: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[tokio::test]
+    async fn split_parts_join_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parts = [dir.path().join("a.001"), dir.path().join("a.002")];
+        std::fs::write(&parts[0], b"voice")?;
+        std::fs::write(&parts[1], b"vox")?;
+        let joined = dir.path().join("a.vvpp");
+        join(&parts, &joined).await?;
+        assert_eq!(std::fs::read(joined)?, b"voicevox");
+        Ok(())
+    }
 
     #[test]
     fn traversal_is_refused() {

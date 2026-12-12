@@ -90,7 +90,7 @@ async fn an_installed_embedding_model_starts_on_demand_and_answers() -> Result<(
     };
     // Listing needs no server.
     assert_eq!(
-        models.list(Some(Role::Embedding), connection()).await?,
+        models.list(Some(Role::Embedding), "", connection()).await?,
         vec!["embeddinggemma-2".to_owned()]
     );
     assert_eq!(

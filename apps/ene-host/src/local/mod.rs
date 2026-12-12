@@ -692,7 +692,7 @@ impl Local {
                 if !prebuilt(engine, &target) {
                     bail!(ApiError(
                         ErrorCode::FailedPrecondition,
-                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER, ENE_HOST_WHISPER_SERVER or ENE_HOST_SPEECH_SERVER"
+                        "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER, ENE_HOST_WHISPER_SERVER, ENE_HOST_SPEECH_SERVER or ENE_HOST_VOICEVOX_ENGINE"
                     ));
                 }
                 match self
@@ -787,8 +787,21 @@ impl Local {
         if staging.exists() {
             tokio::fs::remove_dir_all(&staging).await?;
         }
-        for archive in &archives {
-            download::extract(archive.clone(), staging.clone()).await?;
+        // A package split into numbered parts is one archive again once the
+        // parts are joined in order.
+        if archives.len() > 1
+            && archives
+                .iter()
+                .all(|path| path.extension().is_some_and(|e| e == "vvppp"))
+        {
+            let joined = downloads.join(format!("{}.vvpp", engine.name()));
+            download::join(&archives, &joined).await?;
+            archives.push(joined.clone());
+            download::extract(joined, staging.clone()).await?;
+        } else {
+            for archive in &archives {
+                download::extract(archive.clone(), staging.clone()).await?;
+            }
         }
         let server = prepare_server(&staging, engine, target.backend).await?;
         if dir.exists() {
@@ -1115,6 +1128,11 @@ fn prebuilt(engine: Engine, target: &source::Target) -> bool {
         "speech-0.12.0-linux-x64-vulkan.zip",
         "speech-0.12.0-linux-x64-cpu.zip",
         "speech-0.12.0-macos-arm64-metal.zip",
+        "voicevox_engine-windows-cpu-0.0.0.vvpp",
+        "voicevox_engine-linux-cpu-x64-0.0.0.001.vvppp",
+        "voicevox_engine-linux-cpu-arm64-0.0.0.001.vvppp",
+        "voicevox_engine-macos-arm64-0.0.0.vvpp",
+        "voicevox_engine-macos-x64-0.0.0.001.vvppp",
     ];
     source::select(engine, target, &names).is_some()
 }
@@ -1169,6 +1187,7 @@ pub(crate) fn roles_of(purpose: Use) -> &'static [Role] {
         Use::Vision => &[Role::Perception],
         Use::Chat => &[Role::Dialogue, Role::Work, Role::Reflection],
         Use::Speech => &[Role::Transcription],
+        Use::Synthesis => &[Role::Synthesis],
     }
 }
 
@@ -1181,7 +1200,7 @@ fn purpose_of(role: Role) -> Option<Use> {
         ModelKind::Language => Some(Use::Chat),
         ModelKind::Embedding => Some(Use::Embedding),
         ModelKind::Transcription => Some(Use::Speech),
-        ModelKind::Synthesis => None,
+        ModelKind::Synthesis => Some(Use::Synthesis),
     }
 }
 

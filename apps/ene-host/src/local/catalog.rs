@@ -18,16 +18,20 @@ pub(crate) enum Engine {
     Whisper,
     /// `speech serve` from speech.cpp: Japanese transcription.
     Speech,
+    /// The VOICEVOX engine: Japanese speech synthesis, every voice in one
+    /// build.
+    Voicevox,
 }
 
 impl Engine {
-    pub(crate) const ALL: [Self; 3] = [Self::Llama, Self::Whisper, Self::Speech];
+    pub(crate) const ALL: [Self; 4] = [Self::Llama, Self::Whisper, Self::Speech, Self::Voicevox];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Llama => "llama.cpp",
             Self::Whisper => "whisper.cpp",
             Self::Speech => "speech.cpp",
+            Self::Voicevox => "voicevox",
         }
     }
 
@@ -37,6 +41,7 @@ impl Engine {
             Self::Llama => "ggml-org/llama.cpp",
             Self::Whisper => "ggml-org/whisper.cpp",
             Self::Speech => "nyosegawa/speech.cpp",
+            Self::Voicevox => "VOICEVOX/voicevox_engine",
         }
     }
 
@@ -46,6 +51,7 @@ impl Engine {
             Self::Llama => "llama-server",
             Self::Whisper => "whisper-server",
             Self::Speech => "speech",
+            Self::Voicevox => "run",
         }
     }
 
@@ -54,7 +60,7 @@ impl Engine {
     pub(crate) fn combined(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Llama => Some(("llama", "serve")),
-            Self::Whisper => None,
+            Self::Whisper | Self::Voicevox => None,
             Self::Speech => Some(("speech", "serve")),
         }
     }
@@ -65,6 +71,7 @@ impl Engine {
             Self::Llama => "ENE_HOST_LLAMA_SERVER",
             Self::Whisper => "ENE_HOST_WHISPER_SERVER",
             Self::Speech => "ENE_HOST_SPEECH_SERVER",
+            Self::Voicevox => "ENE_HOST_VOICEVOX_ENGINE",
         }
     }
 }
@@ -78,6 +85,7 @@ pub(crate) enum Use {
     /// Dialogue, work and reflection.
     Chat,
     Speech,
+    Synthesis,
 }
 
 impl Use {
@@ -111,7 +119,8 @@ pub(crate) struct Spec {
     pub label: &'static str,
     pub engine: Engine,
     pub uses: &'static [Use],
-    pub weights: File,
+    /// None for an engine that carries its own voices, like VOICEVOX.
+    pub weights: Option<File>,
     /// The image or audio projector a multimodal model loads beside its
     /// weights.
     pub projector: Option<File>,
@@ -147,7 +156,7 @@ impl Spec {
     }
 
     pub(crate) fn files(&self) -> impl Iterator<Item = &File> {
-        std::iter::once(&self.weights).chain(self.projector.as_ref())
+        self.weights.iter().chain(self.projector.as_ref())
     }
 
     pub(crate) fn download_mb(&self) -> u64 {
@@ -186,7 +195,7 @@ const BASE: Spec = Spec {
     label: "",
     engine: Engine::Llama,
     uses: &[],
-    weights: file("", "", "", "", 0),
+    weights: None,
     projector: None,
     memory_mb: 0,
     context: 0,
@@ -219,13 +228,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "embeddinggemma-2",
         label: "EmbeddingGemma 2",
         uses: &[Use::Embedding],
-        weights: file(
+        weights: Some(file(
             "ggml-org/embeddinggemma-2-GGUF",
             EMBEDDINGGEMMA_2,
             "embeddinggemma-2-Q8_0.gguf",
             "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
             309_855_456,
-        ),
+        )),
         memory_mb: 420,
         context: 2048,
         dimensions: 768,
@@ -238,13 +247,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "qwen3-embedding-0.6b",
         label: "Qwen3 Embedding 0.6B",
         uses: &[Use::Embedding],
-        weights: file(
+        weights: Some(file(
             "Qwen/Qwen3-Embedding-0.6B-GGUF",
             QWEN3_EMBEDDING,
             "Qwen3-Embedding-0.6B-Q8_0.gguf",
             "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
             639_150_592,
-        ),
+        )),
         memory_mb: 800,
         context: 2048,
         dimensions: 1024,
@@ -256,13 +265,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "qwen3.5-0.8b",
         label: "Qwen3.5 0.8B",
         uses: &[Use::Vision],
-        weights: file(
+        weights: Some(file(
             "ggml-org/Qwen3.5-0.8B-GGUF",
             QWEN35_08B,
             "Qwen3.5-0.8B-Q8_0.gguf",
             "49738991d8d1441056f9048043a518bf61ff8c83bb51eed9b621358f7797da30",
             833_590_240,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/Qwen3.5-0.8B-GGUF",
             QWEN35_08B,
@@ -280,13 +289,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "gemma-4-e2b",
         label: "Gemma 4 E2B",
         uses: &[Use::Vision, Use::Chat],
-        weights: file(
+        weights: Some(file(
             "ggml-org/gemma-4-E2B-it-GGUF",
             GEMMA4_E2B,
             "gemma-4-E2B-it-Q4_0.gguf",
             "8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52",
             2_841_481_184,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/gemma-4-E2B-it-GGUF",
             GEMMA4_E2B,
@@ -304,13 +313,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "qwen3.5-4b",
         label: "Qwen3.5 4B",
         uses: &[Use::Vision, Use::Chat],
-        weights: file(
+        weights: Some(file(
             "ggml-org/Qwen3.5-4B-GGUF",
             QWEN35_4B,
             "Qwen3.5-4B-Q4_K_M.gguf",
             "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
             3_032_091_584,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/Qwen3.5-4B-GGUF",
             QWEN35_4B,
@@ -328,13 +337,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "gemma-4-e4b",
         label: "Gemma 4 E4B",
         uses: &[Use::Vision, Use::Chat],
-        weights: file(
+        weights: Some(file(
             "ggml-org/gemma-4-E4B-it-GGUF",
             GEMMA4_E4B,
             "gemma-4-E4B-it-Q4_0.gguf",
             "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2",
             4_590_807_392,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/gemma-4-E4B-it-GGUF",
             GEMMA4_E4B,
@@ -352,13 +361,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "gemma-4-12b",
         label: "Gemma 4 12B",
         uses: &[Use::Vision, Use::Chat],
-        weights: file(
+        weights: Some(file(
             "ggml-org/gemma-4-12B-it-GGUF",
             GEMMA4_12B,
             "gemma-4-12B-it-Q4_0.gguf",
             "3712b9bd32cae83a22f67ee7a4466d8d7a4f21646ac8a07d19bf9418e8767a70",
             7_219_673_216,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/gemma-4-12B-it-GGUF",
             GEMMA4_12B,
@@ -376,13 +385,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "gemma-4-26b-a4b",
         label: "Gemma 4 26B A4B",
         uses: &[Use::Vision, Use::Chat],
-        weights: file(
+        weights: Some(file(
             "ggml-org/gemma-4-26B-A4B-it-GGUF",
             GEMMA4_26B,
             "gemma-4-26B-A4B-it-Q4_0.gguf",
             "d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03",
             14_618_145_824,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/gemma-4-26B-A4B-it-GGUF",
             GEMMA4_26B,
@@ -400,13 +409,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "qwen3.6-35b-a3b",
         label: "Qwen3.6 35B A3B",
         uses: &[Use::Vision, Use::Chat],
-        weights: file(
+        weights: Some(file(
             "ggml-org/Qwen3.6-35B-A3B-GGUF",
             QWEN36_35B,
             "Qwen3.6-35B-A3B-Q4_K_M.gguf",
             "f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8",
             20_542_732_576,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/Qwen3.6-35B-A3B-GGUF",
             QWEN36_35B,
@@ -431,13 +440,13 @@ pub(crate) const MODELS: &[Spec] = &[
         label: "Whisper base (Q5)",
         engine: Engine::Whisper,
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "ggerganov/whisper.cpp",
             WHISPER,
             "ggml-base-q5_1.bin",
             "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
             59_707_625,
-        ),
+        )),
         memory_mb: 300,
         rank: 1,
         license: MIT.0,
@@ -449,13 +458,13 @@ pub(crate) const MODELS: &[Spec] = &[
         label: "Whisper small (Q5)",
         engine: Engine::Whisper,
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "ggerganov/whisper.cpp",
             WHISPER,
             "ggml-small-q5_1.bin",
             "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
             190_085_487,
-        ),
+        )),
         memory_mb: 600,
         rank: 2,
         license: MIT.0,
@@ -467,13 +476,13 @@ pub(crate) const MODELS: &[Spec] = &[
         label: "Whisper large-v3 turbo (Q5)",
         engine: Engine::Whisper,
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "ggerganov/whisper.cpp",
             WHISPER,
             "ggml-large-v3-turbo-q5_0.bin",
             "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
             574_041_195,
-        ),
+        )),
         memory_mb: 1250,
         rank: 4,
         license: MIT.0,
@@ -488,13 +497,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "qwen3-asr-0.6b",
         label: "Qwen3-ASR 0.6B",
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "ggml-org/Qwen3-ASR-0.6B-GGUF",
             QWEN3_ASR_06B,
             "Qwen3-ASR-0.6B-Q8_0.gguf",
             "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d",
             804_749_536,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/Qwen3-ASR-0.6B-GGUF",
             QWEN3_ASR_06B,
@@ -511,13 +520,13 @@ pub(crate) const MODELS: &[Spec] = &[
         id: "qwen3-asr-1.7b",
         label: "Qwen3-ASR 1.7B",
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "ggml-org/Qwen3-ASR-1.7B-GGUF",
             QWEN3_ASR_17B,
             "Qwen3-ASR-1.7B-Q8_0.gguf",
             "cd5f5ce9d7c9c03ff47d54d7f2726e63a39e61e3001640c5d08b6e4d3aed1e6d",
             2_165_035_232,
-        ),
+        )),
         projector: Some(file(
             "ggml-org/Qwen3-ASR-1.7B-GGUF",
             QWEN3_ASR_17B,
@@ -539,13 +548,13 @@ pub(crate) const MODELS: &[Spec] = &[
         label: "Parakeet TDT-CTC 0.6B Japanese Dialogue (Q8_0)",
         engine: Engine::Speech,
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "sakasegawa/parakeet-tdt_ctc-0.6b-ja-dialogue-GGUF",
             PARAKEET_JA,
             "parakeet-tdt_ctc-0.6B-ja-dialogue-Q8_0.gguf",
             "d0239343a9148010e54e55e24b703395a356a06d50980494b3f2d15ac26d3ab3",
             661_012_608,
-        ),
+        )),
         memory_mb: 900,
         rank: 7,
         license: CC_BY_4_0.0,
@@ -557,17 +566,30 @@ pub(crate) const MODELS: &[Spec] = &[
         label: "Haas-ja v1.0 Dialogue (Q8_0)",
         engine: Engine::Speech,
         uses: &[Use::Speech],
-        weights: file(
+        weights: Some(file(
             "sakasegawa/Haas-ja-v1.0-dialogue-GGUF",
             HAAS_JA,
             "Haas-616M-ja-dialogue-v1.0-Q8_0.gguf",
             "6869ab9ecabf62709041282ddf4602531e16462f5377bb9ece1f5e01de4a0cdf",
             656_381_472,
-        ),
+        )),
         memory_mb: 950,
         rank: 6,
         license: APACHE.0,
         license_url: APACHE.1,
+        ..BASE
+    },
+    // The engine is the model: every voice ships in its one build, and each
+    // voice's own terms and credit are shown where the voice is chosen.
+    Spec {
+        id: "voicevox",
+        label: "VOICEVOX",
+        engine: Engine::Voicevox,
+        uses: &[Use::Synthesis],
+        memory_mb: 1500,
+        rank: 1,
+        license: "VOICEVOX",
+        license_url: "https://voicevox.hiroshiba.jp/term/",
         ..BASE
     },
 ];
@@ -586,7 +608,13 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), MODELS.len());
-        for purpose in [Use::Embedding, Use::Vision, Use::Chat, Use::Speech] {
+        for purpose in [
+            Use::Embedding,
+            Use::Vision,
+            Use::Chat,
+            Use::Speech,
+            Use::Synthesis,
+        ] {
             assert!(
                 MODELS.iter().any(|spec| spec.serves(purpose)),
                 "{purpose:?}"
@@ -610,6 +638,13 @@ mod tests {
             if matches!(spec.engine, Engine::Whisper | Engine::Speech) {
                 assert_eq!(spec.uses, &[Use::Speech], "{}", spec.id);
             }
+            // Only an engine that carries its own voices has no weights.
+            assert_eq!(
+                spec.weights.is_none(),
+                spec.engine == Engine::Voicevox,
+                "{}",
+                spec.id
+            );
             for file in spec.files() {
                 assert!(!file.path.contains(".."), "{}", spec.id);
                 assert_eq!(file.revision.len(), 40, "{}", spec.id);

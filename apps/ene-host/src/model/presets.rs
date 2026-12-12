@@ -19,6 +19,7 @@ const TRANSCRIPTION: &[ModelKind] = &[ModelKind::Transcription];
 const LOCAL_KINDS: &[ModelKind] = &[
     ModelKind::Language,
     ModelKind::Embedding,
+    ModelKind::Synthesis,
     ModelKind::Transcription,
 ];
 
@@ -128,7 +129,7 @@ const BUILT_IN: &[Row] = &[
         EMBEDDING,
     ),
     (
-        "VOICEVOX（ローカル）",
+        "VOICEVOX 互換（URL を指定）",
         "voicevox",
         "http://127.0.0.1:50021",
         "https://voicevox.hiroshiba.jp/",
@@ -430,10 +431,12 @@ mod tests {
             .find(|p| p.label == "OpenAI")
             .expect("openai");
         assert!(openai.roles.contains(&Role::QuickReply.into()));
+        // The host's own engine comes first; another VOICEVOX by its URL.
         assert_eq!(
             for_role(Role::Synthesis).next().map(|p| p.adapter.as_str()),
-            Some("voicevox")
+            Some(crate::local::ADAPTER)
         );
+        assert!(for_role(Role::Synthesis).any(|p| p.adapter == "voicevox"));
         // A local engine that speaks OpenAI's speech protocol sits beside it.
         let irodori = for_role(Role::Synthesis)
             .find(|p| p.label == "Irodori-TTS（ローカル）")

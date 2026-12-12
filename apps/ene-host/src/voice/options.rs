@@ -1,7 +1,6 @@
 //! The speech options a connection carries in its `options_json`.
 //!
-//! A raw transcription endpoint names its path here, and a local VOICEVOX
-//! connection may name the engine executable to start. How a model is used
+//! A raw transcription endpoint names its path here. How a model is used
 //! (language, keywords, extra request fields) is the assignment's own.
 
 use crate::error::invalid;
@@ -12,10 +11,6 @@ use ene_rpc::Connection;
 #[serde(default)]
 pub(crate) struct Options {
     pub(crate) path: Option<String>,
-    pub(crate) engine_path: Option<std::path::PathBuf>,
-    /// Whether the local VOICEVOX engine may lift its work onto the GPU; the
-    /// engine's own build decides when the options do not.
-    pub(crate) use_gpu: Option<bool>,
 }
 
 impl Options {
@@ -61,10 +56,7 @@ mod tests {
                 options.path("/audio/transcriptions"),
                 "/audio/transcriptions"
             );
-            assert_eq!(options.use_gpu, None);
         }
-        let options = Options::parse(&connection(r#"{"use_gpu":true}"#)).unwrap();
-        assert_eq!(options.use_gpu, Some(true));
     }
 
     #[test]
