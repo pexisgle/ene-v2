@@ -51,13 +51,17 @@ message Character {
   string name = 2;
   optional Profile profile = 3;
   string avatar = 4;
-  string voice = 5;
-  VoiceTuning voice_tuning = 6;
+  reserved 5, 6;
+  repeated Voice voices = 7;
 }
-message VoiceTuning {
-  float speed = 1;
-  float pitch = 2;
-  string style = 3;
+// How a companion sounds on one speech model. The speaker and `params` mean
+// something only to that model, so each model keeps its own.
+message Voice {
+  string model = 1;
+  string voice = 2;
+  optional float speed = 3;
+  // The model's own settings, as its `VoiceCatalog.settings` describe them.
+  string params_json = 4;
 }
 // A companion owns copies of its mind, avatar and voice.
 message Companion {
@@ -68,8 +72,8 @@ message Companion {
   repeated ModelSelection models = 5;
   bool resident = 6;
   string avatar = 7;
-  string voice = 8;
-  VoiceTuning voice_tuning = 9;
+  reserved 8, 9;
+  repeated Voice voices = 11;
   // Where the avatar stands is each desktop's own choice and stays there.
   optional float size_percent = 10;
 }
@@ -78,9 +82,9 @@ message CharacterPackage {
   string name = 2;
   optional Profile profile = 3;
   bytes avatar = 4;
-  optional string voice = 5;
-  VoiceTuning voice_tuning = 6;
+  reserved 5, 6;
   repeated string warnings = 7;
+  repeated Voice voices = 8;
 }
 message ExportRequest {
   string companion_id = 1;
@@ -339,7 +343,20 @@ message ModelInfo {
   string license = 7;
   string license_url = 8;
   // The voices a speech model speaks in. Only GetModel fills it.
-  repeated string voices = 9;
+  VoiceCatalog voices = 9;
+}
+message VoiceCatalog {
+  repeated VoiceInfo voices = 1;
+  // A speaker the list does not name may still be typed in.
+  bool custom_voice = 2;
+  bool speed = 3;
+  // What `Voice.params_json` may hold for this model.
+  repeated SettingField settings = 4;
+}
+message VoiceInfo {
+  string id = 1;
+  string label = 2;
+  string group = 3;
 }
 message ModelList {
   repeated ModelInfo models = 1;

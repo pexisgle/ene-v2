@@ -37,6 +37,20 @@ async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
     Ok(())
 }
 
+/// Gives a companion `voice` on every speech model it has chosen.
+fn speak_as(companion: &mut w::Companion, voice: &str) {
+    companion.voices = companion
+        .models
+        .iter()
+        .filter(|model| model.role == Role::Synthesis)
+        .map(|model| w::Voice {
+            model: model.model.clone(),
+            voice: voice.into(),
+            ..Default::default()
+        })
+        .collect();
+}
+
 fn remember(text: &str, importance: u32) -> w::MemoryChange {
     w::MemoryChange {
         operation: w::memory_change::Operation::Remember.into(),

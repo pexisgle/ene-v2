@@ -8,7 +8,7 @@ pub(super) fn row(character: &w::Character, theme: &Theme, cx: &Context<Window>)
     let parts = [
         (character.profile.is_set(), "心"),
         (!character.avatar.is_empty(), "姿"),
-        (!character.voice.is_empty(), "声"),
+        (!character.voices.is_empty(), "声"),
     ]
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))

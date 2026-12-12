@@ -1,4 +1,4 @@
-//! The inline companion editor: name, persona, avatar, voice and tuning.
+//! The inline companion editor: name, persona, avatar and voice.
 //!
 //! A companion owns its copies of these. A new one can start from starter
 //! templates and from any registered material, part by part.
@@ -7,7 +7,7 @@ use super::*;
 use crate::ui::widgets::ButtonStyle;
 
 /// Field labels for the companion editor, in field-index order.
-const LABELS: [&str; 12] = [
+const LABELS: [&str; 11] = [
     "名前",
     "人格の核",
     "話し方",
@@ -18,8 +18,7 @@ const LABELS: [&str; 12] = [
     "VRM パス",
     "声（話者）",
     "話速（0.5〜2.0）",
-    "音高（-0.15〜0.15）",
-    "調子（スタイル名・任意）",
+    "声の設定（JSON）",
 ];
 /// Field index of the avatar path.
 const AVATAR: usize = 7;
@@ -27,10 +26,8 @@ const AVATAR: usize = 7;
 const VOICE: usize = 8;
 /// Field index of the speaking rate.
 const SPEED: usize = 9;
-/// Field index of the pitch offset.
-const PITCH: usize = 10;
-/// Field index of the intonation style.
-const STYLE: usize = 11;
+/// Field index of the speech model's own voice settings.
+const PARAMS: usize = 10;
 
 /// The values of the mind fields, name first.
 fn mind(name: &str, profile: &w::Profile) -> [String; AVATAR] {
@@ -45,14 +42,27 @@ fn mind(name: &str, profile: &w::Profile) -> [String; AVATAR] {
     ]
 }
 
+/// The speech model a companion speaks with, whose voice the editor shows.
+pub(super) fn speech_model(companion: &w::Companion) -> String {
+    companion
+        .models
+        .iter()
+        .find(|model| model.role == w::model_selection::Role::Synthesis)
+        .map_or_else(String::new, |model| model.model.clone())
+}
+
 /// The values of the voice fields, speaker first.
-fn voice(speaker: &str, tuning: Option<&w::VoiceTuning>) -> [String; 4] {
+fn voice(voice: Option<&w::Voice>) -> [String; 3] {
     [
-        speaker.to_owned(),
-        format!("{:.2}", tuning.map_or(1.0, |tuning| tuning.speed)),
-        format!("{:.2}", tuning.map_or(0.0, |tuning| tuning.pitch)),
-        tuning.map_or_else(String::new, |tuning| tuning.style.clone()),
+        voice.map_or_else(String::new, |voice| voice.voice.clone()),
+        format!("{:.2}", voice.and_then(|voice| voice.speed).unwrap_or(1.0)),
+        voice.map_or_else(String::new, |voice| voice.params_json.clone()),
     ]
+}
+
+/// The voice `voices` holds for `model`.
+fn voice_for<'a>(voices: &'a [w::Voice], model: &str) -> Option<&'a w::Voice> {
+    voices.iter().find(|voice| voice.model == model)
 }
 
 /// The field specs a companion editor starts from.
@@ -66,8 +76,7 @@ fn specs(companion: &w::Companion) -> Vec<FieldSpec> {
         background,
         expressions,
     ] = mind(&companion.name, &companion.profile);
-    let [speaker, speed, pitch, style] =
-        voice(&companion.voice, companion.voice_tuning.as_option());
+    let [speaker, speed, params] = voice(voice_for(&companion.voices, &speech_model(companion)));
     vec![
         FieldSpec::line(LABELS[0], name),
         FieldSpec::multi(LABELS[1], persona, 3),
@@ -79,8 +88,7 @@ fn specs(companion: &w::Companion) -> Vec<FieldSpec> {
         FieldSpec::line(LABELS[AVATAR], companion.avatar.clone()),
         FieldSpec::line(LABELS[VOICE], speaker),
         FieldSpec::line(LABELS[SPEED], speed),
-        FieldSpec::line(LABELS[PITCH], pitch),
-        FieldSpec::line(LABELS[STYLE], style),
+        FieldSpec::line(LABELS[PARAMS], params),
     ]
 }
 
@@ -124,11 +132,13 @@ fn copy_material(window: &mut Window, id: &str, gpui: &mut GpuiWindow, cx: &mut 
     if !material.avatar.is_empty() {
         values.push((AVATAR, material.avatar.clone()));
     }
-    if !material.voice.is_empty() {
-        let parts = voice(&material.voice, material.voice_tuning.as_option());
-        values.extend((VOICE..).zip(parts));
-    }
     let settings = window.editor();
+    // A material's voice for this companion's speech model, or else its first.
+    let chosen = voice_for(&material.voices, &speech_model(&settings.companion))
+        .or_else(|| material.voices.first());
+    if chosen.is_some() {
+        values.extend((VOICE..).zip(voice(chosen)));
+    }
     for (index, value) in values {
         settings.set_field_value(index, value, gpui, cx);
     }
@@ -141,7 +151,7 @@ fn materials(snapshot: &w::Snapshot, cx: &Context<Window>) -> AnyElement {
         let names = [
             (character.profile.is_set(), "心"),
             (!character.avatar.is_empty(), "姿"),
-            (!character.voice.is_empty(), "声"),
+            (!character.voices.is_empty(), "声"),
         ];
         names
             .into_iter()
@@ -190,7 +200,8 @@ pub(super) fn render(
     let field = |index| match index {
         AVATAR => avatar_field(settings, index, cx),
         VOICE => voice_field(settings, index, cx),
-        SPEED | PITCH => tuning_field(settings, index, cx),
+        SPEED => speed_field(settings, index, cx),
+        PARAMS => params_field(settings, index),
         _ => forms::plain_field(settings, index),
     };
     div()
@@ -201,7 +212,7 @@ pub(super) fn render(
         .children((0..3).map(field))
         .child(forms::Detail::Personality.section(settings, cx, (3..AVATAR).map(field)))
         .child(forms::Detail::Avatar.section(settings, cx, std::iter::once_with(|| field(AVATAR))))
-        .child(forms::Detail::Voice.section(settings, cx, (VOICE..=STYLE).map(field)))
+        .child(forms::Detail::Voice.section(settings, cx, (VOICE..=PARAMS).map(field)))
         .child(forms::footer(settings, Form::Companion, cx))
         .into_any_element()
 }
@@ -323,23 +334,42 @@ fn voice_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyEl
         .into_any_element()
 }
 
-/// A numeric tuning field flanked by `−` / `＋` steppers.
-fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyElement {
+/// The voice settings JSON, with the keys the speech model reads beneath it.
+fn params_field(settings: &Settings, index: usize) -> AnyElement {
+    let keys = settings
+        .voices
+        .settings
+        .iter()
+        .map(|field| format!("{}（{}）", field.key, field.label))
+        .collect::<Vec<_>>();
+    let hint = if keys.is_empty() {
+        "このモデルの声に設定はありません。".to_owned()
+    } else {
+        format!("使える項目: {}", keys.join("、"))
+    };
+    div()
+        .w_full()
+        .v_flex()
+        .gap(px(4.))
+        .child(forms::plain_field(settings, index))
+        .child(
+            div()
+                .text_xs()
+                .text_color(Theme::strawberry_milk().ink_muted)
+                .child(hint),
+        )
+        .into_any_element()
+}
+
+/// The speaking rate, flanked by `−` / `＋` steppers.
+fn speed_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     let Some((label, input)) = settings.fields.get(index) else {
         return div().into_any_element();
     };
-    let current = input
-        .text(cx)
-        .parse::<f32>()
-        .unwrap_or(if index == SPEED { 1.0 } else { 0.0 });
-    let (step, low, high) = if index == SPEED {
-        (0.05_f32, 0.5_f32, 2.0_f32)
-    } else {
-        (0.01_f32, -0.15_f32, 0.15_f32)
-    };
-    let down = format!("{:.2}", (current - step).clamp(low, high));
-    let up = format!("{:.2}", (current + step).clamp(low, high));
+    let current = input.text(cx).parse::<f32>().unwrap_or(1.0);
+    let down = format!("{:.2}", (current - 0.05).clamp(0.5, 2.0));
+    let up = format!("{:.2}", (current + 0.05).clamp(0.5, 2.0));
     let caption = LABELS.get(index).copied().unwrap_or(label);
     widgets::labeled_field(
         caption,
