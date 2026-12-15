@@ -112,7 +112,7 @@ impl Model {
                 }
                 StopReason::ToolUse => {
                     rounds += 1;
-                    ensure!(rounds <= MAX_TOOL_ROUNDS, "tool round limit reached");
+                    ensure!(rounds <= MAX_TOOL_ROUNDS, TOOL_ROUND_LIMIT);
                     if let Some(progress) = &progress {
                         let _closed = progress.send(None).await;
                     }
@@ -126,10 +126,9 @@ impl Model {
                             .iter()
                             .any(|tool| tool.name == call.function.name)
                         {
-                            invoke(call.clone()).await.map_or_else(
-                                |_| String::from("Operation failed or was refused.").into(),
-                                Into::into,
-                            )
+                            invoke(call.clone())
+                                .await
+                                .map_or_else(|error| tool_failure(call, &error).into(), Into::into)
                         } else {
                             String::from("Tool unavailable for this turn.").into()
                         };
@@ -165,17 +164,13 @@ impl Model {
                             .chat_history
                             .push(Arc::new(Message::tool_results(vec![call.result(content)])));
                     }
-                    let image_cost = usize::from(image_message.is_some()) * SCREEN_FRAME_BYTES;
                     if rounds == MAX_TOOL_ROUNDS {
                         request.tools.clear();
                     }
-                    if tool_context + image_cost > self.budget() / 2 {
-                        tool_context = shed_older_tool_outputs(&mut request.chat_history, round)?;
+                    let room = tool_room(self.budget(), image_message.is_some());
+                    if tool_context > room {
+                        tool_context = fit_tool_outputs(&mut request.chat_history, round, room)?;
                     }
-                    ensure!(
-                        tool_context + image_cost <= self.budget() / 2,
-                        "tool outputs exceed context"
-                    );
                 }
                 _ => anyhow::bail!("unhandled completion status"),
             }
@@ -264,6 +259,25 @@ impl From<String> for ToolOutput {
     }
 }
 
+/// What the model reads when a tool call fails. A host refusal carries fixed
+/// text that says what to do instead; any other failure stays generic, since
+/// its chain may hold details the model should not repeat.
+fn tool_failure(call: &ToolCall, error: &anyhow::Error) -> String {
+    // An argument error can quote the arguments, so only fixed text is logged.
+    let refusal = error
+        .downcast_ref::<crate::error::ApiError>()
+        .map(|error| error.1);
+    tracing::warn!(
+        tool = %call.function.name,
+        reason = refusal.unwrap_or("internal"),
+        "tool call failed"
+    );
+    refusal.map_or_else(
+        || String::from("Operation failed or was refused."),
+        |reason| format!("Operation failed or was refused: {reason}"),
+    )
+}
+
 pub(crate) fn truncate(text: &str, limit: usize) -> &str {
     match text.char_indices().nth(limit) {
         Some((offset, _)) => &text[..offset],
@@ -280,12 +294,75 @@ fn estimated_tokens(bytes: usize) -> usize {
 /// The most tool calls a single turn may take before it must answer.
 const MAX_TOOL_ROUNDS: usize = 8;
 
+/// The failures a tool turn ends with on its own, which a work report names.
+pub(crate) const TOOL_ROUND_LIMIT: &str = "tool round limit reached";
+pub(crate) const TOOL_CONTEXT_EXCEEDED: &str = "tool outputs exceed context";
+
 /// The most one tool output may contribute to the context, in bytes.
 const TOOL_OUTPUT_BYTES: usize = 12_000;
 
-/// The context reserved for one resized screen frame, in bytes. Only the latest
-/// frame is kept, and it is charged to the budget that counts bytes.
-const SCREEN_FRAME_BYTES: usize = 2048;
+/// The context reserved for one resized screen frame, in tokens. Only the
+/// latest frame is kept.
+const SCREEN_FRAME_TOKENS: usize = 2048;
+
+/// Tool output is measured in bytes against a budget in tokens. Three bytes a
+/// token is exact for Japanese and errs safe for ASCII JSON, which runs closer
+/// to four.
+const BYTES_PER_TOKEN: usize = 3;
+
+const TRIMMED_TOOL_OUTPUT: &str = "\n[Output trimmed to fit the context]";
+
+/// The bytes tool calls and their outputs may take: half the budget, less the
+/// frame the latest screenshot keeps.
+fn tool_room(budget: usize, frame: bool) -> usize {
+    (budget / 2).saturating_sub(usize::from(frame) * SCREEN_FRAME_TOKENS) * BYTES_PER_TOKEN
+}
+
+/// Brings the tool context within `room` bytes: older large outputs yield
+/// first, then the outputs of the round at `round` and after are cut from
+/// their ends, so one long reply narrows the model's view instead of ending
+/// the turn. Fails only when the calls themselves exceed the room.
+fn fit_tool_outputs(history: &mut [Arc<Message>], round: usize, room: usize) -> Result<usize> {
+    let total = shed_older_tool_outputs(history, round)?;
+    let mut excess = total.saturating_sub(room);
+    for message in history.iter_mut().skip(round) {
+        if excess == 0 {
+            break;
+        }
+        let Message::User { content } = Arc::make_mut(message) else {
+            continue;
+        };
+        for part in content.iter_mut() {
+            let UserContent::ToolResult(result) = part else {
+                continue;
+            };
+            for item in &mut result.content {
+                let ToolResultContent::Text(text) = item else {
+                    continue;
+                };
+                if excess == 0 || text.text.len() <= TRIMMED_TOOL_OUTPUT.len() {
+                    continue;
+                }
+                let keep = text.text.floor_char_boundary(
+                    text.text
+                        .len()
+                        .saturating_sub(excess + TRIMMED_TOOL_OUTPUT.len()),
+                );
+                let before = text.text.len();
+                text.text.truncate(keep);
+                text.text.push_str(TRIMMED_TOOL_OUTPUT);
+                excess = excess.saturating_sub(before.saturating_sub(text.text.len()));
+            }
+        }
+    }
+    let total = tool_context_of(history)?;
+    if total > room {
+        // Sizes only: the outputs themselves stay out of the log.
+        tracing::warn!(total, room, "tool calls exceed the context left for them");
+    }
+    ensure!(total <= room, TOOL_CONTEXT_EXCEEDED);
+    Ok(total)
+}
 
 /// A tool output longer than this many bytes yields its place in the context
 /// before the turn fails, so a long session keeps working instead of stalling.
@@ -454,6 +531,44 @@ mod tests {
             "the returned size must match the pruned history"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_latest_output_too_long_for_the_room_is_trimmed_not_fatal() -> Result<()> {
+        let mut history = vec![
+            Arc::new(Message::system("system")),
+            tool_result("call-1", "a".repeat(5000), false)?,
+            tool_result("call-2", "い".repeat(4000), false)?,
+        ];
+        let room = 3000;
+        let after = fit_tool_outputs(&mut history, 2, room)?;
+        assert!(after <= room);
+        assert_eq!(after, tool_context_of(&history)?);
+        assert_eq!(only_text(&history[1]), OMITTED_TOOL_OUTPUT);
+        let latest = only_text(&history[2]);
+        assert!(latest.starts_with('い') && latest.ends_with(TRIMMED_TOOL_OUTPUT));
+        Ok(())
+    }
+
+    #[test]
+    fn outputs_inside_the_room_are_kept_whole() -> Result<()> {
+        let mut history = vec![tool_result("call-1", "x".repeat(1000), false)?];
+        let before = tool_context_of(&history)?;
+        assert_eq!(fit_tool_outputs(&mut history, 0, before)?, before);
+        assert_eq!(only_text(&history[0]).len(), 1000);
+        Ok(())
+    }
+
+    #[test]
+    fn the_tool_room_is_counted_in_tokens_and_leaves_a_frame_its_share() {
+        // An 8192-token local model keeps a 7168-token budget; a screenshot
+        // and a window list must both fit in it.
+        assert_eq!(tool_room(7168, false), 3584 * BYTES_PER_TOKEN);
+        assert_eq!(
+            tool_room(7168, true),
+            (3584 - SCREEN_FRAME_TOKENS) * BYTES_PER_TOKEN
+        );
+        assert_eq!(tool_room(1000, true), 0);
     }
 
     #[test]

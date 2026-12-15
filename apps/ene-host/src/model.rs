@@ -5,7 +5,9 @@ mod response;
 mod transport;
 pub(crate) use endpoints::{check_endpoint, receiver};
 
-pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
+pub(crate) use response::{
+    TOOL_CONTEXT_EXCEEDED, TOOL_ROUND_LIMIT, ToolOutput, TurnUsage, provider_error, truncate,
+};
 
 use crate::{
     error::{ApiError, invalid, status_error},

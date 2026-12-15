@@ -29,7 +29,9 @@ pub(crate) fn capability() -> w::Capability {
                       field. `move`, `click` and `scroll` pass frame_id from the latest \
                       screenshot plus x and y inside it, `click` a button and `scroll` signed \
                       steps. `type_text` passes frame_id and text, `key` frame_id and key. Every \
-                      action except `screenshot` acts on that frame and needs a fresh capture."
+                      action except `screenshot` acts on that frame and needs a fresh capture. A frame_id \
+                      is only ever the id a screenshot returned, never a window id from \
+                      another tool."
             .into(),
         schema_json: input_schema(portal_session()).to_string(),
         ..Default::default()
