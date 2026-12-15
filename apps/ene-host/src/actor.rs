@@ -530,9 +530,10 @@ impl Actor {
         Ok(())
     }
 
-    /// Tells the client something without asking the companion to answer it.
-    pub(crate) fn notice(&mut self, companion_id: String, text: String) {
-        self.conversations.queue_notice(&companion_id, text.clone());
+    /// Tells the client something without asking the companion to answer it:
+    /// the companion reads `for_model`, the person sees `text` in their words.
+    pub(crate) fn notice(&mut self, companion_id: String, for_model: String, text: String) {
+        self.conversations.queue_notice(&companion_id, for_model);
         self.emit(Payload::Notice(Box::new(w::Notice {
             companion_id,
             text,
