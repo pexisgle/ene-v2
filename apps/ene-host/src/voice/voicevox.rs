@@ -17,7 +17,12 @@ use tokio_util::sync::CancellationToken;
 /// How long loading one style may take.
 const WARM_TIMEOUT: Duration = Duration::from_secs(2);
 /// The audio the engine streams in one piece of a long sentence, in seconds.
-const SEGMENT_LENGTH: &str = "0.3";
+///
+/// Each piece costs the engine a fixed overhead, so short pieces trade speed
+/// for the first sound. The CPU engine 0.26 on a laptop streamed 9 s of speech
+/// at 1.23 times real time in 0.3 s pieces, which starved playback all through
+/// the sentence; 1 s pieces ran at 0.72 times real time and spoke within 0.9 s.
+const SEGMENT_LENGTH: &str = "1";
 /// The silence the engine leaves before a first chunk, and after one that is
 /// not the last: enough to keep the phonemes from clipping, no more.
 const PRE_PHONEME_LENGTH: f64 = 0.01;

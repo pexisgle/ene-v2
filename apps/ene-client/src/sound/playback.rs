@@ -633,6 +633,45 @@ impl Declicker {
     }
 }
 
+/// How much audio must be queued before playback starts, or resumes after the
+/// ring ran dry, unless the utterance has already ended.
+const REFILL_MS: usize = 250;
+
+/// Holds playback back until the ring has a lead again.
+///
+/// An engine slower than real time delivers each packet just after the one
+/// before it played out. Resuming on every packet turns that into a gap every
+/// 85 ms, which is heard as crackling; waiting for a quarter second of lead
+/// turns it into a rare pause between words.
+struct Refill {
+    waiting: bool,
+}
+
+impl Default for Refill {
+    fn default() -> Self {
+        Self { waiting: true }
+    }
+}
+
+impl Refill {
+    /// Whether a frame may be taken from a ring holding `queued` samples.
+    fn admit(&mut self, queued: usize, ended: bool, threshold: usize) -> bool {
+        if self.waiting && (queued >= threshold || ended) {
+            self.waiting = false;
+        }
+        !self.waiting
+    }
+
+    /// Notes that the ring had nothing for a frame.
+    fn dry(&mut self) {
+        self.waiting = true;
+    }
+}
+
+fn refill_frames(rate: u32) -> usize {
+    rate as usize * REFILL_MS / 1_000
+}
+
 /// Starts a stream whose callback only moves samples out of the ring.
 fn build(
     device: &cpal::Device,
@@ -669,6 +708,8 @@ fn output<T: SizedSample + FromSample<f32>>(
     let failure = Arc::clone(&shared);
     let mut played = 0_u64;
     let mut declick = Declicker::default();
+    let mut refill = Refill::default();
+    let threshold = refill_frames(rate);
     let mut gain = 1.0_f32;
     device.build_output_stream(
         *config,
@@ -689,14 +730,17 @@ fn output<T: SizedSample + FromSample<f32>>(
             } else {
                 1.0
             };
+            let ended = shared.ended.load(Ordering::Acquire);
             for slot in buffer.chunks_mut(channels) {
-                let popped = match consumer.pop() {
-                    Ok(sample) => {
-                        played += 1;
-                        Some(sample)
-                    }
-                    Err(_) => None,
+                let popped = if refill.admit(consumer.slots(), ended, threshold) {
+                    consumer.pop().ok()
+                } else {
+                    None
                 };
+                match popped {
+                    Some(_) => played += 1,
+                    None => refill.dry(),
+                }
                 gain += (target - gain).clamp(-DUCK_STEP, DUCK_STEP);
                 let sample = declick.render(popped, rate) * gain;
                 // The echo canceller's reference: never a lock, never an
@@ -913,6 +957,28 @@ mod tests {
                 soft_tone(index) * left as f32 / fade as f32
             })
             .collect()
+    }
+
+    #[test]
+    fn a_dry_ring_waits_for_a_lead_before_it_plays_again() {
+        let mut refill = Refill::default();
+        // A reply starts only once a quarter second is queued.
+        assert!(!refill.admit(100, false, 1_000));
+        assert!(refill.admit(1_000, false, 1_000));
+        // Once playing, a thin ring keeps playing until it runs dry.
+        assert!(refill.admit(10, false, 1_000));
+        refill.dry();
+        // A packet that arrives just after it dried does not restart it.
+        assert!(!refill.admit(400, false, 1_000));
+        assert!(refill.admit(1_000, false, 1_000));
+    }
+
+    #[test]
+    fn the_last_words_of_an_ended_reply_play_without_a_lead() {
+        let mut refill = Refill::default();
+        assert!(refill.admit(10, true, 1_000));
+        refill.dry();
+        assert!(refill.admit(0, true, 1_000));
     }
 
     /// Plays `frames` device frames the way the output callback does.
