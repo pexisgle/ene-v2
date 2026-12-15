@@ -320,16 +320,25 @@ fn remove_assignment(settings: &Settings, cx: &Context<Window>) -> Option<AnyEle
 fn install_text(install: &w::InstallState) -> String {
     use w::install_state::Status;
     let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    let size = (install.download_mb > 0).then(|| gb(install.download_mb));
     match install.status.as_known() {
         Some(Status::Ready) => "導入済み".into(),
-        Some(Status::Running) if install.download_mb > 0 => format!(
-            "ダウンロード中 {} / {}",
-            gb(install.done_mb),
-            gb(install.download_mb)
-        ),
-        Some(Status::Running) => "準備中".into(),
-        _ if install.recommended => format!("おすすめ・{}", gb(install.download_mb)),
-        _ => gb(install.download_mb),
+        Some(Status::Running) => {
+            let step = size.map_or_else(
+                || "準備中".to_owned(),
+                |size| format!("ダウンロード中 {} / {size}", gb(install.done_mb)),
+            );
+            if install.stage.is_empty() {
+                step
+            } else {
+                format!("{step}（{}）", install.stage)
+            }
+        }
+        _ => [install.recommended.then(|| "おすすめ".to_owned()), size]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("・"),
     }
 }
 
@@ -411,8 +420,13 @@ fn install_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Opti
     let (label, action) = match install.status.as_known() {
         Some(Status::Running) => ("取り消す", Action::CancelInstall(target)),
         Some(Status::Ready) => ("削除", Action::Uninstall(target, role)),
+        // Downloading accepts the model's license, which the status names.
         _ => (
-            "ダウンロードして割り当てる",
+            if model.license.is_empty() {
+                "ダウンロードして割り当てる"
+            } else {
+                "ライセンスに同意してダウンロード"
+            },
             Action::Install(w::InstallRequest {
                 target: Some(target).into(),
                 assign_to: settings.companion.id.clone(),
@@ -422,14 +436,14 @@ fn install_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Opti
         ),
     };
     let mut status = install_text(install);
-    if !install.stage.is_empty() {
-        status = format!("{status}（{}）", install.stage);
-    }
     if !install.error.is_empty() {
         status = format!("{status}　前回の失敗: {}", super::explain(&install.error));
     }
     if !model.license.is_empty() {
-        status = format!("{status}　ライセンス: {}", model.license);
+        status = format!(
+            "{status}　ライセンス: {} {}",
+            model.license, model.license_url
+        );
     }
     Some(
         div()

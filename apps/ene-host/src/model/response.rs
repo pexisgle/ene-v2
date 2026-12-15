@@ -346,13 +346,21 @@ fn tool_context_of(history: &[Arc<Message>]) -> Result<usize> {
 }
 
 pub(crate) fn provider_error(error: ProviderError) -> anyhow::Error {
+    // The kind tells a refused connection from a bad reply without the reply.
+    let kind = match &error {
+        ProviderError::Http(_) => "transport",
+        ProviderError::Json(_) | ProviderError::Response(_) => "unreadable reply",
+        ProviderError::ProviderResponse(_) => "error reply",
+        ProviderError::InvalidAuthentication(_) => "authentication",
+        _ => "other",
+    };
     let status = match error {
         ProviderError::InvalidAuthentication(_) => Some(http::StatusCode::UNAUTHORIZED),
         ProviderError::ProviderResponse(response) => response.status,
         _ => None,
     };
     // Only the status reaches the log: the reply body can echo the request.
-    tracing::warn!(status = ?status, "provider request failed");
+    tracing::warn!(status = ?status, kind, "provider request failed");
     crate::error::status_error(status).into()
 }
 

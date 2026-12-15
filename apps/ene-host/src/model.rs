@@ -103,6 +103,8 @@ pub(crate) struct Model {
     pub(crate) endpoint: String,
     /// The prompt-cache routing key of the conversation this model serves.
     cache_key: String,
+    /// Keeps a local server running while this model is in use.
+    _local: Option<crate::local::Endpoint>,
 }
 
 /// How a model is spoken to, decided once when it is resolved. Every role
@@ -394,6 +396,7 @@ impl Models {
             adapter,
             http,
             endpoint: base,
+            _local: None,
         })
     }
 
@@ -413,7 +416,7 @@ impl Models {
             .await?;
         use crate::local::catalog::Engine;
         let base = match spec.engine {
-            Engine::Whisper | Engine::Voicevox => running.url,
+            Engine::Whisper | Engine::Voicevox => running.url.clone(),
             Engine::Llama | Engine::Speech => format!("{}/v1", running.url),
         };
         let endpoint = url::Url::parse(&base)?;
@@ -447,6 +450,7 @@ impl Models {
             input_limit: None,
             http,
             endpoint: base,
+            _local: Some(running),
         })
     }
 

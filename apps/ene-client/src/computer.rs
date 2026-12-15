@@ -108,6 +108,13 @@ fn parse(args: Value) -> Result<Input> {
         object.keys().all(|key| FIELDS.contains(&key.as_str())),
         "unknown desktop input field"
     );
+    // A small model often acts before looking; say what to do instead of
+    // naming the missing field.
+    ensure!(
+        object.get("action").and_then(Value::as_str) == Some("screenshot")
+            || object.contains_key("frame_id"),
+        "take a screenshot first, then pass its frame_id with this action"
+    );
     // `serde_json::from_value(args)?` moves `args`, which `object` borrows, so
     // the field count is read first.
     let field_count = object.len();
@@ -501,6 +508,14 @@ mod tests {
             assert!(validator.is_valid(&payload), "{payload}");
             assert!(parse(payload.clone()).is_err(), "{payload}");
         }
+    }
+
+    #[test]
+    fn acting_without_a_frame_says_to_take_a_screenshot_first() {
+        let Err(error) = parse(json!({"action":"type_text","text":"hello"})) else {
+            panic!("an action without a frame is refused");
+        };
+        assert!(error.to_string().contains("screenshot first"), "{error}");
     }
 
     #[test]

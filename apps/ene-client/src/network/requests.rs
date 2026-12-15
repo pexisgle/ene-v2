@@ -202,4 +202,26 @@ mod tests {
             "操作に失敗しました。"
         );
     }
+
+    #[test]
+    fn a_failed_connection_check_says_why() {
+        let probed = |status: w::probe_result::Status| {
+            let reply = w::ProbeResult {
+                status: status.into(),
+                ..Default::default()
+            };
+            super::super::settings::require_probe(&reply)
+                .err()
+                .map(|error| explain(w::error_reason(&error)))
+        };
+        assert_eq!(probed(w::probe_result::Status::Ok), None);
+        assert_eq!(
+            probed(w::probe_result::Status::Authentication),
+            Some("接続先に API キーを断られました。キーを確認してください。")
+        );
+        assert_eq!(
+            probed(w::probe_result::Status::Unreachable),
+            Some("接続先につながりません。")
+        );
+    }
 }

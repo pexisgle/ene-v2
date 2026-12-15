@@ -324,7 +324,14 @@ impl Actor {
             }
         }
         let companion = session.companion_id.clone();
-        let report = run.report.clone();
+        // The outcome leads the report: a bare failure text such as "check the
+        // external effect" reads as work still under way.
+        let state = match run.outcome.as_known() {
+            Some(w::Outcome::Completed) => "finished",
+            Some(w::Outcome::Unknown) => "ended without knowing whether its last step took effect",
+            _ => "failed and is no longer running",
+        };
+        let report = format!("[Work outcome] The work {state}. {}", run.report);
         let mut db = self.db.acquire().await?;
         store::put(&mut db, "work", session_id, &session).await?;
         work.active = None;
@@ -341,8 +348,7 @@ impl Actor {
         self.approvals
             .pending
             .retain(|_, pending| pending.card.run_id != run_id);
-        self.conversations
-            .report(companion, format!("[Work outcome] {report}"));
+        self.conversations.report(companion, report);
         Ok(())
     }
 
