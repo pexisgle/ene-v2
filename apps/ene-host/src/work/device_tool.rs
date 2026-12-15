@@ -27,7 +27,10 @@ pub(super) async fn invoke(
                     return Ok(None);
                 };
                 if capability == "desktop.input" && !image_input {
-                    return Err(denied("the work model cannot read screenshots"));
+                    return Err(denied(
+                        "the work model cannot see images; ask the user to assign one that \
+                         accepts images for work in settings",
+                    ));
                 }
                 crate::device::prepare_device(actor, &companion, &capability, args).map(Some)
             })

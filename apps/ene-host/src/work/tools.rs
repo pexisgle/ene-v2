@@ -40,7 +40,15 @@ pub(super) async fn add_device_tools(
         })
         .await?;
     for capability in capabilities {
+        // Left out silently, the screen reads as absent and the companion
+        // cannot say why; offered unusable, the call explains it.
         if capability.name == "desktop.input" && !image_input {
+            definitions.push(ToolDefinition::new(
+                ToolName::new(crate::device::grants::tool_name(&capability.name))?,
+                "Unavailable: the screen can be seen and operated only by a work model that \
+                 accepts images. Tell the user to assign one for work in settings.",
+                json!({"type": "object", "properties": {}}),
+            ));
             continue;
         }
         definitions.push(ToolDefinition::new(
