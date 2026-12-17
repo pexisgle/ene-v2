@@ -602,6 +602,9 @@ message AudioOutput {
   uint32 sample_rate = 5;
   bool stop = 6;
   bool end = 7;
+  // The text of the sentence whose audio starts with this packet, so the
+  // client can show what is being said as it is heard. Empty on the rest.
+  string caption = 8;
 }
 message SpeakRequest {
   string companion_id = 1;
