@@ -61,7 +61,7 @@ pub(super) fn apply_update(
             this.settings.remote_current = endpoint;
             this.notice = "既定のホスト接続先を保存しました。".into();
         }
-        Update::Speaking => {}
+        Update::Speaking | Update::Caption => {}
         Update::AudioError(message) => this.notice = message,
         Update::Notice(text) => this.notice = text,
         Update::SendResult { message_id, error } => {

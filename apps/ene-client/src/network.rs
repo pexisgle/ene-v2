@@ -251,6 +251,8 @@ pub(crate) enum Update {
     RemoteHost(Option<String>),
     /// A reply started playing, fully played or was interrupted.
     Speaking,
+    /// The sentence being spoken changed, so the bubble shows new text.
+    Caption,
     /// The audio output device could not be opened.
     AudioError(String),
     Notice(String),

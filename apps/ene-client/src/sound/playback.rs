@@ -12,6 +12,7 @@ use ene_rpc::AudioOutput;
 use ene_rpc::pcm::{StreamingResampler, WIRE_RATE, decode};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -70,6 +71,59 @@ struct Shared {
     ducked: AtomicBool,
 }
 
+/// The sentence of a reply being heard, as the host captioned it.
+///
+/// The host marks the first packet of every sentence with its text, and the
+/// client shows that text from the moment the sentence's first sample plays
+/// until the next sentence starts. Positions are counted in samples handed to
+/// the ring, so a caption waits exactly as long as its audio does.
+#[derive(Default)]
+struct Captions {
+    /// Each caption still ahead of the played audio, with the position of the
+    /// first sample of its sentence.
+    pending: VecDeque<(u64, String)>,
+    /// The caption of the sentence being heard, empty when none is.
+    current: String,
+}
+
+impl Captions {
+    /// Notes the caption of a sentence whose first sample lands at `position`.
+    fn push(&mut self, position: u64, text: String) {
+        self.pending.push_back((position, text));
+    }
+
+    /// Moves on to the sentence playing at `played`, popping every caption
+    /// whose audio has started, and reports whether the shown text changed.
+    fn advance(&mut self, played: u64) -> bool {
+        let mut started = None;
+        while self
+            .pending
+            .front()
+            .is_some_and(|(position, _)| *position <= played)
+        {
+            started = self.pending.pop_front().map(|(_, text)| text);
+        }
+        // A sentence that has not started yet never replaces what is shown, and
+        // one advance that passes several captions shows the last of them.
+        let Some(text) = started else {
+            return false;
+        };
+        let changed = self.current != text;
+        self.current = text;
+        changed
+    }
+
+    /// Forgets every caption, played or not.
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.current.clear();
+    }
+
+    fn current(&self) -> &str {
+        &self.current
+    }
+}
+
 pub(crate) struct Playback {
     stream: Option<cpal::Stream>,
     producer: Option<Producer<f32>>,
@@ -82,6 +136,8 @@ pub(crate) struct Playback {
     far_end: FarEndBus,
     /// Samples handed to the ring, so a flush can name how many to discard.
     queued: u64,
+    /// The sentence being heard, handed over with the reply's audio.
+    captions: Captions,
     /// Set once per overflow so a stall logs a single warning.
     starved: bool,
     pub companion: String,
@@ -100,6 +156,7 @@ impl Playback {
             device_rate: 0,
             far_end,
             queued: 0,
+            captions: Captions::default(),
             starved: false,
             companion: String::new(),
             utterance: String::new(),
@@ -137,6 +194,11 @@ impl Playback {
             return Err(error);
         }
         self.shared.drained.store(false, Ordering::Relaxed);
+        // The caption names the sentence this packet starts, so it is recorded
+        // where its first sample lands once the packet is queued.
+        if !packet.caption.is_empty() {
+            self.captions.push(self.queued, packet.caption.clone());
+        }
         let decoded = decode(&packet.pcm);
         let samples = match self.filter.as_mut() {
             Some(filter) => filter.push(&decoded)?,
@@ -227,6 +289,23 @@ impl Playback {
         Some(producer.buffer().capacity() - producer.slots())
     }
 
+    /// Moves the captions on to the sentence being heard.
+    ///
+    /// What played is everything handed to the ring minus what the ring still
+    /// holds; without a stream nothing has played, so no caption moves.
+    fn advance_captions(&mut self) -> bool {
+        let Some(unplayed) = self.queued_frames() else {
+            return false;
+        };
+        let played = self.queued.saturating_sub(unplayed as u64);
+        self.captions.advance(played)
+    }
+
+    /// The sentence being heard right now, empty when none is.
+    fn caption(&self) -> &str {
+        self.captions.current()
+    }
+
     /// Opens the output stream, replacing one the device reported as failed.
     fn ensure_stream(&mut self) -> Result<()> {
         if self.shared.failed.swap(false, Ordering::Relaxed) {
@@ -252,6 +331,9 @@ impl Playback {
         self.shared.target.store(0, Ordering::Relaxed);
         self.shared.ended.store(false, Ordering::Relaxed);
         self.queued = 0;
+        // Positions start again from zero, so the captions counted against the
+        // old ring mean nothing now.
+        self.captions.clear();
         self.starved = false;
         let (producer, consumer) = RingBuffer::new(rate as usize * MAX_QUEUED_SECONDS);
         // The echo canceller's reference: a lock-free ring the output callback
@@ -285,6 +367,7 @@ impl Playback {
         }
         self.utterance.clear();
         self.companion.clear();
+        self.captions.clear();
         self.frame.set_speaker("");
         true
     }
@@ -315,6 +398,7 @@ impl Playback {
         }
         self.utterance.clear();
         self.companion.clear();
+        self.captions.clear();
     }
 }
 
@@ -339,6 +423,8 @@ struct Ui {
     speaker: AtomicBool,
     /// The companion whose reply is playing, so another device can take over.
     companion: Mutex<String>,
+    /// The sentence being heard, so the bubble can show it as it plays.
+    caption: Mutex<String>,
 }
 
 /// The one end of the command channel: the thread is told to stop once the last
@@ -377,6 +463,7 @@ impl PlaybackHandle {
             speaking: AtomicBool::new(false),
             speaker: AtomicBool::new(speaker),
             companion: Mutex::new(String::new()),
+            caption: Mutex::new(String::new()),
         });
         let far_end = FarEndBus::new();
         let player = Player {
@@ -444,6 +531,14 @@ impl PlaybackHandle {
             .companion
             .lock()
             .map_or_else(|_| String::new(), |companion| companion.clone())
+    }
+
+    /// The sentence being heard right now, empty when none is.
+    pub(crate) fn caption(&self) -> String {
+        self.shared
+            .caption
+            .lock()
+            .map_or_else(|_| String::new(), |caption| caption.clone())
     }
 
     /// The lip driver's meter, shared with the microphone's echo guard.
@@ -542,18 +637,40 @@ impl Player {
         self.publish();
     }
 
-    /// Publishes the speaking state, so the pod redraws once per transition.
+    /// Publishes the speaking state and the sentence being heard, so the pod
+    /// and the bubble redraw once per transition and once per sentence.
     fn publish(&mut self) {
         let speaking = !self.playback.utterance.is_empty();
         self.shared.speaking.store(speaking, Ordering::Relaxed);
         if let Ok(mut companion) = self.shared.companion.lock() {
             companion.clone_from(&self.playback.companion);
         }
-        if speaking == self.speaking {
-            return;
+        let moved = self.publish_caption();
+        if speaking != self.speaking {
+            self.speaking = speaking;
+            let _sent = self.updates.try_send(Update::Speaking);
         }
-        self.speaking = speaking;
-        let _sent = self.updates.try_send(Update::Speaking);
+        if moved {
+            let _sent = self.updates.try_send(Update::Caption);
+        }
+    }
+
+    /// Moves on to the sentence being heard and stores it for the UI, reporting
+    /// whether the caption the bubble shows changed.
+    ///
+    /// A cleared reply lets go of its caption without anything playing, so the
+    /// stored text is compared as well as what the advance reported.
+    fn publish_caption(&mut self) -> bool {
+        let advanced = self.playback.advance_captions();
+        let Ok(mut caption) = self.shared.caption.lock() else {
+            return false;
+        };
+        let differs = caption.as_str() != self.playback.caption();
+        if differs {
+            caption.clear();
+            caption.push_str(self.playback.caption());
+        }
+        advanced || differs
     }
 }
 
@@ -842,6 +959,7 @@ mod tests {
             speaking: AtomicBool::new(false),
             speaker: AtomicBool::new(speaker),
             companion: Mutex::new(String::new()),
+            caption: Mutex::new(String::new()),
         });
         let player = Player {
             playback: Playback::new(Arc::new(AvatarFrameState::default()), FarEndBus::new()),
@@ -934,6 +1052,51 @@ mod tests {
         handle.clear();
         assert!(!handle.speaking());
         assert_eq!(handle.companion(), "");
+        assert_eq!(handle.caption(), "");
+    }
+
+    #[test]
+    fn a_caption_shows_only_once_its_sentence_is_heard() {
+        let mut captions = Captions::default();
+        captions.push(1_000, "はじめまして。".into());
+        assert!(!captions.advance(999), "nothing has played yet");
+        assert_eq!(captions.current(), "");
+        assert!(captions.advance(1_000));
+        assert_eq!(captions.current(), "はじめまして。");
+    }
+
+    #[test]
+    fn one_advance_that_passes_several_sentences_shows_the_last() {
+        let mut captions = Captions::default();
+        captions.push(0, "一つ目。".into());
+        captions.push(100, "二つ目。".into());
+        captions.push(200, "三つ目。".into());
+        assert!(captions.advance(500));
+        assert_eq!(captions.current(), "三つ目。");
+        assert!(!captions.advance(900), "no caption is left ahead");
+        assert_eq!(captions.current(), "三つ目。");
+    }
+
+    #[test]
+    fn the_same_sentence_again_is_no_change() {
+        let mut captions = Captions::default();
+        captions.push(0, "同じ文。".into());
+        assert!(captions.advance(0));
+        captions.push(100, "同じ文。".into());
+        assert!(!captions.advance(100), "the shown text did not change");
+        assert_eq!(captions.current(), "同じ文。");
+    }
+
+    #[test]
+    fn clearing_drops_the_pending_and_the_shown_caption() {
+        let mut captions = Captions::default();
+        captions.push(0, "今の文。".into());
+        captions.push(100, "次の文。".into());
+        assert!(captions.advance(0));
+        assert_eq!(captions.current(), "今の文。");
+        captions.clear();
+        assert_eq!(captions.current(), "");
+        assert!(!captions.advance(1_000), "nothing is left to move on to");
     }
 
     /// One 440 Hz sample at the wire rate, so a converted packet carries signal.
@@ -1000,6 +1163,120 @@ mod tests {
             samples.push(sample);
         }
         samples
+    }
+
+    /// Plays `frames` frames out of the ring, as the output callback does.
+    fn hear(consumer: &mut Consumer<f32>, frames: usize) {
+        for _ in 0..frames {
+            let _played = consumer.pop().expect("the ring holds the queued audio");
+        }
+    }
+
+    /// The caption the shared state names, as the UI thread would read it.
+    fn shown(shared: &Ui) -> String {
+        shared
+            .caption
+            .lock()
+            .map_or_else(|_| String::new(), |caption| caption.clone())
+    }
+
+    #[test]
+    fn the_caption_follows_what_the_device_has_played() {
+        let (mut playback, mut consumer) = drained(WIRE_RATE);
+        // Audio that is already queued ahead of the captioned sentences.
+        playback.enqueue(&[0.; 480]);
+        playback.captions.push(playback.queued, "最初の文。".into());
+        playback.enqueue(&[0.; 480]);
+        playback.captions.push(playback.queued, "次の文。".into());
+        playback.enqueue(&[0.; 480]);
+        assert!(
+            !playback.advance_captions(),
+            "the first sentence is still queued"
+        );
+        assert_eq!(playback.caption(), "");
+        hear(&mut consumer, 480);
+        assert!(playback.advance_captions());
+        assert_eq!(playback.caption(), "最初の文。");
+        hear(&mut consumer, 480);
+        assert!(playback.advance_captions());
+        assert_eq!(playback.caption(), "次の文。");
+    }
+
+    #[test]
+    fn a_cleared_reply_keeps_no_caption() {
+        let (mut playback, mut consumer) = drained(WIRE_RATE);
+        playback.captions.push(0, "文。".into());
+        playback.enqueue(&[0.; 480]);
+        hear(&mut consumer, 480);
+        assert!(playback.advance_captions());
+        assert_eq!(playback.caption(), "文。");
+        playback.clear();
+        assert_eq!(playback.caption(), "");
+    }
+
+    #[test]
+    fn the_sentence_being_heard_is_published_once() {
+        let (updates, mut incoming) = updates_channel::channel(8);
+        let shared = Arc::new(Ui {
+            speaking: AtomicBool::new(false),
+            speaker: AtomicBool::new(true),
+            companion: Mutex::new(String::new()),
+            caption: Mutex::new(String::new()),
+        });
+        let (playback, mut consumer) = drained(WIRE_RATE);
+        let mut player = Player {
+            playback,
+            shared: Arc::clone(&shared),
+            updates,
+            speaking: false,
+        };
+        player.playback.captions.push(0, "聞こえている文。".into());
+        player.playback.enqueue(&[0.; 480]);
+        hear(&mut consumer, 480);
+
+        player.publish();
+        assert_eq!(shown(&shared), "聞こえている文。");
+        assert!(matches!(incoming.try_recv(), Ok(Update::Speaking)));
+        assert!(matches!(incoming.try_recv(), Ok(Update::Caption)));
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(updates_channel::error::TryRecvError::Empty)
+        ));
+
+        // The same sentence playing on is not republished.
+        player.publish();
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(updates_channel::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn a_reply_captioned_with_nothing_publishes_no_caption() {
+        let (updates, mut incoming) = updates_channel::channel(8);
+        let shared = Arc::new(Ui {
+            speaking: AtomicBool::new(false),
+            speaker: AtomicBool::new(true),
+            companion: Mutex::new(String::new()),
+            caption: Mutex::new(String::new()),
+        });
+        let (playback, mut consumer) = drained(WIRE_RATE);
+        let mut player = Player {
+            playback,
+            shared: Arc::clone(&shared),
+            updates,
+            speaking: false,
+        };
+        player.playback.enqueue(&[0.; 480]);
+        hear(&mut consumer, 480);
+
+        player.publish();
+        assert_eq!(shown(&shared), "");
+        assert!(matches!(incoming.try_recv(), Ok(Update::Speaking)));
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(updates_channel::error::TryRecvError::Empty)
+        ));
     }
 
     /// A playback whose ring the test owns, so a drain is observable with no
