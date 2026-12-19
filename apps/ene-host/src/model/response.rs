@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 
 fn initial_request(
     prompt: &Prompt<'_>,
@@ -171,10 +171,11 @@ impl Model {
                         } else {
                             String::from("Tool unavailable for this turn.").into()
                         };
-                        // Cut on a character boundary, so text charged to the
-                        // budget by length stays inside the limit.
-                        let text =
-                            &output.text[..output.text.floor_char_boundary(TOOL_OUTPUT_BYTES)];
+                        // A long output keeps both of its ends, so what a tool
+                        // writes last (the rows after a long value, an exit
+                        // code) still reaches the model.
+                        let text = shortened_output(&output.text);
+                        let text = text.as_ref();
                         tool_context += text.len() + 128;
                         let mut content = vec![ToolResultContent::text(text)];
                         if let Some(frame) = output.frame {
@@ -465,6 +466,50 @@ fn is_call_tag(text: &str, index: usize) -> bool {
 
 /// The most one tool output may contribute to the context, in bytes.
 const TOOL_OUTPUT_BYTES: usize = 12_000;
+
+/// The share of [`TOOL_OUTPUT_BYTES`] a long output keeps from its head; the
+/// rest of the room is the tail's.
+const TOOL_OUTPUT_HEAD: usize = TOOL_OUTPUT_BYTES * 2 / 3;
+
+/// What stands where the middle of a long tool output was left out. It says how
+/// much it stands for, so the model knows what it did not read.
+fn omitted_output_marker(bytes: usize) -> String {
+    format!("\n[... {bytes} bytes omitted ...]\n")
+}
+
+/// `text` fitted to [`TOOL_OUTPUT_BYTES`], keeping both of its ends.
+///
+/// A tool that writes its answer in a fixed order (a window tree with the rows
+/// after a long value, a command with its exit code on the last line) says
+/// what matters at the end as often as at the start, so cutting only the head
+/// off drops the part the model needs. The head keeps two thirds of the room,
+/// the tail the rest, and a marker stands between them; both cuts fall on a
+/// character boundary. Nothing is copied when the text already fits.
+fn shortened_output(text: &str) -> Cow<'_, str> {
+    if text.len() <= TOOL_OUTPUT_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let mut head_end = text.floor_char_boundary(TOOL_OUTPUT_HEAD);
+    // The tail keeps its room whole: a cut that falls inside a character moves
+    // away from the end, which only ever makes the tail a byte or two longer
+    // than the room, and the loop below gives that back out of the head.
+    let tail_start = text.floor_char_boundary(text.len() - (TOOL_OUTPUT_BYTES - TOOL_OUTPUT_HEAD));
+    loop {
+        let marker = omitted_output_marker(tail_start - head_end);
+        let kept = head_end + marker.len() + (text.len() - tail_start);
+        if kept <= TOOL_OUTPUT_BYTES {
+            let mut fitted = String::with_capacity(kept);
+            fitted.push_str(&text[..head_end]);
+            fitted.push_str(&marker);
+            fitted.push_str(&text[tail_start..]);
+            return Cow::Owned(fitted);
+        }
+        // The marker takes its room out of the head, and the next round counts
+        // it again. Each round keeps less than the one before and the sum fits
+        // once the head is gone, so this ends.
+        head_end = text.floor_char_boundary(head_end.saturating_sub(kept - TOOL_OUTPUT_BYTES));
+    }
+}
 
 /// The context reserved for one resized screen frame, in tokens. Only the
 /// latest frame is kept.
@@ -870,6 +915,63 @@ mod tests {
         assert_eq!(fit_tool_outputs(&mut history, 0, before)?, before);
         assert_eq!(only_text(&history[0]).len(), 1000);
         Ok(())
+    }
+
+    /// What a tool writes last (the rows after a long value, a command's exit
+    /// code) says as much as what it writes first, so a long output keeps both
+    /// ends and says how much it left out.
+    #[test]
+    fn a_long_output_keeps_both_of_its_ends_within_the_limit() {
+        let text = format!("first row\n{}\nlast row", "a".repeat(30_000));
+        let fitted = shortened_output(&text);
+        assert!(fitted.len() <= TOOL_OUTPUT_BYTES, "{} bytes", fitted.len());
+        assert!(fitted.starts_with("first row\n"));
+        assert!(fitted.ends_with("\nlast row"));
+        let (head, rest) = fitted.split_once("\n[... ").expect("the marker");
+        let (count, tail) = rest
+            .split_once(" bytes omitted ...]\n")
+            .expect("the whole marker");
+        let count: usize = count.parse().expect("the count the marker states");
+        // The marker stands for exactly what is missing from the output.
+        assert_eq!(head.len() + count + tail.len(), text.len());
+        // The head keeps two thirds of the room and the tail the rest, less
+        // what the marker takes out of the head, so neither end is a stub.
+        assert!(head.len() >= TOOL_OUTPUT_HEAD - 64, "{} bytes", head.len());
+        assert!(
+            tail.len() >= TOOL_OUTPUT_BYTES / 3 - 8,
+            "{} bytes",
+            tail.len()
+        );
+    }
+
+    /// Both cuts fall between characters, so Japanese text is never torn.
+    #[test]
+    fn cutting_a_long_output_falls_on_character_boundaries() {
+        let text = "あ".repeat(20_000);
+        let fitted = shortened_output(&text);
+        assert!(fitted.len() <= TOOL_OUTPUT_BYTES, "{} bytes", fitted.len());
+        let (head, rest) = fitted.split_once("\n[... ").expect("the marker");
+        let (_, tail) = rest
+            .split_once(" bytes omitted ...]\n")
+            .expect("the whole marker");
+        assert!(head.chars().all(|c| c == 'あ') && tail.chars().all(|c| c == 'あ'));
+        assert!(head.len().is_multiple_of('あ'.len_utf8()));
+        assert!(tail.len().is_multiple_of('あ'.len_utf8()));
+    }
+
+    /// An output that fits is handed on as it is, without a copy or a marker.
+    #[test]
+    fn an_output_that_fits_is_left_alone() {
+        let text = "row あ\nsecond row";
+        assert!(matches!(shortened_output(text), Cow::Borrowed(_)));
+        assert_eq!(shortened_output(text), text);
+        // Exactly the limit still fits.
+        let at_limit = "a".repeat(TOOL_OUTPUT_BYTES);
+        assert!(matches!(shortened_output(&at_limit), Cow::Borrowed(_)));
+        // One byte more does not.
+        let over = "a".repeat(TOOL_OUTPUT_BYTES + 1);
+        assert!(matches!(shortened_output(&over), Cow::Owned(_)));
+        assert!(shortened_output(&over).len() <= TOOL_OUTPUT_BYTES);
     }
 
     #[test]
