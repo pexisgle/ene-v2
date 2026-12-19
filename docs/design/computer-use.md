@@ -111,21 +111,21 @@ message Capability {
       },
       "exclusive": true,
       "max_line_chars": 400,
-      "tools": [
-        "list_apps", "list_windows", "get_window_state", "verify_state",
-        "launch_app", "click", "double_click", "right_click", "drag",
-        "scroll", "type_text", "press_key", "hotkey", "set_value"
-      ]
+      "tools": {
+        "list_apps": {}, "list_windows": {}, "get_window_state": {}, "verify_state": {},
+        "launch_app": {}, "click": {}, "double_click": {}, "right_click": {}, "drag": {},
+        "scroll": {}, "type_text": {}, "press_key": {}, "hotkey": {}, "set_value": {}
+      }
     },
     "wayland": {
       "when": ["linux-wayland"],
       "command": ["${download:computer-use-linux}/computer-use-linux-x86_64-unknown-linux-gnu", "mcp"],
       "exclusive": true,
       "max_line_chars": 400,
-      "tools": [
-        "list_apps", "list_windows", "focused_window", "get_app_state",
-        "get_tree_page", "perform_action", "set_value"
-      ]
+      "tools": {
+        "list_apps": {}, "list_windows": {}, "focused_window": {}, "get_app_state": {},
+        "get_tree_page": {}, "perform_action": {}, "set_value": {}
+      }
     }
   }
 }
@@ -301,6 +301,28 @@ Windows の実機で、文書を開いた状態のメモ帳の窓を読むと、
 
 - `mcp_servers` の `max_line_chars`（cua と wayland は 400）。上限を超えた行は、端末の中で先頭と末尾（部品の閉じ）だけに縮めてからホストへ送ります（[プラグイン拡張](plugins.md)）。文書の中身がそこにあったことは ` …[N chars omitted]` で伝わるので、モデルは後ろのタブとボタンを読み、操作できます。開いている文書の大半は端末の外へ出ません。
 - ホストは、それでも 12,000 バイトを超える出力を先頭（2/3）と末尾（1/3）に分けて残し、間を `[... N bytes omitted ...]` にします。ツールが最後に書くもの（長い値のあとの行、コマンドの終了コード）も届きます。
+
+2026-12-19 時点で、モデルへ送るツールの定義そのものを小さくしました。cua-driver 0.77.0 の `--legacy-mcp` が出す 63 のツールのうち、この 14 の定義（名前・説明・`inputSchema`）は **67,107 バイト**あり、大半が長い説明と、ここでは意味のない引数でした（macOS 向けの `bundle_id`、`session`、`target`、`from_zoom`、ファイルに書く `screenshot_out_file`、プラグインがどのみち断る `delivery_mode`）。`plugin.json` の `tools` をツール名ごとの宣言に変え、`arguments` に書いた引数だけを、サーバーの `inputSchema` から型・`enum`・範囲をそのままに作って申告します（[プラグイン拡張](plugins.md)）。説明は、何をするか・いつ使うか・どこで失敗するかの 1〜3 文に書き直しました。結果は 14 で **13,448 バイト**です。
+
+| ツール | 前 | 後 |
+| --- | --- | --- |
+| `get_window_state` | 12,196 | 1,145 |
+| `click` | 7,248 | 1,460 |
+| `type_text` | 6,192 | 969 |
+| `hotkey` | 5,423 | 782 |
+| `launch_app` | 4,723 | 988 |
+| `drag` | 4,661 | 886 |
+| `scroll` | 4,604 | 1,121 |
+| `press_key` | 4,770 | 892 |
+| `double_click` | 3,673 | 857 |
+| `right_click` | 3,690 | 803 |
+| `set_value` | 3,663 | 747 |
+| `verify_state` | 2,609 | 1,782 |
+| `list_windows` | 1,888 | 637 |
+| `list_apps` | 1,767 | 379 |
+| 合計 | 67,107 | 13,448 |
+
+数え方はどちらも、名前・説明・引数の形を UTF-8 で並べたバイト数です。`verify_state` の 1,782 バイトのうち約 1,300 バイトは `expect` の述語の形（`element`・`window` とその項目）で、これはサーバーの宣言のまま残しています。Wayland の computer-use-linux の定義は手元に無いため、7 つのツールは `{}`（サーバーの宣言のまま）です。引数の形に無いものを呼ばれたら、`guard` より前に断ります（承認した引数と実行する引数は変えません）。
 
 ## 作業項目
 
