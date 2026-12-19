@@ -224,8 +224,7 @@ fn chosen<'a>(settings: &'a Settings, cx: &App) -> Option<&'a w::ModelInfo> {
 }
 
 /// The context window of a language model: the number the host resolved and
-/// where it learned it, over the field a person may type their own into, and
-/// what the model is given of a picture beside it.
+/// where it learned it, over the field a person may type their own into.
 fn context_setting(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
     if settings.role.kind() != Some(w::ModelKind::Language) {
         return None;
@@ -242,7 +241,6 @@ fn context_setting(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
             .gap(px(6.))
             .children(field)
             .children(note.map(|note| hint(note, theme)))
-            .child(hint(pictures_note(settings, cx).to_owned(), theme))
             .into_any_element(),
     )
 }
@@ -391,22 +389,30 @@ fn pictured(json: &str) -> Option<bool> {
 }
 
 /// The pictures the assignment gives the model: the answer typed here, else
-/// what the host listed the model as reading.
-fn pictures_in_effect(settings: &Settings, cx: &App) -> bool {
-    match pictured(&settings_json(settings, cx)) {
-        Some(answer) => answer,
-        None => chosen(settings, cx).is_some_and(|model| model.image_input),
-    }
+/// what the host listed the model as reading, else nothing known — the list
+/// may not be fetched yet, and 自動 leaves the question to the host.
+fn pictures_in_effect(settings: &Settings, cx: &App) -> Option<bool> {
+    pictured(&settings_json(settings, cx))
+        .or_else(|| chosen(settings, cx).map(|model| model.image_input))
 }
 
 /// What the model is given of a tool's picture, and the one thing a person
 /// should know before passing them.
 fn pictures_note(settings: &Settings, cx: &App) -> &'static str {
-    match pictures_in_effect(settings, cx) {
-        true => {
+    pictures_text(pictures_in_effect(settings, cx))
+}
+
+/// The note the picture answer earns: a person's answer as it stands, and an
+/// unknown one never claiming the picture is withheld.
+fn pictures_text(answer: Option<bool>) -> &'static str {
+    match answer {
+        Some(true) => {
             "画像あり（渡す画像は画面のスクリーンショットで、モデルのプロバイダーへ送信されます）"
         }
-        false => "画像なし（画面のスクリーンショットは文字だけで渡されます）",
+        Some(false) => "画像なし（画面のスクリーンショットは文字だけで渡されます）",
+        None => {
+            "モデルが画像を読める場合、画面のスクリーンショットもモデルのプロバイダーへ送信されます（「モデル一覧を取得」で確認できます）"
+        }
     }
 }
 
@@ -443,24 +449,32 @@ fn pictures_setting(
         }
         cx.notify();
     });
-    Some(widgets::labeled_field(
-        PICTURES_LABEL,
-        Picker {
-            id: "role-pictures",
-            selected: selected.to_owned(),
-            placeholder: "自動",
-            choices: PICTURES
-                .iter()
-                .map(|choice| Choice {
-                    value: (*choice).to_owned(),
-                    label: (*choice).to_owned(),
-                    detail: None,
-                })
-                .collect(),
-            on_select: select,
-        },
-        theme,
-    ))
+    Some(
+        div()
+            .w_full()
+            .v_flex()
+            .gap(px(6.))
+            .child(widgets::labeled_field(
+                PICTURES_LABEL,
+                Picker {
+                    id: "role-pictures",
+                    selected: selected.to_owned(),
+                    placeholder: "自動",
+                    choices: PICTURES
+                        .iter()
+                        .map(|choice| Choice {
+                            value: (*choice).to_owned(),
+                            label: (*choice).to_owned(),
+                            detail: None,
+                        })
+                        .collect(),
+                    on_select: select,
+                },
+                theme,
+            ))
+            .child(hint(pictures_note(settings, cx).to_owned(), theme))
+            .into_any_element(),
+    )
 }
 
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
@@ -952,6 +966,23 @@ mod tests {
         );
         assert_eq!(with_pictures("", "自動").expect("json"), "");
         assert!(with_pictures("not json", "渡す").is_none());
+    }
+
+    /// An unknown picture answer must not claim the screenshot is withheld:
+    /// the editor opens before the model list is fetched, and the host does
+    /// pass the pictures when the model reads them.
+    #[test]
+    fn an_unknown_picture_answer_never_claims_the_picture_is_withheld() {
+        assert!(pictures_text(None).contains("モデルが画像を読める場合"));
+        assert!(!pictures_text(None).contains("画像なし"));
+        assert_eq!(
+            pictures_text(Some(true)),
+            "画像あり（渡す画像は画面のスクリーンショットで、モデルのプロバイダーへ送信されます）"
+        );
+        assert_eq!(
+            pictures_text(Some(false)),
+            "画像なし（画面のスクリーンショットは文字だけで渡されます）"
+        );
     }
 
     #[test]
