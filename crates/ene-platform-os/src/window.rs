@@ -22,7 +22,7 @@ use windows::Win32::{
         GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
         SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     },
 };
 
@@ -102,18 +102,20 @@ impl PodWindow {
 
     /// Lets clicks on this window reach the window underneath, or stops doing so.
     ///
-    /// Only `WS_EX_TRANSPARENT` is toggled. It changes hit-testing alone, so the
-    /// DirectComposition swap chain keeps presenting exactly as before, while
-    /// `WS_EX_LAYERED` would also change how the window is composited.
+    /// `WS_EX_TRANSPARENT` passes clicks on only for a layered window, so
+    /// `WS_EX_LAYERED` is set once and kept, and only `WS_EX_TRANSPARENT` is
+    /// toggled. The DirectComposition swap chain keeps presenting a layered
+    /// window as before, as the avatar overlay does.
     pub fn set_click_through(self, through: bool) {
         // SAFETY: reads the extended style of a live window; the value is a
         // plain integer and nothing is dereferenced.
         let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) };
         let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let layered = style | WS_EX_LAYERED.0 as isize;
         let wanted = if through {
-            style | transparent
+            layered | transparent
         } else {
-            style & !transparent
+            layered & !transparent
         };
         if wanted == style {
             return;

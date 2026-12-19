@@ -43,7 +43,19 @@ pub struct HostArgs {
 
 /// This repository's development host folder, which `cargo` also points
 /// `ENE_DEV_HOST_DIR` at.
-const DEV_HOST_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/run/host");
+///
+/// It is built from the crate folder's ancestors rather than with `..`, which
+/// the host's private folder check refuses.
+fn repo_dev_host() -> PathBuf {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .ancestors()
+        .nth(2)
+        .unwrap_or(manifest)
+        .join("target")
+        .join("run")
+        .join("host")
+}
 
 /// The development host folder this process uses, unless it keeps the user's
 /// regular state.
@@ -53,7 +65,7 @@ const DEV_HOST_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/ru
 /// falls back to this repository's `target/run/host`, so a development host
 /// never writes over the installed one's state.
 fn resolved_dev_host_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
-    explicit.or_else(|| cfg!(debug_assertions).then(|| PathBuf::from(DEV_HOST_DIR)))
+    explicit.or_else(|| cfg!(debug_assertions).then(repo_dev_host))
 }
 
 impl HostArgs {
@@ -117,7 +129,7 @@ mod tests {
         );
         assert_eq!(
             resolved_dev_host_dir(None),
-            cfg!(debug_assertions).then(|| PathBuf::from(DEV_HOST_DIR))
+            cfg!(debug_assertions).then(repo_dev_host)
         );
     }
 
