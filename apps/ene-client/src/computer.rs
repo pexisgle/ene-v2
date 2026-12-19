@@ -29,7 +29,9 @@ pub(crate) fn capability() -> w::Capability {
                       field. `move`, `click` and `scroll` pass frame_id from the latest \
                       screenshot plus x and y inside it, `click` a button and `scroll` signed \
                       steps. `type_text` passes frame_id and text, `key` frame_id and key. Every \
-                      action except `screenshot` acts on that frame and needs a fresh capture."
+                      action except `screenshot` acts on that frame and needs a fresh capture. A frame_id \
+                      is only ever the id a screenshot returned, never a window id from \
+                      another tool."
             .into(),
         schema_json: input_schema(portal_session()).to_string(),
         ..Default::default()
@@ -107,6 +109,13 @@ fn parse(args: Value) -> Result<Input> {
     ensure!(
         object.keys().all(|key| FIELDS.contains(&key.as_str())),
         "unknown desktop input field"
+    );
+    // A small model often acts before looking; say what to do instead of
+    // naming the missing field.
+    ensure!(
+        object.get("action").and_then(Value::as_str) == Some("screenshot")
+            || object.contains_key("frame_id"),
+        "take a screenshot first, then pass its frame_id with this action"
     );
     // `serde_json::from_value(args)?` moves `args`, which `object` borrows, so
     // the field count is read first.
@@ -501,6 +510,14 @@ mod tests {
             assert!(validator.is_valid(&payload), "{payload}");
             assert!(parse(payload.clone()).is_err(), "{payload}");
         }
+    }
+
+    #[test]
+    fn acting_without_a_frame_says_to_take_a_screenshot_first() {
+        let Err(error) = parse(json!({"action":"type_text","text":"hello"})) else {
+            panic!("an action without a frame is refused");
+        };
+        assert!(error.to_string().contains("screenshot first"), "{error}");
     }
 
     #[test]

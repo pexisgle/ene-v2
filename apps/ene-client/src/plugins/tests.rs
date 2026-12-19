@@ -475,7 +475,13 @@ async fn plugins_hear_clicks_and_drags() -> Result<()> {
 #[tokio::test]
 async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Result<()> {
     let python = if cfg!(windows) { "python" } else { "python3" };
-    if rmcp::transport::which_command(python).is_err() {
+    // Windows ships a `python` stub that only opens the Store, so the fixture
+    // runs only where the interpreter actually starts.
+    let runs = std::process::Command::new(python)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !runs {
         eprintln!("skipped: the stdio MCP fixture needs {python}");
         return Ok(());
     }

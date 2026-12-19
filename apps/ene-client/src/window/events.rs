@@ -9,7 +9,7 @@ pub(super) fn apply_update(
     match update {
         Update::WatchAvailable(available) => this.watch_available = available,
         Update::Connection(value) => connection(this, value, window, cx),
-        Update::Event(event) => apply_event(this, event),
+        Update::Event(event) => apply_event(this, event, window),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
             this.settings.replace_data(settings);
@@ -61,7 +61,7 @@ pub(super) fn apply_update(
             this.settings.remote_current = endpoint;
             this.notice = "既定のホスト接続先を保存しました。".into();
         }
-        Update::Speaking => {}
+        Update::Speaking | Update::Caption => {}
         Update::AudioError(message) => this.notice = message,
         Update::Notice(text) => this.notice = text,
         Update::SendResult { message_id, error } => {
@@ -127,11 +127,44 @@ fn connection(
     window.conversations = Default::default();
 }
 
-fn apply_event(this: &mut Window, event: w::Event) {
+/// Grants screen control at the host once this device declares it after the
+/// switch was turned on here.
+fn grant_declared_input(this: &mut Window) {
+    if !this.grant_input {
+        return;
+    }
+    let declared = this
+        .snapshot
+        .devices
+        .iter()
+        .filter(|device| device.id == this.local.id)
+        .flat_map(|device| &device.capabilities)
+        .find(|entry| {
+            entry
+                .capability
+                .as_option()
+                .is_some_and(|capability| capability.name == "desktop.input")
+        });
+    let Some(entry) = declared else {
+        return;
+    };
+    this.grant_input = false;
+    if !entry.granted {
+        this.submit(Action::Grant(w::CapabilityGrant {
+            device_id: this.local.id.clone(),
+            name: "desktop.input".into(),
+            granted: true,
+            ..Default::default()
+        }));
+    }
+}
+
+fn apply_event(this: &mut Window, event: w::Event, window: &mut GpuiWindow) {
     match event.payload {
         Some(Payload::Snapshot(snapshot)) => {
             this.conversations.restore_snapshot(&snapshot);
             this.snapshot = *snapshot;
+            grant_declared_input(this);
             if !this
                 .snapshot
                 .companions
@@ -149,6 +182,12 @@ fn apply_event(this: &mut Window, event: w::Event) {
             }
         }
         Some(payload @ (Payload::Message(_) | Payload::Turn(_) | Payload::Delta(_))) => {
+            if let Payload::Turn(turn) = &payload
+                && this.minimized_for.as_ref() == Some(&turn.companion_id)
+            {
+                this.minimized_for = None;
+                window.activate_window();
+            }
             this.conversations.apply(payload);
         }
         Some(Payload::HistoryErased(_)) => {

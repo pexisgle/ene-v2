@@ -357,10 +357,20 @@ impl Local {
                     embedding_dimensions: spec.dimensions,
                     install: Some(w::InstallState {
                         status: status.into(),
-                        download_mb: spec.download_mb(),
+                        // A running install counts the step it is on, which
+                        // may be the engine rather than the model.
+                        download_mb: if status == Status::Running {
+                            job.total >> 20
+                        } else {
+                            spec.download_mb()
+                        },
                         memory_mb: spec.memory_mb,
                         recommended: plan.choices.iter().any(|c| c.model.id == spec.id),
-                        done_mb: if mine { job.done >> 20 } else { 0 },
+                        done_mb: if status == Status::Running {
+                            job.done >> 20
+                        } else {
+                            0
+                        },
                         error: if mine {
                             job.error.clone()
                         } else {

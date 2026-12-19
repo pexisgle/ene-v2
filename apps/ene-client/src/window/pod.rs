@@ -80,7 +80,9 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
             window.connected && window.expanded && !setup && !approvals,
             &theme,
         ))
-        .when(!window.notice.is_empty(), |this| {
+        // A card's choices must stay in view, so a notice waits until the
+        // person has answered it.
+        .when(!window.notice.is_empty() && !approvals, |this| {
             this.child(notice_strip(window, &theme, cx))
         })
         .when_some(failed_draft(window), |this, text| {

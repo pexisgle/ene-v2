@@ -70,33 +70,28 @@ pub(super) async fn save(
     Ok(clients.settings.put_connection(change).await?.into_owned())
 }
 
+/// Turns a failed probe into the refusal the toast explains, with the same
+/// reasons a provider call that fails elsewhere carries.
 pub(super) fn require_probe(
     reply: &w::ProbeResult,
 ) -> std::result::Result<(), connectrpc::ConnectError> {
-    use connectrpc::ErrorCode;
+    use w::ErrorReason as Reason;
     use w::probe_result::Status;
-    let (code, message) = match reply.status.as_known() {
+    let reason = match reply.status.as_known() {
         Some(Status::Ok) => return Ok(()),
-        Some(Status::Authentication) => (
-            ErrorCode::Unauthenticated,
-            "認証できませんでした。接続先の API キーを確認してください。",
-        ),
-        Some(Status::Access) => (
-            ErrorCode::PermissionDenied,
-            "アクセスを拒否されました。接続先で利用権限を確認してください。",
-        ),
-        Some(Status::Limit) => (
-            ErrorCode::ResourceExhausted,
-            "サービスの利用制限に達しました。利用枠や残高を確認してください。",
-        ),
-        Some(Status::Configuration) => (
-            ErrorCode::FailedPrecondition,
-            "設定を確認できませんでした。接続方式と、指定したモデルや話者を確認してください。",
-        ),
-        _ => (
-            ErrorCode::Unavailable,
-            "接続先が応答しません。URL とサービスの起動状態を確認してください。",
-        ),
+        Some(Status::Authentication) => Reason::ProviderRejectedCredentials,
+        Some(Status::Access) => Reason::ProviderDenied,
+        Some(Status::Limit) => Reason::ProviderRateLimited,
+        Some(Status::Configuration) => Reason::ProviderRejectedRequest,
+        _ => Reason::ProviderUnavailable,
     };
-    Err(connectrpc::ConnectError::new(code, message))
+    let detail = w::ErrorDetail {
+        reason: reason.into(),
+        ..Default::default()
+    };
+    Err(
+        connectrpc::ConnectError::unavailable("probe failed").with_detail(
+            connectrpc::ErrorDetail::from_message(w::ERROR_DETAIL, &detail),
+        ),
+    )
 }

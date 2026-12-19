@@ -40,7 +40,12 @@ const THINKING: &str = "考えています…";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Speech {
     Thinking,
-    Text { text: String, streaming: bool },
+    /// One sentence of a spoken reply, shown as plain text while it is heard.
+    Caption(String),
+    Text {
+        text: String,
+        streaming: bool,
+    },
 }
 
 impl Speech {
@@ -48,7 +53,7 @@ impl Speech {
     fn text(&self) -> &str {
         match self {
             Self::Thinking => THINKING,
-            Self::Text { text, .. } => text,
+            Self::Caption(text) | Self::Text { text, .. } => text,
         }
     }
 
@@ -82,19 +87,20 @@ impl Speech {
 
     /// How long a finished reply stays up: long enough to read, then gone.
     fn linger(&self) -> Duration {
-        match self {
-            Self::Thinking => Duration::ZERO,
-            Self::Text { text, .. } => {
-                let millis = 4_000 + 70 * text.chars().count() as u64;
-                Duration::from_millis(millis.clamp(6_000, 20_000))
-            }
+        if matches!(self, Self::Thinking) {
+            return Duration::ZERO;
         }
+        let millis = 4_000 + 70 * self.text().chars().count() as u64;
+        Duration::from_millis(millis.clamp(6_000, 20_000))
     }
 }
 
 /// Whether the speech lives in its own window beside the avatar.
+///
+/// The bubble only appears once the avatar reports its head, so until then the
+/// pod keeps the speech: hiding it in both places would show neither.
 pub(super) fn detached(window: &Window) -> bool {
-    window.bubble.is_some()
+    window.bubble.is_some() && window.head.is_some()
 }
 
 /// What the companion is saying right now, if anything.
@@ -107,6 +113,11 @@ fn live_speech(window: &Window) -> Option<Speech> {
         return None;
     }
     let conversation = window.conversation();
+    // A spoken reply shows the sentence being heard, so the bubble keeps up
+    // with the voice instead of racing ahead with the streamed text.
+    if let Some(caption) = heard(window) {
+        return Some(Speech::Caption(caption));
+    }
     if !conversation.partial().is_empty() {
         return Some(Speech::Text {
             text: conversation.partial().to_owned(),
@@ -123,6 +134,38 @@ fn live_speech(window: &Window) -> Option<Speech> {
         });
     }
     None
+}
+
+/// The sentence this window's companion is being heard to say, if any.
+///
+/// A reply played for another companion on the same device belongs to that
+/// companion's bubble, so an empty caption or another speaker shows nothing.
+fn heard(window: &Window) -> Option<String> {
+    if !window.playback.speaking() {
+        return None;
+    }
+    let playing = window.playback.companion();
+    if !playing.is_empty() && playing != window.companion {
+        return None;
+    }
+    let caption = window.playback.caption();
+    (!caption.is_empty()).then_some(caption)
+}
+
+/// What a speech settles into once nothing is live any more.
+///
+/// A finished stream becomes the stored message it streamed, and a turn that
+/// never produced text leaves nothing behind. A caption stays as the last
+/// sentence heard: the whole reply was never what the voice was saying.
+fn settled(shown: Option<Speech>, reply: Option<String>) -> Option<Speech> {
+    match shown? {
+        Speech::Text { text, .. } => Some(Speech::Text {
+            text: reply.unwrap_or(text),
+            streaming: false,
+        }),
+        caption @ Speech::Caption(_) => Some(caption),
+        Speech::Thinking => None,
+    }
 }
 
 /// The newest companion line in the visible conversation.
@@ -297,15 +340,7 @@ impl SpeechBubble {
             self.shown = (!self.dismissed).then_some(speech);
         } else if was_live {
             self.dismissed = false;
-            // A finished stream settles into its stored message. A turn that
-            // never produced text has nothing to leave behind.
-            self.shown = match self.shown.take() {
-                Some(Speech::Text { text, .. }) => Some(Speech::Text {
-                    text: reply.unwrap_or(text),
-                    streaming: false,
-                }),
-                _ => None,
-            };
+            self.shown = settled(self.shown.take(), reply);
             if let Some(shown) = &self.shown {
                 let linger = shown.linger();
                 self.linger = Some(cx.spawn_in(window, async move |this, cx| {
@@ -395,7 +430,8 @@ impl Render for SpeechBubble {
             Some(Speech::Text {
                 text,
                 streaming: true,
-            }) => div().text_sm().child(text.clone()).into_any_element(),
+            })
+            | Some(Speech::Caption(text)) => div().text_sm().child(text.clone()).into_any_element(),
             Some(Speech::Text { text, .. }) => chat::markdown("speech-bubble-text", text.clone()),
         };
         div()
@@ -509,5 +545,50 @@ mod tests {
         assert!(text(120).linger() > text(40).linger());
         assert_eq!(text(10_000).linger(), Duration::from_secs(20));
         assert_eq!(Speech::Thinking.linger(), Duration::ZERO);
+    }
+
+    /// A spoken sentence is one line of plain text, sized like the same text
+    /// streamed rather than like a paragraph of markdown.
+    #[test]
+    fn a_caption_is_sized_and_lingered_as_plain_text() {
+        let sentence = "今日はいい天気ですね。";
+        let caption = Speech::Caption(sentence.into());
+        let plain = Speech::Text {
+            text: sentence.into(),
+            streaming: false,
+        };
+        assert_eq!(caption.size(), plain.size());
+        assert_eq!(caption.linger(), plain.linger());
+        assert_eq!(caption.text(), sentence);
+    }
+
+    /// The whole reply must never replace a sentence that was being heard.
+    #[test]
+    fn a_settled_caption_stays_the_last_sentence_heard() {
+        let heard = Speech::Caption("最後の文です。".into());
+        assert_eq!(
+            settled(
+                Some(heard.clone()),
+                Some("最後の文です。続きの文です。".into())
+            ),
+            Some(heard)
+        );
+    }
+
+    #[test]
+    fn a_settled_stream_and_a_thought_settle_as_before() {
+        let streamed = Speech::Text {
+            text: "途中".into(),
+            streaming: true,
+        };
+        assert_eq!(
+            settled(Some(streamed), Some("全文".into())),
+            Some(Speech::Text {
+                text: "全文".into(),
+                streaming: false,
+            })
+        );
+        assert_eq!(settled(Some(Speech::Thinking), Some("全文".into())), None);
+        assert_eq!(settled(None, Some("全文".into())), None);
     }
 }

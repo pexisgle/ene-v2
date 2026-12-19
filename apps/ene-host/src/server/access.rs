@@ -25,8 +25,8 @@ impl Access {
                 fs::create_dir_all(parent)?;
             }
         }
-        let state = PrivateDir::ensure(state_path)?;
-        let directory = PrivateDir::ensure(runtime_path)?;
+        let state = private_dir(state_path)?;
+        let directory = private_dir(runtime_path)?;
         let options = OpenOptions {
             access: FileAccess::ReadWrite,
             creation: FileCreation::OpenOrCreate,
@@ -59,6 +59,25 @@ impl Access {
         self.directory
             .write_atomic_durable("connection.json", &serde_json::to_vec(&target)?)?;
         Ok(target.token)
+    }
+}
+
+/// Opens `path` as a folder only this user can read, creating it if absent.
+///
+/// A folder made beforehand, as by `mkdir`, carries ordinary permissions and is
+/// refused rather than repaired. An empty one holds nothing to lose, so it is
+/// made again with private ones.
+fn private_dir(path: &Path) -> Result<PrivateDir> {
+    match PrivateDir::ensure(path) {
+        Ok(directory) => Ok(directory),
+        Err(_) if fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()) => {
+            fs::remove_dir(path)?;
+            Ok(PrivateDir::ensure(path)?)
+        }
+        Err(error) => Err(anyhow::Error::from(error).context(format!(
+            "{} must be readable only by this user; choose a new path or an empty folder",
+            path.display()
+        ))),
     }
 }
 
@@ -100,6 +119,29 @@ mod tests {
             first_token,
             second.publish("http://127.0.0.1:1234/rpc").unwrap()
         );
+    }
+
+    #[test]
+    fn an_empty_folder_made_beforehand_is_made_private_and_a_full_one_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (state, runtime, full) = (root.join("state"), root.join("runtime"), root.join("full"));
+        for directory in [&state, &runtime, &full] {
+            fs::create_dir(directory).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        fs::write(full.join("kept"), b"data").unwrap();
+        let access = Access::acquire(&state, &runtime).unwrap();
+        access.publish("http://127.0.0.1:1234/rpc").unwrap();
+        private_fs::verify(&File::open(runtime.join("connection.json")).unwrap()).unwrap();
+        drop(access);
+        #[cfg(unix)]
+        assert!(Access::acquire(&full, &runtime).is_err());
+        assert!(full.join("kept").exists());
     }
 
     #[test]

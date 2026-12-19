@@ -280,6 +280,7 @@ fn answer_button(
 ) -> gpui::AnyElement {
     let pod = cx.entity();
     let id = card.id.clone();
+    let companion = card.companion_id.clone();
     let minimize = local_screen(card, window)
         && !crate::computer::portal_session()
         && choice != w::approval_answer::Choice::Deny;
@@ -293,6 +294,9 @@ fn answer_button(
                 window.minimize_window();
             }
             pod.update(cx, |this, cx| {
+                if minimize {
+                    this.minimized_for = Some(companion.clone());
+                }
                 answer(this, &id, choice);
                 cx.notify();
             });

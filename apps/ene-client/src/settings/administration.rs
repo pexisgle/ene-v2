@@ -467,7 +467,7 @@ fn capability_label(name: &str) -> String {
         "work.grep" => "ファイル内の文字を検索する",
         "work.find" => "ファイルを名前で探す",
         "work.ls" => "フォルダーの中身を一覧する",
-        "work.bash" => "作業フォルダーでコマンドを実行する",
+        "work.bash" | "work.powershell" => "作業フォルダーでコマンドを実行する",
         "desktop.input" => "画面を取得・操作する",
         "body.look_at" => "アバターの視線を動かす",
         "body.expression" => "アバターの表情を変える",
