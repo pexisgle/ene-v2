@@ -23,7 +23,15 @@ pub(super) const POPOVER_HEIGHT: f32 = 420.;
 /// Expanded chat.
 pub(super) const EXPANDED_HEIGHT: f32 = 540.;
 /// First-run setup, which is the tallest the bubble gets.
+///
+/// Its actions are pinned below the scrolling form, so this is the room the
+/// form gets on a tall display rather than the height of the whole panel.
 pub(super) const ONBOARDING_HEIGHT: f32 = 560.;
+/// What an open setup form asks for, when the display has the height.
+const ONBOARDING_FORM_HEIGHT: f32 = 660.;
+/// Everything around the scrolling part of the first-run setup: the dock, the
+/// pod's padding, the panel chrome and the pinned actions.
+const ONBOARDING_CHROME: f32 = 230.;
 /// The bare dock: padding, the badge row and the composer capsule.
 pub(crate) const DOCK_HEIGHT: f32 = 112.;
 /// The panel shell around a docked strip: badge overlap, padding, drag strip.
@@ -191,7 +199,7 @@ pub(super) fn panel_shown(window: &Window) -> bool {
 /// popover and onboarding each need room the speech estimate cannot see.
 pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
     if onboarding_companion(window).is_some() {
-        return gpui::size(px(POD_WIDTH), px(ONBOARDING_HEIGHT));
+        return gpui::size(px(POD_WIDTH), px(onboarding_height(window)));
     }
     if window.expanded {
         return gpui::size(px(POD_WIDTH), px(EXPANDED_HEIGHT));
@@ -244,6 +252,24 @@ fn approval_height_for(arguments_open: bool) -> f32 {
     // The window is never taller than the display, so a short one still has to
     // leave room for the answers.
     height.max(APPROVAL_CHROME)
+}
+
+/// The height the first-run setup asks for.
+///
+/// The window is clamped to the display, so a short one keeps the form and its
+/// pinned actions inside the room it has; an open form gets more when it can.
+pub(super) fn onboarding_height(window: &Window) -> f32 {
+    onboarding_height_for(window.settings.setup_step(&window.companion).is_some())
+}
+
+/// [`onboarding_height`] for a setup form that is open or closed.
+fn onboarding_height_for(form_open: bool) -> f32 {
+    let height = if form_open {
+        ONBOARDING_FORM_HEIGHT
+    } else {
+        ONBOARDING_HEIGHT
+    };
+    height.max(ONBOARDING_CHROME)
 }
 
 /// The mini bubble height estimated from the visible speech text.
@@ -389,6 +415,19 @@ mod tests {
         let opened = approval_height_for(true).min(SHORTEST_DISPLAY);
         assert!(closed >= APPROVAL_CHROME);
         assert!(opened >= APPROVAL_CHROME);
+        assert!(opened > closed);
+    }
+
+    /// The first-run actions are pinned below the form, so the reserved height
+    /// has to leave room for them and the dock on any display the pod is shown
+    /// on, whether the setup form is open or not.
+    #[test]
+    fn setup_actions_keep_their_room() {
+        const SHORTEST_DISPLAY: f32 = 600.;
+        let closed = onboarding_height_for(false).min(SHORTEST_DISPLAY);
+        let opened = onboarding_height_for(true).min(SHORTEST_DISPLAY);
+        assert!(closed >= ONBOARDING_CHROME);
+        assert!(opened >= ONBOARDING_CHROME);
         assert!(opened > closed);
     }
 }

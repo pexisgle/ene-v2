@@ -112,13 +112,52 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
         return approvals::render_pending(window, cx);
     }
     if let Some(companion) = layout::onboarding_companion(window) {
-        return window
-            .onboarding
-            .render(&window.settings, companion, cx)
-            .into_any_element();
+        return setup_body(window, theme, companion, cx);
     }
 
     chat::bubble_body(window, theme, cx)
+}
+
+/// First-run setup: the form scrolls, the actions that finish it stay put.
+///
+/// The form asks for more room than the pod has, so its actions live outside
+/// the scrolling area: the buttons that start the conversation, open another
+/// connection or install the voice are always on screen.
+fn setup_body(
+    window: &Window,
+    theme: &Theme,
+    companion: &w::Companion,
+    cx: &Context<Window>,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .v_flex()
+        .gap(px(8.))
+        .child(
+            div()
+                .id("onboarding-scroll")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(window.onboarding.render(&window.settings, companion, cx)),
+        )
+        .when_some(
+            window.onboarding.actions(&window.settings, companion, cx),
+            |this, actions| {
+                this.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(actions),
+                )
+            },
+        )
+        .into_any_element()
 }
 
 fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
