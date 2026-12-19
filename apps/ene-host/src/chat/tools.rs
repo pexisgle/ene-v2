@@ -66,13 +66,32 @@ fn arg<'a>(input: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
     input.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// Runs one call of the turn and journals it as the turn's action, which is the
+/// one path every call takes: the head's, the quick reply's, the dialogue tools
+/// and the device capabilities.
+///
+/// The action is journalled whatever the call answers, since the history must
+/// show what the turn did; the call's own output, or its failure, is what it
+/// answers the model with.
 pub(super) async fn execute_tool(
     host: Host,
     dialogue: std::sync::Arc<Dialogue>,
     call: ToolCall,
 ) -> Result<String> {
-    let input = call.function.arguments;
-    let name = call.function.name;
+    // Boxed so running and journalling a call does not grow every future that
+    // awaits one.
+    let result = Box::pin(run_tool(&host, &dialogue, &call)).await;
+    Box::pin(keep_action(&host, &dialogue, &call, &result)).await;
+    result
+}
+
+async fn run_tool(
+    host: &Host,
+    dialogue: &std::sync::Arc<Dialogue>,
+    call: &ToolCall,
+) -> Result<String> {
+    let input = call.function.arguments.clone();
+    let name = call.function.name.clone();
     // A turn that acted has answered: what the speaker says next is new.
     let companion = dialogue.companion.clone();
     host.call(move |actor| {
@@ -83,7 +102,7 @@ pub(super) async fn execute_tool(
     })
     .await?;
     if name.as_str().starts_with("device_") {
-        return super::capabilities::invoke(&host, &dialogue, name.as_str(), input).await;
+        return super::capabilities::invoke(host, dialogue, name.as_str(), input).await;
     }
     if name.as_str() == "memory" && arg(&input, "action") == "search" {
         host.call({
@@ -104,8 +123,62 @@ pub(super) async fn execute_tool(
             .await?;
         return Ok(serde_json::to_string(&memories)?);
     }
+    let dialogue = dialogue.clone();
     host.call(move |actor| Box::pin(async move { dispatch(actor, &dialogue, &name, &input).await }))
         .await
+}
+
+/// How much of a call's output the history keeps: the model already read all of
+/// it, and the history only has to show what the call did.
+const ACTION_OUTPUT_CHARS: usize = 2_000;
+
+/// Journals the call as the turn's action, while the turn is still the
+/// companion's current one: a call a superseded turn made belongs to nothing
+/// the companion said.
+///
+/// A journal that refuses the action leaves the turn as it was; the call itself
+/// already ran.
+async fn keep_action(
+    host: &Host,
+    dialogue: &std::sync::Arc<Dialogue>,
+    call: &ToolCall,
+    result: &Result<String>,
+) {
+    let output = match result {
+        Ok(output) => output.clone(),
+        Err(error) => crate::error::tool_failure(error),
+    };
+    let action = Action {
+        call: call.id.wire().into_owned(),
+        tool: call.function.name.as_str().to_owned(),
+        arguments: call.function.arguments.clone(),
+        output: truncate(&output, ACTION_OUTPUT_CHARS).to_owned(),
+    };
+    let Ok(text) = serde_json::to_string(&action) else {
+        tracing::debug!("the call could not be written into the history");
+        return;
+    };
+    let message = Message {
+        id: id(),
+        turn_id: dialogue.turn.clone(),
+        role: Role::Action,
+        text,
+        time: now(),
+    };
+    let dialogue = dialogue.clone();
+    if let Err(error) = host
+        .call(move |actor| {
+            Box::pin(async move {
+                if dialogue.cancel.is_cancelled() || !actor.is_current_turn(&dialogue) {
+                    return Ok(());
+                }
+                actor.append_action(&dialogue.companion, message).await
+            })
+        })
+        .await
+    {
+        tracing::debug!(%error, "the call was not journalled");
+    }
 }
 
 pub(super) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {

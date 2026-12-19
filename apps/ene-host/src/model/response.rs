@@ -12,22 +12,66 @@ fn initial_request(
         prompt.dynamic, prompt.input
     ))
     .options(options);
-    request.chat_history.splice(
-        0..0,
-        std::iter::once(Message::system(prompt.system))
-            .chain((!prompt.summary.is_empty()).then(|| {
-                Message::system(format!("Previous conversation summary: {}", prompt.summary))
-            }))
-            .chain(prompt.history.iter().map(|message| match message.role {
-                Role::User => Message::user(&message.text),
-                Role::Assistant => Message::assistant(&message.text),
-                Role::Trigger => Message::user(format!("[Host event] {}", message.text)),
-            }))
-            .map(Arc::new),
-    );
+    let offered: HashSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    // The history goes before the request's own prompt, which stays the last
+    // message a wire reads as the turn's input.
+    let mut history = vec![Arc::new(Message::system(prompt.system))];
+    if !prompt.summary.is_empty() {
+        history.push(Arc::new(Message::system(format!(
+            "Previous conversation summary: {}",
+            prompt.summary
+        ))));
+    }
+    for message in prompt.history {
+        history.extend(replayed(message, &offered).into_iter().map(Arc::new));
+    }
+    request.chat_history.splice(0..0, history);
     request.tools = tools.into_iter().map(Arc::new).collect();
     request.max_tokens = max_tokens;
     request
+}
+
+/// The messages one journal message replays as.
+///
+/// An action is the call the turn made followed by its result, which is what
+/// the model read then: shown as the turn's own words instead, the companion's
+/// past self appears to start work by saying so, and the next turn imitates it.
+///
+/// A call to a tool this request does not offer is left out, so a turn without
+/// tools or a quick reply that never had `work` carries no call it could not
+/// have made. Each action replayed whole keeps a call and its result together.
+fn replayed(message: &ene_core::mind::Message, offered: &HashSet<&str>) -> Vec<Message> {
+    match message.role {
+        Role::User => vec![Message::user(&message.text)],
+        Role::Assistant => vec![Message::assistant(&message.text)],
+        Role::Trigger => vec![Message::user(format!("[Host event] {}", message.text))],
+        Role::Action => action_messages(&message.text, offered),
+    }
+}
+
+/// The call and the result an action message states, or nothing when it names a
+/// tool the request does not offer or holds no call this history can replay.
+fn action_messages(text: &str, offered: &HashSet<&str>) -> Vec<Message> {
+    let Ok(action) = serde_json::from_str::<Action>(text) else {
+        return Vec::new();
+    };
+    if !offered.contains(action.tool.as_str()) {
+        return Vec::new();
+    }
+    let Ok(name) = ToolName::new(action.tool) else {
+        return Vec::new();
+    };
+    let call = ToolCall::from_wire(
+        action.call,
+        ToolFunction::new(name, serde_json::Value::Object(action.arguments)),
+    );
+    let result = call.result(vec![ToolResultContent::text(&action.output)]);
+    vec![
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+            call,
+        )])),
+        Message::tool_results(vec![result]),
+    ]
 }
 
 /// The tokens kept free for the provider's own framing of a request.
@@ -359,10 +403,7 @@ fn tool_failure(call: &ToolCall, error: &anyhow::Error) -> String {
         reason = refusal.unwrap_or("internal"),
         "tool call failed"
     );
-    refusal.map_or_else(
-        || String::from("Operation failed or was refused."),
-        |reason| format!("Operation failed or was refused: {reason}"),
-    )
+    crate::error::tool_failure(error)
 }
 
 pub(crate) fn truncate(text: &str, limit: usize) -> &str {

@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use connectrpc::ErrorCode;
-use ene_core::mind::{Prompt, Role};
+use ene_core::mind::{Action, Prompt, Role};
 use ene_rpc::{
     Connection, ModelSelection, ProviderKind, ReasoningEffort, model_selection::Role as ModelRole,
 };
@@ -26,21 +26,26 @@ use futures_util::StreamExt as _;
 use rig_core::{
     catalog::Catalog,
     completion::{
-        CacheRetention, CompletionRequest, CompletionResponse, GenerationOptions, Message,
-        OnUnsupported, Reasoning, ToolDefinition,
+        AssistantContent, AssistantMessage, CacheRetention, CompletionRequest, CompletionResponse,
+        GenerationOptions, Message, OnUnsupported, Reasoning, ToolDefinition,
     },
     error::ProviderError,
     http_client::DynHttpClient,
     message::{
-        DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolResultContent,
-        UserContent,
+        DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolFunction, ToolName,
+        ToolResultContent, UserContent,
     },
     providers::{
         openai::{OpenAI, OpenAIConfig},
         registry::{ProviderConfig, ProviderId},
     },
 };
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn bounded_body(

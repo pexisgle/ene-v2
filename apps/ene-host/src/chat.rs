@@ -18,7 +18,7 @@ use crate::{
     model::truncate,
 };
 use anyhow::Result;
-use ene_core::mind::{Message, Prompt, Record, Role};
+use ene_core::mind::{Action, Message, Prompt, Record, Role};
 use ene_rpc::{self as w, event::Payload, model_selection};
 use rig_core::{
     completion::ToolDefinition,
@@ -217,7 +217,9 @@ impl Actor {
             return self.append_message(companion, message.clone(), None).await;
         }
         let wire = wire_message(companion, message, journal.len() - 1);
-        self.emit(Payload::Message(Box::new(wire)));
+        if let Some(wire) = wire {
+            self.emit(Payload::Message(Box::new(wire)));
+        }
         Ok(())
     }
 
@@ -342,8 +344,22 @@ impl Actor {
         let journal = self.journal(companion).await?;
         let wire = wire_message(companion, &message, journal.len());
         journal.append(Record::Entry { message, client_id }).await?;
-        self.emit(Payload::Message(Box::new(wire)));
+        if let Some(wire) = wire {
+            self.emit(Payload::Message(Box::new(wire)));
+        }
         Ok(())
+    }
+
+    /// Journals a tool call the turn made, which only the prompt history
+    /// replays: a client reads what the companion said, not what it called.
+    pub(crate) async fn append_action(&mut self, companion: &str, message: Message) -> Result<()> {
+        self.journal(companion)
+            .await?
+            .append(Record::Entry {
+                message,
+                client_id: None,
+            })
+            .await
     }
 
     pub(crate) async fn history(&mut self, request: w::HistoryRequest) -> Result<w::History> {
@@ -362,7 +378,9 @@ impl Actor {
             .await?
             .iter()
             .enumerate()
-            .map(|(offset, message)| wire_message(&request.companion_id, message, start + offset))
+            .filter_map(|(offset, message)| {
+                wire_message(&request.companion_id, message, start + offset)
+            })
             .collect();
         Ok(w::History {
             messages,
@@ -393,12 +411,12 @@ impl Actor {
         let mind = crate::memory::mind(self, companion_id).await?;
         let journal = self.journal(companion_id).await?;
         let reflection_budget = (capacity as usize).saturating_sub(6000).max(1000);
-        let conversation = journal.reflection_messages(reflection_budget).await?;
+        let (conversation, through) = journal.reflection_messages(reflection_budget).await?;
         if conversation.is_empty() {
             return Ok(());
         }
         let start = journal.unsummarized_start() as u64;
-        let through = start + conversation.len() as u64;
+        let through = through as u64;
         let provenance = format!("conversation:{}:{}", start + 1, through);
         let visible = journal.injected_for(&conversation).await?;
         let previous_summary = journal.summary.as_ref().map(|summary| summary.text.clone());
@@ -466,13 +484,16 @@ impl Actor {
     }
 }
 
-fn wire_message(companion: &str, message: &Message, index: usize) -> w::Message {
+/// The message a client reads, or `None` for what only the prompt history
+/// keeps: the tool calls the turns made.
+fn wire_message(companion: &str, message: &Message, index: usize) -> Option<w::Message> {
     let role = match message.role {
         Role::User => w::message::Role::User,
         Role::Assistant => w::message::Role::Assistant,
         Role::Trigger => w::message::Role::Trigger,
+        Role::Action => return None,
     };
-    w::Message {
+    Some(w::Message {
         id: message.id.clone(),
         turn_id: message.turn_id.clone(),
         role: role.into(),
@@ -481,7 +502,7 @@ fn wire_message(companion: &str, message: &Message, index: usize) -> w::Message 
         created_at: message.time,
         position: (index + 1) as u64,
         ..Default::default()
-    }
+    })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

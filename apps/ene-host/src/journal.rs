@@ -122,39 +122,59 @@ impl Journal {
         Ok(history)
     }
 
-    pub(crate) async fn reflection_messages(&self, mut budget: usize) -> Result<Vec<Message>> {
+    /// The messages `記憶の整理` folds into the summary, and the journal
+    /// position its summary reaches.
+    ///
+    /// A tool call a turn made is left out: only the prompt history replays it,
+    /// and the summary it lands in already covers the call.
+    pub(crate) async fn reflection_messages(
+        &self,
+        mut budget: usize,
+    ) -> Result<(Vec<Message>, usize)> {
+        let start = self.unsummarized_start();
         let end = self.length.saturating_sub(4);
-        let mut position = self.unsummarized_start();
+        let mut position = start;
         let mut messages: Vec<Message> = Vec::new();
-        let mut boundary = 0;
+        // The message count and the journal position where the last whole turn
+        // before `position` ended, which a summary may stop at.
+        let mut boundary = (0, start);
+        // The journal position after the last message kept.
+        let mut through = start;
         while position <= end && position < self.length {
             let page = self
                 .messages(position..(position + RECENT_PAGE).min(end + 1))
                 .await?;
             for message in page {
-                if messages
-                    .last()
-                    .is_some_and(|previous| previous.turn_id != message.turn_id)
+                let action = message.role == Role::Action;
+                if !action
+                    && messages
+                        .last()
+                        .is_some_and(|previous| previous.turn_id != message.turn_id)
                 {
-                    boundary = messages.len();
+                    boundary = (messages.len(), position);
                 }
                 if position == end {
-                    messages.truncate(boundary);
-                    return Ok(messages);
+                    messages.truncate(boundary.0);
+                    return Ok((messages, boundary.1));
+                }
+                if action {
+                    position += 1;
+                    continue;
                 }
                 match budget.checked_sub(message.reflection_chars()) {
                     Some(remaining) => budget = remaining,
-                    None if boundary == 0 => budget = 0,
+                    None if boundary.0 == 0 => budget = 0,
                     None => {
-                        messages.truncate(boundary);
-                        return Ok(messages);
+                        messages.truncate(boundary.0);
+                        return Ok((messages, boundary.1));
                     }
                 }
                 messages.push(message);
                 position += 1;
+                through = position;
             }
         }
-        Ok(messages)
+        Ok((messages, through))
     }
 
     pub(crate) async fn messages(&self, range: Range<usize>) -> Result<Vec<Message>> {
@@ -357,6 +377,7 @@ const fn role_name(role: Role) -> &'static str {
         Role::User => "user",
         Role::Assistant => "assistant",
         Role::Trigger => "trigger",
+        Role::Action => "action",
     }
 }
 
@@ -365,6 +386,7 @@ fn parse_role(name: &str) -> Result<Role> {
         "user" => Ok(Role::User),
         "assistant" => Ok(Role::Assistant),
         "trigger" => Ok(Role::Trigger),
+        "action" => Ok(Role::Action),
         other => bail!("invalid conversation role {other}"),
     }
 }
@@ -497,9 +519,10 @@ mod tests {
         let journal = Journal::open("ene".into(), db, CancellationToken::new()).await?;
         assert_eq!(journal.len(), count);
         assert_eq!(journal.unsummarized_start(), 0);
-        let reflection = journal
+        let (reflection, through) = journal
             .reflection_messages(2 * ("entry 0".len() + 128))
             .await?;
+        assert_eq!(through, 2);
         assert_eq!(
             reflection
                 .iter()
@@ -529,7 +552,7 @@ mod tests {
             journal.append(entry(index, None)).await?;
         }
         let budget = 400;
-        let messages = journal.reflection_messages(budget).await?;
+        let (messages, _through) = journal.reflection_messages(budget).await?;
         assert_eq!(messages.len(), 1);
         let batches = ene_core::mind::reflection_batches(messages, budget);
         assert!(batches.len() > 1);
@@ -547,6 +570,47 @@ mod tests {
             text
         );
         assert_eq!(journal.unsummarized_start(), 0);
+        Ok(())
+    }
+
+    /// A tool call is the prompt history's own record: the summary it lands in
+    /// already covers it, and reflection reads only what was said.
+    #[tokio::test]
+    async fn reflection_reads_no_action_and_its_summary_covers_the_call() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut journal = journal(root.path()).await?;
+        let call = Message {
+            id: "call".into(),
+            turn_id: "turn-0".into(),
+            role: Role::Action,
+            text: r#"{"call":"call-1","tool":"work","arguments":{},"output":"started"}"#.into(),
+            time: 0,
+        };
+        journal
+            .append(Record::Entry {
+                message: call,
+                client_id: None,
+            })
+            .await?;
+        for position in 1..9 {
+            journal.append(entry(position, None)).await?;
+        }
+        let (reflection, through) = journal.reflection_messages(100_000).await?;
+        assert!(
+            reflection
+                .iter()
+                .all(|message| message.role != Role::Action),
+            "reflection reads no call"
+        );
+        assert_eq!(
+            reflection
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["entry 1", "entry 2", "entry 3", "entry 4"]
+        );
+        // The summary reaches past the call, so it is never read again.
+        assert_eq!(through, 5);
         Ok(())
     }
 
