@@ -79,7 +79,8 @@ pub(super) async fn start_dialogue(
                 text: "対話モデルを設定してください。".into(),
                 ..Default::default()
             })));
-            actor.turn_state(companion.id, turn, w::Outcome::Failed);
+            let retracted = actor.retract_failed(&companion.id, &turn, trigger).await;
+            actor.turn_state(companion.id, turn, w::Outcome::Failed, retracted);
             return Ok(());
         }
     };
@@ -122,7 +123,12 @@ pub(super) async fn start_dialogue(
             partial_text: String::new(),
         },
     );
-    actor.turn_state(companion.id.clone(), turn.clone(), w::Outcome::Running);
+    actor.turn_state(
+        companion.id.clone(),
+        turn.clone(),
+        w::Outcome::Running,
+        None,
+    );
     let runner = TurnRunner {
         host: actor.host.clone(),
         models: actor.models.clone(),
@@ -305,7 +311,21 @@ async fn finish_dialogue(
     };
     actor.conversations.turns.remove(&dialogue.companion);
     actor.conversations.clean_group(&dialogue.turn);
-    actor.turn_state(dialogue.companion.clone(), dialogue.turn.clone(), outcome);
+    // A turn that failed before anything answered gives its message back; a
+    // cancelled or superseded one never reaches here and keeps it.
+    let retracted = if outcome == w::Outcome::Failed {
+        actor
+            .retract_failed(&dialogue.companion, &dialogue.turn, dialogue.trigger)
+            .await
+    } else {
+        None
+    };
+    actor.turn_state(
+        dialogue.companion.clone(),
+        dialogue.turn.clone(),
+        outcome,
+        retracted,
+    );
     if outcome == w::Outcome::Completed
         && let Some(usage) = usage
     {

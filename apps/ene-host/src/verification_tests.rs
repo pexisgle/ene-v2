@@ -1,5 +1,5 @@
 use crate::{
-    actor::{Actor, Host},
+    actor::{Actor, Host, id, now},
     approval::Operation,
     error::ApiError,
 };
@@ -857,12 +857,28 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
         message_id: "draft-1".into(),
         ..Default::default()
     };
-    let receipt = host
+    // The message the client already sent, back when a companion answered it.
+    // It is journalled here directly: this host has no dialogue model, so a send
+    // would fail and take its own message back.
+    let turn = host
         .call({
-            let request = request.clone();
+            let text = request.text.clone();
             move |actor| {
                 Box::pin(async move {
-                    let receipt = actor.send(request).await?;
+                    let turn = id();
+                    actor
+                        .append_message(
+                            "ene",
+                            ene_core::mind::Message {
+                                id: turn.clone(),
+                                turn_id: turn.clone(),
+                                role: ene_core::mind::Role::User,
+                                text,
+                                time: now(),
+                            },
+                            Some("draft-1".into()),
+                        )
+                        .await?;
                     seed_journal(actor, "ene", 130).await?;
                     actor
                         .journal("ene")
@@ -872,7 +888,7 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
                             text: "summary".into(),
                         }))
                         .await?;
-                    Ok(receipt)
+                    Ok::<_, anyhow::Error>(turn)
                 })
             }
         })
@@ -882,7 +898,7 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
     let (host, running) = start(root.path()).await?;
     host.call(move |actor| {
         Box::pin(async move {
-            assert_eq!(actor.send(request.clone()).await?.id, receipt.id);
+            assert_eq!(actor.send(request.clone()).await?.id, turn);
             assert_eq!(actor.journal("ene").await?.len(), 131);
             Ok(())
         })
@@ -1601,6 +1617,7 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
 }
 
 mod action_history_tests;
+mod failed_message_tests;
 mod mcp_tests;
 mod picture_tests;
 mod quick_reply_tests;

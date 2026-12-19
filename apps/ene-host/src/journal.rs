@@ -272,6 +272,43 @@ impl Journal {
         Ok(rewritten.rows_affected() == 1)
     }
 
+    /// Takes back the last entry when it is the user message of `turn`, which is
+    /// how a turn that failed before anything answered frees its words to be
+    /// sent again. The words come back, or `None` when anything else is last: a
+    /// reply, a tool call, a newer message, or a message the summary already
+    /// covers.
+    pub(crate) async fn retract(&mut self, turn: &str) -> Result<Option<String>> {
+        ensure!(
+            !self.shutdown.is_cancelled(),
+            "conversation journal is shutting down"
+        );
+        let Some(position) = self.length.checked_sub(1) else {
+            return Ok(None);
+        };
+        if position < self.unsummarized_start() {
+            return Ok(None);
+        }
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let text = sqlx::query_scalar(
+            "DELETE FROM conversation_messages
+             WHERE companion_id=? AND position=? AND turn_id=? AND role='user'
+             RETURNING text",
+        )
+        .bind(&self.companion)
+        .bind(i64::try_from(position)?)
+        .bind(turn)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        tx.commit().await?;
+        // Positions stay contiguous and the boundary unmoved: the entry taken was
+        // the last one, past every summarized message.
+        self.length = position;
+        Ok(Some(text))
+    }
+
     pub(crate) async fn append(&mut self, record: Record) -> Result<()> {
         ensure!(
             !self.shutdown.is_cancelled(),
@@ -491,6 +528,63 @@ mod tests {
         assert_eq!(journal.sent("never-sent").await?, None);
         journal.append(entry(5, None)).await?;
         assert_eq!(journal.len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_turns_message_is_taken_back_with_its_client_id() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut journal = journal(root.path()).await?;
+        journal.append(entry(0, None)).await?;
+        journal.append(entry(1, None)).await?;
+        journal
+            .append(Record::Summary(Summary {
+                through: 2,
+                text: "the summarized start".into(),
+            }))
+            .await?;
+        journal.append(entry(2, Some("client-2"))).await?;
+
+        assert_eq!(journal.retract("turn-2").await?.as_deref(), Some("entry 2"));
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.unsummarized_start(), 2);
+        assert_eq!(journal.sent("client-2").await?, None);
+        // The summarized start is not a turn's to take back.
+        assert_eq!(journal.retract("turn-1").await?, None);
+        assert_eq!(journal.len(), 2);
+
+        // The position the message left is free again, the same client id too.
+        journal.append(entry(2, Some("client-2"))).await?;
+        assert_eq!(journal.len(), 3);
+        assert_eq!(
+            journal.sent("client-2").await?.as_deref(),
+            Some("message-2")
+        );
+        Ok(())
+    }
+
+    /// Anything a turn put after its message keeps that message: the host only
+    /// takes back what nothing of the turn answered.
+    #[tokio::test]
+    async fn a_message_a_reply_or_a_call_follows_stays() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut journal = journal(root.path()).await?;
+        journal.append(entry(0, None)).await?;
+        journal
+            .append(Record::Entry {
+                message: Message {
+                    id: "call".into(),
+                    turn_id: "turn-0".into(),
+                    role: Role::Action,
+                    text: r#"{"call":"call-1","tool":"work","arguments":{},"output":"started"}"#
+                        .into(),
+                    time: 0,
+                },
+                client_id: None,
+            })
+            .await?;
+        assert_eq!(journal.retract("turn-0").await?, None);
+        assert_eq!(journal.len(), 2);
         Ok(())
     }
 

@@ -640,6 +640,31 @@ impl Window {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
+    /// Puts a failed message's text back into the composer.
+    ///
+    /// The message left the history because its turn never answered it, so the
+    /// words return to the person instead of being retyped — but only into the
+    /// empty field of the companion whose pod shows them, and never over what
+    /// has been typed since.
+    fn restore_retracted(
+        &mut self,
+        retracted: conversations::Retracted,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Self>,
+    ) {
+        if retracted.companion != self.companion {
+            return;
+        }
+        let composing = self.input.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if !chat::restorable(&value(&self.input, cx), composing) {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value(retracted.text, window, cx));
+    }
+
     /// Flips the speech output and keeps the persisted flag in step.
     pub(crate) fn toggle_speaker_with(&mut self, cx: &mut Context<Self>) {
         voice::toggle_speaker(self);

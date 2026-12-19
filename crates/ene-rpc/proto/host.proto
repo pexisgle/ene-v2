@@ -207,6 +207,10 @@ message TurnState {
   string companion_id = 1;
   string turn_id = 2;
   Outcome outcome = 3;
+  // The words of a typed message the host took back, when its turn failed
+  // before anything answered it: the message leaves the history and its text is
+  // free to be sent again.
+  optional string retracted_text = 4;
 }
 message ActiveTurn {
   string companion_id = 1;

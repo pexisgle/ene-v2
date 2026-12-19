@@ -9,7 +9,7 @@ pub(super) fn apply_update(
     match update {
         Update::WatchAvailable(available) => this.watch_available = available,
         Update::Connection(value) => connection(this, value, window, cx),
-        Update::Event(event) => apply_event(this, event),
+        Update::Event(event) => apply_event(this, event, window, cx),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
             this.settings.replace_data(settings);
@@ -125,7 +125,12 @@ fn connection(
     window.conversations = Default::default();
 }
 
-fn apply_event(this: &mut Window, event: w::Event) {
+fn apply_event(
+    this: &mut Window,
+    event: w::Event,
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
     match event.payload {
         Some(Payload::Snapshot(snapshot)) => {
             this.conversations.restore_snapshot(&snapshot);
@@ -147,7 +152,16 @@ fn apply_event(this: &mut Window, event: w::Event) {
             }
         }
         Some(payload @ (Payload::Message(_) | Payload::Turn(_) | Payload::Delta(_))) => {
+            // A failed turn's message leaves the history on the host, so it
+            // leaves this one too, and its words go back to the composer.
+            let retracted = match &payload {
+                Payload::Turn(turn) => this.conversations.retracted(turn),
+                _ => None,
+            };
             this.conversations.apply(payload);
+            if let Some(retracted) = retracted {
+                this.restore_retracted(retracted, window, cx);
+            }
         }
         Some(Payload::HistoryErased(_)) => {
             this.conversations = Default::default();

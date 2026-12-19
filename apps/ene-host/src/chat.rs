@@ -96,7 +96,8 @@ impl Actor {
         crate::approval::answer_in_conversation(self, &companion.id, &request.text).await?;
         // A typed message interrupts the voice at once, with no backchannel check.
         crate::voice::stop_speech(self, &companion.id);
-        dialogue::start_dialogue(
+        let companion_id = companion.id.clone();
+        let started = dialogue::start_dialogue(
             self,
             companion,
             dialogue::TurnStart {
@@ -106,7 +107,16 @@ impl Actor {
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
+        if let Err(error) = started {
+            // The turn never began, so nothing of it was journalled after the
+            // message: it goes back to the person instead of staying twice.
+            let retracted = self
+                .retract_failed(&companion_id, &turn, Trigger::User)
+                .await;
+            self.turn_state(companion_id, turn, w::Outcome::Failed, retracted);
+            return Err(error);
+        }
         Ok(w::Receipt {
             id: turn,
             ..Default::default()
@@ -293,20 +303,55 @@ impl Actor {
             turn.cancel.cancel();
             self.conversations.clean_group(&turn.id);
             let revoked = self.approvals.revoke(companion, &turn.id);
-            self.turn_state(companion.to_owned(), turn.id, w::Outcome::Stopped);
+            self.turn_state(companion.to_owned(), turn.id, w::Outcome::Stopped, None);
             if revoked != 0 && self.announce_snapshot().await.is_err() {
                 tracing::warn!("could not publish the updated approval list");
             }
         }
     }
 
-    fn turn_state(&mut self, companion_id: String, turn_id: String, outcome: w::Outcome) {
+    fn turn_state(
+        &mut self,
+        companion_id: String,
+        turn_id: String,
+        outcome: w::Outcome,
+        retracted: Option<String>,
+    ) {
         self.emit(Payload::Turn(Box::new(w::TurnState {
             companion_id,
             turn_id,
             outcome: outcome.into(),
+            retracted_text: retracted,
             ..Default::default()
         })));
+    }
+
+    /// Takes back the words of a typed message whose turn failed before
+    /// anything answered it, so the person's text is not sent twice.
+    ///
+    /// The journal decides what is still the turn's: a reply, a tool call or a
+    /// newer message after it keeps it. A turn the person did not start, and a
+    /// cancelled one, keeps its message too.
+    async fn retract_failed(
+        &mut self,
+        companion: &str,
+        turn: &str,
+        trigger: Trigger,
+    ) -> Option<String> {
+        if trigger != Trigger::User {
+            return None;
+        }
+        let retracted = match self.journal(companion).await {
+            Ok(journal) => journal.retract(turn).await,
+            Err(error) => Err(error),
+        };
+        match retracted {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(%error, "the failed message could not be taken back");
+                None
+            }
+        }
     }
 
     pub(crate) fn emit_delta(&mut self, delta: w::TextDelta) {

@@ -121,7 +121,8 @@ pub(super) fn dismiss_draft(window: &mut Window, cx: &mut Context<Window>) {
     cx.notify();
 }
 
-/// Whether a failed send may put its text back into the composer.
+/// Whether a message's text may go back into the composer, after a send that
+/// never reached the host or a turn the host took back.
 ///
 /// Only an untouched field is written. Typing that started while the send was
 /// in flight, and a Japanese IME composition being converted, belong to the
