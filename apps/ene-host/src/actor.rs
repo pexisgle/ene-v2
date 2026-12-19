@@ -174,17 +174,21 @@ pub(crate) struct Actor {
     pub device_grants: Vec<String>,
     pub managed_device: Option<ClientId>,
     pub device_frames: HashMap<u64, crate::device::CaptureReceipt>,
+    /// The bundled records as `<kind>:<id>`, so deleting one is remembered and
+    /// the next start leaves it out.
+    pub bundled_ids: std::collections::HashSet<String>,
 }
 
 impl Actor {
-    /// Starts a host seeded, when its state is empty, with this repository's
+    /// Starts a host that keeps its state in line with this repository's
     /// bundled characters.
     #[cfg(test)]
     pub(crate) async fn start(state: PathBuf) -> Result<(Host, tokio::task::JoinHandle<()>)> {
         Self::start_with(state, crate::character::bundled::repository()).await
     }
 
-    /// Starts the host. `seeds` become the characters of an empty state.
+    /// Starts the host. `seeds` are written into the state, or complete it
+    /// where the person has not set anything yet.
     pub(crate) async fn start_with(
         state: PathBuf,
         seeds: Vec<crate::character::bundled::Seed>,
@@ -234,6 +238,7 @@ impl Actor {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            bundled_ids: std::collections::HashSet::new(),
         };
         actor.restore(seeds).await?;
         let (initialized, mut ready) = oneshot::channel();
@@ -340,20 +345,18 @@ impl Actor {
         }
     }
 
-    /// Stores the bundled characters and companions of an empty state.
-    async fn seed(&self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        if seeds.is_empty() {
-            tracing::warn!("no bundled character found; starting without a companion");
-        }
-        let mut tx = self.db.begin().await?;
-        for seed in seeds {
-            store::put(&mut tx, "character", &seed.character.id, &seed.character).await?;
-            if let Some(mut companion) = seed.companion {
-                store::put_setting(&mut tx, &mut companion).await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(())
+    /// Brings the state in line with the bundled characters.
+    ///
+    /// The bundled material is written from `assets/` on every start, and a
+    /// bundled companion is created when it is missing or completed where it
+    /// is still empty. A record the person deleted is left out, and a value
+    /// they set is never overwritten.
+    async fn seed(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
+        self.bundled_ids = seeds
+            .iter()
+            .flat_map(crate::character::bundled::Seed::dismissals)
+            .collect();
+        crate::character::refresh_bundled(self, seeds).await
     }
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
@@ -362,19 +365,11 @@ impl Actor {
             .iter()
             .map(|seed| seed.character.avatar.clone().into())
             .collect();
-        let mut db = self.db.acquire().await?;
-        let companions = store::list::<w::Companion>(&mut db, "companion").await?;
-        if companions.is_empty()
-            && store::list::<w::Character>(&mut db, "character")
-                .await?
-                .is_empty()
-        {
-            self.seed(seeds).await?;
-        }
-        drop(db);
+        self.seed(seeds).await?;
         std::fs::create_dir_all(self.state.join("avatars"))?;
         crate::character::settle_avatars(self, &bundled).await?;
         let mut db = self.db.acquire().await?;
+        let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;
         let local =
             store::get::<w::Connection>(&mut db, "connection", crate::local::CONNECTION_ID).await?;

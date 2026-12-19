@@ -96,8 +96,11 @@ impl Speech {
 }
 
 /// Whether the speech lives in its own window beside the avatar.
+///
+/// The bubble only appears once the avatar reports its head, so until then the
+/// pod keeps the speech: hiding it in both places would show neither.
 pub(super) fn detached(window: &Window) -> bool {
-    window.bubble.is_some()
+    window.bubble.is_some() && window.head.is_some()
 }
 
 /// What the companion is saying right now, if anything.
