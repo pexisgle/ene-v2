@@ -121,11 +121,8 @@ impl Catalog {
     }
 
     /// The card or settings state a plugin's guard reads, so the host can stop
-    /// operations while the user is being asked.
-    #[expect(
-        dead_code,
-        reason = "the window takes this to report an approval card or the settings (approval work)"
-    )]
+    /// operations while the user is being asked. The window holds the same
+    /// handle and keeps it in step with what it shows.
     pub(crate) fn awaiting_user(&self) -> Awaited {
         self.awaiting.clone()
     }

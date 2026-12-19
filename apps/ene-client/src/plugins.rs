@@ -95,11 +95,8 @@ impl Awaited {
         self.0.load(Ordering::Relaxed)
     }
 
-    /// Called by the window when a card or the settings is shown or hidden.
-    #[expect(
-        dead_code,
-        reason = "the window sets this when it shows an approval card or the settings"
-    )]
+    /// Called by the window whenever what it shows changes, so the flag follows
+    /// an approval card, the settings or the setup as they come and go.
     pub(crate) fn set(&self, waiting: bool) {
         self.0.store(waiting, Ordering::Relaxed);
     }

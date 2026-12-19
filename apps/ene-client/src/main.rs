@@ -385,6 +385,9 @@ fn main() -> Result<()> {
     if missing || selected.unavailable {
         warn_unavailable_plugins(&updates);
     }
+    // The window holds the same handle the plugin catalog hands its guards, so
+    // it can report an approval card or the settings without a round trip.
+    let awaiting = plugin_catalog.awaiting_user();
     local.plugin_rows = selected.rows;
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
     let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(local.eyes));
@@ -441,6 +444,7 @@ fn main() -> Result<()> {
             events: voice_events,
             playback,
             models,
+            awaiting,
         },
         tray_actions,
         open_settings: args.open_settings,
