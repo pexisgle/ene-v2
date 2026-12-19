@@ -37,7 +37,7 @@ mod roles;
 pub use roles::ModelKind;
 
 mod params;
-pub use params::ModelParams;
+pub use params::{CONTEXT_WINDOW_RANGE, ModelParams};
 
 /// The type name a refused call's `ErrorDetail` carries.
 pub const ERROR_DETAIL: &str = "ene.host.v2.ErrorDetail";

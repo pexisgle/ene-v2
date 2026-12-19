@@ -18,6 +18,10 @@ pub struct ModelParams {
     pub image_input: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// How many tokens the model's context holds, when the person knows better
+    /// than the endpoint or the catalog. `None` lets the host resolve it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
     /// Fields a request carries as they are, such as Irodori-TTS's `seed`.
@@ -35,6 +39,10 @@ const EFFORTS: [(ReasoningEffort, &str); 7] = [
     (ReasoningEffort::Max, "max"),
 ];
 
+/// The smallest and largest context window a person may type. Below the first
+/// no prompt fits, and above the second no model has one.
+pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 1_024..=10_000_000;
+
 impl ModelParams {
     /// The settings `json` holds; an empty text holds none.
     pub fn parse(json: &str) -> anyhow::Result<Self> {
@@ -47,6 +55,12 @@ impl ModelParams {
             anyhow::ensure!(
                 EFFORTS.iter().any(|(_, name)| name == effort),
                 "unknown reasoning effort"
+            );
+        }
+        if let Some(window) = params.context_window {
+            anyhow::ensure!(
+                CONTEXT_WINDOW_RANGE.contains(&window),
+                "context window out of range"
             );
         }
         Ok(params)
@@ -110,5 +124,29 @@ mod tests {
         assert_eq!(read.dimensions(), 256);
         assert!(ModelParams::parse(r#"{"reasoning_effort":"loud"}"#).is_err());
         assert!(ModelParams::parse(r#"{"engine_path":"x"}"#).is_err());
+    }
+
+    /// A context window is either absent or a plausible token count; the host
+    /// resolves the model's own when the person types none.
+    #[test]
+    fn a_context_window_is_kept_only_when_it_counts_tokens() {
+        assert_eq!(ModelParams::default().context_window, None);
+        let params = ModelParams::parse(r#"{"context_window":128000}"#).unwrap();
+        assert_eq!(params.context_window, Some(128_000));
+        assert_eq!(
+            ModelParams::parse(&params.to_json())
+                .unwrap()
+                .context_window,
+            Some(128_000)
+        );
+        for json in [
+            r#"{"context_window":1023}"#,
+            r#"{"context_window":0}"#,
+            r#"{"context_window":10000001}"#,
+            r#"{"context_window":"128000"}"#,
+            r#"{"context_window":-1}"#,
+        ] {
+            assert!(ModelParams::parse(json).is_err(), "{json}");
+        }
     }
 }

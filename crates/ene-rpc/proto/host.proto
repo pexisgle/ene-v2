@@ -300,9 +300,10 @@ message ModelSelection {
   string connection_id = 2;
   string model = 3;
   // How this assignment uses its model, as a JSON object: `reasoning_effort`
-  // ("off" … "max"), `dimensions`, `image_input`, `language`, `keywords` and
-  // `extra_body`, the fields a request carries as they are. The connection's
-  // own `options_json` says only how to reach the provider.
+  // ("off" … "max"), `dimensions`, `image_input`, `language`, `context_window`
+  // and `keywords`, plus `extra_body`, the fields a request carries as they
+  // are. The connection's own `options_json` says only how to reach the
+  // provider.
   string params_json = 4;
 }
 message Settings {
@@ -377,6 +378,21 @@ message ModelInfo {
   string license_url = 8;
   // The voices a speech model speaks in. Only GetModel fills it.
   VoiceCatalog voices = 9;
+  // How many tokens a language model's context holds, and where the host
+  // learned it; zero when the model is not a language model.
+  uint32 context_window = 10;
+  ContextSource context_source = 11;
+}
+// Where the host learned a language model's context window, in the order it
+// tries them: the assignment's own number, the connection's server, the model
+// catalog, the model's definition when the host runs it, then the default.
+enum ContextSource {
+  CONTEXT_SOURCE_UNSPECIFIED = 0;
+  CONTEXT_SOURCE_MANUAL = 1;
+  CONTEXT_SOURCE_ENDPOINT = 2;
+  CONTEXT_SOURCE_CATALOG = 3;
+  CONTEXT_SOURCE_DEFINITION = 4;
+  CONTEXT_SOURCE_DEFAULT = 5;
 }
 message VoiceCatalog {
   repeated VoiceInfo voices = 1;
