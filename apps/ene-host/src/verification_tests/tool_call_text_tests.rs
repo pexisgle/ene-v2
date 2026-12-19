@@ -28,16 +28,15 @@ fn written(text: &str) -> String {
 /// The fullwidth bar the leak is written with, which a report never carries.
 const BAR: char = '\u{FF5C}';
 
-/// The answer the model of the run wrote instead of calling the hotkey tool.
+/// The answer the model of the run wrote instead of calling the tool: two
+/// bars on each side of the name, no separator, and a space before each tag.
 fn leaked_call() -> String {
     written(concat!(
-        "<|^DSML^| calls>\n",
-        "<|^DSML^| invoke name=\"device_plugin_computer_use_hotkey\" string=\"true\">",
-        "true</|^DSML^| parameter>\n",
-        "<|^DSML^| parameter name=\"keys\" string=\"true\">[\"ctrl\",\"n\"]",
-        "</|^DSML^| parameter>\n",
-        "</|^DSML^| invoke>\n",
-        "</|^DSML^| calls>",
+        "<||DSML|| calls>\n",
+        "<||DSML|| invoke name=\"device_plugin_computer_use_get_window_state\">\n",
+        "<||DSML|| parameter name=\"pid\" string=\"false\">28444</||DSML|| parameter>\n",
+        "</||DSML|| invoke>\n",
+        "</||DSML|| calls>",
     ))
 }
 

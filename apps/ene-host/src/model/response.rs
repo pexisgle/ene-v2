@@ -403,9 +403,11 @@ const CALL_AS_TEXT_TOKENS: &[&str] = &[
     "<｜tool▁call▁end｜>",
 ];
 
-/// The marker those tags are built from, written with one bar or two:
-/// `<｜｜DSML｜｜invoke …>` and `<｜DSML｜tool_calls>`.
-const CALL_AS_TEXT_MARKER: &str = "▁DSML";
+/// The name a leaked call's tags carry. The run this covers wrote it plain,
+/// between two bars on each side and with a space before the tag itself, and
+/// the gateway's other copies put the tokenizer's separator around it: the
+/// bars and spacing around the name are read by [`is_call_tag`], not here.
+const CALL_AS_TEXT_MARKER: &str = "DSML";
 
 /// The bars a marker is written between: the fullwidth bar DSML writes, its
 /// ASCII form, and the box drawing bar a copy of it sometimes comes out as.
@@ -426,9 +428,10 @@ const CALL_TAG_NAMES: &[&str] = &[
 /// calling the tool.
 ///
 /// Only the shapes a leaked call takes count: one of the special tokens, or a
-/// tag that opens with `<` and a bar or two around the marker and then names a
-/// part of a call. A reply that merely mentions DSML in ordinary words says
-/// nothing here, so it answers as it stands.
+/// tag that opens with `<`, reaches the marker through the bars and spacing
+/// the gateway writes around it, and then names a part of a call. A reply that
+/// merely mentions DSML in ordinary words says nothing here, so it answers as
+/// it stands.
 pub(crate) fn leaks_tool_call_markup(text: &str) -> bool {
     CALL_AS_TEXT_TOKENS.iter().any(|token| text.contains(token))
         || text
@@ -436,8 +439,9 @@ pub(crate) fn leaks_tool_call_markup(text: &str) -> bool {
             .any(|(index, _)| is_call_tag(text, index))
 }
 
-/// The bars, the separator DSML writes between the words of a tag, and plain
-/// spacing: what may stand between a tag's `<` and its name.
+/// The bars, the separator some copies put around a tag's name, and plain
+/// spacing: what may stand between a tag's `<` and its name, in however many
+/// bars the copy was written with.
 fn is_call_space(c: char) -> bool {
     CALL_BARS.contains(&c) || c == '▁' || c.is_whitespace()
 }
@@ -679,15 +683,16 @@ mod tests {
         text.replace('|', "\u{FF5C}").replace('^', "\u{2581}")
     }
 
-    /// The answer the work model of the run this covers ended a turn with: a
-    /// call for a hotkey, written out instead of made.
+    /// The answer the work model of the run this covers ended a turn with, as
+    /// it wrote it: two bars on each side of the name, no separator, and a
+    /// space before each tag.
     fn leaked_call() -> String {
         written(concat!(
-            "<|^DSML^| calls>\n",
-            "<|^DSML^| invoke name=\"hotkey\" string=\"true\">true</|^DSML^| parameter>\n",
-            "<|^DSML^| parameter name=\"keys\">[\"ctrl\",\"n\"]</|^DSML^| parameter>\n",
-            "</|^DSML^| invoke>\n",
-            "</|^DSML^| calls>",
+            "<||DSML|| calls>\n",
+            "<||DSML|| invoke name=\"device_plugin_computer_use_get_window_state\">\n",
+            "<||DSML|| parameter name=\"pid\" string=\"false\">28444</||DSML|| parameter>\n",
+            "</||DSML|| invoke>\n",
+            "</||DSML|| calls>",
         ))
     }
 
@@ -697,9 +702,18 @@ mod tests {
     #[test]
     fn a_tool_call_written_as_words_is_recognised() {
         assert!(leaks_tool_call_markup(&leaked_call()));
-        // The variants: two bars around the marker, one bar, the closing tag
-        // alone, and a marker with no bar at all.
+        // The run's own text, spelled in code points: '<', two bars on each
+        // side of the name, and a space before the tag. The fixture is that
+        // text character for character, so neither can drift from the other.
+        assert!(leaks_tool_call_markup(
+            "<\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} calls>"
+        ));
+        assert!(leaked_call().starts_with("<\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} calls>"));
+        // The variants: one bar on each side, the separator some copies keep,
+        // the closing tag alone, and a tag whose name has no bar after it.
         for variant in [
+            "<|DSML| calls>",
+            "<|^DSML^| calls>",
             "<||^DSML|| calls>",
             "<|^DSML^|invoke name=\"click\" string=\"true\">x</|^DSML^|invoke>",
             "</|^DSML^| invoke>",
@@ -733,11 +747,13 @@ mod tests {
         for text in [
             written("DSML is how this gateway spells a tool call."),
             written("The DSML markup and the ^DSML marker are one family."),
-            written("The log line mentions ^DSML and nothing else."),
+            written("The log line mentions DSML and nothing else."),
             written("I could not reach the window; shall I try again?"),
             written("a | b, and < < , and 12345"),
-            written("^DSML^| is a marker, |^DSML| too"),
-            written("|^DSML>invoke"),
+            written("DSML| is a marker, |DSML too"),
+            written("|DSML>invoke"),
+            written("<DSML> says which format this is."),
+            written("|DSML| invoke is what the markup calls it."),
         ] {
             assert!(!leaks_tool_call_markup(&text), "{text} is ordinary words");
         }
