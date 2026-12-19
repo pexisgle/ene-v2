@@ -270,7 +270,7 @@ pub(crate) async fn hello(
     if hello.label.len() > 256 || hello.unfinished.len() > 64 {
         return Err(invalid("invalid device declaration"));
     }
-    grants::validate(&hello.capabilities)?;
+    grants::accept(id.as_str(), &hello.capabilities)?;
     let link = actor
         .devices
         .get(&id)
