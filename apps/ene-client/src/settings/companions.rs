@@ -175,7 +175,9 @@ fn companion_row(
         .into_any_element()
 }
 
-/// The left column: the name with its `表示中` pill and the persona.
+/// The left column: the name with its `対話中` pill and the persona. The pill
+/// says the pod is talking with this companion, not that its avatar is drawn:
+/// a companion that is not resident has no body on this screen.
 fn identity(companion: &w::Companion, active: &str, theme: &Theme) -> AnyElement {
     let is_current = companion.id == active;
     div()
@@ -196,7 +198,7 @@ fn identity(companion: &w::Companion, active: &str, theme: &Theme) -> AnyElement
                         .child(companion.name.clone()),
                 )
                 .when(is_current, |line| {
-                    line.child(StatusTone::Ok.pill("表示中", theme))
+                    line.child(StatusTone::Ok.pill("対話中", theme))
                 }),
         )
         .child(
