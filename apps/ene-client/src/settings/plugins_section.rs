@@ -280,6 +280,8 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                 (false, Some(reason)) => reason,
                 (false, None) => source.to_owned(),
             };
+            // What turning it on does here, shown before anything is fetched.
+            let to_enable = row.to_enable.clone();
             div()
                 .w_full()
                 .border_t_1()
@@ -307,7 +309,13 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                                 .text_color(theme.ink_muted)
                                 .truncate()
                                 .child(note),
-                        ),
+                        )
+                        .children(to_enable.map(|text| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.ink_placeholder)
+                                .child(text)
+                        })),
                 )
                 .child(crate::ui::widgets::toggle_switch(
                     format!("desktop-plugin-toggle-{id}"),

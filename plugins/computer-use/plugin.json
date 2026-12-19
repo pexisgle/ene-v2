@@ -1,0 +1,81 @@
+{
+  "id": "computer-use",
+  "name": "画面操作",
+  "enabled_by_default": false,
+  "downloads": {
+    "cua-driver": {
+      "version": "0.77.0",
+      "license": "LICENSE-cua-driver.txt",
+      "windows-x86_64": {
+        "url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.77.0/cua-driver-rs-0.77.0-windows-x86_64-binary.zip",
+        "sha256": "d5fc949acafe8f2d758a243c106eeb41ba437eeb80e5860924a9956cd5657a54",
+        "size": 33826261
+      },
+      "linux-x86_64": {
+        "url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.77.0/cua-driver-rs-0.77.0-linux-x86_64-binary.tar.gz",
+        "sha256": "e933536b476c778008f545bdd39e08aa0274fd8d4a6e7ca5dc80bf386949efb9",
+        "size": 31484641
+      },
+      "linux-aarch64": {
+        "url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.77.0/cua-driver-rs-0.77.0-linux-arm64-binary.tar.gz",
+        "sha256": "8bf5f14eea036e9cb035adac3785fcdd43ffdf4a511fd327475c9a815e49817f",
+        "size": 29306086
+      }
+    },
+    "computer-use-linux": {
+      "version": "0.7.72",
+      "license": "LICENSE-computer-use-linux.txt",
+      "linux-x86_64": {
+        "url": "https://github.com/agent-sh/computer-use-linux/releases/download/v0.7.72/computer-use-linux-x86_64-unknown-linux-gnu",
+        "sha256": "282074f6f81ca77d4bc19516503a33d31baf269699e1703faa5f667163591b94",
+        "size": 16116136
+      },
+      "linux-aarch64": {
+        "url": "https://github.com/agent-sh/computer-use-linux/releases/download/v0.7.72/computer-use-linux-aarch64-unknown-linux-gnu",
+        "sha256": "f12341cd7811597e80a63235a236552b2c9d641b937d38bd2ee3a1e0fb33d32a",
+        "size": 14349000
+      }
+    }
+  },
+  "mcp_servers": {
+    "cua": {
+      "when": ["windows", "linux-x11"],
+      "command": ["${download:cua-driver}/cua-driver", "mcp"],
+      "env": {
+        "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
+        "CUA_DRIVER_RS_UPDATE_CHECK": "false"
+      },
+      "exclusive": true,
+      "tools": [
+        "list_apps",
+        "list_windows",
+        "get_window_state",
+        "verify_state",
+        "launch_app",
+        "click",
+        "double_click",
+        "right_click",
+        "drag",
+        "scroll",
+        "type_text",
+        "press_key",
+        "hotkey",
+        "set_value"
+      ]
+    },
+    "wayland": {
+      "when": ["linux-wayland"],
+      "command": ["${download:computer-use-linux}/computer-use-linux-x86_64-unknown-linux-gnu", "mcp"],
+      "exclusive": true,
+      "tools": [
+        "list_apps",
+        "list_windows",
+        "focused_window",
+        "get_app_state",
+        "get_tree_page",
+        "perform_action",
+        "set_value"
+      ]
+    }
+  }
+}

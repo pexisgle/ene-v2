@@ -4,7 +4,10 @@
 //! folder beside the executable (bundled, on unless turned off), the data
 //! folder (added by the user, on once they enable it) and `--plugin` flags
 //! (on for this launch only, never saved).
-use super::{Awaited, ClientPlugin, Context, Effects, Processes, download, manifest::Manifest};
+use super::{
+    Awaited, ClientPlugin, Context, Effects, Processes, download,
+    manifest::{self, Manifest},
+};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,6 +36,9 @@ pub(crate) struct Row {
     pub removable: bool,
     /// Why the plugin cannot run, when it cannot.
     pub status: Option<String>,
+    /// What enabling this plugin would fetch here, and where its results go,
+    /// so the person can agree before anything is downloaded.
+    pub to_enable: Option<String>,
     /// What this plugin is fetching now, so the window can say so.
     pub download: download::Progress,
 }
@@ -249,6 +255,11 @@ impl Catalog {
                     }
                 }
             }
+            let to_enable = if enabled {
+                None
+            } else {
+                enabling(&found.manifest)
+            };
             selected.rows.push(Row {
                 id,
                 name: found.manifest.name,
@@ -258,6 +269,7 @@ impl Catalog {
                 active,
                 removable: found.source == Source::User,
                 status,
+                to_enable,
                 download: self.progress.clone(),
             });
         }
@@ -311,6 +323,56 @@ impl Catalog {
         }
         Ok(selected)
     }
+}
+
+/// What turning this plugin on does here: what it fetches, where the answers
+/// of its tools go, or why it cannot run on this desktop at all.
+fn enabling(manifest: &Manifest) -> Option<String> {
+    let platform = manifest::platform();
+    let mut parts = Vec::new();
+    let mut licences = Vec::new();
+    let mut missing = Vec::new();
+    for name in manifest.downloads_used() {
+        let Some(download) = manifest.downloads.get(&name) else {
+            continue;
+        };
+        let Some(release) = download.releases.get(&platform) else {
+            missing.push(name);
+            continue;
+        };
+        parts.push(format!(
+            "{} {}（{:.1} MB）",
+            name,
+            download.version,
+            release.size as f64 / 1_048_576.
+        ));
+        if let Some(license) = &download.license {
+            licences.push(license.clone());
+        }
+    }
+    let mut text = String::new();
+    if !parts.is_empty() {
+        text.push_str(&format!("有効にすると {} を取得します", parts.join("、")));
+        if !licences.is_empty() {
+            text.push_str(&format!("。ライセンス: {}", licences.join("、")));
+        }
+    }
+    if !missing.is_empty() {
+        if !text.is_empty() {
+            text.push('。');
+        }
+        text.push_str(&format!(
+            "{} はこの端末（{platform}）向けの版がないため、有効にしても使えません",
+            missing.join("、")
+        ));
+    }
+    if !manifest.mcp_servers.is_empty() {
+        if !text.is_empty() {
+            text.push('。');
+        }
+        text.push_str("ツールの結果（画面の画像を含む）は作業モデルの提供元へ送られます");
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// Copies a plugin folder into the data folder, replacing an older copy.
