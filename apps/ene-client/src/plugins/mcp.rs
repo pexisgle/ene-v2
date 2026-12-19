@@ -113,6 +113,9 @@ struct Server {
     env: BTreeMap<String, String>,
     /// Runs its calls one at a time, in the order they arrive.
     exclusive: bool,
+    /// The most characters of one line of a result that reach the host, when
+    /// the plugin declares a cap.
+    max_line_chars: Option<usize>,
     /// The tools the plugin offers; anything else the server lists is ignored.
     offered: Vec<String>,
     processes: Processes,
@@ -232,6 +235,7 @@ impl Server {
             command,
             env,
             exclusive: config.exclusive,
+            max_line_chars: config.max_line_chars,
             offered: config.tools.clone(),
             processes: processes.clone(),
             live: Mutex::default(),
@@ -439,17 +443,27 @@ impl Server {
         let result = result
             .ok_or(crate::computer::UncertainInput)
             .context("the tool did not finish")?;
-        reply(result)
+        reply(result, self.max_line_chars)
     }
 }
 
 /// Turns a tool result into the text and picture a companion gets.
-fn reply(result: rmcp::model::CallToolResult) -> Result<(Value, Option<w::ScreenFrame>)> {
+///
+/// The text is shortened line by line first, when the plugin caps how long a
+/// line may be: one long value (a document's text inside a window's tree) would
+/// otherwise push every row after it out of what the host keeps.
+fn reply(
+    result: rmcp::model::CallToolResult,
+    max_line_chars: Option<usize>,
+) -> Result<(Value, Option<w::ScreenFrame>)> {
     let mut text = Vec::new();
     let mut frame = None;
     for content in result.content {
         match content {
-            ContentBlock::Text(part) => text.push(part.text),
+            ContentBlock::Text(part) => text.push(match max_line_chars {
+                Some(cap) => shorten_lines(&part.text, cap),
+                None => part.text,
+            }),
             ContentBlock::Image(image) if frame.is_none() => match picture(&image.data) {
                 Ok(picture) => frame = Some(picture),
                 Err(error) => text.push(format!("(picture left out: {error})")),
@@ -464,6 +478,70 @@ fn reply(result: rmcp::model::CallToolResult) -> Result<(Value, Option<w::Screen
     }
     ensure!(result.is_error != Some(true), "the tool failed: {text}");
     Ok((json!({ "text": text }), frame))
+}
+
+/// The most characters of a shortened line's end kept, which is where a row of
+/// an element tree writes the actions it offers.
+const LINE_TAIL_CHARS: usize = 80;
+
+/// `text` with every line longer than `cap` characters shortened.
+///
+/// Lines are split on `\n` alone, so a `\r` stays inside its line, as part of
+/// it: the text of a document is one row and must not become rows of its own.
+/// A short line is left exactly as it was. A long one keeps its first `cap`
+/// characters, a marker saying how many characters were left out, and, when it
+/// closes like a row (`… actions=[invoke]]`), its last [`LINE_TAIL_CHARS`]
+/// characters. A line that ends in anything else keeps no tail, so its head has
+/// all the room. Counting is in characters, not bytes, so a cap falls on the
+/// same place in Japanese as in ASCII.
+fn shorten_lines(text: &str, cap: usize) -> String {
+    let mut shortened = String::with_capacity(text.len().min(cap.saturating_mul(4) + 4096));
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            shortened.push('\n');
+        }
+        match shortened_line(line, cap) {
+            Some(line) => shortened.push_str(&line),
+            None => shortened.push_str(line),
+        }
+    }
+    shortened
+}
+
+/// One line, shortened as [`shorten_lines`] describes, or `None` when it fits.
+fn shortened_line(line: &str, cap: usize) -> Option<String> {
+    let chars = line.chars().count();
+    if chars <= cap {
+        return None;
+    }
+    let head = &line[..byte_at_char(line, cap)];
+    // What the element offers is written at its end, so a row keeps it; a line
+    // that ends in anything else only keeps its head.
+    let tail = (chars > cap + LINE_TAIL_CHARS && closes_like_a_row(line))
+        .then(|| &line[byte_at_char(line, chars - LINE_TAIL_CHARS)..]);
+    let omitted = chars - cap - tail.map_or(0, |tail| tail.chars().count());
+    let mut shortened = String::with_capacity(head.len() + tail.map_or(0, str::len) + 32);
+    shortened.push_str(head);
+    shortened.push_str(&format!(" …[{omitted} chars omitted]"));
+    if let Some(tail) = tail {
+        shortened.push(' ');
+        shortened.push_str(tail);
+    }
+    Some(shortened)
+}
+
+/// The byte `line`'s `index`th character starts at, or its length when it has
+/// fewer than that.
+fn byte_at_char(line: &str, index: usize) -> usize {
+    line.char_indices()
+        .nth(index)
+        .map_or(line.len(), |(at, _)| at)
+}
+
+/// Whether a line ends the way a row of an element tree does, where
+/// `[id=AddButton actions=[invoke]]` is the last thing written.
+fn closes_like_a_row(line: &str) -> bool {
+    line.trim_end_matches(char::is_whitespace).ends_with(']')
 }
 
 /// A server's picture as the JPEG frame the host takes, kept at its own size
@@ -517,5 +595,165 @@ mod tests {
         assert!(picture(&png(1569, 10)?).is_err());
         assert!(picture("not a picture").is_err());
         Ok(())
+    }
+
+    /// Lines that fit, and the `\r` a document writes its own breaks with, are
+    /// left exactly as they were.
+    #[test]
+    fn short_lines_are_left_alone() {
+        let text = concat!(
+            "window_id=111111 pid=2222 elements=50\n",
+            "- [6] Document \"テキスト\" [value=\"a\rb\rc\" actions=[text]]\n",
+            "- [23] Button \"新しいタブの追加\" [id=AddButton actions=[invoke]]\n",
+        )
+        .to_owned();
+        assert_eq!(shorten_lines(&text, 400), text);
+        // A line of exactly the cap is short enough; one character more is not.
+        let at_cap = "あ".repeat(400);
+        assert_eq!(shorten_lines(&at_cap, 400), at_cap);
+        let over = "あ".repeat(401);
+        assert!(shorten_lines(&over, 400).contains("chars omitted"));
+        // The breaks stay where they were: a `\r` is part of its line, and a
+        // `\n` still starts a new one.
+        assert_eq!(shorten_lines(&over, 400).matches('\n').count(), 0);
+        assert_eq!(
+            shorten_lines(&format!("{over}\nshort"), 400)
+                .matches('\n')
+                .count(),
+            1
+        );
+    }
+
+    /// A row carrying a whole document keeps its head, says what it left out,
+    /// and keeps the end that names the element and its actions.
+    #[test]
+    fn a_long_line_keeps_its_head_its_end_and_a_marker() {
+        let line = format!(
+            "- [6] Document \"テキスト エディター\" [value=\"{}\"] actions=[set_value,text,scroll]]",
+            "a".repeat(14_000)
+        );
+        let chars = line.chars().count();
+        let head: String = line.chars().take(400).collect();
+        let tail: String = line.chars().skip(chars - LINE_TAIL_CHARS).collect();
+        let shortened = shorten_lines(&line, 400);
+        assert_eq!(
+            shortened,
+            format!(
+                "{head} …[{} chars omitted] {tail}",
+                chars - 400 - LINE_TAIL_CHARS
+            )
+        );
+        assert!(tail.ends_with("actions=[set_value,text,scroll]]"));
+        assert_eq!(shortened.lines().count(), 1);
+    }
+
+    /// Counting is in characters, so a Japanese line is cut where an ASCII one
+    /// would be and no character is torn in half.
+    #[test]
+    fn shortening_counts_characters_not_bytes() {
+        let line = format!(
+            "- [6] Document \"テキスト\" [value=\"{}\"",
+            "あ".repeat(1_000)
+        );
+        let chars = line.chars().count();
+        let shortened = shorten_lines(&line, 120);
+        let head: String = line.chars().take(120).collect();
+        assert!(shortened.starts_with(&head));
+        assert!(shortened.contains(&format!(" …[{} chars omitted]", chars - 120)));
+        // The tail is kept in characters too, and each is a whole one.
+        let line = format!(
+            "- [6] Document \"テキスト\" [value=\"{}\"]",
+            "あ".repeat(1_000)
+        );
+        let shortened = shorten_lines(&line, 120);
+        let tail: String = line
+            .chars()
+            .skip(line.chars().count() - LINE_TAIL_CHARS)
+            .collect();
+        assert!(shortened.ends_with(&tail));
+        assert!(shortened.len() > shortened.chars().count());
+    }
+
+    /// A line that ends in anything but a row's closing keeps no tail, so its
+    /// head gets the room instead.
+    #[test]
+    fn a_line_that_does_not_close_like_a_row_keeps_no_tail() {
+        let line = format!("- a value that runs on: {}", "b".repeat(5_000));
+        let shortened = shorten_lines(&line, 200);
+        let head: String = line.chars().take(200).collect();
+        assert_eq!(
+            shortened,
+            format!("{head} …[{} chars omitted]", line.chars().count() - 200)
+        );
+    }
+
+    /// A window tree shaped like the one a real Notepad window answered with:
+    /// header lines, short rows, one row carrying a whole document with `\r`
+    /// inside it, and then the rows after it, ending with the button that adds
+    /// a tab. The host keeps only the first 12,000 bytes of a tool output, so
+    /// that is what the shortened result has to fit into, with the rows after
+    /// the document still readable.
+    #[test]
+    fn a_notepad_window_tree_fits_what_the_host_keeps() {
+        let mut state = String::from(
+            "window_id=111111 pid=2222 elements=50 snapshot_id=s00000001\n\
+             element_token for row [N] = s00000001:N (row [1] is \"s00000001:1\")\n\n\
+             - Window \"notes.txt - メモ帳\"\n  \
+             - [0] Pane [id=ScrollViewer actions=[scroll]]\n    \
+             - [1] ScrollBar \"垂直\" [id=VerticalScrollBar actions=[set_value]]\n",
+        );
+        // One row holds the whole file, its own breaks written as `\r`.
+        state.push_str("- [6] Document \"テキスト エディター\" [value=\"");
+        for line in 0..420 {
+            state.push_str(&format!("line {line}: the editor shows this text\r"));
+        }
+        state.push_str("the end of the text\" actions=[set_value,text,scroll]]\n");
+        for row in [
+            "- [7] ScrollBar \"垂直\" [id=NonClientVerticalScrollBar actions=[set_value]]",
+            "- [22] Button \"タブを閉じる\" [id=CloseButton actions=[invoke]]",
+            "- [23] Button \"新しいタブの追加\" [id=AddButton actions=[invoke]]",
+            "- [24] MenuItem \"ファイル\" [id=File actions=[invoke,expand]]",
+        ] {
+            state.push_str("      ");
+            state.push_str(row);
+            state.push('\n');
+        }
+        // The document's own row is the one that does not fit as it stands.
+        let document = state
+            .lines()
+            .find(|line| line.contains("Document"))
+            .expect("the document row");
+        assert!(
+            document.chars().count() > 14_000,
+            "{} chars",
+            document.chars().count()
+        );
+        assert!(state.len() > 12_000);
+
+        let shortened = shorten_lines(&state, 400);
+        assert!(shortened.len() < 12_000, "{} bytes", shortened.len());
+        assert!(shortened.contains("chars omitted]"), "the marker");
+        // What the model needs is after the document, and it is all there.
+        assert_eq!(
+            shortened.matches('\n').count(),
+            state.matches('\n').count(),
+            "no row is lost or added"
+        );
+        for row in [
+            "[id=CloseButton actions=[invoke]]",
+            "[id=AddButton actions=[invoke]]",
+            "[id=File actions=[invoke,expand]]",
+        ] {
+            assert!(shortened.contains(row), "{row}");
+        }
+        // The document row keeps its name, its actions and a head of the file.
+        assert!(
+            shortened
+                .contains("- [6] Document \"テキスト エディター\" [value=\"line 0: the editor")
+        );
+        assert!(
+            shortened.lines().any(|line| line.contains("Document")
+                && line.ends_with("actions=[set_value,text,scroll]]"))
+        );
     }
 }

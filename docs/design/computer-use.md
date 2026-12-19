@@ -110,6 +110,7 @@ message Capability {
         "CUA_DRIVER_RS_UPDATE_CHECK": "false"
       },
       "exclusive": true,
+      "max_line_chars": 400,
       "tools": [
         "list_apps", "list_windows", "get_window_state", "verify_state",
         "launch_app", "click", "double_click", "right_click", "drag",
@@ -120,6 +121,7 @@ message Capability {
       "when": ["linux-wayland"],
       "command": ["${download:computer-use-linux}/computer-use-linux-x86_64-unknown-linux-gnu", "mcp"],
       "exclusive": true,
+      "max_line_chars": 400,
       "tools": [
         "list_apps", "list_windows", "focused_window", "get_app_state",
         "get_tree_page", "perform_action", "set_value"
@@ -148,6 +150,7 @@ export function start(ene) {
 | `when` | そのサーバーを動かす環境。なければすべて。Wayland のセッションでは、X11 のアプリ（XWayland）も含めて `linux-wayland` とする |
 | `tools` | 書いたツールだけを申告する。書いていないツールの呼び出しは断る |
 | `exclusive` | そのサーバーの呼び出しを 1 つずつ順番に行う |
+| `max_line_chars` | 結果の 1 行の長さの上限（文字）。部品の一覧では、開いている文書の全文が 1 つの部品の値として 1 つの行に入るため、上限を超えた行は先頭と末尾だけにしてからホストへ送る。モデルには文書の中身がそこにあったことだけが伝わり、開いているファイルの大半は端末の外へ出ない |
 | `guard` | 実行の直前に呼ぶ。例外・時間切れ・停止中は断る |
 | `ene.mcp.on(…, "result")` | 呼び出しの結果を見るだけ。結果は変えられない |
 
@@ -293,6 +296,11 @@ Wayland には、アプリが裏の窓へクリックを送る共通の方法が
 Windows の実機で 0.77.0 を入れて確かめました。`cua-driver mcp` は、0.73.1 のときの 63 のツールではなく、`apps`・`computer`・`browser`・`recording` の 4 つを出す面に変わっていました（`--legacy-mcp` を付けると 63 のツールが出ます）。`plugin.json` は 14 のツール名を並べているので、何も申告されないまま静かにサーバーが落ちていました。そのため `command` に `--legacy-mcp` を足し、`tools` に 1 つも出さないサーバーは理由を設定画面に出すようにしています。cua-driver の版を上げるときは、この引数とツール名を確かめ直してください。
 
 状態の置き場所も分けます。`CUA_DRIVER_TELEMETRY_HOME` を `${{data}}` にすると、利用状況の識別子と送信の記録がそのフォルダーに移ります（`cua-driver telemetry status` が `Installation ID: not created` に変わることで確認）。`CUA_DRIVER_RS_HOME` と `CUA_DRIVER_HOME` も同じ場所に向けていますが、この 2 つが設定と取得物のどこを動かすかは、動いている daemon に問い合わせる `cua-driver config` では確かめられませんでした。4 つとも `${data}` にし、利用者が自分で入れた cua-driver とは別のフォルダーを使います。
+
+Windows の実機で、文書を開いた状態のメモ帳の窓を読むと、1 つの部品（`[6] Document`）の値に**文書の全文**が入り、木全体が 18,304 バイトになりました。全文は `\r` で区切られた 1 つの行（14,000 文字あまり）なので、ホストが 1 つのツール出力から残す 12,000 バイトには収まらず、そのあとに並ぶタブと `[23] Button "新しいタブの追加" [id=AddButton actions=[invoke]]`（16,227 バイト目）がモデルに届きませんでした。同じモデル・同じ 14 のツールで比べると、木の全体では 6 回とも目的の操作ができ、先頭 12,000 バイトだけでは 4 回とも失敗しています。そこで二つを変えました。
+
+- `mcp_servers` の `max_line_chars`（cua と wayland は 400）。上限を超えた行は、端末の中で先頭と末尾（部品の閉じ）だけに縮めてからホストへ送ります（[プラグイン拡張](plugins.md)）。文書の中身がそこにあったことは ` …[N chars omitted]` で伝わるので、モデルは後ろのタブとボタンを読み、操作できます。開いている文書の大半は端末の外へ出ません。
+- ホストは、それでも 12,000 バイトを超える出力を先頭（2/3）と末尾（1/3）に分けて残し、間を `[... N bytes omitted ...]` にします。ツールが最後に書くもの（長い値のあとの行、コマンドの終了コード）も届きます。
 
 ## 作業項目
 

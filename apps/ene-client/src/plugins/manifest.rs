@@ -51,7 +51,21 @@ pub(crate) struct McpServer {
     /// Runs the server's calls one at a time, in the order they arrive.
     #[serde(default)]
     pub exclusive: bool,
+    /// The most characters of one line of a tool result that leave this
+    /// desktop: a longer line keeps its head and, when it closes like a row,
+    /// its end, with a marker between them. Absent keeps the text as the
+    /// server wrote it.
+    #[serde(default)]
+    pub max_line_chars: Option<usize>,
 }
+
+/// The fewest characters `max_line_chars` may ask to keep: shorter than a row
+/// of an element tree, so the row would no longer say which element it names.
+const MIN_LINE_CHARS: usize = 80;
+
+/// The most a plugin may ask to keep: past this a line is not a row any more,
+/// and the cap stops keeping a result small.
+const MAX_LINE_CHARS: usize = 100_000;
 
 /// A program a plugin fetches, pinned by version and by platform.
 #[derive(Clone, Debug, Deserialize)]
@@ -159,13 +173,20 @@ impl Manifest {
                 inside(dir, file)?;
             }
         }
-        for server in manifest.mcp_servers.values() {
+        for (name, server) in &manifest.mcp_servers {
             let program = server
                 .command
                 .first()
                 .context("an MCP server needs a command")?;
             if program.starts_with("./") {
                 inside(dir, program)?;
+            }
+            if let Some(cap) = server.max_line_chars {
+                ensure!(
+                    (MIN_LINE_CHARS..=MAX_LINE_CHARS).contains(&cap),
+                    "MCP server {name} has max_line_chars {cap}, which must be \
+                     {MIN_LINE_CHARS}..={MAX_LINE_CHARS}"
+                );
             }
         }
         Ok(manifest)
@@ -335,6 +356,39 @@ mod tests {
         assert!(write("1.2.3", "file:///tool", &hash, 9).is_err());
         assert!(write("1.2.3", "https://example.com/tool", "abc", 9).is_err());
         assert!(write("1.2.3", "https://example.com/tool", &hash, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_cap_is_read_for_a_server_and_kept_inside_its_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write = |cap: Option<usize>| -> Result<Manifest> {
+            let server = cap.map_or_else(
+                || r#"{"command":["probe"],"tools":["go"]}"#.to_owned(),
+                |cap| format!(r#"{{"command":["probe"],"tools":["go"],"max_line_chars":{cap}}}"#),
+            );
+            std::fs::write(
+                dir.path().join("plugin.json"),
+                format!(r#"{{"id":"party","name":"Party","mcp_servers":{{"probe":{server}}}}}"#),
+            )?;
+            Manifest::read(dir.path())
+        };
+        // A server that declares nothing keeps the text as it wrote it.
+        assert_eq!(write(None)?.mcp_servers["probe"].max_line_chars, None);
+        // The ends of the range are kept, and so is the cap of the plugin that
+        // needed one.
+        for cap in [MIN_LINE_CHARS, 400, MAX_LINE_CHARS] {
+            assert_eq!(
+                write(Some(cap))?.mcp_servers["probe"].max_line_chars,
+                Some(cap)
+            );
+        }
+        // A cap too small to hold a row, or one that keeps a result large, is
+        // refused by name rather than shortening everything or nothing.
+        for cap in [0, MIN_LINE_CHARS - 1, MAX_LINE_CHARS + 1] {
+            let error = write(Some(cap)).expect_err("a cap outside the range");
+            assert!(error.to_string().contains("max_line_chars"), "{error}");
+        }
         Ok(())
     }
 }

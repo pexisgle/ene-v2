@@ -666,6 +666,69 @@ async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Res
 }
 
 #[tokio::test]
+async fn a_line_cap_shortens_a_result_before_it_leaves_the_desktop() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    // One row carrying a whole document, and then the row that says how to add
+    // a tab, which is what the model was missing.
+    let document = format!(
+        "- [6] Document [value=\"{}\" actions=[text]]\n\
+         - [23] Button [id=AddButton actions=[invoke]]",
+        "a".repeat(14_000)
+    );
+    let write = |cap: Option<usize>| -> Result<()> {
+        let mut server = json!({"command": [python, script], "tools": ["echo"]});
+        if let Some(cap) = cap {
+            server["max_line_chars"] = json!(cap);
+        }
+        write_server_plugin(dir.path(), &server, "export function start() {}")
+    };
+    let answer = |value: &Value| value["text"].as_str().unwrap_or_default().to_owned();
+    let cancel = CancellationToken::new();
+
+    // With the cap, the long row is shortened here, so the row after it still
+    // arrives.
+    write(Some(400))?;
+    let plugin = start(dir.path()).await?;
+    let (value, _) = plugin
+        .run_tool(
+            "plugin.party.echo",
+            json!({"text": document}),
+            "ene",
+            &cancel,
+        )
+        .await?;
+    let capped = answer(&value);
+    assert!(capped.contains("chars omitted]"), "{} bytes", capped.len());
+    assert!(
+        capped.contains("[id=AddButton actions=[invoke]]"),
+        "{capped}"
+    );
+    assert!(capped.len() < 2_000, "{} bytes", capped.len());
+    drop(plugin);
+
+    // Without it, the result is passed on as the server wrote it.
+    write(None)?;
+    let plugin = start(dir.path()).await?;
+    let (value, _) = plugin
+        .run_tool(
+            "plugin.party.echo",
+            json!({"text": document}),
+            "ene",
+            &cancel,
+        )
+        .await?;
+    let whole = answer(&value);
+    assert!(whole.contains(&"a".repeat(14_000)), "{} bytes", whole.len());
+    assert!(whole.contains("[id=AddButton actions=[invoke]]"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_guard_decides_first_and_cannot_change_the_arguments() -> Result<()> {
     let Some(python) = python() else {
         eprintln!("skipped: the stdio MCP fixture needs python");
@@ -1539,6 +1602,10 @@ fn pinned_cua(server: &crate::plugins::manifest::McpServer) {
     assert!(!server.tools.iter().any(|tool| tool == "run_script"));
     assert!(!server.tools.iter().any(|tool| tool == "bring_to_front"));
     assert!(server.exclusive);
+    // One row of a window tree carries a whole open document, and the rows
+    // after it (the tabs, AddButton) are what the model needs, so a long line
+    // is shortened here rather than pushing them past what the host keeps.
+    assert_eq!(server.max_line_chars, Some(400));
 }
 
 /// What the Wayland server pins: element lists rather than pixels, and nothing
@@ -1548,6 +1615,9 @@ fn pinned_wayland(server: &crate::plugins::manifest::McpServer) {
     assert!(server.tools.iter().any(|tool| tool == "perform_action"));
     assert!(!server.tools.iter().any(|tool| tool == "screenshot"));
     assert!(server.exclusive);
+    // An element list carries the text of what an app shows, so a long line is
+    // shortened before the result leaves this desktop.
+    assert_eq!(server.max_line_chars, Some(400));
 }
 
 #[test]

@@ -198,10 +198,12 @@ export function start(ene) {
     "env": { "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false" },
     "when": ["windows", "linux-x11"],          // 省くとどこでも。ほかに macos・linux・linux-wayland
     "tools": ["list_windows", "click"],        // 申告するツール。ほかのツールは呼ばない
-    "exclusive": true                          // 呼び出しを 1 つずつ順番に行う
+    "exclusive": true,                         // 呼び出しを 1 つずつ順番に行う
+    "max_line_chars": 400                      // 結果の 1 行の長さの上限（文字）。省くとそのまま
   },
   "wayland": { "command": ["${download:computer-use-linux}/computer-use-linux", "mcp"],
-               "when": ["linux-wayland"], "tools": ["list_windows"], "exclusive": true }
+               "when": ["linux-wayland"], "tools": ["list_windows"],
+               "exclusive": true, "max_line_chars": 400 }
 }
 ```
 
@@ -209,6 +211,7 @@ export function start(ene) {
 - `${data}` は、そのプラグインだけのデータフォルダー（クライアントのデータフォルダーの `plugins-data/<プラグイン ID>/`。起動したときに作る）に置き換わります。サーバーの設定や状態の置き場所を `env` で指定し、利用者が自分で入れた同じプログラムと混ざらないようにします。`command` でも使えます。`${download:<名前>}` と `${data}` 以外の `${…}` は、そのままサーバーへ渡さず、起動できない理由にします。
 - MCP のツールは作業でだけ使え（`dialogue` ではない）、サーバーが `readOnlyHint` を申告したものだけ確認なしで動きます。ツールの名前が JavaScript のツールやほかのサーバーと重なったら、そのプラグインは動きません。
 - 結果は `{"text": …}`（60 KiB まで。超えた分は省いたと伝える）で、最初の画像は大きさを変えずに JPEG にしてホストへ送ります。一辺が 1568 ピクセルを超える画像は送らず、その旨を文字で伝えます。
+- `max_line_chars`（省略可。80〜100,000 文字。範囲の外は起動できない理由にします）を書くと、結果の文字を 1 行ずつ、ホストへ送る前にその文字数まで縮めます。行は `\n` だけで区切り、`\r` は行の中身としてそのまま残します。上限を超えた行は、先頭の `max_line_chars` 文字と、省いた文字数を書いた ` …[N chars omitted]` にし、末尾が部品の閉じ（`… actions=[invoke]]`）なら最後の 80 文字も残します。要素の一覧では、開いている文書の全文が 1 つの部品の値として 1 つの行に入るため、これがないと後ろに並ぶタブやボタンがモデルに届きません（[画面操作](computer-use.md)）。縮めるのは結果の文字だけで、引数・画像・承認はそのままです。
 - 呼び出した後に答えがないまま止まったとき（取り消し・60 秒の時間切れ・サーバーの停止）は、結果を「わからない」として返します。
 - `exclusive` を付けたサーバーの呼び出しは、1 つずつ届いた順に行います。
 - `ene.mcp.guard(server, fn)` はそのサーバーへの呼び出しの直前に `(tool, args)` で呼びます。例外を投げる、時間切れになる、プラグインが止まっている、のいずれかなら実行しません。`args` は凍結した複製なので、**承認した引数と実行する引数は必ず同じ**になります。`ene.mcp.on(server, "result", fn)` は結果を `(tool, args, result)` で見るだけで、結果は変えられません。

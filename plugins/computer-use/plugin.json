@@ -49,6 +49,7 @@
         "CUA_DRIVER_RS_UPDATE_CHECK": "false"
       },
       "exclusive": true,
+      "max_line_chars": 400,
       "tools": [
         "list_apps",
         "list_windows",
@@ -70,6 +71,7 @@
       "when": ["linux-wayland"],
       "command": ["${download:computer-use-linux}/computer-use-linux-x86_64-unknown-linux-gnu", "mcp"],
       "exclusive": true,
+      "max_line_chars": 400,
       "tools": [
         "list_apps",
         "list_windows",
