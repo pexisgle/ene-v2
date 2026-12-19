@@ -313,6 +313,12 @@ impl Settings {
         self._field_watchers = fields::watch(&self.fields, cx);
     }
 
+    /// The watchers that redraw the studio when an input of the open form
+    /// changes, so a body can watch a control of its own too.
+    pub(in crate::settings) fn field_watchers(&mut self) -> &mut Vec<Subscription> {
+        &mut self._field_watchers
+    }
+
     pub(crate) fn finish_connection_write(&mut self, key: &str, saved_id: Option<String>) {
         if self.pending_connection_write.as_deref() != Some(key) {
             return;

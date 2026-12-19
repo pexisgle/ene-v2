@@ -6,6 +6,16 @@
 
 use super::*;
 use crate::ui::widgets::ButtonStyle;
+use gpui::component::input::InputEvent;
+
+/// The form's fields, in the order the editor saves them: the model's id, its
+/// settings, and the context window a person may set over them.
+const MODEL: usize = 0;
+const SETTINGS: usize = 1;
+const CONTEXT: usize = 2;
+
+/// What the context window field asks for.
+const CONTEXT_LABEL: &str = "文脈ウィンドウ（トークン。空欄なら接続先か models.dev から取得）";
 
 pub(super) fn available(
     presets: &[w::ProviderPreset],
@@ -64,14 +74,81 @@ pub(super) fn open(
     .unwrap_or_default();
     let (model, params) =
         assigned.map_or_default(|selection| (selection.model, selection.params_json));
+    let context = w::ModelParams::parse(&params)
+        .ok()
+        .and_then(|params| params.context_window)
+        .map_or_else(String::new, |window| window.to_string());
     settings.role = role;
     settings.connection = connection;
     settings.companion = companion.clone();
     let specs = [
         FieldSpec::line("モデル ID", model),
         FieldSpec::multi("モデルの設定（JSON。例: {\"language\":\"ja\"}）", params, 2),
+        FieldSpec::line(CONTEXT_LABEL, context),
     ];
     settings.open(Form::Role, companion.id.clone(), specs, gpui, cx);
+    watch_context(settings, gpui, cx);
+}
+
+/// Keeps the context window the person types in the settings JSON beside it,
+/// so the JSON stays the one thing an assignment is read from.
+fn watch_context(settings: &mut Settings, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+    let Some(FieldInput::Line(input)) = settings.fields.get(CONTEXT).map(|(_, field)| field) else {
+        return;
+    };
+    let input = input.clone();
+    let watcher = cx.subscribe_in(
+        &input,
+        window,
+        move |window, _, event: &InputEvent, gpui, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let text = window
+                .editor()
+                .fields
+                .get(CONTEXT)
+                .map_or_else(String::new, |(_, field)| field.text(cx));
+            let json = window
+                .editor()
+                .fields
+                .get(SETTINGS)
+                .map_or_else(String::new, |(_, field)| field.text(cx));
+            if let Some(json) = with_context(&json, &text) {
+                window.editor().set_field_value(SETTINGS, json, gpui, cx);
+            }
+            cx.notify();
+        },
+    );
+    settings.field_watchers().push(watcher);
+}
+
+/// The settings JSON with the assignment's context window set to `text`, or
+/// without it when nothing is typed; `None` when the JSON cannot be read or the
+/// text is not a window a model could have.
+fn with_context(json: &str, text: &str) -> Option<String> {
+    let mut map: serde_json::Map<String, serde_json::Value> = if json.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_str(json).ok()?
+    };
+    match text.trim() {
+        "" => {
+            map.remove("context_window");
+        }
+        text => {
+            let tokens = text.replace([',', '_'], "").parse().ok()?;
+            if !w::CONTEXT_WINDOW_RANGE.contains(&tokens) {
+                return None;
+            }
+            map.insert("context_window".into(), tokens.into());
+        }
+    }
+    Some(if map.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Object(map).to_string()
+    })
 }
 
 /// The settings JSON with `field` set to `value`, or without it when the
@@ -133,11 +210,90 @@ pub(super) fn selection(
 
 /// The listed model the open form names.
 fn chosen<'a>(settings: &'a Settings, cx: &App) -> Option<&'a w::ModelInfo> {
-    let id = settings.fields.first()?.1.text(cx);
+    let id = settings.fields.get(MODEL)?.1.text(cx);
     settings
         .listed(&settings.connection.id)
         .iter()
         .find(|model| model.id == id)
+}
+
+/// The context window of a language model: the number the host resolved and
+/// where it learned it, over the field a person may type their own into.
+fn context_setting(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
+    if settings.role.kind() != Some(w::ModelKind::Language) {
+        return None;
+    }
+    let field = settings
+        .fields
+        .get(CONTEXT)
+        .map(|(_, field)| widgets::labeled_field(CONTEXT_LABEL, field.render(), theme));
+    let note = context_note(settings, cx).map(|note| {
+        div()
+            .w_full()
+            .text_xs()
+            .text_color(theme.ink_muted)
+            .child(note)
+    });
+    Some(
+        div()
+            .w_full()
+            .v_flex()
+            .gap(px(6.))
+            .children(field)
+            .children(note)
+            .into_any_element(),
+    )
+}
+
+/// What the settings say the model's context holds, and where the number came
+/// from: the one typed here, else the one the host resolved.
+fn context_note(settings: &Settings, cx: &App) -> Option<String> {
+    let typed = settings
+        .fields
+        .get(CONTEXT)
+        .map_or_else(String::new, |(_, field)| field.text(cx));
+    if let Some(tokens) = context_of(&typed) {
+        return Some(format!("文脈 {} トークン（手入力）", grouped(tokens)));
+    }
+    let model = chosen(settings, cx)?;
+    if model.context_window == 0 {
+        return None;
+    }
+    let source = source_label(model.context_source.as_known());
+    Some(format!(
+        "文脈 {} トークン（{source}）",
+        grouped(model.context_window)
+    ))
+}
+
+/// How the settings name the place a window came from.
+fn source_label(source: Option<w::ContextSource>) -> &'static str {
+    match source {
+        Some(w::ContextSource::Manual) => "手入力",
+        Some(w::ContextSource::Endpoint) => "接続先から取得",
+        Some(w::ContextSource::Catalog) => "models.dev",
+        Some(w::ContextSource::Definition) => "モデルの定義",
+        _ => "不明のため既定値 16,000",
+    }
+}
+
+/// The window a typed number names, when it is one a model could have.
+fn context_of(text: &str) -> Option<u32> {
+    let tokens = text.trim().replace([',', '_'], "").parse::<u32>().ok()?;
+    w::CONTEXT_WINDOW_RANGE.contains(&tokens).then_some(tokens)
+}
+
+/// A token count the way the settings spell it: `128,000`.
+fn grouped(tokens: u32) -> String {
+    let digits = tokens.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// A picker for each choice the chosen model takes, written into its JSON.
@@ -147,7 +303,7 @@ fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
     };
     let json = settings
         .fields
-        .get(1)
+        .get(SETTINGS)
         .map_or_else(String::new, |(_, field)| field.text(cx));
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     model
@@ -160,10 +316,10 @@ fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
                 let editor = window.editor();
                 let json = editor
                     .fields
-                    .get(1)
+                    .get(SETTINGS)
                     .map_or_else(String::new, |(_, field)| field.text(cx));
                 if let Some(json) = with_setting(&json, &key, value) {
-                    editor.set_field_value(1, json, gpui, cx);
+                    editor.set_field_value(SETTINGS, json, gpui, cx);
                 }
                 cx.notify();
             });
@@ -239,15 +395,17 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             .find(|connection| connection.id == *id && settings.offers(connection, settings.role))
             .cloned()
         {
-            settings.set_field_value(0, String::new(), gpui, cx);
-            settings.set_field_value(1, String::new(), gpui, cx);
+            settings.set_field_value(MODEL, String::new(), gpui, cx);
+            settings.set_field_value(SETTINGS, String::new(), gpui, cx);
+            // The number belonged to the model of the connection left behind.
+            settings.set_field_value(CONTEXT, String::new(), gpui, cx);
             settings.connection = connection;
             cx.notify();
         }
     });
     let settings_json = settings
         .fields
-        .get(1)
+        .get(SETTINGS)
         .map(|(_, field)| widgets::labeled_field("モデルの設定（詳細）", field.render(), &theme));
     div()
         .w_full()
@@ -275,6 +433,7 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .child(model_picker(settings, &theme, cx))
         .children(install_row(settings, &theme, cx))
         .children(choice_settings(settings, &theme, cx))
+        .children(context_setting(settings, &theme, cx))
         .children(settings_json)
         .child(widgets::action_button(
             "role-fetch-models",
@@ -394,13 +553,13 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
     let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
         let editor = window.editor();
         let old = chosen(editor, cx).map_or_else(Vec::new, |model| model.settings.clone());
-        editor.set_field_value(0, value.clone(), gpui, cx);
+        editor.set_field_value(MODEL, value.clone(), gpui, cx);
         let new = chosen(editor, cx).map_or_else(Vec::new, |model| model.settings.clone());
         let json = editor
             .fields
-            .get(1)
+            .get(SETTINGS)
             .map_or_else(String::new, |(_, field)| field.text(cx));
-        editor.set_field_value(1, for_model(&json, &old, &new), gpui, cx);
+        editor.set_field_value(SETTINGS, for_model(&json, &old, &new), gpui, cx);
         cx.notify();
     });
     block = block.child(widgets::labeled_field(
@@ -627,5 +786,49 @@ mod tests {
             same_json(&json),
             same_json(r#"{"dimensions":1024,"language":"ja"}"#)
         );
+    }
+
+    /// The context window a person types is kept in the assignment's settings
+    /// JSON, and clearing the field clears it there.
+    #[test]
+    fn a_typed_context_window_is_written_into_the_settings_json() {
+        let json = with_context(r#"{"language":"ja"}"#, "131072").expect("json");
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"context_window":131072,"language":"ja"}"#)
+        );
+        let json = with_context(&json, "").expect("json");
+        assert_eq!(same_json(&json), same_json(r#"{"language":"ja"}"#));
+        // Thousands separators are how a person writes a large number.
+        assert_eq!(
+            same_json(&with_context("", "128,000").expect("json")),
+            same_json(r#"{"context_window":128000}"#)
+        );
+        // Something that is not a window a model could have leaves the
+        // settings as they were, rather than writing a number the host refuses.
+        assert!(with_context(r#"{"language":"ja"}"#, "16").is_none());
+        assert!(with_context(r#"{"language":"ja"}"#, "lots").is_none());
+        assert!(with_context("not json", "128000").is_none());
+    }
+
+    #[test]
+    fn a_context_note_names_its_source_and_groups_the_number() {
+        assert_eq!(
+            source_label(Some(w::ContextSource::Endpoint)),
+            "接続先から取得"
+        );
+        assert_eq!(source_label(Some(w::ContextSource::Catalog)), "models.dev");
+        assert_eq!(source_label(Some(w::ContextSource::Manual)), "手入力");
+        assert_eq!(
+            source_label(Some(w::ContextSource::Default)),
+            "不明のため既定値 16,000"
+        );
+        assert_eq!(grouped(128_000), "128,000");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_048_576), "1,048,576");
+        // The field is read with the separators a person may type.
+        assert_eq!(context_of(" 128,000 "), Some(128_000));
+        assert_eq!(context_of("1_024"), Some(1_024));
+        assert_eq!(context_of(""), None);
     }
 }
