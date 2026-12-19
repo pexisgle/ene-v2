@@ -144,19 +144,17 @@
             "pid": "Process id of the window.",
             "window_id": "Window id from list_windows.",
             "element_token": "Handle from this window's latest get_window_state; not used on Windows yet.",
-            "x": "X in pixels of this window's screenshot, for a nested scroll surface.",
-            "y": "Y in pixels of this window's screenshot, for a nested scroll surface.",
             "direction": "up, down, left or right.",
             "amount": "How many ticks; default 3.",
             "by": "`line` (default) or `page`."
           }
         },
         "type_text": {
-          "description": "Type text into the focused field of a window, or into the field element_token names, without taking the focus. Use press_key or hotkey for Return, Tab, arrows and the other keys, which are not text. With element_token the whole value is replaced, which some web inputs ignore.",
+          "description": "Type text into the focused field of a window, or into the field element_token names, without taking the focus. Use press_key or hotkey for Return, Tab, arrows and the other keys, which are not text. With element_token the text replaces the element's selection or goes in at its caret; use set_value to replace everything. A modern (XAML) app needs element_token.",
           "arguments": {
             "pid": "Process id of the window.",
             "window_id": "Window id from list_windows.",
-            "element_token": "Handle from this window's latest get_window_state; its value is written instead of typed.",
+            "element_token": "Handle from this window's latest get_window_state; the field to type into.",
             "text": "The text to insert at the caret.",
             "x": "X in pixels of this window's screenshot, of the field to type into.",
             "y": "Y in pixels of this window's screenshot, of the field to type into."
