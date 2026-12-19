@@ -145,3 +145,41 @@ async fn a_bundled_plugin_can_wait_to_be_enabled_before_it_runs() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn enabling_a_plugin_says_what_it_fetches_and_where_its_results_go() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    // A plugin pinned for one desktop: the release, its size and its licence.
+    let write = |platform: &str| -> Result<Manifest> {
+        let manifest = serde_json::json!({
+            "id": "screen",
+            "name": "画面操作",
+            "downloads": {"tool": {"version": "1.0.0", "license": "LICENSE",
+                (platform.to_owned()): {
+                    "url": "https://example.invalid/tool",
+                    "sha256": "a".repeat(64),
+                    "size": 2 * 1_048_576,
+                }}},
+            "mcp_servers": {"tool": {"command": ["${download:tool}/tool"], "tools": ["go"]}},
+        });
+        std::fs::write(temp.path().join("plugin.json"), manifest.to_string())?;
+        std::fs::write(temp.path().join("LICENSE"), "MIT License")?;
+        Manifest::read(temp.path())
+    };
+
+    // This desktop: what turning it on downloads, the licence to read before
+    // agreeing, and that the answers reach the work model.
+    let here = write(&manifest::platform())?;
+    let text = enabling(&here).context("what enabling fetches")?;
+    assert!(text.contains("tool 1.0.0（2.0 MB）"), "{text}");
+    assert!(text.contains("LICENSE"), "{text}");
+    assert!(text.contains("作業モデル"), "{text}");
+    assert!(!text.contains("版がない"), "{text}");
+
+    // A desktop the release does not cover says so, naming this desktop.
+    let elsewhere = write("plan-9-x86_64")?;
+    let text = enabling(&elsewhere).context("a reason")?;
+    assert!(text.contains("版がない"), "{text}");
+    assert!(text.contains(&manifest::platform()), "{text}");
+    Ok(())
+}

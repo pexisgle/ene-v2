@@ -515,7 +515,11 @@ def work(request_id, args):
     with lock:
         busy -= 1
         top = peak
-    text = "ECHO: " + str(args.get("text", "")) + " peak=" + str(top)
+    if args.get("pid") is not None:
+        # A screen read answers with the process and element list it read.
+        text = json.dumps({"snapshot_id": "snap-" + str(args["pid"]), "pid": args["pid"]})
+    else:
+        text = "ECHO: " + str(args.get("text", "")) + " peak=" + str(top)
     send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": text}]}})
 
 
@@ -526,6 +530,14 @@ tools = [
      "inputSchema": {"type": "object", "properties": {"delay": {"type": "number"}}}},
     {"name": "secret", "description": "A tool a plugin may not offer.",
      "inputSchema": {"type": "object"}},
+    {"name": "click", "description": "A screen action.", "inputSchema": {"type": "object"}},
+    {"name": "type_text", "description": "A screen action.", "inputSchema": {"type": "object"}},
+    {"name": "get_window_state", "description": "A screen read.", "inputSchema": {"type": "object"}},
+    {"name": "perform_action", "description": "A screen action.", "inputSchema": {"type": "object"}},
+    {"name": "set_value", "description": "A screen action.", "inputSchema": {"type": "object"}},
+    {"name": "get_app_state", "description": "A screen read.", "inputSchema": {"type": "object"}},
+    {"name": "list_windows", "description": "Window titles.", "inputSchema": {"type": "object"}},
+    {"name": "focused_window", "description": "The focused window.", "inputSchema": {"type": "object"}},
 ]
 
 for line in sys.stdin:
@@ -1172,4 +1184,256 @@ fn hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The bundled computer-use plugin, as it ships.
+fn computer_use() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/computer-use")
+}
+
+/// A computer-use plugin whose servers run the probe instead of the downloaded
+/// programs, both of them here: the safety checks belong to `main.js`, not to
+/// what answers them, and each server has its own.
+fn write_computer_use(dir: &Path, python: &str, script: &Path, log: &Path) -> Result<()> {
+    let source = computer_use();
+    std::fs::create_dir_all(dir)?;
+    std::fs::copy(source.join("main.js"), dir.join("main.js"))?;
+    let server = |tools: Value| {
+        json!({
+            "command": [python, script],
+            "env": {"ENE_PROBE_LOG": log},
+            "tools": tools,
+        })
+    };
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id": "computer-use",
+            "name": "画面操作",
+            "enabled_by_default": false,
+            "mcp_servers": {
+                "cua": server(json!(["click", "get_window_state", "list_windows"])),
+                "wayland": server(json!(["perform_action", "get_app_state", "focused_window"])),
+            },
+        })
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+/// The pid of a process that is not ene and is unlikely to exist.
+const OTHER: u32 = 4_000_000;
+
+/// Runs one of the computer-use plugin's screen tools.
+async fn screen(
+    plugin: &ClientPlugin,
+    cancel: &CancellationToken,
+    tool: &str,
+    args: Value,
+) -> Result<(Value, Option<ene_rpc::ScreenFrame>)> {
+    plugin
+        .run_tool(&format!("plugin.computer-use.{tool}"), args, "ene", cancel)
+        .await
+}
+
+#[tokio::test]
+async fn the_computer_use_guard_refuses_ene_foreground_and_waiting_calls() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    let log = dir.path().join("calls.log");
+    write_computer_use(dir.path(), python, &script, &log)?;
+    let plugin = start(dir.path()).await?;
+    let cancel = CancellationToken::new();
+    // The reason a refusal gives.
+    let reason = |result: Result<(Value, Option<ene_rpc::ScreenFrame>)>| {
+        result.expect_err("the guard refuses this call").to_string()
+    };
+
+    // Each server's jobs: one that acts, one that reads and one that only looks.
+    let own = json!(std::process::id());
+    for (action, read) in [
+        ("click", "get_window_state"),
+        ("perform_action", "get_app_state"),
+    ] {
+        // ene itself, and the processes it started, are off limits: their
+        // windows are the approval cards, the settings and this desktop.
+        for tool in [action, read] {
+            let refused = screen(&plugin, &cancel, tool, json!({"pid": own})).await;
+            assert!(reason(refused).contains("off limits"), "{tool}");
+        }
+        // A target that cannot be named is refused too.
+        let refused = screen(&plugin, &cancel, action, json!({})).await;
+        assert!(
+            reason(refused).contains("which app this is for"),
+            "{action}"
+        );
+        // Nor may a call bring a window to the front of the user's screen.
+        let foreground = screen(
+            &plugin,
+            &cancel,
+            action,
+            json!({"pid": OTHER, "delivery_mode": "foreground"}),
+        )
+        .await;
+        assert!(reason(foreground).contains("foreground"));
+        let raised = screen(
+            &plugin,
+            &cancel,
+            action,
+            json!({"pid": OTHER, "raise_window": true}),
+        )
+        .await;
+        assert!(reason(raised).contains("raise_window"));
+        // Another application runs, with exactly the arguments it was given.
+        assert!(
+            screen(&plugin, &cancel, action, json!({"pid": OTHER}))
+                .await
+                .is_ok(),
+            "{action}"
+        );
+        assert!(
+            screen(&plugin, &cancel, read, json!({"pid": OTHER}))
+                .await
+                .is_ok(),
+            "{read}"
+        );
+    }
+    // Looking at the window list is how the AI finds an app, so that passes.
+    assert!(
+        screen(&plugin, &cancel, "list_windows", json!({}))
+            .await
+            .is_ok()
+    );
+    assert!(
+        screen(&plugin, &cancel, "focused_window", json!({}))
+            .await
+            .is_ok()
+    );
+
+    // Wayland acts on the element list a read answered for, so an action on a
+    // list this plugin saw belongs to that process, and one it never saw does
+    // not belong to anything.
+    let remembered = format!("snap-{OTHER}");
+    assert!(
+        screen(
+            &plugin,
+            &cancel,
+            "perform_action",
+            json!({"snapshot_id": remembered})
+        )
+        .await
+        .is_ok()
+    );
+    let unknown = screen(
+        &plugin,
+        &cancel,
+        "perform_action",
+        json!({"snapshot_id": "snap-unknown"}),
+    )
+    .await;
+    assert!(reason(unknown).contains("which app this is for"));
+
+    // Only the calls that passed reached the server, and none named ene.
+    let calls = std::fs::read_to_string(&log)?;
+    assert_eq!(calls.lines().count(), 7, "{calls}");
+    assert!(
+        !calls.contains(&std::process::id().to_string()),
+        "a refused call reached the server: {calls}"
+    );
+
+    // While a card or the settings waits for the person, nothing changes
+    // anything; a read still passes, for either server.
+    let (effects, _shown) = mpsc::unbounded_channel();
+    let awaiting = super::Awaited(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        true,
+    )));
+    let context = Context {
+        awaiting,
+        ..Context::new(dir.path().join("data"), effects)
+    };
+    let plugin = ClientPlugin::start(dir.path().to_owned(), context).await?;
+    for (action, read) in [
+        ("click", "get_window_state"),
+        ("perform_action", "get_app_state"),
+    ] {
+        let refused = screen(&plugin, &cancel, action, json!({"pid": OTHER})).await;
+        assert!(reason(refused).contains("answering"), "{action}");
+        assert!(
+            screen(&plugin, &cancel, read, json!({"pid": OTHER}))
+                .await
+                .is_ok(),
+            "{read}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_computer_use_plugin_pins_what_this_desktop_runs() -> Result<()> {
+    let dir = computer_use();
+    let manifest = crate::plugins::manifest::Manifest::read(&dir)?;
+    assert_eq!(manifest.id, "computer-use");
+    // The download waits for the person to agree.
+    assert!(!manifest.enabled_by_default);
+    let servers: Vec<_> = manifest.servers().collect();
+    let names: Vec<&str> = servers.iter().map(|(name, _)| name.as_str()).collect();
+    let platform = crate::plugins::manifest::platform();
+    let downloaded = manifest.downloads_used();
+    // Only the server this desktop runs is started, and only its download is
+    // fetched; the other one names the same programs for its own desktop.
+    match names.as_slice() {
+        ["cua"] => {
+            assert_eq!(downloaded, ["cua-driver"]);
+            // The usage report and the update check stay off.
+            assert_eq!(servers[0].1.env["CUA_DRIVER_RS_TELEMETRY_ENABLED"], "false");
+            assert_eq!(servers[0].1.env["CUA_DRIVER_RS_UPDATE_CHECK"], "false");
+            assert_eq!(servers[0].1.tools.len(), 14);
+            assert!(servers[0].1.tools.iter().any(|tool| tool == "click"));
+            assert!(!servers[0].1.tools.iter().any(|tool| tool == "run_script"));
+            assert!(
+                !servers[0]
+                    .1
+                    .tools
+                    .iter()
+                    .any(|tool| tool == "bring_to_front")
+            );
+            assert!(servers[0].1.exclusive);
+        }
+        ["wayland"] => {
+            assert_eq!(downloaded, ["computer-use-linux"]);
+            assert_eq!(servers[0].1.tools.len(), 7);
+            assert!(
+                servers[0]
+                    .1
+                    .tools
+                    .iter()
+                    .any(|tool| tool == "perform_action")
+            );
+            assert!(!servers[0].1.tools.iter().any(|tool| tool == "screenshot"));
+            assert!(servers[0].1.exclusive);
+        }
+        other => anyhow::bail!("{platform} runs {other:?}"),
+    }
+    // A pinned release for this desktop, with the licence to show first. The
+    // other download is for another desktop, so it pins no release here.
+    for name in &downloaded {
+        let download = &manifest.downloads[name];
+        let release = download
+            .releases
+            .get(&platform)
+            .with_context(|| format!("{name} has no release for {platform}"))?;
+        assert_eq!(release.sha256.len(), 64, "{name}");
+        assert!(
+            release.size > 0 && release.url.starts_with("https://"),
+            "{name}"
+        );
+        let license = download.license.as_deref().context("a licence")?;
+        let text = std::fs::read_to_string(dir.join(license))?;
+        assert!(text.contains("MIT License"), "{license}");
+    }
+    Ok(())
 }
