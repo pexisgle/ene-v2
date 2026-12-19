@@ -99,6 +99,9 @@ impl DeviceAccess {
 
 pub(crate) struct Network {
     pub discovery: PathBuf,
+    /// The development host folder this launch resolved, given to the host it
+    /// starts so both keep the repository's state.
+    pub dev_host: Option<PathBuf>,
     pub connection_override: bool,
     pub remote_config: PathBuf,
     pub local_host: Option<PathBuf>,
@@ -393,7 +396,12 @@ impl Network {
         retry: Duration,
     ) -> bool {
         if let Some(executable) = self.local_executable() {
-            local.ensure_running(executable, &self.discovery, &self.device.id);
+            local.ensure_running(
+                executable,
+                &self.discovery,
+                self.dev_host.as_deref(),
+                &self.device.id,
+            );
         }
         if state.updates.send(Update::Connection(false)).await.is_err() {
             return false;

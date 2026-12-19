@@ -74,7 +74,13 @@ pub(super) struct LocalHost {
 }
 
 impl LocalHost {
-    pub(super) fn ensure_running(&mut self, executable: &Path, discovery: &Path, device: &str) {
+    pub(super) fn ensure_running(
+        &mut self,
+        executable: &Path,
+        discovery: &Path,
+        dev_host: Option<&Path>,
+        device: &str,
+    ) {
         if self
             .child
             .as_mut()
@@ -95,6 +101,11 @@ impl LocalHost {
             .stdout(std::process::Stdio::null());
         if let Some(runtime) = discovery.parent() {
             command.env("ENE_HOST_RUNTIME_DIR", runtime);
+        }
+        if let Some(dir) = dev_host {
+            // The host keeps the same development state even when this desktop
+            // was started without cargo to set the variable.
+            command.env("ENE_DEV_HOST_DIR", dir);
         }
         #[cfg(unix)]
         {

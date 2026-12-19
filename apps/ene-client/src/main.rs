@@ -167,9 +167,29 @@ impl Args {
     }
 }
 
+/// This repository's development host folder, which `cargo` also points
+/// `ENE_DEV_HOST_DIR` at.
+const DEV_HOST_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/run/host");
+
+/// The development host folder this launch uses, unless it keeps the user's
+/// regular state.
+///
+/// An explicit `ENE_DEV_HOST_DIR` always wins. A debug build started straight
+/// from `target/debug`, without cargo to set the variable, falls back to this
+/// repository's `target/run/host`, so a development desktop never reads the
+/// installed host's state.
+fn dev_host_dir(explicit: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    explicit
+        .map(PathBuf::from)
+        .or_else(|| cfg!(debug_assertions).then(|| PathBuf::from(DEV_HOST_DIR)))
+}
+
 /// Where the desktop looks for its host, renderer and assets.
 pub(crate) struct Paths {
     discovery: PathBuf,
+    /// The development host folder this launch resolved, handed to the host it
+    /// starts so both use the same state.
+    dev_host: Option<PathBuf>,
     pub(crate) plugin_data: PathBuf,
     local_host: Option<PathBuf>,
     pub(crate) assets: PathBuf,
@@ -179,12 +199,14 @@ pub(crate) struct Paths {
 impl Paths {
     fn resolve(args: &Args, dirs: &ProjectDirs) -> Result<Self> {
         let using_default = args.connection.is_none();
+        let dev_host = dev_host_dir(std::env::var_os("ENE_DEV_HOST_DIR"));
         let discovery = args
             .connection
             .clone()
             .or_else(|| {
-                std::env::var_os("ENE_DEV_HOST_DIR")
-                    .map(|dir| PathBuf::from(dir).join("runtime/connection.json"))
+                dev_host
+                    .as_ref()
+                    .map(|dir| dir.join("runtime/connection.json"))
             })
             .or_else(|| {
                 // The local host's own runtime folder, where it publishes how to reach it.
@@ -234,6 +256,7 @@ impl Paths {
             .unwrap_or_else(|| dirs.data_local_dir().to_owned());
         Ok(Self {
             discovery,
+            dev_host,
             plugin_data,
             local_host,
             assets,
@@ -372,6 +395,7 @@ fn main() -> Result<()> {
     spawn_voice_model_loader(&runtime, &config, models.clone(), voice_events.clone());
     let network = Network {
         discovery: paths.discovery,
+        dev_host: paths.dev_host,
         connection_override: args.connection.is_some(),
         remote_config: network::remote_path(&config),
         local_host: paths.local_host.clone(),
@@ -502,6 +526,19 @@ fn shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_development_host_dir_wins_and_a_debug_build_falls_back_to_the_repository() {
+        let explicit = PathBuf::from("/tmp/ene-dev-host");
+        assert_eq!(
+            dev_host_dir(Some(explicit.clone().into_os_string())),
+            Some(explicit)
+        );
+        assert_eq!(
+            dev_host_dir(None),
+            cfg!(debug_assertions).then(|| PathBuf::from(DEV_HOST_DIR))
+        );
+    }
 
     #[test]
     fn a_new_install_reuses_its_device_id_before_preferences_are_changed() -> Result<()> {
