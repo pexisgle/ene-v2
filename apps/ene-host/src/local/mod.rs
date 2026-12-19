@@ -355,6 +355,10 @@ impl Local {
                     settings: crate::model::fields(role, &[], spec.dimensions),
                     image_input: spec.serves(Use::Vision),
                     embedding_dimensions: spec.dimensions,
+                    // The host starts this one, so its own definition says how
+                    // long its context is.
+                    context_window: spec.context,
+                    context_source: w::ContextSource::Definition.into(),
                     install: Some(w::InstallState {
                         status: status.into(),
                         // A running install counts the step it is on, which

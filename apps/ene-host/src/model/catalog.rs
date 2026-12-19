@@ -5,13 +5,15 @@ use rig_core::{
     completion,
     providers::registry::ProviderId,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// What the host knows about one model before it calls it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModelMetadata {
     pub(crate) context_window: u32,
+    /// Where [`Self::context_window`] came from.
+    pub(crate) context_source: super::context::Source,
     pub(crate) max_output_tokens: u32,
     pub(crate) image_input: bool,
     pub(crate) embedding_dimensions: u32,
@@ -56,6 +58,21 @@ impl ModelCatalog {
     pub(crate) fn context(&self, connection: &Connection, model: &str) -> Option<u32> {
         self.spec(connection, model)
             .and_then(|spec| spec.input_limit())
+    }
+
+    /// The context window the catalog's row for `model` names, when a vendor
+    /// maps the connection at all.
+    pub(crate) fn context_window(&self, connection: &Connection, model: &str) -> Option<u32> {
+        self.spec(connection, model)
+            .and_then(|spec| spec.context_window)
+            .filter(|window| *window > 0)
+    }
+
+    /// The windows the catalog records for its model ids across every provider
+    /// it lists, for a model no vendor can be asked about by name.
+    pub(crate) fn windows(&self) -> ModelWindows {
+        let fetched = self.0.read();
+        ModelWindows::of(fetched.as_ref().unwrap_or_else(|| Catalog::builtin()))
     }
 
     pub(crate) fn metadata(&self, connection: &Connection, model: &str) -> ModelMetadata {
@@ -127,7 +144,62 @@ fn effort_rpc(effort: Effort) -> ReasoningEffort {
     }
 }
 
-fn vendor(connection: &Connection) -> Option<&'static str> {
+/// The context windows the catalog records for its model ids, gathered across
+/// every provider it lists.
+///
+/// A gateway serves model ids the catalog files under someone else's vendor, so
+/// a model reached on one is looked up by id alone: its own id first, then the
+/// id without a `vendor/` prefix, in any case. Several providers may list the
+/// same id with different windows; the smallest is taken, because a prompt
+/// sized for the smaller one still fits the larger.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModelWindows {
+    /// The smallest window every full id is listed with.
+    exact: HashMap<String, u32>,
+    /// The smallest window every id without its `vendor/` prefix is listed
+    /// with.
+    bare: HashMap<String, u32>,
+}
+
+impl ModelWindows {
+    fn of(catalog: &Catalog) -> Self {
+        let mut windows = Self::default();
+        for spec in catalog.iter() {
+            let Some(window) = spec.context_window.filter(|window| *window > 0) else {
+                continue;
+            };
+            windows
+                .exact
+                .entry(spec.id.to_ascii_lowercase())
+                .and_modify(|known| *known = (*known).min(window))
+                .or_insert(window);
+            windows
+                .bare
+                .entry(bare(&spec.id))
+                .and_modify(|known| *known = (*known).min(window))
+                .or_insert(window);
+        }
+        windows
+    }
+
+    /// The window the catalog knows for `model`, by its id or the id without a
+    /// `vendor/` prefix.
+    pub(crate) fn window(&self, model: &str) -> Option<u32> {
+        self.exact
+            .get(&model.to_ascii_lowercase())
+            .or_else(|| self.bare.get(&bare(model)))
+            .copied()
+    }
+}
+
+/// An id without the vendor its provider prefixes it with, in lowercase.
+fn bare(id: &str) -> String {
+    id.rsplit_once('/')
+        .map_or(id, |(_, name)| name)
+        .to_ascii_lowercase()
+}
+
+pub(super) fn vendor(connection: &Connection) -> Option<&'static str> {
     let host = url::Url::parse(&connection.endpoint).ok()?;
     match (connection.adapter.as_str(), host.host_str()?) {
         ("openrouter", "openrouter.ai") => Some("openrouter"),
@@ -216,5 +288,51 @@ mod tests {
                 ReasoningEffort::Max
             ]
         );
+    }
+
+    /// A catalog whose rows are the given `(vendor, id, window)` triples.
+    fn windows_of(rows: &[(&str, &str, u32)]) -> ModelWindows {
+        let mut catalog = Catalog::builtin().clone();
+        for (vendor, id, window) in rows {
+            let provider = ProviderId::catalog(vendor).expect("a known vendor");
+            catalog.insert(ModelSpec::new(provider, *id).with_context_window(*window));
+        }
+        ModelWindows::of(&catalog)
+    }
+
+    /// A model reached on a gateway is sized by whichever provider the catalog
+    /// files its id under, whatever case it is spelled in.
+    #[test]
+    fn a_model_id_is_found_across_providers_in_any_case() {
+        let windows = windows_of(&[
+            ("openrouter", "acme/work-model", 200_000),
+            ("openai", "work-model", 128_000),
+        ]);
+        assert_eq!(windows.window("work-model"), Some(128_000));
+        assert_eq!(windows.window("WORK-MODEL"), Some(128_000));
+        assert_eq!(windows.window("acme/work-model"), Some(200_000));
+        assert_eq!(windows.window("nobody/knows-this"), None);
+    }
+
+    /// A model id a gateway prefixes is found without its prefix, and an id
+    /// several providers size differently takes the smallest window.
+    #[test]
+    fn a_prefixed_id_is_found_without_its_prefix_and_the_smallest_window_wins() {
+        let windows = windows_of(&[
+            ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 163_840),
+            ("together", "deepseek/deepseek-v4.1-flash-1017", 65_536),
+            ("groq", "deepseek-v4.1-flash-1017", 131_072),
+            ("deepseek", "someone/solo-model", 32_768),
+        ]);
+        // The full id across its providers: the smallest of the two.
+        assert_eq!(
+            windows.window("deepseek/deepseek-v4.1-flash-1017"),
+            Some(65_536)
+        );
+        // An id a provider lists itself is answered exactly, not by prefix.
+        assert_eq!(windows.window("deepseek-v4.1-flash-1017"), Some(131_072));
+        // An id only ever listed with a prefix is still found without it.
+        assert_eq!(windows.window("solo-model"), Some(32_768));
+        assert_eq!(windows.window("someone/solo-model"), Some(32_768));
     }
 }
