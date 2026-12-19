@@ -5,7 +5,10 @@
 //! spell out exactly what leaves the machine.
 
 use super::*;
-use crate::ui::widgets::{ButtonStyle, StatusTone};
+use crate::{
+    plugins::Row,
+    ui::widgets::{ButtonStyle, StatusTone},
+};
 
 pub(super) fn device_chapter(
     settings: &Settings,
@@ -35,7 +38,7 @@ pub(super) fn device_chapter(
             cx,
         ))
         .child(settings.voice.card(voice, studio.local.vad, &theme, cx))
-        .child(policy::card(settings, &theme, cx))
+        .child(policy::card(settings, studio.local, &theme, cx))
         .child(plugins_section::plugins_and_danger(
             settings,
             studio.local,
@@ -411,7 +414,7 @@ fn capabilities_block(
                             let granted = *granted;
                             widgets::checkbox(
                                 format!("capability-{name}"),
-                                capability_label(&name),
+                                capability_label(&name, &local.plugin_rows),
                                 granted,
                                 widgets::deferred(cx, move |window, _, cx| {
                                     window.apply_settings(
@@ -433,7 +436,7 @@ fn capabilities_block(
         .into_any_element()
 }
 
-fn capability_label(name: &str) -> String {
+pub(crate) fn capability_label(name: &str, plugins: &[Row]) -> String {
     let label = match name {
         "work.read" => "ファイルを読む",
         "work.write" => "ファイルを作成・上書きする",
@@ -446,10 +449,91 @@ fn capability_label(name: &str) -> String {
         "body.expression" => "アバターの表情を変える",
         "body.perch" => "アバターの位置と姿勢を変える",
         "body.motion" => "アバターのモーションを再生する",
-        _ => match name.strip_prefix("plugin.") {
-            Some(plugin) => return format!("プラグイン「{plugin}」のツール（{name}）"),
+        _ => match plugin_tool(name, plugins) {
+            Some(label) => return format!("{label}（{name}）"),
             None => return name.to_owned(),
         },
     };
     format!("{label}（{name}）")
+}
+
+/// A plugin's tool as the person knows it: the plugin by the name its manifest
+/// gives, then the tool it offers. A plugin alone is the group one switch
+/// grants.
+///
+/// A plugin id is lowercase letters, digits and hyphens (its `plugin.json`), so
+/// the id ends at the first dot after `plugin.` and the tool name is the rest.
+/// A plugin this desktop does not list keeps its id.
+fn plugin_tool(name: &str, plugins: &[Row]) -> Option<String> {
+    let rest = name
+        .strip_prefix("plugin.")
+        .filter(|rest| !rest.is_empty())?;
+    let (id, tool) = rest.split_once('.').unwrap_or((rest, ""));
+    let plugin = plugins
+        .iter()
+        .find(|plugin| plugin.id == id)
+        .map_or(id, |plugin| plugin.name.as_str());
+    Some(match tool {
+        "" => plugin.to_owned(),
+        tool => format!("{plugin}：{tool}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::download;
+
+    fn plugin(id: &str, name: &str) -> Row {
+        Row {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            bundled: true,
+            enabled: true,
+            active: true,
+            removable: false,
+            status: None,
+            to_enable: None,
+            download: download::Progress::default(),
+        }
+    }
+
+    /// A capability reads as what it does and the name the host knows it by.
+    #[test]
+    fn a_capability_is_named_after_what_it_does() {
+        assert_eq!(
+            capability_label("work.grep", &[]),
+            "ファイル内の文字を検索する（work.grep）"
+        );
+        // A name nothing describes keeps itself.
+        assert_eq!(capability_label("eye.watch", &[]), "eye.watch");
+    }
+
+    /// A plugin's tool is named after the plugin manifest, not the id the
+    /// capability is written with.
+    #[test]
+    fn a_plugins_tool_is_named_after_its_manifest() {
+        let plugins = [plugin("computer-use", "画面操作")];
+        assert_eq!(
+            capability_label("plugin.computer-use.click", &plugins),
+            "画面操作：click（plugin.computer-use.click）"
+        );
+        // The tool is everything after the id, dots included: only the id is
+        // held to letters, digits and hyphens.
+        assert_eq!(
+            capability_label("plugin.computer-use.click.now", &plugins),
+            "画面操作：click.now（plugin.computer-use.click.now）"
+        );
+        // The group a switch grants holds no tool.
+        assert_eq!(
+            capability_label("plugin.computer-use", &plugins),
+            "画面操作（plugin.computer-use）"
+        );
+        // A plugin this desktop does not list keeps its id.
+        assert_eq!(
+            capability_label("plugin.elsewhere.click", &plugins),
+            "elsewhere：click（plugin.elsewhere.click）"
+        );
+    }
 }

@@ -92,7 +92,7 @@ pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::Any
                     this.child(waiting(&further, &theme))
                 }),
         )
-        .child(choices(current, &theme, cx))
+        .child(choices(window, current, &theme, cx))
         .into_any_element()
 }
 
@@ -136,7 +136,12 @@ fn details(
 }
 
 /// The answers of the current card, pinned below the scrolling details.
-fn choices(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
+fn choices(
+    window: &Window,
+    card: &w::Approval,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> gpui::AnyElement {
     div()
         .flex_shrink_0()
         .v_flex()
@@ -146,7 +151,7 @@ fn choices(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Any
         .border_color(theme.border)
         .child(answers(card, theme, cx))
         .when_some(card.always.as_option(), |this, rule| {
-            this.child(standing_answer(card, rule, theme, cx))
+            this.child(standing_answer(window, card, rule, theme, cx))
         })
         .into_any_element()
 }
@@ -290,6 +295,7 @@ fn answers(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Div
 
 /// The standing permission of the current card.
 fn standing_answer(
+    window: &Window,
     card: &w::Approval,
     rule: &w::Rule,
     theme: &Theme,
@@ -308,7 +314,7 @@ fn standing_answer(
         ))
         .child(div().text_xs().text_color(theme.ink_muted).child(format!(
             "「{}」を許可するルールを保存します",
-            crate::settings::rule_label(rule)
+            crate::settings::rule_label(rule, &window.local.plugin_rows)
         )))
         .into_any_element()
 }
