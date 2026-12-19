@@ -173,7 +173,6 @@ pub(crate) struct Actor {
     pub eye_generation: u64,
     pub device_grants: Vec<String>,
     pub managed_device: Option<ClientId>,
-    pub device_frames: HashMap<u64, crate::device::CaptureReceipt>,
     /// The bundled records as `<kind>:<id>`, so deleting one is remembered and
     /// the next start leaves it out.
     pub bundled_ids: std::collections::HashSet<String>,
@@ -223,7 +222,6 @@ impl Actor {
             speech: Speech::default(),
             devices: HashMap::new(),
             device_ops: HashMap::new(),
-            device_frames: HashMap::new(),
             observations: HashMap::new(),
             talked: HashMap::new(),
             touched: HashMap::new(),

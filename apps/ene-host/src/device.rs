@@ -113,19 +113,12 @@ fn cancel_message(id: &str) -> Send {
 /// and screen work do, since by the time it is back the screen or the
 /// conversation has moved on.
 fn immediate(device: Option<&Device>, capability: &str) -> bool {
-    capability == "desktop.input"
-        || device.is_some_and(|device| {
-            device
-                .declared
-                .iter()
-                .any(|declared| declared.name == capability && declared.immediate)
-        })
-}
-
-pub(crate) struct CaptureReceipt {
-    run: String,
-    id: String,
-    expires: Instant,
+    device.is_some_and(|device| {
+        device
+            .declared
+            .iter()
+            .any(|declared| declared.name == capability && declared.immediate)
+    })
 }
 
 pub(crate) struct Dispatch {
@@ -428,9 +421,6 @@ pub(crate) async fn expire(actor: &mut Actor) -> Result<()> {
         gone.contains(&dispatch.device)
     });
     stop_where(actor, "The operation expired.", |dispatch| !dispatch.live());
-    actor
-        .device_frames
-        .retain(|_, frame| frame.expires > Instant::now());
     if !gone.is_empty() {
         actor.announce_snapshot().await?;
     }
@@ -544,7 +534,7 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    let read_only = helpers::read_only(declared, &args);
+    let read_only = helpers::read_only(declared);
     Ok(
         Action::new(format!("device/{}", active.device_id), capability, args)?
             .read_only(read_only)
@@ -571,7 +561,7 @@ pub(crate) async fn dispatch(
     {
         return Err(conflict("device capability changed after approval"));
     }
-    let Some((device, generation)) = action.device() else {
+    let Some((device, _)) = action.device() else {
         return Err(invalid("device binding required"));
     };
     let capability = action.operation();
@@ -579,27 +569,6 @@ pub(crate) async fn dispatch(
     let connected = entry.is_some_and(Device::connected);
     if immediate(entry, capability) && !connected {
         return Err(conflict("the active device is not connected"));
-    }
-    if capability == "desktop.input" {
-        if operation.run.is_empty()
-            || actor.device_ops.values().any(|pending| {
-                pending.device == *device && pending.operation.capability == "desktop.input"
-            })
-        {
-            return Err(conflict(
-                "another screen operation is in progress or a work run is missing",
-            ));
-        }
-        if action.arguments().get("action").and_then(Value::as_str) != Some("screenshot")
-            && !actor.device_frames.get(generation).is_some_and(|frame| {
-                frame.run == operation.run
-                    && frame.expires > Instant::now()
-                    && action.arguments().get("frame_id").and_then(Value::as_str) == Some(&frame.id)
-            })
-        {
-            return Err(conflict("capture a fresh screenshot for this work run"));
-        }
-        actor.device_frames.remove(generation);
     }
     let id = id();
     let (reply, receive) = oneshot::channel();
@@ -692,20 +661,6 @@ pub(crate) fn result(actor: &mut Actor, device: &str, result: w::OperationResult
     }
     if let Some(frame) = result.frame.as_option() {
         helpers::frame(&result, frame)?;
-        if dispatch.operation.capability == "desktop.input"
-            && let Some(active) = actor
-                .activations
-                .get(dispatch.operation.companion_id.as_str())
-        {
-            actor.device_frames.insert(
-                active.generation,
-                CaptureReceipt {
-                    run: dispatch.operation.run_id.clone(),
-                    id: frame.id.clone(),
-                    expires: Instant::now() + Duration::from_secs(60),
-                },
-            );
-        }
     }
     if let Some(dispatch) = actor.device_ops.remove(&result.id) {
         let _closed = dispatch.reply.send(result);

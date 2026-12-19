@@ -1604,7 +1604,6 @@ mod mcp_tests;
 mod quick_reply_tests;
 mod real_speech_bench;
 mod regression_tests;
-mod screen_tests;
 mod voice_tests;
 
 #[tokio::test]

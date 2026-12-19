@@ -15,14 +15,13 @@ struct Grants {
 }
 
 /// What the local desktop of a host it started may do before the person
-/// changes anything.
-const MANAGED: [&str; 12] = [
+/// changes anything. Screen control is not here: it is a plugin to enable.
+const MANAGED: [&str; 11] = [
     "body.motion",
     "body.expression",
     "body.look_at",
     "body.perch",
     "eye.watch",
-    "desktop.input",
     "work.read",
     "work.grep",
     "work.find",

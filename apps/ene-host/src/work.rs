@@ -45,9 +45,6 @@ struct Tool {
 
 struct WorkContext {
     image_input: bool,
-    /// The id of the latest screen frame this run captured, which a desktop
-    /// action must name.
-    frame: std::sync::Mutex<Option<String>>,
     search: Option<w::Connection>,
     operation: Operation,
     tools: BTreeMap<String, Tool>,

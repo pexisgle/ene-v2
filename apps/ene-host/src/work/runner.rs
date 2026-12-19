@@ -46,13 +46,7 @@ pub(super) async fn run_work(
         &mut definitions,
     )
     .await?;
-    add_device_tools(
-        host,
-        &operation.companion,
-        model.metadata.image_input,
-        &mut definitions,
-    )
-    .await?;
+    add_device_tools(host, &operation.companion, &mut definitions).await?;
     definitions.push(ToolDefinition::new(
         ToolName::new("progress")?,
         "Report useful progress or a question to the companion",
@@ -68,7 +62,6 @@ pub(super) async fn run_work(
         operation: operation.clone(),
         tools,
         image_input: model.metadata.image_input,
-        frame: std::sync::Mutex::default(),
     };
     let shared = Arc::new(context);
     let system = format!(

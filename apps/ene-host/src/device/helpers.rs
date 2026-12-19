@@ -4,17 +4,11 @@
 use crate::error::invalid;
 use anyhow::Result;
 use ene_rpc as w;
-use serde_json::Value;
 
 /// Whether a capability call changes nothing on the device, so it needs no
-/// approval: what the capability declares, or a screenshot.
-pub(super) fn read_only(
-    capability: &w::Capability,
-    arguments: &serde_json::Map<String, Value>,
-) -> bool {
+/// approval: only what the capability declares, never its name.
+pub(super) fn read_only(capability: &w::Capability) -> bool {
     capability.read_only
-        || (capability.name == "desktop.input"
-            && arguments.get("action").and_then(Value::as_str) == Some("screenshot"))
 }
 
 /// Any capability may return one picture, but only with a completed result
