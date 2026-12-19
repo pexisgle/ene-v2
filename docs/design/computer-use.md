@@ -292,7 +292,7 @@ Wayland には、アプリが裏の窓へクリックを送る共通の方法が
 
 Windows の実機で 0.77.0 を入れて確かめました。`cua-driver mcp` は、0.73.1 のときの 63 のツールではなく、`apps`・`computer`・`browser`・`recording` の 4 つを出す面に変わっていました（`--legacy-mcp` を付けると 63 のツールが出ます）。`plugin.json` は 14 のツール名を並べているので、何も申告されないまま静かにサーバーが落ちていました。そのため `command` に `--legacy-mcp` を足し、`tools` に 1 つも出さないサーバーは理由を設定画面に出すようにしています。cua-driver の版を上げるときは、この引数とツール名を確かめ直してください。
 
-状態の置き場所は、`CUA_DRIVER_TELEMETRY_HOME` で利用状況の識別子と送信の記録が、`CUA_DRIVER_RS_HOME` と `CUA_DRIVER_HOME` で設定と取得物が分かれます（`cua-driver telemetry status` が `Installation ID: not created` を返すことで確認）。4 つとも `${data}` にし、利用者が自分で入れた cua-driver とは別のフォルダーを使います。
+状態の置き場所も分けます。`CUA_DRIVER_TELEMETRY_HOME` を `${{data}}` にすると、利用状況の識別子と送信の記録がそのフォルダーに移ります（`cua-driver telemetry status` が `Installation ID: not created` に変わることで確認）。`CUA_DRIVER_RS_HOME` と `CUA_DRIVER_HOME` も同じ場所に向けていますが、この 2 つが設定と取得物のどこを動かすかは、動いている daemon に問い合わせる `cua-driver config` では確かめられませんでした。4 つとも `${data}` にし、利用者が自分で入れた cua-driver とは別のフォルダーを使います。
 
 ## 作業項目
 
