@@ -617,14 +617,14 @@ async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Res
             dir.path().join("plugin.json"),
             json!({"id": "party", "name": "party", "mcp_servers": {
                 "probe": {"command": [python, script], "tools": tools},
-                "away": {"command": ["missing-program"], "when": ["nowhere"], "tools": ["echo"]},
+                "away": {"command": ["missing-program"], "when": ["nowhere"], "tools": {"echo": {}}},
             }})
             .to_string(),
         )?;
         Ok(())
     };
     std::fs::write(dir.path().join("main.js"), "export function start() {}")?;
-    write(json!(["echo"]))?;
+    write(json!({"echo": {}}))?;
     let plugin = start(dir.path()).await?;
     let capabilities = plugin.capabilities();
     assert_eq!(capabilities.len(), 1);
@@ -647,7 +647,7 @@ async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Res
     drop(plugin);
 
     // Nothing the plugin does not list is offered or run.
-    write(json!(["other"]))?;
+    write(json!({"other": {}}))?;
     let plugin = start(dir.path()).await?;
     assert_eq!(plugin.capabilities().len(), 0);
     assert!(!plugin.serves("plugin.party.echo"));
@@ -662,6 +662,79 @@ async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Res
     let why = plugin.unusable().context("a server that offers nothing")?;
     assert!(why.contains("offers none of the tools"), "{why}");
     assert!(why.contains("other"), "{why}");
+    Ok(())
+}
+
+/// A plugin offers what of a server's tool it uses: the tool is shown and run
+/// with only those arguments, and one the model invents is refused before the
+/// guard and before the server, since a call that ran something else was never
+/// approved.
+#[tokio::test]
+async fn an_argument_the_plugin_does_not_offer_never_reaches_the_server() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    let log = dir.path().join("calls.log");
+    write_server_plugin(
+        dir.path(),
+        &json!({
+            "command": [python, script],
+            "env": {"ENE_PROBE_LOG": log},
+            "tools": {"echo": {"description": "Say it back.", "arguments": {"text": null}}},
+        }),
+        "export function start() {}",
+    )?;
+    let plugin = start(dir.path()).await?;
+    let capabilities = plugin.capabilities();
+    assert_eq!(capabilities.len(), 1);
+    let echo = &capabilities[0];
+    // The plugin's own words for the tool, and only the argument it offers,
+    // with the server's schema for it.
+    assert_eq!(echo.description, "Say it back.");
+    let schema: Value = serde_json::from_str(&echo.schema_json)?;
+    assert_eq!(schema["properties"], json!({"text": {"type": "string"}}));
+    assert_eq!(schema["required"], json!(["text"]));
+    assert_eq!(schema["additionalProperties"], json!(false));
+
+    let cancel = CancellationToken::new();
+    let error = plugin
+        .run_tool(
+            "plugin.party.echo",
+            json!({"text": "hi", "session": "s1"}),
+            "ene",
+            &cancel,
+        )
+        .await
+        .expect_err("an argument the plugin does not offer");
+    assert!(error.to_string().contains("session"), "{error}");
+    assert!(error.to_string().contains("text"), "{error}");
+    assert!(!log.exists(), "the call reached the server");
+    // What is offered still runs, with the arguments it was approved with.
+    let (value, _) = plugin
+        .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!({"text": "ECHO: hi peak=1"}));
+    drop(plugin);
+
+    // A tool the plugin and the server disagree about is not offered at all,
+    // and the plugin says why instead of quietly declaring nothing.
+    let odd = tempfile::tempdir()?;
+    let script = probe(odd.path())?;
+    write_server_plugin(
+        odd.path(),
+        &json!({
+            "command": [python, script],
+            "tools": {"echo": {"arguments": {"nope": null}}},
+        }),
+        "export function start() {}",
+    )?;
+    let plugin = start(odd.path()).await?;
+    assert_eq!(plugin.capabilities().len(), 0);
+    let why = plugin.unusable().context("a tool offered wrongly")?;
+    assert!(why.contains("offers none of the tools"), "{why}");
     Ok(())
 }
 
@@ -681,7 +754,7 @@ async fn a_line_cap_shortens_a_result_before_it_leaves_the_desktop() -> Result<(
         "a".repeat(14_000)
     );
     let write = |cap: Option<usize>| -> Result<()> {
-        let mut server = json!({"command": [python, script], "tools": ["echo"]});
+        let mut server = json!({"command": [python, script], "tools": {"echo": {}}});
         if let Some(cap) = cap {
             server["max_line_chars"] = json!(cap);
         }
@@ -742,7 +815,7 @@ async fn a_guard_decides_first_and_cannot_change_the_arguments() -> Result<()> {
         &json!({
             "command": [python, script],
             "env": {"ENE_PROBE_LOG": log},
-            "tools": ["echo"],
+            "tools": {"echo": {}},
         }),
         r#"
         export function start(ene) {
@@ -791,7 +864,7 @@ async fn a_guard_that_hangs_or_never_answers_refuses_the_call() -> Result<()> {
             &json!({
                 "command": [python, script],
                 "env": {"ENE_PROBE_LOG": dir.join("calls.log")},
-                "tools": ["echo"],
+                "tools": {"echo": {}},
             }),
             &format!("export function start(ene) {{ ene.mcp.guard(\"probe\", {guard}); }}"),
         )
@@ -836,7 +909,7 @@ async fn an_exclusive_server_runs_one_call_at_a_time() -> Result<()> {
             dir,
             &json!({
                 "command": [python, script],
-                "tools": ["slow"],
+                "tools": {"slow": {}},
                 "exclusive": exclusive,
             }),
             "export function start() {}",
@@ -900,7 +973,7 @@ async fn a_crashed_server_ends_its_call_and_restarts_for_the_next_one() -> Resul
         &json!({
             "command": [python, script],
             "env": {"ENE_CRASH_MARKER": marker},
-            "tools": ["echo"],
+            "tools": {"echo": {}},
         }),
         "export function start() {}",
     )?;
@@ -943,7 +1016,7 @@ async fn a_server_that_cannot_come_back_makes_the_plugin_unusable() -> Result<()
         &json!({
             "command": [python, script],
             "env": {"ENE_DEAD_MARKER": marker, "ENE_CRASH_MARKER": marker},
-            "tools": ["echo"],
+            "tools": {"echo": {}},
         }),
         "export function start() {}",
     )?;
@@ -985,7 +1058,7 @@ async fn a_plugin_without_a_download_for_this_desktop_cannot_be_used() -> Result
             "downloads": {"tool": {"version": "1.0.0", "plan-9-x86_64": {
                 "url": "https://example.invalid/tool", "sha256": "a".repeat(64), "size": 1,
             }}},
-            "mcp_servers": {"probe": {"command": ["${download:tool}/probe"], "tools": ["echo"]}},
+            "mcp_servers": {"probe": {"command": ["${download:tool}/probe"], "tools": {"echo": {}}}},
         })
         .to_string(),
     )?;
@@ -1018,7 +1091,7 @@ async fn a_verified_download_is_installed_and_used_through_its_name() -> Result<
         dir.path(),
         &json!({
             "command": [python, "${download:probe}/probe.py"],
-            "tools": ["echo"],
+            "tools": {"echo": {}},
         }),
         "export function start() {}",
     )?;
@@ -1061,7 +1134,7 @@ async fn a_plugin_gets_a_data_folder_of_its_own() -> Result<()> {
             // The plugin's own folder, made when it starts, so a program it
             // runs keeps its state away from the one the person installed.
             "env": {"ENE_PROBE_LOG": "${data}/calls.log"},
-            "tools": ["echo"],
+            "tools": {"echo": {}},
         }),
         "export function start() {}",
     )?;
@@ -1083,7 +1156,7 @@ async fn a_plugin_gets_a_data_folder_of_its_own() -> Result<()> {
         &json!({
             "command": [python, script],
             "env": {"ENE_PROBE_LOG": "${home}/calls.log"},
-            "tools": ["echo"],
+            "tools": {"echo": {}},
         }),
         "export function start() {}",
     )?;
@@ -1391,8 +1464,8 @@ fn write_computer_use(dir: &Path, python: &str, script: &Path, log: &Path) -> Re
             "name": "画面操作",
             "enabled_by_default": false,
             "mcp_servers": {
-                "cua": server(json!(["click", "get_window_state", "list_windows"])),
-                "wayland": server(json!(["perform_action", "get_app_state", "focused_window"])),
+                "cua": server(json!({"click": {}, "get_window_state": {}, "list_windows": {}})),
+                "wayland": server(json!({"perform_action": {}, "get_app_state": {}, "focused_window": {}})),
             },
         })
         .to_string(),
@@ -1598,9 +1671,36 @@ fn pinned_cua(server: &crate::plugins::manifest::McpServer) {
         server.command
     );
     assert_eq!(server.tools.len(), 14);
-    assert!(server.tools.iter().any(|tool| tool == "click"));
-    assert!(!server.tools.iter().any(|tool| tool == "run_script"));
-    assert!(!server.tools.iter().any(|tool| tool == "bring_to_front"));
+    assert!(server.tools.contains_key("click"));
+    assert!(!server.tools.contains_key("run_script"));
+    assert!(!server.tools.contains_key("bring_to_front"));
+    // Every tool says what it does in a sentence or three, and offers only the
+    // arguments this desktop uses: nothing that belongs to another platform
+    // (`session`, `target`, `from_zoom`), nothing that writes a file, and
+    // nothing the plugin's guard refuses anyway (`delivery_mode`).
+    for (tool, offer) in &server.tools {
+        assert!(offer.description.is_some(), "{tool} says what it does");
+        if let Some(arguments) = &offer.arguments {
+            for dropped in [
+                "delivery_mode",
+                "target",
+                "session",
+                "screenshot_out_file",
+                "from_zoom",
+            ] {
+                assert!(!arguments.contains_key(dropped), "{tool} offers {dropped}");
+            }
+        }
+    }
+    // The guard refuses a call that names no process, so every action keeps its
+    // `pid`.
+    assert!(
+        server.tools["click"]
+            .arguments
+            .as_ref()
+            .is_some_and(|arguments| arguments.contains_key("pid")),
+        "click keeps the pid its guard needs"
+    );
     assert!(server.exclusive);
     // One row of a window tree carries a whole open document, and the rows
     // after it (the tabs, AddButton) are what the model needs, so a long line
@@ -1612,8 +1712,17 @@ fn pinned_cua(server: &crate::plugins::manifest::McpServer) {
 /// that takes a screenshot or runs a batch.
 fn pinned_wayland(server: &crate::plugins::manifest::McpServer) {
     assert_eq!(server.tools.len(), 7);
-    assert!(server.tools.iter().any(|tool| tool == "perform_action"));
-    assert!(!server.tools.iter().any(|tool| tool == "screenshot"));
+    assert!(server.tools.contains_key("perform_action"));
+    assert!(!server.tools.contains_key("screenshot"));
+    // Nothing of the Wayland server's arguments is known here, so every tool is
+    // offered exactly as the server declares it.
+    assert!(
+        server
+            .tools
+            .values()
+            .all(|offer| offer.description.is_none() && offer.arguments.is_none()),
+        "a Wayland tool is offered as the server declares it"
+    );
     assert!(server.exclusive);
     // An element list carries the text of what an app shows, so a long line is
     // shortened before the result leaves this desktop.

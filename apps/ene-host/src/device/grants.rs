@@ -231,10 +231,10 @@ mod declaration_tests {
         // The server of this desktop: `windows` or `linux-x11`.
         let server = if cfg!(windows) { "cua" } else { "wayland" };
         let tools: Vec<&str> = manifest["mcp_servers"][server]["tools"]
-            .as_array()
+            .as_object()
             .with_context(|| format!("the bundled plugin lists its tools for {server}"))?
-            .iter()
-            .filter_map(serde_json::Value::as_str)
+            .keys()
+            .map(String::as_str)
             .collect();
         assert_eq!(tools.len(), if cfg!(windows) { 14 } else { 7 }, "{tools:?}");
 

@@ -579,15 +579,17 @@ impl ClientPlugin {
         Ok((value, None))
     }
 
-    /// Runs one of a server's tools: the plugin's guard decides first, and its
-    /// observers see the result afterwards. Both get frozen copies, so what was
-    /// approved is exactly what runs.
+    /// Runs one of a server's tools: an argument the plugin does not offer is
+    /// refused first, then the plugin's guard decides, and its observers see the
+    /// result afterwards. All of them get frozen copies, so what was approved is
+    /// exactly what runs.
     async fn run_mcp(
         &self,
         tool: &mcp::Tool,
         arguments: Value,
         cancel: &CancellationToken,
     ) -> Result<(Value, Option<ene_rpc::ScreenFrame>)> {
+        tool.refuse_unoffered(&arguments)?;
         let (server, name) = (tool.server().to_owned(), tool.name().to_owned());
         self.guard(&server, &name, &arguments, cancel).await?;
         let result = tool.call(arguments.clone(), cancel).await;

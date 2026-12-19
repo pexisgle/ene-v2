@@ -160,7 +160,7 @@ fn enabling_a_plugin_says_what_it_fetches_and_where_its_results_go() -> Result<(
                     "sha256": "a".repeat(64),
                     "size": 2 * 1_048_576,
                 }}},
-            "mcp_servers": {"tool": {"command": ["${download:tool}/tool"], "tools": ["go"]}},
+            "mcp_servers": {"tool": {"command": ["${download:tool}/tool"], "tools": {"go": {}}}},
         });
         std::fs::write(temp.path().join("plugin.json"), manifest.to_string())?;
         std::fs::write(temp.path().join("LICENSE"), "MIT License")?;

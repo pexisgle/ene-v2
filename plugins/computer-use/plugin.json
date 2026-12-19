@@ -50,37 +50,162 @@
       },
       "exclusive": true,
       "max_line_chars": 400,
-      "tools": [
-        "list_apps",
-        "list_windows",
-        "get_window_state",
-        "verify_state",
-        "launch_app",
-        "click",
-        "double_click",
-        "right_click",
-        "drag",
-        "scroll",
-        "type_text",
-        "press_key",
-        "hotkey",
-        "set_value"
-      ]
+      "tools": {
+        "list_apps": {
+          "description": "List the apps that are running and the apps that are installed but not running, each with its pid, kind and launch_path. Use it to find an app that is not running yet, or to check whether one is; for windows, use list_windows. Running status comes from visible windows, so a background process is not listed.",
+          "arguments": {}
+        },
+        "list_windows": {
+          "description": "List this desktop's top-level windows, each with its window_id, pid, title, bounds, z_index and whether it is on screen or minimized. Use it to find the window_id the other tools take; an unfiltered call lists every window. The driver's own overlay is left out.",
+          "arguments": {
+            "app": "Only windows of an app whose name contains this text, or whose bundle id equals it.",
+            "pid": "Only this process's windows.",
+            "on_screen_only": "Leave out windows that are not on screen; default false."
+          }
+        },
+        "get_window_state": {
+          "description": "Read a window once: its elements, each tagged [N] with the element_token <snapshot_id>:N to act on it, and a screenshot. Call it before acting on a window, and read it again to check what an action did: a newer read of the same window replaces this one and stales its tokens. The walk stops at max_elements, 250 by default; narrow it with query.",
+          "arguments": {
+            "pid": "Process id from list_windows.",
+            "window_id": "Window id from list_windows; it must belong to pid.",
+            "query": "Keep only rows whose text contains this substring, case-insensitively; `a|b` matches either.",
+            "since": "A snapshot_id from an earlier read of this window: return only what changed since then.",
+            "include_screenshot": "Also return the window's screenshot; default true.",
+            "max_elements": "Cap on the elements walked, depth-first; the default is 250, and a capped read says so."
+          }
+        },
+        "verify_state": {
+          "description": "Check that one window is as it should be after an action: one to eight predicates that must all hold, such as an element existing, being enabled, or a window's bounds. It samples until they hold or the wait runs out, and reports satisfied, unsatisfied or unknown. Unknown never means success.",
+          "arguments": {
+            "pid": "Exact process whose window is checked.",
+            "window_id": "Exact window to check.",
+            "expect": "One to eight predicates, all of which must hold."
+          }
+        },
+        "launch_app": {
+          "description": "Start an app hidden and return its pid and windows, without taking the focus from whatever is in front. Use it when the app is not running yet; list_apps says what can be launched. It cannot bring an already running app to the front, and a packaged app usually needs its aumid.",
+          "arguments": {
+            "name": "App name to launch; a packaged app is looked up in shell:AppsFolder first.",
+            "path": "Full path to the executable; wins over name.",
+            "launch_path": "The launch_path list_apps reported for this app; wins over path.",
+            "aumid": "The AUMID of a packaged app, {PackageFamilyName}!{AppId}.",
+            "urls": "URLs to open in the default browser.",
+            "additional_arguments": "Arguments for the app, one per element."
+          }
+        },
+        "click": {
+          "description": "Click an element of a window, or a pixel of its screenshot, in the background without moving the cursor or taking the focus. Prefer element_token: it says what it clicked and works on hidden, minimized and off-screen windows; pass x,y only for a canvas, video or custom-drawn surface the tree does not contain. Give exactly one of element_token or x with y, and expect a token from an older read of that window to be refused.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state, written <snapshot_id>:<row>.",
+            "x": "X in pixels of this window's screenshot, top-left origin.",
+            "y": "Y in pixels of this window's screenshot, top-left origin.",
+            "button": "Mouse button: left (default), right or middle.",
+            "count": "How many clicks: 1 (default), 2 or 3.",
+            "action": "`expand` opens the element through its expand pattern instead of invoking it.",
+            "modifier": "Keys held during the click: cmd, shift, alt, ctrl."
+          }
+        },
+        "double_click": {
+          "description": "Double-click an element of a window, or a pixel of its screenshot, in the background. Prefer element_token, and give x,y only where the tree has no such element. It posts the click, so a surface that needs real input ignores it: use the keyboard instead, or ask the user.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state, written <snapshot_id>:<row>.",
+            "x": "X in pixels of this window's screenshot, top-left origin.",
+            "y": "Y in pixels of this window's screenshot, top-left origin."
+          }
+        },
+        "right_click": {
+          "description": "Right-click an element of a window, or a pixel of its screenshot, to open its context menu. Prefer element_token, and give x,y only where the tree has no such element. A modifier on a background right-click is refused.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state, written <snapshot_id>:<row>.",
+            "x": "X in pixels of this window's screenshot, top-left origin.",
+            "y": "Y in pixels of this window's screenshot, top-left origin."
+          }
+        },
+        "drag": {
+          "description": "Press, move and release the mouse across a window, for sliders, selections and drops. Give the start and the end in pixels of this window's screenshot. A drag that starts on the title bar or a resize border cannot be done in the background and comes back as background_unavailable.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "from_x": "Start X in pixels of this window's screenshot.",
+            "from_y": "Start Y in pixels of this window's screenshot.",
+            "to_x": "End X in pixels of this window's screenshot.",
+            "to_y": "End Y in pixels of this window's screenshot."
+          }
+        },
+        "scroll": {
+          "description": "Scroll the focused region of a window in one direction, by ticks of a line or of a page. It posts scrollbar messages, so a window whose scrollbars work follows. A surface that only scrolls on real input does not move.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state; not used on Windows yet.",
+            "x": "X in pixels of this window's screenshot, for a nested scroll surface.",
+            "y": "Y in pixels of this window's screenshot, for a nested scroll surface.",
+            "direction": "up, down, left or right.",
+            "amount": "How many ticks; default 3.",
+            "by": "`line` (default) or `page`."
+          }
+        },
+        "type_text": {
+          "description": "Type text into the focused field of a window, or into the field element_token names, without taking the focus. Use press_key or hotkey for Return, Tab, arrows and the other keys, which are not text. With element_token the whole value is replaced, which some web inputs ignore.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state; its value is written instead of typed.",
+            "text": "The text to insert at the caret.",
+            "x": "X in pixels of this window's screenshot, of the field to type into.",
+            "y": "Y in pixels of this window's screenshot, of the field to type into."
+          }
+        },
+        "press_key": {
+          "description": "Press and release one key in a window: Return, Tab, an arrow, Delete, Home, End, PageUp, PageDown, F1 to F12, a letter or a digit. Use hotkey for a combination. A key with modifiers is refused in the background, so look for a button or menu item that does the same.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state.",
+            "key": "Key name, such as return, tab, escape, up, down, left, right, space, delete, f5 or a letter.",
+            "modifiers": "Keys held while it is pressed: ctrl, shift, alt or win."
+          }
+        },
+        "hotkey": {
+          "description": "Send a key combination such as ctrl+c or ctrl+shift+t to a window, which need not be in front. A modern app is asked through the accelerators its elements advertise; where none does, the call comes back as background_unavailable. Look for the menu item or the button instead of insisting.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state.",
+            "keys": "Modifiers and one key, such as [\"ctrl\", \"c\"]."
+          }
+        },
+        "set_value": {
+          "description": "Write a value into an element through its accessibility value: a text field, a slider, or a combo box, where it selects the option with that text. One call replaces the whole value, and the app sees it as a user's change. Some web inputs ignore it; type_text is the way for those.",
+          "arguments": {
+            "pid": "Process id of the window.",
+            "window_id": "Window id from list_windows.",
+            "element_token": "Handle from this window's latest get_window_state.",
+            "value": "The new value; the element's own type is applied to it."
+          }
+        }
+      }
     },
     "wayland": {
       "when": ["linux-wayland"],
       "command": ["${download:computer-use-linux}/computer-use-linux-x86_64-unknown-linux-gnu", "mcp"],
       "exclusive": true,
       "max_line_chars": 400,
-      "tools": [
-        "list_apps",
-        "list_windows",
-        "focused_window",
-        "get_app_state",
-        "get_tree_page",
-        "perform_action",
-        "set_value"
-      ]
+      "tools": {
+        "list_apps": {},
+        "list_windows": {},
+        "focused_window": {},
+        "get_app_state": {},
+        "get_tree_page": {},
+        "perform_action": {},
+        "set_value": {}
+      }
     }
   }
 }

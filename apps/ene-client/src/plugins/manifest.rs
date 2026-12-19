@@ -46,8 +46,9 @@ pub(crate) struct McpServer {
     /// `linux-wayland`); empty means everywhere.
     #[serde(default)]
     pub when: Vec<String>,
-    /// The tools offered to companions. Any other tool is never called.
-    pub tools: Vec<String>,
+    /// The tools offered to companions, and what of each one is offered. Any
+    /// other tool is never called.
+    pub tools: BTreeMap<String, Offer>,
     /// Runs the server's calls one at a time, in the order they arrive.
     #[serde(default)]
     pub exclusive: bool,
@@ -58,6 +59,24 @@ pub(crate) struct McpServer {
     #[serde(default)]
     pub max_line_chars: Option<usize>,
 }
+
+/// What a plugin offers of one tool one of its MCP servers lists, written as
+/// `{"description": …, "arguments": {...}}`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct Offer {
+    /// Replaces the server's own description of the tool.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The arguments offered, when the plugin offers fewer than the server
+    /// declares: only these are offered, and a string replaces the server's
+    /// description of that argument while `null` keeps it. Absent offers every
+    /// argument the server declares.
+    #[serde(default)]
+    pub arguments: Option<BTreeMap<String, Option<String>>>,
+}
+
+/// The longest tool or argument name a plugin may offer.
+const MAX_TOOL_CHARS: usize = 128;
 
 /// The fewest characters `max_line_chars` may ask to keep: shorter than a row
 /// of an element tree, so the row would no longer say which element it names.
@@ -187,6 +206,19 @@ impl Manifest {
                     "MCP server {name} has max_line_chars {cap}, which must be \
                      {MIN_LINE_CHARS}..={MAX_LINE_CHARS}"
                 );
+            }
+            for (tool, offer) in &server.tools {
+                ensure!(
+                    !tool.is_empty() && tool.len() <= MAX_TOOL_CHARS,
+                    "MCP server {name} offers a tool whose name cannot be offered"
+                );
+                for argument in offer.arguments.iter().flat_map(BTreeMap::keys) {
+                    ensure!(
+                        !argument.is_empty() && argument.len() <= MAX_TOOL_CHARS,
+                        "MCP server {name} offers an argument of {tool} whose name \
+                         cannot be offered"
+                    );
+                }
             }
         }
         Ok(manifest)
@@ -337,8 +369,8 @@ mod tests {
                         "downloads":{{"tool":{{"version":"{version}","license":"LICENSE",
                             "{platform}":{{"url":"{url}","sha256":"{sha}","size":{size}}}}}}},
                         "mcp_servers":{{
-                            "here":{{"command":["${{download:tool}}/tool","mcp"],"tools":["go"]}},
-                            "elsewhere":{{"command":["${{download:other}}"],"when":["nowhere"],"tools":["go"]}}
+                            "here":{{"command":["${{download:tool}}/tool","mcp"],"tools": {{"go": {{}}}}}},
+                            "elsewhere":{{"command":["${{download:other}}"],"when":["nowhere"],"tools": {{"go": {{}}}}}}
                         }}}}"#,
                     platform = platform(),
                 ),
@@ -364,8 +396,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let write = |cap: Option<usize>| -> Result<Manifest> {
             let server = cap.map_or_else(
-                || r#"{"command":["probe"],"tools":["go"]}"#.to_owned(),
-                |cap| format!(r#"{{"command":["probe"],"tools":["go"],"max_line_chars":{cap}}}"#),
+                || r#"{"command":["probe"],"tools": {"go": {}}}"#.to_owned(),
+                |cap| {
+                    format!(
+                        r#"{{"command":["probe"],"tools": {{"go": {{}}}},"max_line_chars":{cap}}}"#
+                    )
+                },
             );
             std::fs::write(
                 dir.path().join("plugin.json"),
@@ -389,6 +425,44 @@ mod tests {
             let error = write(Some(cap)).expect_err("a cap outside the range");
             assert!(error.to_string().contains("max_line_chars"), "{error}");
         }
+        Ok(())
+    }
+
+    /// What a plugin offers of each tool is written in the same place: a
+    /// description, and the arguments it offers.
+    #[test]
+    fn what_is_offered_of_each_tool_is_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write = |tools: &str| -> Result<Manifest> {
+            std::fs::write(
+                dir.path().join("plugin.json"),
+                format!(
+                    r#"{{"id":"party","name":"Party","mcp_servers":{{"probe":{{"command":["probe"],"tools":{tools}}}}}}}"#
+                ),
+            )?;
+            Manifest::read(dir.path())
+        };
+        let manifest = write(
+            r#"{"click":{"description":"Click a thing.","arguments":{"pid":"Its process.","x":null}},
+                "list_apps":{}}"#,
+        )?;
+        let tools = &manifest.mcp_servers["probe"].tools;
+        let click = &tools["click"];
+        assert_eq!(click.description.as_deref(), Some("Click a thing."));
+        let arguments = click.arguments.as_ref().context("the offered arguments")?;
+        assert_eq!(arguments["pid"].as_deref(), Some("Its process."));
+        // `null` keeps the server's own words for that argument.
+        assert!(arguments["x"].is_none());
+        // `{}` offers the tool as the server declares it.
+        assert!(tools["list_apps"].description.is_none());
+        assert!(tools["list_apps"].arguments.is_none());
+        // A name no server could answer to is refused when the plugin is read,
+        // instead of quietly offering nothing.
+        let error = write(r#"{"":{"arguments":{}}}"#).expect_err("an empty tool name");
+        assert!(error.to_string().contains("cannot be offered"), "{error}");
+        let error =
+            write(r#"{"click":{"arguments":{"":null}}}"#).expect_err("an empty argument name");
+        assert!(error.to_string().contains("cannot be offered"), "{error}");
         Ok(())
     }
 }
