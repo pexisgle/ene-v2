@@ -15,7 +15,7 @@ async fn bundled_plugins_run_until_turned_off_and_added_ones_once_enabled() -> R
         effects,
     );
     write_plugin(&temp.path().join("app/desk"), "desk", MAIN)?;
-    write_plugin(&temp.path().join("data/found"), "found", MAIN)?;
+    write_plugin(&temp.path().join("data/plugins/found"), "found", MAIN)?;
     let selected = catalog.resolve().await;
     let active: Vec<_> = selected
         .rows
@@ -98,5 +98,50 @@ async fn plugins_hear_when_the_desktop_locks() -> Result<()> {
     }
     assert_eq!(seen, ["sleepy", "happy"]);
     assert!(shown.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bundled_plugin_can_wait_to_be_enabled_before_it_runs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (effects, _shown) = tokio::sync::mpsc::unbounded_channel();
+    let mut catalog = Catalog::with_roots(
+        temp.path().join("app"),
+        temp.path().join("data"),
+        Preferences::default(),
+        effects,
+    );
+    let quiet = temp.path().join("app/quiet");
+    std::fs::create_dir_all(&quiet)?;
+    std::fs::write(
+        quiet.join("plugin.json"),
+        serde_json::json!({"id": "quiet", "name": "quiet", "enabled_by_default": false})
+            .to_string(),
+    )?;
+    std::fs::write(quiet.join("main.js"), MAIN)?;
+    // Nothing runs, and nothing it needs is fetched, until the user asks.
+    let selected = catalog.resolve().await;
+    assert!(
+        selected
+            .rows
+            .iter()
+            .any(|row| row.id == "quiet" && !row.enabled && !row.active)
+    );
+    let selected = catalog.change(Change::Enable("quiet".into(), true)).await?;
+    assert!(
+        selected
+            .rows
+            .iter()
+            .any(|row| row.id == "quiet" && row.enabled && row.active)
+    );
+    let selected = catalog
+        .change(Change::Enable("quiet".into(), false))
+        .await?;
+    assert!(
+        selected
+            .rows
+            .iter()
+            .any(|row| row.id == "quiet" && !row.enabled && !row.active)
+    );
     Ok(())
 }

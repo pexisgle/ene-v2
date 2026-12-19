@@ -4,7 +4,7 @@
 //! folder beside the executable (bundled, on unless turned off), the data
 //! folder (added by the user, on once they enable it) and `--plugin` flags
 //! (on for this launch only, never saved).
-use super::{ClientPlugin, Effects, manifest::Manifest};
+use super::{Awaited, ClientPlugin, Context, Effects, Processes, download, manifest::Manifest};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,6 +13,7 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -30,6 +31,10 @@ pub(crate) struct Row {
     pub enabled: bool,
     pub active: bool,
     pub removable: bool,
+    /// Why the plugin cannot run, when it cannot.
+    pub status: Option<String>,
+    /// What this plugin is fetching now, so the window can say so.
+    pub download: download::Progress,
 }
 
 #[derive(Clone)]
@@ -63,9 +68,16 @@ struct Found {
 pub(crate) struct Catalog {
     bundled: PathBuf,
     user: PathBuf,
+    /// The desktop's data folder, where downloads are installed.
+    data: PathBuf,
     launch: Vec<PathBuf>,
     pub preferences: Preferences,
     effects: Effects,
+    processes: Processes,
+    awaiting: Awaited,
+    progress: download::Progress,
+    /// Stops the download a start is waiting for.
+    cancel: Arc<Mutex<CancellationToken>>,
     running: Arc<Mutex<BTreeMap<String, ClientPlugin>>>,
 }
 
@@ -73,26 +85,43 @@ impl Catalog {
     pub fn new(data: &Path, preferences: Preferences, effects: Effects) -> Result<Self> {
         Ok(Self::with_roots(
             std::env::current_exe()?.with_file_name("plugins"),
-            std::path::absolute(data)?.join("plugins"),
+            std::path::absolute(data)?,
             preferences,
             effects,
         ))
     }
 
+    /// A catalog over `bundled`, with `data` as the desktop's data folder: user
+    /// plugins live in its `plugins/` and downloads in its `downloads/`.
     pub(in crate::plugins) fn with_roots(
         bundled: PathBuf,
-        user: PathBuf,
+        data: PathBuf,
         preferences: Preferences,
         effects: Effects,
     ) -> Self {
         Self {
             bundled,
-            user,
+            user: data.join("plugins"),
+            data,
             launch: Vec::new(),
             preferences,
             effects,
+            processes: Processes::default(),
+            awaiting: Awaited::default(),
+            progress: download::Progress::default(),
+            cancel: Arc::new(Mutex::new(CancellationToken::new())),
             running: Arc::default(),
         }
+    }
+
+    /// The card or settings state a plugin's guard reads, so the host can stop
+    /// operations while the user is being asked.
+    #[expect(
+        dead_code,
+        reason = "the window takes this to report an approval card or the settings (approval work)"
+    )]
+    pub(crate) fn awaiting_user(&self) -> Awaited {
+        self.awaiting.clone()
     }
 
     /// Adds the folders a launch flag names, returning those without a
@@ -146,10 +175,18 @@ impl Catalog {
 
     fn enabled(&self, found: &Found) -> bool {
         let id = &found.manifest.id;
+        if self.preferences.disabled.contains(id) {
+            return false;
+        }
         match found.source {
             Source::Launch => true,
-            Source::Bundled => !self.preferences.disabled.contains(id),
+            // A plugin the user added runs once they enable it.
             Source::User => self.preferences.enabled.contains(id),
+            // A bundled plugin runs unless it says it waits to be enabled,
+            // which keeps its downloads off the disk until the user agrees.
+            Source::Bundled => {
+                found.manifest.enabled_by_default || self.preferences.enabled.contains(id)
+            }
         }
     }
 
@@ -161,12 +198,28 @@ impl Catalog {
                 .await
                 .unwrap_or_default()
         };
+        let cancel = {
+            let mut current = self.cancel.lock().await;
+            if current.is_cancelled() {
+                *current = CancellationToken::new();
+            }
+            current.clone()
+        };
+        let context = Context {
+            data: self.data.clone(),
+            effects: self.effects.clone(),
+            processes: self.processes.clone(),
+            awaiting: self.awaiting.clone(),
+            progress: self.progress.clone(),
+            cancel,
+        };
         let mut running = self.running.lock().await;
         let mut selected = Selection::default();
         let mut kept = BTreeMap::new();
         for (id, found) in found {
             let enabled = self.enabled(&found);
             let mut active = false;
+            let mut status = None;
             if enabled {
                 let revision = {
                     let dir = found.dir.clone();
@@ -180,17 +233,19 @@ impl Catalog {
                 });
                 let plugin = match current {
                     Some(plugin) => Ok(plugin),
-                    None => ClientPlugin::start(found.dir.clone(), self.effects.clone()).await,
+                    None => ClientPlugin::start(found.dir.clone(), context.clone()).await,
                 };
                 match plugin {
                     Ok(plugin) => {
                         active = true;
+                        status = plugin.unusable();
                         selected.plugins.push(plugin.clone());
                         kept.insert(id.clone(), plugin);
                     }
                     Err(error) => {
                         tracing::warn!(plugin = id, %error, "desktop plugin failed to start");
                         selected.unavailable = true;
+                        status = Some(error.to_string());
                     }
                 }
             }
@@ -202,6 +257,8 @@ impl Catalog {
                 enabled,
                 active,
                 removable: found.source == Source::User,
+                status,
+                download: self.progress.clone(),
             });
         }
         *running = kept;

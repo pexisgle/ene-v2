@@ -269,6 +269,17 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                 "ユーザー"
             };
             let name = format!("{}  {}", row.name, row.version);
+            // Why it cannot run, or what it is fetching now.
+            let state = row
+                .status
+                .clone()
+                .or_else(|| row.download.describes(&row.id));
+            let note = match (row.enabled && !row.active, state) {
+                (true, Some(reason)) => format!("{source}・読み込み失敗（{reason}）"),
+                (true, None) => format!("{source}・読み込み失敗"),
+                (false, Some(reason)) => reason,
+                (false, None) => source.to_owned(),
+            };
             div()
                 .w_full()
                 .border_t_1()
@@ -290,13 +301,13 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                                 .truncate()
                                 .child(name.clone()),
                         )
-                        .child(div().text_xs().text_color(theme.ink_muted).child(
-                            if row.enabled && !row.active {
-                                format!("{source}・読み込み失敗")
-                            } else {
-                                source.to_owned()
-                            },
-                        )),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.ink_muted)
+                                .truncate()
+                                .child(note),
+                        ),
                 )
                 .child(crate::ui::widgets::toggle_switch(
                     format!("desktop-plugin-toggle-{id}"),

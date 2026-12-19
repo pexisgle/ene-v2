@@ -21,6 +21,7 @@ directories = "6"
 earshot = "2.0.0"
 private-fs = "0.2.1"
 dunce = "1"
+flate2 = "1.1"
 ene-core.workspace = true
 ene-vrm-wgpu = { path = "../../crates/ene-vrm-wgpu" }
 ene-platform-os.workspace = true
@@ -41,6 +42,7 @@ sha2.workspace = true
 sonora-aec3 = "0.3.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
 tempfile.workspace = true
+tar = "0.4"
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true

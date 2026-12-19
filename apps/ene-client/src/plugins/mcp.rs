@@ -1,7 +1,16 @@
 //! MCP servers a desktop plugin starts. Each tool the plugin lists in
 //! `plugin.json` becomes one of its capabilities; nothing else is offered.
-use super::manifest::{self, McpServer};
-use anyhow::{Context as _, Result, ensure};
+//!
+//! A server is one child process. When it exits unexpectedly, the call in
+//! flight has an unknown result and is never retried; the next call starts it
+//! again, waiting longer after each failure until the plugin gives up on it and
+//! stops offering its tools.
+use super::{
+    Processes,
+    download::{self, Installs},
+    manifest::{self, Manifest, McpServer},
+};
+use anyhow::{Context as _, Result, bail, ensure};
 use ene_rpc as w;
 use rmcp::{
     RoleClient, ServiceExt as _,
@@ -10,7 +19,13 @@ use rmcp::{
     transport::TokioChildProcess,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -18,92 +33,69 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Text past this is cut, so the result fits what the host accepts.
 const TEXT_LIMIT: usize = 60 * 1024;
 
-/// A tool a running server offers.
+/// How often a broken server is started again, and when the plugin gives up.
+struct Retry {
+    /// The wait before the second start; it doubles per failure.
+    base: Duration,
+    /// The longest wait between starts.
+    max: Duration,
+    /// Failures within `window` after which the plugin is unusable.
+    limit: usize,
+    window: Duration,
+}
+
+#[cfg(not(test))]
+const RETRY: Retry = Retry {
+    base: Duration::from_secs(1),
+    max: Duration::from_secs(8),
+    limit: 5,
+    window: Duration::from_secs(300),
+};
+#[cfg(test)]
+const RETRY: Retry = Retry {
+    base: Duration::from_millis(20),
+    max: Duration::from_millis(80),
+    limit: 3,
+    window: Duration::from_secs(60),
+};
+
+/// A tool a server offers.
 pub(crate) struct Tool {
-    pub spec: rmcp::model::Tool,
-    server: Arc<RunningService<RoleClient, ()>>,
-}
-
-/// The names this desktop matches in `when`: the OS, and on Linux the
-/// display server.
-fn environment() -> Vec<&'static str> {
-    let mut names = vec![std::env::consts::OS];
-    if cfg!(target_os = "linux") {
-        names.push(if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            "linux-wayland"
-        } else {
-            "linux-x11"
-        });
-    }
-    names
-}
-
-/// Starts the servers meant for this desktop and returns their listed tools.
-pub(super) async fn start(dir: &Path, servers: &BTreeMap<String, McpServer>) -> Result<Vec<Tool>> {
-    let here = environment();
-    let mut tools = Vec::new();
-    for (name, server) in servers {
-        if !server.when.is_empty() && !server.when.iter().any(|when| here.contains(&&**when)) {
-            continue;
-        }
-        let service = tokio::time::timeout(START_TIMEOUT, open(dir, server))
-            .await
-            .context("the server did not start in time")
-            .and_then(|service| service)
-            .with_context(|| format!("MCP server {name}"))?;
-        let service = Arc::new(service);
-        let listed = tokio::time::timeout(START_TIMEOUT, service.list_all_tools())
-            .await
-            .with_context(|| format!("MCP server {name} did not list its tools"))??;
-        for spec in listed {
-            ensure!(
-                tools.iter().all(|tool: &Tool| tool.spec.name != spec.name),
-                "two MCP servers offer the tool {}",
-                spec.name
-            );
-            if server.tools.contains(&spec.name.to_string()) {
-                tools.push(Tool {
-                    spec,
-                    server: service.clone(),
-                });
-            }
-        }
-    }
-    Ok(tools)
-}
-
-async fn open(dir: &Path, server: &McpServer) -> Result<RunningService<RoleClient, ()>> {
-    let program = &server.command[0];
-    let mut command = if program.starts_with("./") {
-        tokio::process::Command::new(manifest::inside(dir, program)?)
-    } else {
-        rmcp::transport::which_command(program)?
-    };
-    command
-        .args(&server.command[1..])
-        .envs(&server.env)
-        .current_dir(dir)
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let (transport, _) = TokioChildProcess::builder(command)
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(().serve(transport).await?)
+    server: Arc<Server>,
+    name: String,
 }
 
 impl Tool {
-    /// Whether the server says the tool changes nothing.
-    pub(crate) fn read_only(&self) -> bool {
-        self.spec
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.read_only_hint)
-            .unwrap_or(false)
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
-    pub(crate) fn schema(&self) -> Value {
-        Value::Object((*self.spec.input_schema).clone())
+    /// The MCP server this tool belongs to, as `plugin.json` names it.
+    pub(crate) fn server(&self) -> &str {
+        &self.server.name
+    }
+
+    /// What the server declares now; a tool that vanished after a restart is
+    /// no longer offered.
+    pub(crate) fn spec(&self) -> Option<rmcp::model::Tool> {
+        self.server.spec(&self.name)
+    }
+
+    /// Why the plugin cannot be used, when this tool's server gave up.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.server.failure()
+    }
+
+    /// Whether the server says the tool changes nothing.
+    pub(crate) fn read_only(&self) -> bool {
+        self.spec()
+            .as_ref()
+            .and_then(|spec| {
+                spec.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+            })
+            .unwrap_or(false)
     }
 
     /// Calls the tool. Its text comes back as `{"text": …}`, with the first
@@ -113,42 +105,323 @@ impl Tool {
         arguments: Value,
         cancel: &CancellationToken,
     ) -> Result<(Value, Option<w::ScreenFrame>)> {
+        self.server.call(&self.name, arguments, cancel).await
+    }
+}
+
+/// One server's process, its tool listing and how often it broke.
+struct Server {
+    /// The name `plugin.json` gives it.
+    name: String,
+    dir: PathBuf,
+    command: Vec<String>,
+    env: BTreeMap<String, String>,
+    /// Runs its calls one at a time, in the order they arrive.
+    exclusive: bool,
+    /// The tools the plugin offers; anything else the server lists is ignored.
+    offered: Vec<String>,
+    processes: Processes,
+    /// Read without holding anything across an await.
+    live: Mutex<Live>,
+    /// Held while a call runs on an exclusive server, and in order.
+    gate: tokio::sync::Mutex<()>,
+    /// Held while the process is looked at or started.
+    state: tokio::sync::Mutex<Running>,
+}
+
+#[derive(Default)]
+struct Live {
+    /// What the running process declares, limited to `offered`.
+    specs: BTreeMap<String, rmcp::model::Tool>,
+    /// Why this plugin can no longer be used.
+    failure: Option<String>,
+}
+
+#[derive(Default)]
+struct Running {
+    service: Option<Arc<RunningService<RoleClient, ()>>>,
+    /// When the next start may happen, after a failure.
+    retry_at: Option<Instant>,
+    /// Failures inside the window, oldest first.
+    strikes: Vec<Instant>,
+}
+
+/// Starts the servers meant for this desktop and returns their listed tools.
+pub(super) async fn start(
+    dir: &Path,
+    manifest: &Manifest,
+    installs: &Installs,
+    processes: &Processes,
+) -> Result<Vec<Tool>> {
+    let mut tools = Vec::new();
+    for (name, config) in manifest.servers() {
+        let server = Arc::new(Server::new(dir, name, config, installs, processes)?);
+        server
+            .begin()
+            .await
+            .with_context(|| format!("MCP server {name}"))?;
+        for tool in server.offered() {
+            ensure!(
+                tools.iter().all(|known: &Tool| known.name != tool),
+                "two MCP servers offer the tool {tool}"
+            );
+            tools.push(Tool {
+                server: server.clone(),
+                name: tool,
+            });
+        }
+    }
+    Ok(tools)
+}
+
+impl Server {
+    fn new(
+        dir: &Path,
+        name: &str,
+        config: &McpServer,
+        installs: &Installs,
+        processes: &Processes,
+    ) -> Result<Self> {
+        let command = config
+            .command
+            .iter()
+            .map(|part| download::expand(part, installs))
+            .collect::<Result<Vec<_>>>()?;
+        let env = config
+            .env
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), download::expand(value, installs)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+            command,
+            env,
+            exclusive: config.exclusive,
+            offered: config.tools.clone(),
+            processes: processes.clone(),
+            live: Mutex::default(),
+            gate: tokio::sync::Mutex::new(()),
+            state: tokio::sync::Mutex::default(),
+        })
+    }
+
+    /// The tools the running process declares, as the plugin offers them.
+    fn offered(&self) -> Vec<String> {
+        self.live
+            .lock()
+            .map_or_else(|_| Vec::new(), |live| live.specs.keys().cloned().collect())
+    }
+
+    fn spec(&self, tool: &str) -> Option<rmcp::model::Tool> {
+        self.live.lock().ok()?.specs.get(tool).cloned()
+    }
+
+    /// Why this plugin can no longer be used, if it cannot.
+    pub(super) fn failure(&self) -> Option<String> {
+        self.live.lock().ok().and_then(|live| live.failure.clone())
+    }
+
+    /// Starts the process once, so a plugin that cannot run is known at start.
+    async fn begin(&self) -> Result<()> {
+        self.process().await.map(|_| ())
+    }
+
+    /// The running process, starting it when it is not running.
+    async fn process(&self) -> Result<Arc<RunningService<RoleClient, ()>>> {
+        let mut state = self.state.lock().await;
+        if let Some(failure) = self.failure() {
+            bail!("{failure}");
+        }
+        if let Some(service) = state.service.clone() {
+            if !service.is_transport_closed() {
+                return Ok(service);
+            }
+            // It exited on its own: only the next call starts it again.
+            state.service = None;
+            self.forget();
+            self.strike(&mut state);
+            if let Some(failure) = self.failure() {
+                bail!("{failure}");
+            }
+        }
+        if let Some(at) = state.retry_at
+            && at > Instant::now()
+        {
+            tokio::time::sleep_until(at.into()).await;
+        }
+        match self.open().await {
+            Ok(service) => {
+                state.retry_at = None;
+                // It runs again, so earlier failures no longer count.
+                state.strikes.clear();
+                state.service = Some(service.clone());
+                Ok(service)
+            }
+            Err(error) => {
+                self.strike(&mut state);
+                Err(error)
+            }
+        }
+    }
+
+    /// Records a failure and, once there were too many too close together,
+    /// stops offering this plugin.
+    fn strike(&self, state: &mut Running) {
+        let now = Instant::now();
+        state.strikes.push(now);
+        state
+            .strikes
+            .retain(|at| now.duration_since(*at) <= RETRY.window);
+        let count = state.strikes.len();
+        let wait = RETRY
+            .base
+            .saturating_mul(1 << count.saturating_sub(1).min(16) as u32)
+            .min(RETRY.max);
+        state.retry_at = Some(now + wait);
+        if count >= RETRY.limit
+            && let Ok(mut live) = self.live.lock()
+        {
+            live.failure = Some(format!(
+                "MCP server {} stopped {} times, so this plugin is no longer used",
+                self.name, count
+            ));
+        }
+    }
+
+    /// Forgets the tool listing of a process that is gone.
+    fn forget(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            live.specs.clear();
+        }
+    }
+
+    /// Marks `dead` as gone, unless another process replaced it already, and
+    /// waits longer before the next call starts it again.
+    async fn died(&self, dead: &Arc<RunningService<RoleClient, ()>>) {
+        let mut state = self.state.lock().await;
+        if state
+            .service
+            .as_ref()
+            .is_some_and(|service| Arc::ptr_eq(service, dead))
+        {
+            state.service = None;
+            self.forget();
+            self.strike(&mut state);
+        }
+    }
+
+    /// Starts the process and lists its tools.
+    async fn open(&self) -> Result<Arc<RunningService<RoleClient, ()>>> {
+        let service = tokio::time::timeout(START_TIMEOUT, self.spawn())
+            .await
+            .context("the server did not start in time")??;
+        let service = Arc::new(service);
+        let listed = tokio::time::timeout(START_TIMEOUT, service.list_all_tools())
+            .await
+            .context("the server did not list its tools")??;
+        let specs = listed
+            .into_iter()
+            .filter(|spec| self.offered.contains(&spec.name.to_string()))
+            .map(|spec| (spec.name.to_string(), spec))
+            .collect();
+        if let Ok(mut live) = self.live.lock() {
+            live.specs = specs;
+        }
+        Ok(service)
+    }
+
+    async fn spawn(&self) -> Result<RunningService<RoleClient, ()>> {
+        let program = self
+            .command
+            .first()
+            .context("an MCP server needs a command")?;
+        let mut command = if program.starts_with("./") {
+            tokio::process::Command::new(manifest::inside(&self.dir, program)?)
+        } else if Path::new(program).is_absolute() {
+            tokio::process::Command::new(program)
+        } else {
+            rmcp::transport::which_command(program)?
+        };
+        command
+            .args(&self.command[1..])
+            .envs(&self.env)
+            .current_dir(&self.dir)
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let (transport, _) = TokioChildProcess::builder(command)
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(pid) = transport.id() {
+            self.processes.add(pid);
+        }
+        Ok(().serve(transport).await?)
+    }
+
+    /// Calls one of the server's tools.
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: Value,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, Option<w::ScreenFrame>)> {
         let arguments = match arguments {
             Value::Object(arguments) => arguments,
             Value::Null => serde_json::Map::new(),
-            _ => anyhow::bail!("tool arguments must be an object"),
+            _ => bail!("tool arguments must be an object"),
         };
-        let params = CallToolRequestParams::new(self.spec.name.clone()).with_arguments(arguments);
+        // An exclusive server runs its calls one at a time, in order.
+        let _gate = if self.exclusive {
+            Some(self.gate.lock().await)
+        } else {
+            None
+        };
+        let service = self.process().await?;
+        // A tool that vanished in a restart is not offered any more.
+        ensure!(
+            self.spec(tool).is_some(),
+            "the server no longer offers {tool}"
+        );
+        let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
         let result = tokio::select! {
             () = cancel.cancelled() => None,
-            result = tokio::time::timeout(CALL_TIMEOUT, self.server.call_tool(params)) => {
+            result = tokio::time::timeout(CALL_TIMEOUT, service.call_tool(params)) => {
                 result.ok().and_then(Result::ok)
             }
         };
+        if service.is_transport_closed() {
+            self.died(&service).await;
+        }
         // A call that went out but never answered may still have acted.
         let result = result
             .ok_or(crate::computer::UncertainInput)
             .context("the tool did not finish")?;
-        let mut text = Vec::new();
-        let mut frame = None;
-        for content in result.content {
-            match content {
-                ContentBlock::Text(part) => text.push(part.text),
-                ContentBlock::Image(image) if frame.is_none() => match picture(&image.data) {
-                    Ok(picture) => frame = Some(picture),
-                    Err(error) => text.push(format!("(picture left out: {error})")),
-                },
-                _ => {}
-            }
-        }
-        let mut text = text.join("\n");
-        if text.len() > TEXT_LIMIT {
-            text.truncate(text.floor_char_boundary(TEXT_LIMIT));
-            text.push_str("\n(the rest was left out)");
-        }
-        ensure!(result.is_error != Some(true), "the tool failed: {text}");
-        Ok((json!({ "text": text }), frame))
+        reply(result)
     }
+}
+
+/// Turns a tool result into the text and picture a companion gets.
+fn reply(result: rmcp::model::CallToolResult) -> Result<(Value, Option<w::ScreenFrame>)> {
+    let mut text = Vec::new();
+    let mut frame = None;
+    for content in result.content {
+        match content {
+            ContentBlock::Text(part) => text.push(part.text),
+            ContentBlock::Image(image) if frame.is_none() => match picture(&image.data) {
+                Ok(picture) => frame = Some(picture),
+                Err(error) => text.push(format!("(picture left out: {error})")),
+            },
+            _ => {}
+        }
+    }
+    let mut text = text.join("\n");
+    if text.len() > TEXT_LIMIT {
+        text.truncate(text.floor_char_boundary(TEXT_LIMIT));
+        text.push_str("\n(the rest was left out)");
+    }
+    ensure!(result.is_error != Some(true), "the tool failed: {text}");
+    Ok((json!({ "text": text }), frame))
 }
 
 /// A server's picture as the JPEG frame the host takes, kept at its own size

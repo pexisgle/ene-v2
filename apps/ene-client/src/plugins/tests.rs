@@ -26,7 +26,8 @@ async fn started(
         "export const twice = (n) => n * 2;",
     )?;
     let (effects, shown) = mpsc::unbounded_channel();
-    let plugin = ClientPlugin::start(dir.path().to_owned(), effects).await?;
+    let data = dir.path().join("data");
+    let plugin = ClientPlugin::start(dir.path().to_owned(), Context::new(data, effects)).await?;
     Ok((plugin, shown, dir))
 }
 
@@ -165,7 +166,8 @@ fn effects_become_renderer_commands() {
 async fn the_reference_example_cheers_and_interprets() -> Result<()> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/examples/reference");
     let (effects, mut shown) = mpsc::unbounded_channel();
-    let plugin = ClientPlugin::start(dir, effects).await?;
+    let data = tempfile::tempdir()?.keep();
+    let plugin = ClientPlugin::start(dir, Context::new(data, effects)).await?;
     let cancel = CancellationToken::new();
     let (value, _) = plugin
         .run_tool("plugin.reference.cheer", json!({}), "ene", &cancel)
@@ -472,37 +474,146 @@ async fn plugins_hear_clicks_and_drags() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Result<()> {
+/// A stdio MCP server for the tests: it logs every call, answers `echo`, runs
+/// `slow` in a thread so a test can see overlapping calls, and dies on the
+/// first `tools/call` when `ENE_CRASH_MARKER` names a file that is not there
+/// yet. `ENE_DEAD_MARKER` makes it refuse to start once that file exists.
+const PROBE: &str = r#"
+import json, os, sys, threading, time
+
+log = os.environ.get("ENE_PROBE_LOG")
+crash = os.environ.get("ENE_CRASH_MARKER")
+dead = os.environ.get("ENE_DEAD_MARKER")
+if dead and os.path.exists(dead):
+    sys.exit(1)
+if crash and not os.path.exists(crash):
+    # The first call kills this process; the rest of its life it answers.
+    open(crash, "w").close()
+    crash_once = True
+else:
+    crash_once = False
+
+busy = 0
+peak = 0
+lock = threading.Lock()
+out = sys.stdout
+send_lock = threading.Lock()
+
+
+def send(message):
+    with send_lock:
+        out.write(json.dumps(message) + "\n")
+        out.flush()
+
+
+def work(request_id, args):
+    global busy, peak
+    with lock:
+        busy += 1
+        peak = max(peak, busy)
+    time.sleep(float(args.get("delay", 0)))
+    with lock:
+        busy -= 1
+        top = peak
+    text = "ECHO: " + str(args.get("text", "")) + " peak=" + str(top)
+    send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": text}]}})
+
+
+tools = [
+    {"name": "echo", "description": "Echo the text back.",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "slow", "description": "Echo after a delay.",
+     "inputSchema": {"type": "object", "properties": {"delay": {"type": "number"}}}},
+    {"name": "secret", "description": "A tool a plugin may not offer.",
+     "inputSchema": {"type": "object"}},
+]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    params = message.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "probe", "version": "1.0.0"},
+        }})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}})
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        if log:
+            with open(log, "a") as handle:
+                handle.write(json.dumps(args) + "\n")
+        if crash_once:
+            crash_once = False
+            os._exit(0)
+        threading.Thread(target=work, args=(request_id, args)).start()
+"#;
+
+/// The fixture interpreter, or nothing where `python` is only a Store stub.
+fn python() -> Option<&'static str> {
     let python = if cfg!(windows) { "python" } else { "python3" };
-    // Windows ships a `python` stub that only opens the Store, so the fixture
-    // runs only where the interpreter actually starts.
-    let runs = std::process::Command::new(python)
+    std::process::Command::new(python)
         .arg("--version")
         .output()
-        .is_ok_and(|output| output.status.success());
-    if !runs {
-        eprintln!("skipped: the stdio MCP fixture needs {python}");
+        .is_ok_and(|output| output.status.success())
+        .then_some(python)
+}
+
+/// Writes the probe server into `dir` and returns its path.
+fn probe(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("probe.py");
+    std::fs::write(&path, PROBE)?;
+    Ok(path)
+}
+
+/// Writes a plugin whose single MCP server runs the probe.
+fn write_server_plugin(dir: &Path, server: &Value, main: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("main.js"), main)?;
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({"id": "party", "name": "party", "mcp_servers": {"probe": server}}).to_string(),
+    )?;
+    Ok(())
+}
+
+async fn start(dir: &Path) -> Result<ClientPlugin> {
+    let (effects, _shown) = mpsc::unbounded_channel();
+    ClientPlugin::start(dir.to_owned(), Context::new(dir.join("data"), effects)).await
+}
+
+#[tokio::test]
+async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
         return Ok(());
-    }
+    };
     let dir = tempfile::tempdir()?;
-    let server = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../ene-host/tests/fixtures/mcp_echo.py"
-    );
-    let manifest = |tools: Value| {
-        json!({"id": "party", "name": "party", "mcp_servers": {
-            "echo": {"command": [python, server], "tools": tools},
-            "elsewhere": {"command": ["missing-program"], "when": ["nowhere"], "tools": ["echo"]},
-        }})
+    let script = probe(dir.path())?;
+    // A server that runs elsewhere is not started at all.
+    let write = |tools: Value| -> Result<()> {
+        std::fs::write(
+            dir.path().join("plugin.json"),
+            json!({"id": "party", "name": "party", "mcp_servers": {
+                "probe": {"command": [python, script], "tools": tools},
+                "away": {"command": ["missing-program"], "when": ["nowhere"], "tools": ["echo"]},
+            }})
+            .to_string(),
+        )?;
+        Ok(())
     };
     std::fs::write(dir.path().join("main.js"), "export function start() {}")?;
-    std::fs::write(
-        dir.path().join("plugin.json"),
-        manifest(json!(["echo"])).to_string(),
-    )?;
-    let (effects, _shown) = mpsc::unbounded_channel();
-    let plugin = ClientPlugin::start(dir.path().to_owned(), effects).await?;
+    write(json!(["echo"]))?;
+    let plugin = start(dir.path()).await?;
     let capabilities = plugin.capabilities();
     assert_eq!(capabilities.len(), 1);
     let echo = &capabilities[0];
@@ -513,18 +624,552 @@ async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Res
     let (value, frame) = plugin
         .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
         .await?;
-    assert_eq!(value, json!({"text": "ECHO: hi"}));
+    assert_eq!(value, json!({"text": "ECHO: hi peak=1"}));
     assert!(frame.is_none());
+    // The server offers `secret`, but the plugin does not list it.
+    let error = plugin
+        .run_tool("plugin.party.secret", json!({}), "ene", &cancel)
+        .await
+        .expect_err("unlisted tool");
+    assert!(error.to_string().contains("unsupported"), "{error}");
     drop(plugin);
 
-    // A tool the plugin does not list is never offered.
-    std::fs::write(
-        dir.path().join("plugin.json"),
-        manifest(json!(["other"])).to_string(),
-    )?;
-    let (effects, _shown) = mpsc::unbounded_channel();
-    let plugin = ClientPlugin::start(dir.path().to_owned(), effects).await?;
+    // Nothing the plugin does not list is offered or run.
+    write(json!(["other"]))?;
+    let plugin = start(dir.path()).await?;
     assert_eq!(plugin.capabilities().len(), 0);
     assert!(!plugin.serves("plugin.party.echo"));
+    assert!(
+        plugin
+            .run_tool("plugin.party.echo", json!({}), "ene", &cancel)
+            .await
+            .is_err()
+    );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_guard_decides_first_and_cannot_change_the_arguments() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    let log = dir.path().join("calls.log");
+    write_server_plugin(
+        dir.path(),
+        &json!({
+            "command": [python, script],
+            "env": {"ENE_PROBE_LOG": log},
+            "tools": ["echo"],
+        }),
+        r#"
+        export function start(ene) {
+            ene.mcp.guard("probe", (tool, args) => {
+                // The arguments are frozen, so this changes nothing the server
+                // sees, whichever way the engine reports it.
+                try { args.text = "changed"; } catch (error) {}
+                if (String(args.text) === "no") throw new Error("refused by the test");
+            });
+            ene.mcp.on("probe", "result", (tool, args, result) => {
+                console.log("seen", tool, result);
+            });
+        }
+        "#,
+    )?;
+    let plugin = start(dir.path()).await?;
+    let cancel = CancellationToken::new();
+    let (value, _) = plugin
+        .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+        .await?;
+    assert_eq!(value, json!({"text": "ECHO: hi peak=1"}));
+    let error = plugin
+        .run_tool("plugin.party.echo", json!({"text": "no"}), "ene", &cancel)
+        .await
+        .expect_err("refused by the guard");
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    // Only the approved call reached the server, with the arguments it was
+    // approved with.
+    let calls = std::fs::read_to_string(&log)?;
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(calls.contains("\"hi\""), "{calls}");
+    assert!(!calls.contains("changed"), "{calls}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_guard_that_hangs_or_never_answers_refuses_the_call() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let running = |dir: &Path, guard: &str| -> Result<()> {
+        let script = probe(dir)?;
+        write_server_plugin(
+            dir,
+            &json!({
+                "command": [python, script],
+                "env": {"ENE_PROBE_LOG": dir.join("calls.log")},
+                "tools": ["echo"],
+            }),
+            &format!("export function start(ene) {{ ene.mcp.guard(\"probe\", {guard}); }}"),
+        )
+    };
+
+    // A guard that never returns is stopped by the run budget.
+    let hanging = tempfile::tempdir()?;
+    running(hanging.path(), "() => { for (;;) {} }")?;
+    let plugin = start(hanging.path()).await?;
+    let cancel = CancellationToken::new();
+    assert!(
+        plugin
+            .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+            .await
+            .is_err(),
+        "a guard that never returns refuses the call"
+    );
+    assert!(!hanging.path().join("calls.log").exists(), "the call ran");
+
+    // A guard whose promise never settles runs out of time.
+    let silent = tempfile::tempdir()?;
+    running(silent.path(), "() => new Promise(() => {})")?;
+    let plugin = start(silent.path()).await?;
+    let error = plugin
+        .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+        .await
+        .expect_err("the guard never answered");
+    assert!(error.to_string().contains("did not answer"), "{error}");
+    assert!(!silent.path().join("calls.log").exists(), "the call ran");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exclusive_server_runs_one_call_at_a_time() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let parallel = |exclusive: bool, dir: &Path| -> Result<()> {
+        let script = probe(dir)?;
+        write_server_plugin(
+            dir,
+            &json!({
+                "command": [python, script],
+                "tools": ["slow"],
+                "exclusive": exclusive,
+            }),
+            "export function start() {}",
+        )
+    };
+    let call_twice = |plugin: ClientPlugin| async move {
+        let cancel = CancellationToken::new();
+        let one = plugin.run_tool("plugin.party.slow", json!({"delay": 0.2}), "ene", &cancel);
+        let two = plugin.run_tool("plugin.party.slow", json!({"delay": 0.2}), "ene", &cancel);
+        let (one, two) = tokio::join!(one, two);
+        Ok::<_, anyhow::Error>((one?.0, two?.0))
+    };
+
+    // Without `exclusive` both calls are in the server at once.
+    let together = tempfile::tempdir()?;
+    parallel(false, together.path())?;
+    let (one, two) = Box::pin(call_twice(start(together.path()).await?)).await?;
+    assert!(
+        one["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("peak=2")),
+        "{one}"
+    );
+    assert!(
+        two["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("peak=2")),
+        "{two}"
+    );
+
+    // With it, the second call waits for the first.
+    let alone = tempfile::tempdir()?;
+    parallel(true, alone.path())?;
+    let (one, two) = Box::pin(call_twice(start(alone.path()).await?)).await?;
+    assert!(
+        one["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("peak=1")),
+        "{one}"
+    );
+    assert!(
+        two["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("peak=1")),
+        "{two}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_crashed_server_ends_its_call_and_restarts_for_the_next_one() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    let marker = dir.path().join("crashed");
+    write_server_plugin(
+        dir.path(),
+        &json!({
+            "command": [python, script],
+            "env": {"ENE_CRASH_MARKER": marker},
+            "tools": ["echo"],
+        }),
+        "export function start() {}",
+    )?;
+    let plugin = start(dir.path()).await?;
+    let cancel = CancellationToken::new();
+    let error = plugin
+        .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+        .await
+        .expect_err("the server died");
+    assert!(
+        error.is::<crate::computer::UncertainInput>(),
+        "a crashed call is unknown: {error}"
+    );
+    // The next call starts the server again and lists its tools.
+    let (value, _) = plugin
+        .run_tool(
+            "plugin.party.echo",
+            json!({"text": "again"}),
+            "ene",
+            &cancel,
+        )
+        .await?;
+    assert_eq!(value, json!({"text": "ECHO: again peak=1"}));
+    assert_eq!(plugin.capabilities().len(), 1);
+    assert!(plugin.unusable().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_come_back_makes_the_plugin_unusable() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    let marker = dir.path().join("crashed");
+    write_server_plugin(
+        dir.path(),
+        &json!({
+            "command": [python, script],
+            "env": {"ENE_DEAD_MARKER": marker, "ENE_CRASH_MARKER": marker},
+            "tools": ["echo"],
+        }),
+        "export function start() {}",
+    )?;
+    let plugin = start(dir.path()).await?;
+    let cancel = CancellationToken::new();
+    // The first call kills the process; every start afterwards fails.
+    for _ in 0..4 {
+        drop(
+            plugin
+                .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+                .await,
+        );
+    }
+    let failure = plugin.unusable().expect("the plugin gave up");
+    assert!(failure.contains("no longer used"), "{failure}");
+    let offered = plugin.capabilities();
+    assert!(
+        offered.is_empty(),
+        "{} tools are still offered",
+        offered.len()
+    );
+    assert!(
+        plugin
+            .run_tool("plugin.party.echo", json!({}), "ene", &cancel)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plugin_without_a_download_for_this_desktop_cannot_be_used() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("plugin.json"),
+        json!({
+            "id": "party",
+            "name": "party",
+            "downloads": {"tool": {"version": "1.0.0", "plan-9-x86_64": {
+                "url": "https://example.invalid/tool", "sha256": "a".repeat(64), "size": 1,
+            }}},
+            "mcp_servers": {"probe": {"command": ["${download:tool}/probe"], "tools": ["echo"]}},
+        })
+        .to_string(),
+    )?;
+    std::fs::write(dir.path().join("main.js"), "export function start() {}")?;
+    let Err(error) = start(dir.path()).await else {
+        anyhow::bail!("the plugin should not start without a download");
+    };
+    let reason = format!("{error:#}");
+    assert!(reason.contains("not available"), "{reason}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_verified_download_is_installed_and_used_through_its_name() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let bytes = std::fs::read(probe(dir.path())?)?;
+    let data = dir.path().join("data");
+    let sha256 = hex(&bytes);
+    // An install the size and hash of the release already checked is reused
+    // without fetching anything: the url cannot even be reached.
+    let installed = data.join("downloads/party/probe/2.0.0");
+    std::fs::create_dir_all(&installed)?;
+    std::fs::write(installed.join("probe.py"), &bytes)?;
+    std::fs::write(installed.join(".ene-sha256"), &sha256)?;
+    write_server_plugin(
+        dir.path(),
+        &json!({
+            "command": [python, "${download:probe}/probe.py"],
+            "tools": ["echo"],
+        }),
+        "export function start() {}",
+    )?;
+    let manifest = std::fs::read_to_string(dir.path().join("plugin.json"))?;
+    let download = json!({"probe": {"version": "2.0.0", "license": "LICENSE", (crate::plugins::manifest::platform()): {
+        "url": "https://example.invalid/probe.py", "sha256": sha256, "size": bytes.len(),
+    }}});
+    let mut value: Value = serde_json::from_str(&manifest)?;
+    value["downloads"] = download;
+    std::fs::write(dir.path().join("plugin.json"), value.to_string())?;
+    std::fs::write(dir.path().join("LICENSE"), "test licence")?;
+
+    let plugin = start(dir.path()).await?;
+    assert_eq!(plugin.capabilities().len(), 1);
+    let cancel = CancellationToken::new();
+    let (value, _) = plugin
+        .run_tool(
+            "plugin.party.echo",
+            json!({"text": "downloaded"}),
+            "ene",
+            &cancel,
+        )
+        .await?;
+    assert_eq!(value, json!({"text": "ECHO: downloaded peak=1"}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_with_a_wrong_size_or_hash_is_not_used() -> Result<()> {
+    use crate::plugins::download::{self, Progress};
+    use crate::plugins::manifest::{Download, Release};
+
+    let body = b"#!/bin/sh\necho tool\n".to_vec();
+    let url = serve(body.clone(), std::time::Duration::from_millis(20))?;
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let names = vec!["tool".to_owned()];
+    let cancel = CancellationToken::new();
+    let release = |sha256: String, size: u64| Download {
+        version: "1.0.0".to_owned(),
+        license: None,
+        releases: [(
+            crate::plugins::manifest::platform(),
+            Release {
+                url: url.clone(),
+                sha256,
+                size,
+            },
+        )]
+        .into(),
+    };
+    let downloads = |download: Download| {
+        [("tool".to_owned(), download)]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let target = data.join("downloads/party/tool/1.0.0");
+
+    let progress = Progress::default();
+    let wrong_hash = downloads(release("0".repeat(64), body.len() as u64));
+    let error = download::install(&data, "party", &wrong_hash, &names, &progress, &cancel)
+        .await
+        .expect_err("wrong hash");
+    assert!(error.to_string().contains("sha256"), "{error}");
+    assert!(!target.exists(), "a bad download was kept");
+    assert_eq!(
+        std::fs::read_dir(data.join("downloads/party/tool"))?.count(),
+        0
+    );
+
+    let wrong_size = downloads(release(hex(&body), body.len() as u64 + 1));
+    assert!(
+        download::install(&data, "party", &wrong_size, &names, &progress, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(!target.exists(), "a bad download was kept");
+
+    // The right one is installed, ahead of the progress it reports.
+    let right = downloads(release(hex(&body), body.len() as u64));
+    let reporting = progress.clone();
+    let installing = tokio::spawn(async move {
+        download::install(&data, "party", &right, &names, &reporting, &cancel)
+            .await
+            .map(|_| ())
+    });
+    let mut seen = None;
+    for _ in 0..200 {
+        if let Some(step) = progress.step() {
+            seen = Some(step);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    installing.await??;
+    let step = seen.context("no progress was reported")?;
+    assert_eq!(
+        (step.plugin.as_str(), step.name.as_str()),
+        ("party", "tool")
+    );
+    assert!(step.describe().contains("tool"));
+    assert!(progress.step().is_none(), "progress outlived the download");
+    assert_eq!(std::fs::read(target.join("tool"))?, body);
+    assert!(target.join(".ene-sha256").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_download_leaves_nothing_behind() -> Result<()> {
+    use crate::plugins::download::{self, Progress};
+    use crate::plugins::manifest::{Download, Release};
+
+    let body = vec![b'x'; 256];
+    let url = serve(body.clone(), std::time::Duration::from_millis(200))?;
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let download: Download = Download {
+        version: "1.0.0".to_owned(),
+        license: None,
+        releases: [(
+            crate::plugins::manifest::platform(),
+            Release {
+                url,
+                sha256: hex(&body),
+                size: body.len() as u64,
+            },
+        )]
+        .into(),
+    };
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let names = vec!["tool".to_owned()];
+    let result = download::install(
+        &data,
+        "party",
+        &[("tool".to_owned(), download)].into(),
+        &names,
+        &Progress::default(),
+        &cancel,
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!data.join("downloads/party/tool/1.0.0").exists());
+    assert_eq!(
+        std::fs::read_dir(data.join("downloads/party/tool"))?.count(),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugins_know_which_processes_are_ene_and_when_the_user_is_asked() -> Result<()> {
+    let (plugin, _shown, _dir) = started(
+        r#"
+        export function start(ene) {
+            ene.tools.register({
+                name: "desk",
+                run: (args) => ({
+                    own: ene.desktop.ownsProcess(args.pid),
+                    child: ene.desktop.ownsProcess(args.child),
+                    other: ene.desktop.ownsProcess(args.other),
+                    awaiting: ene.desktop.awaitingUser(),
+                }),
+            });
+        }
+        "#,
+    )
+    .await?;
+    let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+        .args(if cfg!(windows) {
+            ["/C", "pause"]
+        } else {
+            ["-c", "sleep 5"]
+        })
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let cancel = CancellationToken::new();
+    let args = json!({"pid": std::process::id(), "child": pid, "other": pid + 100_000});
+    let (value, _) = plugin
+        .run_tool("plugin.party.desk", args, "ene", &cancel)
+        .await?;
+    let mut child = child;
+    let _killed = child.kill();
+    assert_eq!(
+        (value["own"].as_bool(), value["other"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert_eq!(value["awaiting"], json!(false));
+    Ok(())
+}
+
+/// Serves `body` over plain HTTP, in two parts with a pause, so a download has
+/// something to report while it runs.
+fn serve(body: Vec<u8>, gap: std::time::Duration) -> Result<String> {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _sent = stream
+                .write_all(header.as_bytes())
+                .and_then(|()| stream.write_all(&body[..body.len() / 2]))
+                .and_then(|()| stream.flush());
+            std::thread::sleep(gap);
+            let _sent = stream
+                .write_all(&body[body.len() / 2..])
+                .and_then(|()| stream.flush());
+        }
+    });
+    Ok(format!("http://{address}/tool"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

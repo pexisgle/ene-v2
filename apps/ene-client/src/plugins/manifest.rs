@@ -18,9 +18,17 @@ pub(crate) struct Manifest {
     /// Native extension per OS (`windows`, `linux`, `macos`).
     #[serde(default)]
     pub native: BTreeMap<String, String>,
+    /// Whether a bundled plugin runs before the user asks for it, which also
+    /// means before anything it needs is downloaded.
+    #[serde(default = "default_true")]
+    pub enabled_by_default: bool,
     /// Motion name to a `.vrma` file in the plugin folder.
     #[serde(default)]
     pub motions: BTreeMap<String, String>,
+    /// Programs fetched into the desktop's data folder when this plugin is
+    /// enabled, one pinned release per platform.
+    #[serde(default)]
+    pub downloads: BTreeMap<String, Download>,
     /// MCP servers whose listed tools become this plugin's capabilities.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServer>,
@@ -29,7 +37,8 @@ pub(crate) struct Manifest {
 /// An MCP server a plugin starts over standard input and output.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct McpServer {
-    /// The program and its arguments; `./` names a file in the plugin folder.
+    /// The program and its arguments; `./` names a file in the plugin folder
+    /// and `${download:<name>}` the folder a download was installed into.
     pub command: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -39,10 +48,93 @@ pub(crate) struct McpServer {
     pub when: Vec<String>,
     /// The tools offered to companions. Any other tool is never called.
     pub tools: Vec<String>,
+    /// Runs the server's calls one at a time, in the order they arrive.
+    #[serde(default)]
+    pub exclusive: bool,
+}
+
+/// A program a plugin fetches, pinned by version and by platform.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "RawDownload")]
+pub(crate) struct Download {
+    /// The installed folder is keyed by this, so a new version replaces the old.
+    pub version: String,
+    /// The licence to show the user before enabling, inside the plugin folder.
+    pub license: Option<String>,
+    /// One release per platform key such as `windows-x86_64`.
+    pub releases: BTreeMap<String, Release>,
+}
+
+/// One platform's download of a pinned program.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Release {
+    pub url: String,
+    /// Lowercase hex SHA-256 of the file as served.
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// `downloads` mixes fixed keys with platform keys, so the platform entries
+/// are split off before they are checked.
+#[derive(Deserialize)]
+struct RawDownload {
+    version: String,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(flatten)]
+    releases: BTreeMap<String, Release>,
+}
+
+impl TryFrom<RawDownload> for Download {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawDownload) -> Result<Self> {
+        ensure!(
+            !raw.version.is_empty()
+                && raw.version.len() <= 64
+                && raw
+                    .version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'),
+            "a download version must be letters, digits, '.', '-' and '_'"
+        );
+        for (platform, release) in &raw.releases {
+            ensure!(platform_key(platform), "invalid platform {platform}");
+            ensure!(
+                release.url.starts_with("https://") || release.url.starts_with("http://"),
+                "download {platform} needs an http(s) url"
+            );
+            ensure!(
+                release.sha256.len() == 64
+                    && release.sha256.bytes().all(|b| b.is_ascii_digit()
+                        || (b.is_ascii_alphabetic() && b.is_ascii_lowercase())),
+                "download {platform} needs a lowercase hex sha256"
+            );
+            ensure!(release.size > 0, "download {platform} needs a size");
+        }
+        Ok(Self {
+            version: raw.version,
+            license: raw.license,
+            releases: raw.releases,
+        })
+    }
+}
+
+/// A platform key is `os-arch`, both ASCII without separators of their own.
+fn platform_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn default_main() -> String {
     "main.js".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Manifest {
@@ -62,6 +154,11 @@ impl Manifest {
         for file in manifest.motions.values().chain(manifest.native.values()) {
             inside(dir, file)?;
         }
+        for download in manifest.downloads.values() {
+            if let Some(file) = &download.license {
+                inside(dir, file)?;
+            }
+        }
         for server in manifest.mcp_servers.values() {
             let program = server
                 .command
@@ -79,6 +176,60 @@ impl Manifest {
         let file = self.native.get(std::env::consts::OS)?;
         inside(dir, file).ok()
     }
+
+    /// The servers that run on this desktop.
+    pub(crate) fn servers(&self) -> impl Iterator<Item = (&String, &McpServer)> {
+        let here = environments();
+        self.mcp_servers
+            .iter()
+            .filter(move |(_, server)| server.applies(&here))
+    }
+
+    /// The `downloads` names the servers of this desktop refer to.
+    pub(crate) fn downloads_used(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (_, server) in self.servers() {
+            let texts = server
+                .command
+                .iter()
+                .chain(server.env.values())
+                .map(String::as_str);
+            for text in texts {
+                for name in super::download::references(text) {
+                    if !names.iter().any(|known| known == name) {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        names
+    }
+}
+
+impl McpServer {
+    /// Whether this server runs where `here` names this desktop.
+    fn applies(&self, here: &[&str]) -> bool {
+        self.when.is_empty() || self.when.iter().any(|when| here.contains(&&**when))
+    }
+}
+
+/// The names this desktop matches in `when`: the OS, and on Linux the display
+/// server.
+pub(crate) fn environments() -> Vec<&'static str> {
+    let mut names = vec![std::env::consts::OS];
+    if cfg!(target_os = "linux") {
+        names.push(if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            "linux-wayland"
+        } else {
+            "linux-x11"
+        });
+    }
+    names
+}
+
+/// The `downloads` key for this desktop, such as `windows-x86_64`.
+pub(crate) fn platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// A plugin-relative path, refused if it would leave the plugin folder.
@@ -150,6 +301,40 @@ mod tests {
             r#"{"id":"Party","name":"Party"}"#,
         )?;
         assert!(Manifest::read(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_are_pinned_checked_and_limited_to_this_desktop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hash = "a".repeat(64);
+        let write = |version: &str, url: &str, sha: &str, size: u64| -> Result<Manifest> {
+            std::fs::write(
+                dir.path().join("plugin.json"),
+                format!(
+                    r#"{{"id":"party","name":"Party",
+                        "downloads":{{"tool":{{"version":"{version}","license":"LICENSE",
+                            "{platform}":{{"url":"{url}","sha256":"{sha}","size":{size}}}}}}},
+                        "mcp_servers":{{
+                            "here":{{"command":["${{download:tool}}/tool","mcp"],"tools":["go"]}},
+                            "elsewhere":{{"command":["${{download:other}}"],"when":["nowhere"],"tools":["go"]}}
+                        }}}}"#,
+                    platform = platform(),
+                ),
+            )?;
+            Manifest::read(dir.path())
+        };
+        let manifest = write("1.2.3", "https://example.com/tool", &hash, 9)?;
+        // Only the servers of this desktop ask for a download.
+        assert_eq!(manifest.downloads_used(), ["tool".to_owned()]);
+        assert_eq!(manifest.downloads["tool"].version, "1.2.3");
+        assert_eq!(manifest.downloads["tool"].releases[&platform()].size, 9);
+        // A version that could leave the data folder, and a release that
+        // cannot be checked, are refused.
+        assert!(write("../x", "https://example.com/tool", &hash, 9).is_err());
+        assert!(write("1.2.3", "file:///tool", &hash, 9).is_err());
+        assert!(write("1.2.3", "https://example.com/tool", "abc", 9).is_err());
+        assert!(write("1.2.3", "https://example.com/tool", &hash, 0).is_err());
         Ok(())
     }
 }
