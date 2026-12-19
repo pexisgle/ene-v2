@@ -89,8 +89,21 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     pub fn new(data: &Path, preferences: Preferences, effects: Effects) -> Result<Self> {
+        let packaged = std::env::current_exe()?.with_file_name("plugins");
+        // A debug build finds this repository's bundled plugins, so it runs
+        // with them from any folder, as it does with the assets.
+        let bundled = if cfg!(debug_assertions) && !packaged.is_dir() {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            manifest
+                .ancestors()
+                .nth(2)
+                .unwrap_or(manifest)
+                .join("plugins")
+        } else {
+            packaged
+        };
         Ok(Self::with_roots(
-            std::env::current_exe()?.with_file_name("plugins"),
+            bundled,
             std::path::absolute(data)?,
             preferences,
             effects,
