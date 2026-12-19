@@ -388,16 +388,13 @@ impl Models {
                 Adapter::Native(Box::new(Native { provider, config }))
             }
         };
-        let mut metadata = self.catalog.metadata(&connection, &selection.model);
+        let params = ene_rpc::ModelParams::of(&selection);
+        let known = self.catalog.index();
+        let mut metadata =
+            self.catalog
+                .metadata(&connection, &selection.model, params.image_input, &known);
         metadata.embedding_dimensions =
             presets::embedding_width(&connection.adapter, &connection.endpoint, &selection.model);
-        let params = ene_rpc::ModelParams::of(&selection);
-        if let Some(accepts_images) = params
-            .image_input
-            .filter(|value| !*value || self.catalog.spec(&connection, &selection.model).is_none())
-        {
-            metadata.image_input = accepts_images;
-        }
         // Only a language model reads a context, so no other role is worth a
         // request to its server.
         let language = selection
@@ -411,7 +408,7 @@ impl Models {
                 &selection.model,
                 &params,
                 language.then(|| context::Sizing::new(&connection, &base, &http, &self.windows)),
-                &self.catalog.windows(),
+                &known,
             )
             .await;
         metadata.context_window = window.tokens;
@@ -468,12 +465,13 @@ impl Models {
             running.key.as_deref(),
             self.http.clone(),
         )?);
-        metadata.image_input = spec.serves(crate::local::catalog::Use::Vision);
-        metadata.embedding_dimensions = spec.dimensions;
+        // A model the host runs itself reads pictures when its engine holds
+        // them: the person may turn that off, but no setting gives an engine
+        // what it does not have.
         let params = ene_rpc::ModelParams::of(&selection);
-        if params.image_input == Some(false) {
-            metadata.image_input = false;
-        }
+        metadata.image_input =
+            spec.serves(crate::local::catalog::Use::Vision) && params.image_input != Some(false);
+        metadata.embedding_dimensions = spec.dimensions;
         // The host starts the engine with the context its catalog gives the
         // model; a number the person typed overrules what the prompt may use.
         let window = context::defined(params.context_window, spec.context);
@@ -544,16 +542,13 @@ impl Models {
             )
         });
         let params = ene_rpc::ModelParams::default();
-        let windows = self.catalog.windows();
+        let known = self.catalog.index();
         let mut listed = Vec::with_capacity(ids.len());
         for id in ids {
-            let metadata = self.catalog.metadata(&connection, &id);
+            let metadata = self.catalog.metadata(&connection, &id, None, &known);
             let width = presets::embedding_width(&connection.adapter, &connection.endpoint, &id);
             let window = match language {
-                true => Some(
-                    self.window(&connection, &id, &params, sizing, &windows)
-                        .await,
-                ),
+                true => Some(self.window(&connection, &id, &params, sizing, &known).await),
                 false => None,
             };
             listed.push(ene_rpc::ModelInfo {
@@ -588,20 +583,20 @@ impl Models {
         model: &str,
         params: &ene_rpc::ModelParams,
         sizing: Option<context::Sizing<'_>>,
-        windows: &catalog::ModelWindows,
+        known: &catalog::ModelIndex,
     ) -> context::Resolved {
         // A listing resolves no window for the connection itself, whose
         // selection names no model.
         if model.is_empty() {
             return context::resolve(params.context_window, None, None);
         }
-        let known = self.catalog.context_window(connection, model);
+        let row = self.catalog.context_window(connection, model);
         // A vendor the catalog maps is answered by its own row; a model only
         // some other provider lists, which is what a gateway serves, is looked
         // for by id.
-        let catalog = match known {
+        let catalog = match row {
             Some(window) => Some(window),
-            None if catalog::vendor(connection).is_none() => windows.window(model),
+            None if catalog::vendor(connection).is_none() => known.window(model),
             None => None,
         };
         let endpoint = match sizing {

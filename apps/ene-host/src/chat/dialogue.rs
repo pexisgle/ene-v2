@@ -83,21 +83,10 @@ pub(super) async fn start_dialogue(
             return Ok(());
         }
     };
-    let history_budget = actor
-        .models
-        .catalog
-        .context(&connection, &selection.model)
-        .unwrap_or(16_000);
+    let history_budget = history_budget(actor, &selection, &connection);
     let notices = actor.conversations.take_notices(&companion.id);
-    let mut context = conversation(
-        actor,
-        &companion,
-        &turn,
-        input,
-        history_budget as usize,
-        notices,
-    )
-    .await?;
+    let mut context =
+        conversation(actor, &companion, &turn, input, history_budget, notices).await?;
     if trigger == Trigger::Group {
         // A spoken turn one companion hears alone is told how to answer a
         // backchannel; a group is told how to stay quiet for the others.
@@ -165,6 +154,23 @@ pub(super) async fn start_dialogue(
     Ok(())
 }
 
+/// How much history a turn loads while it is still on the actor, from what the
+/// host already knows: the number the person set on the assignment, the
+/// catalog's row for the vendor, what the model id is known to hold elsewhere,
+/// then the default. Nothing is asked of the connection's server here; the
+/// prompt is fitted to the window resolved with it once the turn asks.
+fn history_budget(
+    actor: &Actor,
+    selection: &w::ModelSelection,
+    connection: &w::Connection,
+) -> usize {
+    actor.models.catalog.history_window(
+        connection,
+        &selection.model,
+        w::ModelParams::of(selection).context_window,
+    ) as usize
+}
+
 /// Whether `start` is a spoken turn that one companion answers alone, which is
 /// the only turn that opens with a quick reply: a typed message shows its
 /// answer as it streams anyway, and a group decides who answers first, so both
@@ -191,22 +197,11 @@ pub(super) async fn draft_plan(
     let (selection, connection) = actor
         .selection(companion, model_selection::Role::Dialogue)
         .await?;
-    let history_budget = actor
-        .models
-        .catalog
-        .context(&connection, &selection.model)
-        .unwrap_or(16_000);
+    let history_budget = history_budget(actor, &selection, &connection);
     // The draft leaves the queued notices to the committed turn: dropping a
     // draft must not take a notice with it.
-    let mut context = conversation(
-        actor,
-        companion,
-        &id(),
-        text,
-        history_budget as usize,
-        Vec::new(),
-    )
-    .await?;
+    let mut context =
+        conversation(actor, companion, &id(), text, history_budget, Vec::new()).await?;
     // A draft is only ever made for the one companion that hears the spoken
     // turn, so it answers with the same single-companion instruction the
     // committed turn will.
