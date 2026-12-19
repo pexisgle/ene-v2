@@ -140,6 +140,12 @@ impl Catalog {
         self.awaiting.clone()
     }
 
+    /// The download in flight, so a caller waiting for [`Catalog::change`] can
+    /// show how far it got and stop it.
+    pub(crate) fn progress(&self) -> download::Progress {
+        self.progress.clone()
+    }
+
     /// Adds the folders a launch flag names, returning those without a
     /// readable `plugin.json`.
     pub fn restore(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {

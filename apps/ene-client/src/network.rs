@@ -211,6 +211,9 @@ pub(crate) enum Update {
     Settings(w::Settings),
     Providers(w::ProviderList),
     ClientPlugins(crate::plugins::Preferences, Vec<crate::plugins::Row>),
+    /// The download a desktop plugin's settings row shows moved on. The row
+    /// keeps the handle it reads, so this only asks the window to look again.
+    ClientPluginDownload,
     Workspace(PathBuf),
     AvatarScale(Option<String>, f32),
     Voice(crate::sound::VoiceDiagnostics),

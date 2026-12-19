@@ -1157,6 +1157,66 @@ async fn a_cancelled_download_leaves_nothing_behind() -> Result<()> {
     Ok(())
 }
 
+/// The settings row stops a download through the handle it shows, which is all
+/// a click has to go on: it leaves nothing installed and stops reporting.
+#[tokio::test]
+async fn stopping_a_download_from_its_row_leaves_nothing_behind() -> Result<()> {
+    use crate::plugins::download::{self, Progress};
+    use crate::plugins::manifest::{Download, Release};
+
+    let body = vec![b'x'; 4_096];
+    // A slow server, so the download is still running when the row is asked to
+    // stop it.
+    let url = serve(body.clone(), std::time::Duration::from_millis(400))?;
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let download: Download = Download {
+        version: "1.0.0".to_owned(),
+        license: None,
+        releases: [(
+            crate::plugins::manifest::platform(),
+            Release {
+                url,
+                sha256: hex(&body),
+                size: body.len() as u64,
+            },
+        )]
+        .into(),
+    };
+    let cancel = CancellationToken::new();
+    let progress = Progress::default();
+    assert!(!progress.cancel(), "nothing was downloading");
+    let row = progress.clone();
+    let names = vec!["tool".to_owned()];
+    let installing = tokio::spawn(async move {
+        download::install(
+            &data,
+            "party",
+            &[("tool".to_owned(), download)].into(),
+            &names,
+            &row,
+            &cancel,
+        )
+        .await
+        .map(|_| ())
+    });
+    let mut saw = false;
+    for _ in 0..400 {
+        if progress.step().is_some() {
+            saw = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(saw, "the row never heard of the download");
+    assert!(progress.cancel(), "the row could not stop it");
+    let error = installing.await?.expect_err("a stopped download");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert!(progress.step().is_none(), "progress outlived the download");
+    assert!(!dir.path().join("data/downloads/party/tool/1.0.0").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn plugins_know_which_processes_are_ene_and_when_the_user_is_asked() -> Result<()> {
     let (plugin, _shown, _dir) = started(

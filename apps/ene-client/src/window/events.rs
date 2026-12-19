@@ -24,6 +24,7 @@ pub(super) fn apply_update(
             this.local.plugin_rows = rows;
             this.persist();
         }
+        Update::ClientPluginDownload => {} // the row reads the progress itself
         Update::Workspace(path) => {
             this.local.workspace = Some(path);
             this.persist();

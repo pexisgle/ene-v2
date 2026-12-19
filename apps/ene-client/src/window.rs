@@ -453,6 +453,11 @@ impl Window {
         self.notice.clear();
     }
 
+    /// Shows `text` above the composer until something else replaces it.
+    pub(crate) fn say(&mut self, text: impl Into<String>) {
+        self.notice = text.into();
+    }
+
     /// Forgets the argument panels of approvals the host has already resolved.
     fn prune_expanded_approvals(&mut self) {
         if self.expanded_approvals.is_empty() {

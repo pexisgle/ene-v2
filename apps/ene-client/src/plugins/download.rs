@@ -25,9 +25,17 @@ const MARKER: &str = ".ene-sha256";
 /// The file a fetch streams into before it is unpacked or moved.
 const PART: &str = ".ene-download";
 
-/// The download running now, so the settings window can show how far it got.
+/// The download running now, so the settings window can show how far it got and
+/// stop it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Progress(Arc<Mutex<Option<Step>>>);
+pub(crate) struct Progress(Arc<Mutex<Option<Running>>>);
+
+/// A download in flight: how far it got, and what stops it.
+#[derive(Clone, Debug)]
+struct Running {
+    step: Step,
+    cancel: CancellationToken,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Step {
@@ -52,7 +60,10 @@ impl Step {
 impl Progress {
     /// The download in flight, if any.
     pub(crate) fn step(&self) -> Option<Step> {
-        self.0.lock().ok().and_then(|step| step.clone())
+        self.0
+            .lock()
+            .ok()
+            .and_then(|running| running.as_ref().map(|running| running.step.clone()))
     }
 
     /// The line the settings window shows for `plugin`, while it fetches.
@@ -61,27 +72,55 @@ impl Progress {
         (step.plugin == plugin).then(|| step.describe())
     }
 
-    fn set(&self, step: Option<Step>) {
+    /// Stops the download in flight, which leaves nothing installed. Returns
+    /// whether there was one to stop.
+    pub(crate) fn cancel(&self) -> bool {
+        let Ok(running) = self.0.lock() else {
+            return false;
+        };
+        let Some(running) = running.as_ref() else {
+            return false;
+        };
+        running.cancel.cancel();
+        true
+    }
+
+    fn set(&self, running: Option<Running>) {
         if let Ok(mut current) = self.0.lock() {
-            *current = step;
+            *current = running;
         }
     }
 
-    fn begin(&self, plugin: &str, name: &str, total: u64) {
-        self.set(Some(Step {
-            plugin: plugin.to_owned(),
-            name: name.to_owned(),
-            done: 0,
-            total,
+    fn begin(&self, plugin: &str, name: &str, total: u64, cancel: &CancellationToken) {
+        self.set(Some(Running {
+            step: Step {
+                plugin: plugin.to_owned(),
+                name: name.to_owned(),
+                done: 0,
+                total,
+            },
+            cancel: cancel.clone(),
         }));
     }
 
     fn advance(&self, done: u64) {
         if let Ok(mut current) = self.0.lock()
-            && let Some(step) = current.as_mut()
+            && let Some(running) = current.as_mut()
         {
-            step.done = done;
+            running.step.done = done;
         }
+    }
+}
+
+#[cfg(test)]
+impl Progress {
+    /// A handle that reports a download in flight part-way through, for the
+    /// settings rows that show one.
+    pub(crate) fn reporting(plugin: &str, name: &str, done: u64, total: u64) -> Self {
+        let progress = Self::default();
+        progress.begin(plugin, name, total, &CancellationToken::new());
+        progress.advance(done);
+        progress
     }
 }
 
@@ -128,7 +167,7 @@ async fn one(
     }
     tokio::fs::create_dir_all(&root).await?;
     let staging = tempfile::tempdir_in(&root).context("cannot stage the download")?;
-    progress.begin(plugin, name, release.size);
+    progress.begin(plugin, name, release.size, cancel);
     let fetched = fetch(
         &release.url,
         name,
