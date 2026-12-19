@@ -60,8 +60,6 @@ struct Args {
     #[arg(long, hide = true)]
     native_extension: Option<PathBuf>,
     #[arg(long)]
-    allow_input: bool,
-    #[arg(long)]
     connect_only: bool,
 }
 
@@ -70,7 +68,6 @@ struct Args {
 struct Local {
     id: String,
     eyes: bool,
-    input: bool,
     speaker: bool,
     stop_host_on_exit: bool,
     desktop_plugins: plugins::Preferences,
@@ -87,7 +84,6 @@ impl Default for Local {
         Self {
             id: id(),
             eyes: false,
-            input: false,
             speaker: true,
             stop_host_on_exit: true,
             desktop_plugins: plugins::Preferences::default(),
@@ -391,10 +387,7 @@ fn main() -> Result<()> {
     }
     local.plugin_rows = selected.rows;
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
-    let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(
-        local.eyes,
-        local.input || args.allow_input,
-    ));
+    let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(local.eyes));
     let device = device_identity(&args, &local, workspace.as_ref());
     let (voice_events, voice_audio) = mpsc::unbounded_channel();
     // The pinned Silero and Smart Turn models download themselves: the

@@ -246,11 +246,11 @@ impl Sources {
     /// Whether the desktop is showing this session rather than a lock surface.
     ///
     /// A Wayland lock surface can leave the last toplevel marked as active, so
-    /// a portal session is asked about the lock before the observer is trusted,
-    /// and an unknown lock state counts as locked.
+    /// a Wayland session is asked about the lock before the observer is
+    /// trusted, and an unknown lock state counts as locked.
     fn unlocked(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if crate::computer::portal_session() {
+        if crate::computer::wayland_session() {
             return shows_session(*self.screen_lock.borrow());
         }
         true
@@ -729,7 +729,7 @@ mod tests {
             companion_id: "ene".into(),
             ..Default::default()
         }]);
-        let (_ui, access) = watch::channel(DeviceAccess::new(false, false));
+        let (_ui, access) = watch::channel(DeviceAccess::new(false));
         let (_host, enabled) = watch::channel(false);
         let (_events, touches) = tokio::sync::broadcast::channel(1);
         let (_plugins, plugins) = watch::channel(Arc::from([]));

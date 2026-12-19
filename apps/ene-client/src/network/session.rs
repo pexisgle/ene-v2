@@ -122,12 +122,10 @@ impl Network {
             Some(Host::Operation(operation)) => operations.offered(*operation),
             Some(Host::Start(id)) => {
                 let immediate = |capability: &str| {
-                    capability == "desktop.input"
-                        || self
-                            .device
-                            .capabilities
-                            .iter()
-                            .any(|declared| declared.name == capability && declared.immediate)
+                    self.device
+                        .capabilities
+                        .iter()
+                        .any(|declared| declared.name == capability && declared.immediate)
                 };
                 if let Some((operation, cancel)) = operations.start(&id.id, immediate) {
                     self.operate(operation, cancel, live);
@@ -153,7 +151,6 @@ impl Network {
         if !declares_eyes(&self.device) {
             live.eye_enabled.send_replace(false);
         }
-        live.state.operations.forget_frames();
         live.publish_device(&self.device);
     }
 
@@ -217,49 +214,14 @@ impl Network {
         live: &Session<'_>,
     ) {
         let operations = live.state.operations.clone();
-        let is_input = operation.capability == "desktop.input";
-        let slots = if is_input && crate::computer::portal_session() {
-            &operations.portal
-        } else {
-            &operations.slots
-        };
-        let slot = slots.clone().try_acquire_owned();
-        let frame = is_input.then(|| operations.frame(&operation.companion_id));
-        let input = if self.access.has_changed().unwrap_or(true) {
-            None
-        } else {
-            self.access.borrow().input.clone()
-        };
-        let active = live.state.activation.subscribe();
-        let device = live.device.clone();
+        let slot = operations.slots.clone().try_acquire_owned();
         let executor = operations::Executor::from(self);
         tokio::spawn(async move {
             let run = async {
                 if slot.is_err() {
                     return device_result(operation, Err(anyhow::anyhow!("device is busy")));
                 }
-                let Some(frame) = frame else {
-                    return executor.execute(operation).await;
-                };
-                let result = async {
-                    let input = input.context("desktop input disabled")?;
-                    let permitted = input_permit(
-                        cancel.clone(),
-                        input.clone(),
-                        active,
-                        device,
-                        operation.companion_id.clone(),
-                    );
-                    let mut frame = frame.lock().await;
-                    let args = serde_json::from_str(&operation.arguments_json)?;
-                    tokio::select! {
-                        biased;
-                        () = input.cancelled() => anyhow::bail!("desktop input disabled"),
-                        result = crate::computer::execute(&mut frame, operation.run_id.clone(), args, permitted) => result,
-                    }
-                }
-                .await;
-                device_result(operation, result)
+                executor.execute(operation).await
             };
             tokio::select! {
                 () = cancel.cancelled() => {}
@@ -327,23 +289,6 @@ fn scopeguard(drop: impl FnOnce()) -> impl Drop {
         }
     }
     Guard(Some(drop))
-}
-
-fn input_permit(
-    cancel: CancellationToken,
-    opt_in: CancellationToken,
-    active: watch::Receiver<Vec<w::Activation>>,
-    device: String,
-    companion: String,
-) -> impl Fn() -> bool + Send + 'static {
-    move || {
-        !cancel.is_cancelled()
-            && !opt_in.is_cancelled()
-            && active
-                .borrow()
-                .iter()
-                .any(|entry| entry.companion_id == companion && entry.device_id == device)
-    }
 }
 
 impl Session<'_> {
@@ -457,52 +402,12 @@ mod access_tests {
 
     #[test]
     fn offline_opt_out_is_used_by_the_next_registration() {
-        let (ui, mut settings) = watch::channel(DeviceAccess::new(true, true));
-        let old = settings.borrow().input.clone().unwrap();
+        let (ui, mut settings) = watch::channel(DeviceAccess::new(true));
         let mut device = w::DeviceHello::default();
         settings.borrow_and_update().declare(&mut device, true);
         assert!(declares_eyes(&device));
-        ui.send_modify(|access| access.set(false, false));
+        ui.send_modify(|access| access.set(false));
         settings.borrow_and_update().declare(&mut device, true);
         assert!(!declares_eyes(&device));
-        assert!(
-            !device
-                .capabilities
-                .iter()
-                .any(|cap| cap.name == "desktop.input")
-        );
-        ui.send_modify(|access| access.set(false, true));
-        assert!(old.is_cancelled());
-        assert!(!settings.borrow().input.as_ref().unwrap().is_cancelled());
-    }
-
-    #[test]
-    fn a_worker_waiting_for_focus_cannot_submit_after_activation_moves() {
-        let active = w::Activation {
-            device_id: "local".into(),
-            companion_id: "ene".into(),
-            ..Default::default()
-        };
-        let (activations, receiver) = watch::channel(vec![active]);
-        let permit = input_permit(
-            CancellationToken::new(),
-            CancellationToken::new(),
-            receiver,
-            "local".into(),
-            "ene".into(),
-        );
-        assert!(permit());
-        let (release, wait) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            wait.recv().unwrap();
-            usize::from(permit())
-        });
-        activations.send_replace(vec![w::Activation {
-            device_id: "other".into(),
-            companion_id: "ene".into(),
-            ..Default::default()
-        }]);
-        release.send(()).unwrap();
-        assert_eq!(worker.join().unwrap(), 0);
     }
 }

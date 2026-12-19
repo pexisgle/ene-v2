@@ -88,7 +88,7 @@ fn hardware_card(
             move |window, _, cx| window.apply_settings(Action::Activate(target.clone()), cx),
         )
     };
-    let mut card = widgets::card(theme)
+    widgets::card(theme)
         .child(widgets::row_frame(
             false,
             "対話の担当端末",
@@ -108,22 +108,18 @@ fn hardware_card(
                 } else {
                     "オンの間、ウィンドウと活動情報を、設定されたモデルの提供元に送ります。"
                 }),
-        );
-    if crate::computer::available() {
-        card = card
-            .child(input_row(local, theme, cx))
-            .child(
-                div()
-                    .px(px(16.))
-                    .pb(px(12.))
-                    .text_xs()
-                    .text_color(theme.ink_muted)
-                    .child(
-                        "オンの間、手はこの端末のアプリを操作できます。作業で取得した画面は作業モデルの提供元へ送ります。",
-                    ),
-            );
-    }
-    card.child(speaker_row(local, theme, cx))
+        )
+        .child(
+            div()
+                .px(px(16.))
+                .pb(px(12.))
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(
+                    "画面の取得と操作は「プラグイン」の「画面操作」をオンにすると使えます。画面は作業モデルの提供元へ送ります。",
+                ),
+        )
+        .child(speaker_row(local, theme, cx))
         .child(pod_row(studio.pod_visible, theme, cx))
         .when(studio.managed, |card| {
             card.child(host_exit_row(local.stop_host_on_exit, theme, cx))
@@ -157,29 +153,7 @@ fn eyes_row(
             off_dot: false,
         },
         widgets::deferred(cx, move |window, _, cx| {
-            window.set_device_access(Some(!eyes), None, cx);
-        }),
-        theme,
-    )
-}
-
-fn input_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let input = local.input;
-    switch_row(
-        "dev-computer-use",
-        if crate::computer::portal_session() {
-            "共有ポータルでの画面取得"
-        } else {
-            "画面取得と操作"
-        },
-        Switch {
-            on: input,
-            enabled: true,
-            status: if input { "許可中" } else { "停止中" },
-            off_dot: false,
-        },
-        widgets::deferred(cx, move |window, _, cx| {
-            window.set_device_access(None, Some(!input), cx);
+            window.set_device_access(Some(!eyes), cx);
         }),
         theme,
     )
@@ -468,7 +442,6 @@ fn capability_label(name: &str) -> String {
         "work.find" => "ファイルを名前で探す",
         "work.ls" => "フォルダーの中身を一覧する",
         "work.bash" | "work.powershell" => "作業フォルダーでコマンドを実行する",
-        "desktop.input" => "画面を取得・操作する",
         "body.look_at" => "アバターの視線を動かす",
         "body.expression" => "アバターの表情を変える",
         "body.perch" => "アバターの位置と姿勢を変える",

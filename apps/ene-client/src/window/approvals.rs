@@ -25,7 +25,6 @@ fn operation_label(operation: &str) -> (&'static str, Risk) {
         "work.read" | "work.grep" | "work.find" | "work.ls" => ("フォルダーの読み取り", Risk::Low),
         "work.write" | "work.edit" => ("ファイルの変更", Risk::Medium),
         "web_search" => ("Web 検索", Risk::Low),
-        "desktop.input" => ("画面の取得・操作", Risk::High),
         name if name.contains("delete") || name.contains("remove") || name.contains("exec") => {
             ("危険な操作", Risk::High)
         }
@@ -93,7 +92,7 @@ pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::Any
                     this.child(waiting(&further, &theme))
                 }),
         )
-        .child(choices(window, current, &theme, cx))
+        .child(choices(current, &theme, cx))
         .into_any_element()
 }
 
@@ -131,27 +130,13 @@ fn details(
                 .text_color(theme.ink_muted)
                 .child(format!("{companion} · 接続先: {}", card.receiver)),
         )
-        .when(local_screen(card, window), |this| {
-            this.child(div().text_xs().text_color(theme.amber_fg).child(
-                if crate::computer::portal_session() {
-                    "承認後、共有ポータルで送信する画面を選びます。"
-                } else {
-                    "承認すると ene を最小化し、操作対象に戻ります。"
-                },
-            ))
-        })
         .child(arguments_toggle(card, expanded, theme, cx))
         .when(expanded, |this| this.child(arguments_block(card, theme)))
         .into_any_element()
 }
 
 /// The answers of the current card, pinned below the scrolling details.
-fn choices(
-    window: &Window,
-    card: &w::Approval,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> gpui::AnyElement {
+fn choices(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
     div()
         .flex_shrink_0()
         .v_flex()
@@ -159,9 +144,9 @@ fn choices(
         .pt(px(8.))
         .border_t_1()
         .border_color(theme.border)
-        .child(answers(card, window, theme, cx))
+        .child(answers(card, theme, cx))
         .when_some(card.always.as_option(), |this, rule| {
-            this.child(standing_answer(card, rule, window, theme, cx))
+            this.child(standing_answer(card, rule, theme, cx))
         })
         .into_any_element()
 }
@@ -221,10 +206,6 @@ fn header(
         .child(status_pill(risk_label, None, badge_bg, badge_fg))
 }
 
-fn local_screen(card: &w::Approval, window: &Window) -> bool {
-    card.operation == "desktop.input" && card.device_id == window.local.id
-}
-
 fn arguments_toggle(
     card: &w::Approval,
     expanded: bool,
@@ -268,7 +249,7 @@ fn arguments_block(card: &w::Approval, theme: &Theme) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+fn answers(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
     div()
         .flex()
         .flex_row()
@@ -276,7 +257,6 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         .gap(px(8.))
         .child(answer_button(
             card,
-            window,
             w::approval_answer::Choice::Allow,
             "今回だけ承認",
             ButtonStyle::new(Tone::Primary).icon(Icon::Check),
@@ -285,7 +265,6 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         .when(card.for_run, |row| {
             row.child(answer_button(
                 card,
-                window,
                 w::approval_answer::Choice::AllowForRun,
                 "この作業の間は許可",
                 ButtonStyle::new(Tone::Ghost).icon(Icon::Check),
@@ -294,7 +273,6 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         })
         .child(answer_button(
             card,
-            window,
             w::approval_answer::Choice::Deny,
             "拒否",
             ButtonStyle::new(Tone::Danger).icon(Icon::Close),
@@ -310,11 +288,10 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         )
 }
 
-/// The standing permission, which also clears the screen for a local capture.
+/// The standing permission of the current card.
 fn standing_answer(
     card: &w::Approval,
     rule: &w::Rule,
-    window: &Window,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> gpui::AnyElement {
@@ -324,7 +301,6 @@ fn standing_answer(
         .gap(px(8.))
         .child(answer_button(
             card,
-            window,
             w::approval_answer::Choice::AlwaysAllow,
             "次回から常に承認",
             ButtonStyle::new(Tone::Ghost),
@@ -339,7 +315,6 @@ fn standing_answer(
 
 fn answer_button(
     card: &w::Approval,
-    window: &Window,
     choice: w::approval_answer::Choice,
     label: &'static str,
     style: ButtonStyle,
@@ -347,23 +322,13 @@ fn answer_button(
 ) -> gpui::AnyElement {
     let pod = cx.entity();
     let id = card.id.clone();
-    let companion = card.companion_id.clone();
-    let minimize = local_screen(card, window)
-        && !crate::computer::portal_session()
-        && choice != w::approval_answer::Choice::Deny;
     pill_button(
         format!("approval-{}-{label}", card.id),
         label,
         style,
         &Theme::strawberry_milk(),
-        move |window, cx| {
-            if minimize {
-                window.minimize_window();
-            }
+        move |_, cx| {
             pod.update(cx, |this, cx| {
-                if minimize {
-                    this.minimized_for = Some(companion.clone());
-                }
                 answer(this, &id, choice);
                 cx.notify();
             });

@@ -115,7 +115,7 @@ mod tests {
     fn only_the_platform_shell_is_owned() {
         assert!(owns(&format!("{PREFIX}{SHELL}")));
         assert!(!owns(&format!("{PREFIX}read")));
-        assert!(!owns("desktop.input"));
+        assert!(!owns("plugin.party.spin"));
     }
 
     #[tokio::test]

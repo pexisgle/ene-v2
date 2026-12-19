@@ -267,7 +267,6 @@ pub fn has_pointer_capture(window: &impl HasWindowHandle) -> bool {
     unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.hwndCapture == hwnd
 }
 
-pub(crate) mod input;
 pub(crate) mod messages;
 
 /// Stops the overlay while the shell reports a quiet desktop, or a visible

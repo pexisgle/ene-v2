@@ -74,12 +74,6 @@ pub(crate) struct Window {
     connected: bool,
     ever_connected: bool,
     notice: String,
-    /// The companion whose screen operation hid the pod; its next turn, which
-    /// reports how the work went, brings the pod back.
-    minimized_for: Option<String>,
-    /// Turning screen control on here also grants it at the host once this
-    /// device declares it, so one switch is enough.
-    grant_input: bool,
     input: Entity<InputState>,
     _input_subscription: Subscription,
     /// The composer input itself, so the send orb follows every edit.
@@ -223,8 +217,6 @@ impl Window {
             connected: false,
             ever_connected: false,
             notice: String::new(),
-            minimized_for: None,
-            grant_input: false,
             input,
             _input_subscription: input_subscription,
             _input_observation: input_observation,
@@ -442,17 +434,10 @@ impl Window {
         cx.notify();
     }
 
-    pub(crate) fn set_device_access(
-        &mut self,
-        eyes: Option<bool>,
-        input: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_device_access(&mut self, eyes: Option<bool>, cx: &mut Context<Self>) {
         self.local.eyes = eyes.unwrap_or(self.local.eyes);
-        self.grant_input = input == Some(true);
-        self.local.input = input.unwrap_or(self.local.input);
         self.access
-            .send_modify(|access| access.set(self.local.eyes, self.local.input));
+            .send_modify(|access| access.set(self.local.eyes));
         self.persist();
         cx.notify();
     }

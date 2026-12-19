@@ -56,43 +56,26 @@ pub(crate) fn capability_schema<T: schemars::JsonSchema>() -> Value {
         .to_value()
 }
 
-/// Local opt-in. Each enablement gets a fresh token so an old operation cannot
-/// regain permission when the switch is turned off and on again.
+/// The eyes this person turned on here, which this device declares.
 #[derive(Clone)]
 pub(crate) struct DeviceAccess {
     pub(crate) eyes: bool,
-    pub(crate) input: Option<CancellationToken>,
 }
 
 impl DeviceAccess {
-    pub(crate) fn new(eyes: bool, input: bool) -> Self {
-        Self {
-            eyes,
-            input: input.then(CancellationToken::new),
-        }
+    pub(crate) fn new(eyes: bool) -> Self {
+        Self { eyes }
     }
 
-    pub(crate) fn set(&mut self, eyes: bool, input: bool) {
+    pub(crate) fn set(&mut self, eyes: bool) {
         self.eyes = eyes;
-        if self.input.is_some() != input {
-            if let Some(token) = self.input.take() {
-                token.cancel();
-            } else {
-                self.input = Some(CancellationToken::new());
-            }
-        }
     }
 
-    /// Declares the eyes and the screen input only while they are on here.
+    /// Declares the eyes only while they are on here.
     fn declare(&self, device: &mut w::DeviceHello, watch_supported: bool) {
-        device
-            .capabilities
-            .retain(|cap| cap.name != "eye.watch" && cap.name != "desktop.input");
+        device.capabilities.retain(|cap| cap.name != "eye.watch");
         if self.eyes && watch_supported {
             device.capabilities.push(watch_capability());
-        }
-        if self.input.is_some() && crate::computer::available() {
-            device.capabilities.push(crate::computer::capability());
         }
     }
 }

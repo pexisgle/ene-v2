@@ -1,6 +1,6 @@
 use super::*;
 pub(super) use crate::windows::physical;
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
 
 pub(super) fn desktop() -> Result<Desktop> {
     let native = crate::windows::foreground_monitor()?;
@@ -28,21 +28,6 @@ pub(super) fn capture(region: Bounds) -> Result<RgbImage> {
         "foreground monitor changed"
     );
     Ok(image::DynamicImage::ImageRgba8(pixels).into_rgb8())
-}
-
-pub(super) fn send(
-    action: &Input,
-    coordinates: Option<(i32, i32)>,
-    desktop: Desktop,
-    permitted: &impl Fn() -> bool,
-) -> Result<()> {
-    crate::windows::input::apply_input(
-        desktop.focus,
-        desktop.tick.context("input activity unavailable")?,
-        action,
-        coordinates,
-        permitted,
-    )
 }
 
 /// Keeps this process's own windows out of a capture while it lives.
