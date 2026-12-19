@@ -135,6 +135,8 @@ fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
         .shadow(theme.float_shadow())
         .p(px(8.))
         .child(menu)
+        // The popover floats above the dock, so its own box is recorded here.
+        .child(window.painted.cover())
         .into_any_element()
 }
 

@@ -7,6 +7,7 @@
 mod approvals;
 mod bubble;
 mod chat;
+mod click_through;
 mod composer;
 mod confirmation;
 pub(crate) use confirmation::Confirmation;
@@ -86,6 +87,9 @@ pub(crate) struct Window {
     draft: Option<Draft>,
     attachments: HashMap<String, Vec<chat::Attachment>>,
     expanded_approvals: HashSet<String>,
+    /// The boxes the last frame painted, so clicks on everything else reach the
+    /// application below instead of this window.
+    painted: click_through::Painted,
     settings: Settings,
     pub(crate) onboarding: crate::onboarding::Onboarding,
     settings_window: Option<gpui::AnyWindowHandle>,
@@ -169,7 +173,7 @@ impl Window {
                         state.marked_text_range(window, cx).is_some()
                     });
                     if !composing {
-                        chat::send_text(this, cx);
+                        chat::send_text(this, window, cx);
                     }
                 }
             },
@@ -200,6 +204,15 @@ impl Window {
             }
         })
         .detach();
+        let painted = click_through::Painted::default();
+        click_through::track(
+            cx,
+            window,
+            painted.clone(),
+            |pod: &Self| pod.pod_visible,
+            // A dropdown inside the menu paints layers of its own.
+            |pod: &Self| pod.menu_open,
+        );
         Self {
             actions,
             access,
@@ -218,6 +231,7 @@ impl Window {
             draft: None,
             attachments: HashMap::new(),
             expanded_approvals: HashSet::new(),
+            painted,
             settings,
             onboarding,
             settings_window: None,
@@ -268,7 +282,7 @@ impl Window {
                 layout::apply_size(self, desired, window, cx);
                 cx.activate(true);
                 window.activate_window();
-                raise_pod(window);
+                raise_pod(window, cx);
                 // The dock stays where the user put it; only speech follows the avatar.
                 tracing::debug!(%monitor, ?position, "opened avatar menu");
             }
@@ -321,7 +335,7 @@ impl Window {
         self.pod_visible = true;
         cx.activate(true);
         window.activate_window();
-        raise_pod(window);
+        raise_pod(window, cx);
         if layout::onboarding_companion(self).is_none() {
             self.input.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -513,6 +527,38 @@ impl Window {
         self.menu_open = false;
         self.pod_visible = false;
         window.minimize_window();
+    }
+
+    /// Empties the composer once `sent` has left it.
+    ///
+    /// The field is cleared when the message is submitted, never when the host
+    /// answers: the answer arrives later, and clearing it then would wipe
+    /// whatever has been typed in the meantime, an IME composition included.
+    fn clear_sent_text(&self, sent: &str, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        if value(&self.input, cx) != sent.trim() {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Puts a failed send's text back into the composer.
+    ///
+    /// Only an untouched field is written: anything typed since, including a
+    /// composition still being converted, belongs to the next message.
+    fn restore_draft(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref().filter(|draft| !draft.sending) else {
+            return;
+        };
+        let text = draft.input.clone();
+        let composing = self.input.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if !chat::restorable(&value(&self.input, cx), composing) {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
     /// Flips the speech output and keeps the persisted flag in step.
@@ -792,13 +838,16 @@ impl Window {
 }
 
 /// Raises the pod once, when it is shown, instead of on every frame.
-fn raise_pod(window: &GpuiWindow) {
+///
+/// The raise is a native window change, so it waits for the current update to
+/// end: its window messages cannot borrow the app while the update holds it.
+fn raise_pod(window: &GpuiWindow, cx: &mut Context<Window>) {
     #[cfg(windows)]
     if let Some(pod) = ene_platform_os::window::PodWindow::for_window(window) {
-        pod.keep_topmost();
+        click_through::after_update(cx, window, move || pod.keep_topmost());
     }
     #[cfg(not(windows))]
-    let _unused = window;
+    let _unused = (window, cx);
 }
 
 /// The studio opens on the left so the centred avatar stays unobstructed.
@@ -829,6 +878,8 @@ impl Render for Window {
         }
         let desired = layout::desired_size(self);
         layout::apply_size(self, desired, window, cx);
+        // This frame records the boxes it paints; the rest stays click-through.
+        self.painted.clear();
         pod::root_frame(self, cx)
     }
 }

@@ -71,13 +71,10 @@ pub(super) fn apply_update(
                 if let Some(error) = error {
                     draft.sending = false;
                     this.notice = error;
+                    // The composer was emptied at submit; give the text back
+                    // only if nothing has been typed since.
+                    this.restore_draft(window, cx);
                 } else {
-                    if this.companion == draft.request.companion_id
-                        && value(&this.input, cx) == draft.input
-                    {
-                        this.input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                    }
                     if let Some(files) = this.attachments.get_mut(&draft.request.companion_id) {
                         files.retain(|file| !draft.files.contains(file));
                     }

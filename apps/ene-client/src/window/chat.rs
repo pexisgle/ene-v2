@@ -4,7 +4,7 @@
 use super::*;
 use crate::ui::{
     icons::Icon,
-    widgets::{ButtonStyle, pill_button, status_pill},
+    widgets::{ButtonStyle, deferred, pill_button, status_pill},
 };
 use std::io::Read as _;
 
@@ -45,16 +45,16 @@ pub(super) fn can_send(window: &Window) -> bool {
         && !window.draft.as_ref().is_some_and(|draft| draft.sending)
 }
 
-pub(super) fn send_text(window: &mut Window, cx: &mut Context<Window>) {
+pub(super) fn send_text(window: &mut Window, gpui: &mut GpuiWindow, cx: &mut Context<Window>) {
     let text = value(&window.input, cx);
-    send_with(window, &text, cx);
+    send_with(window, &text, gpui, cx);
 }
 
-pub(super) fn send_greeting(window: &mut Window, cx: &mut Context<Window>) {
-    send_with(window, GREETING, cx);
+pub(super) fn send_greeting(window: &mut Window, gpui: &mut GpuiWindow, cx: &mut Context<Window>) {
+    send_with(window, GREETING, gpui, cx);
 }
 
-fn send_with(window: &mut Window, text: &str, cx: &mut Context<Window>) {
+fn send_with(window: &mut Window, text: &str, gpui: &mut GpuiWindow, cx: &mut Context<Window>) {
     let files = for_companion(window);
     if !can_send(window) || (text.is_empty() && files.is_empty()) {
         return;
@@ -88,6 +88,9 @@ fn send_with(window: &mut Window, text: &str, cx: &mut Context<Window>) {
         });
         window.menu_open = false;
         window.notice.clear();
+        // The field is emptied now, while the person is submitting, and never
+        // when the host answers: by then it may hold the next message.
+        window.clear_sent_text(text, gpui, cx);
     }
     cx.notify();
 }
@@ -116,6 +119,15 @@ pub(super) fn retry_draft(window: &mut Window, cx: &mut Context<Window>) {
 pub(super) fn dismiss_draft(window: &mut Window, cx: &mut Context<Window>) {
     window.draft = None;
     cx.notify();
+}
+
+/// Whether a failed send may put its text back into the composer.
+///
+/// Only an untouched field is written. Typing that started while the send was
+/// in flight, and a Japanese IME composition being converted, belong to the
+/// next message and would be lost with it.
+pub(super) fn restorable(composer: &str, composing: bool) -> bool {
+    composer.trim().is_empty() && !composing
 }
 
 /// The bubble body for the conversation states.
@@ -323,15 +335,12 @@ pub(super) fn offers_greeting(window: &Window) -> bool {
 }
 
 fn greeting_cta(theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
-    let pod = cx.entity();
     pill_button(
         "pod-greet",
         format!("「{GREETING}」を送る"),
         ButtonStyle::new(Tone::Primary).icon(Icon::Send),
         theme,
-        move |_, cx| {
-            pod.update(cx, send_greeting);
-        },
+        deferred(cx, send_greeting),
     )
 }
 
@@ -483,7 +492,8 @@ pub(super) fn chips(window: &Window, theme: &Theme, cx: &Context<Window>) -> Opt
                         })
                     })
                     .child(format!("{name} ×"))
-            })),
+            }))
+            .child(window.painted.cover()),
     )
 }
 
@@ -504,5 +514,17 @@ mod tests {
             merged,
             "確認して\n\n添付ファイル《a.md》\n````\n```\n内容\n```\n````"
         );
+    }
+
+    /// A failed send puts its text back only while the composer is untouched.
+    #[test]
+    fn a_failed_send_never_overwrites_typing() {
+        assert!(restorable("", false));
+        // A half-converted first character is typing too.
+        assert!(!restorable("", true));
+        assert!(!restorable("つぎの", false));
+        assert!(!restorable("つぎの", true));
+        // Whitespace alone is not a message.
+        assert!(restorable("  ", false));
     }
 }

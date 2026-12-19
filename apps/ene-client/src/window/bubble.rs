@@ -228,31 +228,7 @@ pub(crate) fn open(owner: &Entity<Window>, cx: &mut App) {
 /// Made inside a GPUI update, GPUI cannot borrow its app state for those
 /// messages and drops them, so its layout keeps the old viewport. Every native
 /// change therefore runs from a spawned task, after the update has ended.
-#[cfg(windows)]
-type NativeWindow = ene_platform_os::window::PodWindow;
-
-#[cfg(not(windows))]
-#[derive(Clone, Copy)]
-struct NativeWindow;
-
-#[cfg(not(windows))]
-impl NativeWindow {
-    fn anchor_near(self, _: [i32; 2], _: [i32; 2]) -> Option<bool> {
-        None
-    }
-
-    fn set_shown(self, _: bool) {}
-}
-
-fn native_window(window: &GpuiWindow) -> Option<NativeWindow> {
-    #[cfg(windows)]
-    return NativeWindow::for_window(window);
-    #[cfg(not(windows))]
-    {
-        let _unused = window;
-        None
-    }
-}
+type NativeWindow = click_through::NativeWindow;
 
 /// Moves the shown bubble beside the head and points its tail at it.
 pub(super) fn follow(window: &mut Window, position: [i32; 2], cx: &mut Context<Window>) {
@@ -296,6 +272,9 @@ pub(super) struct SpeechBubble {
     /// The window's size for what it shows, in physical pixels.
     size: [i32; 2],
     native: Option<NativeWindow>,
+    /// The boxes the last frame painted, so the margin kept for the shadow
+    /// around them lets clicks through.
+    painted: click_through::Painted,
     _observe: Subscription,
 }
 
@@ -306,6 +285,15 @@ impl SpeechBubble {
         let observe = cx.observe_in(&owner, window, |this, _, window, cx| {
             this.sync(window, cx);
         });
+        let painted = click_through::Painted::default();
+        click_through::track(
+            cx,
+            window,
+            painted.clone(),
+            |bubble: &Self| bubble.visible,
+            // Nothing of the bubble paints outside the shell and its tail.
+            |_: &Self| false,
+        );
         Self {
             owner,
             shown: None,
@@ -314,7 +302,8 @@ impl SpeechBubble {
             linger: None,
             visible: false,
             size: [0, 0],
-            native: native_window(window),
+            native: NativeWindow::for_window(window),
+            painted,
             _observe: observe,
         }
     }
@@ -420,6 +409,10 @@ impl Render for SpeechBubble {
     fn render(&mut self, _: &mut GpuiWindow, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::strawberry_milk();
         let tail_left = self.owner.read(cx).tail_left;
+        // This frame records the shell and tail; the shadow margin stays
+        // click-through.
+        self.painted.clear();
+        let painted = self.painted.clone();
         let content: gpui::AnyElement = match &self.shown {
             None => div().into_any_element(),
             Some(Speech::Thinking) => div()
@@ -475,15 +468,16 @@ impl Render for SpeechBubble {
                                 .flex()
                                 .flex_col_reverse()
                                 .child(content),
-                        ),
+                        )
+                        .child(painted.cover()),
                 )
-                .child(tail(tail_left, &theme))
+                .child(tail(tail_left, &theme, &painted))
             })
     }
 }
 
 /// The small dot under the bubble, on the side that faces the head.
-fn tail(left: bool, theme: &Theme) -> gpui::Div {
+fn tail(left: bool, theme: &Theme, painted: &click_through::Painted) -> gpui::Div {
     div()
         .w_full()
         .flex_shrink_0()
@@ -498,6 +492,7 @@ fn tail(left: bool, theme: &Theme) -> gpui::Div {
                 .border_2()
                 .border_color(theme.border_float),
         )
+        .child(painted.cover())
 }
 
 #[cfg(test)]

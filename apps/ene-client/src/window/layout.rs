@@ -9,7 +9,15 @@ pub(crate) const MINI_MIN_HEIGHT: f32 = 232.;
 /// Tallest the mini bubble grows before the transcript takes over.
 pub(super) const MINI_MAX_HEIGHT: f32 = 400.;
 /// Height reserved while approvals are pending; their buttons must never clip.
+///
+/// The details of a card scroll, so this is a floor that leaves room for one
+/// card's answers and the dock at any display the window can be shown on.
 pub(super) const APPROVAL_HEIGHT: f32 = 440.;
+/// Room the opened argument panel adds before the details have to scroll.
+const APPROVAL_ARGUMENTS_HEIGHT: f32 = 140.;
+/// Everything around a card's answers: the dock, the pod's padding, the panel
+/// chrome, the card's padding and the height of its answers.
+const APPROVAL_CHROME: f32 = 292.;
 /// Height the companion switcher popover needs to stay fully visible.
 pub(super) const POPOVER_HEIGHT: f32 = 420.;
 /// Expanded chat.
@@ -202,7 +210,7 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
         height = height.max(280.);
     }
     if approvals_pending(window) {
-        height = height.max(APPROVAL_HEIGHT);
+        height = height.max(approval_height(window));
     }
     if window.menu_open {
         height = height.max(POPOVER_HEIGHT);
@@ -211,6 +219,31 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
         height += 28.;
     }
     gpui::size(px(POD_WIDTH), px(height))
+}
+
+/// The height the current approval needs, and the room its answers must keep.
+///
+/// The answers of a pending card are pinned below its scrolling details, so the
+/// window only has to be tall enough for them and for the opened arguments.
+pub(super) fn approval_height(window: &Window) -> f32 {
+    let expanded = window
+        .snapshot
+        .approvals
+        .first()
+        .is_some_and(|card| window.expanded_approvals.contains(&card.id));
+    approval_height_for(expanded)
+}
+
+/// [`approval_height`] for a card whose arguments are open or closed.
+fn approval_height_for(arguments_open: bool) -> f32 {
+    let height = if arguments_open {
+        APPROVAL_HEIGHT + APPROVAL_ARGUMENTS_HEIGHT
+    } else {
+        APPROVAL_HEIGHT
+    };
+    // The window is never taller than the display, so a short one still has to
+    // leave room for the answers.
+    height.max(APPROVAL_CHROME)
 }
 
 /// The mini bubble height estimated from the visible speech text.
@@ -255,7 +288,8 @@ pub(super) fn apply_size(
             && let Some(pod) = ene_platform_os::window::PodWindow::for_window(gpui_window)
         {
             window.resize_anchor = None;
-            pod.anchor_bottom(bottom);
+            // The move belongs to the window procedure, so it waits for this update.
+            click_through::after_update(cx, gpui_window, move || pod.anchor_bottom(bottom));
         }
         return;
     }
@@ -343,5 +377,18 @@ mod tests {
         status.streaming |= state == PodState::Streaming;
         status.listening |= state == PodState::Listening;
         status
+    }
+
+    /// The reserved height leaves room for one card's answers and the dock, so
+    /// a pending approval can always be answered, even on the shortest display
+    /// the window is ever clamped to.
+    #[test]
+    fn answers_of_a_pending_approval_keep_their_room() {
+        const SHORTEST_DISPLAY: f32 = 600.;
+        let closed = approval_height_for(false).min(SHORTEST_DISPLAY);
+        let opened = approval_height_for(true).min(SHORTEST_DISPLAY);
+        assert!(closed >= APPROVAL_CHROME);
+        assert!(opened >= APPROVAL_CHROME);
+        assert!(opened > closed);
     }
 }

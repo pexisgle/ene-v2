@@ -16,12 +16,13 @@ use windows::Win32::{
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
             DwmSetWindowAttribute,
         },
-        Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromRect},
+        Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromRect, ScreenToClient},
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+        SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     },
 };
 
@@ -97,6 +98,56 @@ impl PodWindow {
     /// Keeps the pod above other windows without activating it.
     pub fn keep_topmost(self) {
         let _moved = self.place(0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /// Lets clicks on this window reach the window underneath, or stops doing so.
+    ///
+    /// Only `WS_EX_TRANSPARENT` is toggled. It changes hit-testing alone, so the
+    /// DirectComposition swap chain keeps presenting exactly as before, while
+    /// `WS_EX_LAYERED` would also change how the window is composited.
+    pub fn set_click_through(self, through: bool) {
+        // SAFETY: reads the extended style of a live window; the value is a
+        // plain integer and nothing is dereferenced.
+        let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) };
+        let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let wanted = if through {
+            style | transparent
+        } else {
+            style & !transparent
+        };
+        if wanted == style {
+            return;
+        }
+        // SAFETY: writes the adjusted bits back to the same live window.
+        let _styled = unsafe { SetWindowLongPtrW(self.0, GWL_EXSTYLE, wanted) };
+    }
+
+    /// Lets clicks through unless the cursor is over one of `content`.
+    ///
+    /// Each rectangle is `[left, top, width, height]` in physical pixels from
+    /// the window's client corner, which is where the painted boxes of the last
+    /// frame land. Returns whether clicks now pass through.
+    pub fn click_through_outside(self, content: &[[i32; 4]]) -> bool {
+        // Without a cursor reading the window keeps its normal hit-testing: a
+        // pod nobody can click is worse than one that swallows a click.
+        let through = self
+            .cursor_in_client()
+            .is_some_and(|point| !within(content, point));
+        self.set_click_through(through);
+        through
+    }
+
+    /// Where the cursor is, in physical pixels from the client corner.
+    ///
+    /// GPUI keeps the process per-monitor DPI aware, so the cursor and the
+    /// client area share one physical coordinate space.
+    fn cursor_in_client(self) -> Option<[i32; 2]> {
+        let mut point = POINT::default();
+        // SAFETY: the call writes into the live point and takes no handle.
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        // SAFETY: `self.0` is a live window and only the point is converted.
+        let converted = unsafe { ScreenToClient(self.0, &mut point) };
+        converted.as_bool().then_some([point.x, point.y])
     }
 
     /// Drops the DWM frame, rounding and border so the pod looks frameless.
@@ -183,6 +234,19 @@ impl PodWindow {
     }
 }
 
+/// Whether `point` lies inside any of the `[left, top, width, height]` `rects`.
+///
+/// The right and bottom edges are outside, so two boxes that share an edge
+/// never both claim the pixel between them.
+fn within(rects: &[[i32; 4]], [x, y]: [i32; 2]) -> bool {
+    rects.iter().any(|[left, top, width, height]| {
+        x >= *left
+            && y >= *top
+            && x < left.saturating_add(*width)
+            && y < top.saturating_add(*height)
+    })
+}
+
 /// `rect` as an origin and a size.
 fn extent(rect: RECT) -> Rect {
     Rect {
@@ -190,5 +254,31 @@ fn extent(rect: RECT) -> Rect {
         top: rect.top,
         width: rect.right - rect.left,
         height: rect.bottom - rect.top,
+    }
+}
+
+#[cfg(test)]
+mod within_tests {
+    use super::within;
+
+    /// A click belongs to the pod only where it painted something.
+    #[test]
+    fn only_painted_boxes_keep_a_click() {
+        let boxes = [[10, 20, 100, 50], [200, 0, 20, 20]];
+        assert!(within(&boxes, [10, 20]));
+        assert!(within(&boxes, [109, 69]));
+        assert!(within(&boxes, [205, 5]));
+        assert!(!within(&boxes, [0, 0]));
+        assert!(!within(&boxes, [110, 45]));
+        assert!(!within(&boxes, [50, 71]));
+        assert!(!within(&[], [10, 20]));
+    }
+
+    /// A pixel on the edge between two boxes belongs to exactly one of them.
+    #[test]
+    fn a_shared_edge_is_not_claimed_twice() {
+        let left = within(&[[0, 0, 10, 10]], [9, 5]);
+        let right = within(&[[10, 0, 10, 10]], [9, 5]);
+        assert!(left && !right);
     }
 }

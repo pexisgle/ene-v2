@@ -88,7 +88,8 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .when_some(failed_draft(window), |this, text| {
             this.child(failed_draft_banner(&text, &theme, cx))
         })
-        .child(bubble_body(window, &theme, cx));
+        .child(bubble_body(window, &theme, cx))
+        .child(window.painted.cover());
     div()
         .relative()
         .w_full()
@@ -97,7 +98,7 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .v_flex()
         .gap(px(4.))
         .child(bubble)
-        .when(tail, |this| this.child(tail_dot(&theme)))
+        .when(tail, |this| this.child(tail_dot(&theme, &window.painted)))
         .child(badge(window, state, &theme, true))
         .into_any_element()
 }
@@ -108,7 +109,7 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
         return offline_body(window, theme, cx);
     }
     if layout::approvals_pending(window) {
-        return approval_list(window, cx);
+        return approvals::render_pending(window, cx);
     }
     if let Some(companion) = layout::onboarding_companion(window) {
         return window
@@ -159,20 +160,6 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
         .into_any_element()
 }
 
-/// The scrollable approval area, which never shares space with the composer.
-fn approval_list(window: &Window, cx: &Context<Window>) -> AnyElement {
-    let cards = approvals::render_approval_cards(window, cx);
-    div()
-        .v_flex()
-        .gap(px(8.))
-        .flex_1()
-        .min_h_0()
-        .id("approval-list")
-        .overflow_y_scroll()
-        .children(cards)
-        .into_any_element()
-}
-
 /// The top drag strip: `18px` tall once the bubble holds history.
 fn drag_strip(show_history: bool, theme: &Theme) -> gpui::Div {
     window_drag_area(
@@ -218,13 +205,14 @@ fn badge(window: &Window, state: layout::PodState, theme: &Theme, floating: bool
                 "{} ・ {}",
                 layout::companion_name(window),
                 state.word()
-            )),
+            ))
+            .child(window.painted.cover()),
         false,
     )
 }
 
 /// The `12px` tail dot below the bubble, with the rest of the row draggable.
-fn tail_dot(theme: &Theme) -> gpui::Div {
+fn tail_dot(theme: &Theme, painted: &click_through::Painted) -> gpui::Div {
     div()
         .w_full()
         .flex()
@@ -241,6 +229,7 @@ fn tail_dot(theme: &Theme) -> gpui::Div {
                 .border_color(theme.border_float)
                 .shadow(theme.float_shadow()),
         )
+        .child(painted.cover())
 }
 
 /// The text of a send that has not reached the host, if any.
