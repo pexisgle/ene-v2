@@ -328,10 +328,11 @@ fn install_text(install: &w::InstallState) -> String {
                 || "準備中".to_owned(),
                 |size| format!("ダウンロード中 {} / {size}", gb(install.done_mb)),
             );
-            if install.stage.is_empty() {
+            let stage = stage_note(&install.stage, install.download_mb > 0);
+            if stage.is_empty() {
                 step
             } else {
-                format!("{step}（{}）", install.stage)
+                format!("{step}（{stage}）")
             }
         }
         _ => [install.recommended.then(|| "おすすめ".to_owned()), size]
@@ -339,6 +340,16 @@ fn install_text(install: &w::InstallState) -> String {
             .flatten()
             .collect::<Vec<_>>()
             .join("・"),
+    }
+}
+
+/// What the running install names, without the verb the size line already
+/// says: while the host downloads it reports "…をダウンロード中", and a sized
+/// line already opens with ダウンロード中, so only the thing is kept then.
+fn stage_note(stage: &str, sized: bool) -> &str {
+    match sized {
+        true => stage.strip_suffix(" をダウンロード中").unwrap_or(stage),
+        false => stage,
     }
 }
 
@@ -449,16 +460,25 @@ fn install_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Opti
         div()
             .w_full()
             .h_flex()
-            .justify_between()
             .gap(px(8.))
-            .child(div().text_xs().text_color(theme.ink_muted).child(status))
-            .child(widgets::action_button(
+            // The status may be long (a download, a failure and a license), so
+            // it wraps in the room the button leaves instead of running past
+            // the panel and pushing the button out of view.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.ink_muted)
+                    .child(status),
+            )
+            .child(div().flex_shrink_0().child(widgets::action_button(
                 "role-install",
                 label,
                 Tone::Soft,
                 cx,
                 move |window, _, cx| window.apply_settings(action.clone(), cx),
-            ))
+            )))
             .into_any_element(),
     )
 }
@@ -554,6 +574,42 @@ mod tests {
             same_json(r#"{"dimensions":768,"language":"ja"}"#)
         );
         assert!(with_setting("not json", &choice, "low").is_none());
+    }
+
+    fn running(stage: &str, download_mb: u64, done_mb: u64) -> w::InstallState {
+        w::InstallState {
+            status: w::install_state::Status::Running.into(),
+            stage: stage.into(),
+            download_mb,
+            done_mb,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_running_install_shows_its_progress_and_names_the_step_only_once() {
+        // The host downloads: the size line says so, so the stage only names
+        // the thing being downloaded.
+        assert_eq!(
+            install_text(&running("voicevox 0.26.2 をダウンロード中", 1843, 12)),
+            "ダウンロード中 0.0 GB / 1.8 GB（voicevox 0.26.2）"
+        );
+        // An unpacking or resolving step has no size, so it is the whole line.
+        assert_eq!(
+            install_text(&running("voicevox を展開中", 0, 0)),
+            "準備中（voicevox を展開中）"
+        );
+        assert_eq!(
+            install_text(&running("環境を調べています", 0, 0)),
+            "準備中（環境を調べています）"
+        );
+        assert_eq!(install_text(&running("", 0, 0)), "準備中");
+        assert_eq!(
+            install_text(&running("voicevox 0.26.2 をダウンロード中", 1843, 12))
+                .matches("ダウンロード中")
+                .count(),
+            1
+        );
     }
 
     #[test]

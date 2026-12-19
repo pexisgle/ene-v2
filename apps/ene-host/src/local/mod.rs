@@ -448,7 +448,7 @@ impl Local {
         job.cancel = None;
         match failure {
             None => {
-                "done".clone_into(&mut job.stage);
+                "完了".clone_into(&mut job.stage);
                 job.error.clear();
             }
             Some(error) => {
@@ -481,7 +481,7 @@ impl Local {
         if !spec.serves(purpose) {
             return Err(invalid("local model cannot serve this role"));
         }
-        let (generation, cancel) = self.begin(spec.id, "preparing", shutdown)?;
+        let (generation, cancel) = self.begin(spec.id, "準備中", shutdown)?;
         let local = self.clone();
         Ok(async move {
             let outcome = local
@@ -509,7 +509,7 @@ impl Local {
         forced: &[(Use, &'static Spec)],
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.stage(generation, "detecting hardware", 0);
+        self.stage(generation, "環境を調べています", 0);
         *self.0.hardware.lock() = None;
         let hardware = self.hardware().await;
         let mut plan = recommend::plan(&hardware, self.level(), wanted, forced);
@@ -611,7 +611,7 @@ impl Local {
         }
         // The server's own device report sharpens the next recommendation.
         *self.0.hardware.lock() = None;
-        self.stage(generation, "starting", 0);
+        self.stage(generation, "サーバーを起動中", 0);
         for id in &seen {
             self.ensure(id, cancel).await?;
         }
@@ -626,7 +626,7 @@ impl Local {
         tag: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.stage(generation, &format!("resolving {}", engine.name()), 0);
+        self.stage(generation, &format!("{} の版を確認中", engine.name()), 0);
         let release = source::release(&self.0.http, engine, tag, target).await?;
         let relative = format!(
             "runtimes/{}/{}-{}",
@@ -639,7 +639,7 @@ impl Local {
         let total = release.assets.iter().map(|asset| asset.size).sum();
         self.stage(
             generation,
-            &format!("downloading {} {}", engine.name(), release.tag),
+            &format!("{} {} をダウンロード中", engine.name(), release.tag),
             total,
         );
         let mut base = 0;
@@ -657,7 +657,7 @@ impl Local {
             base += asset.size;
             archives.push(path);
         }
-        self.stage(generation, &format!("installing {}", engine.name()), 0);
+        self.stage(generation, &format!("{} を展開中", engine.name()), 0);
         let staging = self.root().join(format!("{relative}.staging"));
         if staging.exists() {
             tokio::fs::remove_dir_all(&staging).await?;
@@ -735,13 +735,17 @@ impl Local {
         resident: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.stage(generation, &format!("resolving {}", spec.label), 0);
+        self.stage(generation, &format!("{} の版を確認中", spec.label), 0);
         let mut artifacts = Vec::new();
         for file in spec.files() {
             artifacts.push(source::model_file(&self.0.http, file).await?);
         }
         let total = artifacts.iter().map(|artifact| artifact.size).sum();
-        self.stage(generation, &format!("downloading {}", spec.label), total);
+        self.stage(
+            generation,
+            &format!("{} をダウンロード中", spec.label),
+            total,
+        );
         let mut base = 0;
         let mut files = Vec::new();
         for artifact in &artifacts {
