@@ -344,7 +344,7 @@ async fn a_call_a_turn_made_is_the_next_turns_history() -> Result<()> {
 }
 
 /// A turn that was not given `work` reads no call to it, even though the
-/// journal holds one.
+/// journal holds one, and it keeps what actually started it.
 #[tokio::test]
 async fn a_turn_without_the_tool_carries_no_call_and_keeps_its_own_input() -> Result<()> {
     let script = Script::new(&[
@@ -369,6 +369,14 @@ async fn a_turn_without_the_tool_carries_no_call_and_keeps_its_own_input() -> Re
         calling(&messages, "work").is_empty(),
         "a turn without the tool carries no call to it: {messages}"
     );
+    // What started the turn is what the journal keeps of it, not a placeholder.
+    let kept = journalled(&fixture.host).await?;
+    let trigger = kept
+        .iter()
+        .find(|(role, _)| role == "trigger")
+        .map(|(_, text)| text.as_str())
+        .expect("the event turn kept what started it");
+    assert_eq!(trigger, EVENT);
     fixture.finish().await?;
     Ok(())
 }

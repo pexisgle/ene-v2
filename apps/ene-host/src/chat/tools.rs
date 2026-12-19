@@ -293,7 +293,7 @@ async fn memory_tool(
 ) -> Result<String> {
     let query = arg(input, "text");
     let operation = memory_operation(arg(input, "action"))?;
-    if dialogue.direct.is_none() {
+    if dialogue.direct().is_none() {
         return Err(invalid("memory changes require user dialogue"));
     }
     let memory = w::Memory {
@@ -354,7 +354,7 @@ mod tests {
                     companion: name.into(),
                     turn: "group".into(),
                     trigger: Trigger::Group,
-                    direct: Some("save my skill".into()),
+                    input: "save my skill".into(),
                     cancel: Default::default(),
                     deferred: Default::default(),
                     guide: Default::default(),

@@ -146,7 +146,7 @@ pub(super) async fn start_dialogue(
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: companion.id,
         turn,
-        direct: matches!(trigger, Trigger::User | Trigger::Group).then(|| context.input.clone()),
+        input: context.input.clone(),
         cancel,
         trigger,
         deferred: Default::default(),
@@ -365,10 +365,13 @@ async fn record_injection(
         .await
 }
 
-/// Appends a reply to the journal, opening it with the host's trigger
-/// message when the turn came from a notice rather than the user.
+/// Appends a reply to the journal, opening it with what started the turn when
+/// the turn came from a notice rather than the user.
+///
+/// The trigger is the turn's own input, so the next prompt reads what this turn
+/// actually answered instead of a host event with no content.
 async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Result<()> {
-    if dialogue.direct.is_none()
+    if dialogue.direct().is_none()
         && !actor
             .journal(&dialogue.companion)
             .await?
@@ -382,7 +385,7 @@ async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Res
                     id: id(),
                     turn_id: dialogue.turn.clone(),
                     role: Role::Trigger,
-                    text: "ホストからの通知".into(),
+                    text: dialogue.input.clone(),
                     time: now(),
                 },
                 None,

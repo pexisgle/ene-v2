@@ -30,13 +30,23 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Dialogue {
     pub companion: String,
     pub turn: String,
-    pub direct: Option<String>,
+    /// What this turn answers: the person's words, or the host event that
+    /// started it, which its journal keeps as the turn's trigger.
+    pub input: String,
     pub cancel: CancellationToken,
     trigger: Trigger,
     deferred: std::sync::atomic::AtomicBool,
     /// How the speech model wants the reply written; its markup never reaches
     /// what the listener reads or the history.
     guide: ene_core::speech_guide::SpeechGuide,
+}
+
+impl Dialogue {
+    /// The person's own words, when the turn answers them: a host event is no
+    /// dialogue of theirs.
+    pub(super) fn direct(&self) -> Option<&str> {
+        matches!(self.trigger, Trigger::User | Trigger::Group).then_some(&self.input)
+    }
 }
 
 #[derive(Clone)]
