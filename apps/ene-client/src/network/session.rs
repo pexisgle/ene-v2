@@ -80,7 +80,7 @@ impl Network {
                     self.hear(message, &live);
                 }
                 () = renderer_changed(&mut avatar_status) => {
-                    if self.refresh_body_capabilities() {
+                    if self.refresh_body_capabilities().changed {
                         live.publish_device(&self.device);
                     }
                 }
@@ -230,31 +230,83 @@ impl Network {
         });
     }
 
-    pub(super) fn refresh_body_capabilities(&mut self) -> bool {
-        let mut capabilities: Vec<_> = self
+    pub(super) fn refresh_body_capabilities(&mut self) -> Declared {
+        let kept: Vec<_> = self
             .device
             .capabilities
             .iter()
             .filter(|capability| !capability.immediate)
             .cloned()
             .collect();
-        if let Some(watcher) = self.renderer.as_ref().map(Renderer::status) {
+        let status = self.renderer.as_ref().map(Renderer::status);
+        let body = status.as_ref().map_or_else(Vec::new, |watcher| {
             let status = watcher.borrow();
             if status.available() {
-                capabilities.extend(crate::body::capabilities(&self.assets, &status));
-                capabilities.extend(
-                    self.plugins
-                        .iter()
-                        .flat_map(crate::plugins::ClientPlugin::capabilities),
-                );
+                crate::body::capabilities(&self.assets, &status)
+            } else {
+                Vec::new()
             }
+        });
+        let plugins = || {
+            self.plugins
+                .iter()
+                .flat_map(crate::plugins::ClientPlugin::capabilities)
+        };
+        let (capabilities, left_out) = declared(kept, body, plugins());
+        if left_out {
+            tracing::warn!(
+                limit = MAX_DECLARED,
+                "the plugins offer more capabilities than one device may declare"
+            );
         }
         if capabilities == self.device.capabilities {
-            return false;
+            return Declared {
+                changed: false,
+                left_out,
+            };
         }
         self.device.capabilities = capabilities;
-        true
+        Declared {
+            changed: true,
+            left_out,
+        }
     }
+}
+
+/// What asking the body and the plugins for their capabilities did.
+pub(super) struct Declared {
+    /// This device declares something else now, so the host has to hear it.
+    pub(super) changed: bool,
+    /// The plugins offered more tools than one device may declare, and the
+    /// rest were left out rather than costing it the body and the folder.
+    pub(super) left_out: bool,
+}
+
+/// The most capabilities one device may declare. The host refuses a longer
+/// declaration whole (`apps/ene-host/src/device/grants.rs`), which would take
+/// the body, the eyes and the work folder down with the plugin that overflowed,
+/// so the plugin tools are the ones that give way.
+pub(super) const MAX_DECLARED: usize = 128;
+
+/// What this device declares: the capabilities that last beyond the connection,
+/// then what the body offers, then what each plugin offers. Plugins past
+/// [`MAX_DECLARED`] are left out, which the caller reports.
+fn declared(
+    kept: Vec<w::Capability>,
+    body: Vec<w::Capability>,
+    plugins: impl Iterator<Item = w::Capability>,
+) -> (Vec<w::Capability>, bool) {
+    let mut capabilities = kept;
+    capabilities.extend(body);
+    let mut left_out = false;
+    for capability in plugins {
+        if capabilities.len() >= MAX_DECLARED {
+            left_out = true;
+            continue;
+        }
+        capabilities.push(capability);
+    }
+    (capabilities, left_out)
 }
 
 /// Sends what this device queued, and a ping between, until the session
@@ -409,5 +461,94 @@ mod access_tests {
         ui.send_modify(|access| access.set(false));
         settings.borrow_and_update().declare(&mut device, true);
         assert!(!declares_eyes(&device));
+    }
+}
+
+#[cfg(test)]
+mod declaration_tests {
+    use super::*;
+
+    /// The body's capabilities end with the connection, so a refresh drops
+    /// them and asks the body again; the eyes last.
+    fn body() -> Vec<w::Capability> {
+        ["body.motion", "body.look_at"]
+            .iter()
+            .map(|name| w::Capability {
+                name: (*name).into(),
+                immediate: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn eyes() -> w::Capability {
+        w::Capability {
+            name: "eye.watch".into(),
+            ..Default::default()
+        }
+    }
+
+    fn plugin_tools(count: usize) -> Vec<w::Capability> {
+        (0..count)
+            .map(|index| w::Capability {
+                name: format!("plugin.computer-use.tool{index}"),
+                group: "plugin.computer-use".into(),
+                immediate: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// A plugin's tools are declared while it is on, and gone once it is off:
+    /// the declaration keeps everything that lasts and re-adds what runs now.
+    #[test]
+    fn turning_a_plugin_off_takes_its_capabilities_out_of_the_declaration() {
+        let tools = plugin_tools(3);
+        assert!(
+            tools.iter().all(|tool| tool.immediate),
+            "a plugin's tools end with the connection"
+        );
+        let on = declared(vec![eyes()], body(), tools.into_iter());
+        assert_eq!(on.0.len(), 6);
+        assert_eq!(
+            on.0.iter()
+                .filter(|capability| capability.group == "plugin.computer-use")
+                .count(),
+            3
+        );
+        assert!(!on.1);
+
+        // Off: the plugin no longer runs, and what it declared ended with the
+        // connection, so a refresh keeps only what lasts.
+        let kept: Vec<_> =
+            on.0.into_iter()
+                .filter(|capability| !capability.immediate)
+                .collect();
+        let off = declared(kept, body(), std::iter::empty());
+        assert!(
+            off.0
+                .iter()
+                .all(|capability| capability.group != "plugin.computer-use"),
+            "a stopped plugin is still declared"
+        );
+        assert_eq!(off.0.len(), 3, "the eyes and the body stay");
+    }
+
+    /// One plugin cannot cost the device its body, eyes and work folder by
+    /// pushing the declaration past what the host accepts.
+    #[test]
+    fn plugin_capabilities_past_the_limit_are_left_out_not_the_body() {
+        let (capabilities, left_out) =
+            declared(vec![eyes()], body(), plugin_tools(MAX_DECLARED).into_iter());
+        assert!(left_out);
+        assert_eq!(capabilities.len(), MAX_DECLARED);
+        assert_eq!(capabilities[1].name, "body.motion");
+        assert_eq!(
+            capabilities
+                .iter()
+                .filter(|capability| capability.group == "plugin.computer-use")
+                .count(),
+            MAX_DECLARED - 3
+        );
     }
 }

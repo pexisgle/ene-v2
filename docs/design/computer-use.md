@@ -98,8 +98,14 @@ message Capability {
   "mcp_servers": {
     "cua": {
       "when": ["windows", "linux-x11"],
-      "command": ["${download:cua-driver}/cua-driver", "mcp"],
+      // --legacy-mcp: 0.77.0 の既定は apps・computer などの 4 つにまとめた
+      // 面で、下の 14 のツール名を出さない（[プラグイン拡張](plugins.md)）。
+      "command": ["${download:cua-driver}/cua-driver", "mcp", "--legacy-mcp"],
       "env": {
+        // 設定・利用状況・更新の確認を、プラグイン専用のフォルダーに分ける。
+        "CUA_DRIVER_HOME": "${data}",
+        "CUA_DRIVER_RS_HOME": "${data}",
+        "CUA_DRIVER_TELEMETRY_HOME": "${data}",
         "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
         "CUA_DRIVER_RS_UPDATE_CHECK": "false"
       },
@@ -283,6 +289,10 @@ Wayland には、アプリが裏の窓へクリックを送る共通の方法が
 - 作業項目 6 の残り：`ene.desktop.awaitingUser()` に、窓の状態を伝えるようにしました。承認カードが 1 枚でもあれば（吹き出しを縮めていても、カードがスクロールで隠れていても）、設定ウィンドウか初回のセットアップを表示していれば真になります。変わるたびに状態から計算し直すので、どちらかで固まることはありません。
 
 残りは実機での確認（作業項目 1）だけです。特に、ダウンロードした cua-driver のアーカイブの中の並び（`${download:cua-driver}/cua-driver` で起動できるか）と、Wayland で部品の一覧がプロセスを名指しできるかは、実際に取得して確かめます。Linux（aarch64）は computer-use-linux のファイル名が違うため、`plugin.json` の `command` が x86_64 の名前を指しています。
+
+Windows の実機で 0.77.0 を入れて確かめました。`cua-driver mcp` は、0.73.1 のときの 63 のツールではなく、`apps`・`computer`・`browser`・`recording` の 4 つを出す面に変わっていました（`--legacy-mcp` を付けると 63 のツールが出ます）。`plugin.json` は 14 のツール名を並べているので、何も申告されないまま静かにサーバーが落ちていました。そのため `command` に `--legacy-mcp` を足し、`tools` に 1 つも出さないサーバーは理由を設定画面に出すようにしています。cua-driver の版を上げるときは、この引数とツール名を確かめ直してください。
+
+状態の置き場所は、`CUA_DRIVER_TELEMETRY_HOME` で利用状況の識別子と送信の記録が、`CUA_DRIVER_RS_HOME` と `CUA_DRIVER_HOME` で設定と取得物が分かれます（`cua-driver telemetry status` が `Installation ID: not created` を返すことで確認）。4 つとも `${data}` にし、利用者が自分で入れた cua-driver とは別のフォルダーを使います。
 
 ## 作業項目
 

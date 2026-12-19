@@ -40,8 +40,11 @@
   "mcp_servers": {
     "cua": {
       "when": ["windows", "linux-x11"],
-      "command": ["${download:cua-driver}/cua-driver", "mcp"],
+      "command": ["${download:cua-driver}/cua-driver", "mcp", "--legacy-mcp"],
       "env": {
+        "CUA_DRIVER_HOME": "${data}",
+        "CUA_DRIVER_RS_HOME": "${data}",
+        "CUA_DRIVER_TELEMETRY_HOME": "${data}",
         "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
         "CUA_DRIVER_RS_UPDATE_CHECK": "false"
       },

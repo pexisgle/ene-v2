@@ -657,6 +657,11 @@ async fn a_listed_mcp_tool_becomes_a_task_only_capability_of_the_plugin() -> Res
             .await
             .is_err()
     );
+    // A server that lists none of them says so, instead of leaving the plugin
+    // looking healthy while it offers nothing.
+    let why = plugin.unusable().context("a server that offers nothing")?;
+    assert!(why.contains("offers none of the tools"), "{why}");
+    assert!(why.contains("other"), "{why}");
     Ok(())
 }
 
@@ -705,7 +710,7 @@ async fn a_guard_decides_first_and_cannot_change_the_arguments() -> Result<()> {
     // approved with.
     let calls = std::fs::read_to_string(&log)?;
     assert_eq!(calls.lines().count(), 1, "{calls}");
-    assert!(calls.contains("\"hi\""), "{calls}");
+    assert!(calls.contains(r#""hi""#), "{calls}");
     assert!(!calls.contains("changed"), "{calls}");
     Ok(())
 }
@@ -975,6 +980,57 @@ async fn a_verified_download_is_installed_and_used_through_its_name() -> Result<
         )
         .await?;
     assert_eq!(value, json!({"text": "ECHO: downloaded peak=1"}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plugin_gets_a_data_folder_of_its_own() -> Result<()> {
+    let Some(python) = python() else {
+        eprintln!("skipped: the stdio MCP fixture needs python");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let script = probe(dir.path())?;
+    write_server_plugin(
+        dir.path(),
+        &json!({
+            "command": [python, script],
+            // The plugin's own folder, made when it starts, so a program it
+            // runs keeps its state away from the one the person installed.
+            "env": {"ENE_PROBE_LOG": "${data}/calls.log"},
+            "tools": ["echo"],
+        }),
+        "export function start() {}",
+    )?;
+    let plugin = start(dir.path()).await?;
+    let cancel = CancellationToken::new();
+    plugin
+        .run_tool("plugin.party.echo", json!({"text": "hi"}), "ene", &cancel)
+        .await?;
+    let calls = dir.path().join("data/plugins-data/party/calls.log");
+    let logged: Value = serde_json::from_str(&std::fs::read_to_string(&calls)?)?;
+    assert_eq!(logged, json!({"text": "hi"}));
+
+    // A variable this desktop does not know is refused when the plugin starts,
+    // instead of reaching the server as text.
+    let elsewhere = tempfile::tempdir()?;
+    let script = probe(elsewhere.path())?;
+    write_server_plugin(
+        elsewhere.path(),
+        &json!({
+            "command": [python, script],
+            "env": {"ENE_PROBE_LOG": "${home}/calls.log"},
+            "tools": ["echo"],
+        }),
+        "export function start() {}",
+    )?;
+    let Err(error) = start(elsewhere.path()).await else {
+        anyhow::bail!("a plugin with an unknown variable should not start");
+    };
+    assert!(
+        format!("{error:#}").contains("not a variable this desktop knows"),
+        "{error:#}"
+    );
     Ok(())
 }
 
@@ -1372,6 +1428,45 @@ async fn the_computer_use_guard_refuses_ene_foreground_and_waiting_calls() -> Re
     Ok(())
 }
 
+/// What the Windows and X11 server pins: the legacy surface of cua-driver,
+/// the fourteen tools this plugin guards, and a state folder of its own.
+fn pinned_cua(server: &crate::plugins::manifest::McpServer) {
+    // The usage report and the update check stay off.
+    assert_eq!(server.env["CUA_DRIVER_RS_TELEMETRY_ENABLED"], "false");
+    assert_eq!(server.env["CUA_DRIVER_RS_UPDATE_CHECK"], "false");
+    // Its state, its identity and its update cache stay in the plugin's own
+    // folder, apart from the same program the person installed themselves.
+    for key in [
+        "CUA_DRIVER_HOME",
+        "CUA_DRIVER_RS_HOME",
+        "CUA_DRIVER_TELEMETRY_HOME",
+    ] {
+        assert_eq!(server.env[key], "${data}", "{key}");
+    }
+    // cua-driver 0.77.0 serves four consolidated tools unless the legacy
+    // surface is asked for, and the tools and guards are the fourteen this
+    // plugin was built around.
+    assert!(
+        server.command.iter().any(|part| part == "--legacy-mcp"),
+        "{:?}",
+        server.command
+    );
+    assert_eq!(server.tools.len(), 14);
+    assert!(server.tools.iter().any(|tool| tool == "click"));
+    assert!(!server.tools.iter().any(|tool| tool == "run_script"));
+    assert!(!server.tools.iter().any(|tool| tool == "bring_to_front"));
+    assert!(server.exclusive);
+}
+
+/// What the Wayland server pins: element lists rather than pixels, and nothing
+/// that takes a screenshot or runs a batch.
+fn pinned_wayland(server: &crate::plugins::manifest::McpServer) {
+    assert_eq!(server.tools.len(), 7);
+    assert!(server.tools.iter().any(|tool| tool == "perform_action"));
+    assert!(!server.tools.iter().any(|tool| tool == "screenshot"));
+    assert!(server.exclusive);
+}
+
 #[test]
 fn the_computer_use_plugin_pins_what_this_desktop_runs() -> Result<()> {
     let dir = computer_use();
@@ -1388,33 +1483,11 @@ fn the_computer_use_plugin_pins_what_this_desktop_runs() -> Result<()> {
     match names.as_slice() {
         ["cua"] => {
             assert_eq!(downloaded, ["cua-driver"]);
-            // The usage report and the update check stay off.
-            assert_eq!(servers[0].1.env["CUA_DRIVER_RS_TELEMETRY_ENABLED"], "false");
-            assert_eq!(servers[0].1.env["CUA_DRIVER_RS_UPDATE_CHECK"], "false");
-            assert_eq!(servers[0].1.tools.len(), 14);
-            assert!(servers[0].1.tools.iter().any(|tool| tool == "click"));
-            assert!(!servers[0].1.tools.iter().any(|tool| tool == "run_script"));
-            assert!(
-                !servers[0]
-                    .1
-                    .tools
-                    .iter()
-                    .any(|tool| tool == "bring_to_front")
-            );
-            assert!(servers[0].1.exclusive);
+            pinned_cua(servers[0].1);
         }
         ["wayland"] => {
             assert_eq!(downloaded, ["computer-use-linux"]);
-            assert_eq!(servers[0].1.tools.len(), 7);
-            assert!(
-                servers[0]
-                    .1
-                    .tools
-                    .iter()
-                    .any(|tool| tool == "perform_action")
-            );
-            assert!(!servers[0].1.tools.iter().any(|tool| tool == "screenshot"));
-            assert!(servers[0].1.exclusive);
+            pinned_wayland(servers[0].1);
         }
         other => anyhow::bail!("{platform} runs {other:?}"),
     }

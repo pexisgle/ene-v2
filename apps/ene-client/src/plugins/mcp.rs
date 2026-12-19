@@ -81,11 +81,6 @@ impl Tool {
         self.server.spec(&self.name)
     }
 
-    /// Why the plugin cannot be used, when this tool's server gave up.
-    pub(crate) fn failure(&self) -> Option<String> {
-        self.server.failure()
-    }
-
     /// Whether the server says the tool changes nothing.
     pub(crate) fn read_only(&self) -> bool {
         self.spec()
@@ -146,37 +141,76 @@ struct Running {
     strikes: Vec<Instant>,
 }
 
+/// The MCP servers a plugin started, and the tools they offer.
+///
+/// A server's process lives as long as this does, even one that offers none of
+/// the tools the plugin lists: it is then the only thing that can still say
+/// why, and killing it silently is how a plugin ends up declaring nothing.
+pub(super) struct Mcp {
+    tools: Vec<Tool>,
+    servers: Vec<Arc<Server>>,
+}
+
+impl std::ops::Deref for Mcp {
+    type Target = [Tool];
+
+    fn deref(&self) -> &[Tool] {
+        &self.tools
+    }
+}
+
+impl Mcp {
+    /// Why this plugin cannot be used, when one of its servers gave up or lists
+    /// nothing it offers.
+    pub(super) fn failure(&self) -> Option<String> {
+        self.servers.iter().find_map(|server| server.failure())
+    }
+}
+
 /// Starts the servers meant for this desktop and returns their listed tools.
 pub(super) async fn start(
     dir: &Path,
+    data: &Path,
     manifest: &Manifest,
     installs: &Installs,
     processes: &Processes,
-) -> Result<Vec<Tool>> {
-    let mut tools = Vec::new();
+) -> Result<Mcp> {
+    let mut started = Mcp {
+        tools: Vec::new(),
+        servers: Vec::new(),
+    };
     for (name, config) in manifest.servers() {
-        let server = Arc::new(Server::new(dir, name, config, installs, processes)?);
+        let server = Arc::new(Server::new(dir, data, name, config, installs, processes)?);
         server
             .begin()
             .await
             .with_context(|| format!("MCP server {name}"))?;
-        for tool in server.offered() {
+        let tools = server.offered();
+        if tools.is_empty() {
+            server.disown(format!(
+                "MCP server {name} offers none of the tools plugin.json lists ({})",
+                config.tools.join(", ")
+            ));
+        }
+        for tool in tools {
             ensure!(
-                tools.iter().all(|known: &Tool| known.name != tool),
+                started.tools.iter().all(|known: &Tool| known.name != tool),
                 "two MCP servers offer the tool {tool}"
             );
-            tools.push(Tool {
+            started.tools.push(Tool {
                 server: server.clone(),
                 name: tool,
             });
         }
+        started.servers.push(server);
     }
-    Ok(tools)
+    Ok(started)
 }
 
 impl Server {
     fn new(
         dir: &Path,
+        data: &Path,
         name: &str,
         config: &McpServer,
         installs: &Installs,
@@ -185,12 +219,12 @@ impl Server {
         let command = config
             .command
             .iter()
-            .map(|part| download::expand(part, installs))
+            .map(|part| download::expand(part, installs, data))
             .collect::<Result<Vec<_>>>()?;
         let env = config
             .env
             .iter()
-            .map(|(key, value)| Ok((key.clone(), download::expand(value, installs)?)))
+            .map(|(key, value)| Ok((key.clone(), download::expand(value, installs, data)?)))
             .collect::<Result<_>>()?;
         Ok(Self {
             name: name.to_owned(),
@@ -220,6 +254,14 @@ impl Server {
     /// Why this plugin can no longer be used, if it cannot.
     pub(super) fn failure(&self) -> Option<String> {
         self.live.lock().ok().and_then(|live| live.failure.clone())
+    }
+
+    /// Records that this server cannot serve the plugin at all, so the plugin
+    /// says why it does nothing instead of declaring nothing in silence.
+    fn disown(&self, reason: String) {
+        if let Ok(mut live) = self.live.lock() {
+            live.failure = Some(reason);
+        }
     }
 
     /// Starts the process once, so a plugin that cannot run is known at start.

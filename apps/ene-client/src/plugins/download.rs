@@ -409,21 +409,29 @@ pub(super) fn references(text: &str) -> Vec<&str> {
 }
 
 /// Replaces every `${download:<name>}` in `text` with the folder that download
-/// was installed into.
-pub(super) fn expand(text: &str, installs: &Installs) -> Result<String> {
+/// was installed into, and `${data}` with the plugin's own data folder. Any
+/// other `${…}` is refused: a variable this build does not know would reach the
+/// server as literal text, and it would then fail in a way nobody can read.
+pub(super) fn expand(text: &str, installs: &Installs, data: &Path) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find(PREFIX) {
+    while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
-        let after = &rest[start + PREFIX.len()..];
+        let after = &rest[start + 2..];
         let end = after
             .find('}')
-            .with_context(|| format!("{text} has an unfinished ${{download:…}}"))?;
+            .with_context(|| format!("{text} has an unfinished ${{…}}"))?;
         let name = &after[..end];
-        let dir = installs
-            .get(name)
-            .with_context(|| format!("{name} was not downloaded for this desktop"))?;
-        out.push_str(&dir.to_string_lossy());
+        if name == "data" {
+            out.push_str(&data.to_string_lossy());
+        } else if let Some(name) = name.strip_prefix("download:") {
+            let dir = installs
+                .get(name)
+                .with_context(|| format!("{name} was not downloaded for this desktop"))?;
+            out.push_str(&dir.to_string_lossy());
+        } else {
+            bail!("${{{name}}} is not a variable this desktop knows");
+        }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
@@ -447,13 +455,37 @@ mod tests {
             "a name that leaves the folder"
         );
         assert!(references("nothing").is_empty(), "no download at all");
+        assert!(
+            references("${data}/tool").is_empty(),
+            "the plugin's own folder is not a download"
+        );
         let installs = Installs::from([("tool".to_owned(), PathBuf::from("/data/tool/1.0"))]);
+        let private = Path::new("/data/plugins-data/party");
         assert_eq!(
-            expand("${download:tool}/tool", &installs).ok().as_deref(),
+            expand("${download:tool}/tool", &installs, private)
+                .ok()
+                .as_deref(),
             Some("/data/tool/1.0/tool")
         );
-        assert!(expand("${download:missing}", &installs).is_err());
-        assert!(expand("${download:tool", &installs).is_err());
+        assert!(expand("${download:missing}", &installs, private).is_err());
+        assert!(expand("${download:tool", &installs, private).is_err());
+        // A plugin's own folder is written as a whole word, wherever it goes.
+        assert_eq!(
+            expand("${data}/config", &installs, private).ok().as_deref(),
+            Some("/data/plugins-data/party/config")
+        );
+        assert_eq!(
+            expand("HOME=${data}", &installs, private).ok().as_deref(),
+            Some("HOME=/data/plugins-data/party")
+        );
+        // A variable this desktop does not know is refused rather than passed
+        // to the server as text.
+        assert!(expand("${home}/config", &installs, private).is_err());
+        assert!(expand("${datadir}", &installs, private).is_err());
+        assert_eq!(
+            expand("no variables", &installs, private).ok().as_deref(),
+            Some("no variables")
+        );
     }
 
     #[test]

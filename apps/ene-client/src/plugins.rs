@@ -356,6 +356,17 @@ pub(super) async fn forward_lock(catalog: Catalog, mut lock: crate::screen_lock:
     }
 }
 
+/// The folder a plugin keeps its own state in, created when it starts: what
+/// `${data}` means in its `command` and `env`. A program a plugin runs must not
+/// share the state of the same program the person installed for themselves, and
+/// the plugin's own folder may be read-only.
+fn private_data(data: &std::path::Path, id: &str) -> Result<PathBuf> {
+    let dir = data.join("plugins-data").join(id);
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("cannot make a data folder at {}", dir.display()))?;
+    Ok(dir)
+}
+
 /// A running plugin. Its thread stops when the last clone is dropped.
 #[derive(Clone)]
 pub(crate) struct ClientPlugin(Arc<Inner>);
@@ -366,7 +377,7 @@ struct Inner {
     dir: PathBuf,
     tools: Vec<js::Tool>,
     /// Tools the plugin's MCP servers offer; the servers stop with it.
-    mcp: Vec<mcp::Tool>,
+    mcp: mcp::Mcp,
     interprets: bool,
     inbox: std::sync::mpsc::Sender<js::Message>,
 }
@@ -417,7 +428,14 @@ impl ClientPlugin {
             awaiting: context.awaiting,
         })
         .await?;
-        let mcp = mcp::start(&dir, &manifest, &installs, &context.processes).await?;
+        let mcp = mcp::start(
+            &dir,
+            &private_data(&context.data, &manifest.id)?,
+            &manifest,
+            &installs,
+            &context.processes,
+        )
+        .await?;
         ensure!(
             mcp.iter()
                 .all(|tool| started.tools.iter().all(|own| own.name != tool.name())),
@@ -438,9 +456,10 @@ impl ClientPlugin {
         format!("plugin.{}.{tool}", self.0.id)
     }
 
-    /// Why this plugin cannot be used, when one of its MCP servers gave up.
+    /// Why this plugin cannot be used, when one of its MCP servers gave up or
+    /// lists none of the tools the plugin offers.
     pub(crate) fn unusable(&self) -> Option<String> {
-        self.0.mcp.iter().find_map(mcp::Tool::failure)
+        self.0.mcp.failure()
     }
 
     /// The tools this plugin registered, as device capabilities. The schema

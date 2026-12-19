@@ -142,8 +142,19 @@ async fn set_plugin(
     };
     network.plugin_catalog = catalog;
     network.plugins = selected.plugins.into();
-    if network.refresh_body_capabilities() {
+    let declared = network.refresh_body_capabilities();
+    if declared.changed {
         live.publish_device(&network.device);
+    }
+    // The host takes a declaration as a whole, so a plugin whose tools did not
+    // fit is said out loud instead of quietly missing.
+    if declared.left_out {
+        live.state
+            .updates
+            .send(Update::Notice(
+                "端末の能力が多すぎるため、一部のプラグインのツールを申告できませんでした。".into(),
+            ))
+            .await?;
     }
     live.plugins_changed.send_replace(network.plugins.clone());
     live.state

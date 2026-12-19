@@ -263,23 +263,7 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
             let id = row.id.clone();
             let remove_id = row.id.clone();
             let enabled = row.enabled;
-            let source = if row.bundled {
-                "組み込み"
-            } else {
-                "ユーザー"
-            };
-            let name = format!("{}  {}", row.name, row.version);
-            // Why it cannot run, or what it is fetching now.
-            let state = row
-                .status
-                .clone()
-                .or_else(|| row.download.describes(&row.id));
-            let note = match (row.enabled && !row.active, state) {
-                (true, Some(reason)) => format!("{source}・読み込み失敗（{reason}）"),
-                (true, None) => format!("{source}・読み込み失敗"),
-                (false, Some(reason)) => reason,
-                (false, None) => source.to_owned(),
-            };
+            let note = note(row);
             // What turning it on does here, shown before anything is fetched.
             let to_enable = row.to_enable.clone();
             div()
@@ -301,7 +285,7 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                                 .text_sm()
                                 .text_color(theme.ink)
                                 .truncate()
-                                .child(name.clone()),
+                                .child(format!("{}  {}", row.name, row.version)),
                         )
                         .child(
                             div()
@@ -333,6 +317,7 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                     }),
                 ))
                 .when(row.removable, |this| {
+                    let name = format!("{}  {}", row.name, row.version);
                     this.child(widgets::action_button(
                         format!("desktop-plugin-remove-{remove_id}"),
                         "登録解除",
@@ -356,6 +341,27 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                 .into_any_element()
         })
         .collect()
+}
+
+/// The line under a desktop plugin's name: where it came from, why it cannot
+/// run, or what it is fetching right now.
+fn note(row: &crate::plugins::Row) -> String {
+    let source = if row.bundled {
+        "組み込み"
+    } else {
+        "ユーザー"
+    };
+    // Why it cannot run, or what it is fetching now.
+    let state = row
+        .status
+        .clone()
+        .or_else(|| row.download.describes(&row.id));
+    match (row.enabled && !row.active, state) {
+        (true, Some(reason)) => format!("{source}・読み込み失敗（{reason}）"),
+        (true, None) => format!("{source}・読み込み失敗"),
+        (false, Some(reason)) => reason,
+        (false, None) => source.to_owned(),
+    }
 }
 
 fn danger_card(theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -395,4 +401,39 @@ fn danger_card(theme: &Theme, cx: &Context<Window>) -> AnyElement {
             |window, gpui, cx| window.confirm_reset(gpui, cx),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::{Row, download};
+
+    fn row(download: download::Progress) -> Row {
+        Row {
+            id: "computer-use".into(),
+            name: "画面操作".into(),
+            version: "1.0.0".into(),
+            bundled: true,
+            enabled: false,
+            active: false,
+            removable: false,
+            status: None,
+            to_enable: None,
+            download,
+        }
+    }
+
+    /// What went wrong outranks nothing at all: a plugin that cannot run says
+    /// why, before it says where it came from.
+    #[test]
+    fn a_plugin_that_cannot_run_says_why() {
+        let mut broken = row(download::Progress::default());
+        broken.enabled = true;
+        assert_eq!(note(&broken), "組み込み・読み込み失敗");
+        broken.status = Some("目の前の窓を読めません".into());
+        assert_eq!(
+            note(&broken),
+            "組み込み・読み込み失敗（目の前の窓を読めません）"
+        );
+    }
 }
