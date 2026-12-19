@@ -449,6 +449,9 @@ fn failure_report(failure: &anyhow::Error) -> &'static str {
         crate::model::TOOL_ROUND_LIMIT => {
             "操作の回数が1回の作業の上限に達したため止めました。途中までの操作は反映されている場合があります。"
         }
+        crate::model::TOOL_CALL_AS_TEXT => {
+            "作業モデルが操作の指示を正しい形式で出せなかったため止めました。別のモデルを作業に割り当てると改善する場合があります。"
+        }
         _ => "作業を完了できませんでした。外部操作の結果を確認してください。",
     }
 }
@@ -687,6 +690,8 @@ mod tests {
         assert!(failure_report(&context).contains("長さを超えた"));
         let rounds = anyhow::anyhow!(crate::model::TOOL_ROUND_LIMIT);
         assert!(failure_report(&rounds).contains("上限"));
+        let as_text = anyhow::anyhow!(crate::model::TOOL_CALL_AS_TEXT);
+        assert!(failure_report(&as_text).contains("正しい形式で出せなかった"));
         let other = anyhow::anyhow!("socket closed");
         assert!(failure_report(&other).contains("外部操作の結果を確認"));
     }

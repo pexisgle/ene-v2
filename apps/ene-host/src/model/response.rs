@@ -121,6 +121,7 @@ impl Model {
         let mut tool_context = 0;
         let mut image_message: Option<usize> = None;
         let mut rounds = 0;
+        let mut corrected = false;
         loop {
             let response = tokio::select! {
                 () = cancel.cancelled() => anyhow::bail!("turn cancelled"),
@@ -135,10 +136,18 @@ impl Model {
             usage.tokens = usage.tokens.max(reported.unwrap_or(estimated));
             match response.stop() {
                 StopReason::Stop | StopReason::Length => {
-                    return Ok(ModelReply {
-                        text: response.text(),
+                    if let Some(reply) = finish(
+                        response,
+                        &mut request,
                         usage,
-                    });
+                        progress.as_ref(),
+                        &mut corrected,
+                        rounds,
+                    )
+                    .await?
+                    {
+                        return Ok(reply);
+                    }
                 }
                 StopReason::ToolUse => {
                     rounds += 1;
@@ -243,6 +252,53 @@ impl Model {
     }
 }
 
+/// The reply a turn ends on, or `None` when the model wrote its tool call out
+/// as words instead: that answer is not kept, and the turn is asked again.
+async fn finish(
+    response: CompletionResponse,
+    request: &mut CompletionRequest,
+    usage: TurnUsage,
+    progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
+    corrected: &mut bool,
+    rounds: usize,
+) -> Result<Option<ModelReply>> {
+    let text = response.text();
+    if !leaks_tool_call_markup(&text) {
+        return Ok(Some(ModelReply { text, usage }));
+    }
+    // Only the fact and the size are logged, never the markup.
+    tracing::warn!(len = text.len(), "the reply held a tool call as text");
+    ask_again(request, progress, corrected, rounds).await?;
+    Ok(None)
+}
+
+/// Asks the turn for the call the model wrote out as words instead.
+///
+/// Nothing of that reply is kept: what already reached a listener is
+/// retracted, as it is when a reply turns out to be acting through a tool, and
+/// only the note that asks for the call reaches the model. A turn may be asked
+/// once: a reply that comes back as words again, or one with no round left to
+/// call in, ends the turn on [`TOOL_CALL_AS_TEXT`].
+async fn ask_again(
+    request: &mut CompletionRequest,
+    progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
+    corrected: &mut bool,
+    rounds: usize,
+) -> Result<()> {
+    ensure!(
+        !*corrected && rounds < MAX_TOOL_ROUNDS && !request.tools.is_empty(),
+        TOOL_CALL_AS_TEXT
+    );
+    *corrected = true;
+    if let Some(progress) = progress {
+        let _cleared = progress.send(None).await;
+    }
+    request
+        .chat_history
+        .push(Arc::new(Message::user(TOOL_CALL_AS_TEXT_NOTE)));
+    Ok(())
+}
+
 /// Characters a listener can start speaking on before the rest of the reply
 /// exists: a clause or a sentence boundary.
 const CLAUSE_BREAKS: &[char] = &[
@@ -326,6 +382,82 @@ const MAX_TOOL_ROUNDS: usize = 8;
 /// The failures a tool turn ends with on its own, which a work report names.
 pub(crate) const TOOL_ROUND_LIMIT: &str = "tool round limit reached";
 pub(crate) const TOOL_CONTEXT_EXCEEDED: &str = "tool outputs exceed context";
+
+/// The failure of a turn whose model would not call its tool: it wrote the
+/// call out as words, twice, or had no round left to do it properly.
+pub(crate) const TOOL_CALL_AS_TEXT: &str = "tool call written as text";
+
+/// What the model reads when its own call came back as words, so the next
+/// round goes through the tool interface or answers plainly.
+const TOOL_CALL_AS_TEXT_NOTE: &str = "Your last message contained a tool call written as text. Call the tool through the tool interface, or answer in plain words.";
+
+/// The tokens a model writes when it renders a call instead of making one.
+///
+/// DeepSeek's older models spell their call tokens out in full: the bars and
+/// the separator below, around the name of the call. The markup its
+/// OpenAI-compatible gateway leaks is a tag built the same way.
+const CALL_AS_TEXT_TOKENS: &[&str] = &[
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁call▁end｜>",
+];
+
+/// The marker those tags are built from, written with one bar or two:
+/// `<｜｜DSML｜｜invoke …>` and `<｜DSML｜tool_calls>`.
+const CALL_AS_TEXT_MARKER: &str = "▁DSML";
+
+/// The bars a marker is written between: the fullwidth bar DSML writes, its
+/// ASCII form, and the box drawing bar a copy of it sometimes comes out as.
+const CALL_BARS: &[char] = &['｜', '|', '│'];
+
+/// The names a leaked call's tags carry, after the marker.
+const CALL_TAG_NAMES: &[&str] = &[
+    "invoke",
+    "parameter",
+    "calls",
+    "tool_calls",
+    "function",
+    "arguments",
+    "result",
+];
+
+/// Whether `text` holds a tool call the model wrote as words instead of
+/// calling the tool.
+///
+/// Only the shapes a leaked call takes count: one of the special tokens, or a
+/// tag that opens with `<` and a bar or two around the marker and then names a
+/// part of a call. A reply that merely mentions DSML in ordinary words says
+/// nothing here, so it answers as it stands.
+pub(crate) fn leaks_tool_call_markup(text: &str) -> bool {
+    CALL_AS_TEXT_TOKENS.iter().any(|token| text.contains(token))
+        || text
+            .match_indices(CALL_AS_TEXT_MARKER)
+            .any(|(index, _)| is_call_tag(text, index))
+}
+
+/// The bars, the separator DSML writes between the words of a tag, and plain
+/// spacing: what may stand between a tag's `<` and its name.
+fn is_call_space(c: char) -> bool {
+    CALL_BARS.contains(&c) || c == '▁' || c.is_whitespace()
+}
+
+/// Whether the marker at `index` is the name of a tag a leaked call is written
+/// with: it follows a `<` or `</` and a bar, and names one of the tags a call
+/// is made of.
+fn is_call_tag(text: &str, index: usize) -> bool {
+    // The tag opens with `<` or closes with `</`, then the bars and the marker.
+    let before = text[..index].trim_end_matches(is_call_space);
+    if !before.ends_with('<') && !before.ends_with("</") {
+        return false;
+    }
+    let after = text[index + CALL_AS_TEXT_MARKER.len()..].trim_start_matches(is_call_space);
+    CALL_TAG_NAMES.iter().any(|name| {
+        after
+            .get(..name.len())
+            .is_some_and(|it| it.eq_ignore_ascii_case(name))
+    })
+}
 
 /// The most one tool output may contribute to the context, in bytes.
 const TOOL_OUTPUT_BYTES: usize = 12_000;
@@ -538,6 +670,77 @@ mod tests {
         assert_eq!(truncate("あいうえお", 0), "");
         assert_eq!(truncate("あいうえお", 99), "あいうえお");
         assert_eq!(truncate("abcdef", 3), "abc");
+    }
+
+    /// `text` with `|` for each fullwidth bar and `^` for the separator a
+    /// tokenizer writes between the words of a token: neither is
+    /// distinguishable in a source file.
+    fn written(text: &str) -> String {
+        text.replace('|', "\u{FF5C}").replace('^', "\u{2581}")
+    }
+
+    /// The answer the work model of the run this covers ended a turn with: a
+    /// call for a hotkey, written out instead of made.
+    fn leaked_call() -> String {
+        written(concat!(
+            "<|^DSML^| calls>\n",
+            "<|^DSML^| invoke name=\"hotkey\" string=\"true\">true</|^DSML^| parameter>\n",
+            "<|^DSML^| parameter name=\"keys\">[\"ctrl\",\"n\"]</|^DSML^| parameter>\n",
+            "</|^DSML^| invoke>\n",
+            "</|^DSML^| calls>",
+        ))
+    }
+
+    /// A call written as words is recognised in every shape the gateway's
+    /// models write it, so the turn asks for the call it meant instead of
+    /// ending on the markup.
+    #[test]
+    fn a_tool_call_written_as_words_is_recognised() {
+        assert!(leaks_tool_call_markup(&leaked_call()));
+        // The variants: two bars around the marker, one bar, the closing tag
+        // alone, and a marker with no bar at all.
+        for variant in [
+            "<||^DSML|| calls>",
+            "<|^DSML^|invoke name=\"click\" string=\"true\">x</|^DSML^|invoke>",
+            "</|^DSML^| invoke>",
+            "<||^DSML^|parameter name=\"keys\">[\"ctrl\",\"n\"]",
+            "<^DSML^invoke name=\"click\">x</invoke>",
+        ] {
+            assert!(
+                leaks_tool_call_markup(&written(variant)),
+                "{variant} is a leaked call"
+            );
+        }
+        // The tokens DeepSeek's older models write in place of a call.
+        for token in [
+            "<|tool^calls^begin|>",
+            "<|tool^calls^end|>",
+            "<|tool^call^begin|>",
+            "<|tool^call^end|>",
+        ] {
+            assert!(
+                leaks_tool_call_markup(&written(token)),
+                "{token} is a leaked call"
+            );
+        }
+    }
+
+    /// A reply that only talks about DSML, or that happens to hold a bar or the
+    /// marker, is an answer: reading it as a leak would throw away what the
+    /// model meant to say.
+    #[test]
+    fn ordinary_words_are_not_a_leaked_call() {
+        for text in [
+            written("DSML is how this gateway spells a tool call."),
+            written("The DSML markup and the ^DSML marker are one family."),
+            written("The log line mentions ^DSML and nothing else."),
+            written("I could not reach the window; shall I try again?"),
+            written("a | b, and < < , and 12345"),
+            written("^DSML^| is a marker, |^DSML| too"),
+            written("|^DSML>invoke"),
+        ] {
+            assert!(!leaks_tool_call_markup(&text), "{text} is ordinary words");
+        }
     }
 
     /// One tool definition whose JSON runs to about `bytes` bytes.
