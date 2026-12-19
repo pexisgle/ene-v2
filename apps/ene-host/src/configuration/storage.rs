@@ -2,9 +2,40 @@ use super::{Actor, Result, invalid, store, w};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+/// The records that remember a bundled character or companion the person
+/// deleted, so the next start leaves it out instead of creating it again.
+const DISMISSED: &str = "bundled_dismissed";
+
 pub(crate) fn identifier(value: &str) -> Result<&str> {
     ene_core::id::validate_id(value).map_err(|_| invalid("invalid identifier"))?;
     Ok(value)
+}
+
+/// The record id that marks one bundled record as deleted.
+pub(crate) fn dismissal(kind: &str, id: &str) -> String {
+    format!("{kind}:{id}")
+}
+
+/// Whether the person deleted the bundled record `kind`/`id`.
+pub(crate) async fn dismissed(
+    db: &mut sqlx::SqliteConnection,
+    kind: &str,
+    id: &str,
+) -> Result<bool> {
+    Ok(store::get::<bool>(db, DISMISSED, &dismissal(kind, id))
+        .await?
+        .unwrap_or_default())
+}
+
+/// Remembers a bundled record the person deleted, so it stays deleted.
+pub(crate) async fn dismiss(db: &mut sqlx::SqliteConnection, kind: &str, id: &str) -> Result<()> {
+    store::put(db, DISMISSED, &dismissal(kind, id), &true).await
+}
+
+/// Takes back a dismissal: a record the person creates again with the same id
+/// is theirs from then on.
+pub(crate) async fn undismiss(db: &mut sqlx::SqliteConnection, kind: &str, id: &str) -> Result<()> {
+    store::delete(db, DISMISSED, &dismissal(kind, id)).await
 }
 
 pub(crate) fn rule_id(rule: &w::Rule) -> Result<String> {
@@ -60,6 +91,10 @@ pub(crate) async fn save<T: Serialize + Sync>(
 pub(crate) async fn save_setting<T: store::Setting>(db: &SqlitePool, mut value: T) -> Result<T> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     store::put_setting(&mut tx, &mut value).await?;
+    // A bundled companion saved again with its own id is the person's own.
+    if T::KIND == "companion" {
+        undismiss(&mut tx, T::KIND, value.id()).await?;
+    }
     tx.commit().await?;
     Ok(value)
 }
