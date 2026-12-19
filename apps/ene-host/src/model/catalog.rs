@@ -186,16 +186,15 @@ fn effort_rpc(effort: Effort) -> ReasoningEffort {
 /// it lists.
 ///
 /// A gateway serves model ids the catalog files under someone else's vendor, so
-/// a model reached on one is looked up by id alone: its own id first, then the
-/// id without a `vendor/` prefix, in any case. Several providers may list the
-/// same id with different windows; the smallest is taken, because a prompt
-/// sized for the smaller one still fits the larger. They may also disagree on
-/// pictures, because a reseller can strip them; the id is taken to read them
-/// when at least half of its rows say so, so that no single row decides.
+/// a model reached on one is looked up by id alone: the id without a `vendor/`
+/// prefix, in any case, and every row of that model votes whichever prefix its
+/// provider writes. Several providers may list the same id with different
+/// windows; the smallest is taken, because a prompt sized for the smaller one
+/// still fits the larger. They may also disagree on pictures, because a
+/// reseller can strip them; the id is taken to read them when at least half of
+/// its rows say so, so that no single row decides.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModelIndex {
-    /// What every full id is known to be.
-    exact: HashMap<String, Known>,
     /// What every id without its `vendor/` prefix is known to be.
     bare: HashMap<String, Known>,
 }
@@ -227,35 +226,30 @@ impl ModelIndex {
         let mut index = Self::default();
         for spec in catalog.iter() {
             let window = spec.context_window.filter(|window| *window > 0);
-            let pictures = spec.input.image;
-            let bare = bare(&spec.id);
             index
-                .exact
-                .entry(spec.id.to_ascii_lowercase())
+                .bare
+                .entry(bare(&spec.id))
                 .or_default()
-                .add(window, pictures);
-            index.bare.entry(bare).or_default().add(window, pictures);
+                .add(window, spec.input.image);
         }
         index
     }
 
-    /// The window the catalog knows for `model`, by its id or the id without a
+    /// The window the catalog knows for `model`, by the id without its
     /// `vendor/` prefix.
     pub(crate) fn window(&self, model: &str) -> Option<u32> {
         self.known(model).and_then(|known| known.window)
     }
 
-    /// Whether the catalog knows `model` reads pictures, by its id or the id
-    /// without a `vendor/` prefix; `None` when it lists no such id.
+    /// Whether the catalog knows `model` reads pictures, by the id without its
+    /// `vendor/` prefix; `None` when it lists no such id.
     pub(crate) fn images(&self, model: &str) -> Option<bool> {
         self.known(model)
             .map(|known| known.pictures * 2 >= known.rows)
     }
 
     fn known(&self, model: &str) -> Option<&Known> {
-        self.exact
-            .get(&model.to_ascii_lowercase())
-            .or_else(|| self.bare.get(&bare(model)))
+        self.bare.get(&bare(model))
     }
 }
 
@@ -358,11 +352,12 @@ mod tests {
     }
 
     /// A catalog whose rows are the given `(vendor, id, window, pictures)`
-    /// quadruples.
+    /// quadruples. The vendor is declared, so a row of a reseller this build
+    /// has no preset for is filed like any other.
     fn index_of(rows: &[(&str, &str, u32, bool)]) -> ModelIndex {
         let mut catalog = Catalog::builtin().clone();
         for (vendor, id, window, pictures) in rows {
-            let provider = ProviderId::catalog(vendor).expect("a known vendor");
+            let provider = ProviderId::declare(vendor).expect("a vendor");
             let mut spec = ModelSpec::new(provider, *id).with_context_window(*window);
             spec.input.image = *pictures;
             catalog.insert(spec);
@@ -380,12 +375,14 @@ mod tests {
         ]);
         assert_eq!(windows.window("work-model"), Some(128_000));
         assert_eq!(windows.window("WORK-MODEL"), Some(128_000));
-        assert_eq!(windows.window("acme/work-model"), Some(200_000));
+        // The prefixed spelling is the same model, so it takes the same rows.
+        assert_eq!(windows.window("acme/work-model"), Some(128_000));
         assert_eq!(windows.window("nobody/knows-this"), None);
     }
 
-    /// A model id a gateway prefixes is found without its prefix, and an id
-    /// several providers size differently takes the smallest window.
+    /// A model id a gateway prefixes is found without its prefix, and every row
+    /// of that model votes whatever prefix its provider writes, so the smallest
+    /// window wins for the id.
     #[test]
     fn a_prefixed_id_is_found_without_its_prefix_and_the_smallest_window_wins() {
         let windows = index_of(&[
@@ -404,16 +401,45 @@ mod tests {
             ("groq", "deepseek-v4.1-flash-1017", 131_072, false),
             ("deepseek", "someone/solo-model", 32_768, false),
         ]);
-        // The full id across its providers: the smallest of the two.
+        // The full id across its providers: the smallest of the three.
         assert_eq!(
             windows.window("deepseek/deepseek-v4.1-flash-1017"),
             Some(65_536)
         );
-        // An id a provider lists itself is answered exactly, not by prefix.
-        assert_eq!(windows.window("deepseek-v4.1-flash-1017"), Some(131_072));
+        // An id a provider lists itself is one row of the same model, not an
+        // answer of its own.
+        assert_eq!(windows.window("deepseek-v4.1-flash-1017"), Some(65_536));
         // An id only ever listed with a prefix is still found without it.
         assert_eq!(windows.window("solo-model"), Some(32_768));
         assert_eq!(windows.window("someone/solo-model"), Some(32_768));
+    }
+
+    /// One row writing a model's id bare and two others prefixing it, as the
+    /// real catalog lists `deepseek-v4.1-flash-1017`: the lone text-only row
+    /// cannot decide that the model reads no pictures.
+    #[test]
+    fn no_single_row_decides_whether_a_model_reads_pictures() {
+        let index = index_of(&[
+            ("azure", "deepseek-v4.1-flash-1017", 1_000_000, false),
+            (
+                "openrouter",
+                "deepseek/deepseek-v4.1-flash-1017",
+                1_048_576,
+                true,
+            ),
+            (
+                "together",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                1_048_576,
+                true,
+            ),
+        ]);
+        assert_eq!(index.images("deepseek-v4.1-flash-1017"), Some(true));
+        assert_eq!(
+            index.images("deepseek/deepseek-v4.1-flash-1017"),
+            Some(true)
+        );
+        assert_eq!(index.window("deepseek-v4.1-flash-1017"), Some(1_000_000));
     }
 
     /// An id reads pictures when at least half of its rows say so, so that one
