@@ -68,7 +68,8 @@ export function start(ene) {
     if (ene.desktop.ownsProcess(pid)) {
       throw new Error(
         "ene and the processes it started are off limits: their windows are the " +
-          "approval cards, the settings and this desktop itself. Choose another app.",
+          "approval cards, the settings and this desktop itself. Choose another app, " +
+          "and if the step is inside one of ene's own windows, ask the user to do it.",
       );
     }
   };
@@ -81,14 +82,18 @@ export function start(ene) {
       if (key === "delivery_mode" && item === "foreground") {
         throw new Error(
           "foreground delivery is refused: it can reach ene's own window above " +
-            "the target. Keep to background delivery, and tell the user when an " +
-            "app only answers in the foreground.",
+            "the target. Look in get_window_state for a control that does the same " +
+            "thing (a button or menu item such as \"New tab\") and act on it by " +
+            "element_token in the background; if none exists, tell the user that " +
+            "window must be in front and ask them to do that step.",
         );
       }
       if (FRONT_KEYS.indexOf(key) >= 0 && item !== false && item != null) {
         throw new Error(
           `"${key}" is refused: bringing a window to the front can land on ene's ` +
-            "own window. Operate on it in the background instead.",
+            "own window. Operate on it in the background instead, through the " +
+            "element_token of the control you need; if there is none, ask the user " +
+            "to bring that window to the front.",
         );
       }
       refuseFront(item, depth + 1);
@@ -102,7 +107,8 @@ export function start(ene) {
     if (ene.desktop.awaitingUser()) {
       throw new Error(
         "the user is answering an approval card or in the settings. Wait for " +
-          "their answer, then try again.",
+          "their answer, then try again; if the card stays open, tell the user " +
+          "what you are waiting for.",
       );
     }
   };

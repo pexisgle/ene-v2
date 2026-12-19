@@ -1376,10 +1376,13 @@ async fn the_computer_use_guard_refuses_ene_foreground_and_waiting_calls() -> Re
         ("perform_action", "get_app_state"),
     ] {
         // ene itself, and the processes it started, are off limits: their
-        // windows are the approval cards, the settings and this desktop.
+        // windows are the approval cards, the settings and this desktop. The
+        // refusal names what to do instead.
         for tool in [action, read] {
-            let refused = screen(&plugin, &cancel, tool, json!({"pid": own})).await;
-            assert!(reason(refused).contains("off limits"), "{tool}");
+            let refusal = reason(screen(&plugin, &cancel, tool, json!({"pid": own})).await);
+            assert!(refusal.contains("off limits"), "{tool}: {refusal}");
+            assert!(refusal.contains("Choose another app"), "{tool}: {refusal}");
+            assert!(refusal.contains("ask the user"), "{tool}: {refusal}");
         }
         // A target that cannot be named is refused too.
         let refused = screen(&plugin, &cancel, action, json!({})).await;
@@ -1387,7 +1390,9 @@ async fn the_computer_use_guard_refuses_ene_foreground_and_waiting_calls() -> Re
             reason(refused).contains("which app this is for"),
             "{action}"
         );
-        // Nor may a call bring a window to the front of the user's screen.
+        // Nor may a call bring a window to the front of the user's screen: the
+        // refusal points at the control that does the same thing in the
+        // background, and at the person when there is none.
         let foreground = screen(
             &plugin,
             &cancel,
@@ -1395,15 +1400,21 @@ async fn the_computer_use_guard_refuses_ene_foreground_and_waiting_calls() -> Re
             json!({"pid": OTHER, "delivery_mode": "foreground"}),
         )
         .await;
-        assert!(reason(foreground).contains("foreground"));
-        let raised = screen(
-            &plugin,
-            &cancel,
-            action,
-            json!({"pid": OTHER, "raise_window": true}),
-        )
-        .await;
-        assert!(reason(raised).contains("raise_window"));
+        let refusal = reason(foreground);
+        assert!(refusal.contains("get_window_state"), "{refusal}");
+        assert!(refusal.contains("element_token"), "{refusal}");
+        let refusal = reason(
+            screen(
+                &plugin,
+                &cancel,
+                action,
+                json!({"pid": OTHER, "raise_window": true}),
+            )
+            .await,
+        );
+        assert!(refusal.contains("raise_window"), "{refusal}");
+        assert!(refusal.contains("element_token"), "{refusal}");
+        assert!(refusal.contains("ask the user"), "{refusal}");
         // Another application runs, with exactly the arguments it was given.
         assert!(
             screen(&plugin, &cancel, action, json!({"pid": OTHER}))
@@ -1461,25 +1472,37 @@ async fn the_computer_use_guard_refuses_ene_foreground_and_waiting_calls() -> Re
         "a refused call reached the server: {calls}"
     );
 
-    // While a card or the settings waits for the person, nothing changes
-    // anything; a read still passes, for either server.
+    card_waiting_refuses_actions(dir.path(), &cancel).await
+}
+
+/// While a card or the settings waits for the person, nothing changes
+/// anything: each server's actions are refused with what to wait for, and a
+/// read still passes.
+async fn card_waiting_refuses_actions(
+    dir: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let (effects, _shown) = mpsc::unbounded_channel();
     let awaiting = super::Awaited(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
         true,
     )));
     let context = Context {
         awaiting,
-        ..Context::new(dir.path().join("data"), effects)
+        ..Context::new(dir.join("data"), effects)
     };
-    let plugin = ClientPlugin::start(dir.path().to_owned(), context).await?;
+    let plugin = ClientPlugin::start(dir.to_owned(), context).await?;
     for (action, read) in [
         ("click", "get_window_state"),
         ("perform_action", "get_app_state"),
     ] {
-        let refused = screen(&plugin, &cancel, action, json!({"pid": OTHER})).await;
-        assert!(reason(refused).contains("answering"), "{action}");
+        let refused = screen(&plugin, cancel, action, json!({"pid": OTHER})).await;
+        let refusal = refused
+            .expect_err("the guard refuses this call")
+            .to_string();
+        assert!(refusal.contains("answering"), "{refusal}");
+        assert!(refusal.contains("Wait for their answer"), "{refusal}");
         assert!(
-            screen(&plugin, &cancel, read, json!({"pid": OTHER}))
+            screen(&plugin, cancel, read, json!({"pid": OTHER}))
                 .await
                 .is_ok(),
             "{read}"
