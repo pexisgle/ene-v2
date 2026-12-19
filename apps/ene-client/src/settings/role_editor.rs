@@ -17,6 +17,12 @@ const CONTEXT: usize = 2;
 /// What the context window field asks for.
 const CONTEXT_LABEL: &str = "文脈ウィンドウ（トークン。空欄なら接続先か models.dev から取得）";
 
+/// What the pictures control offers: 自動 leaves the answer to the host, which
+/// reads it from the model, and the other two overrule it either way.
+const PICTURES: [&str; 3] = ["自動", "渡す", "渡さない"];
+
+const PICTURES_LABEL: &str = "画像（画面のスクリーンショットなど）";
+
 pub(super) fn available(
     presets: &[w::ProviderPreset],
     plugins: &[w::Plugin],
@@ -218,7 +224,8 @@ fn chosen<'a>(settings: &'a Settings, cx: &App) -> Option<&'a w::ModelInfo> {
 }
 
 /// The context window of a language model: the number the host resolved and
-/// where it learned it, over the field a person may type their own into.
+/// where it learned it, over the field a person may type their own into, and
+/// what the model is given of a picture beside it.
 fn context_setting(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
     if settings.role.kind() != Some(w::ModelKind::Language) {
         return None;
@@ -227,22 +234,27 @@ fn context_setting(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         .fields
         .get(CONTEXT)
         .map(|(_, field)| widgets::labeled_field(CONTEXT_LABEL, field.render(), theme));
-    let note = context_note(settings, cx).map(|note| {
-        div()
-            .w_full()
-            .text_xs()
-            .text_color(theme.ink_muted)
-            .child(note)
-    });
+    let note = context_note(settings, cx);
     Some(
         div()
             .w_full()
             .v_flex()
             .gap(px(6.))
             .children(field)
-            .children(note)
+            .children(note.map(|note| hint(note, theme)))
+            .child(hint(pictures_note(settings, cx).to_owned(), theme))
             .into_any_element(),
     )
+}
+
+/// A muted line under a field: what is in effect, in a few words.
+fn hint(text: String, theme: &Theme) -> AnyElement {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(theme.ink_muted)
+        .child(text)
+        .into_any_element()
 }
 
 /// What the settings say the model's context holds, and where the number came
@@ -350,6 +362,107 @@ fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         .collect()
 }
 
+/// The settings JSON with the assignment's picture answer set to `choice`:
+/// `true` or `false` for the answers a person gives, and absent for 自動,
+/// which leaves the host to read the model.
+fn with_pictures(json: &str, choice: &str) -> Option<String> {
+    let mut map: serde_json::Map<String, serde_json::Value> = if json.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_str(json).ok()?
+    };
+    match choice {
+        "渡す" => map.insert("image_input".into(), true.into()),
+        "渡さない" => map.insert("image_input".into(), false.into()),
+        _ => map.remove("image_input"),
+    };
+    Some(if map.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Object(map).to_string()
+    })
+}
+
+/// Whether the assignment's settings answer the picture question, when the
+/// person gave an answer at all.
+fn pictured(json: &str) -> Option<bool> {
+    let saved: serde_json::Value = serde_json::from_str(json).ok()?;
+    saved.get("image_input")?.as_bool()
+}
+
+/// The pictures the assignment gives the model: the answer typed here, else
+/// what the host listed the model as reading.
+fn pictures_in_effect(settings: &Settings, cx: &App) -> bool {
+    match pictured(&settings_json(settings, cx)) {
+        Some(answer) => answer,
+        None => chosen(settings, cx).is_some_and(|model| model.image_input),
+    }
+}
+
+/// What the model is given of a tool's picture, and the one thing a person
+/// should know before passing them.
+fn pictures_note(settings: &Settings, cx: &App) -> &'static str {
+    match pictures_in_effect(settings, cx) {
+        true => {
+            "画像あり（渡す画像は画面のスクリーンショットで、モデルのプロバイダーへ送信されます）"
+        }
+        false => "画像なし（画面のスクリーンショットは文字だけで渡されます）",
+    }
+}
+
+/// The settings JSON the form holds, as a person may have edited it.
+fn settings_json(settings: &Settings, cx: &App) -> String {
+    settings
+        .fields
+        .get(SETTINGS)
+        .map_or_else(String::new, |(_, field)| field.text(cx))
+}
+
+/// A picker for the pictures a language model is given, written into its JSON.
+fn pictures_setting(
+    settings: &Settings,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> Option<AnyElement> {
+    if settings.role.kind() != Some(w::ModelKind::Language) {
+        return None;
+    }
+    let selected = match pictured(&settings_json(settings, cx)) {
+        Some(true) => "渡す",
+        Some(false) => "渡さない",
+        None => "自動",
+    };
+    let select = widgets::deferred_value(cx, |window, value: &String, gpui, cx| {
+        let editor = window.editor();
+        let json = editor
+            .fields
+            .get(SETTINGS)
+            .map_or_else(String::new, |(_, field)| field.text(cx));
+        if let Some(json) = with_pictures(&json, value) {
+            editor.set_field_value(SETTINGS, json, gpui, cx);
+        }
+        cx.notify();
+    });
+    Some(widgets::labeled_field(
+        PICTURES_LABEL,
+        Picker {
+            id: "role-pictures",
+            selected: selected.to_owned(),
+            placeholder: "自動",
+            choices: PICTURES
+                .iter()
+                .map(|choice| Choice {
+                    value: (*choice).to_owned(),
+                    label: (*choice).to_owned(),
+                    detail: None,
+                })
+                .collect(),
+            on_select: select,
+        },
+        theme,
+    ))
+}
+
 pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let theme = Theme::strawberry_milk();
     div()
@@ -434,6 +547,7 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .children(install_row(settings, &theme, cx))
         .children(choice_settings(settings, &theme, cx))
         .children(context_setting(settings, &theme, cx))
+        .children(pictures_setting(settings, &theme, cx))
         .children(settings_json)
         .child(widgets::action_button(
             "role-fetch-models",
@@ -809,6 +923,35 @@ mod tests {
         assert!(with_context(r#"{"language":"ja"}"#, "16").is_none());
         assert!(with_context(r#"{"language":"ja"}"#, "lots").is_none());
         assert!(with_context("not json", "128000").is_none());
+    }
+
+    /// The picture answer a person gives is kept in the assignment's settings
+    /// JSON, and 自動 clears it so the host reads the model again.
+    #[test]
+    fn a_picture_answer_is_written_into_the_settings_json() {
+        let json = with_pictures(r#"{"language":"ja"}"#, "渡す").expect("json");
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"image_input":true,"language":"ja"}"#)
+        );
+        assert_eq!(pictured(&json), Some(true));
+        let json = with_pictures(&json, "渡さない").expect("json");
+        assert_eq!(
+            same_json(&json),
+            same_json(r#"{"image_input":false,"language":"ja"}"#)
+        );
+        assert_eq!(pictured(&json), Some(false));
+        // 自動 leaves no answer behind, so the host decides from the model.
+        let json = with_pictures(&json, "自動").expect("json");
+        assert_eq!(same_json(&json), same_json(r#"{"language":"ja"}"#));
+        assert_eq!(pictured(&json), None);
+        // An answer is all the settings hold, and nothing holds nothing.
+        assert_eq!(
+            with_pictures("", "渡す").expect("json"),
+            r#"{"image_input":true}"#
+        );
+        assert_eq!(with_pictures("", "自動").expect("json"), "");
+        assert!(with_pictures("not json", "渡す").is_none());
     }
 
     #[test]
