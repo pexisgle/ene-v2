@@ -12,7 +12,7 @@ use crate::{
     approval::Operation,
     error::{conflict, denied, invalid, missing},
     mcp::Mcp,
-    model::{Models, ToolOutput, truncate},
+    model::{Ask, Models, ToolOutput, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};

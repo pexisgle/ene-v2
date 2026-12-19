@@ -711,8 +711,11 @@ async fn generate(
     let reply = generation
         .model
         .respond(
-            generation.prompt,
-            generation.tools,
+            Ask {
+                prompt: generation.prompt,
+                tools: generation.tools,
+                rounds: crate::model::DIALOGUE_TOOL_ROUNDS,
+            },
             &dialogue.cancel,
             generation.progress,
             |call| execute_tool(generation.host.clone(), dialogue.clone(), call),

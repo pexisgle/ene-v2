@@ -112,6 +112,14 @@ fn fit_with_tools<'a>(
     Ok((fitted, estimated))
 }
 
+/// What one turn asks its model for: the prompt it reads, the tools it may
+/// call while answering, and the rounds it may call them in.
+pub(crate) struct Ask<'a> {
+    pub(crate) prompt: Prompt<'a>,
+    pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) rounds: usize,
+}
+
 impl Model {
     /// The request a turn streams one answer from, fitted as `respond` fits it
     /// and capped to `max_tokens`, which is how the quick reply answers in a
@@ -133,10 +141,12 @@ impl Model {
         ))
     }
 
+    /// Streams one turn's answer, calling tools for at most `ask.rounds`
+    /// rounds: a dialogue turn takes [`DIALOGUE_TOOL_ROUNDS`] and a work run
+    /// [`WORK_TOOL_ROUNDS`].
     pub(crate) async fn respond<F, O, T>(
         &self,
-        prompt: Prompt<'_>,
-        tools: Vec<ToolDefinition>,
+        ask: Ask<'_>,
         cancel: &CancellationToken,
         progress: Option<tokio::sync::mpsc::Sender<Option<String>>>,
         mut invoke: F,
@@ -146,6 +156,11 @@ impl Model {
         O: Future<Output = Result<T>>,
         T: Into<ToolOutput>,
     {
+        let Ask {
+            prompt,
+            tools,
+            rounds,
+        } = ask;
         // The tool definitions take their share of the same token budget the
         // prompt is fitted to, so they are weighed in tokens before the fit.
         let budget = self.budget();
@@ -164,7 +179,8 @@ impl Model {
         let mut request = initial_request(&prompt, tools, self.output_limit(), self.options());
         let mut tool_context = 0;
         let mut image_message: Option<usize> = None;
-        let mut rounds = 0;
+        // The rounds this turn still has left to call a tool in.
+        let mut left = rounds;
         let mut corrected = false;
         loop {
             let response = tokio::select! {
@@ -186,7 +202,7 @@ impl Model {
                         usage,
                         progress.as_ref(),
                         &mut corrected,
-                        rounds,
+                        left,
                     )
                     .await?
                     {
@@ -194,8 +210,8 @@ impl Model {
                     }
                 }
                 StopReason::ToolUse => {
-                    rounds += 1;
-                    ensure!(rounds <= MAX_TOOL_ROUNDS, TOOL_ROUND_LIMIT);
+                    ensure!(left > 0, TOOL_ROUND_LIMIT);
+                    left -= 1;
                     if let Some(progress) = &progress {
                         let _closed = progress.send(None).await;
                     }
@@ -248,8 +264,13 @@ impl Model {
                             .chat_history
                             .push(Arc::new(Message::tool_results(vec![call.result(content)])));
                     }
-                    if rounds == MAX_TOOL_ROUNDS {
+                    if left == 0 {
+                        // The last round is spent: the model is given no tool
+                        // to call, and is told so after the results it read.
                         request.tools.clear();
+                        request
+                            .chat_history
+                            .push(Arc::new(Message::user(TOOL_ROUNDS_USED_UP_NOTE)));
                     }
                     let room = tool_room(self.budget(), image_message.is_some());
                     if tool_context > room {
@@ -299,6 +320,7 @@ impl Model {
 
 /// The reply a turn ends on, or `None` when the model wrote its tool call out
 /// as words instead: that answer is not kept, and the turn is asked again.
+/// `rounds` is how many rounds the turn has left.
 async fn finish(
     response: CompletionResponse,
     request: &mut CompletionRequest,
@@ -321,9 +343,10 @@ async fn finish(
 ///
 /// Nothing of that reply is kept: what already reached a listener is
 /// retracted, as it is when a reply turns out to be acting through a tool, and
-/// only the note that asks for the call reaches the model. A turn may be asked
-/// once: a reply that comes back as words again, or one with no round left to
-/// call in, ends the turn on [`TOOL_CALL_AS_TEXT`].
+/// only the note that asks for the call reaches the model. `rounds` is how many
+/// rounds the turn has left. A turn may be asked once: a reply that comes back
+/// as words again, or one with no round left to call in, ends the turn on
+/// [`TOOL_CALL_AS_TEXT`].
 async fn ask_again(
     request: &mut CompletionRequest,
     progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
@@ -331,7 +354,7 @@ async fn ask_again(
     rounds: usize,
 ) -> Result<()> {
     ensure!(
-        !*corrected && rounds < MAX_TOOL_ROUNDS && !request.tools.is_empty(),
+        !*corrected && rounds > 0 && !request.tools.is_empty(),
         TOOL_CALL_AS_TEXT
     );
     *corrected = true;
@@ -418,8 +441,14 @@ fn estimated_tokens(bytes: usize) -> usize {
     bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
-/// The most tool calls a single turn may take before it must answer.
-const MAX_TOOL_ROUNDS: usize = 8;
+/// The tool rounds a dialogue turn may take before it must answer.
+pub(crate) const DIALOGUE_TOOL_ROUNDS: usize = 8;
+
+/// The tool rounds a work run may take: operating a window needs two rounds or
+/// more per step, so a dialogue turn's eight would end a run after about three
+/// of them. A run is bounded by its cancellation and by the context room too,
+/// where older outputs already yield, so this only has to be generous.
+pub(crate) const WORK_TOOL_ROUNDS: usize = 100;
 
 /// The failures a tool turn ends with on its own, which a work report names.
 pub(crate) const TOOL_ROUND_LIMIT: &str = "tool round limit reached";
@@ -432,6 +461,10 @@ pub(crate) const TOOL_CALL_AS_TEXT: &str = "tool call written as text";
 /// What the model reads when its own call came back as words, so the next
 /// round goes through the tool interface or answers plainly.
 const TOOL_CALL_AS_TEXT_NOTE: &str = "Your last message contained a tool call written as text. Call the tool through the tool interface, or answer in plain words.";
+
+/// What the model reads when its last round is spent: the tools are gone, so
+/// the turn ends with what the results it read actually say.
+const TOOL_ROUNDS_USED_UP_NOTE: &str = "No tool round is left in this turn, and the tools are no longer available. Answer now in plain words: say what was done and what is left undone, and do not claim anything you could not confirm.";
 
 /// The tokens a model writes when it renders a call instead of making one.
 ///
@@ -466,19 +499,34 @@ const CALL_TAG_NAMES: &[&str] = &[
     "result",
 ];
 
+/// The tags a model opens its reply with when it writes a call out as words
+/// instead of making one.
+const CALL_AS_TEXT_OPENERS: &[&str] = &["<tool_calls>", "<tool_call>", "<tool name="];
+
 /// Whether `text` holds a tool call the model wrote as words instead of
 /// calling the tool.
 ///
-/// Only the shapes a leaked call takes count: one of the special tokens, or a
+/// Only the shapes a leaked call takes count: one of the special tokens, a
 /// tag that opens with `<`, reaches the marker through the bars and spacing
-/// the gateway writes around it, and then names a part of a call. A reply that
-/// merely mentions DSML in ordinary words says nothing here, so it answers as
-/// it stands.
+/// the gateway writes around it, and then names a part of a call, or a reply
+/// that opens with one of [`CALL_AS_TEXT_OPENERS`] and so is that call from its
+/// first word. A reply that merely mentions DSML or such a tag later in a
+/// sentence says nothing here, so it answers as it stands.
 pub(crate) fn leaks_tool_call_markup(text: &str) -> bool {
-    CALL_AS_TEXT_TOKENS.iter().any(|token| text.contains(token))
+    let opening = text.trim_start();
+    CALL_AS_TEXT_OPENERS
+        .iter()
+        .any(|opener| starts_with_ascii_case(opening, opener))
+        || CALL_AS_TEXT_TOKENS.iter().any(|token| text.contains(token))
         || text
             .match_indices(CALL_AS_TEXT_MARKER)
             .any(|(index, _)| is_call_tag(text, index))
+}
+
+/// Whether `text` begins with `opener`, in any case; `opener` itself is ASCII.
+fn starts_with_ascii_case(text: &str, opener: &str) -> bool {
+    text.get(..opener.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(opener))
 }
 
 /// The bars, the separator some copies put around a tag's name, and plain
@@ -823,6 +871,18 @@ mod tests {
                 "{token} is a leaked call"
             );
         }
+        // A call rendered as a plain tag is the reply from its first word
+        // whether or not the name is spelled in another case.
+        for text in [
+            "<tool_calls>\n{\"name\": \"device_work_ls\"}\n</tool_calls>",
+            "  \n\t<tool_calls>\n</tool_calls>",
+            "<tool_call>",
+            "<TOOL_CALLS>",
+            "<tool name=\"device_work_ls\">\n{\"path\": \".\"}\n</tool>",
+            "\n<ToOl NaMe=\"device_work_ls\">",
+        ] {
+            assert!(leaks_tool_call_markup(text), "{text} is a leaked call");
+        }
     }
 
     /// A reply that only talks about DSML, or that happens to hold a bar or the
@@ -840,6 +900,11 @@ mod tests {
             written("|DSML>invoke"),
             written("<DSML> says which format this is."),
             written("|DSML| invoke is what the markup calls it."),
+            // A reply that mentions an opening tag in the middle of a sentence
+            // is talking about it, not making a call with it.
+            written("I left the call as <tool_calls> by mistake; shall I try again?"),
+            written("The note reads: answer plainly, never <tool name=\"x\">."),
+            written("書式は <tool_call> です。"),
         ] {
             assert!(!leaks_tool_call_markup(&text), "{text} is ordinary words");
         }
@@ -1038,6 +1103,265 @@ mod tests {
         assert_eq!(only_text(&history[0]), "short");
         assert_eq!(only_text(&history[1]).chars().count(), 4000);
         assert_eq!(after, before);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rounds {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// What one call of the turn's tool writes, which a request is read for.
+    const LOOKED_UP: &str = "one tab is open";
+
+    /// One answer of the scripted gateway: the assistant message it states and
+    /// how its reply finished.
+    fn answered(message: &Value, finish: &str) -> Value {
+        json!({
+            "id": "fixture",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+    }
+
+    /// An answer that calls the one tool the turn offers.
+    fn calling() -> Value {
+        answered(
+            &json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+            }]}),
+            "tool_calls",
+        )
+    }
+
+    /// An answer in plain words.
+    fn saying(text: &str) -> Value {
+        answered(&json!({"role": "assistant", "content": text}), "stop")
+    }
+
+    /// A gateway answering a script: the n-th request gets the n-th answer and
+    /// every request after the script gets its last one. It keeps each request
+    /// body as the model was sent it.
+    struct Gateway {
+        answers: Vec<Value>,
+        asked: AtomicUsize,
+        requests: parking_lot::Mutex<Vec<Value>>,
+    }
+
+    impl Gateway {
+        fn new(answers: &[Value]) -> Arc<Self> {
+            Arc::new(Self {
+                answers: answers.to_vec(),
+                asked: AtomicUsize::new(0),
+                requests: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn next(&self) -> Value {
+            let index = self.asked.fetch_add(1, Ordering::SeqCst);
+            self.answers[index.min(self.answers.len() - 1)].clone()
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.requests.lock().clone()
+        }
+    }
+
+    /// Serves `gateway` on loopback and answers its base URL and its task.
+    async fn serve(gateway: Arc<Gateway>) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(request): Json<Value>| {
+                let gateway = Arc::clone(&gateway);
+                async move {
+                    gateway.requests.lock().push(request);
+                    Json(gateway.next())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let _served: std::io::Result<()> = axum::serve(listener, router).await;
+        });
+        Ok((base, server))
+    }
+
+    /// A work model reached on the gateway at `base`.
+    async fn work_model(base: &str) -> Result<Model> {
+        let state = tempfile::tempdir()?;
+        let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
+        let models = Models::new(db, state.path().to_owned())?;
+        models
+            .model(
+                ModelSelection {
+                    role: ModelRole::Work.into(),
+                    connection_id: "harbor".into(),
+                    model: "fixture".into(),
+                    ..Default::default()
+                },
+                Connection {
+                    id: "harbor".into(),
+                    revision: 1,
+                    kind: ProviderKind::Model.into(),
+                    adapter: "openai-compatible".into(),
+                    endpoint: format!("{base}/v1"),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    /// The turn's prompt.
+    fn prompt() -> Prompt<'static> {
+        Prompt {
+            system: "be terse",
+            summary: "",
+            history: &[],
+            dynamic: "",
+            input: "list the tabs",
+        }
+    }
+
+    /// The one tool the turn offers.
+    fn tools() -> Result<Vec<ToolDefinition>> {
+        Ok(vec![ToolDefinition::new(
+            ToolName::new("lookup")?,
+            "Look something up.",
+            json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+        )])
+    }
+
+    /// One turn of the given model, calling the tool `lookup` for as many
+    /// rounds as the script asks for.
+    async fn responded(model: &Model, rounds: usize) -> Result<ModelReply> {
+        model
+            .respond(
+                Ask {
+                    prompt: prompt(),
+                    tools: tools()?,
+                    rounds,
+                },
+                &CancellationToken::new(),
+                None,
+                |_call| async { Ok::<_, anyhow::Error>(String::from(LOOKED_UP)) },
+            )
+            .await
+    }
+
+    /// A work run takes far more than a dialogue turn's eight rounds, so a run
+    /// that needs eleven of them is not cut off and reported as done.
+    #[tokio::test]
+    async fn a_work_run_takes_more_rounds_than_a_dialogue_turn() -> Result<()> {
+        let mut answers: Vec<Value> = (0..11).map(|_| calling()).collect();
+        answers.push(saying("Two tabs are open."));
+        let gateway = Gateway::new(&answers);
+        let (base, server) = serve(gateway.clone()).await?;
+        let model = work_model(&base).await?;
+        let reply = responded(&model, WORK_TOOL_ROUNDS).await?;
+        assert_eq!(reply.text, "Two tabs are open.");
+        assert_eq!(gateway.asked(), 12);
+        // The same script against a dialogue turn's rounds stops at the limit.
+        let dialogue = Gateway::new(&[calling()]);
+        let (base, server2) = serve(dialogue.clone()).await?;
+        let model = work_model(&base).await?;
+        let error = responded(&model, DIALOGUE_TOOL_ROUNDS)
+            .await
+            .err()
+            .context("the dialogue limit must still hold")?;
+        assert!(error.to_string().contains(TOOL_ROUND_LIMIT), "{error}");
+        assert_eq!(dialogue.asked(), DIALOGUE_TOOL_ROUNDS + 1);
+        server.abort();
+        server2.abort();
+        Ok(())
+    }
+
+    /// The request after the last round carries no tool, and ends with the note
+    /// that tells the model to answer in plain words.
+    #[tokio::test]
+    async fn the_request_after_the_last_round_has_no_tools_and_ends_with_the_note() -> Result<()> {
+        let mut answers: Vec<Value> = (0..8).map(|_| calling()).collect();
+        answers.push(saying("Opened one tab."));
+        let gateway = Gateway::new(&answers);
+        let (base, server) = serve(gateway.clone()).await?;
+        let model = work_model(&base).await?;
+        let reply = responded(&model, DIALOGUE_TOOL_ROUNDS).await?;
+        assert_eq!(reply.text, "Opened one tab.");
+        let requests = gateway.requests();
+        assert_eq!(requests.len(), DIALOGUE_TOOL_ROUNDS + 1);
+        // The round before the last one still offered the tool.
+        assert_eq!(
+            requests[DIALOGUE_TOOL_ROUNDS - 1]["tools"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let last = &requests[DIALOGUE_TOOL_ROUNDS];
+        assert!(
+            last["tools"].as_array().is_none_or(Vec::is_empty),
+            "the last round offers no tool: {}",
+            last["tools"]
+        );
+        let messages = last["messages"]
+            .as_array()
+            .context("the request's messages")?;
+        // Everything the last request says, in the order the model reads it.
+        let spoken: Vec<&str> = messages
+            .iter()
+            .flat_map(|message| match &message["content"] {
+                Value::String(text) => vec![text.as_str()],
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        // The note is the last thing the model reads, after the output of the
+        // call the last round ran.
+        assert_eq!(spoken.last().copied(), Some(TOOL_ROUNDS_USED_UP_NOTE));
+        assert!(
+            spoken.iter().any(|text| text.contains(LOOKED_UP)),
+            "the last round's output is read before the note: {spoken:?}"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    /// A reply that writes a call out as words after the last round has no
+    /// round left to make it in: the turn fails on that, so the markup never
+    /// becomes the report of work that did not happen.
+    #[tokio::test]
+    async fn a_call_written_as_text_after_the_last_round_fails_the_turn() -> Result<()> {
+        let mut answers: Vec<Value> = (0..8).map(|_| calling()).collect();
+        answers.push(saying(
+            "<tool_calls>\n{\"name\": \"lookup\"}\n</tool_calls>",
+        ));
+        let gateway = Gateway::new(&answers);
+        let (base, server) = serve(gateway).await?;
+        let model = work_model(&base).await?;
+        let error = responded(&model, DIALOGUE_TOOL_ROUNDS)
+            .await
+            .err()
+            .context("a call written as text with no round left must fail")?;
+        assert!(error.to_string().contains(TOOL_CALL_AS_TEXT), "{error}");
+        server.abort();
         Ok(())
     }
 }

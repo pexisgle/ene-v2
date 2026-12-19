@@ -71,14 +71,17 @@ pub(super) async fn run_work(
     );
     let reply = model
         .respond(
-            Prompt {
-                system: &system,
-                summary: "",
-                history: &[],
-                dynamic: history,
-                input: &operation.brief,
+            Ask {
+                prompt: Prompt {
+                    system: &system,
+                    summary: "",
+                    history: &[],
+                    dynamic: history,
+                    input: &operation.brief,
+                },
+                tools: definitions,
+                rounds: crate::model::WORK_TOOL_ROUNDS,
             },
-            definitions,
             &operation.cancel,
             None,
             |call| invoke(host.clone(), shared.clone(), call),

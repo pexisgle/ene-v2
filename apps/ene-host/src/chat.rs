@@ -15,7 +15,7 @@ use crate::{
     actor::{Actor, Host, Turn, id, now},
     error::{invalid, missing},
     memory::{ReflectionProgress, reflection_memories},
-    model::truncate,
+    model::{Ask, truncate},
 };
 use anyhow::Result;
 use ene_core::mind::{Action, Message, Prompt, Record, Role};
