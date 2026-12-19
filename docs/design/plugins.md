@@ -138,7 +138,7 @@
 ## クライアントプラグイン
 
 設定画面から取り込むと、デスクトップのデータフォルダー（既定は OS 標準のローカルデータ領域の `ene/`、`--config-dir` で変更）の `plugins/<id>/` に複写され、有効になります。そこへ直接置いたフォルダーは、設定画面で有効にするまで動きません。
-実行ファイルと同じ場所の `plugins/` に置いたものは同梱扱いで、無効にするまで動きます。`ene-client --plugin <フォルダー>` はその起動の間だけ、複写せずにそのフォルダーを動かします（開発用）。
+実行ファイルと同じ場所の `plugins/` に置いたものは同梱扱いで、無効にするまで動きます。`"enabled_by_default": false` を書いた同梱のプラグインは、利用者が有効にするまで動きません（`downloads` も取得しません）。`ene-client --plugin <フォルダー>` はその起動の間だけ、複写せずにそのフォルダーを動かします（開発用）。
 クライアントは組み込みの JavaScript エンジン（QuickJS）でプラグインを動かすため、同じプラグインが Windows と Linux で同じように動きます。
 スマホは別のクライアントとして作るため、このプラグインの対象外です。
 
@@ -149,6 +149,7 @@
   "name": "パーティー",
   "version": "1.0.0",
   "main": "main.js",           // 既定は main.js
+  "enabled_by_default": true,  // 同梱のときだけ効く。偽なら有効にするまで動かない
   // 任意：OS 機能を足すネイティブ拡張
   "native": { "windows": "native/party.dll", "linux": "native/libparty.so" },
   "motions": { "wave": "motions/wave.vrma" }
@@ -180,6 +181,8 @@ export function start(ene) {
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
 | シーン | `ene.scene.add(model, options)`・`emit(options)`・`set(id, options)`・`remove(id)` | `add` はプラグインのフォルダーにある glTF（`.glb`/`.gltf`）を、`emit` はパーティクルをキャラクターの骨に付け、ID を返す（下記）。プラグインが止まると消える | 実装済み |
 | 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
+| MCP | `ene.mcp.guard(server, fn)`・`ene.mcp.on(server, "result", fn)` | `guard` はそのサーバーへの呼び出しの直前 `(tool, args)` で呼び、例外・時間切れ・停止中は実行させない。`on` は結果を `(tool, args, result)` で見るだけで、変えられない（下記） | 実装済み |
+| 端末 | `ene.desktop.ownsProcess(pid)`・`ene.desktop.awaitingUser()` | 相手のプロセスが ene 自身か（ene が起動した子プロセスを含む）、承認カードか設定を表示中かを確かめる。承認カードの表示を伝えるのは承認の実装 | 実装済み |
 | ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 
 `main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。
@@ -194,8 +197,11 @@ export function start(ene) {
     "command": ["./bin/cua-driver", "mcp"],  // ./ はプラグインのフォルダーの中
     "env": { "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false" },
     "when": ["windows", "linux-x11"],          // 省くとどこでも。ほかに macos・linux・linux-wayland
-    "tools": ["list_windows", "click"]         // 申告するツール。ほかのツールは呼ばない
-  }
+    "tools": ["list_windows", "click"],        // 申告するツール。ほかのツールは呼ばない
+    "exclusive": true                          // 呼び出しを 1 つずつ順番に行う
+  },
+  "wayland": { "command": ["${download:computer-use-linux}/computer-use-linux", "mcp"],
+               "when": ["linux-wayland"], "tools": ["list_windows"], "exclusive": true }
 }
 ```
 
@@ -203,6 +209,22 @@ export function start(ene) {
 - MCP のツールは作業でだけ使え（`dialogue` ではない）、サーバーが `readOnlyHint` を申告したものだけ確認なしで動きます。ツールの名前が JavaScript のツールやほかのサーバーと重なったら、そのプラグインは動きません。
 - 結果は `{"text": …}`（60 KiB まで。超えた分は省いたと伝える）で、最初の画像は大きさを変えずに JPEG にしてホストへ送ります。一辺が 1568 ピクセルを超える画像は送らず、その旨を文字で伝えます。
 - 呼び出した後に答えがないまま止まったとき（取り消し・60 秒の時間切れ・サーバーの停止）は、結果を「わからない」として返します。
+- `exclusive` を付けたサーバーの呼び出しは、1 つずつ届いた順に行います。
+- `ene.mcp.guard(server, fn)` はそのサーバーへの呼び出しの直前に `(tool, args)` で呼びます。例外を投げる、時間切れになる、プラグインが止まっている、のいずれかなら実行しません。`args` は凍結した複製なので、**承認した引数と実行する引数は必ず同じ**になります。`ene.mcp.on(server, "result", fn)` は結果を `(tool, args, result)` で見るだけで、結果は変えられません。
+- サーバーが落ちたら、実行中だった呼び出しは「わからない」として終え、やり直しません。次の呼び出しで起動し直し（1 秒・2 秒・4 秒…と間を空け、上限あり）、ツールの一覧を申告し直します。短い間に何度も起動に失敗したら、そのプラグインは使えないものとして申告から外し、設定画面に理由を出します。
+
+`downloads` は、プラグインを有効にしたときに取得するプログラムを宣言します。必要なサーバーの分だけを、クライアントのデータフォルダーの `downloads/<プラグイン ID>/<名前>/<版>/` に置きます（同梱のフォルダーには書きません）。大きさと SHA-256 が合ったものだけを使い、合わなければ何も使いません。`${download:<名前>}` はそのフォルダーに置き換わります。`.zip` と `.tar.gz` は展開します。この環境に合う版がないプラグインは使えないものとして、理由を設定画面に出します。
+
+```jsonc
+"downloads": {
+  "cua-driver": {
+    "version": "0.73.1",                       // 版を固定する
+    "license": "LICENSE-cua-driver.txt",       // 有効にする前に見せるライセンス
+    "windows-x86_64": { "url": "https://…", "sha256": "…", "size": 67108864 },
+    "linux-x86_64": { "url": "https://…", "sha256": "…", "size": 0 }
+  }
+}
+```
 
 
 描画はすべて ene のレンダラー（wgpu）が行い、プラグインは素材と命令を渡すだけなので、OS による違いはありません。重い計算はシェーダーで行います。
