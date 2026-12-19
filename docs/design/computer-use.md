@@ -1,6 +1,6 @@
 # 画面操作をクライアントプラグインにする変更計画
 
-この文書は、画面操作（ComputerUse）の専用コードをなくし、[cua-driver](https://github.com/trycua/cua) と [computer-use-linux](https://github.com/agent-sh/computer-use-linux) を使うクライアントプラグインに置き換える変更の計画です。**汎用の部分だけ実装しました**（2026-12-12 時点。下の「実装の状況」）。実装が終わったら、残すべき内容を [プラグイン拡張](plugins.md)・[クライアント設計](client.md)・[作業実行の設計](work.md) へ移して、この文書を削除します。
+この文書は、画面操作（ComputerUse）の専用コードをなくし、[cua-driver](https://github.com/trycua/cua) と [computer-use-linux](https://github.com/agent-sh/computer-use-linux) を使うクライアントプラグインに置き換える変更の計画です。**実装は終わりました**（2026-12-20 時点。下の「実装の状況」）。残りは実機での確認だけで、それが済んだら、残すべき内容を [プラグイン拡張](plugins.md)・[クライアント設計](client.md)・[作業実行の設計](work.md) へ移して、この文書を削除します。
 
 [設定の API を作り直す変更計画](settings-service.md) の後に実装します。端末との接続の形は [クライアント設計](client.md#端末とホストの接続) を参照してください。
 
@@ -33,7 +33,7 @@
 
 ## 能力の性質を申告する
 
-`read_only`・`dialogue`・`group`・`immediate` は実装済みです（2026-12-12）。ホストは `body.`・`eye.`・`work.` の名前ではなく、これらの性質で承認の要否・会話から使えるか・許可の単位・切断時の扱いを決めます。残る名前の判定は、この計画で消す `desktop.input` と、管理された端末の既定の許可だけです。
+`read_only`・`dialogue`・`group`・`immediate` は実装済みです（2026-12-12）。ホストは `body.`・`eye.`・`work.` の名前ではなく、これらの性質で承認の要否・会話から使えるか・許可の単位・切断時の扱いを決めます。名前で決めているのは、管理された端末に最初から許可する能力（`grants.rs` の一覧）と、`eye.watch`・`work.*` をクライアントが申告するときの綴りだけです。
 
 ```proto
 message Capability {
@@ -112,7 +112,7 @@ message Capability {
     },
     "wayland": {
       "when": ["linux-wayland"],
-      "command": ["${download:computer-use-linux}/computer-use-linux", "mcp"],
+      "command": ["${download:computer-use-linux}/computer-use-linux-x86_64-unknown-linux-gnu", "mcp"],
       "exclusive": true,
       "tools": [
         "list_apps", "list_windows", "focused_window", "get_app_state",
@@ -243,7 +243,7 @@ Wayland には、アプリが裏の窓へクリックを送る共通の方法が
 | クライアント `network/session.rs` | 画面操作専用の実行 |
 | クライアント `window/approvals.rs` | 承認するときに ene を最小化する動き |
 | クライアント `main.rs` | `--allow-input` |
-| `ene-platform-os` | 入力を送る部分。画面の取得は残す |
+| `ene-platform-os` | 入力を送る部分（`Click`・`KEYS`・`send`・Windows の `SendInput`・X11 の enigo）。画面の取得は残す |
 
 ポータル（Wayland）での画面取得も、この変更でなくなります。Wayland の画面は、部品の一覧を文字で読みます。
 
@@ -262,7 +262,7 @@ Wayland には、アプリが裏の窓へクリックを送る共通の方法が
 2026-12-12 時点で、画面操作に限らない次の部分を実装しました。
 
 - 作業項目 2・3：`group`・`immediate`、`plugin.<ID>.<ツール>` の名前とグループ単位の許可（設定ではグループごとに 1 つのスイッチ）。
-- 作業の AI に能力を 1 つずつツールとして見せる（`device_<能力名>`。会話と同じ名前）。まとめ役の `device` と専用の `desktop` はなくした。`desktop.input` は画像を読めるモデルにだけ見せる。
+- 作業の AI に能力を 1 つずつツールとして見せる（`device_<能力名>`。会話と同じ名前）。まとめ役の `device` と専用の `desktop` はなくした。
 - 画像を返す：どの能力も、完了した結果に画像を 1 枚付けられる。上限の一辺は 1568 ピクセル。
 - 作業項目 4 の一部：クライアントプラグインの `mcp_servers`（`command`・`env`・`when`・`tools`）。書いたツールだけを申告し、結果の文字と最初の画像を返す。答えのないまま止まった呼び出しは「結果不明」にする。
 - 作業項目 9：承認カードの「この作業の間は許可」（`CHOICE_ALLOW_FOR_RUN`）。同じコンパニオン・実行ターン・相手・操作・端末だけに効き、`ask` のルール、コマンド、受け手の変更、端末のつなぎ直し、実行ターンの終了で効かなくなる。
@@ -274,7 +274,14 @@ Wayland には、アプリが裏の窓へクリックを送る共通の方法が
 - `${download:<名前>}`：`mcp_servers` の `command` と `env` で、確かめて入れたフォルダーに置き換わる。
 - 作業項目 6：`ene.mcp.guard(server, fn)`・`ene.mcp.on(server, "result", fn)`・`ene.desktop.ownsProcess(pid)`・`ene.desktop.awaitingUser()`。`guard` が見る引数は凍結した複製なので、承認した引数と実行する引数は必ず同じになる。`on` は結果を見るだけ。`ownsProcess` は ene 自身と、ene が起動した MCP サーバー・ネイティブ拡張のプロセスを見分ける（Linux では親の連なりもたどる）。`awaitingUser` は、承認カードか設定を表示しているかを返す。表示を伝えるのは承認の実装で、いまは常に偽。
 
-残りは実機での確認（作業項目 1）を待ちます。画面操作のプラグイン（作業項目 7）、設定のスイッチと同意の画面（作業項目 8 のうちダウンロードの進捗以外）、`desktop.input` の削除はまだです。
+2026-12-20 時点で、残りの実装を済ませました。
+
+- 作業項目 7：同梱のプラグイン [画面操作](../../plugins/computer-use/)（`plugin.json`・`main.js`・2 つのライセンス）。初期値はオフで、有効にしたときに必要とするサーバーの分だけをダウンロードします。`main.js` の `guard` は、ene 自身とその子プロセスへの操作、相手を名指ししない操作、前面に出す操作（`delivery_mode: "foreground"`・`raise_window` など）、承認カードか設定を表示している間の書き込みを断ります。Wayland では、読み取った部品の一覧がどのプロセスのものかを覚え、その一覧の外にある部品は操作させません。
+- 作業項目 8：プラグインのスイッチ、有効にする前に何を取得するか（名前・版・大きさ）とライセンス、ツールの結果が作業モデルの提供元へ送られること、対応しない理由（`downloads` にこの環境の版がない場合を含む）を設定画面に出します。専用の同意画面は作らず、端末プラグインの一覧に並べています。ダウンロードの進捗は一覧にそのまま出ます。
+- 作業項目 10：`desktop.input` をなくしました。ホストは申告された性質だけで決め、`device_frames`・スクリーンショットの比較・承認時の最小化・`--allow-input`・`ene-platform-os` の入力送信（ポータルでの画面取得も）を削除しました。目の観測と画像の読み取り（`observe_frame`・`encode`）は残しています。
+- 作業項目 11：性質を申告しない能力の承認と会話からの不可、プラグインの `guard` の断り（ene・不明な相手・前面・承認待ち）、この環境のサーバーだけを取得して起動すること、`plugin.json` とダウンロードの検査をテストしました。
+
+残りは実機での確認（作業項目 1）だけです。特に、ダウンロードした cua-driver のアーカイブの中の並び（`${download:cua-driver}/cua-driver` で起動できるか）と、Wayland で部品の一覧がプロセスを名指しできるかは、実際に取得して確かめます。Linux（aarch64）は computer-use-linux のファイル名が違うため、`plugin.json` の `command` が x86_64 の名前を指しています。
 
 ## 作業項目
 
