@@ -1602,6 +1602,7 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
 
 mod action_history_tests;
 mod mcp_tests;
+mod picture_tests;
 mod quick_reply_tests;
 mod real_speech_bench;
 mod regression_tests;
