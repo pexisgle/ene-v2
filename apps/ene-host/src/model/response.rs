@@ -30,6 +30,44 @@ fn initial_request(
     request
 }
 
+/// The tokens kept free for the provider's own framing of a request.
+const PROMPT_RESERVE_TOKENS: usize = 512;
+
+/// The prompt fitted to what `tools` leave of `budget`, with the tokens the
+/// turn is estimated to read.
+///
+/// Tool definitions take their share of the same token budget the prompt is
+/// fitted to, so they are weighed in tokens rather than in the bytes they
+/// occupy. A prompt that still cannot fit is reported with the sizes that kept
+/// it out; their content stays out of the log.
+fn fit_with_tools<'a>(
+    prompt: Prompt<'a>,
+    tools: &[ToolDefinition],
+    budget: usize,
+) -> Result<(Prompt<'a>, usize)> {
+    let tool_bytes = serde_json::to_vec(tools)?.len();
+    let tool_tokens = estimated_tokens(tool_bytes);
+    let room = budget.saturating_sub(tool_tokens.saturating_add(PROMPT_RESERVE_TOKENS));
+    let fixed_tokens = prompt.fixed_tokens();
+    let fitted = match prompt.fit(room) {
+        Ok(fitted) => fitted,
+        Err(error) => {
+            tracing::warn!(
+                budget,
+                room,
+                fixed_tokens,
+                tool_tokens,
+                tool_bytes,
+                tools = tools.len(),
+                "prompt does not fit the model context"
+            );
+            return Err(error);
+        }
+    };
+    let estimated = fitted.estimated_tokens().saturating_add(tool_tokens);
+    Ok((fitted, estimated))
+}
+
 impl Model {
     /// The request a turn streams one answer from, fitted as `respond` fits it
     /// and capped to `max_tokens`, which is how the quick reply answers in a
@@ -43,12 +81,8 @@ impl Model {
         tools: Vec<ToolDefinition>,
         max_tokens: Option<u64>,
     ) -> Result<(CompletionRequest, usize)> {
-        let tool_bytes = serde_json::to_vec(&tools)?.len();
         let budget = self.budget();
-        let prompt = prompt.fit(budget.saturating_sub(tool_bytes + 512))?;
-        let estimated = prompt
-            .estimated_tokens()
-            .saturating_add(estimated_tokens(tool_bytes));
+        let (prompt, estimated) = fit_with_tools(prompt, &tools, budget)?;
         Ok((
             initial_request(&prompt, tools, max_tokens, self.options()),
             estimated,
@@ -68,15 +102,11 @@ impl Model {
         O: Future<Output = Result<T>>,
         T: Into<ToolOutput>,
     {
-        // The context budget counts bytes, so tool definitions are weighed in
-        // the same unit before they are converted for the usage report.
-        let tool_bytes = serde_json::to_vec(&tools)?.len();
+        // The tool definitions take their share of the same token budget the
+        // prompt is fitted to, so they are weighed in tokens before the fit.
         let budget = self.budget();
         let history_len = prompt.history.len();
-        let prompt = prompt.fit(budget.saturating_sub(tool_bytes + 512))?;
-        let estimated = prompt
-            .estimated_tokens()
-            .saturating_add(estimated_tokens(tool_bytes));
+        let (prompt, estimated) = fit_with_tools(prompt, &tools, budget)?;
         let mut usage = TurnUsage {
             budget,
             // A trimmed history was charged the whole budget, which the usage
@@ -285,10 +315,9 @@ pub(crate) fn truncate(text: &str, limit: usize) -> &str {
     }
 }
 
-/// The budget is counted in bytes and usage is reported in tokens; a token is
-/// estimated at four bytes so both units agree on one measurement.
+/// Bytes converted to the tokens everything the budget weighs is measured in.
 fn estimated_tokens(bytes: usize) -> usize {
-    bytes.div_ceil(4)
+    bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
 /// The most tool calls a single turn may take before it must answer.
@@ -307,7 +336,8 @@ const SCREEN_FRAME_TOKENS: usize = 2048;
 
 /// Tool output is measured in bytes against a budget in tokens. Three bytes a
 /// token is exact for Japanese and errs safe for ASCII JSON, which runs closer
-/// to four.
+/// to four, so every byte count weighed against the budget converts at this
+/// rate.
 const BYTES_PER_TOKEN: usize = 3;
 
 const TRIMMED_TOOL_OUTPUT: &str = "\n[Output trimmed to fit the context]";
@@ -508,6 +538,70 @@ mod tests {
         assert_eq!(truncate("あいうえお", 0), "");
         assert_eq!(truncate("あいうえお", 99), "あいうえお");
         assert_eq!(truncate("abcdef", 3), "abc");
+    }
+
+    /// One tool definition whose JSON runs to about `bytes` bytes.
+    fn tool_of_about(bytes: usize) -> Result<ToolDefinition> {
+        Ok(ToolDefinition::new(
+            ToolName::new("external_1")?,
+            "a".repeat(bytes),
+            serde_json::json!({}),
+        ))
+    }
+
+    fn prompt_of<'a>(system: &'a str) -> Prompt<'a> {
+        Prompt {
+            system,
+            summary: "",
+            history: &[],
+            dynamic: "",
+            input: "brief",
+        }
+    }
+
+    /// Definitions that cost more bytes than the budget has tokens still fit,
+    /// because they are weighed in tokens like the rest of the prompt. Counting
+    /// their bytes against a token budget refused every one of them.
+    #[test]
+    fn tool_definitions_are_weighed_in_tokens_and_not_in_bytes() -> Result<()> {
+        let budget = 16_000;
+        let system = "system ".repeat(200).trim_end().to_owned();
+        let prompt = prompt_of(&system);
+        let fixed = prompt.fixed_tokens();
+        let tools = vec![tool_of_about(20_000)?];
+        let bytes = serde_json::to_vec(&tools)?.len();
+        assert!(
+            bytes > budget,
+            "the definitions cost more bytes than tokens"
+        );
+        assert!(
+            budget.saturating_sub(bytes + PROMPT_RESERVE_TOKENS) < fixed,
+            "weighing the definitions in bytes is what refused this prompt"
+        );
+        assert!(fixed + estimated_tokens(bytes) + PROMPT_RESERVE_TOKENS <= budget);
+
+        let (fitted, estimated) = fit_with_tools(prompt, &tools, budget)?;
+        assert_eq!(fitted.system, system);
+        assert_eq!(estimated, fixed + estimated_tokens(bytes));
+        Ok(())
+    }
+
+    /// Definitions whose tokens alone leave no room are still refused, and the
+    /// report names the sizes rather than letting them through.
+    #[test]
+    fn tool_definitions_that_exceed_the_budget_in_tokens_still_fail() -> Result<()> {
+        let budget = 16_000;
+        let tools = vec![tool_of_about(60_000)?];
+        let bytes = serde_json::to_vec(&tools)?.len();
+        assert!(estimated_tokens(bytes) > budget);
+        let error = fit_with_tools(prompt_of("system"), &tools, budget)
+            .err()
+            .context("definitions past the budget must fail")?;
+        assert!(
+            error.to_string().contains("input exceeds model context"),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[test]

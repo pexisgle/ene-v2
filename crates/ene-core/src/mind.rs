@@ -297,7 +297,9 @@ pub fn reflection_batches(messages: Vec<Message>, budget: usize) -> Vec<Vec<Mess
 }
 
 impl<'a> Prompt<'a> {
-    fn fixed_tokens(&self) -> usize {
+    /// The tokens the prompt spends before any history: its system text, the
+    /// summary, the dynamic context, the input and the message framing.
+    pub fn fixed_tokens(&self) -> usize {
         self.system.chars().count()
             + self.summary.chars().count()
             + self.dynamic.chars().count()
