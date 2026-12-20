@@ -47,7 +47,9 @@ fn through_forced() -> bool {
 /// in the middle of a call could be pressed by the call itself. While this
 /// value lives, [`PodWindow::set_click_through`] answers `true` whatever it is
 /// asked, the windows that already take no clicks keep it, and the others are
-/// made to take none now. Exactly what was changed is put back on drop.
+/// made to take none now. Each entry is a window and the bits this value added
+/// to its extended style; only those bits are cleared on drop, so a style
+/// another thread changed meanwhile survives.
 #[derive(Debug)]
 pub struct PointerThrough(Vec<(HWND, isize)>);
 
@@ -61,13 +63,13 @@ impl PointerThrough {
                 // SAFETY: reads the extended style of a live window; the value
                 // is a plain integer and nothing is dereferenced.
                 let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
-                let wanted = style | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
-                if wanted == style {
+                let added = (WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize) & !style;
+                if added == 0 {
                     return None;
                 }
                 // SAFETY: writes the adjusted bits back to the same live window.
-                let _styled = unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, wanted) };
-                Some((window, style))
+                let _styled = unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, style | added) };
+                Some((window, added))
             })
             .collect();
         Self(changed)
@@ -76,10 +78,14 @@ impl PointerThrough {
 
 impl Drop for PointerThrough {
     fn drop(&mut self) {
-        for (window, style) in self.0.drain(..) {
-            // SAFETY: restores the extended style this value read from a live
-            // window of this process.
-            let _styled = unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, style) };
+        for (window, added) in self.0.drain(..) {
+            // SAFETY: reads the extended style of a live window of this
+            // process; the value is a plain integer and nothing is
+            // dereferenced.
+            let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+            // SAFETY: writes the style back with only the bits this value set
+            // cleared, to the same live window.
+            let _styled = unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, style & !added) };
         }
         THROUGH.fetch_sub(1, Ordering::SeqCst);
     }

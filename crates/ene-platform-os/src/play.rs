@@ -17,11 +17,11 @@ use ::windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
-            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-            MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
+            MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+            MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
         },
         WindowsAndMessaging::{
             GA_ROOT, GetAncestor, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId,
@@ -290,7 +290,11 @@ impl Request {
 }
 
 /// Where a picture came from, so a coordinate the model gives in it can be
-/// turned back into a place on the screen.
+/// turned back into a place in the window.
+///
+/// The window's own place on the screen is deliberately not part of this: a
+/// window that was dragged or moved without being resized would keep a stale
+/// origin, and the next click would land where the window used to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picture {
     /// The client area's size, in physical pixels.
@@ -299,17 +303,15 @@ pub struct Picture {
     pub clip: (i32, i32),
     /// How much of the client area the picture shows, in client pixels.
     pub shown: (u32, u32),
-    /// The client area's origin on the virtual screen.
-    pub origin: (i32, i32),
     /// The picture's size, in the pixels the model sees.
     pub size: (u32, u32),
 }
 
 impl Picture {
-    /// The screen point at a pixel of this picture, or `None` when that pixel
-    /// is outside it.
+    /// The point of the client area a pixel of this picture shows, or `None`
+    /// when the pixel is outside it.
     #[must_use]
-    pub fn screen(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+    pub fn client_point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
         let inside =
             |pixel: i32, size: u32| pixel >= 0 && u32::try_from(pixel).is_ok_and(|p| p < size);
         if !inside(x, self.size.0) || !inside(y, self.size.1) {
@@ -318,10 +320,8 @@ impl Picture {
         let along = |pixel: i32, size: u32, shown: u32| {
             i64::from(pixel) * i64::from(shown) / i64::from(size)
         };
-        let left =
-            i64::from(self.origin.0) + i64::from(self.clip.0) + along(x, self.size.0, self.shown.0);
-        let top =
-            i64::from(self.origin.1) + i64::from(self.clip.1) + along(y, self.size.1, self.shown.1);
+        let left = i64::from(self.clip.0) + along(x, self.size.0, self.shown.0);
+        let top = i64::from(self.clip.1) + along(y, self.size.1, self.shown.1);
         Some((i32::try_from(left).ok()?, i32::try_from(top).ok()?))
     }
 }
@@ -498,23 +498,23 @@ fn drive(
     };
     // What the last step caused has to be on screen before it is read.
     deck.sleep(Duration::from_millis(u64::from(AFTER)));
-    if deck.front() != Some(request.window) {
-        bail!(
-            "the user switched away from the window before its picture was taken; do not bring              it back with front: true unless the user agrees"
-        );
-    }
+    // The window may have lost the front while the call ran, and then a picture
+    // would be of somebody else's screen, on its way to the model's provider.
+    still_there(deck, request, rules)?;
     let view = deck.view(request.window)?;
     let pixels = deck.grab(view.shown)?;
+    // The same again: a capture takes a while, and the pixels are of the wrong
+    // window if the front changed under it. They are dropped with this error.
+    still_there(deck, request, rules)?;
     let size = pixels.dimensions();
     Ok(Played {
         steps: done,
-        // Where the picture is now, which is what the next call's pixels mean:
-        // the client area may have moved or changed size while the call ran.
+        // Where the picture is now: the client area may have moved or changed
+        // size while the call ran.
         picture: Picture {
             client: (view.client.width, view.client.height),
             clip: (view.shown.x - view.client.x, view.shown.y - view.client.y),
             shown: (view.shown.width, view.shown.height),
-            origin: (view.client.x, view.client.y),
             size,
         },
         pixels,
@@ -532,6 +532,15 @@ fn front(deck: &mut dyn Deck, request: &Request, rules: &Rules<'_>) -> Result<()
             "the window is not in front: pass front: true once the user agrees, or ask the user \
              to click the window"
         );
+    }
+    // A call that was stopped, or that waits for the user, must not take the
+    // front of their screen: coming to the front is worth nothing then, and it
+    // would move whatever they are doing out of the way.
+    if (rules.stopped)() {
+        bail!("cancelled before the window was brought to the front");
+    }
+    if (rules.asked)() {
+        bail!("the user is answering an approval card or in the settings: wait for their answer");
     }
     deck.raise(request.window)?;
     let until = deck.now() + Duration::from_millis(u64::from(FRONT));
@@ -553,6 +562,28 @@ fn front(deck: &mut dyn Deck, request: &Request, rules: &Rules<'_>) -> Result<()
         );
         deck.sleep(Duration::from_millis(10));
     }
+}
+
+/// Whether the window may still be read: the run is wanted, nobody waits for
+/// the user, and the target is still the window in front.
+///
+/// Reading is where the picture is taken, and a picture of another application
+/// would reach the model's provider, so this is asked again just before and
+/// just after the capture.
+fn still_there(deck: &dyn Deck, request: &Request, rules: &Rules<'_>) -> Result<()> {
+    if (rules.stopped)() {
+        bail!("cancelled before the picture was taken");
+    }
+    if (rules.asked)() {
+        bail!("the user is answering an approval card or in the settings: wait for their answer");
+    }
+    if deck.front() != Some(request.window) {
+        bail!(
+            "the user switched away from the window before its picture was taken; do not bring \
+             it back with front: true unless the user agrees"
+        );
+    }
+    Ok(())
 }
 
 /// Turns the model's pixels into places on the screen, once, before anything
@@ -584,7 +615,8 @@ fn resolve(request: &Request, seen: Option<Picture>, area: Rect) -> Result<Vec<R
         .collect()
 }
 
-/// The screen point one of the model's pixels points at.
+/// The screen point one of the model's pixels points at, in the window as it is
+/// now: the client area's place is read from the window, never remembered.
 fn pixel(seen: Option<Picture>, area: Rect, point: (i32, i32)) -> Result<(i32, i32)> {
     let seen = seen.context("look first: call play without steps and give x,y in its picture")?;
     ensure!(
@@ -596,8 +628,10 @@ fn pixel(seen: Option<Picture>, area: Rect, point: (i32, i32)) -> Result<(i32, i
         seen.client.0,
         seen.client.1
     );
-    seen.screen(point.0, point.1)
-        .context("x,y is outside the picture: look first: call play without steps")
+    let (left, top) = seen
+        .client_point(point.0, point.1)
+        .context("x,y is outside the picture: look first: call play without steps")?;
+    Ok((area.x.saturating_add(left), area.y.saturating_add(top)))
 }
 
 /// Everything a call holds, so a way out can let go of all of it.
@@ -681,13 +715,14 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// The same, and the window under `point` is the target, so no button, wheel
-    /// or key reaches ene's own window.
-    fn on_target(&self, point: (i32, i32)) -> Result<()> {
+    /// The same, and the window under `point` is the target, so a button or the
+    /// wheel reaches no other window — ene's own above all. `elsewhere` says
+    /// what to do about it.
+    fn on_target(&self, point: (i32, i32), elsewhere: &str) -> Result<()> {
         self.aimed()?;
         if self.deck.root_at(point) != Some(self.window) {
             return Err(self.stop(format!(
-                "another window is under the pointer at {},{}",
+                "another window is under the pointer at {},{}: {elsewhere}",
                 point.0, point.1
             )));
         }
@@ -703,8 +738,9 @@ impl Runner<'_> {
     }
 
     fn keys(&mut self, keys: &[Key], ms: u32) -> Result<()> {
-        let point = self.pointer()?;
-        self.on_target(point)?;
+        // Keys go to the window in front, wherever the pointer happens to rest,
+        // so a windowed game is played with the mouse parked outside it.
+        self.aimed()?;
         // What may be down is held here first, so a fault after this point
         // still lets go of it, even when the batch that pressed it never
         // came back.
@@ -732,7 +768,10 @@ impl Runner<'_> {
         self.sent(&[Event::To(at)])?;
         // The window has to have seen the pointer before the button goes down.
         self.hold(SETTLE)?;
-        self.on_target(at)?;
+        self.on_target(
+            at,
+            "nothing was pressed: the click would land on that window",
+        )?;
         self.held.buttons.push(button);
         self.sent(&[Event::Button(button, true)])?;
         self.sliding(at, to, ms)?;
@@ -767,7 +806,7 @@ impl Runner<'_> {
 
     fn scroll(&mut self, notches: i32) -> Result<()> {
         let point = self.pointer()?;
-        self.on_target(point)?;
+        self.on_target(point, "move the pointer into the window first")?;
         self.sent(&[Event::Wheel(notches)])
     }
 
@@ -785,7 +824,8 @@ impl Runner<'_> {
         }
     }
 
-    /// Holds the button while moving from `at` to `to` in a straight line.
+    /// Holds the button while moving from `at` to `to` in a straight line, and
+    /// arrives there before the button comes up.
     fn sliding(&mut self, at: (i32, i32), to: Option<(i32, i32)>, ms: u32) -> Result<()> {
         let Some(to) = to else {
             return self.hold(ms);
@@ -797,7 +837,7 @@ impl Runner<'_> {
             self.aimed()?;
             let elapsed = self.deck.now().saturating_duration_since(start);
             if elapsed >= span {
-                return Ok(());
+                break;
             }
             let wanted = along(at, to, elapsed, span);
             if wanted != here {
@@ -807,6 +847,13 @@ impl Runner<'_> {
             self.deck
                 .sleep((span - elapsed).min(Duration::from_millis(u64::from(TICK))));
         }
+        // However the wait ended — a short hold, a tick that came early — the
+        // pointer is sent to the end of the drag before the button is released,
+        // so the release lands where the step said.
+        if here != to {
+            self.sent(&[Event::To(to)])?;
+        }
+        Ok(())
     }
 
     fn pointer(&self) -> Result<(i32, i32)> {
@@ -1098,29 +1145,46 @@ impl Deck for Screen {
 impl Key {
     /// The input Windows takes for this key, as a scan code, since that is what
     /// a game reads.
+    ///
+    /// The spare key has no scan code at all, because Windows assigns it to
+    /// nothing; it is the nudge that takes the front, and it goes by virtual key.
     fn press(self, down: bool) -> Result<INPUT> {
-        // SAFETY: maps a virtual-key code to its scan code; no memory is passed.
-        let scan = unsafe { MapVirtualKeyW(u32::from(self.0), MAPVK_VK_TO_VSC) };
-        ensure!(scan != 0, "Windows knows no scan code for this key");
-        let mut flags = KEYEVENTF_SCANCODE;
-        if self.extended() {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
+        let mut flags = KEYBD_EVENT_FLAGS(0);
         if !down {
             flags |= KEYEVENTF_KEYUP;
         }
-        Ok(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: u16::try_from(scan).unwrap_or_default(),
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
+        if self.0 == SPARE {
+            return Ok(key_input(VIRTUAL_KEY(self.0), 0, flags));
+        }
+        // SAFETY: maps a virtual-key code to its scan code; no memory is passed.
+        let scan = unsafe { MapVirtualKeyW(u32::from(self.0), MAPVK_VK_TO_VSC) };
+        ensure!(scan != 0, "Windows knows no scan code for this key");
+        flags |= KEYEVENTF_SCANCODE;
+        if self.extended() {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        Ok(key_input(
+            VIRTUAL_KEY(0),
+            u16::try_from(scan).unwrap_or_default(),
+            flags,
+        ))
+    }
+}
+
+/// One key input: a scan code is what a game reads, and `wVk` stays empty for
+/// it; with no scan code the key is named instead.
+fn key_input(key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
             },
-        })
+        },
     }
 }
 
@@ -1191,6 +1255,14 @@ mod tests {
         stop_at: Cell<Option<usize>>,
         /// Faults in the middle of a batch, like a driver that falls over.
         panic_at: Cell<Option<usize>>,
+        /// Hands the front to another window on a wait of exactly this long.
+        lose_front_on_sleep: Cell<Option<Duration>>,
+        /// Hands the front to another window while the picture is taken.
+        lose_front_on_grab: Cell<bool>,
+        /// How often the screen was captured.
+        grabs: Cell<u32>,
+        /// Moves the window to this client origin before the call runs.
+        moved_to: Cell<Option<i32>>,
     }
 
     impl Fake {
@@ -1212,6 +1284,10 @@ mod tests {
                 ask_at: Cell::new(None),
                 stop_at: Cell::new(None),
                 panic_at: Cell::new(None),
+                lose_front_on_sleep: Cell::new(None),
+                lose_front_on_grab: Cell::new(false),
+                grabs: Cell::new(0),
+                moved_to: Cell::new(None),
             }
         }
 
@@ -1219,13 +1295,13 @@ mod tests {
             self.events.borrow().clone()
         }
 
-        /// The picture this fake's last call returned.
+        /// The picture this fake's last call returned for the window where it
+        /// was then.
         fn picture(&self, size: (u32, u32)) -> Picture {
             Picture {
                 client: (self.client.width, self.client.height),
                 clip: (0, 0),
                 shown: (self.client.width, self.client.height),
-                origin: (self.client.x, self.client.y),
                 size,
             }
         }
@@ -1253,6 +1329,9 @@ mod tests {
 
         fn sleep(&mut self, wait: Duration) {
             self.clock.set(self.clock.get() + wait);
+            if self.lose_front_on_sleep.get() == Some(wait) {
+                self.front.set(Some(OTHER));
+            }
         }
 
         fn front(&self) -> Option<u64> {
@@ -1277,13 +1356,21 @@ mod tests {
         }
 
         fn view(&self, _: u64) -> Result<View> {
+            let client = Rect {
+                x: self.moved_to.get().unwrap_or(self.client.x),
+                ..self.client
+            };
             Ok(View {
-                client: self.client,
-                shown: self.client,
+                client,
+                shown: client,
             })
         }
 
         fn grab(&mut self, region: Rect) -> Result<RgbImage> {
+            self.grabs.set(self.grabs.get() + 1);
+            if self.lose_front_on_grab.get() {
+                self.front.set(Some(OTHER));
+            }
             Ok(RgbImage::new(region.width, region.height))
         }
 
@@ -1471,27 +1558,152 @@ mod tests {
         assert_eq!(fake.sent(), Vec::new(), "nothing was sent");
     }
 
-    /// A picture of part of the client area maps back to the right screen
-    /// point, through the scale the picture was encoded at.
+    /// A picture of part of the client area maps back to the right place in the
+    /// client area, through the scale the picture was encoded at.
     #[test]
     fn picture_pixels_map_through_scale_and_clip() {
-        // A 1600x900 client area at a negative origin, of which the picture
-        // shows the left 1000 pixels, encoded 1280 pixels wide.
+        // A 1000x900 part of a client area, starting 10 by 20 in, encoded 1280
+        // pixels wide.
         let picture = Picture {
             client: (1600, 900),
             clip: (10, 20),
             shown: (1000, 900),
-            origin: (-1920, 0),
             size: (1280, 1152),
         };
-        assert_eq!(picture.screen(0, 0), Some((-1910, 20)));
+        assert_eq!(picture.client_point(0, 0), Some((10, 20)));
         // 1280 picture pixels are 1000 client pixels, so 640 are 500.
-        assert_eq!(picture.screen(640, 576), Some((-1410, 470)));
+        assert_eq!(picture.client_point(640, 576), Some((510, 470)));
         // The last pixel is still inside the picture.
-        assert!(picture.screen(1279, 1151).is_some());
-        assert_eq!(picture.screen(1280, 0), None);
-        assert_eq!(picture.screen(0, 1152), None);
-        assert_eq!(picture.screen(-1, 0), None);
+        assert!(picture.client_point(1279, 1151).is_some());
+        assert_eq!(picture.client_point(1280, 0), None);
+        assert_eq!(picture.client_point(0, 1152), None);
+        assert_eq!(picture.client_point(-1, 0), None);
+    }
+
+    /// A window dragged somewhere else without being resized still aims where
+    /// it is now: the picture remembers nothing about where the window was.
+    #[test]
+    fn a_window_moved_without_resizing_aims_at_where_it_is_now() {
+        let mut fake = Fake::new();
+        let picture = fake.picture((800, 600));
+        // It is dragged 100 pixels to the right, at the same size.
+        fake.moved_to.set(Some(200));
+        fake.play(&request(vec![Step::Move { to: (0, 0) }]), Some(picture))
+            .expect("a play this desktop may run");
+        assert_eq!(fake.sent(), vec![Event::To((200, 50))]);
+    }
+
+    /// A drag ends where the step said, before the button comes up, however
+    /// short the hold is.
+    #[test]
+    fn a_drag_arrives_before_the_button_comes_up() {
+        for ms in [0, 100] {
+            let mut fake = Fake::new();
+            let picture = fake.picture((800, 600));
+            let step = Step::Click {
+                at: (0, 0),
+                button: Button::Left,
+                ms,
+                to: Some((10, 10)),
+            };
+            fake.play(&request(vec![step]), Some(picture))
+                .expect("a play this desktop may run");
+            let sent = fake.sent();
+            let end = sent.len();
+            // The picture's (10, 10) is the client area's, at (100, 50) on the
+            // screen in this fake.
+            assert_eq!(
+                sent[end - 2],
+                Event::To((110, 60)),
+                "the drag reached its end before the button came up ({ms} ms): {sent:?}"
+            );
+            assert_eq!(sent[end - 1], Event::Button(Button::Left, false));
+        }
+    }
+
+    /// Keys go to the window in front, so a game is played with the pointer
+    /// resting over another window.
+    #[test]
+    fn keys_go_to_the_window_in_front_not_under_the_pointer() {
+        let mut fake = Fake::new();
+        fake.root.set(Some(OTHER));
+        fake.play(&request(vec![keys(&["w"], 0)]), None)
+            .expect("keys reach the window in front");
+        assert_eq!(
+            fake.sent(),
+            vec![Event::Key(key("w"), true), Event::Key(key("w"), false)]
+        );
+    }
+
+    /// The wheel turns the window under the pointer, so it is refused — with
+    /// what to do about it — while the pointer rests over another one.
+    #[test]
+    fn a_wheel_turns_only_over_the_window() {
+        let mut fake = Fake::new();
+        fake.root.set(Some(OTHER));
+        let error = fake
+            .play(&request(vec![Step::Scroll { notches: 2 }]), None)
+            .expect_err("it stopped");
+        let said = error.to_string();
+        assert!(
+            said.contains("move the pointer into the window first"),
+            "{said}"
+        );
+        assert_eq!(fake.sent(), Vec::new(), "nothing was sent");
+    }
+
+    /// Switching away before the picture is taken refuses the picture: it would
+    /// be somebody else's screen on its way to the model.
+    #[test]
+    fn switching_away_before_the_picture_is_refused() {
+        let mut fake = Fake::new();
+        fake.lose_front_on_sleep
+            .set(Some(Duration::from_millis(u64::from(AFTER))));
+        let error = fake
+            .play(&request(Vec::new()), None)
+            .expect_err("it stopped");
+        assert!(error.to_string().contains("switched away"), "{error}");
+        assert_eq!(fake.grabs.get(), 0, "the screen was not captured at all");
+    }
+
+    /// The same while the picture is taken: the pixels are dropped instead of
+    /// being sent to the model.
+    #[test]
+    fn switching_away_while_the_picture_is_taken_is_refused() {
+        let mut fake = Fake::new();
+        fake.lose_front_on_grab.set(true);
+        let error = fake
+            .play(&request(Vec::new()), None)
+            .expect_err("it stopped");
+        assert!(error.to_string().contains("switched away"), "{error}");
+    }
+
+    /// A call that was stopped takes nothing from the user's screen: not the
+    /// front, and not the window's input.
+    #[test]
+    fn a_cancelled_call_does_not_take_the_front() {
+        let mut fake = Fake::new();
+        fake.front.set(Some(OTHER));
+        fake.shared.stopped.set(true);
+        let fronted = Request::new(PID, WINDOW, true, vec![keys(&["w"], 0)]).expect("a call");
+        let error = fake.play(&fronted, None).expect_err("it stopped");
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert_eq!(fake.front.get(), Some(OTHER), "the front was left alone");
+        assert_eq!(fake.sent(), Vec::new(), "nothing was sent");
+    }
+
+    /// The nudge that receives the front goes by virtual key: Windows assigns
+    /// that key no scan code at all.
+    #[test]
+    fn the_spare_key_goes_by_virtual_key() {
+        let input = Key(SPARE).press(true).expect("the nudge is sent");
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        // SAFETY: the input was built as a key event just above, so the union
+        // holds a `KEYBDINPUT`.
+        let key = unsafe { input.Anonymous.ki };
+        assert_eq!(key.wVk, VIRTUAL_KEY(SPARE));
+        assert_eq!(key.wScan, 0);
+        assert_eq!(key.dwFlags, KEYBD_EVENT_FLAGS(0));
     }
 
     /// The limits are checked before anything is sent.
@@ -1581,7 +1793,7 @@ mod tests {
         assert_eq!(played.steps, 2);
         assert_eq!(played.picture.client, (800, 600));
         assert_eq!(played.picture.size, (800, 600));
-        assert_eq!(played.picture.screen(0, 0), Some((100, 50)));
+        assert_eq!(played.picture.client_point(0, 0), Some((0, 0)));
         assert!(matches!(fake.sent().last(), Some(Event::Wheel(-2))));
     }
 }

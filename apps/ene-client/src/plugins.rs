@@ -90,6 +90,17 @@ fn descendant(_pid: u32, _ancestor: u32) -> bool {
     false
 }
 
+/// Stops a script call's own work when the call ends, however it ends: `play`
+/// waits on this token, so a call that timed out or whose caller went away does
+/// not leave the input running.
+struct Ends(CancellationToken);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Whether an approval card or the settings window waits for the user. A guard
 /// refuses to change anything while it does, so the AI cannot answer itself.
 #[derive(Clone, Default)]
@@ -152,6 +163,12 @@ impl Play {
         let _driving = DRIVING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A call that was stopped while it waited for the desktop to be free
+        // must not take it: no picture, and nothing sent.
+        ensure!(
+            !cancel.is_cancelled(),
+            "cancelled before the desktop was taken"
+        );
         // The picture this window last showed, which is what x,y refer to.
         let seen = self
             .pictures
@@ -783,6 +800,11 @@ impl ClientPlugin {
         limit: Duration,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        // What the script started belongs to this call: a call that times out,
+        // or whose caller goes away, ends it too, so nothing it began runs on
+        // with nobody to answer.
+        let stop = cancel.child_token();
+        let _ends = Ends(stop.clone());
         let (reply, answer) = oneshot::channel();
         self.0
             .inbox
@@ -790,7 +812,7 @@ impl ClientPlugin {
                 tool,
                 input,
                 reply,
-                cancel: cancel.clone(),
+                cancel: stop,
             })
             .ok()
             .context("the plugin has stopped")?;
