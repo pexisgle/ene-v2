@@ -213,6 +213,8 @@ async fn javascript_awaits_native_calls_and_hears_native_events() -> Result<()> 
         motions: std::collections::BTreeMap::new(),
         effects,
         native: Some(vec!["sh".into(), "-c".into(), fake.into()]),
+        processes: super::Processes::default(),
+        awaiting: super::Awaited::default(),
     })
     .await?;
     assert_eq!(started.tools.len(), 1);
@@ -222,6 +224,7 @@ async fn javascript_awaits_native_calls_and_hears_native_events() -> Result<()> 
             tool: Some("ask".into()),
             input: vec![json!({}), json!({})],
             reply,
+            cancel: CancellationToken::new(),
         })
         .ok()
         .context("plugin")?;
@@ -1475,6 +1478,7 @@ fn write_computer_use(dir: &Path, python: &str, script: &Path, log: &Path) -> Re
 
 /// The bundled plugin's `main.js`, with nothing to download and no server to
 /// start: only what it offers of its own.
+#[cfg(windows)]
 fn write_screen_plugin(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::copy(computer_use().join("main.js"), dir.join("main.js"))?;

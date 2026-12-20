@@ -37,6 +37,10 @@ impl NativeWindow {
     }
 
     pub(super) fn set_shown(self, _: bool) {}
+
+    pub(super) fn click_through_outside(self, _: &[[i32; 4]]) {}
+
+    pub(super) fn set_click_through(self, _: bool) {}
 }
 
 /// The boxes one frame painted, in window pixels.

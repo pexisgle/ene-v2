@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use ene_rpc::Capability;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -131,7 +131,7 @@ pub(crate) struct Play {
     awaiting: Awaited,
     /// Where the last picture of each window came from, so a coordinate the
     /// model gives in it can be turned back into a place on the screen.
-    pictures: Arc<Mutex<BTreeMap<u64, ene_platform_os::play::Picture>>>,
+    pictures: Arc<Mutex<std::collections::BTreeMap<u64, ene_platform_os::play::Picture>>>,
     /// The frame of the latest call: a tool result that names it takes it, and
     /// only the latest is kept.
     frame: Arc<Mutex<Option<ene_rpc::ScreenFrame>>>,

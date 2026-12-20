@@ -1,7 +1,7 @@
-//! X11 desktop capture and synthetic input.
+//! X11 desktop capture.
 //!
-//! One connection is opened per process: a pointer move used to pay a socket
-//! connect and an X11 authentication round trip on every request.
+//! One connection is opened per process, so a request does not pay a socket
+//! connect and an X11 authentication round trip.
 
 use super::{Bounds, Desktop, Result, RgbImage};
 use anyhow::{Context as _, ensure};
@@ -118,6 +118,85 @@ fn top_level(connection: &RustConnection, root: u32, mut window: u32) -> Result<
         window = parent;
     }
     anyhow::bail!("window hierarchy is unavailable")
+}
+
+pub(super) fn capture(region: Bounds) -> Result<RgbImage> {
+    ensure!(
+        u64::from(region.width) * u64::from(region.height) <= 40_000_000,
+        "screen is too large"
+    );
+    let display = display()?;
+    let screen = screen(display)?;
+    let (image, visual_id) = Image::get(
+        &display.connection,
+        screen.root,
+        region.x.try_into()?,
+        region.y.try_into()?,
+        region.width.try_into()?,
+        region.height.try_into()?,
+    )?;
+    ensure!(
+        matches!(
+            image.bits_per_pixel(),
+            BitsPerPixel::B24 | BitsPerPixel::B32
+        ),
+        "unsupported X11 pixel format"
+    );
+    let visual = screen
+        .allowed_depths
+        .iter()
+        .flat_map(|depth| &depth.visuals)
+        .find(|visual| visual.visual_id == visual_id)
+        .context("X11 screen visual missing")?;
+    let masks = [visual.red_mask, visual.green_mask, visual.blue_mask];
+    if let Some(pixels) = rgb_fast_path(&image, masks) {
+        return Ok(pixels);
+    }
+    Ok(RgbImage::from_fn(region.width, region.height, |x, y| {
+        let pixel = image.get_pixel(x as u16, y as u16);
+        image::Rgb(masks.map(|mask| scale(pixel, mask)))
+    }))
+}
+
+/// Swizzles the standard TrueColor layout byte-wise.
+///
+/// The generic path decodes three variable shifts per pixel, which dominates a
+/// full-screen capture; the common layout needs only a byte rotation.
+fn rgb_fast_path(image: &Image<'_>, masks: [u32; 3]) -> Option<RgbImage> {
+    const STANDARD: [u32; 3] = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff];
+    let width = usize::from(image.width());
+    let height = usize::from(image.height());
+    if masks != STANDARD
+        || image.bits_per_pixel() != BitsPerPixel::B32
+        || !matches!(image.depth(), 24 | 32)
+        || width == 0
+        || height == 0
+    {
+        return None;
+    }
+    let stride = image.data().len() / height;
+    if stride < width * 4 {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(width * height * 3);
+    for row in image.data().chunks_exact(stride).take(height) {
+        for &[first, second, third, fourth] in row.get(..width * 4)?.as_chunks::<4>().0 {
+            let rgb = match image.byte_order() {
+                ImageOrder::LsbFirst => [third, second, first],
+                ImageOrder::MsbFirst => [second, third, fourth],
+            };
+            pixels.extend_from_slice(&rgb);
+        }
+    }
+    RgbImage::from_raw(image.width().into(), image.height().into(), pixels)
+}
+
+fn scale(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    (u64::from((pixel & mask) >> shift) * 255 / u64::from(mask >> shift)) as u8
 }
 
 #[cfg(test)]
