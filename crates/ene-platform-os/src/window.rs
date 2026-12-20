@@ -8,6 +8,7 @@
 use crate::anchor::{Rect, anchored_origin};
 use crate::windows::monitor_info;
 use raw_window_handle::HasWindowHandle;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::{
@@ -29,6 +30,60 @@ use windows::Win32::{
 /// A found pod window. Holding one borrows nothing; the OS owns the window.
 #[derive(Clone, Copy, Debug)]
 pub struct PodWindow(HWND);
+
+/// How many callers are keeping the pointer away from ene's own windows.
+static THROUGH: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether input is being injected right now, so the pod must not take clicks.
+fn through_forced() -> bool {
+    THROUGH.load(Ordering::SeqCst) > 0
+}
+
+/// Keeps every visible window of this process out of the pointer's way while it
+/// lives.
+///
+/// The pod floats above every application and the avatar above a full-screen
+/// game, so a click aimed at the game would land on ene, and a card that appears
+/// in the middle of a call could be pressed by the call itself. While this
+/// value lives, [`PodWindow::set_click_through`] answers `true` whatever it is
+/// asked, the windows that already take no clicks keep it, and the others are
+/// made to take none now. Exactly what was changed is put back on drop.
+#[derive(Debug)]
+pub struct PointerThrough(Vec<(HWND, isize)>);
+
+impl PointerThrough {
+    /// Lets the pointer through everything this process shows.
+    pub fn take() -> Self {
+        THROUGH.fetch_add(1, Ordering::SeqCst);
+        let changed = crate::windows::own_windows()
+            .into_iter()
+            .filter_map(|window| {
+                // SAFETY: reads the extended style of a live window; the value
+                // is a plain integer and nothing is dereferenced.
+                let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+                let wanted = style | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
+                if wanted == style {
+                    return None;
+                }
+                // SAFETY: writes the adjusted bits back to the same live window.
+                let _styled = unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, wanted) };
+                Some((window, style))
+            })
+            .collect();
+        Self(changed)
+    }
+}
+
+impl Drop for PointerThrough {
+    fn drop(&mut self) {
+        for (window, style) in self.0.drain(..) {
+            // SAFETY: restores the extended style this value read from a live
+            // window of this process.
+            let _styled = unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, style) };
+        }
+        THROUGH.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl PodWindow {
     pub fn for_window(window: &impl HasWindowHandle) -> Option<Self> {
@@ -106,13 +161,16 @@ impl PodWindow {
     /// `WS_EX_LAYERED` is set once and kept, and only `WS_EX_TRANSPARENT` is
     /// toggled. The DirectComposition swap chain keeps presenting a layered
     /// window as before, as the avatar overlay does.
+    ///
+    /// While a [`PointerThrough`] lives, this window takes no clicks whatever
+    /// it is asked, so no poll of the pod can undo the way for a game.
     pub fn set_click_through(self, through: bool) {
         // SAFETY: reads the extended style of a live window; the value is a
         // plain integer and nothing is dereferenced.
         let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) };
         let transparent = WS_EX_TRANSPARENT.0 as isize;
         let layered = style | WS_EX_LAYERED.0 as isize;
-        let wanted = if through {
+        let wanted = if through || through_forced() {
             layered | transparent
         } else {
             layered & !transparent

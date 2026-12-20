@@ -40,30 +40,13 @@ struct OwnWindowsHidden(Vec<::windows::Win32::Foundation::HWND>);
 impl OwnWindowsHidden {
     fn new() -> Self {
         use ::windows::Win32::{
-            Foundation::{HWND, LPARAM},
             Graphics::Dwm::DwmFlush,
             UI::WindowsAndMessaging::{
-                EnumWindows, GetWindowDisplayAffinity, GetWindowThreadProcessId, IsWindowVisible,
-                SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+                GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+                WDA_NONE,
             },
         };
-        unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> ::windows::core::BOOL {
-            let mut pid = 0;
-            // SAFETY: Windows passes a live HWND; `pid` is a live output buffer.
-            unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-            // SAFETY: Windows validates the HWND it passed.
-            if pid == std::process::id() && unsafe { IsWindowVisible(window) }.as_bool() {
-                // SAFETY: `list` is the `Vec` `new` passes below, alive for the
-                // whole enumeration and touched by nothing else meanwhile.
-                unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(window);
-            }
-            true.into()
-        }
-        let mut found: Vec<HWND> = Vec::new();
-        // SAFETY: the callback only reads its HWND and pushes onto `found`,
-        // which outlives the call.
-        let _listed = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) };
-        let hidden: Vec<HWND> = found
+        let hidden: Vec<::windows::Win32::Foundation::HWND> = crate::windows::own_windows()
             .into_iter()
             .filter(|window| {
                 let mut affinity = 0;
