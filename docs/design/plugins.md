@@ -175,7 +175,7 @@ export function start(ene) {
 | 領域 | API | 内容 | 状態 |
 | --- | --- | --- | --- |
 | アバター | `ene.avatar.expression(name)`・`motion(name, {loop})`・`lookAt({yaw, pitch})` | 表情・モーション（`motions` に宣言したもの、または同梱のもの）・視線。どれも `{character}` で対象を選び、省くとこの端末の全キャラクター | 実装済み |
-| ツール | `ene.tools.register({name, description, parameters, confirm, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる | 実装済み |
+| ツール | `ene.tools.register({name, description, parameters, confirm, dialogue, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる。`confirm` なら承認が要り、`dialogue`（既定 true）が偽なら作業からだけ使える | 実装済み |
 | 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
 | イベント | `ene.on(name, fn)` | `touch`（クリック。`{character, region}`）・`drag`（持ち上げと着地。`{character, active}`）・`frame`（毎秒 30 回。`{dt}`）・`lock`（`{locked}`、Linux）。戻り値の関数を呼ぶと止まる。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く | 実装済み |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
@@ -183,11 +183,14 @@ export function start(ene) {
 | 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
 | MCP | `ene.mcp.guard(server, fn)`・`ene.mcp.on(server, "result", fn)` | `guard` はそのサーバーへの呼び出しの直前 `(tool, args)` で呼び、例外・時間切れ・停止中は実行させない。`on` は結果を `(tool, args, result)` で見るだけで、変えられない（下記） | 実装済み |
 | 端末 | `ene.desktop.ownsProcess(pid)`・`ene.desktop.awaitingUser()` | 相手のプロセスが ene 自身か（ene が起動した子プロセスを含む）、承認カード・設定・初回のセットアップを表示中かを確かめる。窓が変わるたびに状態から計算し直す | 実装済み |
+| 前面の操作 | `ene.desktop.play({pid, window_id, front, steps})` | 本物のマウスとキーで、前面の窓を操作し、`{text, picture}` で解決する Promise を返す。Windows だけにあり、ほかの環境では `undefined`。相手・前面・入力の直前の確認は Rust で行う（[画面操作](computer-use.md#前面で操作するplay)） | 実装済み |
 | ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 
 `main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。
 `端末能力` の名前は `plugin.<プラグイン ID>.<ツール名>` で、スキーマにはプラグインのフォルダー全体のダイジェストが入ります。プラグインを書き換えると別の受け手になり、承認はやり直しになります。
 許可は `plugin.<プラグイン ID>`（`group`）単位で、1 つのスイッチでそのプラグインのツールすべてを許可します。どのツールも `immediate` で、ホストとの接続が切れたらすぐ終わります。
+
+`run` が返した値に `picture`（`ene.desktop.play` が返した、Rust が持つフレームへの不透明なハンドル）が入っていれば、クライアントはそのフレームを呼び出しの画像として取り出し、残りを JSON の結果にします。知らないハンドルは無視し、使わなかったフレームは最新の 1 枚だけを残すので、たまりません。操作と確認を 1 回の呼び出しで済ませるための仕組みです。
 
 `plugin.json` の `mcp_servers` に書いた MCP サーバーのツールも、同じ名前の付け方で申告します。
 
