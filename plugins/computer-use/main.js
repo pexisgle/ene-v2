@@ -41,6 +41,47 @@ const FRONT_KEYS = [
   "activate_window",
 ];
 
+// What one play call may ask for: at most 20 steps, each of them exactly one of
+// keys, click, move, look, scroll or wait, and at most 10000 ms of holding
+// together. The limits are checked again in Rust, before anything is sent.
+const PLAY_ARGUMENTS = {
+  type: "object",
+  additionalProperties: false,
+  required: ["pid", "window_id"],
+  properties: {
+    pid: { type: "integer", description: "Process id." },
+    window_id: { type: "integer", description: "Window id of it." },
+    front: { type: "boolean", description: "Front it first." },
+    steps: {
+      type: "array",
+      maxItems: 20,
+      description: "Each step is one action; leave out to only look.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        minProperties: 1,
+        properties: {
+          keys: {
+            type: "array",
+            minItems: 1,
+            maxItems: 4,
+            items: { type: "string" },
+            description: "Held together, e.g. [\"w\", \"shift\"].",
+          },
+          click: { type: "array", minItems: 2, maxItems: 2, items: { type: "integer" }, description: "[x, y] to press." },
+          button: { type: "string", enum: ["left", "right", "middle"] },
+          to: { type: "array", minItems: 2, maxItems: 2, items: { type: "integer" }, description: "[x, y] it slides to while held." },
+          move: { type: "array", minItems: 2, maxItems: 2, items: { type: "integer" }, description: "[x, y] to move to." },
+          look: { type: "array", minItems: 2, maxItems: 2, items: { type: "integer" }, description: "[dx, dy] the mouse turns." },
+          scroll: { type: "integer", description: "Notches, negative is down." },
+          wait: { type: "integer", description: "Milliseconds." },
+          ms: { type: "integer", minimum: 0, maximum: 5000, description: "Hold time in ms." },
+        },
+      },
+    },
+  },
+};
+
 // The process each element list and window belongs to, learned from the
 // answers to the reads, so an action can be checked against it. Only the most
 // recent ones are kept: an action names what it just read.
@@ -85,7 +126,9 @@ export function start(ene) {
             "the target. Look in get_window_state for a control that does the same " +
             "thing (a button or menu item such as \"New tab\") and act on it by " +
             "element_token in the background; if none exists, tell the user that " +
-            "window must be in front and ask them to do that step.",
+            "window must be in front and ask them to do that step. A window that " +
+            "ignores background input altogether (a game, a canvas) needs play " +
+            "instead, which is a separate tool with its own approval.",
         );
       }
       if (FRONT_KEYS.indexOf(key) >= 0 && item !== false && item != null) {
@@ -93,7 +136,8 @@ export function start(ene) {
           `"${key}" is refused: bringing a window to the front can land on ene's ` +
             "own window. Operate on it in the background instead, through the " +
             "element_token of the control you need; if there is none, ask the user " +
-            "to bring that window to the front.",
+            "to bring that window to the front, or use play for a window that " +
+            "ignores background input.",
         );
       }
       refuseFront(item, depth + 1);
@@ -179,6 +223,32 @@ export function start(ene) {
     refuseWhileAsked();
     refuseTarget(waylandTarget(call));
   });
+
+  // A window that ignores background input — a game, a canvas, a surface the app
+  // draws itself — needs the real pointer and keyboard while it is in front,
+  // which cua-driver's background delivery never does. `play` is its own
+  // primitive in Rust: it checks the window again before every batch of input,
+  // lets go of everything it holds on any way out, and comes back with a picture,
+  // so one call both acts and shows what it did.
+  if (ene.desktop.play) {
+    ene.tools.register({
+      name: "play",
+      description:
+        "Drive a window that ignores background input, such as a game, with the real mouse " +
+        "and keyboard while it is in front; prefer click, press_key and get_window_state for " +
+        "ordinary apps. Start with front: true and no steps to see the window, then chain " +
+        "steps that need no look in between: x,y are pixels of the last picture. After the " +
+        "user switches away, ask before front: true again.",
+      confirm: true,
+      dialogue: false,
+      parameters: PLAY_ARGUMENTS,
+      run: (args) => {
+        refuseWhileAsked();
+        refuseTarget(args && typeof args === "object" ? args.pid : undefined);
+        return ene.desktop.play(args);
+      },
+    });
+  }
 
   // Remember which process each read answered for: the element list an action
   // names later belongs to it.

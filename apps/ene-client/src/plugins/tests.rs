@@ -1473,6 +1473,142 @@ fn write_computer_use(dir: &Path, python: &str, script: &Path, log: &Path) -> Re
     Ok(())
 }
 
+/// The bundled plugin's `main.js`, with nothing to download and no server to
+/// start: only what it offers of its own.
+fn write_screen_plugin(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::copy(computer_use().join("main.js"), dir.join("main.js"))?;
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id": "computer-use",
+            "name": "画面操作",
+            "enabled_by_default": false,
+        })
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+/// `play` takes the real pointer and the keyboard, so it needs approval and has
+/// no place in a conversation; its definition stays small enough to be worth
+/// showing the model.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_play_tool_needs_approval_and_stays_out_of_dialogue() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_screen_plugin(dir.path())?;
+    let plugin = start(dir.path()).await?;
+    let play = plugin
+        .capabilities()
+        .into_iter()
+        .find(|capability| capability.name == "plugin.computer-use.play")
+        .context("the plugin offers play where the desktop can drive a window")?;
+    assert!(!play.read_only, "it moves the real pointer");
+    assert!(!play.dialogue, "the conversation must not play a game");
+    assert_eq!(play.group, "plugin.computer-use");
+    // Name, description and arguments together: what the model reads, and what
+    // every request carries, stays a few short paragraphs.
+    let definition = play.name.len() + play.description.len() + play.schema_json.len();
+    assert!(
+        definition < 1_800,
+        "the definition is {definition} bytes: {}",
+        play.schema_json
+    );
+    // The arguments are the ones Rust checks, and nothing else is offered.
+    let schema: Value = serde_json::from_str(&play.schema_json)?;
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(schema["required"], json!(["pid", "window_id"]));
+    assert_eq!(schema["properties"]["steps"]["maxItems"], json!(20));
+    Ok(())
+}
+
+/// A tool result that names the frame `play` took carries it, and a handle that
+/// names nothing is ignored.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_tool_result_naming_the_latest_picture_carries_its_frame() -> Result<()> {
+    let frame = crate::computer::encode(image::RgbImage::new(4, 3))?;
+    let (plugin, _shown, _dir) = started(&format!(
+        r#"
+        export function start(ene) {{
+            ene.tools.register({{
+                name: "shot",
+                run: () => ({{ text: "a picture", picture: "{}" }}),
+            }});
+            ene.tools.register({{
+                name: "stale",
+                run: () => ({{ text: "no picture", picture: "not-a-frame" }}),
+            }});
+        }}
+        "#,
+        frame.id
+    ))
+    .await?;
+    plugin.0.play.keep(&frame);
+    let cancel = CancellationToken::new();
+    let (value, picture) = plugin
+        .run_tool("plugin.party.shot", json!({}), "ene", &cancel)
+        .await?;
+    // What the model reads is the text, without the handle it cannot use.
+    assert_eq!(value, json!({"text": "a picture"}));
+    let picture = picture.context("the frame the result named")?;
+    assert_eq!((picture.width, picture.height), (4, 3));
+    assert_eq!(picture.id, frame.id);
+
+    let (value, picture) = plugin
+        .run_tool("plugin.party.stale", json!({}), "ene", &cancel)
+        .await?;
+    assert_eq!(
+        value,
+        json!({"text": "no picture", "picture": "not-a-frame"})
+    );
+    assert!(picture.is_none(), "an unknown handle carries nothing");
+    Ok(())
+}
+
+/// What a plugin may ask `play` for is checked before the desktop is touched:
+/// the limits of a call, one action per step, and the keys that leave the
+/// window.
+#[cfg(windows)]
+#[test]
+fn play_arguments_are_checked_before_anything_is_sent() {
+    let call = |steps: Value| {
+        json!({
+            "pid": 4321,
+            "window_id": 99,
+            "front": true,
+            "steps": steps,
+        })
+    };
+    assert!(play_arguments(&call(json!([{"keys": ["w"], "ms": 80}]))).is_ok());
+    assert!(play_arguments(&call(json!([{"wait": 5}]))).is_ok());
+    // No steps at all is how a call only looks.
+    assert!(play_arguments(&call(json!([]))).is_ok());
+    // More steps than one call may hold, and more holding than it may take.
+    let many: Vec<Value> = (0..21).map(|_| json!({"wait": 0})).collect();
+    assert!(play_arguments(&call(json!(many))).is_err());
+    let long: Vec<Value> = (0..3).map(|_| json!({"wait": 4000})).collect();
+    assert!(play_arguments(&call(json!(long))).is_err());
+    // A step is exactly one action, and says nothing it does not use.
+    assert!(play_arguments(&call(json!([{"keys": ["w"], "click": [1, 2]}]))).is_err());
+    assert!(play_arguments(&call(json!([{"wait": 5, "ms": 5}]))).is_err());
+    assert!(play_arguments(&call(json!([{"jump": 5}]))).is_err());
+    // A coordinate is a pair of whole numbers.
+    assert!(play_arguments(&call(json!([{"click": [1]}]))).is_err());
+    assert!(play_arguments(&call(json!([{"move": [1, "two"]}]))).is_err());
+    // The keys that leave the window, and the Windows key.
+    assert!(play_arguments(&call(json!([{"keys": ["alt", "tab"]}]))).is_err());
+    assert!(play_arguments(&call(json!([{"keys": ["ctrl", "escape"]}]))).is_err());
+    assert!(play_arguments(&call(json!([{"keys": ["win"]}]))).is_err());
+    assert!(play_arguments(&call(json!([{"keys": ["nonsense"]}]))).is_err());
+    // The button is one of the three Windows has.
+    assert!(play_arguments(&call(json!([{"click": [1, 2], "button": "four"}]))).is_err());
+    // And the window and the process are named.
+    assert!(play_arguments(&json!({"window_id": 9})).is_err());
+    assert!(play_arguments(&json!({"pid": 1})).is_err());
+}
+
 /// The pid of a process that is not ene and is unlikely to exist.
 const OTHER: u32 = 4_000_000;
 

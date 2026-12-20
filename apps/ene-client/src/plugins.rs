@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use ene_rpc::Capability;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -30,6 +30,11 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a plugin's MCP guard has to allow or refuse a call.
 const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One `play` at a time: the pointer and the keyboard belong to whoever has
+/// them, and two calls would take each other's input.
+#[cfg(windows)]
+static DRIVING: Mutex<()> = Mutex::new(());
 
 /// The processes this desktop started, which a plugin may not operate on.
 #[derive(Clone, Default)]
@@ -100,6 +105,249 @@ impl Awaited {
     pub(crate) fn set(&self, waiting: bool) {
         self.0.store(waiting, Ordering::Relaxed);
     }
+}
+
+/// The one thing a step may do, and the fields that step may carry.
+#[cfg(windows)]
+const ACTIONS: [&str; 6] = ["keys", "click", "move", "look", "scroll", "wait"];
+
+/// What `ene.desktop.play` drives: the picture last seen on each window, and the
+/// frame a script tool may hand back as its result.
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct Play {
+    processes: Processes,
+    awaiting: Awaited,
+    /// Where the last picture of each window came from, so a coordinate the
+    /// model gives in it can be turned back into a place on the screen.
+    pictures: Arc<Mutex<BTreeMap<u64, ene_platform_os::play::Picture>>>,
+    /// The frame of the latest call: a tool result that names it takes it, and
+    /// only the latest is kept.
+    frame: Arc<Mutex<Option<ene_rpc::ScreenFrame>>>,
+}
+
+#[cfg(windows)]
+impl Play {
+    pub(crate) fn new(processes: Processes, awaiting: Awaited) -> Self {
+        Self {
+            processes,
+            awaiting,
+            pictures: Arc::default(),
+            frame: Arc::default(),
+        }
+    }
+
+    /// Plays one call, and comes back with what to tell the model and the
+    /// picture to show it. This runs on a thread of its own: the desktop's input
+    /// is taken for as long as the steps hold it.
+    pub(crate) fn perform(
+        &self,
+        request: &ene_platform_os::play::Request,
+        cancel: &CancellationToken,
+    ) -> Result<(String, ene_rpc::ScreenFrame)> {
+        use ene_platform_os::play;
+
+        // Two calls must not take each other's input. A poisoned lock still
+        // says the call before this one ended, so it is not a reason to refuse.
+        let _driving = DRIVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The picture this window last showed, which is what x,y refer to.
+        let seen = self
+            .pictures
+            .lock()
+            .ok()
+            .and_then(|pictures| pictures.get(&request.window).copied());
+        let stopped = || cancel.is_cancelled();
+        let asked = || self.awaiting.get();
+        let owns = |pid| self.processes.owns(pid);
+        let rules = play::Rules {
+            stopped: &stopped,
+            asked: &asked,
+            owns: &owns,
+        };
+        let played = play::play(request, seen, &rules)?;
+        let frame = crate::computer::encode(played.pixels)?;
+        let picture = play::Picture {
+            size: (frame.width, frame.height),
+            ..played.picture
+        };
+        if let Ok(mut pictures) = self.pictures.lock() {
+            pictures.insert(request.window, picture);
+        }
+        let ran = match played.steps {
+            0 => "No steps ran.".to_owned(),
+            1 => "Ran 1 step.".to_owned(),
+            steps => format!("Ran {steps} steps."),
+        };
+        let text = format!(
+            "{ran} The picture is {}x{} pixels of the window's client area, and x,y are pixels of \
+             this picture.",
+            frame.width, frame.height
+        );
+        self.keep(&frame);
+        Ok((text, frame))
+    }
+
+    /// Keeps `frame` for a tool result to name, replacing the one before it.
+    pub(crate) fn keep(&self, frame: &ene_rpc::ScreenFrame) {
+        if let Ok(mut latest) = self.frame.lock() {
+            *latest = Some(frame.clone());
+        }
+    }
+
+    /// The frame `id` names, when it is the one this call took.
+    pub(crate) fn take(&self, id: &str) -> Option<ene_rpc::ScreenFrame> {
+        let mut latest = self.frame.lock().ok()?;
+        match latest.as_ref() {
+            Some(frame) if frame.id == id => latest.take(),
+            _ => None,
+        }
+    }
+}
+
+/// The call a plugin's `play` arguments describe.
+///
+/// Everything is checked here, so a call this desktop will not carry out is
+/// refused while nothing has been sent.
+#[cfg(windows)]
+pub(crate) fn play_arguments(args: &Value) -> Result<ene_platform_os::play::Request> {
+    use ene_platform_os::play;
+
+    let carried = |name: &str| args.get(name);
+    let pid = number(carried("pid"), "pid")?;
+    let window = number(carried("window_id"), "window_id")?;
+    let front = match carried("front") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(front)) => *front,
+        Some(_) => bail!("front is true or false"),
+    };
+    let steps = match carried("steps") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(steps)) => steps.iter().map(one_step).collect::<Result<_>>()?,
+        Some(_) => bail!("steps is a list of steps"),
+    };
+    play::Request::new(
+        u32::try_from(pid).context("pid is the process id list_windows reported")?,
+        u64::try_from(window).context("window_id is the window list_windows reported")?,
+        front,
+        steps,
+    )
+}
+
+/// One step of a call, from what the model wrote.
+#[cfg(windows)]
+fn one_step(value: &Value) -> Result<ene_platform_os::play::Step> {
+    use ene_platform_os::play;
+
+    let step = value.as_object().context("a step is an object")?;
+    let named: Vec<&String> = step
+        .keys()
+        .filter(|key| ACTIONS.contains(&key.as_str()))
+        .collect();
+    let [action] = named.as_slice() else {
+        bail!("a step is exactly one of keys, click, move, look, scroll or wait");
+    };
+    let allowed: &[&str] = match action.as_str() {
+        "click" => &["ms", "button", "to"],
+        "keys" | "look" => &["ms"],
+        _ => &[],
+    };
+    for key in step.keys() {
+        ensure!(
+            key == *action || allowed.contains(&key.as_str()),
+            "a {action} step has no field \"{key}\""
+        );
+    }
+    Ok(match action.as_str() {
+        "keys" => play::Step::Keys {
+            keys: names(step.get("keys"))?
+                .iter()
+                .map(|name| play::Key::parse(name))
+                .collect::<Result<_>>()?,
+            ms: millis(step.get("ms"), play::HOLD)?,
+        },
+        "click" => play::Step::Click {
+            at: pixel(step.get("click"))?,
+            button: match step.get("button") {
+                None | Some(Value::Null) => play::Button::Left,
+                Some(button) => play::Button::parse(
+                    button.as_str().context("button is left, right or middle")?,
+                )?,
+            },
+            ms: millis(step.get("ms"), play::HOLD)?,
+            to: match step.get("to") {
+                None | Some(Value::Null) => None,
+                Some(to) => Some(pixel(Some(to))?),
+            },
+        },
+        "move" => play::Step::Move {
+            to: pixel(step.get("move"))?,
+        },
+        "look" => play::Step::Look {
+            by: pixel(step.get("look"))?,
+            ms: millis(step.get("ms"), play::LOOK)?,
+        },
+        "scroll" => play::Step::Scroll {
+            notches: i32::try_from(number(step.get("scroll"), "scroll")?)
+                .context("scroll counts wheel notches")?,
+        },
+        _ => play::Step::Wait {
+            ms: i32::try_from(number(step.get("wait"), "wait")?)
+                .context("wait is a number of milliseconds")
+                .and_then(|ms| u32::try_from(ms).context("wait is at most 5000 milliseconds"))?,
+        },
+    })
+}
+
+/// A whole number the model wrote.
+#[cfg(windows)]
+fn number(value: Option<&Value>, name: &str) -> Result<i64> {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .with_context(|| format!("{name} is a whole number")),
+        _ => bail!("{name} is a whole number"),
+    }
+}
+
+/// How long a step holds, or the default when it does not say.
+#[cfg(windows)]
+fn millis(value: Option<&Value>, default: u32) -> Result<u32> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|ms| u32::try_from(ms).ok())
+            .with_context(|| format!("ms is 0 to 5000 milliseconds, not {number}")),
+        Some(_) => bail!("ms is 0 to 5000 milliseconds"),
+    }
+}
+
+/// The key names of a `keys` step.
+#[cfg(windows)]
+fn names(value: Option<&Value>) -> Result<Vec<&str>> {
+    let Some(Value::Array(keys)) = value else {
+        bail!("keys is a list of key names, such as [\"w\", \"shift\"]")
+    };
+    keys.iter()
+        .map(|key| key.as_str().context("a key is a name, such as \"w\""))
+        .collect()
+}
+
+/// A place in the picture, as the model wrote it.
+#[cfg(windows)]
+fn pixel(value: Option<&Value>) -> Result<(i32, i32)> {
+    let Some(Value::Array(pair)) = value else {
+        bail!("a coordinate is [x, y], in pixels of the last picture")
+    };
+    let [x, y] = pair.as_slice() else {
+        bail!("a coordinate is [x, y], in pixels of the last picture")
+    };
+    Ok((
+        i32::try_from(number(Some(x), "x")?).context("x is a pixel of the picture")?,
+        i32::try_from(number(Some(y), "y")?).context("y is a pixel of the picture")?,
+    ))
 }
 
 /// What starting a plugin needs from this desktop.
@@ -380,6 +628,9 @@ struct Inner {
     mcp: mcp::Mcp,
     interprets: bool,
     inbox: std::sync::mpsc::Sender<js::Message>,
+    /// What `ene.desktop.play` drives, where this desktop has one.
+    #[cfg(windows)]
+    play: Play,
 }
 
 impl Drop for Inner {
@@ -414,6 +665,8 @@ impl ClientPlugin {
             .iter()
             .map(|(name, file)| Ok((name.clone(), manifest::inside(&dir, file)?)))
             .collect::<Result<_>>()?;
+        #[cfg(windows)]
+        let play = Play::new(context.processes.clone(), context.awaiting.clone());
         let (inbox, started) = js::spawn(js::Setup {
             id: manifest.id.clone(),
             dir: dir.clone(),
@@ -426,6 +679,8 @@ impl ClientPlugin {
                 .transpose()?,
             processes: context.processes.clone(),
             awaiting: context.awaiting,
+            #[cfg(windows)]
+            play: play.clone(),
         })
         .await?;
         let mcp = mcp::start(
@@ -449,6 +704,8 @@ impl ClientPlugin {
             tools: started.tools,
             interprets: started.interprets,
             inbox,
+            #[cfg(windows)]
+            play,
         })))
     }
 
@@ -475,7 +732,7 @@ impl ClientPlugin {
             Capability {
                 description: tool.description.clone(),
                 read_only: !tool.confirm,
-                dialogue: true,
+                dialogue: tool.dialogue,
                 ..capability
             }
         });
@@ -529,7 +786,12 @@ impl ClientPlugin {
         let (reply, answer) = oneshot::channel();
         self.0
             .inbox
-            .send(js::Message::Call { tool, input, reply })
+            .send(js::Message::Call {
+                tool,
+                input,
+                reply,
+                cancel: cancel.clone(),
+            })
             .ok()
             .context("the plugin has stopped")?;
         tokio::select! {
@@ -576,7 +838,29 @@ impl ClientPlugin {
                 cancel,
             )
             .await?;
-        Ok((value, None))
+        Ok(self.take_picture(value))
+    }
+
+    /// The picture a script tool's result names, as the frame of its call.
+    ///
+    /// `ene.desktop.play` resolves to `{text, picture}`, where `picture` is a
+    /// handle to a frame this desktop keeps. A result that names the latest one
+    /// carries it and the handle drops out of the text; any other handle is
+    /// ignored, and the frame waits where it is until the next call replaces it.
+    fn take_picture(&self, value: Value) -> (Value, Option<ene_rpc::ScreenFrame>) {
+        #[cfg(windows)]
+        if let Some(frame) = value
+            .get("picture")
+            .and_then(Value::as_str)
+            .and_then(|id| self.0.play.take(id))
+        {
+            let mut result = value;
+            if let Some(object) = result.as_object_mut() {
+                object.remove("picture");
+            }
+            return (result, Some(frame));
+        }
+        (value, None)
     }
 
     /// Runs one of a server's tools: an argument the plugin does not offer is
