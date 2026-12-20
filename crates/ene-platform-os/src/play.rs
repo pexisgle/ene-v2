@@ -701,9 +701,14 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// What stopped the call, and how much of it had already run.
+    /// What stopped the call, and in which step. That step may have pressed
+    /// something already, so it is not reported as one that did nothing.
     fn stop(&self, why: impl std::fmt::Display) -> anyhow::Error {
-        anyhow!("stopped after {} of {} steps: {why}", self.done, self.total)
+        anyhow!(
+            "stopped in step {} of {}, which may have run in part: {why}",
+            self.done + 1,
+            self.total
+        )
     }
 
     /// The run is still wanted, and nobody is waiting on an answer.
@@ -746,10 +751,8 @@ impl Runner<'_> {
 
     /// Sends one batch, or reports that the call stopped there.
     fn sent(&mut self, events: &[Event]) -> Result<()> {
-        let (done, total) = (self.done, self.total);
-        self.deck
-            .send(events)
-            .map_err(|error| anyhow!("stopped after {done} of {total} steps: {error:#}"))
+        let sent = self.deck.send(events);
+        sent.map_err(|error| self.stop(format!("{error:#}")))
     }
 
     fn keys(&mut self, keys: &[Key], ms: u32) -> Result<()> {
@@ -1467,7 +1470,10 @@ mod tests {
             .play(&request(vec![keys(&["w"], 500)]), None)
             .expect_err("it stopped");
         let said = error.to_string();
-        assert!(said.contains("stopped after 0 of 1 steps"), "{said}");
+        assert!(
+            said.contains("stopped in step 1 of 1, which may have run in part"),
+            "{said}"
+        );
         assert!(said.contains("switched away"), "{said}");
         assert!(said.contains("front: true"), "{said}");
         assert_eq!(
