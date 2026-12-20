@@ -422,7 +422,9 @@ trait Deck {
     /// The clock every wait is measured on.
     fn now(&self) -> Instant;
     fn sleep(&mut self, wait: Duration);
-    /// The window in front, as Windows names it.
+    /// The window in front, as Windows names it — unless it is minimised, which
+    /// Windows may still call the front window: nobody sees a minimised window,
+    /// so it is not in front for a call.
     fn front(&self) -> Option<u64>;
     /// The top-level window at a screen point.
     fn root_at(&self, point: (i32, i32)) -> Option<u64>;
@@ -496,16 +498,13 @@ fn drive(
         runner.perform(&steps)?;
         runner.done
     };
-    // What the last step caused has to be on screen before it is read.
-    deck.sleep(Duration::from_millis(u64::from(AFTER)));
-    // The window may have lost the front while the call ran, and then a picture
-    // would be of somebody else's screen, on its way to the model's provider.
-    still_there(deck, request, rules)?;
-    let view = deck.view(request.window)?;
-    let pixels = deck.grab(view.shown)?;
-    // The same again: a capture takes a while, and the pixels are of the wrong
-    // window if the front changed under it. They are dropped with this error.
-    still_there(deck, request, rules)?;
+    let (view, pixels) = read(deck, request, rules).map_err(|error| match done {
+        // Nothing was sent, so the reason is the whole of it.
+        0 => error,
+        // The steps ran; a reason on its own would read as a call that did
+        // nothing, and the user would be told no key was pressed.
+        ran => anyhow!("all {ran} steps ran, but there is no picture of the result: {error:#}"),
+    })?;
     let size = pixels.dimensions();
     Ok(Played {
         steps: done,
@@ -519,6 +518,22 @@ fn drive(
         },
         pixels,
     })
+}
+
+/// Reads the picture a call comes back with, once the checks say the pixels are
+/// the target's.
+fn read(deck: &mut dyn Deck, request: &Request, rules: &Rules<'_>) -> Result<(View, RgbImage)> {
+    // What the last step caused has to be on screen before it is read.
+    deck.sleep(Duration::from_millis(u64::from(AFTER)));
+    // The window may have lost the front while the call ran, and then a picture
+    // would be of somebody else's screen, on its way to the model's provider.
+    still_there(deck, request, rules)?;
+    let view = deck.view(request.window)?;
+    let pixels = deck.grab(view.shown)?;
+    // The same again: a capture takes a while, and the pixels are of the wrong
+    // window if the front changed under it. They are dropped with this error.
+    still_there(deck, request, rules)?;
+    Ok((view, pixels))
 }
 
 /// Brings the window to the front when the call asks for it, and refuses when
@@ -943,7 +958,18 @@ impl Deck for Screen {
     fn front(&self) -> Option<u64> {
         // SAFETY: reads the foreground window; nothing is dereferenced here.
         let window = unsafe { GetForegroundWindow() };
-        (!window.is_invalid()).then(|| number(window))
+        if window.is_invalid() {
+            return None;
+        }
+        // A window another process minimised can stay the one Windows calls the
+        // foreground window when nothing else can be activated. Nobody sees it,
+        // so it is not in front: a call stops instead of typing into it, and
+        // `front: true` restores it instead of passing for a window in front.
+        // SAFETY: reads the minimised bit of the window just returned.
+        if unsafe { IsIconic(window) }.as_bool() {
+            return None;
+        }
+        Some(number(window))
     }
 
     fn root_at(&self, (x, y): (i32, i32)) -> Option<u64> {
@@ -1662,8 +1688,39 @@ mod tests {
         let error = fake
             .play(&request(Vec::new()), None)
             .expect_err("it stopped");
-        assert!(error.to_string().contains("switched away"), "{error}");
+        let said = error.to_string();
+        assert!(said.contains("switched away"), "{said}");
+        // Nothing was sent, so the reason is the whole answer.
+        assert!(!said.contains("steps ran"), "{said}");
         assert_eq!(fake.grabs.get(), 0, "the screen was not captured at all");
+    }
+
+    /// A call whose steps did run says so when the picture is missing, so the
+    /// model does not tell the user that nothing was pressed.
+    #[test]
+    fn every_step_ran_but_the_picture_is_missing() {
+        let mut fake = Fake::new();
+        fake.lose_front_on_sleep
+            .set(Some(Duration::from_millis(u64::from(AFTER))));
+        let error = fake
+            .play(&request(vec![keys(&["w"], 0), keys(&["space"], 0)]), None)
+            .expect_err("it stopped");
+        let said = error.to_string();
+        assert!(
+            said.starts_with("all 2 steps ran, but there is no picture of the result: "),
+            "{said}"
+        );
+        assert!(said.contains("switched away"), "{said}");
+        assert_eq!(
+            fake.sent(),
+            vec![
+                Event::Key(key("w"), true),
+                Event::Key(key("w"), false),
+                Event::Key(key("space"), true),
+                Event::Key(key("space"), false)
+            ],
+            "the steps were played"
+        );
     }
 
     /// The same while the picture is taken: the pixels are dropped instead of
