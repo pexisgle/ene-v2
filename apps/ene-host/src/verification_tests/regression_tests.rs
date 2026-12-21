@@ -310,31 +310,12 @@ async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> R
 }
 
 #[tokio::test]
-async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Result<()> {
-    let router =
-        axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({"results": []})) });
-    let (server, base) = serve(router).await?;
-
+async fn mcp_stdio_without_a_secret_variable_refuses_a_credential() -> Result<()> {
     let (_root, host, running) = boot().await?;
-    let cancel = host.shutdown.child_token();
-    let base_clone = base.clone();
     let stdio_no_var = host
-        .call(move |actor| {
+        .call(|actor| {
             Box::pin(async move {
-                let search = actor
-                    .put_connection(w::Connection {
-                        id: "searx".into(),
-                        name: "SearXNG".into(),
-                        kind: w::ProviderKind::Search.into(),
-                        adapter: "searxng".into(),
-                        endpoint: base_clone,
-                        enabled: true,
-                        ..Default::default()
-                    })
-                    .await?;
-                crate::web_search::probe(&actor.models, &search, &cancel).await?;
-
-                let stdio_no_var = actor
+                actor
                     .put_connection(w::Connection {
                         id: "stdio-no-var".into(),
                         name: "Stdio No Var".into(),
@@ -343,8 +324,7 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
                         enabled: true,
                         ..Default::default()
                     })
-                    .await?;
-                Ok(stdio_no_var)
+                    .await
             })
         })
         .await?;
@@ -362,6 +342,5 @@ async fn search_probe_validates_endpoint_and_mcp_stdio_credential_policy() -> Re
         "McpStdio without secret_env_var must reject credential"
     );
     stop(&host, running).await?;
-    server.abort();
     Ok(())
 }

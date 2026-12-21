@@ -25,6 +25,26 @@ pub(crate) async fn policy_rules(
     ))
 }
 
+/// Deletes the connections whose kind this host no longer knows, such as the
+/// built-in web search a previous version saved. Their ids are logged and
+/// nothing else is.
+pub(crate) async fn forget_unknown_connections(db: &sqlx::SqlitePool) -> Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut gone = Vec::new();
+    for connection in store::list::<w::Connection>(&mut tx, "connection").await? {
+        if connection.kind.as_known().is_some() {
+            continue;
+        }
+        store::delete(&mut tx, "connection", &connection.id).await?;
+        gone.push(connection.id);
+    }
+    tx.commit().await?;
+    for id in gone {
+        tracing::info!(connection = %id, "removed a connection of a kind this host no longer has");
+    }
+    Ok(())
+}
+
 impl Actor {
     pub(crate) async fn settings(&self) -> Result<w::Settings> {
         let mut db = self.db.acquire().await?;
@@ -109,14 +129,6 @@ impl Actor {
         }
         drop(db);
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        if value.kind == w::ProviderKind::Search && value.enabled {
-            for mut other in store::list::<w::Connection>(&mut tx, "connection").await? {
-                if other.id != value.id && other.enabled && other.kind == w::ProviderKind::Search {
-                    other.enabled = false;
-                    store::put_setting(&mut tx, &mut other).await?;
-                }
-            }
-        }
         store::put_setting(&mut tx, &mut value).await?;
         if rebind {
             sqlx::query("UPDATE credentials SET destination=? WHERE connection_id=?")
@@ -288,10 +300,6 @@ pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
 fn check_kind(value: &w::Connection) -> Result<()> {
     match value.kind.as_known() {
         Some(w::ProviderKind::McpHttp) => check_endpoint(&value.endpoint).map(drop),
-        Some(w::ProviderKind::Search) => {
-            crate::web_search::Adapter::parse(&value.adapter)?;
-            check_endpoint(&value.endpoint).map(drop)
-        }
         Some(w::ProviderKind::Model) if value.adapter == "plugin" => {
             if value.plugin_id.is_empty() || value.provider.is_empty() {
                 return Err(crate::error::reject(

@@ -21,10 +21,11 @@ installer-windows:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-windows-installer.ps1
 
 run:
-    cargo build --locked -p ene-host
+    cargo build --locked -p ene-host -p ene-web-search
     cargo run --locked -p ene-client
 
 run-host:
+    cargo build --locked -p ene-web-search
     cargo run --locked -p ene-host
 
 run-client:
