@@ -28,7 +28,7 @@ try {
     $winTarget = 'x86_64-pc-windows-msvc'
     $buildDir = Join-Path $metadata.target_directory "$winTarget\release"
 
-    cargo.exe build --release --locked --target $winTarget -p ene-host -p ene-client
+    cargo.exe build --release --locked --target $winTarget -p ene-host -p ene-client -p ene-web-search
     if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)." }
 
     & $iscc "/DAppVersion=$version" "/DBuildDir=$buildDir" "/DCrtDir=$(Split-Path -Parent $crt)" "$PSScriptRoot\ene-windows.iss"

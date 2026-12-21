@@ -23,7 +23,6 @@ mod skills;
 mod state;
 mod store;
 mod voice;
-mod web_search;
 mod work;
 mod workspace;
 

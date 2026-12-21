@@ -240,7 +240,9 @@ enum ProviderKind {
   PROVIDER_KIND_MCP_STDIO = 2;
   // A model provider: a built-in `adapter`, or `plugin_id`/`provider` of a host plugin.
   PROVIDER_KIND_MODEL = 3;
-  PROVIDER_KIND_SEARCH = 4;
+  // The built-in web search lived here; it ships as a host plugin instead.
+  reserved 4;
+  reserved "PROVIDER_KIND_SEARCH";
   // An ACP agent the work role runs as its harness.
   PROVIDER_KIND_AGENT = 5;
 }

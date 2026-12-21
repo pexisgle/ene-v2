@@ -22,12 +22,17 @@ Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 [Files]
 Source: "{#BuildDir}\ene-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\ene-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The host runs the plugins it ships with from beside its own executable.
+Source: "{#BuildDir}\ene-web-search.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; The repository's assets folder ships as is: characters and motions.
 Source: "..\..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs
 ; Bundled desktop plugins sit beside the executable. The person turns them on in
 ; the settings, and only then is anything downloaded.
 Source: "..\..\plugins\computer-use\*"; DestDir: "{app}\plugins\computer-use"; Flags: ignoreversion recursesubdirs
+; Bundled host plugins sit beside the host executable; their binaries are
+; installed next to it, as a bare command name is looked for there first.
+Source: "..\..\host-plugins\web-search\*"; DestDir: "{app}\host-plugins\web-search"; Flags: ignoreversion recursesubdirs
 
 [InstallDelete]
 Type: files; Name: "{app}\ene-desktop.exe"

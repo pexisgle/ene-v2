@@ -1,4 +1,5 @@
 use super::*;
+use crate::plugins::McpServer;
 use tools::{add_device_tools, mind_tools};
 
 pub(super) async fn run_work(
@@ -17,35 +18,14 @@ pub(super) async fn run_work(
         .model(selection, connection)
         .await?
         .cached_for(&operation.companion);
-    let connections = host
-        .call(|actor| {
-            Box::pin(async {
-                let mut db = actor.db.acquire().await?;
-                let mut connections = store::list::<w::Connection>(&mut db, "connection").await?;
-                connections.extend(crate::plugins::mcp_connections(&actor.db, &actor.state).await?);
-                Ok(connections)
-            })
-        })
+    let servers = host
+        .call(|actor| Box::pin(crate::plugins::mcp_servers(actor)))
         .await?;
-    let search = connections
-        .iter()
-        .find(|connection| connection.enabled && connection.kind == w::ProviderKind::Search)
-        .cloned();
     let mut definitions = match &host.workspace {
         Some(workspace) => workspace.definitions()?,
         None => Vec::new(),
     };
-    if search.is_some() {
-        definitions.push(crate::web_search::definition()?);
-    }
-    let tools = mcp_tools(
-        connections,
-        models,
-        &host.shutdown,
-        operation,
-        &mut definitions,
-    )
-    .await?;
+    let tools = mcp_tools(servers, models, &host.shutdown, operation, &mut definitions).await?;
     add_device_tools(host, &operation.companion, &mut definitions).await?;
     definitions.push(ToolDefinition::new(
         ToolName::new("progress")?,
@@ -58,7 +38,6 @@ pub(super) async fn run_work(
     ));
     definitions.extend(mind_tools()?);
     let context = WorkContext {
-        search,
         operation: operation.clone(),
         tools,
         image_input: model.metadata.image_input,
@@ -90,8 +69,9 @@ pub(super) async fn run_work(
     reply.map(|reply| reply.text)
 }
 
-/// Whether a connection offers MCP tools this work run should expose.
-fn offers_mcp_tools(connection: &w::Connection) -> bool {
+/// Whether a server offers MCP tools this work run should expose.
+fn offers_mcp_tools(server: &McpServer) -> bool {
+    let connection = &server.transport;
     connection.enabled
         && connection
             .mcp_tools
@@ -133,19 +113,20 @@ async fn reachable_tools(
 }
 
 async fn mcp_tools(
-    connections: Vec<w::Connection>,
+    servers: Vec<McpServer>,
     models: &Models,
     lifetime: &tokio_util::sync::CancellationToken,
     operation: &Operation,
     definitions: &mut Vec<ToolDefinition>,
 ) -> Result<BTreeMap<String, Tool>> {
     let mut tools = BTreeMap::new();
-    for connection in connections.into_iter().filter(offers_mcp_tools).take(12) {
+    for server in servers.into_iter().filter(offers_mcp_tools).take(12) {
         let Some((peer, listed)) =
-            reachable_tools(models, &connection, lifetime, &operation.cancel).await?
+            reachable_tools(models, &server.transport, lifetime, &operation.cancel).await?
         else {
             continue;
         };
+        tracing::debug!(server = %server.label, tools = listed.len(), "offering MCP tools");
         for spec in listed
             .into_iter()
             .filter(|spec| crate::mcp::permits(&peer.connection, &spec.name))
@@ -156,7 +137,7 @@ async fn mcp_tools(
             if serde_json::to_vec(&schema)?.len() > 12_000 {
                 continue;
             }
-            let read_only = read_only(&peer.connection, &spec);
+            let read_only = read_only(server.trusted_read_only, &spec);
             definitions.push(ToolDefinition::new(
                 ToolName::new(&name)?,
                 format!(
@@ -170,6 +151,7 @@ async fn mcp_tools(
                 name,
                 Tool {
                     peer: peer.clone(),
+                    server: server.clone(),
                     spec,
                     read_only,
                 },
@@ -180,9 +162,9 @@ async fn mcp_tools(
 }
 
 /// A server's own read-only hint counts only where the person trusts it, or
-/// it ships in a plugin they enabled.
-fn read_only(connection: &w::Connection, spec: &rmcp::model::Tool) -> bool {
-    (connection.trust_read_only || !connection.plugin_id.is_empty())
+/// where it ships in a plugin they enabled.
+fn read_only(trusted: bool, spec: &rmcp::model::Tool) -> bool {
+    trusted
         && spec
             .annotations
             .as_ref()
@@ -206,13 +188,6 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
     }
     let name = call.function.name.as_str();
     match name {
-        "web_search" => {
-            let connection = context
-                .search
-                .as_ref()
-                .ok_or_else(|| missing("web search not configured"))?;
-            crate::web_search::invoke(&host, &context.operation, connection, args).await
-        }
         "progress" => {
             let text = args
                 .get("text")
@@ -313,7 +288,7 @@ async fn call_external(
     );
     // An MCP tool is approved per tool, and it declares no subject of its own.
     let action = PermissionIntent::new(
-        format!("mcp/{}", tool.peer.connection.id),
+        tool.server.receiver.clone(),
         tool.spec.name.to_string(),
         args,
     )?
@@ -322,7 +297,7 @@ async fn call_external(
     } else {
         Risk::Write
     });
-    let expected = tool.peer.connection.clone();
+    let expected = tool.server.clone();
     let name = tool.spec.name.clone();
     let arguments = action.arguments().clone();
     crate::approval::guarded(
@@ -352,17 +327,19 @@ async fn call_external(
     .await
 }
 
-async fn check_mcp_receiver(actor: &Actor, expected: &w::Connection, name: &str) -> Result<()> {
-    let connection = if expected.id.starts_with("plugin.") {
-        crate::plugins::mcp_connections(&actor.db, &actor.state)
-            .await?
-            .into_iter()
-            .find(|connection| connection.id == expected.id)
-            .ok_or_else(|| conflict("tool receiver changed"))?
-    } else {
-        actor.connection(&expected.id).await?
-    };
-    if connection != *expected || !connection.enabled || !crate::mcp::permits(&connection, name) {
+/// Whether the server found now by `expected.receiver` is still the one the
+/// tool list was built from: a missing server, changed contents or a tool the
+/// server no longer offers ends the call.
+async fn check_mcp_receiver(actor: &Actor, expected: &McpServer, name: &str) -> Result<()> {
+    let server = crate::plugins::mcp_servers(actor)
+        .await?
+        .into_iter()
+        .find(|server| server.receiver == expected.receiver)
+        .ok_or_else(|| conflict("tool receiver changed"))?;
+    if server.digest != expected.digest
+        || !server.transport.enabled
+        || !crate::mcp::permits(&server.transport, name)
+    {
         return Err(conflict("tool receiver changed"));
     }
     Ok(())
@@ -389,7 +366,10 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
                 ..Default::default()
             };
             let previous = actor.put_connection(request.clone()).await?;
-            check_mcp_receiver(actor, &previous, "list").await?;
+            let bound = served(actor, &previous.id)
+                .await
+                .context("the connection is not an MCP server")?;
+            check_mcp_receiver(actor, &bound, "list").await?;
             actor
                 .delete_record(
                     "connection",
@@ -401,14 +381,28 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
                 .await?;
             let current = actor.put_connection(request).await?;
             assert!(current.revision > previous.revision);
-            assert!(check_mcp_receiver(actor, &previous, "list").await.is_err());
-            check_mcp_receiver(actor, &current, "list").await
+            assert!(check_mcp_receiver(actor, &bound, "list").await.is_err());
+            let rebound = served(actor, &current.id)
+                .await
+                .context("the connection is not an MCP server")?;
+            check_mcp_receiver(actor, &rebound, "list").await
         })
     })
     .await?;
     host.shutdown.cancel();
     running.await?;
     Ok(())
+}
+
+#[cfg(test)]
+/// The MCP server the host offers for one connection, as a work run would
+/// take it.
+async fn served(actor: &mut Actor, id: &str) -> Result<McpServer> {
+    crate::plugins::mcp_servers(actor)
+        .await?
+        .into_iter()
+        .find(|server| server.receiver == format!("mcp/{id}"))
+        .context("the connection is not an MCP server")
 }
 
 #[cfg(test)]
@@ -419,17 +413,7 @@ fn a_server_that_says_read_only_still_asks_until_it_is_trusted() -> Result<()> {
         "inputSchema": {"type": "object"},
         "annotations": {"readOnlyHint": true}
     }))?;
-    let untrusted = w::Connection::default();
-    assert!(!read_only(&untrusted, &spec));
-    let trusted = w::Connection {
-        trust_read_only: true,
-        ..Default::default()
-    };
-    assert!(read_only(&trusted, &spec));
-    let plugin = w::Connection {
-        plugin_id: "acme".into(),
-        ..Default::default()
-    };
-    assert!(read_only(&plugin, &spec));
+    assert!(!read_only(false, &spec));
+    assert!(read_only(true, &spec));
     Ok(())
 }
