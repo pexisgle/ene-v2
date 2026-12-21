@@ -39,7 +39,7 @@ fn click(revision: &str) -> w::Capability {
 /// The standing allow a person's "always allow" gives a device call, through
 /// the card and the answer they would use.
 async fn allow(actor: &mut Actor, capability: &str) -> Result<()> {
-    let action = Action::new("device/laptop", capability, Map::new())?;
+    let action = PermissionIntent::new("device/laptop", capability, Map::new())?;
     let shown = crate::approval::always_rule(&action)?;
     let (response, _answered) = oneshot::channel();
     actor.approvals.pending.insert(
@@ -86,7 +86,7 @@ async fn grant(actor: &mut Actor, name: &str) -> Result<()> {
 
 /// The gate a call on the laptop's `capability` meets with the saved rules.
 async fn asked(actor: &mut Actor, capability: &str) -> Result<Gate> {
-    let action = Action::new("device/laptop", capability, Map::new())?;
+    let action = PermissionIntent::new("device/laptop", capability, Map::new())?;
     let (policy, rules) =
         crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
     Ok(crate::approval::evaluate(&action, &policy, &rules))

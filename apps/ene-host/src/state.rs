@@ -7,6 +7,7 @@
 
 use crate::{approval::Pending, journal::Journal};
 use anyhow::Result;
+use ene_core::policy::RunGrant;
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
 use tokio_util::sync::CancellationToken;
@@ -117,18 +118,6 @@ pub(crate) struct Approvals {
     pub revision: u64,
     /// What a person allowed for the rest of one run. Kept in memory only.
     pub for_run: Vec<RunGrant>,
-}
-
-/// "Allow for this run": the same companion, run, receiver and operation on
-/// the same device, until a receiver changes or the device says hello again.
-#[derive(PartialEq, Eq)]
-pub(crate) struct RunGrant {
-    pub companion: String,
-    pub run: String,
-    pub receiver: String,
-    pub operation: String,
-    pub device: String,
-    pub revision: u64,
 }
 
 impl Approvals {

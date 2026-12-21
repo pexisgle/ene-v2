@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ene_core::id::{ClientId, CompanionId};
-use ene_core::policy::Action;
+use ene_core::policy::{PermissionIntent, Risk};
 use ene_rpc::{self as w, event::Payload, host_message::Payload as Send};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -559,7 +559,7 @@ pub(crate) fn prepare_device(
     companion: &str,
     capability: &str,
     args: Map<String, Value>,
-) -> Result<Action> {
+) -> Result<PermissionIntent> {
     let active = actor
         .activations
         .get(companion)
@@ -577,10 +577,15 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    let read_only = helpers::read_only(declared);
+    // A capability is approved per capability, and declares no subject.
+    let risk = if helpers::read_only(declared) {
+        Risk::ReadOnly
+    } else {
+        Risk::Write
+    };
     Ok(
-        Action::new(format!("device/{}", active.device_id), capability, args)?
-            .read_only(read_only)
+        PermissionIntent::new(format!("device/{}", active.device_id), capability, args)?
+            .risk(risk)
             .on_device(active.device_id.clone(), active.generation),
     )
 }
@@ -590,7 +595,7 @@ pub(crate) fn prepare_device(
 pub(crate) async fn dispatch(
     actor: &mut Actor,
     operation: &Operation,
-    action: &Action,
+    action: &PermissionIntent,
     authorization: &Authorization,
 ) -> Result<(String, oneshot::Receiver<w::OperationResult>)> {
     authorization.verify(actor, operation, action)?;
@@ -715,7 +720,7 @@ impl Host {
     pub(crate) async fn run_device(
         &self,
         operation: &Operation,
-        action: Action,
+        action: PermissionIntent,
     ) -> Result<w::OperationResult> {
         let authorization = self.authorize(operation, action.clone()).await?;
         let tool = action.operation().to_owned();

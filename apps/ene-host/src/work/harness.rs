@@ -11,7 +11,7 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema::*},
 };
 use anyhow::{Context, Result, ensure};
-use ene_core::policy::Action;
+use ene_core::policy::{PermissionIntent, Subject};
 use ene_rpc::Connection;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -145,8 +145,18 @@ struct HarnessPermission {
 }
 
 impl HarnessPermission {
-    fn action(&self, name: &str, arguments: Map<String, Value>) -> Result<Action> {
-        Action::new(self.receiver.clone(), name, arguments)
+    fn action(&self, name: &str, arguments: Map<String, Value>) -> Result<PermissionIntent> {
+        PermissionIntent::new(self.receiver.clone(), name, arguments)
+    }
+
+    /// The intent of one ACP tool call: an execute call is bound to the exact
+    /// command it runs, and a call that names locations is bound to them.
+    fn call_intent(&self, name: &str, call: &ToolCallUpdate) -> Result<PermissionIntent> {
+        let mut intent = self.action(name, arguments_of(call))?;
+        for subject in subjects_of(call) {
+            intent = intent.subject(subject);
+        }
+        Ok(intent)
     }
 
     /// Keeps the stall timer of the running work fresh while the harness streams updates.
@@ -171,7 +181,7 @@ impl HarnessPermission {
                 .or(call.fields.title.as_deref())
                 .context("tool name missing")?
                 .to_owned();
-            let action = self.action(&name, arguments_of(&call))?;
+            let action = self.call_intent(&name, &call)?;
             let authorization = self.host.authorize(&self.operation, action.clone()).await?;
             crate::plugins::before_tool(&self.host, &self.operation, &name).await?;
             Ok::<_, anyhow::Error>((name, action, authorization))
@@ -399,6 +409,35 @@ fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     object
 }
 
+/// What an ACP tool call declares it acts on: an execute call names the exact
+/// command it runs, and a call that carries locations names those paths.
+///
+/// The command is the call's raw input as compact JSON, so the approval binds
+/// exactly that call; a call whose input the agent did not send falls back to
+/// its title.
+fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
+    let mut subjects = Vec::new();
+    if call.fields.kind == Some(ToolKind::Execute) {
+        let command = call
+            .fields
+            .raw_input
+            .as_ref()
+            .and_then(|raw| serde_json::to_string(raw).ok())
+            .or_else(|| call.fields.title.clone());
+        if let Some(command) = command {
+            subjects.push(Subject::Command(vec![command]));
+        }
+    }
+    if let Some(locations) = &call.fields.locations {
+        subjects.extend(
+            locations
+                .iter()
+                .map(|location| Subject::Path(location.path.display().to_string())),
+        );
+    }
+    subjects
+}
+
 #[cfg(test)]
 mod progress_tests {
     use super::*;
@@ -462,6 +501,43 @@ mod progress_tests {
         let fields = ToolCallUpdateFields::new().raw_input(json!("plain text"));
         let args = arguments_of(&ToolCallUpdate::new("tc-3", fields));
         assert_eq!(args["raw_input"], "plain text");
+    }
+
+    #[test]
+    fn an_execute_call_declares_the_exact_command_and_the_paths_it_names() {
+        let locations = vec![ToolCallLocation::new("/tmp/out.txt")];
+        let fields = ToolCallUpdateFields::new()
+            .kind(ToolKind::Execute)
+            .title("Run the tests")
+            .raw_input(json!({"command": "cargo test"}))
+            .locations(locations.clone());
+        assert_eq!(
+            subjects_of(&ToolCallUpdate::new("tc-4", fields)),
+            [
+                Subject::Command(vec![r#"{"command":"cargo test"}"#.into()]),
+                Subject::Path("/tmp/out.txt".into()),
+            ],
+            "the approval binds exactly this call and the paths it names"
+        );
+
+        // An agent that sends no raw input still binds the call by its title.
+        let fields = ToolCallUpdateFields::new()
+            .kind(ToolKind::Execute)
+            .title("Run the tests");
+        assert_eq!(
+            subjects_of(&ToolCallUpdate::new("tc-5", fields)),
+            [Subject::Command(vec!["Run the tests".into()])]
+        );
+
+        // A call that only reads declares the paths it names, never a command.
+        let fields = ToolCallUpdateFields::new()
+            .kind(ToolKind::Read)
+            .title("Read the report")
+            .locations(locations);
+        assert_eq!(
+            subjects_of(&ToolCallUpdate::new("tc-6", fields)),
+            [Subject::Path("/tmp/out.txt".into())]
+        );
     }
 }
 
