@@ -9,6 +9,8 @@
 
 `rust-toolchain.toml` の Rust、Buf、`cargo-nextest`、それぞれの OS の開発ライブラリを使います。Linux では Clang、LLD、ALSA、Wayland、X11、xkbcommon、Fontconfig、Vulkan が必要です。Nix では `nix develop` で開発シェルを起動できます。
 
+Windows では Visual Studio（または Build Tools）の「C++ によるデスクトップ開発」に加えて、個別のコンポーネント「C++ ATL」（最新の v14x ビルドツール用）を入れてください。wgpu が静的にリンクする DirectX シェーダーコンパイラー（mach-dxcompiler-rs）が ATL を必要とします。MCP の stdio 連携のテスト（`approved_stdio_mcp`）は Python を起動するため、Windows ストアの `python.exe` スタブではなく python.org などから入れた Python を PATH の先頭に置いてください（スタブのままだとタイムアウトします）。
+
 ```sh
 cargo nextest run --workspace
 cargo clippy --workspace
