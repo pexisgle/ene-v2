@@ -405,3 +405,14 @@ pub(crate) trait Transcriber: Send + Sync {
 2. **作業ロールでのモデル vs ACP エージェント選択**: `Provider` と `Connection` を分離した際、コンパニオンの作業担当を `Companion.work`（`oneof { ModelSelection model; string agent_connection_id; }`）へ切り出すタイミング（`settings-service.md` の作業項目 6 と連動）。
 3. **プロセス監督の統合範囲**: `local/supervisor.rs`（HTTP サーバー起動＋メモリ/GPU 予算）と `plugins/provider.rs` の `Processes`（stdio JSON-RPC 起動）をどこまで 1 つの `ManagedProcessSupervisor` に共通化するか。
 4. **`rig_core` との境界**: `LanguageModel` 等の trait 内部で `rig_core` の型（`CompletionRequest` / `CompletionResponse`）をそのまま使うか、ene 独自の薄い型で包むか。
+
+---
+
+## 11. 現行実装との差分と既知の問題（2026-12-22 時点）
+
+この設計はまだ実装されていません。§1 の課題（`Adapter` の分岐の散在、`"ene-local"` と `ProviderKind::Search` への参照など、21 箇所）は main に残っています。
+
+PR スタックの検証と Windows 実機確認で、この設計に関わる次の問題が見つかっています。詳細と段階計画は [抽象化設計の実装着手計画](implementation-plan.md) を参照してください。
+
+- **リース中のローカルサーバーが無期限に残り、予算を超えて起動できる**（A1）: `apps/ene-host/src/local/supervisor.rs` のリースに期限がなく、予算超過の起動も断らない。ローカル推論を役割ごとのプロバイダへ分解するとき（§1「ローカル推論の特殊扱い」）に、リースの期限と起動時の予算判定を入れる。
+- **デバッグ版の音声モデルが読み込めない**（B3）: クライアント起動時に「the ONNX runtime could not start」となり、音声検出が使えなかった。`SpeechStream` / `Transcriber`（§6-3・§6-4）へ移すときに、ランタイムの探索と失敗時の表示を見直す。

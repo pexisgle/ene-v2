@@ -41,6 +41,7 @@ ene の目的と共通の言葉を押さえたいときは、まず次の 2 つ�
 | [音声入力と割り込みを作り直す変更計画](design/voice-input.md) | 音声入力 API の簡素化、割り込みの判定、話を聞きながらの返答準備（未実装） |
 | [ローカル推論ランタイム](design/local-models.md) | llama.cpp / whisper.cpp の管理ダウンロード、ハードウェアに応じた推奨、更新と実行 |
 | [モデルプロバイダを統一する変更計画](design/model-providers.md) | クラウド・ローカル推論・VOICEVOX の扱いと設定項目の統一（未実装） |
+| [抽象化設計の実装着手計画](design/implementation-plan.md) | 仮決定の設計書 4 本の実装状況、既知の問題、段階計画と段階 1（ツールと承認）の着手準備 |
 | [モデルプロバイダの抽象化設計（仮決定）](design/provider-abstraction.md) | `ProviderRegistry`・役割ごとの trait・3 層スキーマ設定・`SentenceStreamAdapter`・プラグイン JSON-RPC 拡張の設計 |
 | [ツール・Node・承認エンジンの抽象化設計（仮決定）](design/tool-and-approval-abstraction.md) | Node モデル・`ToolSource` / `ToolRegistry` / `ToolExecutor`・`PermissionIntent` による 4 ステージ承認・`ene-workspace` / `ene-mcp` 共通化 |
 | [エージェントループ・Work Harness の抽象化設計（仮決定）](design/harness-abstraction.md) | 頭 (`DialogueEngine` / Quick Reply Fast-Loop / Prompt Cache) と手 (`WorkManager` / `HarnessRegistry` / `WorkHarness` / 2 軸割り当て) の設計 |

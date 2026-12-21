@@ -338,3 +338,17 @@ flowchart TB
 2. **`eye.watch` の扱い**: 端末が申告する能力だが実処理はホスト側で行う特殊な性質を、`DeviceSource` 内のフックにするかホスト側ツールへ移すか。
 3. **承認ルール DB スキーマ**: `Rule` の `group` / `subject` フィールド追加と設定画面 UI でのグループ表示・編集体験。
 4. **OS サンドボックスとの組み合わせ**: `ene-workspace` のパス境界に加え、`shell` や MCP 子プロセス実行に対する OS レベル隔離（Job Object / `bwrap` 等）をどこまで導入するか。
+
+---
+
+## 10. 現行実装との差分と既知の問題（2026-12-22 時点）
+
+この設計はまだ実装されていません。§1 の課題はすべて main に残っています（承認と検証の呼び出し口が `device.rs`・`web_search.rs`・`work/harness.rs`・`work/runner.rs`・`workspace.rs`・`approval.rs` に分散、`before_tool` / `observe_tool` は加えて `plugins/` にもある。`policy.rs` の `TARGET_KEYS`、`web_search.rs` も残存）。
+
+PR スタックの検証と Windows 実機確認で、この設計に関わる次の問題が見つかっています。詳細と段階計画は [抽象化設計の実装着手計画](implementation-plan.md) を参照してください。
+
+- **純粋な承認規則がホストにある**（A2）: `for_run`・`with_rules`・`revoke` の範囲判定が `apps/ene-host/src/approval.rs` にある。§7 の承認エンジンを ene-core に置くときに一緒に移す。
+- **「この作業の間は許可」の効力がラベルと合わない**（A3）: 対話ターンでは「このターンのあいだ」しか効かず、引数を伴う操作は実行許可の対象外で毎回確認が出る。§7-4 の寿命 × 粒度を UI に正しく出す必要がある。
+- **承認カードが機械向けの受け手を表示する**（A4）: 受け手が `device/<UUID>` のまま表示され、要約も切れる。§7-2 の `PermissionIntent` に人間向け要約と受け手の表示名を持たせる。
+- **公開機能の一覧でプラグインの機能が隠れる**（B1）: 一覧が高さ 216px のスクロール領域で、末尾の `plugin.computer-use` が見えなかった。§9-3 のグループ表示・編集体験で解消する。
+- **OS 固有の親プロセス探索がクライアントの中心にある**（C1）: `ene-mcp`（§8-2）を切り出すときに ene-platform-os へ移す。
