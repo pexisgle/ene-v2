@@ -13,7 +13,11 @@ pub(crate) use hooks::{before_speech, before_tool, character, mask_perception, o
 pub(crate) use manifest::Manifest;
 pub(crate) use provider::{PluginProvider, Processes};
 
-use crate::{actor::Actor, error::invalid, store};
+use crate::{
+    actor::{Actor, Host},
+    error::invalid,
+    store,
+};
 use anyhow::{Context as _, Result};
 use ene_rpc as w;
 use sqlx::SqlitePool;
@@ -37,7 +41,7 @@ pub(crate) async fn installed(db: &SqlitePool, state: &Path) -> Result<Vec<Insta
                 .iter()
                 .find(|record| record.id == manifest.id)
                 .cloned()
-                .unwrap_or_else(|| record(&manifest, &dir, false));
+                .unwrap_or_else(|| record(&manifest, false));
             Installed {
                 record,
                 manifest,
@@ -117,10 +121,9 @@ async fn discover(state: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
     .context("plugin discovery stopped")
 }
 
-fn record(manifest: &Manifest, dir: &Path, enabled: bool) -> w::Plugin {
+fn record(manifest: &Manifest, enabled: bool) -> w::Plugin {
     w::Plugin {
         id: manifest.id.clone(),
-        path: dir.to_string_lossy().into_owned(),
         enabled,
         label: manifest.name.clone(),
         version: manifest.version.clone(),
@@ -138,9 +141,9 @@ pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>
     let mut tx = db.begin().await?;
     let stored = store::list::<w::Plugin>(&mut tx, "plugin").await?;
     let mut current = Vec::new();
-    for (dir, manifest) in &found {
+    for (_, manifest) in &found {
         let old = stored.iter().find(|record| record.id == manifest.id);
-        let mut fresh = record(manifest, dir, old.is_some_and(|old| old.enabled));
+        let mut fresh = record(manifest, old.is_some_and(|old| old.enabled));
         fresh.revision = old.map_or(0, |old| old.revision);
         if old != Some(&fresh) {
             store::put_setting(&mut tx, &mut fresh).await?;
@@ -157,29 +160,83 @@ pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>
     Ok(current)
 }
 
-/// Installs the folder `path` names, when it is set, then stores the switch.
-pub(crate) async fn put_plugin(actor: &mut Actor, request: w::Plugin) -> Result<w::Plugin> {
-    let change = request;
-    let source = PathBuf::from(change.path.trim());
-    let target = manifest::folder(&actor.state, &change.id);
-    if !change.path.trim().is_empty() && source != target {
-        let manifest = Manifest::read(&source).map_err(|error| {
-            tracing::warn!(%error, "plugin folder rejected");
-            invalid("the folder has no valid plugin.json")
-        })?;
-        if manifest.id != change.id {
-            return Err(invalid("plugin id differs from its plugin.json"));
-        }
-        let state = actor.state.clone();
-        tokio::task::spawn_blocking(move || install(&source, &state, &manifest.id)).await??;
+/// The most a plugin's zip may hold, packed and unpacked.
+const ARCHIVE_BYTES: usize = 32 << 20;
+const UNPACKED_BYTES: u64 = 128 << 20;
+const UNPACKED_FILES: usize = 2_000;
+
+/// One plugin is installed at a time.
+static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Switches a plugin on or off, or installs one from its folder's zip.
+///
+/// An installed or replaced plugin waits disabled until the person enables
+/// it again, and what was allowed for its tools goes with the old contents.
+/// Unpacking and copying run off the actor, so conversations go on meanwhile.
+pub(crate) async fn put_plugin(host: &Host, change: w::PluginChange) -> Result<w::Plugin> {
+    let Some(archive) = change.archive else {
+        let enabled = change
+            .enabled
+            .ok_or_else(|| invalid("a plugin change needs a switch or an archive"))?;
+        return host
+            .call(move |actor| Box::pin(switch(actor, change.id, enabled)))
+            .await;
+    };
+    if change.enabled == Some(true) {
+        return Err(invalid("a new plugin starts disabled"));
     }
+    if archive.len() > ARCHIVE_BYTES {
+        return Err(invalid("the plugin archive is too large"));
+    }
+    let _one_at_a_time = INSTALLING.lock().await;
+    let state = host
+        .call(|actor| Box::pin(async { Ok(actor.state.clone()) }))
+        .await?;
+    let staging = state
+        .join("plugins")
+        .join(format!(".incoming-{}", crate::actor::id()));
+    let unpacked = {
+        let staging = staging.clone();
+        tokio::task::spawn_blocking(move || unpack(&archive, &staging)).await?
+    };
+    let manifest = match unpacked {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            let _gone = tokio::fs::remove_dir_all(&staging).await;
+            tracing::warn!(%error, "plugin archive rejected");
+            return Err(invalid("the archive holds no valid plugin"));
+        }
+    };
+    let id = manifest.id.clone();
+    {
+        let id = id.clone();
+        host.call(move |actor| Box::pin(switch(actor, id, false)))
+            .await
+            .ok();
+    }
+    let target = manifest::folder(&state, &id);
+    tokio::task::spawn_blocking(move || replace(&staging, &target)).await??;
+    host.call(move |actor| {
+        Box::pin(async move {
+            sync(&actor.db, &actor.state).await?;
+            let prefix = format!("mcp/plugin.{id}");
+            crate::approval::revoke(actor, &[prefix], false).await?;
+            store::get::<w::Plugin>(&mut *actor.db.acquire().await?, "plugin", &id)
+                .await?
+                .ok_or_else(|| invalid("the plugin did not install"))
+        })
+    })
+    .await
+}
+
+pub(crate) async fn switch(actor: &mut Actor, id: String, enabled: bool) -> Result<w::Plugin> {
     sync(&actor.db, &actor.state).await?;
     let mut tx = actor.db.begin().await?;
-    let mut plugin = store::get::<w::Plugin>(&mut tx, "plugin", &change.id)
+    let mut plugin = store::get::<w::Plugin>(&mut tx, "plugin", &id)
         .await?
         .ok_or_else(|| invalid("no plugin with that id is installed"))?;
-    if plugin.enabled != change.enabled {
-        plugin.enabled = change.enabled;
+    if plugin.enabled != enabled {
+        plugin.enabled = enabled;
         store::put_setting(&mut tx, &mut plugin).await?;
     }
     tx.commit().await?;
@@ -187,43 +244,45 @@ pub(crate) async fn put_plugin(actor: &mut Actor, request: w::Plugin) -> Result<
     Ok(plugin)
 }
 
-/// Removes a plugin's folder as well as its record.
+/// Removes a plugin's folder as well as its record, and every rule for it.
 pub(crate) async fn delete_plugin(actor: &mut Actor, request: w::Id) -> Result<w::Empty> {
     let folder = manifest::folder(&actor.state, &request.id);
     let id = request.id.clone();
     let deleted = actor.delete_record("plugin", request).await?;
     actor.models.processes.forget(&id).await;
+    crate::approval::revoke(actor, &[format!("mcp/plugin.{id}")], true).await?;
     if folder.join("plugin.json").is_file() {
         tokio::fs::remove_dir_all(folder).await?;
     }
     Ok(deleted)
 }
 
-fn install(source: &Path, state: &Path, id: &str) -> Result<()> {
-    let target = manifest::folder(state, id);
-    let staging = state.join("plugins").join(format!(".{id}.new"));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    copy_dir(source, &staging)?;
-    if target.exists() {
-        std::fs::remove_dir_all(&target)?;
-    }
-    std::fs::rename(&staging, &target)?;
-    Ok(())
+fn unpack(archive: &[u8], staging: &Path) -> Result<Manifest> {
+    let archive = std::io::Cursor::new(archive);
+    crate::local::download::unzip(archive, staging, UNPACKED_FILES, UNPACKED_BYTES)?;
+    Manifest::read(staging)
 }
 
-fn copy_dir(source: &Path, target: &Path) -> Result<()> {
-    std::fs::create_dir_all(target)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let to = target.join(entry.file_name());
-        if kind.is_dir() {
-            copy_dir(&entry.path(), &to)?;
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), &to)?;
+/// Puts the unpacked folder in place of the old one, which comes back when
+/// the move fails.
+fn replace(staging: &Path, target: &Path) -> Result<()> {
+    let old = target.with_extension("old");
+    if old.exists() {
+        std::fs::remove_dir_all(&old)?;
+    }
+    let had = target.exists();
+    if had {
+        std::fs::rename(target, &old)?;
+    }
+    if let Err(error) = std::fs::rename(staging, target) {
+        if had {
+            std::fs::rename(&old, target)?;
         }
+        let _gone = std::fs::remove_dir_all(staging);
+        return Err(error.into());
+    }
+    if had {
+        std::fs::remove_dir_all(&old)?;
     }
     Ok(())
 }
@@ -252,6 +311,95 @@ mod tests {
         assert!(enabled(&db, state.path()).await?.is_empty());
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(sync(&db, state.path()).await?.len(), 0);
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    fn zipped(files: &[(&str, &str)]) -> Result<Vec<u8>> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            zip.write_all(text.as_bytes())?;
+        }
+        Ok(zip.finish()?.into_inner())
+    }
+
+    fn install(archive: Vec<u8>) -> w::PluginChange {
+        w::PluginChange {
+            archive: Some(archive),
+            ..Default::default()
+        }
+    }
+
+    const MANIFEST: &str = r#"{"id":"acme","name":"Acme","hooks":{"after_tool":[["true"]]}}"#;
+
+    #[tokio::test]
+    async fn a_replaced_plugin_waits_disabled_and_loses_what_was_allowed() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
+        let plugin = put_plugin(&host, install(zipped(&[("plugin.json", MANIFEST)])?)).await?;
+        assert!(!plugin.enabled);
+        let enabled = put_plugin(
+            &host,
+            w::PluginChange {
+                id: "acme".into(),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert!(enabled.enabled);
+        host.call(|actor| {
+            Box::pin(async move {
+                actor
+                    .put_rule(w::Rule {
+                        receiver: "mcp/plugin.acme.files".into(),
+                        operation: "read".into(),
+                        effect: w::RuleEffect::Allow.into(),
+                        ..Default::default()
+                    })
+                    .await
+            })
+        })
+        .await?;
+
+        let replaced = zipped(&[("plugin.json", MANIFEST), ("bin/tool", "new")])?;
+        let plugin = put_plugin(&host, install(replaced)).await?;
+        assert!(!plugin.enabled);
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("plugins/acme/bin/tool"))?,
+            "new"
+        );
+        let rules = host.call(|actor| Box::pin(actor.settings())).await?.rules;
+        assert!(
+            rules
+                .iter()
+                .all(|rule| !rule.receiver.starts_with("mcp/plugin.acme"))
+        );
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_writes_outside_its_folder_or_starts_enabled_is_refused() -> Result<()>
+    {
+        let state = tempfile::tempdir()?;
+        let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
+        let escaping = zipped(&[("plugin.json", MANIFEST), ("../escaped", "x")])?;
+        assert!(put_plugin(&host, install(escaping)).await.is_err());
+        assert!(!state.path().join("plugins/escaped").exists());
+        assert!(!state.path().join("escaped").exists());
+        let enabled = w::PluginChange {
+            enabled: Some(true),
+            ..install(zipped(&[("plugin.json", MANIFEST)])?)
+        };
+        assert!(put_plugin(&host, enabled).await.is_err());
+        assert!(!state.path().join("plugins/acme").exists());
+        let leftovers = std::fs::read_dir(state.path().join("plugins"))?.count();
+        assert_eq!(leftovers, 0);
         host.shutdown.cancel();
         running.await?;
         Ok(())

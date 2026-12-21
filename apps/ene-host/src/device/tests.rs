@@ -116,10 +116,13 @@ impl Fixture {
             .call(move |actor| {
                 Box::pin(async move {
                     for operation in ["work.read", "body.motion"] {
+                        let rules = actor.settings().await?.rules;
+                        let saved = rules.iter().find(|rule| rule.operation == operation);
                         actor
                             .put_rule(w::Rule {
                                 operation: operation.into(),
                                 effect: w::RuleEffect::Allow.into(),
+                                revision: saved.map_or(0, |rule| rule.revision),
                                 ..Default::default()
                             })
                             .await?;

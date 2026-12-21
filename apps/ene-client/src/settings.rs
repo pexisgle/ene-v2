@@ -36,6 +36,7 @@ use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
+pub(crate) use policy::rule_label;
 pub(crate) use setup::SetupStep;
 
 use crate::{

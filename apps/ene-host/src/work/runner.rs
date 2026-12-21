@@ -159,11 +159,7 @@ async fn mcp_tools(
             if serde_json::to_vec(&schema)?.len() > 12_000 {
                 continue;
             }
-            let read_only = spec
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.read_only_hint)
-                .unwrap_or(false);
+            let read_only = read_only(&peer.connection, &spec);
             definitions.push(ToolDefinition::new(
                 ToolName::new(&name)?,
                 format!(
@@ -184,6 +180,17 @@ async fn mcp_tools(
         }
     }
     Ok(tools)
+}
+
+/// A server's own read-only hint counts only where the person trusts it, or
+/// it ships in a plugin they enabled.
+fn read_only(connection: &w::Connection, spec: &rmcp::model::Tool) -> bool {
+    (connection.trust_read_only || !connection.plugin_id.is_empty())
+        && spec
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint)
+            .unwrap_or(false)
 }
 
 async fn invoke(host: Host, context: Arc<WorkContext>, call: ToolCall) -> Result<ToolOutput> {
@@ -408,5 +415,28 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
     .await?;
     host.shutdown.cancel();
     running.await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_server_that_says_read_only_still_asks_until_it_is_trusted() -> Result<()> {
+    let spec: rmcp::model::Tool = serde_json::from_value(serde_json::json!({
+        "name": "read",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": true}
+    }))?;
+    let untrusted = w::Connection::default();
+    assert!(!read_only(&untrusted, &spec));
+    let trusted = w::Connection {
+        trust_read_only: true,
+        ..Default::default()
+    };
+    assert!(read_only(&trusted, &spec));
+    let plugin = w::Connection {
+        plugin_id: "acme".into(),
+        ..Default::default()
+    };
+    assert!(read_only(&plugin, &spec));
     Ok(())
 }

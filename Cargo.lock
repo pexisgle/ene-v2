@@ -2528,6 +2528,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "wgpu",
  "winit",
+ "zip",
 ]
 
 [[package]]

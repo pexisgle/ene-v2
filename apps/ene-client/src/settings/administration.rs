@@ -39,7 +39,6 @@ pub(super) fn device_chapter(
         .child(plugins_section::plugins_and_danger(
             settings,
             studio.local,
-            studio.managed,
             &theme,
             cx,
         ))

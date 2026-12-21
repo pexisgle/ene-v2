@@ -92,17 +92,7 @@ pub(super) fn save_form(
         Form::Plugin if drafts.text(0).is_empty() => {
             Err("プラグインのフォルダーを選んでください。")
         }
-        Form::Plugin => {
-            let target = settings.target();
-            let installed = settings.data.plugins.iter().find(|p| p.id == target);
-            if !target.is_empty() && installed.is_none() {
-                Err("更新対象のプラグインが見つかりません。")
-            } else {
-                let mut plugin = installed.cloned().unwrap_or_default();
-                plugin.path = drafts.text(0);
-                Ok(Action::PutPlugin(plugin))
-            }
-        }
+        Form::Plugin => Ok(Action::InstallPlugin(PathBuf::from(drafts.text(0)))),
         Form::ClientPlugin => {
             client_plugin_action(&drafts).ok_or("プラグインのフォルダーを選んでください。")
         }
@@ -171,11 +161,10 @@ fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
     if secret.is_empty() {
         return None;
     }
-    Some(Action::Credential(w::CredentialChange {
-        connection_id: settings.connection.id.clone(),
-        secret: Some(secret),
-        ..Default::default()
-    }))
+    Some(Action::PutConnection(
+        settings.connection.clone(),
+        Some(secret),
+    ))
 }
 
 fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {
@@ -255,6 +244,7 @@ fn rule_action(drafts: &Drafts<'_>) -> Action {
     Action::PutRule(w::Rule {
         operation: drafts.text(0),
         pattern: drafts.text(1),
+        receiver: drafts.text(2),
         effect: drafts.settings.rule_effect.into(),
         ..Default::default()
     })

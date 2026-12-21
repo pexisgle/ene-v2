@@ -151,6 +151,12 @@ fn apply_event(this: &mut Window, event: w::Event) {
         Some(payload @ (Payload::Message(_) | Payload::Turn(_) | Payload::Delta(_))) => {
             this.conversations.apply(payload);
         }
+        Some(Payload::HistoryErased(_)) => {
+            this.conversations = Default::default();
+            if !this.companion.is_empty() {
+                this.submit(Action::History(this.companion.clone(), 0));
+            }
+        }
         Some(Payload::Approval(approval)) => {
             this.snapshot
                 .approvals
