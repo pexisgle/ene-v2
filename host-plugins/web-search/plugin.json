@@ -1,0 +1,16 @@
+{
+  "id": "web-search",
+  "name": "Web 検索",
+  "description": "公開 Web を検索するツール。検索サービスを選んで使います。",
+  "user_config": {
+    "provider": {"title": "検索サービス", "choices": ["mwmbl", "searxng", "brave", "tavily", "exa"], "default": "mwmbl", "required": true},
+    "endpoint": {"title": "接続先 URL", "description": "空なら検索サービスの既定。SearXNG では必須"},
+    "api_key": {"title": "API キー", "description": "Brave・Tavily・Exa で必要", "sensitive": true}
+  },
+  "mcp_servers": {
+    "search": {
+      "command": ["ene-web-search"],
+      "env": {"ENE_WEB_SEARCH_PROVIDER": "${user_config.provider}", "ENE_WEB_SEARCH_ENDPOINT": "${user_config.endpoint}", "ENE_WEB_SEARCH_API_KEY": "${user_config.api_key}"}
+    }
+  }
+}
