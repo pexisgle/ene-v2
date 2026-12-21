@@ -406,34 +406,88 @@ fn capabilities_block(
         .when_some(
             device.filter(|_| open && !capabilities.is_empty()),
             |body, device| {
-                body.child(
-                    widgets::checklist("capability-list").children(capabilities.iter().map(
-                        |(name, granted)| {
-                            let id = device.id.clone();
-                            let name = name.clone();
-                            let granted = *granted;
-                            widgets::checkbox(
-                                format!("capability-{name}"),
-                                capability_label(&name, &local.plugin_rows),
-                                granted,
-                                widgets::deferred(cx, move |window, _, cx| {
-                                    window.apply_settings(
-                                        Action::Grant(w::CapabilityGrant {
-                                            device_id: id.clone(),
-                                            name: name.clone(),
-                                            granted: !granted,
-                                            ..Default::default()
-                                        }),
-                                        cx,
-                                    );
-                                }),
+                let names = capabilities
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>();
+                let groups = group_capabilities(&names, &local.plugin_rows);
+                body.child(widgets::checklist("capability-list").children(
+                    groups.iter().enumerate().map(|(index, (source, members))| {
+                        div()
+                            .w_full()
+                            .v_flex()
+                            .gap(px(2.))
+                            .when(index > 0, |this| this.pt(px(8.)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.ink_muted)
+                                    .child(source.clone()),
                             )
-                        },
-                    )),
-                )
+                            .children(members.iter().map(|name| {
+                                let id = device.id.clone();
+                                let name = name.clone();
+                                let granted = capabilities
+                                    .iter()
+                                    .find(|entry| entry.0 == name)
+                                    .is_some_and(|(_, granted)| *granted);
+                                widgets::checkbox(
+                                    format!("capability-{name}"),
+                                    capability_label(&name, &local.plugin_rows),
+                                    granted,
+                                    widgets::deferred(cx, move |window, _, cx| {
+                                        window.apply_settings(
+                                            Action::Grant(w::CapabilityGrant {
+                                                device_id: id.clone(),
+                                                name: name.clone(),
+                                                granted: !granted,
+                                                ..Default::default()
+                                            }),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            }))
+                    }),
+                ))
             },
         )
         .into_any_element()
+}
+
+/// The source a capability name is listed under: its first dot-separated
+/// segment, and for a `plugin.<id>.…` name the plugin the id belongs to — by
+/// the display name the plugin rows carry, or the id itself when this desktop
+/// does not list the plugin.
+fn capability_source(name: &str, plugins: &[Row]) -> String {
+    let mut segments = name.split('.');
+    let first = segments.next().unwrap_or(name);
+    if first != "plugin" {
+        return first.to_owned();
+    }
+    let Some(id) = segments.next().filter(|id| !id.is_empty()) else {
+        return first.to_owned();
+    };
+    plugins
+        .iter()
+        .find(|plugin| plugin.id == id)
+        .map_or_else(|| id.to_owned(), |plugin| plugin.name.clone())
+}
+
+/// The capability names grouped under their source. Members keep their input
+/// order inside a group, and the groups keep the order their first member
+/// appeared, so the list reads the same as the flat one did.
+fn group_capabilities(names: &[String], plugins: &[Row]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for name in names {
+        let source = capability_source(name, plugins);
+        match groups.iter_mut().find(|(seen, _)| *seen == source) {
+            Some((_, members)) => members.push(name.clone()),
+            None => groups.push((source, vec![name.clone()])),
+        }
+    }
+    groups
 }
 
 pub(crate) fn capability_label(name: &str, plugins: &[Row]) -> String {
@@ -535,5 +589,64 @@ mod tests {
             capability_label("plugin.elsewhere.click", &plugins),
             "elsewhere：click（plugin.elsewhere.click）"
         );
+    }
+
+    /// The source of a name is its first dot-separated segment; a plugin name
+    /// belongs to the plugin its id names, by display name when listed.
+    #[test]
+    fn a_capability_belongs_to_its_first_segment() {
+        let plugins = [plugin("computer-use", "画面操作")];
+        assert_eq!(capability_source("work.grep", &plugins), "work");
+        assert_eq!(capability_source("body.look_at", &plugins), "body");
+        // A name with no dot is its own source.
+        assert_eq!(capability_source("web_search", &plugins), "web_search");
+        assert_eq!(
+            capability_source("plugin.computer-use.click", &plugins),
+            "画面操作"
+        );
+        assert_eq!(
+            capability_source("plugin.computer-use", &plugins),
+            "画面操作"
+        );
+        // A plugin this desktop does not list keeps its id.
+        assert_eq!(
+            capability_source("plugin.elsewhere.click", &plugins),
+            "elsewhere"
+        );
+        // A bare `plugin` name has no id to resolve.
+        assert_eq!(capability_source("plugin", &plugins), "plugin");
+    }
+
+    /// The list groups by source, keeping each group's members in input order
+    /// and the groups in the order their first member appeared.
+    #[test]
+    fn capabilities_are_grouped_by_their_source() {
+        let plugins = [plugin("computer-use", "画面操作")];
+        let names = [
+            "body.look_at".to_owned(),
+            "work.grep".to_owned(),
+            "plugin.computer-use".to_owned(),
+            "work.ls".to_owned(),
+            "plugin.computer-use.click".to_owned(),
+        ];
+        assert_eq!(
+            group_capabilities(&names, &plugins),
+            vec![
+                ("body".to_owned(), vec!["body.look_at".to_owned()]),
+                (
+                    "work".to_owned(),
+                    vec!["work.grep".to_owned(), "work.ls".to_owned()]
+                ),
+                (
+                    "画面操作".to_owned(),
+                    vec![
+                        "plugin.computer-use".to_owned(),
+                        "plugin.computer-use.click".to_owned()
+                    ]
+                ),
+            ]
+        );
+        // No names, no groups.
+        assert_eq!(group_capabilities(&[], &plugins), Vec::new());
     }
 }
