@@ -9,7 +9,7 @@
 mod actions;
 mod avatar_models;
 mod connection;
-mod local_runtime;
+mod install;
 mod observation;
 mod operations;
 mod requests;
@@ -56,69 +56,53 @@ pub(crate) fn capability_schema<T: schemars::JsonSchema>() -> Value {
         .to_value()
 }
 
-/// Local opt-in. Each enablement gets a fresh token so an old operation cannot
-/// regain permission when the switch is turned off and on again.
+/// The eyes this person turned on here, which this device declares.
 #[derive(Clone)]
 pub(crate) struct DeviceAccess {
     pub(crate) eyes: bool,
-    pub(crate) input: Option<CancellationToken>,
 }
 
 impl DeviceAccess {
-    pub(crate) fn new(eyes: bool, input: bool) -> Self {
-        Self {
-            eyes,
-            input: input.then(CancellationToken::new),
-        }
+    pub(crate) fn new(eyes: bool) -> Self {
+        Self { eyes }
     }
 
-    pub(crate) fn set(&mut self, eyes: bool, input: bool) {
+    pub(crate) fn set(&mut self, eyes: bool) {
         self.eyes = eyes;
-        if self.input.is_some() != input {
-            if let Some(token) = self.input.take() {
-                token.cancel();
-            } else {
-                self.input = Some(CancellationToken::new());
-            }
-        }
     }
 
-    fn declare(&self, device: &mut w::Device, watch_supported: bool) {
-        device.eyes_enabled = self.eyes;
-        device
-            .capabilities
-            .retain(|cap| cap.name != "eye.watch" && cap.name != "desktop.input");
+    /// Declares the eyes only while they are on here.
+    fn declare(&self, device: &mut w::DeviceHello, watch_supported: bool) {
+        device.capabilities.retain(|cap| cap.name != "eye.watch");
         if self.eyes && watch_supported {
             device.capabilities.push(watch_capability());
-        }
-        if self.input.is_some() && crate::computer::available() {
-            device.capabilities.push(crate::computer::capability());
         }
     }
 }
 
 pub(crate) struct Network {
     pub discovery: PathBuf,
+    /// The development host folder this launch resolved, given to the host it
+    /// starts so both keep the repository's state.
+    pub dev_host: Option<PathBuf>,
     pub connection_override: bool,
     pub remote_config: PathBuf,
     pub local_host: Option<PathBuf>,
     pub assets: PathBuf,
-    pub device: w::Device,
+    pub device: w::DeviceHello,
     pub access: watch::Receiver<DeviceAccess>,
     pub renderer: Option<Renderer>,
     pub plugins: std::sync::Arc<[crate::plugins::ClientPlugin]>,
     pub plugin_catalog: crate::plugins::Catalog,
     pub stop: CancellationToken,
     pub speaker: bool,
-    pub avatar_scale: f32,
+    pub avatar_sizes: AvatarSizes,
     /// Renders this VRM for every companion instead of the character's avatar.
     pub avatar_model: Option<PathBuf>,
     pub workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
     pub voice: Option<mpsc::UnboundedReceiver<crate::sound::VoiceEvent>>,
     /// The output device, which lives on its own thread.
     pub playback: crate::sound::PlaybackHandle,
-    /// Set when the recognizer already knows where the current turn ends.
-    pub early_commit: crate::sound::Signal,
     /// Avatar interactions the renderer saw, such as a click.
     pub perception: tokio::sync::broadcast::Sender<crate::overlay::renderer::AvatarTouch>,
     /// The `eye.watch` rule the host registered.
@@ -137,56 +121,86 @@ pub(crate) enum Action {
     ClientPlugin(crate::plugins::Change),
     Workspace(PathBuf),
     SetupModel(w::Companion, w::ModelSelection),
-    SetupVoice {
-        companion: Box<w::Companion>,
-        style: String,
-        preset: w::ProviderPreset,
-    },
-    /// Saves a connection, then the key it was created with, if any.
+    /// Saves a connection with its new key, if any; an empty key removes it.
     PutConnection(w::Connection, Option<String>),
     DeleteConnection(w::Id),
-    Credential(w::CredentialChange),
     /// Creates or updates the active web search connection, then its key.
     SetupSearch {
         connection: w::Connection,
         secret: Option<String>,
     },
     Models(String, w::model_selection::Role),
+    /// Lists the voices one model speaks in.
+    Voices(w::ModelSelection),
     McpTools(String),
     Probe(w::ProbeRequest),
     Policy(w::Policy),
     PutRule(w::Rule),
     DeleteRule(w::Id),
-    PutPlugin(w::Plugin),
+    PutPlugin(w::PluginChange),
+    /// Sends the zip of a plugin folder for the host to install, disabled.
+    InstallPlugin(PathBuf),
     DeletePlugin(w::Id),
     DeleteCharacter(w::Id),
     PutCompanion(w::Companion),
     DeleteCompanion(w::Id),
-    ResetHistory,
-    AvatarScale(f32),
+    EraseHistory,
+    /// Sets one companion's size on this device, or with no companion the default.
+    AvatarScale(Option<String>, f32),
     Speak(String, String),
     Import(PathBuf),
     Export(w::ExportRequest, PathBuf),
     Activate(String),
-    DeviceCapabilities(w::DeviceCapabilityChange),
+    Grant(w::CapabilityGrant),
     Speaker(bool),
     /// Writes (`Some`) or removes (`None`) the protected remote host target.
     RemoteHost(Option<HostTarget>),
-    /// Reads or drives the host's local inference runtime.
-    Local(LocalAction),
+    /// Downloads a model the host runs itself, or with no model updates its
+    /// engines, and follows the download until it ends.
+    Install(w::InstallRequest),
+    CancelInstall(w::ModelRef),
+    /// Deletes a downloaded model, then lists the role's models again.
+    Uninstall(w::ModelRef, w::model_selection::Role),
+    /// Changes how much of the machine the host's own models may use.
+    ResourceLevel(String),
 }
 
-/// What the desktop asks of the host's local inference runtime.
-#[derive(Clone)]
-pub(crate) enum LocalAction {
-    Refresh,
-    Setup(w::LocalSetupRequest),
-    CheckUpdates,
-    Update,
-    Remove(String),
-    Cancel,
-    /// Changes how much of the machine the local models may use.
-    SetLevel(String),
+/// How large each companion is drawn on this device. The size belongs to the
+/// screen, not to the companion, so it never reaches the host.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AvatarSizes {
+    #[serde(rename = "avatar_scale")]
+    pub(crate) default: f32,
+    #[serde(rename = "avatar_sizes")]
+    pub(crate) companions: std::collections::BTreeMap<String, f32>,
+}
+
+impl Default for AvatarSizes {
+    fn default() -> Self {
+        Self {
+            default: 100.0,
+            companions: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl AvatarSizes {
+    pub(crate) fn of(&self, companion: &str) -> f32 {
+        self.companions
+            .get(companion)
+            .copied()
+            .unwrap_or(self.default)
+    }
+
+    pub(crate) fn set(&mut self, companion: Option<String>, percent: f32) {
+        match companion {
+            Some(id) => {
+                self.companions.insert(id, percent);
+            }
+            None => self.default = percent,
+        }
+    }
 }
 
 pub(crate) enum Update {
@@ -197,16 +211,19 @@ pub(crate) enum Update {
     Settings(w::Settings),
     Providers(w::ProviderList),
     ClientPlugins(crate::plugins::Preferences, Vec<crate::plugins::Row>),
+    /// The download a desktop plugin's settings row shows moved on. The row
+    /// keeps the handle it reads, so this only asks the window to look again.
+    ClientPluginDownload,
     Workspace(PathBuf),
-    AvatarScale(f32),
+    AvatarScale(Option<String>, f32),
     Voice(crate::sound::VoiceDiagnostics),
     Transcription {
         text: String,
         is_final: bool,
-        diagnostic: bool,
     },
-    /// Model or speaker ids, attributed to the connection that served them,
-    /// with the effort levels each model offers.
+    /// The voices a model speaks in.
+    Voices(w::VoiceCatalog),
+    /// The models one connection offers for one role.
     Models {
         connection: String,
         role: w::model_selection::Role,
@@ -223,9 +240,10 @@ pub(crate) enum Update {
     RemoteHost(Option<String>),
     /// A reply started playing, fully played or was interrupted.
     Speaking,
+    /// The sentence being spoken changed, so the bubble shows new text.
+    Caption,
     /// The audio output device could not be opened.
     AudioError(String),
-    BargeIn,
     Notice(String),
     SendResult {
         message_id: String,
@@ -233,8 +251,6 @@ pub(crate) enum Update {
     },
     SetupFinished,
     SetupFailed(String),
-    /// The host's local runtime: hardware, installs and the running job.
-    LocalRuntime(Box<w::LocalRuntime>),
 }
 
 struct ConnectionState {
@@ -242,6 +258,7 @@ struct ConnectionState {
     requests: mpsc::Receiver<Action>,
     activation: watch::Sender<Vec<w::Activation>>,
     avatars: Option<AvatarModels>,
+    operations: operations::Store,
 }
 
 impl Network {
@@ -281,7 +298,6 @@ impl Network {
                 activations: activation.subscribe(),
                 device: self.device.id.clone(),
                 playback: self.playback.clone(),
-                early_commit: self.early_commit.clone(),
                 updates: updates.clone(),
                 stop: self.stop.clone(),
             }));
@@ -292,7 +308,7 @@ impl Network {
                 renderer,
                 self.assets.clone(),
                 self.avatar_model.clone(),
-                self.avatar_scale,
+                self.avatar_sizes.clone(),
             )
         });
         let mut state = ConnectionState {
@@ -300,6 +316,7 @@ impl Network {
             requests,
             activation,
             avatars,
+            operations: operations::Store::default(),
         };
         while !self.stop.is_cancelled() {
             match self.attempt(&connection, &mut state).await {
@@ -327,7 +344,7 @@ impl Network {
         connection: &watch::Sender<Option<Clients>>,
         state: &mut ConnectionState,
     ) -> Option<bool> {
-        let (clients, local) = match Clients::connect(
+        let (clients, _) = match Clients::connect(
             &self.discovery,
             &self.remote_config,
             self.connection_override,
@@ -341,7 +358,7 @@ impl Network {
             }
         };
         connection.send_replace(Some(clients.clone()));
-        let result = Box::pin(self.connected(clients, local, state)).await;
+        let result = Box::pin(self.connected(clients, state)).await;
         connection.send_replace(None);
         state.activation.send_replace(Vec::new());
         state.avatars.iter().for_each(AvatarModels::disconnect);
@@ -365,7 +382,12 @@ impl Network {
         retry: Duration,
     ) -> bool {
         if let Some(executable) = self.local_executable() {
-            local.ensure_running(executable, &self.discovery, &self.device.id);
+            local.ensure_running(
+                executable,
+                &self.discovery,
+                self.dev_host.as_deref(),
+                &self.device.id,
+            );
         }
         if state.updates.send(Update::Connection(false)).await.is_err() {
             return false;

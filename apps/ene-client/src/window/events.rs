@@ -9,13 +9,12 @@ pub(super) fn apply_update(
     match update {
         Update::WatchAvailable(available) => this.watch_available = available,
         Update::Connection(value) => connection(this, value, window, cx),
-        Update::Event(event) => apply_event(this, event),
+        Update::Event(event) => apply_event(this, event, window, cx),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
             this.settings.replace_data(settings);
             this.sync_setup(window, cx);
         }
-        Update::LocalRuntime(runtime) => this.settings.local_runtime = Some(*runtime),
         Update::Providers(catalog) => {
             this.settings.presets = catalog.presets;
             this.sync_setup(window, cx);
@@ -25,23 +24,21 @@ pub(super) fn apply_update(
             this.local.plugin_rows = rows;
             this.persist();
         }
+        Update::ClientPluginDownload => {} // the row reads the progress itself
         Update::Workspace(path) => {
             this.local.workspace = Some(path);
             this.persist();
             this.notice = "作業フォルダーを変更しました。".into();
         }
-        Update::AvatarScale(scale) => {
-            this.local.avatar_scale = scale;
+        Update::AvatarScale(companion, percent) => {
+            this.local.avatar.set(companion, percent);
             this.persist();
         }
         Update::Voice(diagnostics) => this.voice = diagnostics,
-        Update::Transcription {
-            text,
-            is_final,
-            diagnostic,
-        } => {
-            transcription(this, text, is_final, diagnostic);
+        Update::Transcription { text, is_final } => {
+            this.voice.interim_text = if is_final { String::new() } else { text };
         }
+        Update::Voices(voices) => this.settings.voices = voices,
         Update::Models {
             connection,
             role,
@@ -65,8 +62,7 @@ pub(super) fn apply_update(
             this.settings.remote_current = endpoint;
             this.notice = "既定のホスト接続先を保存しました。".into();
         }
-        Update::BargeIn => this.playback.interrupt(),
-        Update::Speaking => {}
+        Update::Speaking | Update::Caption => {}
         Update::AudioError(message) => this.notice = message,
         Update::Notice(text) => this.notice = text,
         Update::SendResult { message_id, error } => {
@@ -76,13 +72,10 @@ pub(super) fn apply_update(
                 if let Some(error) = error {
                     draft.sending = false;
                     this.notice = error;
+                    // The composer was emptied at submit; give the text back
+                    // only if nothing has been typed since.
+                    this.restore_draft(window, cx);
                 } else {
-                    if this.companion == draft.request.companion_id
-                        && value(&this.input, cx) == draft.input
-                    {
-                        this.input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                    }
                     if let Some(files) = this.attachments.get_mut(&draft.request.companion_id) {
                         files.retain(|file| !draft.files.contains(file));
                     }
@@ -101,17 +94,6 @@ pub(super) fn apply_update(
         }
     }
     cx.notify();
-}
-
-fn transcription(this: &mut Window, text: String, is_final: bool, diagnostic: bool) {
-    if is_final {
-        this.voice.interim_text.clear();
-        if diagnostic {
-            this.settings.voice.transcript = text;
-        }
-    } else {
-        this.voice.interim_text = text;
-    }
 }
 
 fn connection(
@@ -143,7 +125,12 @@ fn connection(
     window.conversations = Default::default();
 }
 
-fn apply_event(this: &mut Window, event: w::Event) {
+fn apply_event(
+    this: &mut Window,
+    event: w::Event,
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
     match event.payload {
         Some(Payload::Snapshot(snapshot)) => {
             this.conversations.restore_snapshot(&snapshot);
@@ -165,7 +152,22 @@ fn apply_event(this: &mut Window, event: w::Event) {
             }
         }
         Some(payload @ (Payload::Message(_) | Payload::Turn(_) | Payload::Delta(_))) => {
+            // A failed turn's message leaves the history on the host, so it
+            // leaves this one too, and its words go back to the composer.
+            let retracted = match &payload {
+                Payload::Turn(turn) => this.conversations.retracted(turn),
+                _ => None,
+            };
             this.conversations.apply(payload);
+            if let Some(retracted) = retracted {
+                this.restore_retracted(retracted, window, cx);
+            }
+        }
+        Some(Payload::HistoryErased(_)) => {
+            this.conversations = Default::default();
+            if !this.companion.is_empty() {
+                this.submit(Action::History(this.companion.clone(), 0));
+            }
         }
         Some(Payload::Approval(approval)) => {
             this.snapshot

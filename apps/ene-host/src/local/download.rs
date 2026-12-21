@@ -190,7 +190,8 @@ pub(crate) async fn extract(archive: PathBuf, destination: PathBuf) -> Result<()
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if name.ends_with(".zip") {
+        // A VOICEVOX package is a zip under its own name.
+        if name.ends_with(".zip") || name.ends_with(".vvpp") {
             extract_zip(&archive, &destination)
         } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
             extract_tar(&archive, &destination)
@@ -202,6 +203,17 @@ pub(crate) async fn extract(archive: PathBuf, destination: PathBuf) -> Result<()
     .context("extraction task failed")?
 }
 
+/// Joins the numbered parts of one archive, in order, into `into`.
+pub(crate) async fn join(parts: &[PathBuf], into: &Path) -> Result<()> {
+    let mut joined = tokio::fs::File::create(into).await?;
+    for part in parts {
+        let mut part = tokio::fs::File::open(part).await?;
+        tokio::io::copy(&mut part, &mut joined).await?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut joined).await?;
+    Ok(())
+}
+
 fn contained(relative: &Path) -> bool {
     relative
         .components()
@@ -209,9 +221,28 @@ fn contained(relative: &Path) -> bool {
 }
 
 fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    unzip(
+        std::fs::File::open(archive)?,
+        destination,
+        usize::MAX,
+        u64::MAX,
+    )
+}
+
+/// Unpacks a zip into `destination`, refusing entries that leave it, links,
+/// and archives with more than `files` entries or `bytes` unpacked.
+pub(crate) fn unzip(
+    archive: impl std::io::Read + std::io::Seek,
+    destination: &Path,
+    files: usize,
+    bytes: u64,
+) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(archive)?;
+    anyhow::ensure!(zip.len() <= files, "the archive holds too many files");
+    let mut budget = bytes;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
+        anyhow::ensure!(!entry.is_symlink(), "the archive holds a link");
         let relative = entry
             .enclosed_name()
             .filter(|path| contained(path))
@@ -225,7 +256,11 @@ fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = std::fs::File::create(&path)?;
-        std::io::copy(&mut entry, &mut file)?;
+        let mut limited = std::io::Read::take(&mut entry, budget.saturating_add(1));
+        let written = std::io::copy(&mut limited, &mut file)?;
+        budget = budget
+            .checked_sub(written)
+            .context("the archive unpacks too large")?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -296,6 +331,18 @@ pub(crate) fn find_executable(root: &Path, stem: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[tokio::test]
+    async fn split_parts_join_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parts = [dir.path().join("a.001"), dir.path().join("a.002")];
+        std::fs::write(&parts[0], b"voice")?;
+        std::fs::write(&parts[1], b"vox")?;
+        let joined = dir.path().join("a.vvpp");
+        join(&parts, &joined).await?;
+        assert_eq!(std::fs::read(joined)?, b"voicevox");
+        Ok(())
+    }
 
     #[test]
     fn traversal_is_refused() {

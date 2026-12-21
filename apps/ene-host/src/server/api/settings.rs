@@ -1,32 +1,25 @@
 use super::*;
 
 impl w::SettingsService for Api {
-    unary!(reset_history, w::Empty, w::Empty, |actor, _req| {
-        crate::server::history::request(&actor.state)?;
-        actor.host.shutdown.cancel();
+    unary!(erase_history, w::Empty, w::Empty, |actor, _req| {
+        crate::server::history::erase(actor).await?;
         Ok(w::Empty::default())
     });
 
     unary!(get, w::Empty, w::Settings, |actor, _req| actor
         .settings()
         .await);
-    unary!(
-        put_connection,
-        w::Connection,
-        w::Connection,
-        |actor, req| actor.put_connection(req).await
-    );
+    async fn put_connection(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, w::ConnectionChange>,
+    ) -> ServiceResult<w::Connection> {
+        let job = crate::configuration::credential::put(self.0.clone(), request.to_owned_message());
+        Response::ok(self.run_job(job).await.map_err(rpc)?)
+    }
     unary!(delete_connection, w::Id, w::Empty, |actor, req| actor
         .delete_record("connection", req)
         .await);
-    async fn set_credential(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, w::CredentialChange>,
-    ) -> ServiceResult<w::Empty> {
-        let job = crate::configuration::credential::set(self.0.clone(), request.to_owned_message());
-        Response::ok(self.run_job(job).await.map_err(rpc)?)
-    }
     unary!(put_policy, w::Policy, w::Policy, |actor, req| actor
         .put_policy(req)
         .await);
@@ -39,12 +32,9 @@ impl w::SettingsService for Api {
     async fn put_plugin(
         &self,
         _: RequestContext,
-        request: ServiceRequest<'_, w::Plugin>,
+        request: ServiceRequest<'_, w::PluginChange>,
     ) -> ServiceResult<w::Plugin> {
-        let request = request.to_owned_message();
-        let plugin = self
-            .0
-            .call(move |actor| Box::pin(crate::plugins::put_plugin(actor, request)))
+        let plugin = crate::plugins::put_plugin(&self.0, request.to_owned_message())
             .await
             .map_err(rpc)?;
         Response::ok(plugin)
@@ -53,82 +43,24 @@ impl w::SettingsService for Api {
         crate::plugins::delete_plugin(actor, req).await
     });
 
-    async fn list_providers(
+    async fn put_resource_level(
         &self,
         _: RequestContext,
-        _: ServiceRequest<'_, w::Empty>,
-    ) -> ServiceResult<w::ProviderList> {
-        let list = self
+        request: ServiceRequest<'_, w::ResourceLevel>,
+    ) -> ServiceResult<w::Settings> {
+        let level = request.to_owned_message().level;
+        let local = self
             .0
-            .call(|actor| {
-                Box::pin(async {
-                    let plugins = crate::plugins::enabled(&actor.db, &actor.state).await?;
-                    Ok(crate::model::presets::list(&plugins))
-                })
-            })
+            .call(|actor| Box::pin(async { Ok(actor.models.local.clone()) }))
             .await
             .map_err(rpc)?;
-        Response::ok(list)
-    }
-
-    async fn models(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, w::ModelListRequest>,
-    ) -> ServiceResult<w::ModelList> {
-        let query = request.to_owned_message();
-        let id = query.id;
-        let (models, connection) = self.connection(id).await?;
-        let connection_revision = connection.revision;
-        let ids = models
-            .list(query.role.as_known(), connection.clone())
+        guarded(&self.0, async move { local.set_level(&level).await }).await?;
+        let settings = self
+            .0
+            .call(|actor| Box::pin(actor.settings()))
             .await
             .map_err(rpc)?;
-        let reasoning = ids
-            .iter()
-            .map(|id| w::ModelReasoning {
-                id: id.clone(),
-                levels: models
-                    .catalog
-                    .reasoning_levels(&connection, id)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-                ..Default::default()
-            })
-            .collect();
-        Response::ok(w::ModelList {
-            ids,
-            connection_revision,
-            reasoning,
-            ..Default::default()
-        })
-    }
-
-    async fn mcp_tools(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, w::Id>,
-    ) -> ServiceResult<w::ModelList> {
-        let id = request.to_owned_message().id;
-        let (models, connection) = self.connection(id).await?;
-        let cancel = self.0.shutdown.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let mcp = Mcp::open(connection, &models, &cancel).await.map_err(rpc)?;
-        let tools = mcp
-            .list_tools()
-            .await
-            .map_err(|_| ConnectError::unavailable("configured MCP unavailable"))?;
-        let mut ids: Vec<_> = tools
-            .into_iter()
-            .map(|tool| tool.name.into_owned())
-            .collect();
-        ids.sort();
-        ids.dedup();
-        Response::ok(w::ModelList {
-            ids,
-            ..Default::default()
-        })
+        Response::ok(settings)
     }
 
     async fn probe(
@@ -145,8 +77,8 @@ impl w::SettingsService for Api {
         let _guard = cancel.clone().drop_guard();
         let result = check(&models, connection, request, &cancel).await;
         use w::probe_result::Status;
-        let (status, message, dimensions) = match result {
-            Ok(dimensions) => (Status::Ok, String::new(), dimensions),
+        let (status, message, found) = match result {
+            Ok(found) => (Status::Ok, String::new(), found),
             Err(error) => {
                 let status = match error.code {
                     connectrpc::ErrorCode::Unauthenticated => Status::Authentication,
@@ -161,7 +93,7 @@ impl w::SettingsService for Api {
                     error
                         .message
                         .unwrap_or_else(|| "provider unavailable".into()),
-                    0,
+                    w::ProbeResult::default(),
                 )
             }
         };
@@ -170,8 +102,7 @@ impl w::SettingsService for Api {
             connection_revision,
             status: status.into(),
             message,
-            embedding_dimensions: dimensions,
-            ..Default::default()
+            ..found
         };
         let persisted = answer.clone();
         self.0.call(move |actor| Box::pin(async move {
@@ -193,15 +124,28 @@ async fn check(
     connection: w::Connection,
     request: w::ProbeRequest,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<u32, ConnectError> {
+) -> Result<w::ProbeResult, ConnectError> {
     if matches!(
         connection.kind.as_known(),
         Some(w::ProviderKind::McpHttp | w::ProviderKind::McpStdio)
     ) {
         let mcp = Mcp::open(connection, models, cancel).await.map_err(rpc)?;
-        mcp.list_tools()
+        let tools = mcp
+            .list_tools()
             .await
             .map_err(|_| ConnectError::unavailable("configured MCP unavailable"))?;
+        let tools = tools.into_iter().map(|tool| w::McpTool {
+            read_only: tool
+                .annotations
+                .and_then(|annotations| annotations.read_only_hint)
+                .unwrap_or(false),
+            name: tool.name.into_owned(),
+            ..Default::default()
+        });
+        return Ok(w::ProbeResult {
+            tools: tools.collect(),
+            ..Default::default()
+        });
     } else if connection.kind == w::ProviderKind::Search {
         crate::web_search::probe(models, &connection, cancel)
             .await
@@ -232,8 +176,8 @@ async fn check(
                     .map_err(rpc)?;
             }
             Some(Role::Embedding) => {
-                let expected = if model.selection.dimensions != 0 {
-                    model.selection.dimensions
+                let expected = if model.params.dimensions() != 0 {
+                    model.params.dimensions()
                 } else {
                     model.metadata.embedding_dimensions
                 };
@@ -252,7 +196,10 @@ async fn check(
                         "embedding dimensions do not match the model configuration",
                     ));
                 }
-                return Ok(actual);
+                return Ok(w::ProbeResult {
+                    embedding_dimensions: actual,
+                    ..Default::default()
+                });
             }
             _ => {
                 model.text("Reply briefly.", "OK").await.map_err(rpc)?;
@@ -261,5 +208,5 @@ async fn check(
     } else {
         models.list(None, connection).await.map_err(rpc)?;
     }
-    Ok(0)
+    Ok(w::ProbeResult::default())
 }

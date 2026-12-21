@@ -1,0 +1,743 @@
+use super::*;
+use crate::actor::Actor;
+use ene_core::policy::Gate;
+
+type Inbox = mpsc::UnboundedReceiver<w::HostMessage>;
+type Answer = oneshot::Receiver<w::OperationResult>;
+
+/// A declaration from `laptop`.
+fn greet(capabilities: Vec<w::Capability>) -> w::DeviceHello {
+    w::DeviceHello {
+        id: "laptop".into(),
+        capabilities,
+        ..Default::default()
+    }
+}
+
+/// `laptop` says hello again with `capabilities`.
+async fn join(actor: &mut Actor, capabilities: Vec<w::Capability>) -> Result<()> {
+    let (sender, _inbox) = mpsc::unbounded_channel();
+    hello(actor, next_number(), sender, greet(capabilities)).await?;
+    Ok(())
+}
+
+/// A plugin tool as the client declares it: the plugin's revision rides in the
+/// schema, so a rewritten plugin declares a different one.
+fn click(revision: &str) -> w::Capability {
+    w::Capability {
+        group: "plugin.foo".into(),
+        schema_json: json!({
+            "type": "object",
+            "$comment": revision,
+            "properties": {"target": {"type": "string"}},
+        })
+        .to_string(),
+        ..capability("plugin.foo.click")
+    }
+}
+
+/// The standing allow a person's "always allow" gives a device call, through
+/// the card and the answer they would use.
+async fn allow(actor: &mut Actor, capability: &str) -> Result<()> {
+    let action = Action::new("device/laptop", capability, Map::new())?;
+    let shown = crate::approval::always_rule(&action)?;
+    let (response, _answered) = oneshot::channel();
+    actor.approvals.pending.insert(
+        "card".into(),
+        crate::approval::Pending {
+            card: w::Approval {
+                id: "card".into(),
+                companion_id: "ene".into(),
+                receiver: action.receiver().to_owned(),
+                operation: action.operation().to_owned(),
+                device_id: "laptop".into(),
+                always: Some(shown).into(),
+                ..Default::default()
+            },
+            response,
+        },
+    );
+    crate::approval::answer(
+        actor,
+        w::ApprovalAnswer {
+            id: "card".into(),
+            choice: w::approval_answer::Choice::AlwaysAllow.into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The person's switch for one group of the laptop's capabilities.
+async fn grant(actor: &mut Actor, name: &str) -> Result<()> {
+    grants::set(
+        actor,
+        w::CapabilityGrant {
+            device_id: "laptop".into(),
+            name: name.into(),
+            granted: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The gate a call on the laptop's `capability` meets with the saved rules.
+async fn asked(actor: &mut Actor, capability: &str) -> Result<Gate> {
+    let action = Action::new("device/laptop", capability, Map::new())?;
+    let (policy, rules) =
+        crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+    Ok(crate::approval::evaluate(&action, &policy, &rules))
+}
+
+fn capability(name: &str) -> w::Capability {
+    w::Capability {
+        name: name.into(),
+        schema_json: json!({"type": "object"}).to_string(),
+        read_only: true,
+        // A gesture means nothing once its moment has passed.
+        immediate: name.starts_with("body."),
+        ..Default::default()
+    }
+}
+
+/// What reached the device, past watch lists and pings.
+fn sent(inbox: &mut Inbox) -> Vec<Send> {
+    let mut payloads = Vec::new();
+    while let Ok(message) = inbox.try_recv() {
+        match message.payload {
+            Some(Send::Watch(_) | Send::Ping(_)) | None => {}
+            Some(payload) => payloads.push(payload),
+        }
+    }
+    payloads
+}
+
+fn ids(payloads: &[Send]) -> Vec<(&'static str, String)> {
+    payloads
+        .iter()
+        .map(|payload| match payload {
+            Send::Operation(operation) => ("operation", operation.id.clone()),
+            Send::Start(id) => ("start", id.id.clone()),
+            Send::Cancel(id) => ("cancel", id.id.clone()),
+            Send::Watch(_) | Send::Ping(_) => ("other", String::new()),
+        })
+        .collect()
+}
+
+/// A device connection after the first: same id, a newer number.
+async fn rejoin(actor: &mut Actor, unfinished: &[&str]) -> Result<(u64, Inbox)> {
+    let (sender, inbox) = mpsc::unbounded_channel();
+    let number = next_number();
+    let hello = w::DeviceHello {
+        id: "laptop".into(),
+        capabilities: vec![capability("work.read"), capability("body.motion")],
+        unfinished: unfinished.iter().map(|id| (*id).to_owned()).collect(),
+        ..Default::default()
+    };
+    self::hello(actor, number, sender, hello).await?;
+    Ok((number, inbox))
+}
+
+fn finished(id: &str) -> w::OperationResult {
+    w::OperationResult {
+        id: id.into(),
+        outcome: w::Outcome::Completed.into(),
+        result_json: r#"{"text":"notes"}"#.into(),
+        ..Default::default()
+    }
+}
+
+struct Fixture {
+    host: Host,
+    running: tokio::task::JoinHandle<()>,
+    number: u64,
+    inbox: Inbox,
+    _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// A host whose companion `ene` landed on the device `laptop`, which
+    /// offers a work read and a gesture.
+    async fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        let (number, inbox) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let caps = vec![capability("work.read"), capability("body.motion")];
+                    let connected = connect(actor, "laptop", caps).await?;
+                    assert_eq!(actor.activations["ene"].device_id, "laptop");
+                    Ok(connected)
+                })
+            })
+            .await?;
+        Ok(Self {
+            host,
+            running,
+            number,
+            inbox,
+            _root: root,
+        })
+    }
+
+    /// Approves `capability` with `path` and offers it to the device; the
+    /// approval binds the exact arguments, so `offered` may differ from it.
+    async fn offer_with(
+        &self,
+        capability: &str,
+        path: &str,
+        offered: &str,
+    ) -> Result<(String, Answer)> {
+        let (capability, path, offered) =
+            (capability.to_owned(), path.to_owned(), offered.to_owned());
+        let prepare = move |actor: &Actor, path: &str| {
+            prepare_device(
+                actor,
+                "ene",
+                &capability,
+                Map::from_iter([("path".into(), json!(path))]),
+            )
+        };
+        let (operation, approved, action) = self
+            .host
+            .call(move |actor| {
+                Box::pin(async move {
+                    for operation in ["work.read", "body.motion"] {
+                        let rules = actor.settings().await?.rules;
+                        let saved = rules.iter().find(|rule| rule.operation == operation);
+                        actor
+                            .put_rule(w::Rule {
+                                operation: operation.into(),
+                                effect: w::RuleEffect::Allow.into(),
+                                revision: saved.map_or(0, |rule| rule.revision),
+                                ..Default::default()
+                            })
+                            .await?;
+                    }
+                    let operation = Operation {
+                        companion: "ene".into(),
+                        run: String::new(),
+                        brief: String::new(),
+                        cancel: actor.host.shutdown.child_token(),
+                    };
+                    Ok((operation, prepare(actor, &path)?, prepare(actor, &offered)?))
+                })
+            })
+            .await?;
+        let authorization = self.host.authorize(&operation, approved).await?;
+        self.host
+            .call(move |actor| {
+                Box::pin(async move { dispatch(actor, &operation, &action, &authorization).await })
+            })
+            .await
+    }
+
+    async fn offer(&self, capability: &str) -> Result<(String, Answer)> {
+        self.offer_with(capability, "notes.txt", "notes.txt").await
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.host.shutdown.cancel();
+        self.running.await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    // Nothing but the exact approved call reaches the device.
+    assert!(
+        fixture
+            .offer_with("work.read", "notes.txt", "other.txt")
+            .await
+            .is_err()
+    );
+    assert_eq!(sent(&mut fixture.inbox).len(), 0);
+    let (id, answer) = fixture.offer("work.read").await?;
+    assert_eq!(ids(&sent(&mut fixture.inbox)), [("operation", id.clone())]);
+    let number = fixture.number;
+    let (first, second) = (id.clone(), id.clone());
+    let (mut inbox, mut later) = fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                // The device never saw the offer, so the next connection gets it again.
+                disconnect(actor, "laptop", number);
+                let (number, mut inbox) = rejoin(actor, &[]).await?;
+                assert_eq!(ids(&sent(&mut inbox)), [("operation", first.clone())]);
+                // One start only, recorded before the device hears it.
+                claim(actor, "laptop", &first)?;
+                assert_eq!(ids(&sent(&mut inbox)), [("start", first.clone())]);
+                assert!(claim(actor, "laptop", &first).is_err());
+                // Running on the device across a drop: neither offered nor started again.
+                disconnect(actor, "laptop", number);
+                let (_, later) = rejoin(actor, &[&second]).await?;
+                Ok((inbox, later))
+            })
+        })
+        .await?;
+    assert_eq!(sent(&mut inbox).len(), 0);
+    assert_eq!(sent(&mut later).len(), 0);
+    fixture
+        .host
+        .call(move |actor| Box::pin(async move { result(actor, "laptop", finished(&id)) }))
+        .await?;
+    let answer = answer.await?;
+    assert_eq!(answer.outcome, w::Outcome::Completed);
+    assert_eq!(answer.result_json, r#"{"text":"notes"}"#);
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn a_running_operation_the_device_lost_is_uncertain() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (id, answer) = fixture.offer("work.read").await?;
+    let number = fixture.number;
+    let mut inbox = fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                claim(actor, "laptop", &id)?;
+                disconnect(actor, "laptop", number);
+                Ok(rejoin(actor, &["stale"]).await?.1)
+            })
+        })
+        .await?;
+    // Whatever the device still runs that the host forgot is stopped.
+    assert_eq!(ids(&sent(&mut inbox)), [("cancel", "stale".to_owned())]);
+    assert_eq!(answer.await?.outcome, w::Outcome::Unknown);
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn another_devices_claim_or_result_is_refused() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (id, answer) = fixture.offer("work.read").await?;
+    fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                connect(actor, "phone", vec![capability("work.read")]).await?;
+                assert_eq!(actor.activations["ene"].device_id, "laptop");
+                assert!(claim(actor, "phone", &id).is_err());
+                claim(actor, "laptop", &id)?;
+                assert!(result(actor, "phone", finished(&id)).is_err());
+                result(actor, "laptop", finished(&id))
+            })
+        })
+        .await?;
+    assert_eq!(answer.await?.outcome, w::Outcome::Completed);
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn a_device_away_past_the_grace_ends_its_operations() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (waiting, mut unstarted) = fixture.offer("work.read").await?;
+    let (running, mut started) = fixture.offer("work.read").await?;
+    let number = fixture.number;
+    fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                claim(actor, "laptop", &running)?;
+                disconnect(actor, "laptop", number);
+                // A short drop changes nothing.
+                expire(actor).await?;
+                assert_eq!(actor.device_ops.len(), 2);
+                assert!(actor.devices.contains_key("laptop"));
+                let entry = actor.devices.get_mut("laptop").context("device")?;
+                entry.offline = Instant::now().checked_sub(GRACE).context("clock")?;
+                expire(actor).await?;
+                assert!(actor.device_ops.is_empty());
+                assert!(!actor.devices.contains_key("laptop"));
+                assert!(!actor.device_ops.contains_key(&waiting));
+                Ok(())
+            })
+        })
+        .await?;
+    // Nothing started did nothing; a started call may have changed something.
+    assert_eq!(unstarted.try_recv()?.outcome, w::Outcome::Failed);
+    assert_eq!(started.try_recv()?.outcome, w::Outcome::Unknown);
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn a_gesture_ends_with_the_connection() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    let (_, answer) = fixture.offer("body.motion").await?;
+    assert_eq!(ids(&sent(&mut fixture.inbox)).len(), 1);
+    let number = fixture.number;
+    fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                disconnect(actor, "laptop", number);
+                Ok(())
+            })
+        })
+        .await?;
+    assert_eq!(answer.await?.outcome, w::Outcome::Failed);
+    // A gesture is never queued for a device that is away.
+    assert!(fixture.offer("body.motion").await.is_err());
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn an_old_connection_never_disturbs_a_newer_one() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let old = fixture.number;
+    fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                let (newer, _inbox) = rejoin(actor, &[]).await?;
+                disconnect(actor, "laptop", old);
+                assert!(actor.devices["laptop"].connected());
+                let (sender, _stale) = mpsc::unbounded_channel();
+                let late = w::DeviceHello {
+                    id: "laptop".into(),
+                    ..Default::default()
+                };
+                assert!(hello(actor, old, sender.clone(), late).await.is_err());
+                let ping = w::DeviceMessage {
+                    payload: Some(w::device_message::Payload::Ping(Box::default())),
+                    ..Default::default()
+                };
+                assert!(
+                    receive(actor, old, sender, Some("laptop".into()), ping)
+                        .await
+                        .is_err()
+                );
+                disconnect(actor, "laptop", newer);
+                assert!(!actor.devices["laptop"].connected());
+                Ok(())
+            })
+        })
+        .await?;
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn a_report_needs_the_eye_but_a_touch_does_not() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture
+        .host
+        .call(|actor| {
+            Box::pin(async move {
+                let report = w::Perception {
+                    observation: "an editor".into(),
+                    ..Default::default()
+                };
+                assert!(
+                    perception::perception(actor, "laptop", report)
+                        .await
+                        .is_err()
+                );
+                let touch = w::Touch {
+                    companion_id: "ene".into(),
+                    region: "head".into(),
+                    ..Default::default()
+                };
+                perception::touch(actor, "laptop", &touch).await
+            })
+        })
+        .await?;
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let mut other = actor.companion("ene").await?;
+            other.id = "other".into();
+            other.revision = 0;
+            actor.put_companion(other).await?;
+            let (_, mut inbox) = connect(actor, "laptop", vec![capability("eye.watch")]).await?;
+            // Both companions had no device, so both came along.
+            assert_eq!(actor.activations["other"].device_id, "laptop");
+            let rule = |target: &str| match json!({
+                "target_pattern": target,
+                "match_kind": "contains",
+                "notify_on": "appear",
+            }) {
+                Value::Object(rule) => rule,
+                _ => Map::new(),
+            };
+            perception::watch(actor, "ene", &rule("Mail")).await?;
+            perception::watch(actor, "other", &rule("Calendar")).await?;
+            perception::watch(actor, "other", &rule("Calendar")).await?;
+            let mut latest = None;
+            while let Ok(message) = inbox.try_recv() {
+                if let Some(Send::Watch(rules)) = message.payload {
+                    latest = Some(rules.rules);
+                }
+            }
+            let rules = latest.context("the device heard no watch list")?;
+            assert_eq!(rules.len(), 2);
+            let mail = rules
+                .iter()
+                .find(|rule| rule.arguments_json.contains("Mail"))
+                .context("mail watch")?
+                .id
+                .clone();
+            // A report that fired a watch goes to its owner alone.
+            assert_eq!(perception::judges(actor, "laptop", &[mail]).await?, ["ene"]);
+            // Otherwise the companion talked to last judges it, once.
+            assert_eq!(perception::judges(actor, "laptop", &[]).await?, ["ene"]);
+            actor.talked.insert("other".into(), Instant::now());
+            assert_eq!(perception::judges(actor, "laptop", &[]).await?, ["other"]);
+            let mut disabled = rule("Calendar");
+            disabled.insert("enabled".into(), json!(false));
+            perception::watch(actor, "other", &disabled).await?;
+            let mut latest = None;
+            while let Ok(message) = inbox.try_recv() {
+                if let Some(Send::Watch(rules)) = message.payload {
+                    latest = Some(rules.rules);
+                }
+            }
+            assert_eq!(latest.context("watch list")?.len(), 1);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edited_plugin_is_a_different_receiver_and_is_allowed_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("1")]).await?;
+            allow(actor, "plugin.foo.click").await?;
+            grant(actor, "plugin.foo").await?;
+            assert_eq!(asked(actor, "plugin.foo.click").await?, Gate::Allow);
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+
+            // The plugin was rewritten: the revision in its schema changed.
+            let revision = actor.approvals.revision;
+            join(actor, vec![click("2")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Ask,
+                "an edited plugin asks again"
+            );
+            assert!(
+                actor.approvals.revision > revision,
+                "an approval taken before it fails its last check"
+            );
+            assert!(
+                !actor.devices["laptop"].offers("plugin.foo.click"),
+                "the group is granted again by the person"
+            );
+
+            // The same declaration again is the same receiver: it keeps both.
+            allow(actor, "plugin.foo.click").await?;
+            grant(actor, "plugin.foo").await?;
+            let kept = actor.approvals.revision;
+            join(actor, vec![click("2")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Allow,
+                "an unchanged plugin keeps what it was allowed"
+            );
+            assert_eq!(actor.approvals.revision, kept);
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_device_grant_default_applies_to_a_device_with_nothing_saved() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            // The person never touched the switches, so the defaults decide.
+            actor.device_grants = vec!["work.read".into()];
+            join(
+                actor,
+                vec![capability("work.read"), capability("body.motion")],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("work.read"));
+            assert!(!actor.devices["laptop"].offers("body.motion"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The next start's defaults decide again, not what the first one heard.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            actor.device_grants = vec!["body.motion".into()];
+            join(
+                actor,
+                vec![capability("work.read"), capability("body.motion")],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("body.motion"));
+            assert!(
+                !actor.devices["laptop"].offers("work.read"),
+                "a saved default would freeze what the person never chose"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_plugin_is_allowed_again_after_a_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("1")]).await?;
+            grant(actor, "plugin.foo").await?;
+            allow(actor, "plugin.foo.click").await?;
+            assert_eq!(asked(actor, "plugin.foo.click").await?, Gate::Allow);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The next start knows the declaration only from what it saved.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("1")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Allow,
+                "an unchanged plugin keeps what it was allowed"
+            );
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The plugin was replaced while the host was away.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("2")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Ask,
+                "a plugin replaced while the host was away asks again"
+            );
+            assert!(!actor.devices["laptop"].offers("plugin.foo.click"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_grant_covers_every_tool_of_a_group() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let tool = |name: &str| w::Capability {
+                group: "plugin.party".into(),
+                ..capability(name)
+            };
+            let greeting = w::DeviceHello {
+                id: "laptop".into(),
+                capabilities: vec![tool("plugin.party.spin"), tool("plugin.party.wave")],
+                ..Default::default()
+            };
+            let (sender, _inbox) = mpsc::unbounded_channel();
+            hello(actor, next_number(), sender, greeting).await?;
+            let grant = |name: &str| w::CapabilityGrant {
+                device_id: "laptop".into(),
+                name: name.into(),
+                granted: true,
+                ..Default::default()
+            };
+            // A single tool is not a grant on its own; the group is.
+            assert!(
+                grants::set(actor, grant("plugin.party.spin"))
+                    .await
+                    .is_err()
+            );
+            let device = grants::set(actor, grant("plugin.party")).await?;
+            assert!(device.capabilities.iter().all(|entry| entry.granted));
+            let laptop = &actor.devices["laptop"];
+            assert!(laptop.offers("plugin.party.spin") && laptop.offers("plugin.party.wave"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[test]
+fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue() {
+    let declared = |properties: w::Capability| w::Capability {
+        name: "acme.guarded".into(),
+        schema_json: json!({"type": "object"}).to_string(),
+        ..properties
+    };
+    // No properties at all: the host decides from what is declared, so the call
+    // is not read-only and only a work run may make it.
+    let plain = declared(w::Capability::default());
+    assert!(!helpers::read_only(&plain));
+    assert!(grants::dialogue_tool(&plain).is_none());
+    // The declared properties alone decide: nothing about the name does.
+    let readable = w::Capability {
+        name: "acme.guarded".into(),
+        read_only: true,
+        dialogue: true,
+        ..w::Capability::default()
+    };
+    assert!(helpers::read_only(&readable));
+    assert_eq!(
+        grants::dialogue_tool(&readable).as_deref(),
+        Some("device_acme_guarded")
+    );
+    // A plugin tool is offered in dialogue and needs approval unless it says it
+    // changes nothing, whatever its server declared.
+    let plugin = w::Capability {
+        name: "plugin.computer-use.click".into(),
+        immediate: true,
+        dialogue: true,
+        ..w::Capability::default()
+    };
+    assert!(!helpers::read_only(&plugin) && plugin.immediate);
+    assert!(grants::dialogue_tool(&plugin).is_some());
+}

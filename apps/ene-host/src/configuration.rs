@@ -1,6 +1,6 @@
 use crate::{
     actor::{Actor, id},
-    error::{conflict, invalid, missing},
+    error::invalid,
     model::check_endpoint,
     store,
 };
@@ -12,7 +12,9 @@ pub(crate) mod credential;
 pub(crate) mod providers;
 mod storage;
 
-pub(crate) use storage::{identifier, rule_id, save, save_setting, staged};
+pub(crate) use storage::{
+    dismiss, dismissal, dismissed, identifier, rule_id, save, save_setting, staged, undismiss,
+};
 
 pub(crate) async fn policy_rules(
     db: &mut sqlx::SqliteConnection,
@@ -41,6 +43,7 @@ impl Actor {
             policy: Some(policy).into(),
             rules,
             plugins: crate::plugins::sync(&self.db, &self.state).await?,
+            resource_level: self.models.local.level_name().into(),
             ..Default::default()
         })
     }
@@ -55,10 +58,6 @@ impl Actor {
         identifier(&value.id)?;
         companion::validate(&value)?;
         let mut db = self.db.acquire().await?;
-        let stored = store::get::<w::Companion>(&mut db, "companion", &value.id).await?;
-        if stored.map_or(0, |stored| stored.revision) != value.revision {
-            return Err(conflict("companion changed since it was read"));
-        }
         let mut roles = std::collections::HashSet::new();
         for model in &value.models {
             if model.model.is_empty()
@@ -68,13 +67,13 @@ impl Actor {
                     .as_known()
                     .is_none_or(|role| role == w::model_selection::Role::Unspecified)
             {
-                return Err(invalid("model role must be assigned once"));
+                return Err(crate::error::reject(ene_rpc::ErrorReason::ModelRequired));
             }
             let connection =
                 store::get::<w::Connection>(&mut db, "connection", &model.connection_id)
                     .await?
-                    .ok_or_else(|| missing("provider not found"))?;
-            validate_effort(&self.models.catalog, &connection, model)?;
+                    .ok_or_else(|| crate::error::reject(ene_rpc::ErrorReason::ProviderNotFound))?;
+            validate_params(&self.models.catalog, &connection, model)?;
         }
         drop(db);
         let saved = save_setting(&self.db, value).await?;
@@ -89,7 +88,7 @@ impl Actor {
         }
         identifier(&value.id)?;
         if value.name.trim().is_empty() {
-            return Err(invalid("provider name required"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::NameRequired));
         }
         check_kind(&value)?;
         let mut db = self.db.acquire().await?;
@@ -100,9 +99,14 @@ impl Actor {
             && !serde_json::from_str::<serde_json::Value>(&value.options_json)
                 .is_ok_and(|options| options.is_object())
         {
-            return Err(invalid("provider options must be a JSON object"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject));
         }
         crate::model::CompatibleApi::of(&value)?;
+        let stored = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
+        let moved = stored.is_some_and(|stored| destination(&stored) != destination(&value));
+        if moved {
+            value.trust_read_only = false;
+        }
         drop(db);
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         if value.kind == w::ProviderKind::Search && value.enabled {
@@ -125,6 +129,9 @@ impl Actor {
         // The connection's key and its revision both may have changed.
         self.models.forget_credential(&value.id);
         self.models.mcp.evict(&value.id).await;
+        if moved {
+            crate::approval::revoke(self, &receivers(&value.id), false).await?;
+        }
         Ok(value)
     }
 
@@ -135,7 +142,10 @@ impl Actor {
         }
         let mut db = self.db.acquire().await?;
         let previous: Option<w::Policy> = store::get(&mut db, "policy", "owner").await?;
-        value.revision = previous.map_or(0, |policy| policy.revision) + 1;
+        if previous.map_or(0, |policy| policy.revision) != value.revision {
+            return Err(crate::error::reject(ene_rpc::ErrorReason::ChangedElsewhere));
+        }
+        value.revision += 1;
         drop(db);
         save(&self.db, "policy", "owner", value).await
     }
@@ -149,8 +159,13 @@ impl Actor {
             || value.operation.contains(char::is_whitespace)
             || value.pattern.len() > 256
             || !ene_core::policy::valid_pattern(&value.pattern)
+            || value.receiver.len() > 256
+            || value.arguments_json.len() > 64 * 1024
+            || !(value.arguments_json.is_empty()
+                || serde_json::from_str::<serde_json::Value>(&value.arguments_json)
+                    .is_ok_and(|arguments| arguments.is_object()))
         {
-            return Err(invalid("valid rule operation and pattern required"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::InvalidRule));
         }
         if value
             .effect
@@ -175,15 +190,12 @@ impl Actor {
         let mut tx = self.db.begin().await?;
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id).await?;
+        // A bundled record the person deleted stays deleted on later starts.
+        if self.bundled_ids.contains(&dismissal(kind, &request.id)) {
+            dismiss(&mut tx, kind, &request.id).await?;
+        }
         if kind == "companion" {
-            sqlx::query("DELETE FROM schedules WHERE companion_id=?")
-                .bind(&request.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM records WHERE kind='activation' AND id=?")
-                .bind(&request.id)
-                .execute(&mut *tx)
-                .await?;
+            storage::forget_companion(&mut tx, &request.id).await?;
         }
         let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
         let response = w::Empty::default();
@@ -192,13 +204,19 @@ impl Actor {
             "connection" => {
                 self.models.forget_credential(&request.id);
                 self.models.mcp.evict(&request.id).await;
+                crate::approval::revoke(self, &receivers(&request.id), true).await?;
             }
             "character" => self.announce_snapshot().await?,
             "companion" => {
                 crate::voice::stop_speech(self, &request.id);
                 crate::character::reactions::cancel_character_event(self, &request.id);
                 self.activations.remove(request.id.as_str());
-                self.observations.remove(&request.id);
+                // A reflection still on its way finds its companion gone.
+                self.conversations.reflecting.remove(&request.id);
+                self.conversations.unanswered.remove(&request.id);
+                self.talked.remove(&request.id);
+                self.work
+                    .retain(|_, work| work.session.companion_id != request.id);
                 self.announce_snapshot().await?;
             }
             _ => {}
@@ -215,18 +233,38 @@ impl Actor {
     }
 }
 
-/// Refuses an effort the model does not offer.
+/// Where a connection sends what it is asked: everything but its name, its
+/// switches, the tools it offers and how its key is kept. A change here makes
+/// what was allowed for it ask again.
+fn destination(connection: &w::Connection) -> w::Connection {
+    w::Connection {
+        name: String::new(),
+        revision: 0,
+        enabled: false,
+        credential_configured: false,
+        mcp_tools: Default::default(),
+        trust_read_only: false,
+        ..connection.clone()
+    }
+}
+
+/// The receivers a connection's tools and agent are approved as.
+pub(crate) fn receivers(connection: &str) -> [String; 2] {
+    [format!("mcp/{connection}"), format!("agent/{connection}")]
+}
+
+/// Refuses settings that cannot be read and an effort the model does not offer.
 ///
 /// A model the host's catalog does not know is answered from its provider's
 /// table, so only a level the provider itself rules out is refused here.
-fn validate_effort(
+fn validate_params(
     catalog: &crate::model::catalog::ModelCatalog,
     connection: &w::Connection,
     model: &w::ModelSelection,
 ) -> Result<()> {
-    let Some(effort) = model.reasoning_effort.as_known() else {
-        return Ok(());
-    };
+    let params =
+        w::ModelParams::parse(&model.params_json).map_err(|_| invalid("invalid model settings"))?;
+    let effort = params.effort();
     if effort == w::ReasoningEffort::Unspecified
         || catalog
             .reasoning_levels(connection, &model.model)
@@ -239,7 +277,7 @@ fn validate_effort(
 
 pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
     if serde_json::to_vec(profile)?.len() > 16_000 {
-        return Err(invalid("profile must fit within 16 KiB"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::ProfileTooLarge));
     }
     Ok(())
 }
@@ -256,8 +294,8 @@ fn check_kind(value: &w::Connection) -> Result<()> {
         }
         Some(w::ProviderKind::Model) if value.adapter == "plugin" => {
             if value.plugin_id.is_empty() || value.provider.is_empty() {
-                return Err(invalid(
-                    "a plugin provider needs its plugin and provider id",
+                return Err(crate::error::reject(
+                    ene_rpc::ErrorReason::IncompleteConnection,
                 ));
             }
             if value.endpoint.is_empty() {
@@ -280,6 +318,8 @@ fn check_kind(value: &w::Connection) -> Result<()> {
         {
             Ok(())
         }
-        _ => Err(invalid("unsupported provider configuration")),
+        _ => Err(crate::error::reject(
+            ene_rpc::ErrorReason::IncompleteConnection,
+        )),
     }
 }

@@ -75,7 +75,6 @@ impl Capture {
         far_end: FarEndBus,
         far: Amplitude,
         vad: VadPreset,
-        early_commit: Signal,
         models: VoiceModelWiring,
         events: mpsc::UnboundedSender<VoiceEvent>,
     ) -> Result<Self> {
@@ -90,7 +89,6 @@ impl Capture {
             diagnostic: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
-            early_commit,
             aec_enabled: Arc::new(AtomicBool::new(vad.aec_enabled)),
             vad: Arc::new(AtomicU8::new(vad.encode())),
             far,
@@ -142,9 +140,6 @@ pub(crate) struct Signals {
     pub diagnostic: Signal,
     pub muted: Signal,
     cancelled: Signal,
-    /// Set by the recognizer when it already knows where the turn ends, so the
-    /// gate can commit at the next reported pause instead of the hangover.
-    pub early_commit: Signal,
     /// Whether the echo canceller cleans the microphone before the detector.
     pub aec_enabled: Signal,
     /// The packed [`VadPreset`] the worker picks up on its next block.
@@ -267,9 +262,6 @@ impl Wire {
         let diagnostic = self.signals.diagnostic.load(Ordering::Relaxed);
         let muted = self.signals.muted.load(Ordering::Relaxed);
         let cancelled = self.signals.cancelled.swap(false, Ordering::Relaxed);
-        // A hint names one pause, so it is consumed here: a stale one must never
-        // end the next utterance.
-        let early_commit = self.signals.early_commit.swap(false, Ordering::Relaxed);
         let preset = VadPreset::decode(self.signals.vad.load(Ordering::Relaxed));
         self.gate.set_diagnostic(diagnostic);
         self.gate.set_preset(preset);
@@ -298,7 +290,7 @@ impl Wire {
             self.gate.discard();
             self.reset();
         } else {
-            level = self.listen(buffer, hold, automatic, early_commit, &mut segments);
+            level = self.listen(buffer, hold, automatic, &mut segments);
         }
         self.report(Meter {
             level,
@@ -370,7 +362,6 @@ impl Wire {
         buffer: &[f32],
         hold: bool,
         automatic: bool,
-        early_commit: bool,
         segments: &mut Vec<Segment>,
     ) -> u32 {
         let mono = mixdown(buffer, self.channels);
@@ -413,7 +404,6 @@ impl Wire {
                 hold,
                 automatic,
                 far,
-                early_commit,
             },
             segments,
         );
@@ -700,7 +690,6 @@ mod tests {
             diagnostic: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
-            early_commit: Arc::new(AtomicBool::new(false)),
             aec_enabled: Arc::new(AtomicBool::new(true)),
             vad: Arc::new(AtomicU8::new(VadPreset::default().encode())),
             far: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -931,24 +920,20 @@ mod tests {
         wire.frames();
         // The evaluation was submitted; the mock worker answers a few
         // milliseconds later, so later blocks poll until its verdict lands.
-        let mut committed = None;
+        let mut committed = false;
         for _ in 0..250 {
             wire.interleaved.extend(&[0.0; 1_024]);
             wire.frames();
             while let Ok(event) = reported.try_recv() {
-                if let VoiceEvent::Segment(Segment::Commit { turn_detect_ms, .. }) = event {
-                    committed = Some(turn_detect_ms);
+                if let VoiceEvent::Segment(Segment::Commit) = event {
+                    committed = true;
                 }
             }
-            if committed.is_some() {
+            if committed {
                 break;
             }
             std::thread::sleep(Duration::from_millis(4));
         }
-        assert_eq!(
-            committed,
-            Some(42),
-            "the mock verdict ends the utterance with its latency"
-        );
+        assert!(committed, "the mock verdict ends the utterance");
     }
 }

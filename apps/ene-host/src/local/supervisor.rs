@@ -8,6 +8,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -16,12 +17,25 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ApiError;
 
 /// Where a running server listens and the key it requires.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Every copy holds the server: while one is alive, as in a model a work run
+/// is still answering through, the server is neither stopped for idleness nor
+/// to make room for another.
+#[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
     /// `http://127.0.0.1:<port>`; llama.cpp's OpenAI API is under `/v1`.
     pub url: String,
     pub key: Option<String>,
+    lease: Arc<()>,
 }
+
+impl PartialEq for Endpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url && self.key == other.key
+    }
+}
+
+impl Eq for Endpoint {}
 
 pub(super) struct Launch {
     /// The model the server runs: a catalog id or the operator's own name,
@@ -78,6 +92,11 @@ pub(crate) struct Running {
 impl Server {
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Whether anyone outside the supervisor still holds this server.
+    fn leased(&self) -> bool {
+        Arc::strong_count(&self.endpoint.lease) > 1
     }
 
     /// What the server looks like from outside, whether or not it is alive.
@@ -183,6 +202,7 @@ impl Supervisor {
         let path = match engine {
             Engine::Llama | Engine::Speech => "/health",
             Engine::Whisper => "/",
+            Engine::Voicevox => "/version",
         };
         self.http
             .get(format!("{}{path}", endpoint.url))
@@ -203,6 +223,9 @@ impl Supervisor {
     /// Stops servers unused for longer than their kind may idle.
     pub(super) async fn reap(&self, on_demand: Duration, resident: Duration) {
         self.servers.lock().await.retain(|_, server| {
+            if server.leased() {
+                server.last_used = Instant::now();
+            }
             let idle = if server.resident { resident } else { on_demand };
             server.alive() && (!server.ready || server.last_used.elapsed() < idle)
         });
@@ -227,16 +250,6 @@ impl Supervisor {
             .map(|server| server.memory_mb)
             .sum()
     }
-
-    pub(super) async fn list(&self) -> Vec<Running> {
-        let mut servers = self.servers.lock().await;
-        let mut list: Vec<Running> = servers
-            .values_mut()
-            .filter_map(|server| server.alive().then(|| server.view()))
-            .collect();
-        list.sort_by(|a, b| a.model.cmp(&b.model));
-        list
-    }
 }
 
 /// One running server as [`evictions`] weighs it.
@@ -246,6 +259,7 @@ struct Occupant {
     gpu: bool,
     resident: bool,
     ready: bool,
+    leased: bool,
     last_used: Instant,
 }
 
@@ -268,6 +282,7 @@ fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) {
             gpu: server.gpu,
             resident: server.resident,
             ready: server.ready,
+            leased: server.leased(),
             last_used: server.last_used,
         })
         .collect();
@@ -292,7 +307,7 @@ fn evictions(occupants: &[Occupant], budget_mb: u64, needed_mb: u64, gpu: bool) 
     let mut candidates: Vec<&Occupant> = occupants
         .iter()
         .filter(placed)
-        .filter(|occupant| !occupant.resident && occupant.ready)
+        .filter(|occupant| !occupant.resident && occupant.ready && !occupant.leased)
         .collect();
     candidates.sort_by_key(|occupant| occupant.last_used);
     let mut stopped = Vec::new();
@@ -321,6 +336,16 @@ const IMAGE_MAX_TOKENS: u32 = 280;
 pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = launch.subcommand.iter().map(|s| (*s).to_owned()).collect();
     let mut files = launch.files.iter();
+    // VOICEVOX takes no key, so it listens on loopback alone.
+    if launch.engine == Engine::Voicevox {
+        args.extend([
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+        ]);
+        return args;
+    }
     // speech.cpp takes its model as a positional argument after `serve`,
     // spells its thread count in full and takes no key.
     if launch.engine == Engine::Speech {
@@ -355,8 +380,8 @@ pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<St
     match launch.engine {
         Engine::Llama => llama_arguments(launch, files.next(), key, &mut args),
         Engine::Whisper => whisper_arguments(launch, &mut args),
-        // Reached only through the branch above.
-        Engine::Speech => {}
+        // Reached only through the branches above.
+        Engine::Speech | Engine::Voicevox => {}
     }
     args
 }
@@ -517,6 +542,7 @@ fn spawn(launch: &Launch) -> Result<Server> {
         endpoint: Endpoint {
             url: format!("http://127.0.0.1:{port}"),
             key,
+            lease: Arc::default(),
         },
         last_used: Instant::now(),
         ready: false,
@@ -552,6 +578,12 @@ mod tests {
 
     fn has(args: &[String], expected: &str) -> bool {
         args.join(" ").contains(expected)
+    }
+
+    #[test]
+    fn voicevox_listens_on_loopback_with_no_key() {
+        let args = arguments(&launch("voicevox", &[], false, false), 4200, Some("k"));
+        assert_eq!(args, ["--host", "127.0.0.1", "--port", "4200"]);
     }
 
     #[test]
@@ -734,8 +766,24 @@ mod tests {
             gpu,
             resident,
             ready: true,
+            leased: false,
             last_used,
         }
+    }
+
+    #[test]
+    fn a_server_still_in_use_is_never_evicted() {
+        let now = Instant::now();
+        let mut held = occupant(
+            "gemma-4-e4b",
+            4000,
+            true,
+            false,
+            now - Duration::from_secs(600),
+        );
+        held.leased = true;
+        let idle = occupant("qwen3.5-4b", 4000, true, false, now);
+        assert_eq!(evictions(&[held, idle], 8000, 4000, true), ["qwen3.5-4b"]);
     }
 
     #[test]

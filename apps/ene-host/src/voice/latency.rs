@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 pub(crate) struct TurnTrace {
     started: Instant,
     stream_started: Option<Instant>,
-    speculative_started: Option<Instant>,
+    pass_started: Option<Instant>,
     commit_received: Option<Instant>,
-    stt_done: Option<(Instant, bool, bool)>,
+    stt_done: Option<(Instant, bool)>,
     retrieve_done: Option<(Instant, bool)>,
-    llm_first_token: Option<(Instant, bool)>,
+    /// Whether the turn opened with the quick reply its draft wrote.
+    draft_used: Option<bool>,
     /// The quick reply's first text, for the fast answer a spoken turn opens
     /// with.
     quick_reply_first_text: Option<Instant>,
@@ -28,12 +29,6 @@ pub(crate) struct TurnTrace {
     tts_sentence_gap_max: Option<Duration>,
     /// How often playback found the device had nothing left to play.
     tts_underruns: u32,
-    /// The client asked for one batch transcription at the commit, so no
-    /// interim pass and no speculation ran while the speaker talked.
-    batch_only: bool,
-    /// What the client's turn detector took to decide the speaker was done,
-    /// when it reported one.
-    turn_detect_ms: Option<u32>,
 }
 
 impl Default for TurnTrace {
@@ -51,32 +46,18 @@ impl TurnTrace {
         Self {
             started,
             stream_started: None,
-            speculative_started: None,
+            pass_started: None,
             commit_received: None,
             stt_done: None,
             retrieve_done: None,
-            llm_first_token: None,
+            draft_used: None,
             quick_reply_first_text: None,
             head_first_text: None,
             first_clause_queued: None,
             tts_first_audio: None,
             tts_sentence_gap_max: None,
             tts_underruns: 0,
-            batch_only: false,
-            turn_detect_ms: None,
         }
-    }
-
-    /// The client asked for one batch transcription at the commit, so the
-    /// recognizer is saved for the turn's single final pass.
-    pub(crate) fn set_batch_only(&mut self, batch_only: bool) {
-        self.batch_only = batch_only;
-    }
-
-    /// Records what the client's turn detector took to decide the speaker was
-    /// done. A detector that reports no time leaves the milestone empty.
-    pub(crate) fn set_turn_detect_ms(&mut self, ms: u32) {
-        self.turn_detect_ms = (ms > 0).then_some(ms);
     }
 
     /// Capture began: the first sample of the turn is on its way.
@@ -84,31 +65,31 @@ impl TurnTrace {
         self.stream_started = Some(Instant::now());
     }
 
-    /// An interim pass began transcribing before the speaker stopped.
-    pub(crate) fn speculative_started(&mut self) {
-        self.speculative_started = Some(Instant::now());
+    /// The speaker paused, so a pass began transcribing before they finished.
+    pub(crate) fn pass_started(&mut self) {
+        self.pass_started = Some(Instant::now());
     }
 
-    /// The client said the turn is over, so its final transcript can be made.
+    /// The speaker finished, so the final transcript can be made.
     pub(crate) fn commit_received(&mut self) {
         self.commit_received = Some(Instant::now());
     }
 
-    /// The final transcript arrived, with whether an interim pass had already
-    /// produced it and whether it completed the turn.
-    pub(crate) fn stt_done(&mut self, speculative_hit: bool, turn_complete: bool) {
-        self.stt_done = Some((Instant::now(), speculative_hit, turn_complete));
+    /// The final transcript arrived, with whether a pass at a pause had already
+    /// produced it.
+    pub(crate) fn stt_done(&mut self, reused: bool) {
+        self.stt_done = Some((Instant::now(), reused));
     }
 
-    /// Recall finished, with whether its answer came from an interim pass.
-    pub(crate) fn retrieve_done(&mut self, speculative_hit: bool) {
-        self.retrieve_done = Some((Instant::now(), speculative_hit));
+    /// Recall finished, with whether its answer came from the draft.
+    pub(crate) fn retrieve_done(&mut self, drafted: bool) {
+        self.retrieve_done = Some((Instant::now(), drafted));
     }
 
-    /// The model produced its first token, with whether an interim pass had
-    /// already started the answer.
-    pub(crate) fn llm_first_token(&mut self, speculative_hit: bool) {
-        self.llm_first_token = Some((Instant::now(), speculative_hit));
+    /// The turn started, with whether a draft had already written its quick
+    /// reply.
+    pub(crate) fn draft_used(&mut self, used: bool) {
+        self.draft_used = Some(used);
     }
 
     /// The quick reply produced its first text, before the head has answered.
@@ -152,20 +133,25 @@ impl TurnTrace {
         at.map(|at| millis(at.duration_since(self.started)))
     }
 
+    /// Milliseconds from the end of the speaker's utterance to the first audio
+    /// they heard back: the wait the listener notices.
+    fn voice_after_end(&self) -> Option<u64> {
+        let (voice, ..) = self.tts_first_audio?;
+        Some(millis(voice.checked_duration_since(self.commit_received?)?))
+    }
+
     /// Writes the turn's timings as one structured log line.
     pub(crate) fn emit(&self) {
         tracing::info!(
             target: "ene_voice_latency",
             stream_ms = self.since(self.stream_started),
-            speculative_ms = self.since(self.speculative_started),
+            pass_ms = self.since(self.pass_started),
             commit_ms = self.since(self.commit_received),
-            stt_ms = self.since(self.stt_done.map(|(at, ..)| at)),
-            stt_speculative_hit = self.stt_done.map(|(_, hit, _)| hit),
-            stt_turn_complete = self.stt_done.map(|(_, _, complete)| complete),
+            stt_ms = self.since(self.stt_done.map(|(at, _)| at)),
+            stt_reused = self.stt_done.map(|(_, hit)| hit),
             retrieve_ms = self.since(self.retrieve_done.map(|(at, _)| at)),
-            retrieve_speculative_hit = self.retrieve_done.map(|(_, hit)| hit),
-            llm_first_token_ms = self.since(self.llm_first_token.map(|(at, _)| at)),
-            llm_speculative_hit = self.llm_first_token.map(|(_, hit)| hit),
+            retrieve_drafted = self.retrieve_done.map(|(_, hit)| hit),
+            draft_used = self.draft_used,
             quick_reply_first_text_ms = self.since(self.quick_reply_first_text),
             head_first_text_ms = self.since(self.head_first_text),
             first_clause_ms = self.since(self.first_clause_queued.map(|(at, _)| at)),
@@ -175,8 +161,7 @@ impl TurnTrace {
             tts_adapter = self.tts_first_audio.map(|(_, _, adapter)| adapter),
             tts_sentence_gap_max_ms = self.tts_sentence_gap_max.map(millis),
             tts_underruns = self.tts_underruns,
-            batch_only = self.batch_only,
-            turn_detect_ms = self.turn_detect_ms,
+            voice_after_end_ms = self.voice_after_end(),
             total_ms = millis(self.started.elapsed()),
         );
     }
@@ -197,19 +182,17 @@ mod tests {
         let trace = TurnTrace {
             started: start,
             stream_started: Some(start + Duration::from_millis(20)),
-            speculative_started: Some(start + Duration::from_millis(30)),
+            pass_started: Some(start + Duration::from_millis(30)),
             commit_received: Some(start + Duration::from_millis(400)),
-            stt_done: Some((start + Duration::from_millis(520), true, false)),
+            stt_done: Some((start + Duration::from_millis(520), true)),
             retrieve_done: Some((start + Duration::from_millis(540), true)),
-            llm_first_token: Some((start + Duration::from_millis(700), false)),
+            draft_used: Some(true),
             quick_reply_first_text: Some(start + Duration::from_millis(300)),
             head_first_text: Some(start + Duration::from_millis(700)),
             first_clause_queued: Some((start + Duration::from_millis(820), 12)),
             tts_first_audio: Some((start + Duration::from_millis(910), false, "voicevox")),
             tts_sentence_gap_max: Some(Duration::from_millis(90)),
             tts_underruns: 3,
-            batch_only: false,
-            turn_detect_ms: Some(14),
         };
         assert_eq!(trace.since(trace.stream_started), Some(20));
         assert_eq!(trace.since(trace.commit_received), Some(400));
@@ -225,10 +208,9 @@ mod tests {
             trace.tts_first_audio.map(|(_, _, adapter)| adapter),
             Some("voicevox")
         );
-        assert!(!trace.batch_only);
-        assert_eq!(trace.turn_detect_ms, Some(14));
         assert_eq!(trace.tts_sentence_gap_max, Some(Duration::from_millis(90)));
         assert_eq!(trace.tts_underruns, 3);
+        assert_eq!(trace.voice_after_end(), Some(510));
     }
 
     #[test]
@@ -236,19 +218,17 @@ mod tests {
         let trace = TurnTrace::started_at(Instant::now());
         let milestones = [
             trace.since(trace.stream_started),
-            trace.since(trace.speculative_started),
+            trace.since(trace.pass_started),
             trace.since(trace.commit_received),
             trace.since(trace.stt_done.map(|(at, ..)| at)),
             trace.since(trace.retrieve_done.map(|(at, _)| at)),
-            trace.since(trace.llm_first_token.map(|(at, _)| at)),
             trace.since(trace.quick_reply_first_text),
             trace.since(trace.head_first_text),
             trace.since(trace.first_clause_queued.map(|(at, _)| at)),
             trace.since(trace.tts_first_audio.map(|(at, ..)| at)),
         ];
         assert!(milestones.iter().all(Option::is_none));
-        assert!(!trace.batch_only, "an ordinary turn is not batch-only");
-        assert_eq!(trace.turn_detect_ms, None);
+        assert_eq!(trace.voice_after_end(), None);
         assert_eq!(trace.tts_sentence_gap_max, None, "no gap was observed");
         assert_eq!(trace.tts_underruns, 0, "playback never ran dry");
         // An untouched turn still reports, with nothing but its own duration.
@@ -259,29 +239,25 @@ mod tests {
     fn a_recorded_turn_reports_the_milestones_it_reached() {
         let mut trace = TurnTrace::new();
         trace.stream_started();
-        trace.speculative_started();
+        trace.pass_started();
         trace.commit_received();
-        trace.stt_done(true, false);
+        trace.stt_done(true);
         trace.retrieve_done(false);
-        trace.llm_first_token(false);
+        trace.draft_used(false);
         trace.quick_reply_first_text();
         trace.head_first_text();
         trace.first_clause_queued(24);
         trace.tts_first_audio(true, "voicevox");
         trace.tts_sentence_gap(Duration::from_millis(35));
         trace.tts_underrun();
-        assert_eq!(
-            trace.stt_done.map(|(_, hit, complete)| (hit, complete)),
-            Some((true, false))
-        );
+        assert_eq!(trace.stt_done.map(|(_, hit)| hit), Some(true));
         assert_eq!(trace.tts_first_audio.map(|(_, hit, _)| hit), Some(true));
         let milestones = [
             trace.since(trace.stream_started),
-            trace.since(trace.speculative_started),
+            trace.since(trace.pass_started),
             trace.since(trace.commit_received),
             trace.since(trace.stt_done.map(|(at, ..)| at)),
             trace.since(trace.retrieve_done.map(|(at, _)| at)),
-            trace.since(trace.llm_first_token.map(|(at, _)| at)),
             trace.since(trace.quick_reply_first_text),
             trace.since(trace.head_first_text),
             trace.since(trace.first_clause_queued.map(|(at, _)| at)),
@@ -309,24 +285,6 @@ mod tests {
             trace.tts_underrun();
         }
         assert_eq!(trace.tts_underruns, 4);
-        trace.emit();
-    }
-
-    #[test]
-    fn a_batch_only_turn_records_the_detector_that_ended_it() {
-        let mut trace = TurnTrace::new();
-        assert!(!trace.batch_only);
-        assert_eq!(trace.turn_detect_ms, None);
-        trace.set_turn_detect_ms(0);
-        assert_eq!(
-            trace.turn_detect_ms, None,
-            "a detector that reports no time is no milestone"
-        );
-        trace.set_batch_only(true);
-        trace.set_turn_detect_ms(14);
-        assert!(trace.batch_only);
-        assert_eq!(trace.turn_detect_ms, Some(14));
-        // A batch-only turn still reports, with its flag and detector time.
         trace.emit();
     }
 }

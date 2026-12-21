@@ -19,26 +19,8 @@ const TRANSCRIPTION: &[ModelKind] = &[ModelKind::Transcription];
 const LOCAL_KINDS: &[ModelKind] = &[
     ModelKind::Language,
     ModelKind::Embedding,
+    ModelKind::Synthesis,
     ModelKind::Transcription,
-];
-
-const VOICEVOX_VOICES: &[&str] = &[
-    "3:ずんだもん（ノーマル）",
-    "2:四国めたん（ノーマル）",
-    "8:春日部つむぎ（ノーマル）",
-    "10:雨晴はう（ノーマル）",
-    "9:波音リツ（ノーマル）",
-    "14:冥鳴ひまり（ノーマル）",
-    "16:九州そら（ノーマル）",
-    "67:WhiteCUL（ノーマル）",
-    "27:後鬼（人間ver.）",
-    "29:No.7（ノーマル）",
-    "43:櫻歌ミコ（ノーマル）",
-    "46:小夜/SAYO（ノーマル）",
-    "47:ナースロボ＿タイプＴ（ノーマル）",
-    "54:春歌ナナ（ノーマル）",
-    "55:猫使アル（ノーマル）",
-    "61:中国うさぎ（ノーマル）",
 ];
 
 const OPENAI: &str = "https://api.openai.com/v1";
@@ -128,7 +110,7 @@ const BUILT_IN: &[Row] = &[
         EMBEDDING,
     ),
     (
-        "VOICEVOX（ローカル）",
+        "VOICEVOX 互換（URL を指定）",
         "voicevox",
         "http://127.0.0.1:50021",
         "https://voicevox.hiroshiba.jp/",
@@ -252,7 +234,6 @@ fn preset(
     signup: &str,
     kinds: &[ModelKind],
 ) -> ProviderPreset {
-    let embedding = kinds.contains(&ModelKind::Embedding);
     ProviderPreset {
         kind: ProviderKind::Model.into(),
         label: label.into(),
@@ -260,36 +241,6 @@ fn preset(
         endpoint: endpoint.into(),
         signup_url: signup.into(),
         roles: roles(kinds).into_iter().map(Into::into).collect(),
-        embedding_dimensions: if embedding {
-            embedding_width(adapter, endpoint, "")
-        } else {
-            0
-        },
-        model_embedding_dimensions: if adapter == crate::local::ADAPTER {
-            crate::local::catalog::MODELS
-                .iter()
-                .filter(|spec| spec.dimensions > 0)
-                .map(|spec| (spec.id.to_owned(), spec.dimensions))
-                .collect()
-        } else if embedding && adapter == "sakura" {
-            [
-                ("multilingual-e5-large", 1024),
-                ("qwen3-embedding-4b", 2560),
-            ]
-            .into_iter()
-            .map(|(name, width)| (name.to_owned(), width))
-            .collect()
-        } else {
-            Default::default()
-        },
-        suggested_models: if adapter == "voicevox" {
-            VOICEVOX_VOICES
-                .iter()
-                .map(|voice| (*voice).to_owned())
-                .collect()
-        } else {
-            Vec::new()
-        },
         options_json: if adapter == "raw" {
             r#"{"path":"/asr"}"#.into()
         } else {
@@ -430,10 +381,12 @@ mod tests {
             .find(|p| p.label == "OpenAI")
             .expect("openai");
         assert!(openai.roles.contains(&Role::QuickReply.into()));
+        // The host's own engine comes first; another VOICEVOX by its URL.
         assert_eq!(
             for_role(Role::Synthesis).next().map(|p| p.adapter.as_str()),
-            Some("voicevox")
+            Some(crate::local::ADAPTER)
         );
+        assert!(for_role(Role::Synthesis).any(|p| p.adapter == "voicevox"));
         // A local engine that speaks OpenAI's speech protocol sits beside it.
         let irodori = for_role(Role::Synthesis)
             .find(|p| p.label == "Irodori-TTS（ローカル）")
@@ -442,10 +395,6 @@ mod tests {
         assert_eq!(irodori.endpoint, "http://127.0.0.1:8088/v1");
         assert_eq!(irodori.signup_url, "https://github.com/Aratako/Irodori-TTS");
         assert!(for_role(Role::Transcription).any(|p| p.adapter == "raw"));
-        let widths: Vec<_> = for_role(Role::Embedding)
-            .map(|p| p.embedding_dimensions)
-            .collect();
-        assert_eq!(widths, [0, 1024, 1536, 0]);
         assert_eq!(
             embedding_width("sakura", SAKURA, "sakura/qwen3-embedding-4b"),
             2560

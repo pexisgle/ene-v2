@@ -71,6 +71,10 @@ type Part = anyhow::Result<(Vec<u8>, u32)>;
 /// playback catches up from its own buffer instead of holding the engine back.
 type Parts = mpsc::UnboundedReceiver<Part>;
 
+/// One sentence handed to playback: the text it shows as a caption, empty when
+/// the engine speaks the utterance as one stream, and its samples.
+type Spoken = (String, Parts);
+
 /// One utterance's streaming state: the device it plays on, the utterance it
 /// reports, and the tuning its engine reads.
 #[derive(Clone)]
@@ -116,6 +120,19 @@ impl Utterance {
             },
         };
         self.host.audio.send(packet).is_ok()
+    }
+}
+
+impl Utterance {
+    /// Waits until nobody is talking on this utterance's device, so a voice
+    /// starts only once the speaker is done. `false` when it was cancelled
+    /// meanwhile.
+    async fn wait_for_speaker(&self) -> bool {
+        let mut route = self.host.audio_route.clone();
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            free = route.wait_for(|route| !route.listening.contains(&self.device_id)) => free.is_ok(),
+        }
     }
 }
 
@@ -201,7 +218,7 @@ async fn stream_sentences(
     };
     // Synthesis and playback run side by side: the producer only ever gets
     // `PREFETCH_DEPTH` sentences ahead of the consumer.
-    let (handoff, played) = mpsc::channel::<Parts>(PREFETCH_DEPTH);
+    let (handoff, played) = mpsc::channel::<Spoken>(PREFETCH_DEPTH);
     // Whether the sentence the producer dispatched last was the utterance's
     // own end, which decides the silence playback adds after it.
     let last_final = AtomicBool::new(false);
@@ -254,7 +271,7 @@ async fn forward(
     session: TtsSession,
     utterance: &Utterance,
     queue: &mut mpsc::Receiver<String>,
-    handoff: mpsc::Sender<Parts>,
+    handoff: mpsc::Sender<Spoken>,
 ) -> bool {
     let TtsSession { input, audio } = session;
     // The session's own buffer bounds the plugin, not the device: its audio is
@@ -262,7 +279,7 @@ async fn forward(
     // is never read at the pace of what is playing.
     let (sounds, parts) = mpsc::unbounded_channel();
     drop(tokio::spawn(bridge(audio, sounds)));
-    if handoff.send(parts).await.is_err() {
+    if handoff.send((String::new(), parts)).await.is_err() {
         // Playback ended before it began, so the session has nowhere to go.
         return false;
     }
@@ -363,7 +380,7 @@ async fn produce(
     engine: &Engine,
     utterance: &Utterance,
     queue: &mut mpsc::Receiver<String>,
-    handoff: mpsc::Sender<Parts>,
+    handoff: mpsc::Sender<Spoken>,
     last_final: &AtomicBool,
 ) -> bool {
     let cancel = &utterance.cancel;
@@ -401,6 +418,7 @@ async fn produce(
         // is what keeps a runaway engine from filling memory.
         let (sender, parts) = mpsc::unbounded_channel();
         let (next, ended) = EngineEnd::pair();
+        let caption = text.clone();
         drop(tokio::spawn(render(Sentence {
             model: Arc::clone(&engine.model),
             utterance: utterance.clone(),
@@ -414,7 +432,7 @@ async fn produce(
         previous = Some(ended);
         position += 1;
         last_final.store(final_chunk, Ordering::SeqCst);
-        if handoff.send(parts).await.is_err() {
+        if handoff.send((caption, parts)).await.is_err() {
             break;
         }
         spoken = true;
@@ -522,7 +540,7 @@ async fn collect(sentence: Sentence) -> anyhow::Result<()> {
 ///
 /// `Ok(false)` means the listener left or the utterance was cancelled.
 async fn play(
-    mut handoff: mpsc::Receiver<Parts>,
+    mut handoff: mpsc::Receiver<Spoken>,
     utterance: &Utterance,
     adapter: &'static str,
     last_final: &AtomicBool,
@@ -536,7 +554,8 @@ async fn play(
     let mut shaper = Shaper::new(false);
     // When the sentence before the one arriving now ran out of pieces.
     let mut ended_at: Option<Instant> = None;
-    while let Some(mut parts) = handoff.recv().await {
+    while let Some((caption, mut parts)) = handoff.recv().await {
+        pacing.caption = (!caption.is_empty()).then_some(caption);
         let mut ready = Vec::new();
         while let Some(part) = parts.recv().await {
             let (pcm, rate) = part?;
@@ -685,6 +704,8 @@ struct Pacing<'a> {
     /// Whether the device was already dry when the previous packet left, so a
     /// run of packets behind playback counts as the one underrun it is.
     behind: bool,
+    /// The caption the next packet carries: the sentence it starts.
+    caption: Option<String>,
 }
 
 impl<'a> Pacing<'a> {
@@ -697,6 +718,7 @@ impl<'a> Pacing<'a> {
             produced: 0,
             started: false,
             behind: false,
+            caption: None,
         }
     }
 
@@ -711,6 +733,9 @@ impl<'a> Pacing<'a> {
                 "speech exceeds audio budget"
             );
             if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            if !self.started && !self.utterance.wait_for_speaker().await {
                 return Ok(false);
             }
             let duration = audio_duration(packet.len());
@@ -736,6 +761,7 @@ impl<'a> Pacing<'a> {
             let sent = self.utterance.send(w::AudioOutput {
                 pcm: packet.to_vec(),
                 sample_rate: WIRE_RATE,
+                caption: self.caption.take().unwrap_or_default(),
                 ..Default::default()
             });
             if !sent {

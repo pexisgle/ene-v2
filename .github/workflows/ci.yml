@@ -42,12 +42,12 @@ jobs:
         id: ort-cache
         with:
           path: ${{ runner.temp }}/ort-cache
-          key: ${{ runner.os }}-ort-v3-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ort-v4-${{ hashFiles('Cargo.lock') }}
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-on-failure: true
-          cache-key: v3
+          cache-key: v4
 
       - name: Invalidate cached ort-sys build output on ORT cache miss
         if: steps.ort-cache.outputs.cache-hit != 'true'

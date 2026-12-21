@@ -38,6 +38,8 @@ pub(crate) struct AudioRoute {
     pub floor: Option<(String, String)>,
     /// `(companion_id, device_id, generation)` for each currently active companion.
     pub activations: Vec<(String, String, u64)>,
+    /// The devices whose speaker is talking, where no voice starts yet.
+    pub listening: Vec<String>,
 }
 
 impl AudioRoute {
@@ -160,25 +162,32 @@ pub(crate) struct Actor {
     pub audio_route: tokio::sync::watch::Sender<Arc<AudioRoute>>,
     /// Who may speak and over what.
     pub speech: Speech,
-    pub devices: HashMap<ClientId, w::Device>,
+    pub devices: HashMap<ClientId, crate::device::Device>,
     pub device_ops: HashMap<String, crate::device::Dispatch>,
-    pub operations: HashMap<(String, u64), broadcast::Sender<w::DeviceOperation>>,
+    /// The newest screen report of each device.
     pub observations: HashMap<String, crate::device::perception::Observation>,
+    /// When the person last spoke to each companion.
+    pub talked: HashMap<String, tokio::time::Instant>,
+    /// When each companion last reacted to a touch.
+    pub touched: HashMap<String, tokio::time::Instant>,
     pub eye_generation: u64,
     pub device_grants: Vec<String>,
     pub managed_device: Option<ClientId>,
-    pub device_frames: HashMap<u64, crate::device::CaptureReceipt>,
+    /// The bundled records as `<kind>:<id>`, so deleting one is remembered and
+    /// the next start leaves it out.
+    pub bundled_ids: std::collections::HashSet<String>,
 }
 
 impl Actor {
-    /// Starts a host seeded, when its state is empty, with this repository's
+    /// Starts a host that keeps its state in line with this repository's
     /// bundled characters.
     #[cfg(test)]
     pub(crate) async fn start(state: PathBuf) -> Result<(Host, tokio::task::JoinHandle<()>)> {
         Self::start_with(state, crate::character::bundled::repository()).await
     }
 
-    /// Starts the host. `seeds` become the characters of an empty state.
+    /// Starts the host. `seeds` are written into the state, or complete it
+    /// where the person has not set anything yet.
     pub(crate) async fn start_with(
         state: PathBuf,
         seeds: Vec<crate::character::bundled::Seed>,
@@ -213,9 +222,9 @@ impl Actor {
             speech: Speech::default(),
             devices: HashMap::new(),
             device_ops: HashMap::new(),
-            device_frames: HashMap::new(),
-            operations: HashMap::new(),
             observations: HashMap::new(),
+            talked: HashMap::new(),
+            touched: HashMap::new(),
             eye_generation: 0,
             managed_device: std::env::var("ENE_HOST_LOCAL_DEVICE_ID")
                 .ok()
@@ -227,6 +236,7 @@ impl Actor {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            bundled_ids: std::collections::HashSet::new(),
         };
         actor.restore(seeds).await?;
         let (initialized, mut ready) = oneshot::channel();
@@ -333,35 +343,39 @@ impl Actor {
         }
     }
 
-    /// Stores the bundled characters and companions of an empty state.
-    async fn seed(&self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        if seeds.is_empty() {
-            tracing::warn!("no bundled character found; starting without a companion");
-        }
-        let mut tx = self.db.begin().await?;
-        for seed in seeds {
-            store::put(&mut tx, "character", &seed.character.id, &seed.character).await?;
-            if let Some(mut companion) = seed.companion {
-                store::put_setting(&mut tx, &mut companion).await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(())
+    /// Brings the state in line with the bundled characters.
+    ///
+    /// The bundled material is written from `assets/` on every start, and a
+    /// bundled companion is created when it is missing or completed where it
+    /// is still empty. A record the person deleted is left out, and a value
+    /// they set is never overwritten.
+    async fn seed(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
+        self.bundled_ids = seeds
+            .iter()
+            .flat_map(crate::character::bundled::Seed::dismissals)
+            .collect();
+        crate::character::refresh_bundled(self, seeds).await
     }
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
         crate::configuration::providers::split_openai_compatible(&self.db).await?;
+        let bundled: Vec<std::path::PathBuf> = seeds
+            .iter()
+            .map(|seed| seed.character.avatar.clone().into())
+            .collect();
+        self.seed(seeds).await?;
+        std::fs::create_dir_all(self.state.join("avatars"))?;
+        crate::character::settle_avatars(self, &bundled).await?;
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
-        if companions.is_empty()
-            && store::list::<w::Character>(&mut db, "character")
-                .await?
-                .is_empty()
-        {
-            self.seed(seeds).await?;
-        }
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;
+        let local =
+            store::get::<w::Connection>(&mut db, "connection", crate::local::CONNECTION_ID).await?;
         drop(db);
+        // The host's own runtime is a provider from the start.
+        if local.is_none() {
+            self.put_connection(crate::local::connection()).await?;
+        }
         for active in activations {
             self.activations
                 .insert(CompanionId::try_from(active.companion_id.clone())?, active);
@@ -441,6 +455,7 @@ impl Actor {
                     )
                 })
                 .collect(),
+            listening: self.speech.listening.keys().cloned().collect(),
         });
         {
             let current = self.audio_route.borrow();
@@ -490,7 +505,11 @@ impl Actor {
                 })
                 .map(|pending| pending.card.clone())
                 .collect(),
-            devices: self.devices.values().cloned().collect(),
+            devices: self
+                .devices
+                .iter()
+                .map(|(id, device)| device.wire(id.as_str()))
+                .collect(),
             activations: self.activations.values().cloned().collect(),
             host_version: env!("CARGO_PKG_VERSION").into(),
             active_turns: self.active_turns(),
@@ -504,9 +523,10 @@ impl Actor {
         Ok(())
     }
 
-    /// Tells the client something without asking the companion to answer it.
-    pub(crate) fn notice(&mut self, companion_id: String, text: String) {
-        self.conversations.queue_notice(&companion_id, text.clone());
+    /// Tells the client something without asking the companion to answer it:
+    /// the companion reads `for_model`, the person sees `text` in their words.
+    pub(crate) fn notice(&mut self, companion_id: String, for_model: String, text: String) {
+        self.conversations.queue_notice(&companion_id, for_model);
         self.emit(Payload::Notice(Box::new(w::Notice {
             companion_id,
             text,
@@ -520,7 +540,7 @@ impl Actor {
             self.trigger(&companion, text).await?;
         }
         crate::schedule::tick_schedule(self).await?;
-        crate::device::expire_dispatches(self);
+        crate::device::expire(self).await?;
         let now = tokio::time::Instant::now();
         self.observations
             .retain(|_, observation| observation.expires > now);

@@ -29,6 +29,7 @@ mod voice;
 mod web_search_card;
 mod widgets;
 
+pub(crate) use administration::capability_label;
 pub(crate) use chapters::Chapter;
 pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;
@@ -36,6 +37,8 @@ use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
+pub(crate) use local_models::{LOCAL_CONNECTION, explain};
+pub(crate) use policy::rule_label;
 pub(crate) use setup::SetupStep;
 
 use crate::{
@@ -107,45 +110,15 @@ impl Studio<'_> {
     }
 }
 
-/// The models one connection listed for one role, with the effort levels each
-/// one offers.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ListedModels {
-    pub(crate) ids: Vec<String>,
-    reasoning: BTreeMap<String, Vec<w::ReasoningEffort>>,
-}
-
-impl ListedModels {
-    /// The list the host answered.
-    fn host(list: w::ModelList) -> Self {
-        let w::ModelList { ids, reasoning, .. } = list;
-        Self {
-            ids,
-            reasoning: reasoning
-                .into_iter()
-                .filter(|entry| !entry.id.is_empty())
-                .map(|entry| {
-                    let levels = entry
-                        .levels
-                        .into_iter()
-                        .filter_map(|level| level.as_known())
-                        .collect();
-                    (entry.id, levels)
-                })
-                .collect(),
-        }
-    }
-
-    /// The effort levels `model` offers; empty when the host named none.
-    pub(crate) fn levels(&self, model: &str) -> &[w::ReasoningEffort] {
-        self.reasoning.get(model).map_or(&[], Vec::as_slice)
-    }
-}
+/// The models one connection listed for one role.
+pub(crate) type ListedModels = Vec<w::ModelInfo>;
 
 pub(crate) struct Settings {
     pub(crate) data: w::Settings,
     pub(crate) presets: Vec<w::ProviderPreset>,
     pub(crate) models: BTreeMap<(String, i32), ListedModels>,
+    /// The voices the companion's speech model speaks in.
+    pub(crate) voices: w::VoiceCatalog,
     pub(crate) mcp_tools: Vec<String>,
     /// The saved remote HTTPS endpoint, when one is configured.
     pub(crate) remote_current: Option<String>,
@@ -168,8 +141,6 @@ pub(crate) struct Settings {
     pub(super) connection: w::Connection,
     pub(super) companion: w::Companion,
     pub(super) role: Role,
-    /// The reasoning effort the open role editor saves with the assignment.
-    pub(super) reasoning_effort: w::ReasoningEffort,
     pub(super) rule_effect: w::RuleEffect,
     pub(super) export_profile: bool,
     pub(super) export_avatar: bool,
@@ -177,14 +148,6 @@ pub(crate) struct Settings {
     pub(super) remote_endpoint: Entity<InputState>,
     pub(super) remote_token: Entity<InputState>,
     pub(in crate::settings) search: web_search_card::SearchCard,
-    /// The host's local runtime as last read; `None` until the page asks.
-    pub(crate) local_runtime: Option<w::LocalRuntime>,
-    /// The roles the local setup will run.
-    pub(in crate::settings) local_roles: Vec<Role>,
-    /// Models the user picked instead of the recommendation, by role.
-    pub(in crate::settings) local_choices: BTreeMap<i32, String>,
-    /// The llama.cpp build the user picked instead of the recommendation.
-    pub(in crate::settings) local_backend: Option<String>,
 }
 
 impl Settings {
@@ -210,8 +173,7 @@ impl Settings {
                 .iter()
                 .any(|c| c.id == id && c.revision == list.connection_revision)
         {
-            self.models
-                .insert((id, role as i32), ListedModels::host(list));
+            self.models.insert((id, role as i32), list.models);
         }
     }
 
@@ -220,6 +182,7 @@ impl Settings {
             data: w::Settings::default(),
             presets: Vec::new(),
             models: BTreeMap::new(),
+            voices: w::VoiceCatalog::default(),
             mcp_tools: Vec::new(),
             remote_current: None,
             voice: voice::VoiceTest::new(window, cx),
@@ -236,7 +199,6 @@ impl Settings {
             connection: w::Connection::default(),
             companion: w::Companion::default(),
             role: Role::Dialogue,
-            reasoning_effort: w::ReasoningEffort::Unspecified,
             rule_effect: w::RuleEffect::Allow,
             export_profile: true,
             export_avatar: true,
@@ -244,10 +206,6 @@ impl Settings {
             remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
             remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
             search: web_search_card::SearchCard::new(window, cx),
-            local_runtime: None,
-            local_roles: local_models::default_roles(),
-            local_choices: BTreeMap::new(),
-            local_backend: None,
         }
     }
 
@@ -356,6 +314,12 @@ impl Settings {
         self._field_watchers = fields::watch(&self.fields, cx);
     }
 
+    /// The watchers that redraw the studio when an input of the open form
+    /// changes, so a body can watch a control of its own too.
+    pub(in crate::settings) fn field_watchers(&mut self) -> &mut Vec<Subscription> {
+        &mut self._field_watchers
+    }
+
     pub(crate) fn finish_connection_write(&mut self, key: &str, saved_id: Option<String>) {
         if self.pending_connection_write.as_deref() != Some(key) {
             return;
@@ -379,7 +343,6 @@ impl Settings {
     pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         self.data = w::Settings::default();
         self.presets.clear();
-        self.local_runtime = None;
         self.search.disconnected(window, cx);
         self.close_form();
         self.expanded_connection = None;
@@ -415,47 +378,22 @@ impl Settings {
 
     /// Speaker identifiers offered by the voice picker.
     pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
-        self.models
+        self.voices
+            .voices
             .iter()
-            .filter(|((_, role), _)| *role == Role::Synthesis as i32)
-            .flat_map(|(_, listed)| &listed.ids)
-            .cloned()
-            .map(Choice::speaker)
+            .map(|voice| Choice {
+                value: voice.id.clone(),
+                label: format!("{}（{}）", voice.group, voice.label),
+                detail: Some(format!("ID: {}", voice.id)),
+            })
             .collect()
     }
 
-    /// The ids a connection listed for the role being edited.
-    pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
+    /// The models a connection listed for the role being edited.
+    pub(in crate::settings) fn listed(&self, connection: &str) -> &[w::ModelInfo] {
         self.models
             .get(&(connection.to_owned(), self.role as i32))
-            .map(|listed| &listed.ids)
-            .into_iter()
-            .flatten()
-            .cloned()
-            .map(Choice::plain)
-            .collect()
-    }
-
-    /// The effort levels the model named in the open form offers, empty when
-    /// the role's calls carry no effort or the model offers none.
-    pub(in crate::settings) fn effort_levels(&self, cx: &App) -> &[w::ReasoningEffort] {
-        if !self.role.reasons() {
-            return &[];
-        }
-        let model = self
-            .fields
-            .first()
-            .map_or_else(String::new, |(_, field)| field.text(cx));
-        self.models
-            .get(&(self.connection.id.clone(), self.role as i32))
-            .map_or(&[], |listed| listed.levels(&model))
-    }
-
-    /// Keeps the open form's effort only while the chosen model offers it.
-    pub(in crate::settings) fn sync_effort(&mut self, cx: &App) {
-        let levels = self.effort_levels(cx).to_vec();
-        self.reasoning_effort =
-            role_editor::effort_after_model_change(self.role, self.reasoning_effort, &levels);
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn render(

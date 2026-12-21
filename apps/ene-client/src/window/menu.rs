@@ -135,6 +135,8 @@ fn render_menu(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
         .shadow(theme.float_shadow())
         .p(px(8.))
         .child(menu)
+        // The popover floats above the dock, so its own box is recorded here.
+        .child(window.painted.cover())
         .into_any_element()
 }
 
@@ -258,7 +260,7 @@ fn avatar_controls(window: &Window, theme: &Theme, cx: &Context<Window>) -> Opti
         .companions
         .iter()
         .find(|c| c.id == window.companion)?;
-    let scale = companion.size_percent.unwrap_or(window.local.avatar_scale);
+    let scale = window.local.avatar.of(&companion.id);
     let step_button = |button_id, label, kind, step| {
         let id = companion.id.clone();
         circle_icon_button(
@@ -320,19 +322,9 @@ fn avatar_controls(window: &Window, theme: &Theme, cx: &Context<Window>) -> Opti
 }
 
 fn resize_companion(window: &mut Window, id: &str, step: f32) {
-    let Some(mut companion) = window
-        .snapshot
-        .companions
-        .iter()
-        .find(|row| row.id == id)
-        .cloned()
-    else {
-        return;
-    };
-    let current = companion.size_percent.unwrap_or(window.local.avatar_scale);
+    let current = window.local.avatar.of(id);
     let next = (current + step).clamp(50.0, 200.0);
     if next != current {
-        companion.size_percent = Some(next);
-        window.submit(Action::PutCompanion(companion));
+        window.submit(Action::AvatarScale(Some(id.to_owned()), next));
     }
 }

@@ -31,7 +31,7 @@ fn voice_fixture_router() -> axum::Router {
 async fn seed_voice_roles(actor: &mut Actor, endpoint: String, roles: &[Role]) -> Result<()> {
     seed_models(actor, endpoint, roles, None).await?;
     let mut companion = actor.companion("ene").await?;
-    companion.voice = "fixture-voice".into();
+    speak_as(&mut companion, "fixture-voice");
     actor.put_companion(companion).await?;
     Ok(())
 }
@@ -45,14 +45,7 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
 /// Registers the audio fixture device and activates each companion on it. Returns
 /// the generation of the last activation.
 async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
-    crate::device::register_device(
-        actor,
-        w::Device {
-            id: "test-audio".into(),
-            ..Default::default()
-        },
-    )
-    .await?;
+    crate::device::connect(actor, "test-audio", vec![]).await?;
     let mut generation = 0;
     for companion in companions {
         generation = crate::device::activate(
@@ -69,15 +62,8 @@ async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result
     Ok(generation)
 }
 
-fn mic_capture(generation: u64) -> crate::voice::AudioCapture {
-    crate::voice::AudioCapture {
-        device: "test-audio".into(),
-        generation,
-        rate: 16_000,
-        pcm: vec![1, 0, 2, 0],
-        diagnostic: false,
-        finalize: true,
-    }
+async fn mic_capture(host: &Host, generation: u64) -> Result<w::Transcription> {
+    crate::voice::transcribe_capture(host, "test-audio", generation, vec![1, 0, 2, 0]).await
 }
 
 #[tokio::test]
@@ -99,14 +85,10 @@ async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device()
             })
         })
         .await?;
-    let input = crate::voice::transcribe_capture(&host, mic_capture(generation)).await?;
+    let input = mic_capture(&host, generation).await?;
     assert_eq!(input.text, "The microphone fixture");
     assert_ne!(input.id, "");
-    assert!(
-        crate::voice::transcribe_capture(&host, mic_capture(generation + 1))
-            .await
-            .is_err()
-    );
+    assert!(mic_capture(&host, generation + 1).await.is_err());
     host.call(|actor| {
         Box::pin(crate::voice::speak(
             actor,
@@ -263,7 +245,7 @@ async fn voicevox_device(
                     connection_id: connection.id.clone(),
                     ..Default::default()
                 });
-                companion.voice = "3".into();
+                speak_as(&mut companion, "3");
                 actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, connection.id))
@@ -272,16 +254,17 @@ async fn voicevox_device(
         .await?;
     let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
-    let voices = w::SettingsServiceClient::new(http.clone(), config.clone())
-        .models(w::ModelListRequest {
+    let voices = w::ProviderServiceClient::new(http.clone(), config.clone())
+        .get_model(w::ModelListRequest {
             id,
             role: Role::Synthesis.into(),
+            model: "voicevox".into(),
             ..Default::default()
         })
         .await?
         .into_owned();
     anyhow::ensure!(
-        voices.ids.iter().any(|id| id.starts_with("3:")),
+        voices.voices.voices.iter().any(|voice| voice.id == "3"),
         "missing advertised voice"
     );
     let voice = w::VoiceServiceClient::new(http, config);
@@ -390,7 +373,7 @@ async fn installed_voicevox_engine_speaks() -> Result<()> {
     Ok(())
 }
 
-// ---- Latency fixtures: interim passes, speculative reuse, lookahead, e2e. ----
+// ---- Latency fixtures: pauses, reuse, lookahead, e2e. ----
 
 use std::{
     sync::{
@@ -406,13 +389,40 @@ type VoiceClient = w::VoiceServiceClient<connectrpc::client::HttpClient>;
 /// How long a latency test waits for an answer before it calls it a failure.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// One PCM chunk the fixture microphone captured.
-fn mic(generation: u64, pcm: Vec<u8>) -> w::AudioInput {
-    w::AudioInput {
+/// The start of an utterance on the fixture microphone.
+fn opened(generation: u64) -> w::AudioInput {
+    let start = w::AudioStart {
         device_id: "test-audio".into(),
         generation,
         sample_rate: 16_000,
-        pcm,
+        ..Default::default()
+    };
+    w::AudioInput {
+        event: Some(start.into()),
+        ..Default::default()
+    }
+}
+
+/// One PCM chunk the fixture microphone captured.
+fn mic(pcm: Vec<u8>) -> w::AudioInput {
+    w::AudioInput {
+        event: Some(w::audio_input::Event::Pcm(pcm)),
+        ..Default::default()
+    }
+}
+
+/// The speaker paused.
+fn paused() -> w::AudioInput {
+    w::AudioInput {
+        event: Some(w::audio_input::Event::Pause(Box::default())),
+        ..Default::default()
+    }
+}
+
+/// The speaker finished.
+fn ended() -> w::AudioInput {
+    w::AudioInput {
+        event: Some(w::audio_input::Event::End(Box::default())),
         ..Default::default()
     }
 }
@@ -739,22 +749,22 @@ macro_rules! transcribed {
 }
 
 #[tokio::test]
-async fn commit_cancels_a_slow_interim_without_waiting_for_it() -> Result<()> {
+async fn new_audio_cancels_a_slow_pass_so_the_end_never_waits_for_it() -> Result<()> {
     let requests = Arc::new(AtomicUsize::new(0));
-    let interim_started = Arc::new(tokio::sync::Notify::new());
+    let pass_started = Arc::new(tokio::sync::Notify::new());
     let router = {
         let requests = Arc::clone(&requests);
-        let interim_started = Arc::clone(&interim_started);
+        let pass_started = Arc::clone(&pass_started);
         axum::Router::new().route(
             "/v1/audio/transcriptions",
             axum::routing::post(move || {
                 let requests = Arc::clone(&requests);
-                let interim_started = Arc::clone(&interim_started);
+                let pass_started = Arc::clone(&pass_started);
                 async move {
-                    // The interim pass hangs for three seconds; every request
-                    // after it answers at once.
+                    // The pass at the pause hangs for three seconds; every
+                    // request after it answers at once.
                     if requests.fetch_add(1, Counting::Relaxed) == 0 {
-                        interim_started.notify_one();
+                        pass_started.notify_one();
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                     axum::Json(serde_json::json!({"text": "確定"}))
@@ -766,25 +776,23 @@ async fn commit_cancels_a_slow_interim_without_waiting_for_it() -> Result<()> {
     let floor = latency(base, &[Role::Transcription]).await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
-    // Enough audio for an interim pass; wait until it is in flight, then commit.
-    send.send(mic(floor.generation, vec![0; 30_000])).await?;
-    tokio::time::timeout(ANSWER_TIMEOUT, interim_started.notified()).await?;
-    send.send(w::AudioInput {
-        commit: true,
-        ..mic(floor.generation, Vec::new())
-    })
-    .await?;
+    send.send(opened(floor.generation)).await?;
+    send.send(mic(vec![0; 30_000])).await?;
+    send.send(paused()).await?;
+    tokio::time::timeout(ANSWER_TIMEOUT, pass_started.notified()).await?;
+    // The speaker went on, so the pass covers too little and the end starts
+    // afresh instead of waiting for it.
+    send.send(mic(vec![0; 2_000])).await?;
+    send.send(ended()).await?;
     send.close_send();
-    let committed = Instant::now();
+    let ended_at = Instant::now();
     let final_transcript = transcribed!(&mut receive, true);
-    let answered = committed.elapsed();
+    let answered = ended_at.elapsed();
     assert_eq!(final_transcript.text, "確定");
-    assert!(final_transcript.is_final);
     assert!(
         answered < Duration::from_millis(800),
-        "the commit waited {answered:?} behind the slow interim pass"
+        "the end waited {answered:?} behind the slow pass"
     );
-    eprintln!("commit answered in {answered:?} while the interim still slept");
     assert_eq!(requests.load(Counting::Relaxed), 2);
     floor.host.shutdown.cancel();
     floor.running.await?;
@@ -792,113 +800,96 @@ async fn commit_cancels_a_slow_interim_without_waiting_for_it() -> Result<()> {
     Ok(())
 }
 
-/// A speculative transcript that covers all the buffered audio is reused by a
-/// commit that adds none: the recognizer answers a single request.
-async fn speculation_is_reused(
+/// A pass at a pause that covers all the audio is reused by an end that adds
+/// none: the recognizer answers a single request.
+async fn a_pause_is_reused(
     voice: &VoiceClient,
     generation: u64,
     requests: &AtomicUsize,
 ) -> Result<()> {
     let stream = voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
-    send.send(w::AudioInput {
-        speculative: true,
-        ..mic(generation, vec![0; 30_000])
-    })
-    .await?;
-    let hint = transcribed!(&mut receive, false);
-    assert_eq!(hint.text, "明日の天気を教えて");
-    assert!(
-        hint.turn_complete_hint,
-        "a complete request hints at the turn's end"
-    );
-    let after_speculation = requests.load(Counting::Relaxed);
-    assert_eq!(after_speculation, 1);
-    // The commit adds no audio, so the speculation already covers it all.
-    send.send(w::AudioInput {
-        commit: true,
-        ..mic(generation, Vec::new())
-    })
-    .await?;
+    send.send(opened(generation)).await?;
+    send.send(mic(vec![0; 30_000])).await?;
+    send.send(paused()).await?;
+    let heard = transcribed!(&mut receive, false);
+    assert_eq!(heard.text, "明日の天気を教えて");
+    let after_pause = requests.load(Counting::Relaxed);
+    assert_eq!(after_pause, 1);
+    send.send(ended()).await?;
     send.close_send();
     let final_transcript = transcribed!(&mut receive, true);
     assert_eq!(final_transcript.text, "明日の天気を教えて");
     assert_eq!(
         requests.load(Counting::Relaxed),
-        after_speculation,
-        "the commit reused the speculative transcript without another STT call"
+        after_pause,
+        "the end reused the transcript made at the pause"
     );
     Ok(())
 }
 
-/// A mid-clause transcript leaves the turn open: no early-commit hint.
-async fn incomplete_speculation_does_not_hint(voice: &VoiceClient, generation: u64) -> Result<()> {
-    let stream = voice.input().await?;
-    let (mut send, mut receive) = stream.into_split();
-    send.send(w::AudioInput {
-        speculative: true,
-        ..mic(generation, vec![0; 4_000])
-    })
-    .await?;
-    let hint = transcribed!(&mut receive, false);
-    assert_eq!(hint.text, "えーと、明日の");
-    assert!(
-        !hint.turn_complete_hint,
-        "a mid-clause transcript must leave the turn open"
-    );
-    drop(send);
-    Ok(())
-}
-
-/// Audio the speaker added after the speculation forces the commit to
-/// transcribe afresh: the stale speculation is worth nothing.
-async fn audio_after_the_speculation_forces_a_fresh_transcript(
+/// Audio the speaker added after the pause forces the end to transcribe
+/// afresh.
+async fn audio_after_the_pause_forces_a_fresh_transcript(
     voice: &VoiceClient,
     generation: u64,
     requests: &AtomicUsize,
 ) -> Result<()> {
     let stream = voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
-    send.send(w::AudioInput {
-        speculative: true,
-        ..mic(generation, vec![0; 4_000])
-    })
-    .await?;
-    let hint = transcribed!(&mut receive, false);
-    assert_eq!(hint.text, "センテンス三");
-    let before_commit = requests.load(Counting::Relaxed);
-    send.send(mic(generation, vec![0; 2_000])).await?;
-    send.send(w::AudioInput {
-        commit: true,
-        ..mic(generation, Vec::new())
-    })
-    .await?;
+    send.send(opened(generation)).await?;
+    send.send(mic(vec![0; 4_000])).await?;
+    send.send(paused()).await?;
+    let heard = transcribed!(&mut receive, false);
+    assert_eq!(heard.text, "センテンス二");
+    let before_end = requests.load(Counting::Relaxed);
+    send.send(mic(vec![0; 2_000])).await?;
+    send.send(ended()).await?;
     send.close_send();
     let final_transcript = transcribed!(&mut receive, true);
     assert_eq!(final_transcript.text, "フィクスチャ");
     assert_eq!(
         requests.load(Counting::Relaxed),
-        before_commit + 1,
-        "a stale speculation is transcribed afresh"
+        before_end + 1,
+        "a stale pass is transcribed afresh"
     );
     Ok(())
 }
 
+/// A stream that closes without its end is dropped unheard.
+async fn a_stream_closed_without_its_end_is_dropped(
+    voice: &VoiceClient,
+    generation: u64,
+    requests: &AtomicUsize,
+) -> Result<()> {
+    let stream = voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    let before = requests.load(Counting::Relaxed);
+    send.send(opened(generation)).await?;
+    send.send(mic(vec![0; 4_000])).await?;
+    send.close_send();
+    let answer =
+        tokio::time::timeout(ANSWER_TIMEOUT, receive.message::<w::Transcription>()).await??;
+    assert!(answer.is_none(), "a dropped utterance answers nothing");
+    assert_eq!(requests.load(Counting::Relaxed), before);
+    Ok(())
+}
+
 #[tokio::test]
-async fn speculative_stt_is_reused_on_commit_and_emits_turn_complete_hint() -> Result<()> {
-    let (router, script) =
-        scripted_transcriptions(&["明日の天気を教えて", "えーと、明日の", "センテンス三"]);
+async fn a_transcript_made_at_a_pause_is_reused_at_the_end() -> Result<()> {
+    let (router, script) = scripted_transcriptions(&["明日の天気を教えて", "センテンス二"]);
     let (fixture, base) = serve(router).await?;
     let floor = latency(base, &[Role::Transcription]).await?;
-    speculation_is_reused(&floor.voice, floor.generation, &script.requests).await?;
-    incomplete_speculation_does_not_hint(&floor.voice, floor.generation).await?;
-    audio_after_the_speculation_forces_a_fresh_transcript(
+    a_pause_is_reused(&floor.voice, floor.generation, &script.requests).await?;
+    audio_after_the_pause_forces_a_fresh_transcript(
         &floor.voice,
         floor.generation,
         &script.requests,
     )
     .await?;
-    assert_eq!(script.requests.load(Counting::Relaxed), 4);
+    a_stream_closed_without_its_end_is_dropped(&floor.voice, floor.generation, &script.requests)
+        .await?;
+    assert_eq!(script.requests.load(Counting::Relaxed), 3);
     floor.host.shutdown.cancel();
     floor.running.await?;
     fixture.abort();
@@ -1143,22 +1134,15 @@ async fn voice_turn_end_to_end_latency_benchmark() -> Result<()> {
         .await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
-    send.send(w::AudioInput {
-        speculative: true,
-        ..mic(floor.generation, vec![0; 8_000])
-    })
-    .await?;
-    let hint = transcribed!(&mut receive, false);
-    assert_eq!(hint.text, "明日の天気はどうかな？");
-    assert!(hint.turn_complete_hint, "the benchmark request is complete");
-    // The VAD hangover the client would spend before committing, while the
-    // speculative STT, recall and draft overlap underneath it.
+    send.send(opened(floor.generation)).await?;
+    send.send(mic(vec![0; 8_000])).await?;
+    send.send(paused()).await?;
+    let heard = transcribed!(&mut receive, false);
+    assert_eq!(heard.text, "明日の天気はどうかな？");
+    // The wait the client spends deciding the speaker is done, while the
+    // transcript, recall and draft overlap underneath it.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    send.send(w::AudioInput {
-        commit: true,
-        ..mic(floor.generation, Vec::new())
-    })
-    .await?;
+    send.send(ended()).await?;
     send.close_send();
     let committed = Instant::now();
     let final_transcript = transcribed!(&mut receive, true);
@@ -1233,43 +1217,26 @@ async fn journal_rows(host: &Host) -> Result<Vec<(String, String)>> {
 }
 
 #[tokio::test]
-async fn batch_only_voice_transcribes_once_at_commit() -> Result<()> {
+async fn an_utterance_without_a_pause_is_transcribed_once_at_its_end() -> Result<()> {
     let (router, script) = scripted_transcriptions(&["明日の夕飯、何が食べたいかある？"]);
     let (fixture, base) = serve(router).await?;
     let floor = latency(base, &[Role::Transcription]).await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
-    // Six seconds of speech in chunks an interim pass would transcribe at
-    // once, each telling the host to save the recognizer for the commit.
+    send.send(opened(floor.generation)).await?;
     for _ in 0..3 {
-        send.send(w::AudioInput {
-            batch_only: true,
-            turn_detect_ms: 14,
-            ..mic(floor.generation, vec![0; 64_000])
-        })
-        .await?;
+        send.send(mic(vec![0; 64_000])).await?;
     }
     assert_eq!(
         script.requests.load(Counting::Relaxed),
         0,
-        "a batch-only stream transcribes nothing while the speaker talks"
+        "nothing is transcribed while the speaker talks"
     );
-    send.send(w::AudioInput {
-        commit: true,
-        batch_only: true,
-        turn_detect_ms: 14,
-        ..mic(floor.generation, Vec::new())
-    })
-    .await?;
+    send.send(ended()).await?;
     send.close_send();
     let final_transcript = transcribed!(&mut receive, true);
     assert_eq!(final_transcript.text, "明日の夕飯、何が食べたいかある？");
-    assert!(final_transcript.is_final);
-    assert_eq!(
-        script.requests.load(Counting::Relaxed),
-        1,
-        "the commit is the batch-only stream's one and only transcription"
-    );
+    assert_eq!(script.requests.load(Counting::Relaxed), 1);
     floor.host.shutdown.cancel();
     floor.running.await?;
     fixture.abort();
@@ -1301,12 +1268,9 @@ async fn a_non_actionable_transcript_never_starts_a_dialogue_turn() -> Result<()
     for noise in ["[雑音]", "…"] {
         let stream = floor.voice.input().await?;
         let (mut send, mut receive) = stream.into_split();
-        send.send(mic(floor.generation, vec![0; 8_000])).await?;
-        send.send(w::AudioInput {
-            commit: true,
-            ..mic(floor.generation, Vec::new())
-        })
-        .await?;
+        send.send(opened(floor.generation)).await?;
+        send.send(mic(vec![0; 8_000])).await?;
+        send.send(ended()).await?;
         send.close_send();
         let final_transcript = transcribed!(&mut receive, true);
         assert_eq!(final_transcript.text, noise);
@@ -1402,12 +1366,9 @@ async fn a_single_companion_silent_backchannel_streams_no_text_and_speaks_nothin
         .await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
-    send.send(mic(floor.generation, vec![0; 8_000])).await?;
-    send.send(w::AudioInput {
-        commit: true,
-        ..mic(floor.generation, Vec::new())
-    })
-    .await?;
+    send.send(opened(floor.generation)).await?;
+    send.send(mic(vec![0; 8_000])).await?;
+    send.send(ended()).await?;
     send.close_send();
     let final_transcript = transcribed!(&mut receive, true);
     assert_eq!(final_transcript.text, "うん");
@@ -1752,7 +1713,7 @@ async fn voicevox_speech_queue(
                 connection_id: connection.id.clone(),
                 ..Default::default()
             });
-            companion.voice = "3".into();
+            speak_as(&mut companion, "3");
             actor.put_companion(companion).await?;
             activate_audio_device(actor, &["ene"]).await?;
             crate::voice::speech_queue(actor, "ene").await
@@ -1982,15 +1943,7 @@ async fn spoken_until(
 /// Enables the plugin, points the companion's synthesis role at it, and gives
 /// the character the fixture voice.
 async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
-    crate::plugins::put_plugin(
-        actor,
-        w::Plugin {
-            id: plugin.into(),
-            enabled: true,
-            ..Default::default()
-        },
-    )
-    .await?;
+    crate::plugins::switch(actor, plugin.into(), true).await?;
     let connection = actor
         .put_connection(w::Connection {
             name: "fixture".into(),
@@ -2003,13 +1956,13 @@ async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
         })
         .await?;
     let mut companion = actor.companion("ene").await?;
-    companion.voice = "fixture-voice".into();
     companion.models.push(w::ModelSelection {
         role: Role::Synthesis.into(),
         connection_id: connection.id,
         model: "fixture".into(),
         ..Default::default()
     });
+    speak_as(&mut companion, "fixture-voice");
     actor.put_companion(companion).await?;
     Ok(())
 }
@@ -2183,5 +2136,193 @@ async fn a_stopped_streaming_session_cancels_its_open_request() -> Result<()> {
     drop(queue);
     host.shutdown.cancel();
     actor.await?;
+    Ok(())
+}
+
+/// A fixture that hears `answers` in order and counts the dialogue requests a
+/// turn makes.
+async fn judged(
+    answers: &[&str],
+) -> Result<(
+    Latency,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+)> {
+    let (router, _script) = scripted_transcriptions(answers);
+    let chat = Arc::new(AtomicUsize::new(0));
+    let router = router.route(
+        "/v1/chat/completions",
+        axum::routing::post({
+            let chat = Arc::clone(&chat);
+            move || {
+                let chat = Arc::clone(&chat);
+                async move {
+                    chat.fetch_add(1, Counting::Relaxed);
+                    (
+                        [("content-type", "text/event-stream")],
+                        chat_sse("フィクスチャ", Duration::ZERO),
+                    )
+                }
+            }
+        }),
+    );
+    let (fixture, base) = serve(router).await?;
+    let floor = latency(base, &[Role::Dialogue, Role::Transcription]).await?;
+    Ok((floor, chat, fixture))
+}
+
+/// One short utterance on the test device, answered with its final transcript.
+async fn said(voice: &VoiceClient, generation: u64) -> Result<w::Transcription> {
+    let stream = voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    send.send(opened(generation)).await?;
+    send.send(mic(vec![0; 8_000])).await?;
+    send.send(ended()).await?;
+    send.close_send();
+    Ok(transcribed!(&mut receive, true))
+}
+
+/// The companion and utterance holding the floor.
+async fn speaking(host: &Host) -> Result<Option<(String, String)>> {
+    host.call(|actor| Box::pin(async move { Ok(actor.speech.floor.clone()) }))
+        .await
+}
+
+#[tokio::test]
+async fn a_backchannel_lets_the_companion_go_on_and_a_remark_stops_it() -> Result<()> {
+    let (floor, chat, fixture) = judged(&["うん", "ちょっと待って"]).await?;
+    floor
+        .host
+        .call(|actor| {
+            Box::pin(async move {
+                actor.speech.floor = Some(("ene".into(), "playing".into()));
+                actor.sync_audio_route();
+                Ok(())
+            })
+        })
+        .await?;
+    let backchannel = said(&floor.voice, floor.generation).await?;
+    assert_eq!(backchannel.text, "うん");
+    assert_eq!(backchannel.id, "", "a backchannel starts no turn");
+    assert_eq!(
+        speaking(&floor.host).await?,
+        Some(("ene".into(), "playing".into())),
+        "a backchannel leaves the companion speaking"
+    );
+    let remark = said(&floor.voice, floor.generation).await?;
+    assert_eq!(remark.text, "ちょっと待って");
+    assert_ne!(remark.id, "", "a remark is answered");
+    assert_eq!(
+        speaking(&floor.host).await?,
+        None,
+        "a remark stops the voice"
+    );
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        while chat.load(Counting::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backchannel_lets_a_reply_in_preparation_go_on_and_a_remark_replaces_it() -> Result<()> {
+    let (floor, _chat, fixture) = judged(&["うん", "ちょっと待って"]).await?;
+    let preparing = floor
+        .host
+        .call(|actor| {
+            Box::pin(async move {
+                let cancel = actor.host.shutdown.child_token();
+                actor.conversations.turns.insert(
+                    "ene".into(),
+                    crate::actor::Turn {
+                        id: "preparing".into(),
+                        cancel: cancel.clone(),
+                        partial_text: String::new(),
+                    },
+                );
+                Ok(cancel)
+            })
+        })
+        .await?;
+    let backchannel = said(&floor.voice, floor.generation).await?;
+    assert_eq!(backchannel.id, "", "a backchannel starts no turn");
+    assert!(
+        !preparing.is_cancelled(),
+        "a backchannel lets the reply go on"
+    );
+    let remark = said(&floor.voice, floor.generation).await?;
+    assert_ne!(remark.id, "", "a remark is answered");
+    assert!(preparing.is_cancelled(), "a remark replaces the reply");
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_utterance_from_a_stale_connection_is_refused() -> Result<()> {
+    let (floor, chat, fixture) = judged(&["ちょっと待って"]).await?;
+    let stream = floor.voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    send.send(opened(floor.generation + 1)).await?;
+    send.send(mic(vec![0; 8_000])).await?;
+    send.send(ended()).await?;
+    send.close_send();
+    let answer =
+        tokio::time::timeout(ANSWER_TIMEOUT, receive.message::<w::Transcription>()).await?;
+    assert!(
+        answer.is_err(),
+        "a stale generation is refused: {:?}",
+        answer.map(|m| m.map(|m| m.to_owned_message()))
+    );
+    assert_eq!(chat.load(Counting::Relaxed), 0);
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_voice_that_has_not_started_waits_while_the_speaker_talks() -> Result<()> {
+    let sentence = "お待たせしました。";
+    let log = Arc::new(SpeechLog::default());
+    let router = logged_speech(
+        Arc::clone(&log),
+        &[sentence],
+        Duration::ZERO,
+        4_800,
+        Duration::ZERO,
+    );
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let listening = crate::voice::Listening::start(&floor.host, "test-audio".into()).await?;
+    let queue = floor
+        .host
+        .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
+        .await?
+        .context("no speech queue")?;
+    queue.send(sentence.into()).await?;
+    drop(queue);
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        while log.requests.load(Counting::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let early = tokio::time::timeout(Duration::from_millis(400), audible(&mut floor.audio)).await;
+    assert!(
+        early.is_err(),
+        "the voice is synthesized but holds its first audio while the speaker talks"
+    );
+    drop(listening);
+    audible(&mut floor.audio).await?;
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
     Ok(())
 }

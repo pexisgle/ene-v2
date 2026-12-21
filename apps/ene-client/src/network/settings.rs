@@ -23,7 +23,7 @@ pub(super) async fn reload_providers(
     clients: &Clients,
     updates: &mpsc::Sender<Update>,
 ) -> Result<()> {
-    let providers = clients.settings.list_providers(w::Empty::default()).await?;
+    let providers = clients.providers.list(w::Empty::default()).await?;
     updates
         .send(Update::Providers(providers.into_owned()))
         .await?;
@@ -35,27 +35,9 @@ pub(super) async fn setup_search(
     connection: w::Connection,
     secret: Option<String>,
 ) -> Result<()> {
-    let saved = save_connection(clients, connection).await?;
-    if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
-        save_credential(clients, &saved, secret).await?;
-    }
+    let secret = secret.filter(|value| !value.trim().is_empty());
+    save(clients, connection, secret).await?;
     Ok(())
-}
-
-async fn save_credential(
-    clients: &Clients,
-    connection: &w::Connection,
-    secret: String,
-) -> Result<(), connectrpc::ConnectError> {
-    clients
-        .settings
-        .set_credential(w::CredentialChange {
-            connection_id: connection.id.clone(),
-            secret: Some(secret),
-            ..Default::default()
-        })
-        .await
-        .map(drop)
 }
 
 /// Reports whether the host can reach the connection behind a model.
@@ -73,125 +55,43 @@ pub(super) async fn probe(
     Ok(())
 }
 
-/// Writes a connection, creating it when it still has no revision.
-pub(super) async fn save_connection(
+/// Writes a connection together with its new key, when there is one; an
+/// empty key removes the stored one.
+pub(super) async fn save(
     clients: &Clients,
     connection: w::Connection,
+    secret: Option<String>,
 ) -> Result<w::Connection> {
-    Ok(clients
-        .settings
-        .put_connection(connection)
-        .await?
-        .into_owned())
+    let change = w::ConnectionChange {
+        connection: connection.into(),
+        secret,
+        ..Default::default()
+    };
+    Ok(clients.settings.put_connection(change).await?.into_owned())
 }
 
+/// Turns a failed probe into the refusal the toast explains, with the same
+/// reasons a provider call that fails elsewhere carries.
 pub(super) fn require_probe(
     reply: &w::ProbeResult,
 ) -> std::result::Result<(), connectrpc::ConnectError> {
-    use connectrpc::ErrorCode;
+    use w::ErrorReason as Reason;
     use w::probe_result::Status;
-    let (code, message) = match reply.status.as_known() {
+    let reason = match reply.status.as_known() {
         Some(Status::Ok) => return Ok(()),
-        Some(Status::Authentication) => (
-            ErrorCode::Unauthenticated,
-            "認証できませんでした。接続先の API キーを確認してください。",
-        ),
-        Some(Status::Access) => (
-            ErrorCode::PermissionDenied,
-            "アクセスを拒否されました。接続先で利用権限を確認してください。",
-        ),
-        Some(Status::Limit) => (
-            ErrorCode::ResourceExhausted,
-            "サービスの利用制限に達しました。利用枠や残高を確認してください。",
-        ),
-        Some(Status::Configuration) => (
-            ErrorCode::FailedPrecondition,
-            "設定を確認できませんでした。接続方式と、指定したモデルや話者を確認してください。",
-        ),
-        _ => (
-            ErrorCode::Unavailable,
-            "接続先が応答しません。URL とサービスの起動状態を確認してください。",
-        ),
+        Some(Status::Authentication) => Reason::ProviderRejectedCredentials,
+        Some(Status::Access) => Reason::ProviderDenied,
+        Some(Status::Limit) => Reason::ProviderRateLimited,
+        Some(Status::Configuration) => Reason::ProviderRejectedRequest,
+        _ => Reason::ProviderUnavailable,
     };
-    Err(connectrpc::ConnectError::new(code, message))
-}
-
-pub(super) async fn setup_voice(
-    clients: &Clients,
-    mut companion: w::Companion,
-    style: String,
-    preset: w::ProviderPreset,
-) -> Result<()> {
-    let settings = clients
-        .settings
-        .get(w::Empty::default())
-        .await?
-        .into_owned();
-    let mut saved = settings
-        .connections
-        .into_iter()
-        .find(|entry| {
-            entry.kind == preset.kind
-                && entry.adapter == preset.adapter
-                && entry.plugin_id == preset.plugin_id
-                && entry.provider == preset.provider
-                && entry.endpoint.trim_end_matches('/') == preset.endpoint.trim_end_matches('/')
-        })
-        .unwrap_or_else(|| w::Connection {
-            plugin_id: preset.plugin_id,
-            provider: preset.provider,
-            name: preset.label,
-            kind: preset.kind,
-            endpoint: preset.endpoint,
-            adapter: preset.adapter,
-            options_json: preset.options_json,
-            ..Default::default()
-        });
-    if !saved.enabled {
-        saved.enabled = true;
-        saved = save_connection(clients, saved).await?;
-    }
-    let style = if style.is_empty() {
-        clients
-            .settings
-            .models(w::ModelListRequest {
-                id: saved.id.clone(),
-                role: w::model_selection::Role::Synthesis.into(),
-                ..Default::default()
-            })
-            .await?
-            .into_owned()
-            .ids
-            .into_iter()
-            .next()
-            .context("no voices available")?
-    } else {
-        style
-    };
-    let selection = w::ModelSelection {
-        role: w::model_selection::Role::Synthesis.into(),
-        connection_id: saved.id.clone(),
-        model: "voicevox".into(),
+    let detail = w::ErrorDetail {
+        reason: reason.into(),
         ..Default::default()
     };
-    let checked = clients
-        .settings
-        .probe(w::ProbeRequest {
-            connection_id: saved.id,
-            voice: style.clone(),
-            model: Some(selection.clone()).into(),
-            ..Default::default()
-        })
-        .await?
-        .into_owned();
-    require_probe(&checked)?;
-    if companion.voice != style || !companion.models.contains(&selection) {
-        companion.voice = style;
-        companion
-            .models
-            .retain(|entry| entry.role != selection.role);
-        companion.models.push(selection);
-        clients.state.put_companion(companion).await?;
-    }
-    Ok(())
+    Err(
+        connectrpc::ConnectError::unavailable("probe failed").with_detail(
+            connectrpc::ErrorDetail::from_message(w::ERROR_DETAIL, &detail),
+        ),
+    )
 }

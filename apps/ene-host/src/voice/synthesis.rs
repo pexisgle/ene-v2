@@ -304,8 +304,16 @@ fn openai_speech_stream<'a>(
     }
 }
 
-/// The fields a connection's `extra_body` may not replace.
-const RESERVED: [&str; 4] = ["model", "input", "voice", "response_format"];
+/// The fields a model's `extra_body` may not replace.
+/// The guide keys are ene's own and never reach the engine either.
+const RESERVED: [&str; 6] = [
+    "model",
+    "input",
+    "voice",
+    "response_format",
+    "speech_guide",
+    "speech_markup",
+];
 
 /// The `/audio/speech` request one sentence becomes.
 fn speech_request(
@@ -325,28 +333,13 @@ fn speech_request(
     body.insert("voice".into(), json!(voice));
     body.insert("response_format".into(), json!("pcm"));
     body.insert("speed".into(), json!(tuning.speed));
-    if !tuning.style.is_empty() {
-        // The engines that accept a prose style read it as delivery instructions.
-        body.insert("instructions".into(), json!(tuning.style));
-    }
-    let options = super::options::Options::parse(&model.connection)?;
-    // An engine's own switches, such as Irodori-TTS's `num_steps`, ride along
-    // as they are, unless they would redefine the request.
-    for (key, value) in options.extra_body.unwrap_or_default() {
-        if RESERVED.contains(&key.as_str()) {
-            continue;
+    // An engine's own switches, such as OpenAI's `instructions` or
+    // Irodori-TTS's `num_steps`, ride along as they are, from the model and
+    // then from the voice, unless they would redefine the request.
+    for (key, value) in model.params.extra_body.iter().chain(&tuning.params) {
+        if !RESERVED.contains(&key.as_str()) {
+            body.insert(key.clone(), value.clone());
         }
-        body.insert(key, value);
-    }
-    if let Some(mut irodori) = options.irodori {
-        // Irodori-TTS reads the character's style as the voice design caption.
-        if !tuning.style.is_empty()
-            && let Some(fields) = irodori.as_object_mut()
-            && !fields.contains_key("caption")
-        {
-            fields.insert("caption".into(), json!(tuning.style));
-        }
-        body.insert("irodori".into(), irodori);
     }
     let url = format!("{}/audio/speech", model.endpoint.trim_end_matches('/'));
     let body = serde_json::to_vec(&serde_json::Value::Object(body))?;
@@ -449,8 +442,7 @@ struct PhraseKey {
     model: String,
     voice: String,
     speed_bits: u32,
-    pitch_bits: u32,
-    style: String,
+    params: String,
     first_chunk: bool,
     final_chunk: bool,
     text: String,
@@ -548,8 +540,7 @@ fn phrase_key(
         model: model.selection.model.clone(),
         voice: voice.trim().to_owned(),
         speed_bits: tuning.speed.to_bits(),
-        pitch_bits: tuning.pitch.to_bits(),
-        style: tuning.style.clone(),
+        params: serde_json::Value::Object(tuning.params.clone()).to_string(),
         first_chunk: hints.first_chunk,
         final_chunk: hints.final_chunk,
         text: text.to_owned(),
@@ -640,8 +631,7 @@ mod tests {
             model: "fixture".into(),
             voice: "fixture-voice".into(),
             speed_bits: 1.0_f32.to_bits(),
-            pitch_bits: 0.0_f32.to_bits(),
-            style: String::new(),
+            params: "{}".into(),
             first_chunk: false,
             final_chunk: false,
             text: format!("phrase {index}"),
@@ -741,7 +731,7 @@ mod tests {
     }
 
     /// The synthesis model one fixture server speaks through.
-    async fn model(state: &std::path::Path, endpoint: &str, options: &str) -> Result<Model> {
+    async fn model(state: &std::path::Path, endpoint: &str, params: &str) -> Result<Model> {
         let db = crate::store::open(state).await?;
         let models = crate::model::Models::new(db, state.to_owned())?;
         let connection = ene_rpc::Connection {
@@ -751,13 +741,13 @@ mod tests {
             adapter: "openai-compatible".into(),
             enabled: true,
             kind: ene_rpc::ProviderKind::Model.into(),
-            options_json: options.into(),
             ..Default::default()
         };
         let selection = ene_rpc::ModelSelection {
             role: ene_rpc::model_selection::Role::Synthesis.into(),
             connection_id: connection.id.clone(),
             model: "fixture".into(),
+            params_json: params.into(),
             ..Default::default()
         };
         models.model(selection, connection).await
@@ -910,14 +900,13 @@ mod tests {
                 "input": "wrong",
                 "voice": "wrong",
                 "response_format": "wav",
+                "irodori": {"mode": "fast"},
             },
-            "irodori": {"mode": "fast"},
         });
         let engine = model(root.path(), &format!("{endpoint}/v1"), &options.to_string()).await?;
         let tuning = Tuning {
             speed: 1.25,
-            pitch: 0.0,
-            style: "gentle".into(),
+            params: serde_json::from_value(json!({"instructions": "gentle", "num_steps": 12}))?,
         };
         let answer = clip(&engine, "The style fixture is long enough", &tuning, None).await?;
         assert_eq!(answer, (vec![1, 0], RATE));
@@ -928,37 +917,19 @@ mod tests {
         assert_eq!(body["voice"], "fixture-voice");
         assert_eq!(body["response_format"], "pcm");
         assert_eq!(body["speed"], 1.25);
-        // A style is both the delivery instructions and the voice design.
+        // The voice's own settings ride along, over the model's.
         assert_eq!(body["instructions"], "gentle");
         assert_eq!(body["irodori"]["mode"], "fast");
-        assert_eq!(body["irodori"]["caption"], "gentle");
-        // An engine's own switches ride along as they are.
-        assert_eq!(body["num_steps"], 10);
+        assert_eq!(body["num_steps"], 12);
         assert_eq!(body["cfg_scale"], 1.5);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_caption_the_connection_names_is_not_replaced_by_the_style() -> Result<()> {
-        let recorded = Arc::new(Recorded::default());
-        let router = Router::new()
-            .route("/v1/audio/speech", post(recorded_speech))
-            .with_state(Arc::clone(&recorded));
-        let (endpoint, _served) = serve(router).await?;
-        let root = tempfile::tempdir()?;
-        let options = json!({"irodori": {"mode": "fast", "caption": "preset"}});
-        let engine = model(root.path(), &format!("{endpoint}/v1"), &options.to_string()).await?;
-        let tuning = Tuning {
-            speed: 1.0,
-            pitch: 0.0,
-            style: "gentle".into(),
-        };
-        clip(&engine, "The caption fixture is long enough", &tuning, None).await?;
-        let body = recorded.bodies.lock().remove(0);
-        assert_eq!(body["irodori"]["caption"], "preset");
-        // A character without a style asks for no instructions at all.
-        let plain = Tuning::default();
-        clip(&engine, "The plain fixture is long enough", &plain, None).await?;
+        // A voice without instructions asks for none at all.
+        clip(
+            &engine,
+            "The plain fixture is long enough",
+            &Tuning::default(),
+            None,
+        )
+        .await?;
         let body = recorded.bodies.lock().remove(0);
         assert!(body.get("instructions").is_none(), "{body}");
         Ok(())

@@ -29,7 +29,7 @@ use crate::{
     model::{Model, Models},
     store,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use ene_rpc::{self as w, model_selection::Role};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -40,45 +40,48 @@ pub(crate) struct AudioPacket {
     pub output: w::AudioOutput,
 }
 
-/// `Companion.voice_tuning` clamped to the ranges the engines accept.
+/// How one utterance sounds: the shared speed, and the model's own settings,
+/// which only that model's engine reads.
 #[derive(Clone, Debug)]
 pub(crate) struct Tuning {
     pub(crate) speed: f32,
-    pub(crate) pitch: f32,
-    pub(crate) style: String,
+    pub(crate) params: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
             speed: 1.0,
-            pitch: 0.0,
-            style: String::new(),
+            params: serde_json::Map::new(),
         }
     }
 }
 
 impl Tuning {
-    /// Reads a character's tuning, clamping what an engine cannot honour.
-    pub(crate) fn from_character(tuning: Option<&w::VoiceTuning>) -> Self {
-        let Some(tuning) = tuning else {
+    /// Reads a stored voice, clamping the speed an engine cannot honour.
+    pub(crate) fn from_voice(voice: Option<&w::Voice>) -> Self {
+        let Some(voice) = voice else {
             return Self::default();
         };
-        let speed = if tuning.speed.is_finite() && tuning.speed > 0.0 {
-            tuning.speed.clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
-        let pitch = if tuning.pitch.is_finite() {
-            tuning.pitch.clamp(-0.15, 0.15)
-        } else {
-            0.0
-        };
-        Self {
-            speed,
-            pitch,
-            style: tuning.style.trim().to_owned(),
+        Self::default()
+            .with_speed(voice.speed.unwrap_or(1.0).clamp(0.5, 2.0))
+            .with_params(&voice.params_json)
+    }
+
+    fn with_params(mut self, json: &str) -> Self {
+        if let Ok(serde_json::Value::Object(params)) = serde_json::from_str(json) {
+            self.params = params;
         }
+        self
+    }
+
+    /// A number the engine reads from `params`, kept inside its range.
+    pub(crate) fn number(&self, key: &str, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
+        #[allow(clippy::cast_possible_truncation)]
+        let value = self.params.get(key)?.as_f64()? as f32;
+        value
+            .is_finite()
+            .then(|| value.clamp(*range.start(), *range.end()))
     }
 
     /// A late-binding plugin may retune the speed while the floor is held.
@@ -90,10 +93,13 @@ impl Tuning {
     }
 }
 
-fn speech_settings(companion: &w::Companion) -> (String, Tuning) {
+/// The speaker and tuning a companion has for `model`. A model it has no
+/// voice for speaks in the engine's default speaker.
+fn speech_settings(companion: &w::Companion, model: &str) -> (String, Tuning) {
+    let voice = companion.voices.iter().find(|voice| voice.model == model);
     (
-        companion.voice.clone(),
-        Tuning::from_character(companion.voice_tuning.as_option()),
+        voice.map_or_else(String::new, |voice| voice.voice.clone()),
+        Tuning::from_voice(voice),
     )
 }
 
@@ -132,6 +138,13 @@ pub(crate) struct SpeechSetup {
     pub(crate) tuning: Tuning,
 }
 
+impl SpeechSetup {
+    /// How this voice's speech model wants a reply written.
+    pub(crate) fn guide(&self) -> ene_core::speech_guide::SpeechGuide {
+        ene_core::speech_guide::SpeechGuide::from_params(&self.tuning.params)
+    }
+}
+
 /// Resolves the synthesis role and the voice one companion speaks with.
 ///
 /// A companion without a synthesis model has nothing to set up, which is how a
@@ -144,7 +157,7 @@ pub(crate) async fn speech_setup(
     let Ok((selection, connection)) = actor.selection(&companion, Role::Synthesis).await else {
         return Ok(None);
     };
-    let (voice, tuning) = speech_settings(&companion);
+    let (voice, tuning) = speech_settings(&companion, &selection.model);
     Ok(Some(SpeechSetup {
         companion: companion_id.to_owned(),
         selection,
@@ -211,16 +224,13 @@ pub(crate) async fn resolve_stt(
     host: &Host,
     device: String,
     generation: u64,
-    diagnostic: bool,
 ) -> Result<ResolvedStt> {
     let (models, binding, companions, warmup) = host
         .call({
             let device = device.clone();
             move |actor| {
                 Box::pin(async move {
-                    let binding_id = crate::device::active(actor, &device, generation)?
-                        .companion_id
-                        .clone();
+                    crate::device::active(actor, &device, generation)?;
                     let mut db = actor.db.acquire().await?;
                     let mut companions: Vec<w::Companion> =
                         store::list(&mut db, "companion").await?;
@@ -233,7 +243,6 @@ pub(crate) async fn resolve_stt(
                     });
                     let selected = companions
                         .iter()
-                        .filter(|companion| !diagnostic || companion.id == binding_id)
                         .find(|companion| {
                             companion
                                 .models
@@ -242,7 +251,7 @@ pub(crate) async fn resolve_stt(
                         })
                         .ok_or_else(|| invalid("no transcription model configured"))?;
                     let selection = actor.selection(selected, Role::Transcription).await?;
-                    let warmup = collect_warmup(actor, &companions, diagnostic).await;
+                    let warmup = collect_warmup(actor, &companions).await;
                     Ok((actor.models.clone(), selection, companions, warmup))
                 })
             }
@@ -255,16 +264,8 @@ pub(crate) async fn resolve_stt(
 }
 
 /// Collects the dialogue and speech models the companions on this device use.
-async fn collect_warmup(
-    actor: &mut Actor,
-    companions: &[w::Companion],
-    diagnostic: bool,
-) -> Warmup {
+async fn collect_warmup(actor: &mut Actor, companions: &[w::Companion]) -> Warmup {
     let mut warmup = Warmup::new();
-    // A diagnostic pass answers the client alone, so nothing will speak.
-    if diagnostic {
-        return warmup;
-    }
     for companion in companions {
         if let Ok((selection, connection)) = actor.selection(companion, Role::Dialogue).await {
             warmup.push((selection, connection, String::new()));
@@ -287,6 +288,74 @@ fn start_warmup(models: &Models, warmup: Warmup) {
                 Err(error) => tracing::debug!(%error, "a model was not warmed"),
             }
         }));
+    }
+}
+
+/// The companion holding the floor on `device`, if one is speaking there.
+pub(crate) fn speaking_on(actor: &Actor, device: &str) -> Option<String> {
+    let (companion, _) = actor.speech.floor.as_ref()?;
+    let active = actor.activations.get(companion.as_str())?;
+    (active.device_id == device).then(|| companion.clone())
+}
+
+/// Whether a companion on `device` is speaking or still preparing its reply.
+pub(crate) fn busy_on(actor: &Actor, device: &str) -> bool {
+    speaking_on(actor, device).is_some()
+        || actor.conversations.turns.iter().any(|(companion, turn)| {
+            !turn.cancel.is_cancelled()
+                && actor
+                    .activations
+                    .get(companion.as_str())
+                    .is_some_and(|active| active.device_id == device)
+        })
+}
+
+/// One open input stream on a device. While any is open, a voice that has not
+/// started there waits, so a reply never starts talking over the speaker;
+/// one already playing keeps playing until the speaker is judged to interrupt.
+pub(crate) struct Listening {
+    host: Host,
+    device: String,
+}
+
+impl Listening {
+    pub(crate) async fn start(host: &Host, device: String) -> Result<Self> {
+        let listening = device.clone();
+        host.call(move |actor| {
+            Box::pin(async move {
+                *actor.speech.listening.entry(listening).or_default() += 1;
+                actor.sync_audio_route();
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(Self {
+            host: host.clone(),
+            device,
+        })
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let device = std::mem::take(&mut self.device);
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            let _stopped = host
+                .call(move |actor| {
+                    Box::pin(async move {
+                        if let Some(open) = actor.speech.listening.get_mut(&device) {
+                            *open -= 1;
+                            if *open == 0 {
+                                actor.speech.listening.remove(&device);
+                            }
+                        }
+                        actor.sync_audio_route();
+                        Ok::<(), anyhow::Error>(())
+                    })
+                })
+                .await;
+        });
     }
 }
 
@@ -362,7 +431,7 @@ pub(crate) async fn speech_queue_with(
     let (voice, tuning, model) = match prepared {
         Some(prepared) => (prepared.voice, prepared.tuning, Some(prepared.model)),
         None => {
-            let (voice, tuning) = speech_settings(&companion);
+            let (voice, tuning) = speech_settings(&companion, &selection.model);
             (voice, tuning, None)
         }
     };
@@ -432,76 +501,19 @@ pub(crate) async fn speak(actor: &mut Actor, request: w::SpeakRequest) -> Result
     Ok(reply)
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a verification test feeds the host a capture")
-)]
-pub(crate) struct AudioCapture {
-    pub device: String,
-    pub generation: u64,
-    pub rate: u32,
-    pub pcm: Vec<u8>,
-    pub diagnostic: bool,
-    /// Interim passes answer text without taking the turn; the commit is final.
-    /// An interim pass does no final-only work, and the resampling and encoding
-    /// it shares with the commit both run off the async runtime, so a pass while
-    /// the speaker is still talking never holds a worker.
-    pub finalize: bool,
-}
-
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a verification test feeds the host a capture")
-)]
+/// Transcribes one finished utterance and hands it to the companions.
+#[cfg(test)]
 pub(crate) async fn transcribe_capture(
     host: &Host,
-    capture: AudioCapture,
+    device: &str,
+    generation: u64,
+    pcm: Vec<u8>,
 ) -> Result<w::Transcription> {
-    let AudioCapture {
-        device,
-        generation,
-        rate,
-        pcm,
-        diagnostic,
-        finalize,
-    } = capture;
-    ensure!(
-        (8000..=192_000).contains(&rate)
-            && !pcm.is_empty()
-            && pcm.len().is_multiple_of(2)
-            && pcm.len() <= 4 * 1024 * 1024,
-        "invalid PCM input"
-    );
-    let resolved = resolve_stt(host, device.clone(), generation, diagnostic).await?;
+    let resolved = resolve_stt(host, device.to_owned(), generation).await?;
     let cancel = host.shutdown.child_token();
     let _cancel = cancel.clone().drop_guard();
-    let text = transcribe(&resolved.model, rate, pcm, &cancel).await?;
-    if !finalize {
-        return Ok(w::Transcription {
-            text,
-            is_final: false,
-            ..Default::default()
-        });
-    }
-    submit_voice_transcript(
-        host,
-        TranscriptionTarget {
-            device,
-            generation,
-            diagnostic,
-        },
-        text,
-        None,
-        None,
-    )
-    .await
-}
-
-/// The device one transcript belongs to.
-pub(crate) struct TranscriptionTarget {
-    pub(crate) device: String,
-    pub(crate) generation: u64,
-    pub(crate) diagnostic: bool,
+    let text = transcribe(&resolved.model, 16_000, pcm, &cancel).await?;
+    submit_voice_transcript(host, (device.to_owned(), generation), text, None, None).await
 }
 
 /// Hands a committed transcript to the companions listening on `device`.
@@ -511,19 +523,14 @@ pub(crate) struct TranscriptionTarget {
 /// begins.
 pub(crate) async fn submit_voice_transcript(
     host: &Host,
-    target: TranscriptionTarget,
+    (device, generation): (String, u64),
     text: String,
     trace: Option<Arc<parking_lot::Mutex<latency::TurnTrace>>>,
-    speculative: Option<crate::chat::SpeculativeTurn>,
+    draft: Option<crate::chat::Draft>,
 ) -> Result<w::Transcription> {
-    let TranscriptionTarget {
-        device,
-        generation,
-        diagnostic,
-    } = target;
     // A transcript with nothing actionable - bare punctuation or a noise tag
     // like "[雑音]" - answers the client without ever starting a turn.
-    if !ene_core::turn_detect::is_actionable_transcript(&text) || diagnostic {
+    if !ene_core::utterance::is_actionable_transcript(&text) {
         host.call(move |actor| {
             Box::pin(async move {
                 crate::device::active(actor, &device, generation)?;
@@ -552,7 +559,7 @@ pub(crate) async fn submit_voice_transcript(
                         .is_some_and(|active| active.device_id == device)
                 });
                 actor
-                    .send_group_with_trace(companions, text, trace, speculative)
+                    .send_group_with_trace(companions, text, trace, draft)
                     .await
             })
         })

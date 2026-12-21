@@ -22,15 +22,6 @@ pub(crate) enum Backend {
 }
 
 impl Backend {
-    const ALL: [Self; 6] = [
-        Self::Cpu,
-        Self::Vulkan,
-        Self::Cuda,
-        Self::Metal,
-        Self::Rocm,
-        Self::Sycl,
-    ];
-
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
@@ -40,12 +31,6 @@ impl Backend {
             Self::Rocm => "rocm",
             Self::Sycl => "sycl",
         }
-    }
-
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|backend| backend.name() == text.trim().to_ascii_lowercase())
     }
 
     /// The name people know the backend by.
@@ -85,16 +70,6 @@ pub(crate) enum Vendor {
 }
 
 impl Vendor {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Nvidia => "nvidia",
-            Self::Amd => "amd",
-            Self::Intel => "intel",
-            Self::Apple => "apple",
-            Self::Other => "other",
-        }
-    }
-
     /// By PCI vendor ID.
     fn of_pci(id: u32) -> Self {
         match id {
@@ -644,27 +619,6 @@ pub(crate) fn available_memory_mb() -> Option<u64> {
     let mut system = System::new().ok()?;
     system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
     Some(system.available_memory() / MIB)
-}
-
-/// The resident memory of each process in `pids` that still runs.
-pub(crate) fn process_memory_mb(pids: &[u32]) -> Vec<(u32, u64)> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let Ok(mut system) = System::new() else {
-        return Vec::new();
-    };
-    let wanted: Vec<Pid> = pids.iter().copied().map(Pid::from_u32).collect();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&wanted),
-        true,
-        ProcessRefreshKind::nothing().with_memory(),
-    );
-    pids.iter()
-        .filter_map(|pid| {
-            system
-                .process(Pid::from_u32(*pid))
-                .map(|process| (*pid, process.memory() / MIB))
-        })
-        .collect()
 }
 
 /// Parses `llama-server --list-devices`, whose lines read

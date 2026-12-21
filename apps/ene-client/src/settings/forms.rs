@@ -66,7 +66,7 @@ pub(super) fn plain_field(settings: &Settings, index: usize) -> AnyElement {
     let Some((label, input)) = settings.fields.get(index) else {
         return div().into_any_element();
     };
-    widgets::labeled_field(label, input.render(), &theme)
+    widgets::labeled_field(*label, input.render(), &theme)
 }
 
 /// Whatever the form kind needs besides its plain fields.

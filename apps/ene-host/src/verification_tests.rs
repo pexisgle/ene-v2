@@ -1,5 +1,5 @@
 use crate::{
-    actor::{Actor, Host},
+    actor::{Actor, Host, id, now},
     approval::Operation,
     error::ApiError,
 };
@@ -37,35 +37,18 @@ async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn body_operation_stream(
-    actor: &mut Actor,
-) -> Result<tokio::sync::broadcast::Receiver<w::DeviceOperation>> {
-    let id = "desktop".to_owned();
-    actor.devices.insert(
-        ene_core::id::ClientId::try_from(id.clone())?,
-        w::Device {
-            id: id.clone(),
-            capabilities: vec![w::Capability {
-                name: "body.motion".into(),
-                schema_json: "{}".into(),
-                read_only: true,
-                dialogue: true,
-                ..Default::default()
-            }],
+/// Gives a companion `voice` on every speech model it has chosen.
+fn speak_as(companion: &mut w::Companion, voice: &str) {
+    companion.voices = companion
+        .models
+        .iter()
+        .filter(|model| model.role == Role::Synthesis)
+        .map(|model| w::Voice {
+            model: model.model.clone(),
+            voice: voice.into(),
             ..Default::default()
-        },
-    );
-    actor.activations.insert(
-        ene_core::id::CompanionId::try_from("ene".to_owned())?,
-        w::Activation {
-            companion_id: "ene".into(),
-            device_id: id.clone(),
-            generation: 1,
-            ..Default::default()
-        },
-    );
-    let (_, rx) = crate::device::subscribe_operations(actor, id, 1)?;
-    Ok(rx)
+        })
+        .collect();
 }
 
 fn remember(text: &str, importance: u32) -> w::MemoryChange {
@@ -227,7 +210,7 @@ async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_recreated_rule_takes_a_new_revision_and_the_last_write_wins() -> Result<()> {
+async fn a_recreated_rule_takes_a_new_revision_and_a_stale_write_is_refused() -> Result<()> {
     let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async {
@@ -246,7 +229,21 @@ async fn a_recreated_rule_takes_a_new_revision_and_the_last_write_wins() -> Resu
             let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
             assert_eq!(old.id, replacement.id);
             assert_ne!(old.revision, replacement.revision);
-            let last = actor.put_rule(change(w::RuleEffect::Allow)).await?;
+            let stale = actor.put_rule(change(w::RuleEffect::Allow)).await;
+            assert!(
+                stale.is_err(),
+                "a write based on an older revision is refused"
+            );
+            assert_eq!(
+                actor.settings().await?.rules,
+                std::slice::from_ref(&replacement)
+            );
+            let last = actor
+                .put_rule(w::Rule {
+                    revision: replacement.revision,
+                    ..change(w::RuleEffect::Allow)
+                })
+                .await?;
             assert_eq!(actor.settings().await?.rules, [last]);
             Ok(())
         })
@@ -283,11 +280,17 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
         Box::pin(async move {
             if let Some(changed) = changed {
                 assert!(
-                    crate::device::dispatch(actor, &operation, &changed, &authorization).is_err()
+                    crate::device::dispatch(actor, &operation, &changed, &authorization)
+                        .await
+                        .is_err()
                 );
             }
             operation.cancel.cancel();
-            assert!(crate::device::dispatch(actor, &operation, &approved, &authorization).is_err());
+            assert!(
+                crate::device::dispatch(actor, &operation, &approved, &authorization)
+                    .await
+                    .is_err()
+            );
             assert!(actor.device_ops.is_empty());
             Ok(())
         })
@@ -381,15 +384,19 @@ async fn seed_models(
         })
         .await?;
     let mut companion = actor.companion("ene").await?;
-    companion
-        .models
-        .extend(roles.iter().map(|&role| w::ModelSelection {
+    companion.models.extend(roles.iter().map(|&role| {
+        w::ModelSelection {
             role: role.into(),
             connection_id: connection.id.clone(),
             model: "fixture".into(),
-            image_input,
+            params_json: w::ModelParams {
+                image_input,
+                ..Default::default()
+            }
+            .to_json(),
             ..Default::default()
-        }));
+        }
+    }));
     actor.put_companion(companion).await
 }
 
@@ -404,37 +411,24 @@ async fn seed_streamed_dialogue(actor: &mut Actor, base: String) -> Result<()> {
 /// Registers the desktop fixture, activates the companion on it, and publishes the
 /// first perception. Returns the generation that perception carried.
 async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
-    crate::device::register_device(
+    crate::device::connect(
         actor,
-        w::Device {
-            id: "fixture-desktop".into(),
-            eyes_enabled: true,
-            capabilities: vec![
-                w::Capability {
-                    name: "eye.watch".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    read_only: true,
-                    ..Default::default()
-                },
-                w::Capability {
-                    name: "body.motion".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    read_only: true,
-                    dialogue: true,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        },
-    )
-    .await?;
-    crate::device::grants::set(
-        actor,
-        w::DeviceCapabilityChange {
-            device_id: "fixture-desktop".into(),
-            names: vec!["eye.watch".into(), "body.motion".into()],
-            ..Default::default()
-        },
+        "fixture-desktop",
+        vec![
+            w::Capability {
+                name: "eye.watch".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                read_only: true,
+                ..Default::default()
+            },
+            w::Capability {
+                name: "body.motion".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                read_only: true,
+                dialogue: true,
+                ..Default::default()
+            },
+        ],
     )
     .await?;
     let active = crate::device::activate(
@@ -448,9 +442,8 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
     .await?;
     crate::device::perception::perception(
         actor,
+        "fixture-desktop",
         w::Perception {
-            device_id: active.device_id,
-            generation: active.generation,
             observation: "foreground fixture only".into(),
             interpretation: "fixture interpretation".into(),
             ..Default::default()
@@ -467,7 +460,7 @@ async fn wait_for_observation(host: &Host) -> Result<()> {
                 Box::pin(async {
                     Ok(actor
                         .observations
-                        .get("ene")
+                        .get("fixture-desktop")
                         .is_some_and(|current| current.value.is_some()))
                 })
             })
@@ -519,8 +512,7 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
             })
         })
         .await?;
-    let generation = host
-        .call(|actor| Box::pin(async move { seed_dialogue_activation(actor).await }))
+    host.call(|actor| Box::pin(async move { seed_dialogue_activation(actor).await }))
         .await?;
     wait_for_observation(&host).await?;
     host.call(|actor| {
@@ -559,17 +551,14 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
         Box::pin(async move {
             crate::device::perception::perception(
                 actor,
-                w::Perception {
-                    device_id: "fixture-desktop".into(),
-                    generation,
-                    ..Default::default()
-                },
+                "fixture-desktop",
+                w::Perception::default(),
             )
             .await?;
             assert!(
                 actor
                     .observations
-                    .get("ene")
+                    .get("fixture-desktop")
                     .is_none_or(|current| current.value.is_none())
             );
             Ok(())
@@ -868,12 +857,28 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
         message_id: "draft-1".into(),
         ..Default::default()
     };
-    let receipt = host
+    // The message the client already sent, back when a companion answered it.
+    // It is journalled here directly: this host has no dialogue model, so a send
+    // would fail and take its own message back.
+    let turn = host
         .call({
-            let request = request.clone();
+            let text = request.text.clone();
             move |actor| {
                 Box::pin(async move {
-                    let receipt = actor.send(request).await?;
+                    let turn = id();
+                    actor
+                        .append_message(
+                            "ene",
+                            ene_core::mind::Message {
+                                id: turn.clone(),
+                                turn_id: turn.clone(),
+                                role: ene_core::mind::Role::User,
+                                text,
+                                time: now(),
+                            },
+                            Some("draft-1".into()),
+                        )
+                        .await?;
                     seed_journal(actor, "ene", 130).await?;
                     actor
                         .journal("ene")
@@ -883,7 +888,7 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
                             text: "summary".into(),
                         }))
                         .await?;
-                    Ok(receipt)
+                    Ok::<_, anyhow::Error>(turn)
                 })
             }
         })
@@ -893,7 +898,7 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
     let (host, running) = start(root.path()).await?;
     host.call(move |actor| {
         Box::pin(async move {
-            assert_eq!(actor.send(request.clone()).await?.id, receipt.id);
+            assert_eq!(actor.send(request.clone()).await?.id, turn);
             assert_eq!(actor.journal("ene").await?.len(), 131);
             Ok(())
         })
@@ -1257,7 +1262,9 @@ async fn choose_dialogue_effort(actor: &mut Actor, effort: w::ReasoningEffort) -
     let mut companion = actor.companion("ene").await?;
     for model in &mut companion.models {
         if model.role.as_known() == Some(Role::Dialogue) {
-            model.reasoning_effort = effort.into();
+            let mut params = w::ModelParams::of(model);
+            params.set_effort(effort);
+            model.params_json = params.to_json();
         }
     }
     actor.put_companion(companion).await?;
@@ -1448,10 +1455,13 @@ async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
         let host = host.clone();
         let connection_id = connection_id.clone();
         async move {
-            crate::configuration::credential::set(
+            let connection = host
+                .call(move |actor| Box::pin(async move { actor.connection(&connection_id).await }))
+                .await?;
+            crate::configuration::credential::put(
                 host,
-                w::CredentialChange {
-                    connection_id,
+                w::ConnectionChange {
+                    connection: connection.into(),
                     secret: Some(secret.into()),
                     ..Default::default()
                 },
@@ -1506,22 +1516,21 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     let release = Arc::new(Notify::new());
     let answered = Arc::new(parking_lot::Mutex::new(None::<Instant>));
     let router = Router::new()
-        // The engine probe the speech warm-up makes before the first clause.
+        // The style the speech warm-up loads before the first clause.
         .route(
-            "/version",
-            axum::routing::get({
+            "/initialize_speaker",
+            post({
                 let (warming, release) = (warming.clone(), release.clone());
                 move || {
                     let (warming, release) = (warming.clone(), release.clone());
                     async move {
                         warming.notify_one();
                         release.notified().await;
-                        "0.7.0"
+                        "true"
                     }
                 }
             }),
         )
-        .route("/initialize_speaker", post(|| async { "true" }))
         .route(
             "/v1/chat/completions",
             post({
@@ -1585,8 +1594,8 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     })
     .await?;
     // The engine warm-up is stuck until this test lets it answer: the reply
-    // reaches the provider while the engine is still loading, rather than
-    // behind the probe's own timeout.
+    // reaches the provider while the engine is still loading the style,
+    // rather than behind the warm-up's own timeout.
     tokio::time::timeout(Duration::from_secs(4), warming.notified()).await?;
     let asked = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
@@ -1607,9 +1616,62 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     Ok(())
 }
 
+mod action_history_tests;
+mod failed_message_tests;
 mod mcp_tests;
+mod picture_tests;
 mod quick_reply_tests;
 mod real_speech_bench;
 mod regression_tests;
-mod screen_tests;
+mod tool_call_text_tests;
 mod voice_tests;
+
+#[tokio::test]
+async fn deleting_a_companion_removes_only_what_it_owned() -> Result<()> {
+    let (_root, host, running) = boot().await?;
+    let counts = host
+        .call(|actor| {
+            Box::pin(async move {
+                actor
+                    .put_companion(w::Companion {
+                        id: "mika".into(),
+                        name: "Mika".into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                for companion in ["ene", "mika"] {
+                    for statement in [
+                        "INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES(?1,0,'m','t','user','hello',0,?1 || '-m')",
+                        "INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used) VALUES(?1 || '-own',?1,0,1,'own',5,'{}',0,0),(?1 || '-shared',?1,1,1,'shared',5,'{}',0,0)",
+                        "INSERT INTO skills VALUES(?1,'skill','overview','steps')",
+                        "INSERT INTO records VALUES('mind',?1,1,'{}')",
+                        "INSERT INTO records VALUES('work',?1 || '-work',1,json_object('companionId',?1))",
+                    ] {
+                        sqlx::query(statement).bind(companion).execute(&actor.db).await?;
+                    }
+                }
+                actor.conversations.reflecting.insert("mika".into(), 1);
+                actor
+                    .delete_record("companion", w::Id { id: "mika".into(), ..Default::default() })
+                    .await?;
+                assert!(!actor.conversations.reflecting.contains_key("mika"));
+                let mut counts = Vec::new();
+                for statement in [
+                    "SELECT count(*) FROM conversation_messages",
+                    "SELECT count(*) FROM memories WHERE shared=0",
+                    "SELECT count(*) FROM memories WHERE shared=1",
+                    "SELECT count(*) FROM skills",
+                    "SELECT count(*) FROM records WHERE kind IN ('mind','work')",
+                ] {
+                    let (count,): (i64,) = sqlx::query_as(statement).fetch_one(&actor.db).await?;
+                    counts.push(count);
+                }
+                Ok(counts)
+            })
+        })
+        .await?;
+    // Ene keeps all of its rows; Mika's own rows go and its shared fact stays.
+    assert_eq!(counts, [1, 1, 2, 1, 2]);
+    stop(&host, running).await?;
+    Ok(())
+}

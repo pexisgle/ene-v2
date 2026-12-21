@@ -1,41 +1,48 @@
 //! One host connection: the handles it borrows, the channels it owns, and the
-//! loop that turns the host's event and device streams into updates.
+//! loop that turns the host's event stream and this device's one connection
+//! into updates.
 
 use super::*;
-use std::num::NonZeroU64;
+use w::host_message::Payload as Host;
 
-type ScreenState = std::sync::Arc<tokio::sync::Mutex<Option<crate::computer::Frame>>>;
+/// How often this device proves it is still there.
+const PING: Duration = Duration::from_secs(10);
+/// Silence from the host past this counts as a dropped connection, which is
+/// what notices a connection left half open by a sleep.
+const SILENCE: Duration = Duration::from_secs(25);
 
 pub(super) struct Session<'a> {
     pub(super) clients: Clients,
     pub(super) state: &'a mut ConnectionState,
-    pub(super) local: bool,
     pub(super) device: String,
     pub(super) speaking: watch::Sender<bool>,
     pub(super) eye_enabled: watch::Sender<bool>,
     pub(super) plugins_changed: watch::Sender<std::sync::Arc<[crate::plugins::ClientPlugin]>>,
-    pub(super) frames: HashMap<NonZeroU64, ScreenState>,
     pub(super) scope: CancellationToken,
-    portal_slot: std::sync::Arc<tokio::sync::Semaphore>,
     pub(super) workers: tokio::task::JoinSet<()>,
-    operation_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    device_sync: watch::Sender<Option<w::Device>>,
+    outbox: mpsc::UnboundedSender<w::DeviceMessage>,
 }
 
 impl Network {
-    /// Registers this device, attaches the session, then pumps host traffic
-    /// until the connection closes.
+    /// Says hello on this device's connection, attaches the session, then
+    /// pumps host traffic until the connection closes.
     ///
     /// Returns `Ok` when the connection ended because this desktop closed it,
     /// which is what stops [`Network::run`] from retrying.
     pub(super) async fn connected(
         &mut self,
         clients: Clients,
-        local: bool,
         state: &mut ConnectionState,
     ) -> Result<()> {
         let mut avatar_status = self.renderer.as_ref().map(Renderer::status);
-        let (device, watch_available) = self.register_session(&clients, &state.updates).await?;
+        let watch_available = self.declare(&state.updates).await?;
+        let (mut send, mut receive) = clients.device.connect().await?.into_split();
+        let (outbox, queued) = mpsc::unbounded_channel();
+        let operations = state.operations.clone();
+        let _detach = scopeguard(|| operations.detach());
+        self.hello(&mut send, &state.operations, outbox.clone())
+            .await?;
+        tokio::spawn(write(send, queued));
         let mut stream = clients.state.subscribe(w::Empty::default()).await?;
         let first = stream
             .message::<w::Event>()
@@ -45,16 +52,12 @@ impl Network {
         let Some(Payload::Snapshot(snapshot)) = first.payload.as_ref() else {
             anyhow::bail!("host did not send an initial snapshot");
         };
-        let mut live = self.attach(clients, local, state, device, snapshot).await?;
+        let mut live = self.attach(clients, state, outbox, snapshot);
         let _close = live.scope.clone().drop_guard();
-        let mut operations = live
-            .clients
-            .device
-            .operations(subscription(&live.device))
-            .await?;
         live.sync_avatar(snapshot);
         live.state.updates.send(Update::Connection(true)).await?;
         live.state.updates.send(Update::Event(first)).await?;
+        let mut heard = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 () = live.scope.cancelled() => return Ok(()),
@@ -70,12 +73,14 @@ impl Network {
                     let event = event?.context("host subscription closed")?.to_owned_message();
                     live.subscribed(event).await?;
                 }
-                operation = operations.message::<w::DeviceOperation>() => {
-                    let operation = operation?.context("device stream closed")?.to_owned_message();
-                    self.operate(operation, &mut live);
+                () = tokio::time::sleep_until(heard + SILENCE) => anyhow::bail!("the host went silent"),
+                message = receive.message::<w::HostMessage>() => {
+                    let message = message?.context("device connection closed")?.to_owned_message();
+                    heard = tokio::time::Instant::now();
+                    self.hear(message, &live);
                 }
                 () = renderer_changed(&mut avatar_status) => {
-                    if self.refresh_body_capabilities() {
+                    if self.refresh_body_capabilities().changed {
                         live.publish_device(&self.device);
                     }
                 }
@@ -84,68 +89,85 @@ impl Network {
         }
     }
 
-    async fn register_session(
-        &mut self,
-        clients: &Clients,
-        updates: &mpsc::Sender<Update>,
-    ) -> Result<(String, bool)> {
+    /// Opens this device's side of a new connection with what it still owns.
+    async fn hello(
+        &self,
+        send: &mut connectrpc::client::BidiSendHalf<w::DeviceMessage>,
+        operations: &operations::Store,
+        outbox: mpsc::UnboundedSender<w::DeviceMessage>,
+    ) -> Result<()> {
+        let hello = w::DeviceHello {
+            unfinished: operations.attach(outbox),
+            ..self.device.clone()
+        };
+        let hello = w::device_message::Payload::Hello(Box::new(hello));
+        send.send(operations::message(hello)).await?;
+        Ok(())
+    }
+
+    /// Settles what this device declares before it says hello.
+    async fn declare(&mut self, updates: &mpsc::Sender<Update>) -> Result<bool> {
         let watch_available = tokio::task::spawn_blocking(watch_supported).await?;
         updates
             .send(Update::WatchAvailable(watch_available))
             .await?;
         self.declare_access(watch_available);
         self.refresh_body_capabilities();
-        let device = clients.register_device(self.device.clone()).await?.id;
-        Ok((device, watch_available))
+        Ok(watch_available)
+    }
+
+    fn hear(&self, message: w::HostMessage, live: &Session<'_>) {
+        let operations = &live.state.operations;
+        match message.payload {
+            Some(Host::Operation(operation)) => operations.offered(*operation),
+            Some(Host::Start(id)) => {
+                let immediate = |capability: &str| {
+                    self.device
+                        .capabilities
+                        .iter()
+                        .any(|declared| declared.name == capability && declared.immediate)
+                };
+                if let Some((operation, cancel)) = operations.start(&id.id, immediate) {
+                    self.operate(operation, cancel, live);
+                }
+            }
+            Some(Host::Cancel(id)) => operations.cancel(&id.id),
+            Some(Host::Watch(rules)) => *self.watch.lock() = observation::Watches::parse(&rules),
+            Some(Host::Ping(_)) | None => {}
+        }
     }
 
     fn declare_access(&mut self, watch_available: bool) {
         let access = self.access.borrow_and_update();
         access.declare(&mut self.device, watch_available);
         if !access.eyes {
-            self.watch.lock().take();
+            self.watch.lock().clear();
         }
     }
 
     /// Applies a local access change without waiting for the host round-trip.
     fn update_access(&mut self, live: &mut Session<'_>, watch_available: bool) {
         self.declare_access(watch_available);
-        if !self.device.eyes_enabled {
+        if !declares_eyes(&self.device) {
             live.eye_enabled.send_replace(false);
         }
-        live.frames.clear();
         live.publish_device(&self.device);
     }
 
-    async fn attach<'s>(
+    fn attach<'s>(
         &self,
         clients: Clients,
-        local: bool,
         state: &'s mut ConnectionState,
-        device: String,
+        outbox: mpsc::UnboundedSender<w::DeviceMessage>,
         snapshot: &w::Snapshot,
-    ) -> Result<Session<'s>> {
-        let mut activations = snapshot.activations.clone();
-        for companion in &snapshot.companions {
-            if !activations
-                .iter()
-                .any(|active| active.companion_id == companion.id)
-            {
-                activations.push(activate(&clients, &device, &companion.id, true).await?);
-            }
-        }
-        state.activation.send_replace(activations);
+    ) -> Session<'s> {
+        state.activation.send_replace(snapshot.activations.clone());
+        let device = self.device.id.clone();
         let scope = self.stop.child_token();
         let (speaking, _) = watch::channel(self.speaker);
         let (eye_enabled, eye_state) = watch::channel(eyes_granted(snapshot, &device));
         let (plugins_changed, plugins) = watch::channel(self.plugins.clone());
-        let (device_sync, pending_device) = watch::channel(None::<w::Device>);
         let mut workers = tokio::task::JoinSet::new();
-        workers.spawn(register_devices(
-            clients.clone(),
-            pending_device,
-            eye_enabled.clone(),
-        ));
         workers.spawn(audio_worker(
             clients.clone(),
             device.clone(),
@@ -154,7 +176,7 @@ impl Network {
             scope.clone(),
         ));
         workers.spawn(observe_enabled(
-            clients.device.clone(),
+            outbox.clone(),
             device.clone(),
             observation::Sources {
                 active: state.activation.subscribe(),
@@ -168,150 +190,169 @@ impl Network {
             },
             scope.clone(),
         ));
-        Ok(Session {
+        Session {
             clients,
             state,
-            local,
             device,
             speaking,
             eye_enabled,
             plugins_changed,
-            frames: HashMap::new(),
-            scope: scope.clone(),
-            portal_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            scope,
             workers,
-            operation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
-            device_sync,
-        })
+            outbox,
+        }
     }
 
-    /// Claims one device operation and answers it on behalf of this device.
+    /// Runs one started operation on behalf of this device.
     ///
-    /// The claim, the work and the completion all run in a worker, so the
-    /// connection loop keeps reading the host's streams meanwhile.
-    fn operate(&mut self, operation: w::DeviceOperation, live: &mut Session<'_>) {
-        let generation = operation.generation;
-        let Some(subscription) = NonZeroU64::new(generation) else {
-            return;
-        };
-        let is_input = operation.capability == "desktop.input";
-        let frame = is_input.then(|| live.frames.entry(subscription).or_default().clone());
-        let slots = if is_input && crate::computer::portal_session() {
-            &live.portal_slot
-        } else {
-            &live.operation_slots
-        };
-        let slot = slots.clone().try_acquire_owned();
-        let scope = live.scope.clone();
-        let input = if self.access.has_changed().unwrap_or(true) {
-            None
-        } else {
-            self.access.borrow().input.clone()
-        };
-        let active = live.state.activation.subscribe();
-        let device = live.device.clone();
-        let clients = live.clients.clone();
-        let executor = operations::Executor::from(&*self);
-        live.workers.spawn(async move {
-            let claimed = clients
-                .device
-                .claim(w::DeviceClaim {
-                    device_id: device.clone(),
-                    generation,
-                    operation_id: operation.id,
-                    ..Default::default()
-                })
-                .await;
-            let Ok(claimed) = claimed else {
-                return;
-            };
-            let command = claimed.into_owned();
-            let result = if let Ok(_slot) = slot {
-                let run = async {
-                    let Some(frame) = frame else {
-                        return executor.execute(command.clone(), &device).await;
-                    };
-                    let result = async {
-                        let input = input.context("desktop input disabled")?;
-                        let permitted = input_permit(scope, input.clone(), active.clone(), device.clone(), generation);
-                        let mut frame = frame.lock().await;
-                        let args = serde_json::from_str(&command.arguments_json)?;
-                        tokio::select! {
-                            biased;
-                            () = input.cancelled() => anyhow::bail!("desktop input disabled"),
-                            result = crate::computer::execute(&mut frame, command.run_id.clone(), args, permitted) => result,
-                        }
-                    }.await;
-                    device_result(command.clone(), &device, result)
-                };
-                let mut changes = active.clone();
-                tokio::select! {
-                    biased;
-                    _ = changes.wait_for(|entries| !entries.iter().any(|entry| entry.generation == generation && entry.device_id == device)) => {
-                        device_result(command.clone(), &device, Err(anyhow::anyhow!("activation changed")))
-                    },
-                    result = run => result,
+    /// It runs on its own task: a running operation outlives a short drop of
+    /// the connection, and its result goes out on whichever one is current.
+    fn operate(
+        &self,
+        operation: w::DeviceOperation,
+        cancel: CancellationToken,
+        live: &Session<'_>,
+    ) {
+        let operations = live.state.operations.clone();
+        let slot = operations.slots.clone().try_acquire_owned();
+        let executor = operations::Executor::from(self);
+        tokio::spawn(async move {
+            let run = async {
+                if slot.is_err() {
+                    return device_result(operation, Err(anyhow::anyhow!("device is busy")));
                 }
-            } else {
-                device_result(command, &device, Err(anyhow::anyhow!("device is busy")))
+                executor.execute(operation).await
             };
-            let _stale = clients.device.complete(result).await;
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                result = run => operations.finish(result),
+            }
         });
     }
 
-    pub(super) fn refresh_body_capabilities(&mut self) -> bool {
-        let mut capabilities: Vec<_> = self
+    pub(super) fn refresh_body_capabilities(&mut self) -> Declared {
+        let kept: Vec<_> = self
             .device
             .capabilities
             .iter()
-            .filter(|capability| !capability.name.starts_with("body."))
+            .filter(|capability| !capability.immediate)
             .cloned()
             .collect();
-        if let Some(watcher) = self.renderer.as_ref().map(Renderer::status) {
+        let status = self.renderer.as_ref().map(Renderer::status);
+        let body = status.as_ref().map_or_else(Vec::new, |watcher| {
             let status = watcher.borrow();
             if status.available() {
-                capabilities.extend(crate::body::capabilities(&self.assets, &status));
-                capabilities.extend(
-                    self.plugins
-                        .iter()
-                        .flat_map(crate::plugins::ClientPlugin::capabilities),
-                );
+                crate::body::capabilities(&self.assets, &status)
+            } else {
+                Vec::new()
             }
+        });
+        let plugins = || {
+            self.plugins
+                .iter()
+                .flat_map(crate::plugins::ClientPlugin::capabilities)
+        };
+        let (capabilities, left_out) = declared(kept, body, plugins());
+        if left_out {
+            tracing::warn!(
+                limit = MAX_DECLARED,
+                "the plugins offer more capabilities than one device may declare"
+            );
         }
         if capabilities == self.device.capabilities {
-            return false;
+            return Declared {
+                changed: false,
+                left_out,
+            };
         }
         self.device.capabilities = capabilities;
-        true
+        Declared {
+            changed: true,
+            left_out,
+        }
     }
 }
 
-fn input_permit(
-    scope: CancellationToken,
-    opt_in: CancellationToken,
-    active: watch::Receiver<Vec<w::Activation>>,
-    device: String,
-    generation: u64,
-) -> impl Fn() -> bool + Send + 'static {
-    move || {
-        !scope.is_cancelled()
-            && !opt_in.is_cancelled()
-            && active
-                .borrow()
-                .iter()
-                .any(|entry| entry.generation == generation && entry.device_id == device)
+/// What asking the body and the plugins for their capabilities did.
+pub(super) struct Declared {
+    /// This device declares something else now, so the host has to hear it.
+    pub(super) changed: bool,
+    /// The plugins offered more tools than one device may declare, and the
+    /// rest were left out rather than costing it the body and the folder.
+    pub(super) left_out: bool,
+}
+
+/// The most capabilities one device may declare. The host refuses a longer
+/// declaration whole (`apps/ene-host/src/device/grants.rs`), which would take
+/// the body, the eyes and the work folder down with the plugin that overflowed,
+/// so the plugin tools are the ones that give way.
+pub(super) const MAX_DECLARED: usize = 128;
+
+/// What this device declares: the capabilities that last beyond the connection,
+/// then what the body offers, then what each plugin offers. Plugins past
+/// [`MAX_DECLARED`] are left out, which the caller reports.
+fn declared(
+    kept: Vec<w::Capability>,
+    body: Vec<w::Capability>,
+    plugins: impl Iterator<Item = w::Capability>,
+) -> (Vec<w::Capability>, bool) {
+    let mut capabilities = kept;
+    capabilities.extend(body);
+    let mut left_out = false;
+    for capability in plugins {
+        if capabilities.len() >= MAX_DECLARED {
+            left_out = true;
+            continue;
+        }
+        capabilities.push(capability);
     }
+    (capabilities, left_out)
+}
+
+/// Sends what this device queued, and a ping between, until the session
+/// lets go of its queue or the connection fails.
+async fn write(
+    mut send: connectrpc::client::BidiSendHalf<w::DeviceMessage>,
+    mut queued: mpsc::UnboundedReceiver<w::DeviceMessage>,
+) {
+    let mut ping = tokio::time::interval(PING);
+    loop {
+        let message = tokio::select! {
+            message = queued.recv() => match message {
+                Some(message) => message,
+                None => return,
+            },
+            _ = ping.tick() => operations::message(w::device_message::Payload::Ping(Box::default())),
+        };
+        if send.send(message).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Runs `drop` when the guard goes out of scope.
+fn scopeguard(drop: impl FnOnce()) -> impl Drop {
+    struct Guard<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Guard<F> {
+        fn drop(&mut self) {
+            if let Some(drop) = self.0.take() {
+                drop();
+            }
+        }
+    }
+    Guard(Some(drop))
 }
 
 impl Session<'_> {
-    /// Hands the newest device snapshot to the registration worker.
-    pub(super) fn publish_device(&self, device: &w::Device) {
-        self.device_sync.send_replace(Some(device.clone()));
+    /// Tells the host this device's newest declaration on the same connection.
+    pub(super) fn publish_device(&self, device: &w::DeviceHello) {
+        let hello = w::device_message::Payload::Hello(Box::new(device.clone()));
+        let _closed = self.outbox.send(operations::message(hello));
     }
 
     fn sync_avatar(&self, snapshot: &w::Snapshot) {
         if let Some(avatars) = &self.state.avatars {
-            avatars.snapshot(snapshot, (!self.local).then_some(&self.clients.state));
+            avatars.snapshot(snapshot, Some(&self.clients.state));
         }
     }
 
@@ -341,26 +382,30 @@ impl Session<'_> {
             }
             _ => {}
         }
-        prune_frames(&mut self.frames, &self.state.activation, &self.device);
         self.state.updates.send(Update::Event(event)).await?;
         Ok(())
     }
 }
 
+fn declares_eyes(device: &w::DeviceHello) -> bool {
+    device
+        .capabilities
+        .iter()
+        .any(|cap| cap.name == "eye.watch")
+}
+
+/// Whether the person granted this device's eyes on the host.
 fn eyes_granted(snapshot: &w::Snapshot, device: &str) -> bool {
     snapshot
         .devices
         .iter()
         .find(|entry| entry.id == device)
-        .is_some_and(device_can_watch)
-}
-
-pub(super) fn device_can_watch(device: &w::Device) -> bool {
-    device.eyes_enabled
-        && device
-            .capabilities
-            .iter()
-            .any(|cap| cap.name == "eye.watch")
+        .is_some_and(|entry| {
+            entry
+                .capabilities
+                .iter()
+                .any(|cap| cap.granted && cap.capability.name == "eye.watch")
+        })
 }
 
 async fn renderer_changed(status: &mut Option<watch::Receiver<crate::overlay::renderer::Status>>) {
@@ -372,42 +417,6 @@ async fn renderer_changed(status: &mut Option<watch::Receiver<crate::overlay::re
         }
         None => std::future::pending().await,
     }
-}
-
-/// Re-registers the device off the connection loop.
-///
-/// Registrations are serial and coalesced, so a burst of access and capability
-/// changes leaves the host with the newest snapshot instead of racing.
-async fn register_devices(
-    clients: Clients,
-    mut pending: watch::Receiver<Option<w::Device>>,
-    eye_enabled: watch::Sender<bool>,
-) {
-    while pending.changed().await.is_ok() {
-        let Some(device) = pending.borrow_and_update().clone() else {
-            continue;
-        };
-        match clients.register_device(device).await {
-            Ok(device) => {
-                let _previous = eye_enabled.send_replace(device_can_watch(&device));
-            }
-            Err(error) => tracing::debug!(%error, "the device registration failed"),
-        }
-    }
-}
-
-/// Drops the frames of subscriptions that are no longer active on this device.
-fn prune_frames(
-    frames: &mut HashMap<NonZeroU64, ScreenState>,
-    activated: &watch::Sender<Vec<w::Activation>>,
-    device: &str,
-) {
-    let activated = activated.borrow();
-    frames.retain(|subscription, _| {
-        activated.iter().any(|active| {
-            NonZeroU64::new(active.generation) == Some(*subscription) && active.device_id == device
-        })
-    });
 }
 
 /// Adds, replaces or ignores an activation, returning whether it changed.
@@ -425,25 +434,6 @@ pub(super) fn upsert_activation(active: &mut Vec<w::Activation>, entry: w::Activ
         active.sort_by(|left, right| left.companion_id.cmp(&right.companion_id));
     }
     true
-}
-
-/// Binds a companion to this device, unless the host already bound another.
-pub(super) async fn activate(
-    clients: &Clients,
-    device: &str,
-    companion: &str,
-    only_if_unassigned: bool,
-) -> Result<w::Activation> {
-    Ok(clients
-        .device
-        .activate(w::ActivationRequest {
-            device_id: device.into(),
-            companion_id: companion.into(),
-            only_if_unassigned,
-            ..Default::default()
-        })
-        .await?
-        .into_owned())
 }
 
 pub(crate) fn id() -> String {
@@ -464,52 +454,101 @@ mod access_tests {
 
     #[test]
     fn offline_opt_out_is_used_by_the_next_registration() {
-        let (ui, mut settings) = watch::channel(DeviceAccess::new(true, true));
-        let old = settings.borrow().input.clone().unwrap();
-        let mut device = w::Device::default();
+        let (ui, mut settings) = watch::channel(DeviceAccess::new(true));
+        let mut device = w::DeviceHello::default();
         settings.borrow_and_update().declare(&mut device, true);
-        assert!(device_can_watch(&device));
-        ui.send_modify(|access| access.set(false, false));
+        assert!(declares_eyes(&device));
+        ui.send_modify(|access| access.set(false));
         settings.borrow_and_update().declare(&mut device, true);
-        assert!(!device_can_watch(&device));
-        assert!(
-            !device
-                .capabilities
-                .iter()
-                .any(|cap| cap.name == "desktop.input")
-        );
-        ui.send_modify(|access| access.set(false, true));
-        assert!(old.is_cancelled());
-        assert!(!settings.borrow().input.as_ref().unwrap().is_cancelled());
+        assert!(!declares_eyes(&device));
+    }
+}
+
+#[cfg(test)]
+mod declaration_tests {
+    use super::*;
+
+    /// The body's capabilities end with the connection, so a refresh drops
+    /// them and asks the body again; the eyes last.
+    fn body() -> Vec<w::Capability> {
+        ["body.motion", "body.look_at"]
+            .iter()
+            .map(|name| w::Capability {
+                name: (*name).into(),
+                immediate: true,
+                ..Default::default()
+            })
+            .collect()
     }
 
+    fn eyes() -> w::Capability {
+        w::Capability {
+            name: "eye.watch".into(),
+            ..Default::default()
+        }
+    }
+
+    fn plugin_tools(count: usize) -> Vec<w::Capability> {
+        (0..count)
+            .map(|index| w::Capability {
+                name: format!("plugin.computer-use.tool{index}"),
+                group: "plugin.computer-use".into(),
+                immediate: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// A plugin's tools are declared while it is on, and gone once it is off:
+    /// the declaration keeps everything that lasts and re-adds what runs now.
     #[test]
-    fn a_worker_waiting_for_focus_cannot_submit_after_activation_moves() {
-        let active = w::Activation {
-            device_id: "local".into(),
-            generation: 2,
-            ..Default::default()
-        };
-        let (activations, receiver) = watch::channel(vec![active]);
-        let permit = input_permit(
-            CancellationToken::new(),
-            CancellationToken::new(),
-            receiver,
-            "local".into(),
-            2,
+    fn turning_a_plugin_off_takes_its_capabilities_out_of_the_declaration() {
+        let tools = plugin_tools(3);
+        assert!(
+            tools.iter().all(|tool| tool.immediate),
+            "a plugin's tools end with the connection"
         );
-        assert!(permit());
-        let (release, wait) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            wait.recv().unwrap();
-            usize::from(permit())
-        });
-        activations.send_replace(vec![w::Activation {
-            device_id: "other".into(),
-            generation: 3,
-            ..Default::default()
-        }]);
-        release.send(()).unwrap();
-        assert_eq!(worker.join().unwrap(), 0);
+        let on = declared(vec![eyes()], body(), tools.into_iter());
+        assert_eq!(on.0.len(), 6);
+        assert_eq!(
+            on.0.iter()
+                .filter(|capability| capability.group == "plugin.computer-use")
+                .count(),
+            3
+        );
+        assert!(!on.1);
+
+        // Off: the plugin no longer runs, and what it declared ended with the
+        // connection, so a refresh keeps only what lasts.
+        let kept: Vec<_> =
+            on.0.into_iter()
+                .filter(|capability| !capability.immediate)
+                .collect();
+        let off = declared(kept, body(), std::iter::empty());
+        assert!(
+            off.0
+                .iter()
+                .all(|capability| capability.group != "plugin.computer-use"),
+            "a stopped plugin is still declared"
+        );
+        assert_eq!(off.0.len(), 3, "the eyes and the body stay");
+    }
+
+    /// One plugin cannot cost the device its body, eyes and work folder by
+    /// pushing the declaration past what the host accepts.
+    #[test]
+    fn plugin_capabilities_past_the_limit_are_left_out_not_the_body() {
+        let (capabilities, left_out) =
+            declared(vec![eyes()], body(), plugin_tools(MAX_DECLARED).into_iter());
+        assert!(left_out);
+        assert_eq!(capabilities.len(), MAX_DECLARED);
+        assert_eq!(capabilities[1].name, "body.motion");
+        assert_eq!(
+            capabilities
+                .iter()
+                .filter(|capability| capability.group == "plugin.computer-use")
+                .count(),
+            MAX_DECLARED - 3
+        );
     }
 }

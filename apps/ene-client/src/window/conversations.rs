@@ -16,6 +16,13 @@ struct Reply {
     text: String,
 }
 
+/// A failed turn the host took back: its message is no longer part of the
+/// conversation, and its words are free to be sent again.
+pub(super) struct Retracted {
+    pub(super) companion: String,
+    pub(super) text: String,
+}
+
 impl Conversations {
     pub(super) fn for_companion(&self, id: &str) -> &Conversation {
         static EMPTY: Conversation = Conversation {
@@ -90,6 +97,21 @@ impl Conversations {
         }
     }
 
+    /// Removes the message of a turn the host took back, answering the words to
+    /// put in the composer when this client still showed them: its turn failed
+    /// before anything answered, so nothing else of it is here.
+    pub(super) fn retracted(&mut self, turn: &w::TurnState) -> Option<Retracted> {
+        let text = turn
+            .retracted_text
+            .clone()
+            .filter(|text| !text.is_empty())?;
+        let conversation = self.0.get_mut(&turn.companion_id)?;
+        conversation.retract(&turn.turn_id).then_some(Retracted {
+            companion: turn.companion_id.clone(),
+            text,
+        })
+    }
+
     pub(super) fn disconnect(&mut self) {
         for conversation in self.0.values_mut() {
             conversation.reply = None;
@@ -135,6 +157,22 @@ impl Conversation {
     pub(super) fn has_history(&self) -> bool {
         !self.messages.is_empty()
     }
+
+    /// Removes the user message of `turn`; `false` when the list holds none, so
+    /// a retracted turn that was never shown puts nothing back.
+    ///
+    /// The turn id decides, never the position: a newer message may already
+    /// stand where the taken one did, and an erased history starts again from
+    /// the first position.
+    pub(super) fn retract(&mut self, turn: &str) -> bool {
+        let taken = self
+            .messages
+            .iter()
+            .rev()
+            .find(|(_, message)| message.turn_id == turn && message.role == w::message::Role::User)
+            .map(|(position, _)| *position);
+        taken.is_some_and(|position| self.messages.remove(&position).is_some())
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +196,100 @@ mod tests {
             reset,
             ..Default::default()
         }))
+    }
+
+    fn message(companion: &str, turn: &str, position: u64, text: &str) -> Payload {
+        Payload::Message(Box::new(w::Message {
+            id: format!("message-{position}"),
+            companion_id: companion.into(),
+            turn_id: turn.into(),
+            role: w::message::Role::User.into(),
+            text: text.into(),
+            position,
+            ..Default::default()
+        }))
+    }
+
+    fn taken_back(companion: &str, turn: &str, text: &str) -> w::TurnState {
+        w::TurnState {
+            companion_id: companion.into(),
+            turn_id: turn.into(),
+            outcome: w::Outcome::Failed.into(),
+            retracted_text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A turn that failed before it answered takes its message out of the list
+    /// and gives its words back to be sent again.
+    #[test]
+    fn a_failed_turns_message_leaves_the_list_and_its_words_come_back() {
+        let mut state = Conversations::default();
+        state.apply(message("ene", "turn-a", 1, "もう一度お願い"));
+        state.apply(turn("ene", "turn-a", w::Outcome::Running));
+        let retracted = state
+            .retracted(&taken_back("ene", "turn-a", "もう一度お願い"))
+            .expect("the message left the history");
+        state.apply(turn("ene", "turn-a", w::Outcome::Failed));
+        assert_eq!(retracted.companion, "ene");
+        assert_eq!(retracted.text, "もう一度お願い");
+        assert!(!state.for_companion("ene").has_history());
+        assert!(!state.for_companion("ene").running());
+    }
+
+    /// The words taken back reach the composer, where they belong to the next
+    /// message: whatever was typed since, a composition included, stays.
+    #[test]
+    fn the_words_taken_back_fill_only_an_empty_composer() {
+        let mut state = Conversations::default();
+        state.apply(message("ene", "turn-a", 1, "つぎの話"));
+        let words = state
+            .retracted(&taken_back("ene", "turn-a", "つぎの話"))
+            .map(|retracted| retracted.text)
+            .expect("the message left the history");
+        assert_eq!(words, "つぎの話");
+        assert!(
+            crate::window::chat::restorable("", false),
+            "an empty field takes the words back"
+        );
+        assert!(
+            !crate::window::chat::restorable("入力中", false),
+            "what was typed since is the next message"
+        );
+        assert!(
+            !crate::window::chat::restorable("", true),
+            "a composition being converted is typing too"
+        );
+    }
+
+    /// A position a newer message already stands on is not the taken turn's,
+    /// and a history that was erased puts nothing back.
+    #[test]
+    fn a_newer_message_on_the_same_position_stays() {
+        let mut state = Conversations::default();
+        state.apply(message("ene", "turn-a", 1, "古い"));
+        state.apply(message("ene", "turn-b", 1, "新しい"));
+        assert!(
+            state
+                .retracted(&taken_back("ene", "turn-a", "古い"))
+                .is_none(),
+            "the taken turn's message is already gone"
+        );
+        assert_eq!(
+            state
+                .for_companion("ene")
+                .messages()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["新しい"]
+        );
+        state = Conversations::default();
+        assert!(
+            state
+                .retracted(&taken_back("ene", "turn-a", "古い"))
+                .is_none(),
+            "an erased history holds no message of the turn"
+        );
     }
 
     #[test]

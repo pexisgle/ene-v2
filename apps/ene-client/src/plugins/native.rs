@@ -5,7 +5,7 @@
 //!
 //! Requests are `{"id", "name", "args"}`; answers are `{"id", "result"}` or
 //! `{"id", "error"}`, and events `{"event", "data"}`.
-use super::js::Message;
+use super::{Processes, js::Message};
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use std::{
@@ -76,7 +76,7 @@ struct Process {
 }
 
 impl Process {
-    fn start(command: &[OsString]) -> Result<Self> {
+    fn start(command: &[OsString], processes: &Processes) -> Result<Self> {
         let (program, args) = command.split_first().context("no extension command")?;
         let mut child = tokio::process::Command::new(program)
             .args(args)
@@ -85,6 +85,9 @@ impl Process {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()?;
+        if let Some(pid) = child.id() {
+            processes.add(pid);
+        }
         let input = child.stdin.take().context("no extension input")?;
         let output = child.stdout.take().context("no extension output")?;
         Ok(Self {
@@ -109,6 +112,7 @@ pub(super) fn command(library: &Path) -> Result<Vec<OsString>> {
 pub(super) fn bridge(
     command: Vec<OsString>,
     inbox: std::sync::mpsc::Sender<Message>,
+    processes: Processes,
 ) -> mpsc::UnboundedSender<Request> {
     let (send, mut requests) = mpsc::unbounded_channel::<Request>();
     tokio::spawn(async move {
@@ -118,7 +122,7 @@ pub(super) fn bridge(
             tokio::select! {
                 request = requests.recv() => {
                     let Some(request) = request else { return };
-                    let sent = send_request(&mut process, &command, &request).await;
+                    let sent = send_request(&mut process, &command, &processes, &request).await;
                     match sent {
                         Ok(()) => { pending.insert(request.id); }
                         Err(error) => {
@@ -154,10 +158,11 @@ pub(super) fn bridge(
 async fn send_request(
     process: &mut Option<Process>,
     command: &[OsString],
+    processes: &Processes,
     request: &Request,
 ) -> Result<()> {
     if process.is_none() {
-        *process = Some(Process::start(command)?);
+        *process = Some(Process::start(command, processes)?);
     }
     let running = process.as_mut().context("no extension process")?;
     let line = json!({"id": request.id, "name": request.name, "args": request.args});
@@ -218,7 +223,11 @@ exit 3"#;
     #[tokio::test]
     async fn calls_events_and_a_crash_reach_the_plugin_thread() -> Result<()> {
         let (send, inbox) = std::sync::mpsc::channel();
-        let native = bridge(vec!["sh".into(), "-c".into(), FAKE.into()], send);
+        let native = bridge(
+            vec!["sh".into(), "-c".into(), FAKE.into()],
+            send,
+            Processes::default(),
+        );
         let request = |id| Request {
             id,
             name: "ping".into(),

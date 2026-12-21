@@ -1,5 +1,6 @@
-use crate::chat::turn::{SpeculativeTurn, TurnRunner};
+use crate::chat::turn::{Draft, TurnRunner};
 use crate::voice::latency::TurnTrace;
+use ene_core::speech_guide::SpeechGuide;
 use std::sync::Arc;
 
 use super::*;
@@ -39,7 +40,7 @@ pub(super) const HEAD_AFTER_QUICK_REPLY_INSTRUCTION: &str = "
 /// What one dialogue turn is started with.
 ///
 /// A spoken turn brings the timings of the listening half and, when it drafted
-/// an answer before committing, the draft itself.
+/// its quick reply before the speaker finished, the draft itself.
 #[derive(Default)]
 pub(super) struct TurnStart {
     pub(super) turn: String,
@@ -49,7 +50,7 @@ pub(super) struct TurnStart {
     /// to answer a backchannel instead of how to stay quiet for a group.
     pub(super) single_voice: bool,
     pub(super) trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-    pub(super) speculative: Option<SpeculativeTurn>,
+    pub(super) draft: Option<Draft>,
 }
 
 pub(super) async fn start_dialogue(
@@ -63,7 +64,7 @@ pub(super) async fn start_dialogue(
         trigger,
         single_voice,
         trace,
-        speculative,
+        draft,
     } = start;
     actor.cancel_turn(&companion.id).await;
     let connection = actor
@@ -78,25 +79,15 @@ pub(super) async fn start_dialogue(
                 text: "対話モデルを設定してください。".into(),
                 ..Default::default()
             })));
-            actor.turn_state(companion.id, turn, w::Outcome::Failed);
+            let retracted = actor.retract_failed(&companion.id, &turn, trigger).await;
+            actor.turn_state(companion.id, turn, w::Outcome::Failed, retracted);
             return Ok(());
         }
     };
-    let history_budget = actor
-        .models
-        .catalog
-        .context(&connection, &selection.model)
-        .unwrap_or(16_000);
+    let history_budget = history_budget(actor, &selection, &connection);
     let notices = actor.conversations.take_notices(&companion.id);
-    let mut context = conversation(
-        actor,
-        &companion,
-        &turn,
-        input,
-        history_budget as usize,
-        notices,
-    )
-    .await?;
+    let mut context =
+        conversation(actor, &companion, &turn, input, history_budget, notices).await?;
     if trigger == Trigger::Group {
         // A spoken turn one companion hears alone is told how to answer a
         // backchannel; a group is told how to stay quiet for the others.
@@ -121,20 +112,7 @@ pub(super) async fn start_dialogue(
     } else {
         None
     };
-    // The engine this turn speaks through is resolved here, while the actor is
-    // still in hand, so the spawned turn warms it without a round trip of its
-    // own. A scheduled turn is never heard, so it resolves nothing.
-    let speech = if trigger == Trigger::Schedule {
-        None
-    } else {
-        match crate::voice::speech_setup(actor, &companion.id).await {
-            Ok(setup) => setup,
-            Err(error) => {
-                tracing::debug!(%error, "the turn started without a speech setup");
-                None
-            }
-        }
-    };
+    let (speech, guide) = speech(actor, &companion.id, trigger, &mut context.system).await;
     let db = actor.db.clone();
     let cancel = actor.host.shutdown.child_token();
     actor.conversations.turns.insert(
@@ -145,7 +123,12 @@ pub(super) async fn start_dialogue(
             partial_text: String::new(),
         },
     );
-    actor.turn_state(companion.id.clone(), turn.clone(), w::Outcome::Running);
+    actor.turn_state(
+        companion.id.clone(),
+        turn.clone(),
+        w::Outcome::Running,
+        None,
+    );
     let runner = TurnRunner {
         host: actor.host.clone(),
         models: actor.models.clone(),
@@ -158,13 +141,14 @@ pub(super) async fn start_dialogue(
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: companion.id,
         turn,
-        direct: matches!(trigger, Trigger::User | Trigger::Group).then(|| context.input.clone()),
+        input: context.input.clone(),
         cancel,
         trigger,
         deferred: Default::default(),
+        guide,
     });
     actor.jobs.spawn(async move {
-        let result = Box::pin(runner.answer(&dialogue, &mut context, trace, speculative)).await;
+        let result = Box::pin(runner.answer(&dialogue, &mut context, trace, draft)).await;
         let memories = context.memories;
         let _closed = runner
             .host
@@ -174,6 +158,23 @@ pub(super) async fn start_dialogue(
             .await;
     });
     Ok(())
+}
+
+/// How much history a turn loads while it is still on the actor, from what the
+/// host already knows: the number the person set on the assignment, the
+/// catalog's row for the vendor, what the model id is known to hold elsewhere,
+/// then the default. Nothing is asked of the connection's server here; the
+/// prompt is fitted to the window resolved with it once the turn asks.
+fn history_budget(
+    actor: &Actor,
+    selection: &w::ModelSelection,
+    connection: &w::Connection,
+) -> usize {
+    actor.models.catalog.history_window(
+        connection,
+        &selection.model,
+        w::ModelParams::of(selection).context_window,
+    ) as usize
 }
 
 /// Whether `start` is a spoken turn that one companion answers alone, which is
@@ -188,36 +189,25 @@ fn spoken_alone(
     trigger == Trigger::Group && single_voice && trace.is_some()
 }
 
-/// The turn a spoken transcript is about to start, drafted before it commits.
+/// What a draft of the turn a spoken transcript is about to start answers
+/// from, built before the speaker has finished.
 ///
 /// The draft is built from the conversation as it stands: the committed turn
 /// adds the user message afterwards and asks the same question, so the draft's
 /// answer is the one it would have streamed itself.
-pub(super) async fn speculative_plan(
+pub(super) async fn draft_plan(
     actor: &mut Actor,
     companion: &w::Companion,
     text: String,
-) -> Result<SpeculativePlan> {
+) -> Result<DraftPlan> {
     let (selection, connection) = actor
         .selection(companion, model_selection::Role::Dialogue)
         .await?;
-    let history_budget = actor
-        .models
-        .catalog
-        .context(&connection, &selection.model)
-        .unwrap_or(16_000);
+    let history_budget = history_budget(actor, &selection, &connection);
     // The draft leaves the queued notices to the committed turn: dropping a
-    // draft must not take a notice with it, so a turn that has one answers
-    // without the draft.
-    let mut context = conversation(
-        actor,
-        companion,
-        &id(),
-        text,
-        history_budget as usize,
-        Vec::new(),
-    )
-    .await?;
+    // draft must not take a notice with it.
+    let mut context =
+        conversation(actor, companion, &id(), text, history_budget, Vec::new()).await?;
     // A draft is only ever made for the one companion that hears the spoken
     // turn, so it answers with the same single-companion instruction the
     // committed turn will.
@@ -226,23 +216,27 @@ pub(super) async fn speculative_plan(
         .selection(companion, model_selection::Role::Embedding)
         .await
         .ok();
-    Ok(SpeculativePlan {
+    let quick_reply = actor
+        .selection(companion, model_selection::Role::QuickReply)
+        .await
+        .ok();
+    Ok(DraftPlan {
         models: actor.models.clone(),
         db: actor.db.clone(),
         companion_id: companion.id.clone(),
-        dialogue: (selection, connection),
         embedding,
+        quick_reply,
         context,
     })
 }
 
-/// Everything a draft answers from, resolved before the client commits.
-pub(super) struct SpeculativePlan {
+/// Everything a draft answers from, resolved before the speaker finished.
+pub(super) struct DraftPlan {
     pub(super) models: crate::model::Models,
     pub(super) db: sqlx::SqlitePool,
     pub(super) companion_id: String,
-    pub(super) dialogue: (w::ModelSelection, w::Connection),
     pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
+    pub(super) quick_reply: Option<(w::ModelSelection, w::Connection)>,
     pub(super) context: Conversation,
 }
 
@@ -258,8 +252,9 @@ async fn conversation(
     ene_core::mind::expire_emotion(&mut mind.emotion, mind.observed_at, now());
     let memories = crate::memory::recall(actor, &companion.id, &input).await?;
     let observation = actor
-        .observations
-        .get(&companion.id)
+        .activations
+        .get(companion.id.as_str())
+        .and_then(|active| actor.observations.get(&active.device_id))
         .and_then(|current| current.value.clone());
     let journal = actor.journal(&companion.id).await?;
     journal.restore_summary().await?;
@@ -316,7 +311,25 @@ async fn finish_dialogue(
     };
     actor.conversations.turns.remove(&dialogue.companion);
     actor.conversations.clean_group(&dialogue.turn);
-    actor.turn_state(dialogue.companion.clone(), dialogue.turn.clone(), outcome);
+    // The turn is over: what a person allowed for it and the cards it left go.
+    if actor.approvals.revoke(&dialogue.companion, &dialogue.turn) != 0 {
+        actor.announce_snapshot().await?;
+    }
+    // A turn that failed before anything answered gives its message back; a
+    // cancelled or superseded one never reaches here and keeps it.
+    let retracted = if outcome == w::Outcome::Failed {
+        actor
+            .retract_failed(&dialogue.companion, &dialogue.turn, dialogue.trigger)
+            .await
+    } else {
+        None
+    };
+    actor.turn_state(
+        dialogue.companion.clone(),
+        dialogue.turn.clone(),
+        outcome,
+        retracted,
+    );
     if outcome == w::Outcome::Completed
         && let Some(usage) = usage
     {
@@ -335,8 +348,9 @@ async fn persist_dialogue(
     let reply =
         !text.trim().is_empty() && text.trim() != "<silent/>" && actor.claim(dialogue).await;
     if reply {
-        append_reply(actor, dialogue, &text).await?;
-        notify_character(actor, &dialogue.companion, &text).await;
+        let shown = dialogue.guide.strip(&text);
+        append_reply(actor, dialogue, &shown).await?;
+        notify_character(actor, &dialogue.companion, &shown).await;
     }
     if dialogue.trigger == Trigger::Schedule {
         crate::schedule::complete_schedule(actor, &dialogue.turn).await?;
@@ -370,10 +384,13 @@ async fn record_injection(
         .await
 }
 
-/// Appends a reply to the journal, opening it with the host's trigger
-/// message when the turn came from a notice rather than the user.
+/// Appends a reply to the journal, opening it with what started the turn when
+/// the turn came from a notice rather than the user.
+///
+/// The trigger is the turn's own input, so the next prompt reads what this turn
+/// actually answered instead of a host event with no content.
 async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Result<()> {
-    if dialogue.direct.is_none()
+    if dialogue.direct().is_none()
         && !actor
             .journal(&dialogue.companion)
             .await?
@@ -387,7 +404,7 @@ async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Res
                     id: id(),
                     turn_id: dialogue.turn.clone(),
                     role: Role::Trigger,
-                    text: "ホストからの通知".into(),
+                    text: dialogue.input.clone(),
                     time: now(),
                 },
                 None,
@@ -424,6 +441,35 @@ async fn notify_character(actor: &mut Actor, companion: &str, text: &str) {
     }
 }
 
+/// The engine this turn speaks through, resolved while the actor is still in
+/// hand so the spawned turn warms it without a round trip of its own, and how
+/// its speech model wants the reply written, which `system` is told. A
+/// scheduled turn is never heard, so it resolves nothing.
+async fn speech(
+    actor: &mut Actor,
+    companion: &str,
+    trigger: Trigger,
+    system: &mut String,
+) -> (Option<crate::voice::SpeechSetup>, SpeechGuide) {
+    if trigger == Trigger::Schedule {
+        return (None, SpeechGuide::default());
+    }
+    let setup = match crate::voice::speech_setup(actor, companion).await {
+        Ok(Some(setup)) => setup,
+        Ok(None) => return (None, SpeechGuide::default()),
+        Err(error) => {
+            tracing::debug!(%error, "the turn started without a speech setup");
+            return (None, SpeechGuide::default());
+        }
+    };
+    let guide = setup.guide();
+    if !guide.instructions.is_empty() {
+        system.push('\n');
+        system.push_str(&guide.instructions);
+    }
+    (Some(setup), guide)
+}
+
 impl Conversation {
     pub(super) fn prompt<'a>(&'a self, dynamic: &'a str, input: &'a str) -> Prompt<'a> {
         Prompt {
@@ -457,6 +503,80 @@ pub(super) fn dynamic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_finished_turn_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let cancel = actor.host.shutdown.child_token();
+                actor.conversations.turns.insert(
+                    "ene".into(),
+                    Turn {
+                        id: "turn".into(),
+                        cancel: cancel.clone(),
+                        partial_text: String::new(),
+                    },
+                );
+                actor.approvals.for_run.push(crate::state::RunGrant {
+                    companion: "ene".into(),
+                    run: "turn".into(),
+                    receiver: "workspace/local".into(),
+                    operation: "work.write".into(),
+                    device: String::new(),
+                    revision: actor.approvals.revision,
+                });
+                let (response, answered) = tokio::sync::oneshot::channel();
+                actor.approvals.pending.insert(
+                    "card".into(),
+                    crate::approval::Pending {
+                        card: w::Approval {
+                            id: "card".into(),
+                            companion_id: "ene".into(),
+                            run_id: "turn".into(),
+                            ..Default::default()
+                        },
+                        response,
+                    },
+                );
+                let dialogue = Dialogue {
+                    companion: "ene".into(),
+                    turn: "turn".into(),
+                    input: "hello".into(),
+                    cancel,
+                    trigger: Trigger::User,
+                    deferred: Default::default(),
+                    guide: Default::default(),
+                };
+                // What a failed turn answers has nothing to withdraw, but its
+                // grants go all the same.
+                finish_dialogue(actor, &dialogue, Vec::new(), Err(anyhow::anyhow!("boom"))).await?;
+                assert!(
+                    !actor.conversations.turns.contains_key("ene"),
+                    "the turn is over"
+                );
+                assert!(
+                    actor.approvals.for_run.is_empty(),
+                    "what it was allowed for goes with it"
+                );
+                assert!(
+                    actor.approvals.pending.is_empty(),
+                    "a card for a finished turn is answered no"
+                );
+                // A withdrawn card falls shut: the wait reads that as a no.
+                assert!(
+                    !answered.await.unwrap_or(false),
+                    "the waiting card is refused"
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
 
     #[test]
     fn a_queued_notice_reaches_the_dynamic_context_only_once() -> Result<()> {

@@ -1804,19 +1804,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "core-graphics"
-version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "064badf302c3194842cf2c5d61f56cc88e54a759313879cdf03abdd27d0c3b97"
-dependencies = [
- "bitflags 2.13.2",
- "core-foundation 0.10.1",
- "core-graphics-types 0.2.0",
- "foreign-types 0.5.0",
- "libc",
-]
-
-[[package]]
 name = "core-graphics-helmer-fork"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2495,6 +2482,7 @@ dependencies = [
  "ene-vrm-wgpu",
  "ene-workspace",
  "exwlshellev",
+ "flate2",
  "flume",
  "futures-util",
  "glam",
@@ -2507,6 +2495,7 @@ dependencies = [
  "private-fs",
  "regex",
  "reqwest",
+ "rmcp",
  "rquickjs",
  "rtrb",
  "rustix 1.1.6",
@@ -2515,6 +2504,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sonora-aec3",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2528,6 +2518,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "wgpu",
  "winit",
+ "zip",
 ]
 
 [[package]]
@@ -2609,18 +2600,14 @@ name = "ene-platform-os"
 version = "0.1.8"
 dependencies = [
  "anyhow",
- "ashpd 0.14.3",
- "enigo",
  "image",
  "ksni",
  "libloading 0.9.1",
  "raw-window-handle",
  "rustix 1.1.6",
- "serde",
  "tokio",
  "tracing",
  "tray-icon",
- "url",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -2635,6 +2622,7 @@ name = "ene-rpc"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "buffa",
  "connectrpc",
  "connectrpc-build",
@@ -2689,27 +2677,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows 0.101.0",
-]
-
-[[package]]
-name = "enigo"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71c6c56e50f7acae2906a0dcbb34529ca647e40421119ad5d12e7f8ba6e50010"
-dependencies = [
- "core-foundation 0.10.1",
- "core-graphics 0.25.0",
- "foreign-types-shared 0.3.1",
- "libc",
- "log",
- "nom 8.0.0",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "windows 0.61.3",
- "x11rb 0.13.2",
- "xkbcommon 0.9.0",
- "xkeysym",
 ]
 
 [[package]]
@@ -3790,7 +3757,7 @@ dependencies = [
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "x11rb 0.13.2",
- "xkbcommon 0.8.0",
+ "xkbcommon",
  "zed-scap",
  "zed-xim",
 ]
@@ -4209,7 +4176,7 @@ dependencies = [
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "x11rb 0.13.2",
- "xkbcommon 0.8.0",
+ "xkbcommon",
  "zed-scap",
  "zed-xim",
 ]
@@ -9294,7 +9261,7 @@ dependencies = [
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wayland-scanner",
- "xkbcommon 0.8.0",
+ "xkbcommon",
  "xkeysym",
 ]
 
@@ -12270,17 +12237,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d66ca9352cbd4eecbbc40871d8a11b4ac8107cfc528a6e14d7c19c69d0e1ac9"
 dependencies = [
  "as-raw-xcb-connection",
- "libc",
- "memmap2",
- "xkeysym",
-]
-
-[[package]]
-name = "xkbcommon"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a974f48060a14e95705c01f24ad9c3345022f4d97441b8a36beb7ed5c4a02d"
-dependencies = [
  "libc",
  "memmap2",
  "xkeysym",

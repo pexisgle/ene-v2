@@ -204,14 +204,14 @@ cargo run --locked -p ene-client -- --connect-only --connection "$scratch/runtim
 
 Capture a baseline with `snapshot companion-before-desktop` in the drive terminal.
 In Settings, open `コンパニオン` and choose `編集` on the companion row above
-`追加`. Change `名前` to `Verification Desktop` and set `表示サイズ` to `110`.
+`追加`. Change `名前` to `Verification Desktop`.
 Scroll to `確定` and save. Reopen the form and save a screenshot of the values in
 `evidence/`. If a Wayland window capture fails, capture the composited output and
 crop the image to the scratch Settings window.
 
-Capture `snapshot companion-after-desktop`. Require the same companion ID and
-character ID, the new name, `avatarOverride.sizePercent` of `110`, and a revision
-greater than the baseline.
+Capture `snapshot companion-after-desktop`. Require the same companion ID, the
+new name, and a revision greater than the baseline. The avatar size is kept on
+the device, so it never appears in the snapshot.
 
 Quit the scratch desktop when the name is verified. If your desktop has a
 StatusNotifierItem host, use `ene を終了` in the tray. You can also close the

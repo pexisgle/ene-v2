@@ -25,11 +25,15 @@ Source: "{#BuildDir}\ene-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; The repository's assets folder ships as is: characters and motions.
 Source: "..\..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs
+; Bundled desktop plugins sit beside the executable. The person turns them on in
+; the settings, and only then is anything downloaded.
+Source: "..\..\plugins\computer-use\*"; DestDir: "{app}\plugins\computer-use"; Flags: ignoreversion recursesubdirs
 
 [InstallDelete]
 Type: files; Name: "{app}\ene-desktop.exe"
 Type: files; Name: "{app}\ene-avatar.exe"
-; Earlier releases shipped Wasm provider plugins here; none are bundled now.
+; Earlier releases shipped Wasm provider plugins here; the folder now holds the
+; bundled desktop plugins, which are copied in again below.
 Type: filesandordirs; Name: "{app}\plugins"
 Type: files; Name: "{app}\ene-bundled-files.txt"
 ; The default character moved to assets\characters\ene and motions to assets\motions.

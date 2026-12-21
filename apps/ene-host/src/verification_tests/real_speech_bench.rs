@@ -63,14 +63,7 @@ fn ms(duration: Duration) -> u64 {
 /// Registers the audio fixture device and activates each companion on it.
 /// Returns the generation of the last activation.
 async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
-    crate::device::register_device(
-        actor,
-        w::Device {
-            id: "test-audio".into(),
-            ..Default::default()
-        },
-    )
-    .await?;
+    crate::device::connect(actor, "test-audio", vec![]).await?;
     let mut generation = 0;
     for companion in companions {
         generation = crate::device::activate(
@@ -186,7 +179,7 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
                     connection_id: voice.id.clone(),
                     ..Default::default()
                 });
-                companion.voice = "3".into();
+                speak_as(&mut companion, "3");
                 actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, voice.id))
@@ -196,16 +189,17 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
     let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
     // Asking the engine for its voices proves it answers before a turn starts.
-    let voices = w::SettingsServiceClient::new(http.clone(), config.clone())
-        .models(w::ModelListRequest {
+    let voices = w::ProviderServiceClient::new(http.clone(), config.clone())
+        .get_model(w::ModelListRequest {
             id: engine_id,
             role: Role::Synthesis.into(),
+            model: "voicevox".into(),
             ..Default::default()
         })
         .await?
         .into_owned();
     anyhow::ensure!(
-        voices.ids.iter().any(|id| id.starts_with("3:")),
+        voices.voices.voices.iter().any(|voice| voice.id == "3"),
         "the engine does not advertise speaker 3"
     );
     Ok(Bench {

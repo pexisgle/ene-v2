@@ -60,12 +60,6 @@ pub(super) fn navigation(settings: &Settings, theme: &Theme, cx: &Context<Window
                     let press = widgets::deferred(cx, move |window, _, cx| {
                         if window.editor().connection_page != page {
                             window.editor().show_connections(page);
-                            if page == Local {
-                                window.apply_settings(
-                                    Action::Local(crate::network::LocalAction::Refresh),
-                                    cx,
-                                );
-                            }
                             cx.notify();
                         }
                     });
@@ -129,7 +123,7 @@ pub(super) fn render(
         );
     }
     if page == Local {
-        return local_models::page(settings, studio, cx);
+        return local_models::page(settings, cx);
     }
     if page == Models {
         return snapshot

@@ -42,42 +42,22 @@ struct Space {
 
 impl Space {
     /// The fingerprint of everything that decides what a stored vector means:
-    /// the adapter, the normalized endpoint, the model, its canonical options,
-    /// the width, and the preprocessing generation.
+    /// the provider, the normalized endpoint, the model, the model's own
+    /// settings, the width, and the preprocessing generation.
     ///
-    /// A connection's name and revision are deliberately absent. Renaming a
-    /// connection or rotating its credential leaves every part of the meaning
-    /// untouched, so persisted vectors survive both.
+    /// The connection's name, revision and provider settings are deliberately
+    /// absent: renaming it, rotating its credential or choosing another API
+    /// leaves every part of the meaning untouched, so stored vectors survive.
     fn of(model: &Model, dimensions: usize) -> Result<Self> {
-        let mut options =
-            serde_json::from_str::<serde_json::Value>(model.connection.options_json.trim())
-                .ok()
-                .filter(serde_json::Value::is_object)
-                .unwrap_or_else(|| serde_json::json!({}));
-        // A compatible server's completion API has no say in its vectors, and
-        // `openai-compatible` connections were `openai` ones before the two
-        // were told apart: neither may orphan the vectors already stored.
-        let adapter = match model.connection.adapter.trim() {
-            "openai-compatible" => {
-                if let Some(options) = options.as_object_mut() {
-                    options.remove("api");
-                }
-                "openai"
-            }
-            adapter => adapter,
-        };
-        let mut canonical = serde_json::json!({
-            "adapter": adapter,
-            "endpoint": model.connection.endpoint.trim_end_matches('/'),
+        let connection = &model.connection;
+        let canonical = serde_json::json!({
+            "provider": [connection.adapter, connection.plugin_id, connection.provider],
+            "endpoint": connection.endpoint.trim_end_matches('/'),
             "model": model.selection.model.trim(),
-            "options": options,
+            "params": model.params,
             "dimensions": dimensions,
             "preprocessing": PREP,
         });
-        if model.connection.adapter == "plugin" {
-            canonical["plugin"] =
-                serde_json::json!([model.connection.plugin_id, model.connection.provider]);
-        }
         Ok(Self {
             id: store::fingerprint(&canonical)?,
             dimensions,
@@ -99,7 +79,7 @@ async fn embedding_of(
         .pop()
         .ok_or_else(|| anyhow::anyhow!("invalid query embedding"))?;
     let space = Space::of(model, query.len())?;
-    if model.selection.dimensions == 0 {
+    if model.params.dimensions() == 0 {
         record_dimensions(db, model, space.dimensions).await?;
     }
     Ok((space, query))
@@ -504,7 +484,11 @@ mod tests {
             role: Role::Embedding.into(),
             connection_id: connection.id.clone(),
             model: "fixture".into(),
-            dimensions,
+            params_json: ene_rpc::ModelParams {
+                dimensions: (dimensions != 0).then_some(dimensions),
+                ..Default::default()
+            }
+            .to_json(),
             ..Default::default()
         };
         models.model(selection, connection).await
@@ -547,7 +531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_renamed_connection_keeps_its_embedding_space() -> Result<()> {
+    async fn only_what_changes_a_vector_changes_its_embedding_space() -> Result<()> {
         let state = tempfile::tempdir()?;
         let db = store::open(state.path()).await?;
         let model = embedding_model(&db, state.path(), "https://api.example/v1/", 8).await?;
@@ -556,14 +540,10 @@ mod tests {
         renamed.connection.name = "renamed".into();
         renamed.connection.revision = 9;
         assert_eq!(space, Space::of(&renamed, 8)?.id);
-        // Neither the completion API nor the split of `openai` connections
-        // into `openai-compatible` ones changes what a vector means.
+        // No provider setting changes what a vector means.
         let mut responses = model.clone();
-        responses.connection.options_json = r#"{"api":"responses"}"#.into();
+        responses.connection.options_json = r#"{"api":"responses","path":"/x"}"#.into();
         assert_eq!(space, Space::of(&responses, 8)?.id);
-        let mut before_split = model.clone();
-        before_split.connection.adapter = "openai".into();
-        assert_eq!(space, Space::of(&before_split, 8)?.id);
         // Anything that changes what a vector means still changes the space.
         let mut moved = model.clone();
         moved.connection.endpoint = "https://other.example/v1".into();
@@ -572,6 +552,10 @@ mod tests {
         other.selection.model = "another-model".into();
         assert_ne!(space, Space::of(&other, 8)?.id);
         assert_ne!(space, Space::of(&model, 4)?.id);
+        // The model's own settings do.
+        let mut pinned = model.clone();
+        pinned.params.dimensions = Some(16);
+        assert_ne!(space, Space::of(&pinned, 8)?.id);
         Ok(())
     }
 

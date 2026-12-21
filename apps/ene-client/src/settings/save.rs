@@ -92,17 +92,7 @@ pub(super) fn save_form(
         Form::Plugin if drafts.text(0).is_empty() => {
             Err("プラグインのフォルダーを選んでください。")
         }
-        Form::Plugin => {
-            let target = settings.target();
-            let installed = settings.data.plugins.iter().find(|p| p.id == target);
-            if !target.is_empty() && installed.is_none() {
-                Err("更新対象のプラグインが見つかりません。")
-            } else {
-                let mut plugin = installed.cloned().unwrap_or_default();
-                plugin.path = drafts.text(0);
-                Ok(Action::PutPlugin(plugin))
-            }
-        }
+        Form::Plugin => Ok(Action::InstallPlugin(PathBuf::from(drafts.text(0)))),
         Form::ClientPlugin => {
             client_plugin_action(&drafts).ok_or("プラグインのフォルダーを選んでください。")
         }
@@ -171,11 +161,10 @@ fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
     if secret.is_empty() {
         return None;
     }
-    Some(Action::Credential(w::CredentialChange {
-        connection_id: settings.connection.id.clone(),
-        secret: Some(secret),
-        ..Default::default()
-    }))
+    Some(Action::PutConnection(
+        settings.connection.clone(),
+        Some(secret),
+    ))
 }
 
 fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {
@@ -194,54 +183,36 @@ fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static 
         })
         .into();
         companion.avatar = drafts.text(7);
-        companion.voice = drafts.text(8);
-        companion.voice_tuning = Some(w::VoiceTuning {
-            speed: tuning(&drafts.text(9), 1.0, 0.5, 2.0),
-            pitch: tuning(&drafts.text(10), 0.0, -0.15, 0.15),
-            style: drafts.text(11),
+        let params_json = drafts.text(10);
+        if !params_json.trim().is_empty()
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&params_json)
+                .is_err()
+        {
+            return Err("声の設定の JSON を確認してください。");
+        }
+        // The voice belongs to the speech model the companion speaks with now;
+        // the voices it keeps for other models stay as they are.
+        let model = super::companion_form::speech_model(&companion);
+        companion.voices.retain(|voice| voice.model != model);
+        companion.voices.push(w::Voice {
+            model,
+            voice: drafts.text(8),
+            speed: Some(tuning(&drafts.text(9), 1.0, 0.5, 2.0)),
+            params_json,
             ..Default::default()
-        })
-        .into();
+        });
     } else {
-        let model = drafts.text(0);
-        let previous = companion
-            .models
-            .iter()
-            .find(|m| {
-                m.role == settings.role
-                    && m.connection_id == settings.connection.id
-                    && m.model == model
-            })
-            .cloned()
-            .unwrap_or_default();
-        companion.models.retain(|model| model.role != settings.role);
-        companion.models.push(super::role_editor::selection(
+        let selection = super::role_editor::selection(
             settings.role,
             settings.connection.id.clone(),
-            model,
-            dimensions(drafts, settings.role),
-            settings.reasoning_effort,
-            previous,
-        ));
+            drafts.text(0),
+            &drafts.text(1),
+        )
+        .ok_or("モデルの設定の JSON を確認してください。")?;
+        companion.models.retain(|model| model.role != settings.role);
+        companion.models.push(selection);
     }
     Ok(Action::PutCompanion(companion))
-}
-
-/// The vector width an embedding assignment pins, `0` for every other role.
-fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
-    if role != Role::Embedding {
-        return 0;
-    }
-    let fixed = super::role_editor::model_dimensions(
-        &drafts.settings.presets,
-        &drafts.settings.connection,
-        &drafts.text(0),
-    );
-    if fixed != 0 {
-        fixed
-    } else {
-        drafts.text(1).parse::<u32>().unwrap_or_default()
-    }
 }
 
 fn policy_action(drafts: &Drafts<'_>) -> Action {
@@ -255,6 +226,7 @@ fn rule_action(drafts: &Drafts<'_>) -> Action {
     Action::PutRule(w::Rule {
         operation: drafts.text(0),
         pattern: drafts.text(1),
+        receiver: drafts.text(2),
         effect: drafts.settings.rule_effect.into(),
         ..Default::default()
     })
