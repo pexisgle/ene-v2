@@ -6,7 +6,7 @@
 //! instead, which costs no round-trip at all.
 
 use super::Tuning;
-use crate::model::Model;
+use crate::model::{Adapter, Model};
 use anyhow::{Context as _, Result, ensure};
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
@@ -37,7 +37,7 @@ pub(crate) async fn synthesize(
 ) -> Result<(Vec<u8>, u32)> {
     // A VOICEVOX engine answers one sentence in a single piece already, so its
     // own buffered call is the whole sentence this asks for.
-    if model.is_voicevox() {
+    if let Adapter::Voicevox = model.adapter {
         return tokio::select! {
             () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
             clip = super::voicevox::synthesize(model, text, &voice, tuning) => clip,
@@ -115,7 +115,7 @@ pub(super) fn samples<'a>(
                 flag.store(true, Ordering::Relaxed);
             }
             yield (pcm, rate);
-        } else if let Some(plugin) = model.plugin() {
+        } else if let Adapter::Plugin(plugin) = &model.adapter {
             // A plugin answers a sentence in full, with nothing to stream.
             await_gate(gate.take(), cancel).await?;
             let clip = tokio::select! {
@@ -138,7 +138,7 @@ pub(super) fn samples<'a>(
             }
         } else {
             // VOICEVOX and an OpenAI-compatible server answer in pieces.
-            let mut parts: SampleStream<'a> = if model.is_voicevox() {
+            let mut parts: SampleStream<'a> = if let Adapter::Voicevox = model.adapter {
                 // The engine holds its own request behind the gate, so its
                 // audio query runs while the previous sentence still plays.
                 Box::pin(super::voicevox::synthesize_stream_gated(

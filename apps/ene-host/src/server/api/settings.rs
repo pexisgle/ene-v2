@@ -80,24 +80,17 @@ impl w::SettingsService for Api {
         let id = query.id;
         let (models, connection) = self.connection(id).await?;
         let connection_revision = connection.revision;
-        let model = models
-            .model(
-                w::ModelSelection {
-                    role: query.role,
-                    ..Default::default()
-                },
-                connection,
-            )
+        let ids = models
+            .list(query.role.as_known(), connection.clone())
             .await
             .map_err(rpc)?;
-        let ids = model.models().await.map_err(rpc)?;
         let reasoning = ids
             .iter()
             .map(|id| w::ModelReasoning {
                 id: id.clone(),
                 levels: models
                     .catalog
-                    .reasoning_levels(&model.connection, id)
+                    .reasoning_levels(&connection, id)
                     .into_iter()
                     .map(Into::into)
                     .collect(),
@@ -266,12 +259,7 @@ async fn check(
             }
         }
     } else {
-        let model = models
-            .model(w::ModelSelection::default(), connection)
-            .await
-            .map_err(rpc)?;
-        models.verify_openrouter_key(&model).await.map_err(rpc)?;
-        model.models().await.map_err(rpc)?;
+        models.list(None, connection).await.map_err(rpc)?;
     }
     Ok(0)
 }

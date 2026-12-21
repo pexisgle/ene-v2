@@ -45,7 +45,6 @@ pub(crate) const ADAPTER: &str = "local";
 /// Memory a CPU model leaves free for everything else when it starts.
 const START_RESERVE_MB: u64 = 1024;
 /// One mebibyte, as the launch estimates weigh a model.
-const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Installed {
@@ -167,12 +166,10 @@ impl Local {
     }
 
     /// Starts the server for `model` when it is not running and returns where
-    /// it listens. `model` is a catalog id or an operator-supplied one.
+    /// it listens.
     pub(crate) async fn ensure(&self, model: &str, cancel: &CancellationToken) -> Result<Endpoint> {
-        let launch = match catalog::spec(model) {
-            Some(spec) => self.catalog_launch(spec, model).await?,
-            None => self.custom_launch(model).await?,
-        };
+        let spec = catalog::spec(model).ok_or_else(|| invalid("unknown local model"))?;
+        let launch = self.catalog_launch(spec, model).await?;
         self.0.servers.ensure(launch, cancel).await
     }
 
@@ -205,9 +202,7 @@ impl Local {
             id: spec.id.to_owned(),
             engine: spec.engine,
             memory_mb: spec.memory_mb,
-            spec: Some(spec),
-            model_arg: None,
-            speech_model_dir: self.speech_model_dir(spec.engine),
+            spec,
             subcommand: subcommand(&program, spec.engine),
             program,
             files,
@@ -226,80 +221,6 @@ impl Local {
             },
             gpu_margin_mb: budget.gpu_margin_mb,
         })
-    }
-
-    /// The launch of a model the operator named directly: a speech.cpp model
-    /// spec or a weights file on disk. It is never resident, so it loads
-    /// when asked and unloads soon after.
-    async fn custom_launch(&self, model: &str) -> Result<supervisor::Launch> {
-        let custom = supervisor::resolve_custom_model(model)
-            .ok_or_else(|| invalid("unknown local model"))?;
-        // llama.cpp and whisper.cpp need their weights on disk; speech.cpp
-        // resolves its own catalog and Hugging Face ids, which name no file,
-        // and a local one must be the GGUF it loads.
-        let weights = match custom.engine {
-            Engine::Speech => match &custom.local_file {
-                None => None,
-                Some(file) if is_gguf(file) => Some(file.clone()),
-                Some(_) => bail!(ApiError(
-                    ErrorCode::FailedPrecondition,
-                    "the local model file does not exist",
-                )),
-            },
-            Engine::Llama | Engine::Whisper => match &custom.local_file {
-                Some(file) if file.is_file() => Some(file.clone()),
-                _ => bail!(ApiError(
-                    ErrorCode::FailedPrecondition,
-                    "the local model file does not exist",
-                )),
-            },
-        };
-        // A file on disk weighs its size plus its compute buffers; a model
-        // speech.cpp downloads itself is assumed to weigh about this much
-        // until the server reports otherwise.
-        let memory_mb = match &weights {
-            Some(file) => std::fs::metadata(file)?.len().div_ceil(MIB) + 512,
-            None => 1500,
-        };
-        let program = self.server_program(custom.engine)?;
-        let hardware = self.hardware().await;
-        let budget = self.budget(&hardware);
-        let gpu = self.engine_on_gpu(custom.engine, memory_mb, false, &budget);
-        if !gpu && !self.0.servers.running(model).await {
-            self.check_room(memory_mb, false).await?;
-        }
-        Ok(supervisor::Launch {
-            id: model.to_owned(),
-            engine: custom.engine,
-            memory_mb,
-            spec: None,
-            model_arg: (custom.engine == Engine::Speech && weights.is_none())
-                .then(|| custom.arg.clone()),
-            speech_model_dir: self.speech_model_dir(custom.engine),
-            subcommand: subcommand(&program, custom.engine),
-            program,
-            files: weights.into_iter().collect(),
-            gpu,
-            resident: false,
-            cpu_budget_mb: budget.on_demand_cpu_mb,
-            gpu_budget_mb: budget.on_demand_gpu_mb,
-            cache_ram_mb: budget.cache_ram_mb,
-            threads: budget.threads,
-            gpu_margin_mb: budget.gpu_margin_mb,
-        })
-    }
-
-    /// Starts `model`'s server in the background, so the turn that first needs
-    /// it does not wait for a load. A failure is logged and forgotten: the next
-    /// use starts the model again.
-    #[allow(dead_code, reason = "the voice turn pre-warms its models through this")]
-    pub(crate) fn warm(&self, model: String) {
-        let local = self.clone();
-        drop(tokio::spawn(async move {
-            if let Err(error) = local.ensure(&model, &CancellationToken::new()).await {
-                tracing::debug!(%error, "local model could not be warmed");
-            }
-        }));
     }
 
     /// Whether `spec` runs on the GPU under the current budget: only with a
@@ -331,17 +252,6 @@ impl Local {
             budget.on_demand_gpu_mb
         };
         backend != Backend::Cpu && memory_mb <= share
-    }
-
-    /// Where speech.cpp keeps the models it downloads itself, created on
-    /// demand; the server reads the folder from its environment.
-    fn speech_model_dir(&self, engine: Engine) -> Option<PathBuf> {
-        if engine != Engine::Speech {
-            return None;
-        }
-        let dir = self.root().join("models/speech");
-        drop(std::fs::create_dir_all(&dir));
-        Some(dir)
     }
 
     /// Refuses to start a CPU model the free memory cannot hold, counting what
@@ -1209,23 +1119,6 @@ fn prebuilt(engine: Engine, target: &source::Target) -> bool {
     source::select(engine, target, &names).is_some()
 }
 
-/// Whether `path` is an existing GGUF file.
-fn is_gguf(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-}
-
-/// The engine that serves `model`: its catalog entry's, or the one an
-/// operator-supplied name resolves to, defaulting to whisper.cpp.
-pub(crate) fn engine_for_model(model: &str) -> Engine {
-    catalog::spec(model).map_or_else(
-        || supervisor::resolve_custom_model(model).map_or(Engine::Whisper, |custom| custom.engine),
-        |spec| spec.engine,
-    )
-}
-
 /// The subcommand a combined executable needs to serve.
 fn subcommand(program: &Path, engine: Engine) -> Option<&'static str> {
     let stem = program.file_stem()?.to_str()?;
@@ -1445,27 +1338,6 @@ mod tests {
             engine_backend(Engine::Whisper, &linux, Backend::Cuda),
             Backend::Cpu
         );
-    }
-
-    #[test]
-    fn every_model_names_the_engine_that_serves_it() {
-        let catalog_speech = catalog::spec("parakeet-tdt-ctc-0.6b-ja-dialogue")
-            .expect("catalog")
-            .engine;
-        assert_eq!(catalog_speech, Engine::Speech);
-        assert_eq!(
-            engine_for_model("parakeet-tdt-ctc-0.6b-ja-dialogue"),
-            Engine::Speech
-        );
-        assert_eq!(engine_for_model("qwen3-asr-0.6b"), Engine::Llama);
-        assert_eq!(engine_for_model("whisper-small"), Engine::Whisper);
-        assert_eq!(engine_for_model("speech:reazonspeech-v2"), Engine::Speech);
-        assert_eq!(engine_for_model("llama:/m/w.gguf"), Engine::Llama);
-        assert_eq!(engine_for_model("whisper:/m/s.bin"), Engine::Whisper);
-        assert_eq!(engine_for_model("/m/w.gguf"), Engine::Llama);
-        assert_eq!(engine_for_model("/m/s.bin"), Engine::Whisper);
-        // An unknown name defaults to the engine every platform runs.
-        assert_eq!(engine_for_model("no-such-model"), Engine::Whisper);
     }
 
     #[test]

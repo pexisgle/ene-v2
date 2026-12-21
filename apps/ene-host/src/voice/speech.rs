@@ -85,7 +85,6 @@ pub(crate) struct Utterance {
     pub(super) tuning: Tuning,
     /// The engine, when the turn resolved it before this utterance started.
     pub(super) model: Option<Model>,
-    pub(super) adapter: Option<&'static str>,
     /// Raised when the engine answered from the phrase cache.
     pub(super) cache_hit: Arc<AtomicBool>,
     pub(super) trace: Option<Arc<parking_lot::Mutex<super::latency::TurnTrace>>>,
@@ -124,14 +123,6 @@ impl Utterance {
 struct Engine {
     model: Arc<Model>,
     tuning: Tuning,
-    adapter: &'static str,
-}
-
-impl Engine {
-    /// The name a trace reports this engine by.
-    fn adapter(&self) -> &'static str {
-        self.adapter
-    }
 }
 
 /// The signal one sentence gives the sentence after it.
@@ -229,14 +220,14 @@ async fn stream_sentences(
             last_final.store(true, Ordering::SeqCst);
             futures_util::future::join(
                 forward(session, utterance, queue, handoff),
-                play(played, utterance, engine.adapter(), &last_final),
+                play(played, utterance, engine.model.protocol(), &last_final),
             )
             .await
         }
         None => {
             futures_util::future::join(
                 produce(&engine, utterance, queue, handoff, &last_final),
-                play(played, utterance, engine.adapter(), &last_final),
+                play(played, utterance, engine.model.protocol(), &last_final),
             )
             .await
         }
@@ -355,13 +346,9 @@ async fn resolve_engine(
             }
         }
     };
-    let adapter = utterance
-        .adapter
-        .unwrap_or_else(|| super::adapter_of(&model));
     Some(Engine {
         model: Arc::new(model),
         tuning,
-        adapter,
     })
 }
 
