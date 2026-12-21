@@ -1,4 +1,4 @@
-use crate::chat::turn::{SpeculativeTurn, TurnRunner};
+use crate::chat::turn::{Draft, TurnRunner};
 use crate::voice::latency::TurnTrace;
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ pub(super) const HEAD_AFTER_QUICK_REPLY_INSTRUCTION: &str = "
 /// What one dialogue turn is started with.
 ///
 /// A spoken turn brings the timings of the listening half and, when it drafted
-/// an answer before committing, the draft itself.
+/// its quick reply before the speaker finished, the draft itself.
 #[derive(Default)]
 pub(super) struct TurnStart {
     pub(super) turn: String,
@@ -49,7 +49,7 @@ pub(super) struct TurnStart {
     /// to answer a backchannel instead of how to stay quiet for a group.
     pub(super) single_voice: bool,
     pub(super) trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-    pub(super) speculative: Option<SpeculativeTurn>,
+    pub(super) draft: Option<Draft>,
 }
 
 pub(super) async fn start_dialogue(
@@ -63,7 +63,7 @@ pub(super) async fn start_dialogue(
         trigger,
         single_voice,
         trace,
-        speculative,
+        draft,
     } = start;
     actor.cancel_turn(&companion.id).await;
     let connection = actor
@@ -164,7 +164,7 @@ pub(super) async fn start_dialogue(
         deferred: Default::default(),
     });
     actor.jobs.spawn(async move {
-        let result = Box::pin(runner.answer(&dialogue, &mut context, trace, speculative)).await;
+        let result = Box::pin(runner.answer(&dialogue, &mut context, trace, draft)).await;
         let memories = context.memories;
         let _closed = runner
             .host
@@ -188,16 +188,17 @@ fn spoken_alone(
     trigger == Trigger::Group && single_voice && trace.is_some()
 }
 
-/// The turn a spoken transcript is about to start, drafted before it commits.
+/// What a draft of the turn a spoken transcript is about to start answers
+/// from, built before the speaker has finished.
 ///
 /// The draft is built from the conversation as it stands: the committed turn
 /// adds the user message afterwards and asks the same question, so the draft's
 /// answer is the one it would have streamed itself.
-pub(super) async fn speculative_plan(
+pub(super) async fn draft_plan(
     actor: &mut Actor,
     companion: &w::Companion,
     text: String,
-) -> Result<SpeculativePlan> {
+) -> Result<DraftPlan> {
     let (selection, connection) = actor
         .selection(companion, model_selection::Role::Dialogue)
         .await?;
@@ -207,8 +208,7 @@ pub(super) async fn speculative_plan(
         .context(&connection, &selection.model)
         .unwrap_or(16_000);
     // The draft leaves the queued notices to the committed turn: dropping a
-    // draft must not take a notice with it, so a turn that has one answers
-    // without the draft.
+    // draft must not take a notice with it.
     let mut context = conversation(
         actor,
         companion,
@@ -226,23 +226,27 @@ pub(super) async fn speculative_plan(
         .selection(companion, model_selection::Role::Embedding)
         .await
         .ok();
-    Ok(SpeculativePlan {
+    let quick_reply = actor
+        .selection(companion, model_selection::Role::QuickReply)
+        .await
+        .ok();
+    Ok(DraftPlan {
         models: actor.models.clone(),
         db: actor.db.clone(),
         companion_id: companion.id.clone(),
-        dialogue: (selection, connection),
         embedding,
+        quick_reply,
         context,
     })
 }
 
-/// Everything a draft answers from, resolved before the client commits.
-pub(super) struct SpeculativePlan {
+/// Everything a draft answers from, resolved before the speaker finished.
+pub(super) struct DraftPlan {
     pub(super) models: crate::model::Models,
     pub(super) db: sqlx::SqlitePool,
     pub(super) companion_id: String,
-    pub(super) dialogue: (w::ModelSelection, w::Connection),
     pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
+    pub(super) quick_reply: Option<(w::ModelSelection, w::Connection)>,
     pub(super) context: Conversation,
 }
 

@@ -4,7 +4,7 @@ mod reflection;
 mod tools;
 mod turn;
 
-pub(crate) use turn::{SpeculativeTurn, start_speculative_turn};
+pub(crate) use turn::{Draft, start_draft};
 
 use crate::voice::latency::TurnTrace;
 use std::sync::Arc;
@@ -136,7 +136,7 @@ impl Actor {
     }
 
     /// Starts the same grouped utterance, carrying the timings of the spoken
-    /// turn that produced it and, when one is running, its speculative draft.
+    /// turn that produced it and, when one is running, its draft.
     ///
     /// The trace and the draft reach the turn a companion claims, so a draft
     /// never answers for a companion it was not made for.
@@ -145,7 +145,7 @@ impl Actor {
         companions: Vec<w::Companion>,
         text: String,
         trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        mut speculative: Option<SpeculativeTurn>,
+        mut draft: Option<Draft>,
     ) -> Result<w::Receipt> {
         let group = id();
         let response = w::Receipt {
@@ -158,32 +158,64 @@ impl Actor {
         let single_voice = companions.len() == 1;
         if Self::validate_input(&text).is_ok() {
             for companion in companions {
-                let message = Message {
+                let mut message = Message {
                     id: id(),
                     turn_id: group.clone(),
                     role: Role::User,
                     text: text.clone(),
                     time: now(),
                 };
-                self.append_message(&companion.id, message, None).await?;
+                self.continue_input(&companion.id, &mut message).await?;
                 crate::approval::answer_in_conversation(self, &companion.id, &text).await?;
+                let unanswered = (companion.id.clone(), (group.clone(), message.text.clone()));
                 dialogue::start_dialogue(
                     self,
                     companion,
                     dialogue::TurnStart {
                         turn: group.clone(),
-                        input: text.clone(),
+                        input: message.text,
                         trigger: Trigger::Group,
                         single_voice,
                         trace: trace.clone(),
-                        speculative: speculative.take(),
+                        draft: draft.take(),
                     },
                 )
                 .await?;
+                // Until the turn shows, says or does something, what the
+                // speaker goes on to say is still this input.
+                self.conversations.unanswered.extend([unanswered]);
             }
         }
         self.conversations.clean_group(&group);
         Ok(response)
+    }
+
+    /// Records a spoken input, folded into the one before it when the
+    /// companion has not answered that yet: the turn answering it stops, and
+    /// the history keeps one user message with everything the speaker said.
+    async fn continue_input(&mut self, companion: &str, message: &mut Message) -> Result<()> {
+        let unanswered = self
+            .conversations
+            .unanswered
+            .remove(companion)
+            .filter(|(turn, _)| {
+                self.conversations
+                    .turns
+                    .get(companion)
+                    .is_some_and(|current| current.id == *turn && !current.cancel.is_cancelled())
+            });
+        let Some((turn, said)) = unanswered else {
+            return self.append_message(companion, message.clone(), None).await;
+        };
+        self.cancel_turn(companion).await;
+        message.text = format!("{said}\n{}", message.text);
+        let journal = self.journal(companion).await?;
+        if !journal.rewrite_last(&turn, message).await? {
+            return self.append_message(companion, message.clone(), None).await;
+        }
+        let wire = wire_message(companion, message, journal.len() - 1);
+        self.emit(Payload::Message(Box::new(wire)));
+        Ok(())
     }
 
     /// Whether `dialogue` is still its companion's current turn.
@@ -268,6 +300,9 @@ impl Actor {
         };
         if turn.id != delta.turn_id {
             return;
+        }
+        if !delta.text.is_empty() {
+            self.conversations.unanswered.remove(&delta.companion_id);
         }
         if delta.reset {
             turn.partial_text.clear();

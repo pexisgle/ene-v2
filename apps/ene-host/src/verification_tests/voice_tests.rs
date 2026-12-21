@@ -2145,3 +2145,191 @@ async fn a_stopped_streaming_session_cancels_its_open_request() -> Result<()> {
     actor.await?;
     Ok(())
 }
+
+/// A fixture that hears `answers` in order and counts the dialogue requests a
+/// turn makes.
+async fn judged(
+    answers: &[&str],
+) -> Result<(
+    Latency,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+)> {
+    let (router, _script) = scripted_transcriptions(answers);
+    let chat = Arc::new(AtomicUsize::new(0));
+    let router = router.route(
+        "/v1/chat/completions",
+        axum::routing::post({
+            let chat = Arc::clone(&chat);
+            move || {
+                let chat = Arc::clone(&chat);
+                async move {
+                    chat.fetch_add(1, Counting::Relaxed);
+                    (
+                        [("content-type", "text/event-stream")],
+                        chat_sse("フィクスチャ", Duration::ZERO),
+                    )
+                }
+            }
+        }),
+    );
+    let (fixture, base) = serve(router).await?;
+    let floor = latency(base, &[Role::Dialogue, Role::Transcription]).await?;
+    Ok((floor, chat, fixture))
+}
+
+/// One short utterance on the test device, answered with its final transcript.
+async fn said(voice: &VoiceClient, generation: u64) -> Result<w::Transcription> {
+    let stream = voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    send.send(opened(generation)).await?;
+    send.send(mic(vec![0; 8_000])).await?;
+    send.send(ended()).await?;
+    send.close_send();
+    Ok(transcribed!(&mut receive, true))
+}
+
+/// The companion and utterance holding the floor.
+async fn speaking(host: &Host) -> Result<Option<(String, String)>> {
+    host.call(|actor| Box::pin(async move { Ok(actor.speech.floor.clone()) }))
+        .await
+}
+
+#[tokio::test]
+async fn a_backchannel_lets_the_companion_go_on_and_a_remark_stops_it() -> Result<()> {
+    let (floor, chat, fixture) = judged(&["うん", "ちょっと待って"]).await?;
+    floor
+        .host
+        .call(|actor| {
+            Box::pin(async move {
+                actor.speech.floor = Some(("ene".into(), "playing".into()));
+                actor.sync_audio_route();
+                Ok(())
+            })
+        })
+        .await?;
+    let backchannel = said(&floor.voice, floor.generation).await?;
+    assert_eq!(backchannel.text, "うん");
+    assert_eq!(backchannel.id, "", "a backchannel starts no turn");
+    assert_eq!(
+        speaking(&floor.host).await?,
+        Some(("ene".into(), "playing".into())),
+        "a backchannel leaves the companion speaking"
+    );
+    let remark = said(&floor.voice, floor.generation).await?;
+    assert_eq!(remark.text, "ちょっと待って");
+    assert_ne!(remark.id, "", "a remark is answered");
+    assert_eq!(
+        speaking(&floor.host).await?,
+        None,
+        "a remark stops the voice"
+    );
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        while chat.load(Counting::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backchannel_lets_a_reply_in_preparation_go_on_and_a_remark_replaces_it() -> Result<()> {
+    let (floor, _chat, fixture) = judged(&["うん", "ちょっと待って"]).await?;
+    let preparing = floor
+        .host
+        .call(|actor| {
+            Box::pin(async move {
+                let cancel = actor.host.shutdown.child_token();
+                actor.conversations.turns.insert(
+                    "ene".into(),
+                    crate::actor::Turn {
+                        id: "preparing".into(),
+                        cancel: cancel.clone(),
+                        partial_text: String::new(),
+                    },
+                );
+                Ok(cancel)
+            })
+        })
+        .await?;
+    let backchannel = said(&floor.voice, floor.generation).await?;
+    assert_eq!(backchannel.id, "", "a backchannel starts no turn");
+    assert!(
+        !preparing.is_cancelled(),
+        "a backchannel lets the reply go on"
+    );
+    let remark = said(&floor.voice, floor.generation).await?;
+    assert_ne!(remark.id, "", "a remark is answered");
+    assert!(preparing.is_cancelled(), "a remark replaces the reply");
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_utterance_from_a_stale_connection_is_refused() -> Result<()> {
+    let (floor, chat, fixture) = judged(&["ちょっと待って"]).await?;
+    let stream = floor.voice.input().await?;
+    let (mut send, mut receive) = stream.into_split();
+    send.send(opened(floor.generation + 1)).await?;
+    send.send(mic(vec![0; 8_000])).await?;
+    send.send(ended()).await?;
+    send.close_send();
+    let answer =
+        tokio::time::timeout(ANSWER_TIMEOUT, receive.message::<w::Transcription>()).await?;
+    assert!(
+        answer.is_err(),
+        "a stale generation is refused: {:?}",
+        answer.map(|m| m.map(|m| m.to_owned_message()))
+    );
+    assert_eq!(chat.load(Counting::Relaxed), 0);
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_voice_that_has_not_started_waits_while_the_speaker_talks() -> Result<()> {
+    let sentence = "お待たせしました。";
+    let log = Arc::new(SpeechLog::default());
+    let router = logged_speech(
+        Arc::clone(&log),
+        &[sentence],
+        Duration::ZERO,
+        4_800,
+        Duration::ZERO,
+    );
+    let (fixture, base) = serve(router).await?;
+    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let listening = crate::voice::Listening::start(&floor.host, "test-audio".into()).await?;
+    let queue = floor
+        .host
+        .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
+        .await?
+        .context("no speech queue")?;
+    queue.send(sentence.into()).await?;
+    drop(queue);
+    tokio::time::timeout(ANSWER_TIMEOUT, async {
+        while log.requests.load(Counting::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let early = tokio::time::timeout(Duration::from_millis(400), audible(&mut floor.audio)).await;
+    assert!(
+        early.is_err(),
+        "the voice is synthesized but holds its first audio while the speaker talks"
+    );
+    drop(listening);
+    audible(&mut floor.audio).await?;
+    floor.host.shutdown.cancel();
+    floor.running.await?;
+    fixture.abort();
+    Ok(())
+}

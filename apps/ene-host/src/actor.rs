@@ -38,6 +38,8 @@ pub(crate) struct AudioRoute {
     pub floor: Option<(String, String)>,
     /// `(companion_id, device_id, generation)` for each currently active companion.
     pub activations: Vec<(String, String, u64)>,
+    /// The devices whose speaker is talking, where no voice starts yet.
+    pub listening: Vec<String>,
 }
 
 impl AudioRoute {
@@ -446,6 +448,7 @@ impl Actor {
                     )
                 })
                 .collect(),
+            listening: self.speech.listening.keys().cloned().collect(),
         });
         {
             let current = self.audio_route.borrow();

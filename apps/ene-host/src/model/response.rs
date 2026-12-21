@@ -31,19 +31,6 @@ fn initial_request(
 }
 
 impl Model {
-    /// The request a speculative draft streams from, with the token estimate a
-    /// reply that never reaches `respond` reports as its usage.
-    ///
-    /// The prompt and tools are fitted exactly as `respond` fits them, so a
-    /// draft answers the question the committed turn would have asked.
-    pub(crate) fn draft_request(
-        &self,
-        prompt: Prompt<'_>,
-        tools: Vec<ToolDefinition>,
-    ) -> Result<(CompletionRequest, usize)> {
-        self.capped_request(prompt, tools, self.output_limit())
-    }
-
     /// The request a turn streams one answer from, fitted as `respond` fits it
     /// and capped to `max_tokens`, which is how the quick reply answers in a
     /// clause or two instead of composing a reply.
