@@ -20,11 +20,10 @@ pub(super) fn mind_tools() -> Result<Vec<ToolDefinition>> {
 }
 
 /// One tool per capability the active device granted the companion, named
-/// as in dialogue. Screen control needs a model that can read screenshots.
+/// as in dialogue.
 pub(super) async fn add_device_tools(
     host: &Host,
     companion: &str,
-    image_input: bool,
     definitions: &mut Vec<ToolDefinition>,
 ) -> Result<()> {
     let target = companion.to_owned();
@@ -40,9 +39,6 @@ pub(super) async fn add_device_tools(
         })
         .await?;
     for capability in capabilities {
-        if capability.name == "desktop.input" && !image_input {
-            continue;
-        }
         definitions.push(ToolDefinition::new(
             ToolName::new(crate::device::grants::tool_name(&capability.name))?,
             capability.description,

@@ -1,5 +1,5 @@
 use ::windows::Win32::{
-    Foundation::{HANDLE, HWND, POINT, RECT},
+    Foundation::{HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::{
         Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
@@ -13,18 +13,14 @@ use ::windows::Win32::{
             DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             SetThreadDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-            VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
-        },
         Shell::{
             QUERY_USER_NOTIFICATION_STATE, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
             QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
         },
         WindowsAndMessaging::{
-            GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow,
+            EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
             GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            IsWindowVisible, SetWindowLongPtrW, WS_EX_NOACTIVATE, WindowFromPoint,
+            IsWindowVisible, SetWindowLongPtrW, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -127,7 +123,7 @@ pub(crate) fn frame_bounds(window: HWND) -> Option<RECT> {
     (fallback.left < fallback.right && fallback.top < fallback.bottom).then_some(fallback)
 }
 
-fn ensure_not_self_window(hwnd: HWND) -> Result<()> {
+pub(crate) fn ensure_not_self_window(hwnd: HWND) -> Result<()> {
     if hwnd.is_invalid() {
         return Ok(());
     }
@@ -136,6 +132,30 @@ fn ensure_not_self_window(hwnd: HWND) -> Result<()> {
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     ensure!(pid != std::process::id(), "cannot automate Ene itself");
     Ok(())
+}
+
+/// Every visible top-level window of this process.
+///
+/// The avatar floats above every application and keeps moving, so anything that
+/// has to take, leave out or give way to what ene itself shows starts here.
+pub(crate) fn own_windows() -> Vec<HWND> {
+    unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> ::windows::core::BOOL {
+        let mut pid = 0;
+        // SAFETY: Windows passes a live HWND; `pid` is a live output buffer.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        // SAFETY: Windows validates the HWND it passed.
+        if pid == std::process::id() && unsafe { IsWindowVisible(window) }.as_bool() {
+            // SAFETY: `list` is the `Vec` `own_windows` passes below, alive for
+            // the whole enumeration and touched by nothing else meanwhile.
+            unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(window);
+        }
+        true.into()
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only reads its HWND and pushes onto `found`, which
+    // outlives the call.
+    let _listed = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) };
+    found
 }
 
 pub fn foreground_monitor() -> Result<ForegroundMonitor> {
@@ -160,60 +180,6 @@ pub fn foreground_monitor() -> Result<ForegroundMonitor> {
         height: info.rcMonitor.bottom.abs_diff(info.rcMonitor.top),
         input_tick: crate::sensor::last_input_tick().context("last user input unavailable")?,
     })
-}
-
-pub fn check_target(point: Option<(i32, i32)>, focus: u64) -> Result<()> {
-    let held = [
-        VK_SHIFT,
-        VK_CONTROL,
-        VK_MENU,
-        VK_LWIN,
-        VK_RWIN,
-        VK_LBUTTON,
-        VK_RBUTTON,
-        VK_MBUTTON,
-        VK_XBUTTON1,
-        VK_XBUTTON2,
-    ]
-    .into_iter()
-    .any(|key| {
-        // SAFETY: reads the async state of a virtual-key code; takes and returns an integer.
-        let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
-        state < 0
-    });
-    ensure!(
-        !held,
-        "a modifier key or mouse button is currently held by the user"
-    );
-    let expected = HWND(focus as usize as *mut _);
-    // SAFETY: Windows validates HWND values.
-    let thread = unsafe { GetWindowThreadProcessId(expected, None) };
-    ensure!(thread != 0, "target window thread unavailable");
-    let mut gui = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `gui` is live and initialized with its cbSize.
-    let gui_ok = unsafe { GetGUIThreadInfo(thread, &mut gui) };
-    gui_ok.context("target GUI thread unavailable")?;
-    ensure!(
-        gui.hwndActive == expected && gui.hwndCapture.is_invalid(),
-        "desktop focus or pointer capture changed before input"
-    );
-    ensure_not_self_window(gui.hwndMenuOwner)?;
-    ensure_not_self_window(gui.hwndFocus)?;
-    if let Some((x, y)) = point {
-        // SAFETY: maps screen coordinates to the window under them.
-        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
-        // SAFETY: Windows validates HWND values.
-        let window = unsafe { GetAncestor(hit, GA_ROOT) };
-        ensure!(
-            window == expected,
-            "pointer target is outside the captured application"
-        );
-        ensure_not_self_window(hit)?;
-    }
-    Ok(())
 }
 
 pub fn cursor_position() -> Option<(i32, i32)> {
@@ -267,7 +233,6 @@ pub fn has_pointer_capture(window: &impl HasWindowHandle) -> bool {
     unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.hwndCapture == hwnd
 }
 
-pub(crate) mod input;
 pub(crate) mod messages;
 
 /// Stops the overlay while the shell reports a quiet desktop, or a visible

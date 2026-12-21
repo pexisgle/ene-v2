@@ -61,7 +61,7 @@ pub(super) async fn invoke(
     let operation = Operation {
         companion: companion.clone(),
         run: turn.clone(),
-        brief: dialogue.direct.clone().unwrap_or_default(),
+        brief: dialogue.direct().unwrap_or_default().to_owned(),
         cancel: dialogue.cancel.clone(),
     };
     let action = host
@@ -90,7 +90,7 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: "ene".into(),
         turn: "group".into(),
-        direct: Some("move".into()),
+        input: "move".into(),
         cancel: host.shutdown.child_token(),
         trigger: Trigger::Group,
         deferred: Default::default(),

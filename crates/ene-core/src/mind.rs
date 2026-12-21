@@ -206,6 +206,25 @@ pub enum Role {
     User,
     Assistant,
     Trigger,
+    /// A tool call a turn made, with the output it answered. Only the prompt
+    /// history replays it, as the call and its result: without it the
+    /// companion's past self appears to have started work by saying so, and
+    /// the next turn imitates that.
+    Action,
+}
+
+/// One tool call a turn made, as the journal keeps it.
+///
+/// Its message text is this struct as compact JSON. The output is what the
+/// model already read, capped; nothing else about the call is kept.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Action {
+    /// The id the call was made with, which the result answers.
+    pub call: String,
+    pub tool: String,
+    /// The arguments as the model sent them, always an object.
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+    pub output: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -297,7 +316,9 @@ pub fn reflection_batches(messages: Vec<Message>, budget: usize) -> Vec<Vec<Mess
 }
 
 impl<'a> Prompt<'a> {
-    fn fixed_tokens(&self) -> usize {
+    /// The tokens the prompt spends before any history: its system text, the
+    /// summary, the dynamic context, the input and the message framing.
+    pub fn fixed_tokens(&self) -> usize {
         self.system.chars().count()
             + self.summary.chars().count()
             + self.dynamic.chars().count()
@@ -326,7 +347,9 @@ impl<'a> Prompt<'a> {
             if total > budget {
                 break;
             }
-            if message.role != Role::Assistant {
+            // An action belongs to the turn it was made in, like the reply
+            // around it: a history never starts on either of them.
+            if !matches!(message.role, Role::Assistant | Role::Action) {
                 offset = index;
             }
         }
@@ -450,6 +473,38 @@ mod tests {
             input: "hello",
         };
         assert_eq!(prompt.fit(160)?.history[0].id, "3");
+        Ok(())
+    }
+
+    /// A turn's call is the reply's own company: the history never starts on
+    /// one, whichever of the two the budget cuts between.
+    #[test]
+    fn a_fitted_history_never_starts_on_an_action() -> Result<()> {
+        let message = |id: &str, role: Role, text: &str| Message {
+            id: id.into(),
+            turn_id: String::new(),
+            role,
+            text: text.into(),
+            time: 0,
+        };
+        let history = [
+            message("1", Role::User, "start some work"),
+            message("2", Role::Assistant, "on it"),
+            message("3", Role::Action, "the call and its result"),
+            message("4", Role::User, "how is it going"),
+            message("5", Role::Assistant, "almost done"),
+        ];
+        let prompt = Prompt {
+            system: "profile",
+            summary: "",
+            history: &history,
+            dynamic: "now",
+            input: "hello",
+        };
+        // Room for the call and the turn after it, but not for the turn before.
+        let fitted = prompt.fit(180)?;
+        assert_eq!(fitted.history.len(), 2);
+        assert_eq!(fitted.history[0].id, "4");
         Ok(())
     }
 

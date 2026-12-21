@@ -56,49 +56,35 @@ pub(crate) fn capability_schema<T: schemars::JsonSchema>() -> Value {
         .to_value()
 }
 
-/// Local opt-in. Each enablement gets a fresh token so an old operation cannot
-/// regain permission when the switch is turned off and on again.
+/// The eyes this person turned on here, which this device declares.
 #[derive(Clone)]
 pub(crate) struct DeviceAccess {
     pub(crate) eyes: bool,
-    pub(crate) input: Option<CancellationToken>,
 }
 
 impl DeviceAccess {
-    pub(crate) fn new(eyes: bool, input: bool) -> Self {
-        Self {
-            eyes,
-            input: input.then(CancellationToken::new),
-        }
+    pub(crate) fn new(eyes: bool) -> Self {
+        Self { eyes }
     }
 
-    pub(crate) fn set(&mut self, eyes: bool, input: bool) {
+    pub(crate) fn set(&mut self, eyes: bool) {
         self.eyes = eyes;
-        if self.input.is_some() != input {
-            if let Some(token) = self.input.take() {
-                token.cancel();
-            } else {
-                self.input = Some(CancellationToken::new());
-            }
-        }
     }
 
-    /// Declares the eyes and the screen input only while they are on here.
+    /// Declares the eyes only while they are on here.
     fn declare(&self, device: &mut w::DeviceHello, watch_supported: bool) {
-        device
-            .capabilities
-            .retain(|cap| cap.name != "eye.watch" && cap.name != "desktop.input");
+        device.capabilities.retain(|cap| cap.name != "eye.watch");
         if self.eyes && watch_supported {
             device.capabilities.push(watch_capability());
-        }
-        if self.input.is_some() && crate::computer::available() {
-            device.capabilities.push(crate::computer::capability());
         }
     }
 }
 
 pub(crate) struct Network {
     pub discovery: PathBuf,
+    /// The development host folder this launch resolved, given to the host it
+    /// starts so both keep the repository's state.
+    pub dev_host: Option<PathBuf>,
     pub connection_override: bool,
     pub remote_config: PathBuf,
     pub local_host: Option<PathBuf>,
@@ -225,6 +211,9 @@ pub(crate) enum Update {
     Settings(w::Settings),
     Providers(w::ProviderList),
     ClientPlugins(crate::plugins::Preferences, Vec<crate::plugins::Row>),
+    /// The download a desktop plugin's settings row shows moved on. The row
+    /// keeps the handle it reads, so this only asks the window to look again.
+    ClientPluginDownload,
     Workspace(PathBuf),
     AvatarScale(Option<String>, f32),
     Voice(crate::sound::VoiceDiagnostics),
@@ -251,6 +240,8 @@ pub(crate) enum Update {
     RemoteHost(Option<String>),
     /// A reply started playing, fully played or was interrupted.
     Speaking,
+    /// The sentence being spoken changed, so the bubble shows new text.
+    Caption,
     /// The audio output device could not be opened.
     AudioError(String),
     Notice(String),
@@ -391,7 +382,12 @@ impl Network {
         retry: Duration,
     ) -> bool {
         if let Some(executable) = self.local_executable() {
-            local.ensure_running(executable, &self.discovery, &self.device.id);
+            local.ensure_running(
+                executable,
+                &self.discovery,
+                self.dev_host.as_deref(),
+                &self.device.id,
+            );
         }
         if state.updates.send(Update::Connection(false)).await.is_err() {
             return false;

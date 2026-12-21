@@ -466,3 +466,39 @@ async fn one_grant_covers_every_tool_of_a_group() -> Result<()> {
     running.await?;
     Ok(())
 }
+
+#[test]
+fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue() {
+    let declared = |properties: w::Capability| w::Capability {
+        name: "acme.guarded".into(),
+        schema_json: json!({"type": "object"}).to_string(),
+        ..properties
+    };
+    // No properties at all: the host decides from what is declared, so the call
+    // is not read-only and only a work run may make it.
+    let plain = declared(w::Capability::default());
+    assert!(!helpers::read_only(&plain));
+    assert!(grants::dialogue_tool(&plain).is_none());
+    // The declared properties alone decide: nothing about the name does.
+    let readable = w::Capability {
+        name: "acme.guarded".into(),
+        read_only: true,
+        dialogue: true,
+        ..w::Capability::default()
+    };
+    assert!(helpers::read_only(&readable));
+    assert_eq!(
+        grants::dialogue_tool(&readable).as_deref(),
+        Some("device_acme_guarded")
+    );
+    // A plugin tool is offered in dialogue and needs approval unless it says it
+    // changes nothing, whatever its server declared.
+    let plugin = w::Capability {
+        name: "plugin.computer-use.click".into(),
+        immediate: true,
+        dialogue: true,
+        ..w::Capability::default()
+    };
+    assert!(!helpers::read_only(&plugin) && plugin.immediate);
+    assert!(grants::dialogue_tool(&plugin).is_some());
+}

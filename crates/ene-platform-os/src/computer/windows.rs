@@ -1,6 +1,6 @@
 use super::*;
 pub(super) use crate::windows::physical;
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
 
 pub(super) fn desktop() -> Result<Desktop> {
     let native = crate::windows::foreground_monitor()?;
@@ -19,7 +19,10 @@ pub(super) fn desktop() -> Result<Desktop> {
 
 pub(super) fn capture(region: Bounds) -> Result<RgbImage> {
     let monitor = xcap::Monitor::from_point(region.x, region.y)?;
-    let pixels = monitor.capture_image()?;
+    let pixels = {
+        let _hidden = OwnWindowsHidden::new();
+        monitor.capture_image()?
+    };
     ensure!(
         pixels.dimensions() == (region.width, region.height),
         "foreground monitor changed"
@@ -27,17 +30,50 @@ pub(super) fn capture(region: Bounds) -> Result<RgbImage> {
     Ok(image::DynamicImage::ImageRgba8(pixels).into_rgb8())
 }
 
-pub(super) fn send(
-    action: &Input,
-    coordinates: Option<(i32, i32)>,
-    desktop: Desktop,
-    permitted: &impl Fn() -> bool,
-) -> Result<()> {
-    crate::windows::input::apply_input(
-        desktop.focus,
-        desktop.tick.context("input activity unavailable")?,
-        action,
-        coordinates,
-        permitted,
-    )
+/// Keeps this process's own windows out of a capture while it lives.
+///
+/// The avatar floats over every application and keeps moving, so a frame that
+/// held it would show the work model Ene instead of the target, and the frame
+/// checked again after an approval would never match the one captured before.
+struct OwnWindowsHidden(Vec<::windows::Win32::Foundation::HWND>);
+
+impl OwnWindowsHidden {
+    fn new() -> Self {
+        use ::windows::Win32::{
+            Graphics::Dwm::DwmFlush,
+            UI::WindowsAndMessaging::{
+                GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+                WDA_NONE,
+            },
+        };
+        let hidden: Vec<::windows::Win32::Foundation::HWND> = crate::windows::own_windows()
+            .into_iter()
+            .filter(|window| {
+                let mut affinity = 0;
+                // SAFETY: the HWND belongs to this process; `affinity` is a
+                // live output buffer.
+                let plain = unsafe { GetWindowDisplayAffinity(*window, &mut affinity) }.is_ok()
+                    && affinity == WDA_NONE.0;
+                // SAFETY: only this process's own top-level windows are changed.
+                plain
+                    && unsafe { SetWindowDisplayAffinity(*window, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+            })
+            .collect();
+        if !hidden.is_empty() {
+            // The change takes effect at the next composition.
+            // SAFETY: takes no arguments and waits for the desktop compositor.
+            let _flushed = unsafe { DwmFlush() };
+        }
+        Self(hidden)
+    }
+}
+
+impl Drop for OwnWindowsHidden {
+    fn drop(&mut self) {
+        use ::windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
+        for window in &self.0 {
+            // SAFETY: restores this process's own window to the affinity it had.
+            let _restored = unsafe { SetWindowDisplayAffinity(*window, WDA_NONE) };
+        }
+    }
 }

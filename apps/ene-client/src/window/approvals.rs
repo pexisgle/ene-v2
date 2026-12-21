@@ -4,6 +4,10 @@
 //! `次回から常に承認`, shown only when the host offers a rule, names exactly
 //! what that rule allows. It is a ghost pill below both so a mis-click cannot grant a
 //! standing permission.
+//!
+//! The details of the current card scroll, but its answers never do: a card
+//! whose arguments outgrew the window would otherwise push its buttons out of
+//! reach. The cards waiting behind it are listed by name and take their turn.
 
 use super::*;
 use crate::ui::widgets::{ButtonStyle, pill_button, status_pill};
@@ -21,7 +25,6 @@ fn operation_label(operation: &str) -> (&'static str, Risk) {
         "work.read" | "work.grep" | "work.find" | "work.ls" => ("フォルダーの読み取り", Risk::Low),
         "work.write" | "work.edit" => ("ファイルの変更", Risk::Medium),
         "web_search" => ("Web 検索", Risk::Low),
-        "desktop.input" => ("画面の取得・操作", Risk::High),
         name if name.contains("delete") || name.contains("remove") || name.contains("exec") => {
             ("危険な操作", Risk::High)
         }
@@ -53,23 +56,55 @@ fn risk_colors(risk: Risk, theme: &Theme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla
     }
 }
 
-/// Pending cards for all companions.
-pub(super) fn render_approval_cards(
-    window: &Window,
-    cx: &Context<Window>,
-) -> Vec<gpui::AnyElement> {
-    window
-        .snapshot
-        .approvals
-        .iter()
-        .map(|card| render_card(window, card, cx))
-        .collect()
+/// The pending approvals: the current card, with the ones behind it named.
+///
+/// The choices of the current card are the last thing in the column and never
+/// scroll, so `承認` and `拒否` stay visible however tall its arguments are.
+pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::AnyElement {
+    let mut pending = window.snapshot.approvals.iter();
+    let Some(current) = pending.next() else {
+        return div().into_any_element();
+    };
+    let further = pending.collect::<Vec<_>>();
+    let theme = Theme::strawberry_milk();
+    let (_, risk) = operation_label(&current.operation);
+    let (_, _, border) = risk_colors(risk, &theme);
+    div()
+        .flex_1()
+        .min_h_0()
+        .v_flex()
+        .gap(px(8.))
+        .rounded(crate::ui::theme::radius::surface())
+        .bg(theme.bg_blush)
+        .border_1()
+        .border_color(border)
+        .p(px(12.))
+        .child(
+            div()
+                .id("approval-details")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .v_flex()
+                .gap(px(8.))
+                .child(details(window, current, &theme, cx))
+                .when(!further.is_empty(), |this| {
+                    this.child(waiting(&further, &theme))
+                }),
+        )
+        .child(choices(window, current, &theme, cx))
+        .into_any_element()
 }
 
-fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpui::AnyElement {
-    let theme = Theme::strawberry_milk();
+/// What the card is about: the operation, who asked and the arguments.
+fn details(
+    window: &Window,
+    card: &w::Approval,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> gpui::AnyElement {
     let (op_title, risk) = operation_label(&card.operation);
-    let (badge_bg, badge_fg, border) = risk_colors(risk, &theme);
+    let (badge_bg, badge_fg, _) = risk_colors(risk, theme);
     let expanded = window.expanded_approvals.contains(&card.id);
     let companion = window
         .snapshot
@@ -79,11 +114,6 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
         .map_or(card.companion_id.as_str(), |item| item.name.as_str());
     div()
         .flex_shrink_0()
-        .rounded(crate::ui::theme::radius::surface())
-        .bg(theme.bg_blush)
-        .border_1()
-        .border_color(border)
-        .p(px(12.))
         .v_flex()
         .gap(px(8.))
         .child(header(
@@ -92,7 +122,7 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
             risk.label(),
             badge_bg,
             badge_fg,
-            &theme,
+            theme,
         ))
         .child(
             div()
@@ -100,22 +130,54 @@ fn render_card(window: &Window, card: &w::Approval, cx: &Context<Window>) -> gpu
                 .text_color(theme.ink_muted)
                 .child(format!("{companion} · 接続先: {}", card.receiver)),
         )
-        .when(local_screen(card, window), |this| {
-            this.child(div().text_xs().text_color(theme.amber_fg).child(
-                if crate::computer::portal_session() {
-                    "承認後、共有ポータルで送信する画面を選びます。"
-                } else {
-                    "承認すると ene を最小化し、操作対象に戻ります。"
-                },
-            ))
-        })
-        .child(arguments_toggle(card, expanded, &theme, cx))
-        .when(expanded, |this| this.child(arguments_block(card, &theme)))
-        .child(answers(card, window, &theme, cx))
+        .child(arguments_toggle(card, expanded, theme, cx))
+        .when(expanded, |this| this.child(arguments_block(card, theme)))
+        .into_any_element()
+}
+
+/// The answers of the current card, pinned below the scrolling details.
+fn choices(
+    window: &Window,
+    card: &w::Approval,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> gpui::AnyElement {
+    div()
+        .flex_shrink_0()
+        .v_flex()
+        .gap(px(8.))
+        .pt(px(8.))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(answers(card, theme, cx))
         .when_some(card.always.as_option(), |this, rule| {
-            this.child(standing_answer(card, rule, window, &theme, cx))
+            this.child(standing_answer(window, card, rule, theme, cx))
         })
         .into_any_element()
+}
+
+/// The cards behind the current one, which take their turn once it is answered.
+fn waiting(cards: &[&w::Approval], theme: &Theme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .v_flex()
+        .gap(px(2.))
+        .border_t_1()
+        .border_color(theme.border)
+        .pt(px(6.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(format!("ほかに {} 件の確認待ち", cards.len())),
+        )
+        .children(cards.iter().map(|card| {
+            let (op_title, _) = operation_label(&card.operation);
+            div()
+                .text_xs()
+                .text_color(theme.ink_placeholder)
+                .child(format!("{op_title} · {}", card.operation))
+        }))
 }
 
 fn header(
@@ -147,10 +209,6 @@ fn header(
                 ),
         )
         .child(status_pill(risk_label, None, badge_bg, badge_fg))
-}
-
-fn local_screen(card: &w::Approval, window: &Window) -> bool {
-    card.operation == "desktop.input" && card.device_id == window.local.id
 }
 
 fn arguments_toggle(
@@ -192,13 +250,11 @@ fn arguments_block(card: &w::Approval, theme: &Theme) -> gpui::AnyElement {
         .border_color(theme.border)
         .text_xs()
         .text_color(theme.ink_muted)
-        .max_h(px(108.))
-        .overflow_y_scroll()
         .child(pretty_json(&card.arguments_json))
         .into_any_element()
 }
 
-fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
+fn answers(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
     div()
         .flex()
         .flex_row()
@@ -206,7 +262,6 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         .gap(px(8.))
         .child(answer_button(
             card,
-            window,
             w::approval_answer::Choice::Allow,
             "今回だけ承認",
             ButtonStyle::new(Tone::Primary).icon(Icon::Check),
@@ -215,7 +270,6 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         .when(card.for_run, |row| {
             row.child(answer_button(
                 card,
-                window,
                 w::approval_answer::Choice::AllowForRun,
                 "この作業の間は許可",
                 ButtonStyle::new(Tone::Ghost).icon(Icon::Check),
@@ -224,7 +278,6 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         })
         .child(answer_button(
             card,
-            window,
             w::approval_answer::Choice::Deny,
             "拒否",
             ButtonStyle::new(Tone::Danger).icon(Icon::Close),
@@ -240,11 +293,11 @@ fn answers(card: &w::Approval, window: &Window, theme: &Theme, cx: &Context<Wind
         )
 }
 
-/// The standing permission, which also clears the screen for a local capture.
+/// The standing permission of the current card.
 fn standing_answer(
+    window: &Window,
     card: &w::Approval,
     rule: &w::Rule,
-    window: &Window,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> gpui::AnyElement {
@@ -252,12 +305,8 @@ fn standing_answer(
         .h_flex()
         .flex_wrap()
         .gap(px(8.))
-        .pt(px(6.))
-        .border_t_1()
-        .border_color(theme.border)
         .child(answer_button(
             card,
-            window,
             w::approval_answer::Choice::AlwaysAllow,
             "次回から常に承認",
             ButtonStyle::new(Tone::Ghost),
@@ -265,14 +314,13 @@ fn standing_answer(
         ))
         .child(div().text_xs().text_color(theme.ink_muted).child(format!(
             "「{}」を許可するルールを保存します",
-            crate::settings::rule_label(rule)
+            crate::settings::rule_label(rule, &window.local.plugin_rows)
         )))
         .into_any_element()
 }
 
 fn answer_button(
     card: &w::Approval,
-    window: &Window,
     choice: w::approval_answer::Choice,
     label: &'static str,
     style: ButtonStyle,
@@ -280,18 +328,12 @@ fn answer_button(
 ) -> gpui::AnyElement {
     let pod = cx.entity();
     let id = card.id.clone();
-    let minimize = local_screen(card, window)
-        && !crate::computer::portal_session()
-        && choice != w::approval_answer::Choice::Deny;
     pill_button(
         format!("approval-{}-{label}", card.id),
         label,
         style,
         &Theme::strawberry_milk(),
-        move |window, cx| {
-            if minimize {
-                window.minimize_window();
-            }
+        move |_, cx| {
             pod.update(cx, |this, cx| {
                 answer(this, &id, choice);
                 cx.notify();

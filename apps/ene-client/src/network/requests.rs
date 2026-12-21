@@ -6,6 +6,9 @@
 use super::session::upsert_activation;
 use super::*;
 
+/// How often the settings row hears how far a plugin's download got.
+const PROGRESS_TICK: Duration = Duration::from_millis(200);
+
 /// Applies one request from the desktop.
 pub(super) async fn request(
     network: &mut Network,
@@ -131,7 +134,26 @@ async fn set_plugin(
     live: &Session<'_>,
 ) -> Result<()> {
     let mut catalog = network.plugin_catalog.clone();
-    let Ok(selected) = catalog.change(change).await else {
+    // Fetching a plugin's programs can take a minute, so its row keeps up with
+    // the download, and can ask to stop it, while this waits for the start.
+    let progress = catalog.progress();
+    let updates = live.state.updates.clone();
+    let mut ticks = tokio::time::interval(PROGRESS_TICK);
+    let selected = {
+        let change = catalog.change(change);
+        tokio::pin!(change);
+        loop {
+            tokio::select! {
+                selected = &mut change => break selected,
+                _ = ticks.tick() => {
+                    if progress.step().is_some() {
+                        let _closed = updates.send(Update::ClientPluginDownload).await;
+                    }
+                }
+            }
+        }
+    };
+    let Ok(selected) = selected else {
         live.state
             .updates
             .send(Update::Notice(
@@ -142,8 +164,19 @@ async fn set_plugin(
     };
     network.plugin_catalog = catalog;
     network.plugins = selected.plugins.into();
-    if network.refresh_body_capabilities() {
+    let declared = network.refresh_body_capabilities();
+    if declared.changed {
         live.publish_device(&network.device);
+    }
+    // The host takes a declaration as a whole, so a plugin whose tools did not
+    // fit is said out loud instead of quietly missing.
+    if declared.left_out {
+        live.state
+            .updates
+            .send(Update::Notice(
+                "端末の能力が多すぎるため、一部のプラグインのツールを申告できませんでした。".into(),
+            ))
+            .await?;
     }
     live.plugins_changed.send_replace(network.plugins.clone());
     live.state
@@ -200,6 +233,28 @@ mod tests {
         assert_eq!(
             shown(&connectrpc::ConnectError::invalid_argument("name required")),
             "操作に失敗しました。"
+        );
+    }
+
+    #[test]
+    fn a_failed_connection_check_says_why() {
+        let probed = |status: w::probe_result::Status| {
+            let reply = w::ProbeResult {
+                status: status.into(),
+                ..Default::default()
+            };
+            super::super::settings::require_probe(&reply)
+                .err()
+                .map(|error| explain(w::error_reason(&error)))
+        };
+        assert_eq!(probed(w::probe_result::Status::Ok), None);
+        assert_eq!(
+            probed(w::probe_result::Status::Authentication),
+            Some("接続先に API キーを断られました。キーを確認してください。")
+        );
+        assert_eq!(
+            probed(w::probe_result::Status::Unreachable),
+            Some("接続先につながりません。")
         );
     }
 }

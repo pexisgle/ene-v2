@@ -4,11 +4,26 @@ use ene_core::bundled_character::{BundledCharacter, MANIFEST};
 use ene_rpc as w;
 use std::path::Path;
 
-/// A bundled character ready to seed an empty state.
+/// A bundled character ready to seed a state.
 #[derive(Clone, Debug)]
 pub(crate) struct Seed {
     pub(crate) character: w::Character,
     pub(crate) companion: Option<w::Companion>,
+}
+
+impl Seed {
+    /// The records that remember this seed's deletion, as `<kind>:<id>`, so a
+    /// start after the person deleted one leaves it out.
+    pub(crate) fn dismissals(&self) -> Vec<String> {
+        let mut dismissed = vec![crate::configuration::dismissal(
+            "character",
+            &self.character.id,
+        )];
+        if let Some(companion) = &self.companion {
+            dismissed.push(crate::configuration::dismissal("companion", &companion.id));
+        }
+        dismissed
+    }
 }
 
 /// Reads every `characters/*/character.toml` below `assets`, in folder order.
@@ -58,7 +73,7 @@ fn seed(folder: &Path, bundled: BundledCharacter) -> Seed {
         avatar: folder.join(avatar).to_string_lossy().into_owned(),
         ..Default::default()
     };
-    // The companion starts as a copy and never follows the material again.
+    // The companion starts as a copy; a later start only fills what it lacks.
     let companion = companion.map(|companion| w::Companion {
         id,
         name: companion.name,

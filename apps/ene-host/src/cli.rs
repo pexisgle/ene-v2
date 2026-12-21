@@ -41,13 +41,41 @@ pub struct HostArgs {
     pub(crate) desktop_parent: bool,
 }
 
+/// This repository's development host folder, which `cargo` also points
+/// `ENE_DEV_HOST_DIR` at.
+///
+/// It is built from the crate folder's ancestors rather than with `..`, which
+/// the host's private folder check refuses.
+fn repo_dev_host() -> PathBuf {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .ancestors()
+        .nth(2)
+        .unwrap_or(manifest)
+        .join("target")
+        .join("run")
+        .join("host")
+}
+
+/// The development host folder this process uses, unless it keeps the user's
+/// regular state.
+///
+/// An explicit `--dev-host-dir` or `ENE_DEV_HOST_DIR` always wins. A debug build
+/// started straight from `target/debug`, without cargo to set the variable,
+/// falls back to this repository's `target/run/host`, so a development host
+/// never writes over the installed one's state.
+fn resolved_dev_host_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.or_else(|| cfg!(debug_assertions).then(repo_dev_host))
+}
+
 impl HostArgs {
     pub(crate) fn paths(&self) -> Result<(PathBuf, PathBuf)> {
         let defaults = ProjectDirs::from("", "", "ene-host");
+        let dev_host_dir = resolved_dev_host_dir(self.dev_host_dir.clone());
         let state = self
             .state_dir
             .clone()
-            .or_else(|| self.dev_host_dir.as_ref().map(|dir| dir.join("state")))
+            .or_else(|| dev_host_dir.as_ref().map(|dir| dir.join("state")))
             .or_else(|| {
                 defaults
                     .as_ref()
@@ -57,7 +85,7 @@ impl HostArgs {
         let runtime = self
             .runtime_dir
             .clone()
-            .or_else(|| self.dev_host_dir.as_ref().map(|dir| dir.join("runtime")))
+            .or_else(|| dev_host_dir.as_ref().map(|dir| dir.join("runtime")))
             .or_else(|| {
                 defaults.as_ref().map(|dirs| {
                     dirs.runtime_dir().map_or_else(
@@ -91,6 +119,19 @@ pub(crate) fn advertise(address: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_development_host_dir_wins_and_a_debug_build_falls_back_to_the_repository() {
+        let explicit = PathBuf::from("/tmp/ene-dev-host");
+        assert_eq!(
+            resolved_dev_host_dir(Some(explicit.clone())),
+            Some(explicit)
+        );
+        assert_eq!(
+            resolved_dev_host_dir(None),
+            cfg!(debug_assertions).then(repo_dev_host)
+        );
+    }
 
     #[test]
     fn the_exit_on_stdin_eof_flag_takes_a_bare_and_an_explicit_value() {

@@ -11,7 +11,6 @@ use std::sync::Arc;
 const GRACE: Duration = Duration::from_secs(30);
 
 type Outbox = mpsc::UnboundedSender<w::DeviceMessage>;
-pub(super) type ScreenState = Arc<tokio::sync::Mutex<Option<crate::computer::Frame>>>;
 
 enum Entry {
     Offered(w::DeviceOperation),
@@ -24,7 +23,6 @@ struct Inner {
     entries: HashMap<String, Entry>,
     link: Option<Outbox>,
     epoch: u64,
-    frames: HashMap<String, ScreenState>,
 }
 
 #[derive(Clone)]
@@ -32,8 +30,6 @@ pub(super) struct Store {
     inner: Arc<parking_lot::Mutex<Inner>>,
     /// At most this many operations run at once.
     pub(super) slots: Arc<tokio::sync::Semaphore>,
-    /// A portal session serves one screen operation at a time.
-    pub(super) portal: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Store {
@@ -41,7 +37,6 @@ impl Default for Store {
         Self {
             inner: Arc::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(8)),
-            portal: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
@@ -102,7 +97,6 @@ impl Store {
         let mut inner = self.inner.lock();
         inner.link = None;
         inner.epoch += 1;
-        inner.frames.clear();
         inner.entries.retain(|_, entry| match entry {
             Entry::Offered(_) => false,
             Entry::Running(cancel, immediate) => {
@@ -183,20 +177,6 @@ impl Store {
         if let Some(Entry::Running(cancel, _)) = self.inner.lock().entries.remove(key) {
             cancel.cancel();
         }
-    }
-
-    /// The screen a companion's input works on.
-    pub(super) fn frame(&self, companion: &str) -> ScreenState {
-        self.inner
-            .lock()
-            .frames
-            .entry(companion.into())
-            .or_default()
-            .clone()
-    }
-
-    pub(super) fn forget_frames(&self) {
-        self.inner.lock().frames.clear();
     }
 }
 

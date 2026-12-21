@@ -12,7 +12,7 @@ use crate::{
     approval::Operation,
     error::{conflict, denied, invalid, missing},
     mcp::Mcp,
-    model::{Models, ToolOutput, truncate},
+    model::{Ask, Models, ToolOutput, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};
@@ -306,8 +306,15 @@ impl Actor {
                 run.outcome = w::Outcome::Completed.into();
                 run.report.clone_from(report);
             }
-            Err(error) => {
-                let error = error.downcast_ref::<crate::error::ApiError>();
+            Err(failure) => {
+                // Only the error chain reaches the log: tool failures carry
+                // fixed text, provider failures only their status.
+                tracing::warn!(
+                    run = run_id,
+                    error = format!("{failure:#}"),
+                    "work run failed"
+                );
+                let error = failure.downcast_ref::<crate::error::ApiError>();
                 run.outcome =
                     if error.is_some_and(|error| error.0 == connectrpc::ErrorCode::Unknown) {
                         w::Outcome::Unknown
@@ -316,15 +323,19 @@ impl Actor {
                     }
                     .into();
                 run.report = error
-                    .map_or(
-                        "作業を完了できませんでした。外部操作の結果を確認してください。",
-                        |error| error.1,
-                    )
+                    .map_or_else(|| failure_report(failure), |error| error.1)
                     .into();
             }
         }
         let companion = session.companion_id.clone();
-        let report = run.report.clone();
+        // The outcome leads the report: a bare failure text such as "check the
+        // external effect" reads as work still under way.
+        let state = match run.outcome.as_known() {
+            Some(w::Outcome::Completed) => "finished",
+            Some(w::Outcome::Unknown) => "ended without knowing whether its last step took effect",
+            _ => "failed and is no longer running",
+        };
+        let report = format!("[Work outcome] The work {state}. {}", run.report);
         let mut db = self.db.acquire().await?;
         store::put(&mut db, "work", session_id, &session).await?;
         work.active = None;
@@ -341,8 +352,7 @@ impl Actor {
         self.approvals
             .pending
             .retain(|_, pending| pending.card.run_id != run_id);
-        self.conversations
-            .report(companion, format!("[Work outcome] {report}"));
+        self.conversations.report(companion, report);
         Ok(())
     }
 
@@ -378,8 +388,23 @@ impl Actor {
                 tracing::warn!("queued work could not start");
             }
         }
+        // A run waiting on the person has not stalled: the wait is theirs.
+        let waiting: std::collections::HashSet<String> = self
+            .approvals
+            .pending
+            .values()
+            .map(|pending| pending.card.run_id.clone())
+            .collect();
         let mut notices = Vec::new();
         for work in self.work.values_mut() {
+            if work
+                .active
+                .as_ref()
+                .is_some_and(|active| waiting.contains(&active.id))
+            {
+                work.last_activity = Instant::now();
+                continue;
+            }
             if work.active.is_some()
                 && !work.warned
                 && work.last_activity.elapsed() >= Duration::from_secs(120)
@@ -395,7 +420,7 @@ impl Actor {
             }
         }
         for (companion, message) in notices {
-            self.notice(companion, message);
+            self.notice(companion, message, "作業が2分以上進んでいません。".into());
         }
     }
 
@@ -411,6 +436,23 @@ impl Actor {
         work.last_activity = Instant::now();
         work.warned = false;
         true
+    }
+}
+
+/// What the person reads when a run ends on a failure of its own rather than a
+/// refusal: the cause where the turn names one, so they know what to change.
+fn failure_report(failure: &anyhow::Error) -> &'static str {
+    match failure.to_string().as_str() {
+        crate::model::TOOL_CONTEXT_EXCEEDED | "input exceeds model context" => {
+            "作業の途中経過が作業モデルの扱える長さを超えたため止めました。より長い文脈を扱えるモデルを作業に割り当てると続けられます。"
+        }
+        crate::model::TOOL_ROUND_LIMIT => {
+            "操作の回数が1回の作業の上限に達したため止めました。途中までの操作は反映されている場合があります。"
+        }
+        crate::model::TOOL_CALL_AS_TEXT => {
+            "作業モデルが操作の指示を正しい形式で出せなかったため止めました。別のモデルを作業に割り当てると改善する場合があります。"
+        }
+        _ => "作業を完了できませんでした。外部操作の結果を確認してください。",
     }
 }
 
@@ -640,5 +682,17 @@ mod tests {
         host.shutdown.cancel();
         running.await?;
         Ok(())
+    }
+
+    #[test]
+    fn a_run_that_outgrew_its_context_says_so() {
+        let context = anyhow::anyhow!(crate::model::TOOL_CONTEXT_EXCEEDED);
+        assert!(failure_report(&context).contains("長さを超えた"));
+        let rounds = anyhow::anyhow!(crate::model::TOOL_ROUND_LIMIT);
+        assert!(failure_report(&rounds).contains("上限"));
+        let as_text = anyhow::anyhow!(crate::model::TOOL_CALL_AS_TEXT);
+        assert!(failure_report(&as_text).contains("正しい形式で出せなかった"));
+        let other = anyhow::anyhow!("socket closed");
+        assert!(failure_report(&other).contains("外部操作の結果を確認"));
     }
 }

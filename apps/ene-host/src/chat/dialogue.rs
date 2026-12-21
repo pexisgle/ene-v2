@@ -79,25 +79,15 @@ pub(super) async fn start_dialogue(
                 text: "対話モデルを設定してください。".into(),
                 ..Default::default()
             })));
-            actor.turn_state(companion.id, turn, w::Outcome::Failed);
+            let retracted = actor.retract_failed(&companion.id, &turn, trigger).await;
+            actor.turn_state(companion.id, turn, w::Outcome::Failed, retracted);
             return Ok(());
         }
     };
-    let history_budget = actor
-        .models
-        .catalog
-        .context(&connection, &selection.model)
-        .unwrap_or(16_000);
+    let history_budget = history_budget(actor, &selection, &connection);
     let notices = actor.conversations.take_notices(&companion.id);
-    let mut context = conversation(
-        actor,
-        &companion,
-        &turn,
-        input,
-        history_budget as usize,
-        notices,
-    )
-    .await?;
+    let mut context =
+        conversation(actor, &companion, &turn, input, history_budget, notices).await?;
     if trigger == Trigger::Group {
         // A spoken turn one companion hears alone is told how to answer a
         // backchannel; a group is told how to stay quiet for the others.
@@ -133,7 +123,12 @@ pub(super) async fn start_dialogue(
             partial_text: String::new(),
         },
     );
-    actor.turn_state(companion.id.clone(), turn.clone(), w::Outcome::Running);
+    actor.turn_state(
+        companion.id.clone(),
+        turn.clone(),
+        w::Outcome::Running,
+        None,
+    );
     let runner = TurnRunner {
         host: actor.host.clone(),
         models: actor.models.clone(),
@@ -146,7 +141,7 @@ pub(super) async fn start_dialogue(
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: companion.id,
         turn,
-        direct: matches!(trigger, Trigger::User | Trigger::Group).then(|| context.input.clone()),
+        input: context.input.clone(),
         cancel,
         trigger,
         deferred: Default::default(),
@@ -163,6 +158,23 @@ pub(super) async fn start_dialogue(
             .await;
     });
     Ok(())
+}
+
+/// How much history a turn loads while it is still on the actor, from what the
+/// host already knows: the number the person set on the assignment, the
+/// catalog's row for the vendor, what the model id is known to hold elsewhere,
+/// then the default. Nothing is asked of the connection's server here; the
+/// prompt is fitted to the window resolved with it once the turn asks.
+fn history_budget(
+    actor: &Actor,
+    selection: &w::ModelSelection,
+    connection: &w::Connection,
+) -> usize {
+    actor.models.catalog.history_window(
+        connection,
+        &selection.model,
+        w::ModelParams::of(selection).context_window,
+    ) as usize
 }
 
 /// Whether `start` is a spoken turn that one companion answers alone, which is
@@ -191,22 +203,11 @@ pub(super) async fn draft_plan(
     let (selection, connection) = actor
         .selection(companion, model_selection::Role::Dialogue)
         .await?;
-    let history_budget = actor
-        .models
-        .catalog
-        .context(&connection, &selection.model)
-        .unwrap_or(16_000);
+    let history_budget = history_budget(actor, &selection, &connection);
     // The draft leaves the queued notices to the committed turn: dropping a
     // draft must not take a notice with it.
-    let mut context = conversation(
-        actor,
-        companion,
-        &id(),
-        text,
-        history_budget as usize,
-        Vec::new(),
-    )
-    .await?;
+    let mut context =
+        conversation(actor, companion, &id(), text, history_budget, Vec::new()).await?;
     // A draft is only ever made for the one companion that hears the spoken
     // turn, so it answers with the same single-companion instruction the
     // committed turn will.
@@ -310,7 +311,21 @@ async fn finish_dialogue(
     };
     actor.conversations.turns.remove(&dialogue.companion);
     actor.conversations.clean_group(&dialogue.turn);
-    actor.turn_state(dialogue.companion.clone(), dialogue.turn.clone(), outcome);
+    // A turn that failed before anything answered gives its message back; a
+    // cancelled or superseded one never reaches here and keeps it.
+    let retracted = if outcome == w::Outcome::Failed {
+        actor
+            .retract_failed(&dialogue.companion, &dialogue.turn, dialogue.trigger)
+            .await
+    } else {
+        None
+    };
+    actor.turn_state(
+        dialogue.companion.clone(),
+        dialogue.turn.clone(),
+        outcome,
+        retracted,
+    );
     if outcome == w::Outcome::Completed
         && let Some(usage) = usage
     {
@@ -365,10 +380,13 @@ async fn record_injection(
         .await
 }
 
-/// Appends a reply to the journal, opening it with the host's trigger
-/// message when the turn came from a notice rather than the user.
+/// Appends a reply to the journal, opening it with what started the turn when
+/// the turn came from a notice rather than the user.
+///
+/// The trigger is the turn's own input, so the next prompt reads what this turn
+/// actually answered instead of a host event with no content.
 async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Result<()> {
-    if dialogue.direct.is_none()
+    if dialogue.direct().is_none()
         && !actor
             .journal(&dialogue.companion)
             .await?
@@ -382,7 +400,7 @@ async fn append_reply(actor: &mut Actor, dialogue: &Dialogue, text: &str) -> Res
                     id: id(),
                     turn_id: dialogue.turn.clone(),
                     role: Role::Trigger,
-                    text: "ホストからの通知".into(),
+                    text: dialogue.input.clone(),
                     time: now(),
                 },
                 None,

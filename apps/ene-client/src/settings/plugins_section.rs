@@ -261,14 +261,14 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
         .iter()
         .map(|row| {
             let id = row.id.clone();
+            let cancel_id = row.id.clone();
             let remove_id = row.id.clone();
             let enabled = row.enabled;
-            let source = if row.bundled {
-                "組み込み"
-            } else {
-                "ユーザー"
-            };
-            let name = format!("{}  {}", row.name, row.version);
+            // What this plugin is fetching now, in this row, while it runs.
+            let downloading = row.download.describes(&row.id);
+            let note = note(row);
+            // What turning it on does here, shown before anything is fetched.
+            let to_enable = row.to_enable.clone();
             div()
                 .w_full()
                 .border_t_1()
@@ -288,15 +288,21 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                                 .text_sm()
                                 .text_color(theme.ink)
                                 .truncate()
-                                .child(name.clone()),
+                                .child(format!("{}  {}", row.name, row.version)),
                         )
-                        .child(div().text_xs().text_color(theme.ink_muted).child(
-                            if row.enabled && !row.active {
-                                format!("{source}・読み込み失敗")
-                            } else {
-                                source.to_owned()
-                            },
-                        )),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.ink_muted)
+                                .truncate()
+                                .child(note),
+                        )
+                        .children(to_enable.map(|text| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.ink_placeholder)
+                                .child(text)
+                        })),
                 )
                 .child(crate::ui::widgets::toggle_switch(
                     format!("desktop-plugin-toggle-{id}"),
@@ -313,7 +319,25 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                         );
                     }),
                 ))
+                .when(downloading.is_some(), |this| {
+                    // The row holds the handle the download reports through, so
+                    // stopping it needs no round trip to the connection.
+                    let progress = row.download.clone();
+                    this.child(widgets::action_button(
+                        format!("desktop-plugin-cancel-{cancel_id}"),
+                        "取り消す",
+                        ButtonStyle::new(Tone::Soft),
+                        cx,
+                        move |window, _, cx| {
+                            if progress.cancel() {
+                                window.say("取得を取り消しています。");
+                            }
+                            cx.notify();
+                        },
+                    ))
+                })
                 .when(row.removable, |this| {
+                    let name = format!("{}  {}", row.name, row.version);
                     this.child(widgets::action_button(
                         format!("desktop-plugin-remove-{remove_id}"),
                         "登録解除",
@@ -337,6 +361,27 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                 .into_any_element()
         })
         .collect()
+}
+
+/// The line under a desktop plugin's name: where it came from, why it cannot
+/// run, or what it is fetching right now.
+fn note(row: &crate::plugins::Row) -> String {
+    let source = if row.bundled {
+        "組み込み"
+    } else {
+        "ユーザー"
+    };
+    // Why it cannot run, or what it is fetching now.
+    let state = row
+        .status
+        .clone()
+        .or_else(|| row.download.describes(&row.id));
+    match (row.enabled && !row.active, state) {
+        (true, Some(reason)) => format!("{source}・読み込み失敗（{reason}）"),
+        (true, None) => format!("{source}・読み込み失敗"),
+        (false, Some(reason)) => reason,
+        (false, None) => source.to_owned(),
+    }
 }
 
 fn danger_card(theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -376,4 +421,59 @@ fn danger_card(theme: &Theme, cx: &Context<Window>) -> AnyElement {
             |window, gpui, cx| window.confirm_reset(gpui, cx),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::{Row, download};
+
+    fn row(download: download::Progress) -> Row {
+        Row {
+            id: "computer-use".into(),
+            name: "画面操作".into(),
+            version: "1.0.0".into(),
+            bundled: true,
+            enabled: false,
+            active: false,
+            removable: false,
+            status: None,
+            to_enable: None,
+            download,
+        }
+    }
+
+    /// While a plugin's programs are being fetched, its own row says so instead
+    /// of where it came from.
+    #[test]
+    fn a_running_download_is_written_in_its_row() {
+        let quiet = row(download::Progress::default());
+        assert_eq!(note(&quiet), "組み込み");
+        let fetching = row(download::Progress::reporting(
+            "computer-use",
+            "cua-driver",
+            8_388_608,
+            33_826_261,
+        ));
+        let text = note(&fetching);
+        assert!(text.contains("cua-driver を取得しています"), "{text}");
+        assert!(text.contains("8.0 / 32.3 MB"), "{text}");
+        // Another plugin's fetch is not this row's business.
+        let other = row(download::Progress::reporting("someone-else", "tool", 1, 2));
+        assert_eq!(note(&other), "組み込み");
+    }
+
+    /// What went wrong outranks nothing at all: a plugin that cannot run says
+    /// why, before it says where it came from.
+    #[test]
+    fn a_plugin_that_cannot_run_says_why() {
+        let mut broken = row(download::Progress::default());
+        broken.enabled = true;
+        assert_eq!(note(&broken), "組み込み・読み込み失敗");
+        broken.status = Some("目の前の窓を読めません".into());
+        assert_eq!(
+            note(&broken),
+            "組み込み・読み込み失敗（目の前の窓を読めません）"
+        );
+    }
 }

@@ -29,6 +29,7 @@ mod voice;
 mod web_search_card;
 mod widgets;
 
+pub(crate) use administration::capability_label;
 pub(crate) use chapters::Chapter;
 pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;
@@ -311,6 +312,12 @@ impl Settings {
             })
             .collect();
         self._field_watchers = fields::watch(&self.fields, cx);
+    }
+
+    /// The watchers that redraw the studio when an input of the open form
+    /// changes, so a body can watch a control of its own too.
+    pub(in crate::settings) fn field_watchers(&mut self) -> &mut Vec<Subscription> {
+        &mut self._field_watchers
     }
 
     pub(crate) fn finish_connection_write(&mut self, key: &str, saved_id: Option<String>) {

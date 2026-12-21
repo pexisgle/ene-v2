@@ -38,6 +38,7 @@ pub(super) fn render_capsule_dock(
             cx,
             menu_orb(window.menu_open, &theme),
         ))
+        .child(window.painted.cover())
         .into_any_element()
 }
 
@@ -172,14 +173,13 @@ fn send_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> impl IntoEl
     let can_send = chat::can_send(window)
         && (!window.input.read(cx).value().trim().is_empty()
             || !chat::for_companion(window).is_empty());
-    let pod = cx.entity();
     circle_icon_button(
         "pod-send",
         CircleButtonStyle::new(Icon::Send, "メッセージを送信", INNER_ORB, 14.)
             .tone(Tone::Primary)
             .enabled(can_send),
         theme,
-        move |_, cx| pod.update(cx, chat::send_text),
+        deferred(cx, chat::send_text),
     )
 }
 

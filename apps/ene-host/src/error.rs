@@ -158,6 +158,17 @@ pub(crate) fn denied(message: &'static str) -> anyhow::Error {
     ApiError(ErrorCode::PermissionDenied, message).into()
 }
 
+/// What the model reads when a tool call fails, which is also what the history
+/// keeps of it. A host refusal carries fixed text that says what to do instead;
+/// any other failure stays generic, since its chain may hold details the model
+/// should not repeat.
+pub(crate) fn tool_failure(error: &anyhow::Error) -> String {
+    error.downcast_ref::<ApiError>().map_or_else(
+        || String::from("Operation failed or was refused."),
+        |error| format!("Operation failed or was refused: {}", error.1),
+    )
+}
+
 #[cfg(test)]
 #[test]
 fn a_rejected_request_is_told_apart_from_an_unavailable_provider() {

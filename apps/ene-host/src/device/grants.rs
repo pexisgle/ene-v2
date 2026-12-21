@@ -15,14 +15,13 @@ struct Grants {
 }
 
 /// What the local desktop of a host it started may do before the person
-/// changes anything.
-const MANAGED: [&str; 12] = [
+/// changes anything. Screen control is not here: it is a plugin to enable.
+const MANAGED: [&str; 11] = [
     "body.motion",
     "body.expression",
     "body.look_at",
     "body.perch",
     "eye.watch",
-    "desktop.input",
     "work.read",
     "work.grep",
     "work.find",
@@ -44,8 +43,24 @@ pub(super) async fn load(actor: &Actor, id: &ClientId) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The most capabilities one device may declare.
+///
+/// A desktop declares its body, its eyes, the tools of the work folder and the
+/// tools of every plugin it runs at once: the bundled screen plugin alone adds
+/// fourteen, on top of the five plugins' worth of body and folder tools. Past
+/// the limit the whole declaration is refused, which would cost the device its
+/// body and its folder over one plugin, so the headroom has to cover the tools
+/// a person may install.
+const MAX_CAPABILITIES: usize = 128;
+/// The longest name or group a capability may have.
+const MAX_NAME: usize = 100;
+/// The largest schema a capability may carry, which is what a model is sent.
+const MAX_SCHEMA: usize = 8000;
+/// The most presets one capability may offer, and how long each may be.
+const MAX_PRESETS: usize = 128;
+
 pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
-    if capabilities.len() > 32 {
+    if capabilities.len() > MAX_CAPABILITIES {
         return Err(invalid("invalid capability declaration"));
     }
     let mut names = HashSet::new();
@@ -54,17 +69,36 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
         // Work sees every capability as a tool, so no two may share a name.
         let alias = tool_name(&capability.name);
         if capability.name.is_empty()
-            || capability.name.len() > 100
-            || capability.presets.len() > 128
-            || capability.presets.iter().any(|name| name.len() > 128)
+            || capability.name.len() > MAX_NAME
+            || capability.presets.len() > MAX_PRESETS
+            || capability
+                .presets
+                .iter()
+                .any(|name| name.len() > MAX_PRESETS)
             || !names.insert(&capability.name)
-            || capability.group.len() > 100
-            || capability.schema_json.len() > 8000
+            || capability.group.len() > MAX_NAME
+            || capability.schema_json.len() > MAX_SCHEMA
             || !tool_schema(&serde_json::from_str(&capability.schema_json)?)
             || !aliases.insert(alias)
         {
             return Err(invalid("invalid capability declaration"));
         }
+    }
+    Ok(())
+}
+
+/// Validates a device's declaration, saying in the log why it was refused: the
+/// client only sees a refused connection, so the reason has to be written down
+/// somewhere a person can find it.
+pub(super) fn accept(device: &str, capabilities: &[w::Capability]) -> Result<()> {
+    if let Err(error) = validate(capabilities) {
+        tracing::warn!(
+            device,
+            count = capabilities.len(),
+            %error,
+            "refused a device capability declaration"
+        );
+        return Err(error);
     }
     Ok(())
 }
@@ -169,5 +203,99 @@ fn capability_schemas_must_be_plain_objects_at_the_top() {
         serde_json::json!([]),
     ] {
         assert!(validate(&[with(schema)]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod declaration_tests {
+    use super::*;
+    use anyhow::{Context as _, Result};
+
+    fn capability(name: String) -> w::Capability {
+        w::Capability {
+            name,
+            schema_json: "{}".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The declaration a desktop makes with the bundled screen plugin on: what
+    /// its body offers, its eyes, the tools of the work folder, and every tool
+    /// the plugin offers on this desktop. It has to fit, or the whole device is
+    /// refused and loses its body and folder over one plugin.
+    #[test]
+    fn a_desktop_running_the_screen_plugin_declares_what_the_host_accepts() -> Result<()> {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/computer-use/plugin.json");
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        // The server of this desktop: `windows` or `linux-x11`.
+        let server = if cfg!(windows) { "cua" } else { "wayland" };
+        let tools: Vec<&str> = manifest["mcp_servers"][server]["tools"]
+            .as_object()
+            .with_context(|| format!("the bundled plugin lists its tools for {server}"))?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tools.len(), if cfg!(windows) { 14 } else { 7 }, "{tools:?}");
+
+        let mut capabilities: Vec<w::Capability> = [
+            "body.motion",
+            "body.expression",
+            "body.look_at",
+            "body.perch",
+            "eye.watch",
+            "work.read",
+            "work.write",
+            "work.edit",
+            "work.grep",
+            "work.find",
+            "work.ls",
+        ]
+        .iter()
+        .map(|name| capability((*name).to_owned()))
+        .collect();
+        capabilities.push(capability(if cfg!(windows) {
+            "work.powershell".into()
+        } else {
+            "work.bash".into()
+        }));
+        for tool in &tools {
+            capabilities.push(w::Capability {
+                group: "plugin.computer-use".into(),
+                ..capability(format!("plugin.computer-use.{tool}"))
+            });
+        }
+        assert_eq!(
+            capabilities.len(),
+            12 + tools.len(),
+            "the declaration this desktop makes"
+        );
+        validate(&capabilities)
+    }
+
+    /// The limit is the only loosened check: the count is what a desktop with
+    /// plugins needs, and one past it is still refused.
+    #[test]
+    fn a_declaration_longer_than_the_limit_is_still_refused() {
+        let many = |count: usize| -> Vec<w::Capability> {
+            (0..count)
+                .map(|index| capability(format!("plugin.party.tool{index}")))
+                .collect()
+        };
+        assert!(validate(&many(MAX_CAPABILITIES)).is_ok());
+        assert!(validate(&many(MAX_CAPABILITIES + 1)).is_err());
+    }
+
+    /// A refusal is written down, since the device only sees a closed
+    /// connection.
+    #[test]
+    fn a_refused_declaration_is_reported_in_the_log() {
+        let broken = [w::Capability {
+            name: "body.look_at".into(),
+            schema_json: "{\"type\":\"string\"}".into(),
+            ..Default::default()
+        }];
+        assert!(accept("desk", &broken).is_err());
+        assert!(accept("desk", &[capability("body.look_at".into())]).is_ok());
     }
 }

@@ -7,6 +7,7 @@
 mod approvals;
 mod bubble;
 mod chat;
+mod click_through;
 mod composer;
 mod confirmation;
 pub(crate) use confirmation::Confirmation;
@@ -21,6 +22,7 @@ use crate::{
     Local,
     network::{Action, Update},
     overlay::renderer::Renderer,
+    plugins::Awaited,
     settings::{Chapter, Settings, SetupStep},
     sound::{
         Capture, PlaybackHandle, VadPause, VadPreset, VadSensitivity, VoiceDiagnostics, VoiceEvent,
@@ -80,6 +82,9 @@ pub(crate) struct Window {
     draft: Option<Draft>,
     attachments: HashMap<String, Vec<chat::Attachment>>,
     expanded_approvals: HashSet<String>,
+    /// The boxes the last frame painted, so clicks on everything else reach the
+    /// application below instead of this window.
+    painted: click_through::Painted,
     settings: Settings,
     pub(crate) onboarding: crate::onboarding::Onboarding,
     settings_window: Option<gpui::AnyWindowHandle>,
@@ -111,6 +116,12 @@ pub(crate) struct Window {
     head: Option<[i32; 2]>,
     /// Whether the head bubble's tail sits on its left side.
     tail_left: bool,
+    /// The flag a plugin's `ene.desktop.awaitingUser()` guard reads, shared
+    /// with every plugin, kept in step with [`Waiting`] by [`Window::sync_awaiting`].
+    awaiting: Awaited,
+    /// Clears the settings handle when its window goes away, however it was
+    /// closed, so the guard flag cannot stay set.
+    _settings_closed: Subscription,
 }
 
 pub(crate) struct WindowInit {
@@ -124,6 +135,7 @@ pub(crate) struct WindowInit {
     pub events: mpsc::UnboundedSender<VoiceEvent>,
     pub playback: PlaybackHandle,
     pub models: VoiceModelWiring,
+    pub awaiting: Awaited,
 }
 
 struct Draft {
@@ -131,6 +143,47 @@ struct Draft {
     files: Vec<chat::Attachment>,
     request: w::SendRequest,
     sending: bool,
+}
+
+/// What ene's own screens are waiting for the person to decide.
+///
+/// A plugin's `guard` refuses to change anything while any of these is true, so
+/// the AI cannot answer its own approval. It is recomputed from the window's
+/// state rather than toggled, so it cannot stay stuck either way, and a card
+/// counts even when the pod is collapsed or the card is scrolled away: what
+/// matters is that a decision is waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Waiting {
+    /// One or more approval cards the person has not answered, for any
+    /// companion on this desktop.
+    pub(super) approvals: bool,
+    /// The settings window, which asks for providers, plugin switches and the
+    /// downloads those bring, and holds the confirmations for removing data.
+    pub(super) settings: bool,
+    /// The first-run setup in the bubble, which asks who the companion is and
+    /// which model it speaks with.
+    pub(super) onboarding: bool,
+}
+
+impl Waiting {
+    /// Whether anything at all waits, which is what a plugin's guard sees.
+    pub(super) fn any(self) -> bool {
+        self.approvals || self.settings || self.onboarding
+    }
+
+    /// Reports this state to the plugins of this desktop.
+    pub(super) fn report(self, awaiting: &Awaited) {
+        awaiting.set(self.any());
+    }
+}
+
+/// What the window shows right now, gathered into [`Waiting`].
+pub(super) fn waiting(window: &Window) -> Waiting {
+    Waiting {
+        approvals: layout::approvals_pending(window),
+        settings: window.settings_window.is_some(),
+        onboarding: layout::onboarding_companion(window).is_some(),
+    }
 }
 
 impl Window {
@@ -146,6 +199,7 @@ impl Window {
             events,
             playback,
             models,
+            awaiting,
         } = init;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("メッセージを入力…"));
         let input_subscription = cx.subscribe_in(
@@ -163,7 +217,7 @@ impl Window {
                         state.marked_text_range(window, cx).is_some()
                     });
                     if !composing {
-                        chat::send_text(this, cx);
+                        chat::send_text(this, window, cx);
                     }
                 }
             },
@@ -183,6 +237,9 @@ impl Window {
         .detach();
         let settings = Settings::new(window, cx);
         let onboarding = crate::onboarding::Onboarding::new(window, cx);
+        let settings_closed = Self::watch_settings_close(cx);
+        // Nothing waits before the first update arrives.
+        Waiting::default().report(&awaiting);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 if this
@@ -194,6 +251,15 @@ impl Window {
             }
         })
         .detach();
+        let painted = click_through::Painted::default();
+        click_through::track(
+            cx,
+            window,
+            painted.clone(),
+            |pod: &Self| pod.pod_visible,
+            // A dropdown inside the menu paints layers of its own.
+            |pod: &Self| pod.menu_open,
+        );
         Self {
             actions,
             access,
@@ -210,6 +276,7 @@ impl Window {
             draft: None,
             attachments: HashMap::new(),
             expanded_approvals: HashSet::new(),
+            painted,
             settings,
             onboarding,
             settings_window: None,
@@ -231,10 +298,32 @@ impl Window {
             bubble: None,
             head: None,
             tail_left: false,
+            awaiting,
+            _settings_closed: settings_closed,
             last_size: gpui::size(px(layout::POD_WIDTH), px(layout::MINI_MIN_HEIGHT)),
             #[cfg(any(windows, target_os = "linux"))]
             resize_anchor: None,
         }
+    }
+
+    /// Forgets the settings window the moment it is gone, however it was closed.
+    ///
+    /// It can go away from its title bar, its own close button or the window
+    /// manager, so the handle is dropped when the window disappears rather than
+    /// where it was last opened, and the guard flag follows.
+    fn watch_settings_close(cx: &mut Context<Self>) -> Subscription {
+        let owner = cx.weak_entity();
+        cx.on_window_closed(move |cx, id| {
+            let _closed = owner.update(cx, |this, _| {
+                if this
+                    .settings_window
+                    .is_some_and(|handle| handle.window_id() == id)
+                {
+                    this.settings_window = None;
+                    this.sync_awaiting();
+                }
+            });
+        })
     }
 
     pub(crate) fn tray_action(
@@ -260,7 +349,7 @@ impl Window {
                 layout::apply_size(self, desired, window, cx);
                 cx.activate(true);
                 window.activate_window();
-                raise_pod(window);
+                raise_pod(window, cx);
                 // The dock stays where the user put it; only speech follows the avatar.
                 tracing::debug!(%monitor, ?position, "opened avatar menu");
             }
@@ -313,7 +402,7 @@ impl Window {
         self.pod_visible = true;
         cx.activate(true);
         window.activate_window();
-        raise_pod(window);
+        raise_pod(window, cx);
         if layout::onboarding_companion(self).is_none() {
             self.input.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -333,6 +422,17 @@ impl Window {
     fn apply(&mut self, update: Update, window: &mut GpuiWindow, cx: &mut Context<Self>) {
         events::apply_update(self, update, window, cx);
         self.prune_expanded_approvals();
+        self.sync_awaiting();
+    }
+
+    /// Tells the plugins of this desktop whether one of ene's own screens waits
+    /// for the person's answer, so their guards refuse to change anything and
+    /// the AI cannot answer itself.
+    ///
+    /// The flag is derived from what the window shows every time something
+    /// changes, so it cannot be left set by a card that went away unannounced.
+    fn sync_awaiting(&self) {
+        waiting(self).report(&self.awaiting);
     }
 
     fn submit(&mut self, action: Action) -> bool {
@@ -351,6 +451,11 @@ impl Window {
 
     fn clear_notice(&mut self) {
         self.notice.clear();
+    }
+
+    /// Shows `text` above the composer until something else replaces it.
+    pub(crate) fn say(&mut self, text: impl Into<String>) {
+        self.notice = text.into();
     }
 
     /// Forgets the argument panels of approvals the host has already resolved.
@@ -374,6 +479,9 @@ impl Window {
         self.companion.clone_from(&companion);
         self.menu_open = false;
         self.submit(Action::History(companion, 0));
+        // Setup is owed by one companion at a time, so the guard flag follows
+        // the one being shown.
+        self.sync_awaiting();
         cx.notify();
     }
 
@@ -420,16 +528,10 @@ impl Window {
         cx.notify();
     }
 
-    pub(crate) fn set_device_access(
-        &mut self,
-        eyes: Option<bool>,
-        input: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_device_access(&mut self, eyes: Option<bool>, cx: &mut Context<Self>) {
         self.local.eyes = eyes.unwrap_or(self.local.eyes);
-        self.local.input = input.unwrap_or(self.local.input);
         self.access
-            .send_modify(|access| access.set(self.local.eyes, self.local.input));
+            .send_modify(|access| access.set(self.local.eyes));
         self.persist();
         cx.notify();
     }
@@ -504,6 +606,63 @@ impl Window {
         self.menu_open = false;
         self.pod_visible = false;
         window.minimize_window();
+    }
+
+    /// Empties the composer once `sent` has left it.
+    ///
+    /// The field is cleared when the message is submitted, never when the host
+    /// answers: the answer arrives later, and clearing it then would wipe
+    /// whatever has been typed in the meantime, an IME composition included.
+    fn clear_sent_text(&self, sent: &str, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        if value(&self.input, cx) != sent.trim() {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Puts a failed send's text back into the composer.
+    ///
+    /// Only an untouched field is written: anything typed since, including a
+    /// composition still being converted, belongs to the next message.
+    fn restore_draft(&mut self, window: &mut GpuiWindow, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref().filter(|draft| !draft.sending) else {
+            return;
+        };
+        let text = draft.input.clone();
+        let composing = self.input.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if !chat::restorable(&value(&self.input, cx), composing) {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    /// Puts a failed message's text back into the composer.
+    ///
+    /// The message left the history because its turn never answered it, so the
+    /// words return to the person instead of being retyped — but only into the
+    /// empty field of the companion whose pod shows them, and never over what
+    /// has been typed since.
+    fn restore_retracted(
+        &mut self,
+        retracted: conversations::Retracted,
+        window: &mut GpuiWindow,
+        cx: &mut Context<Self>,
+    ) {
+        if retracted.companion != self.companion {
+            return;
+        }
+        let composing = self.input.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if !chat::restorable(&value(&self.input, cx), composing) {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value(retracted.text, window, cx));
     }
 
     /// Flips the speech output and keeps the persisted flag in step.
@@ -768,6 +927,7 @@ impl Window {
                     Ok((handle, _)) => owner.update(cx, |owner, cx| {
                         owner.settings_window = Some(handle);
                         owner.settings_opening = false;
+                        owner.sync_awaiting();
                         cx.notify();
                     }),
                     Err(_) => owner.update(cx, |owner, cx| {
@@ -783,13 +943,16 @@ impl Window {
 }
 
 /// Raises the pod once, when it is shown, instead of on every frame.
-fn raise_pod(window: &GpuiWindow) {
+///
+/// The raise is a native window change, so it waits for the current update to
+/// end: its window messages cannot borrow the app while the update holds it.
+fn raise_pod(window: &GpuiWindow, cx: &mut Context<Window>) {
     #[cfg(windows)]
     if let Some(pod) = ene_platform_os::window::PodWindow::for_window(window) {
-        pod.keep_topmost();
+        click_through::after_update(cx, window, move || pod.keep_topmost());
     }
     #[cfg(not(windows))]
-    let _unused = window;
+    let _unused = (window, cx);
 }
 
 /// The studio opens on the left so the centred avatar stays unobstructed.
@@ -820,6 +983,8 @@ impl Render for Window {
         }
         let desired = layout::desired_size(self);
         layout::apply_size(self, desired, window, cx);
+        // This frame records the boxes it paints; the rest stays click-through.
+        self.painted.clear();
         pod::root_frame(self, cx)
     }
 }
@@ -930,4 +1095,63 @@ impl Render for SettingsWindow {
 
 pub(crate) fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Awaited, Waiting};
+
+    /// The flag a plugin's `ene.desktop.awaitingUser()` guard reads follows the
+    /// approvals list, the settings window and the first-run setup, both ways.
+    ///
+    /// It is reported from state on every change, so this walks the same states
+    /// the window reports rather than any event that sets it.
+    #[test]
+    fn the_guard_flag_follows_the_cards_and_the_settings() {
+        let awaiting = Awaited::default();
+        let mut waiting = Waiting::default();
+
+        // Nothing is shown, so a plugin may change things.
+        waiting.report(&awaiting);
+        assert!(!awaiting.get());
+
+        // A card arrives: a decision waits, even with the pod collapsed or the
+        // card scrolled away.
+        waiting.approvals = true;
+        waiting.report(&awaiting);
+        assert!(awaiting.get());
+
+        // The settings opens and closes while that card still waits: the card
+        // alone keeps every companion's operations refused.
+        waiting.settings = true;
+        waiting.report(&awaiting);
+        assert!(awaiting.get());
+        waiting.settings = false;
+        waiting.report(&awaiting);
+        assert!(awaiting.get());
+
+        // Answering the last card, or the host removing it, frees them again.
+        waiting.approvals = false;
+        waiting.report(&awaiting);
+        assert!(!awaiting.get());
+
+        // The settings alone asks for providers, plugin switches and the
+        // confirmations for removing data.
+        waiting.settings = true;
+        waiting.report(&awaiting);
+        assert!(awaiting.get());
+        // Closed from its title bar, like any other window.
+        waiting.settings = false;
+        waiting.report(&awaiting);
+        assert!(!awaiting.get());
+
+        // The first-run setup in the bubble asks who the companion is and which
+        // model it speaks with.
+        waiting.onboarding = true;
+        waiting.report(&awaiting);
+        assert!(awaiting.get());
+        waiting.onboarding = false;
+        waiting.report(&awaiting);
+        assert!(!awaiting.get());
+    }
 }

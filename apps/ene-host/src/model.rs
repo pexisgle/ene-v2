@@ -1,11 +1,15 @@
 pub(crate) mod catalog;
+mod context;
 mod endpoints;
 pub(crate) mod presets;
 mod response;
 mod transport;
 pub(crate) use endpoints::{check_endpoint, receiver};
 
-pub(crate) use response::{ToolOutput, TurnUsage, provider_error, truncate};
+pub(crate) use response::{
+    Ask, DIALOGUE_TOOL_ROUNDS, TOOL_CALL_AS_TEXT, TOOL_CONTEXT_EXCEEDED, TOOL_ROUND_LIMIT,
+    ToolOutput, TurnUsage, WORK_TOOL_ROUNDS, leaks_tool_call_markup, provider_error, truncate,
+};
 
 use crate::{
     error::{ApiError, invalid, status_error},
@@ -14,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use connectrpc::ErrorCode;
-use ene_core::mind::{Prompt, Role};
+use ene_core::mind::{Action, Prompt, Role};
 use ene_rpc::{
     Connection, ModelSelection, ProviderKind, ReasoningEffort, model_selection::Role as ModelRole,
 };
@@ -22,21 +26,26 @@ use futures_util::StreamExt as _;
 use rig_core::{
     catalog::Catalog,
     completion::{
-        CacheRetention, CompletionRequest, CompletionResponse, GenerationOptions, Message,
-        OnUnsupported, Reasoning, ToolDefinition,
+        AssistantContent, AssistantMessage, CacheRetention, CompletionRequest, CompletionResponse,
+        GenerationOptions, Message, OnUnsupported, Reasoning, ToolDefinition,
     },
     error::ProviderError,
     http_client::DynHttpClient,
     message::{
-        DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolResultContent,
-        UserContent,
+        DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolFunction, ToolName,
+        ToolResultContent, UserContent,
     },
     providers::{
         openai::{OpenAI, OpenAIConfig},
         registry::{ProviderConfig, ProviderId},
     },
 };
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn bounded_body(
@@ -88,6 +97,9 @@ pub(crate) struct Models {
     /// Credentials already resolved, keyed by the connection and the revision
     /// it resolved at: a turn reads the keychain once, not once per request.
     credentials: Arc<parking_lot::Mutex<HashMap<CredentialKey, Option<String>>>>,
+    /// What each connection's own server last reported its models' context
+    /// windows to be, so a turn does not ask again.
+    windows: context::EndpointWindows,
 }
 
 #[derive(Clone)]
@@ -103,6 +115,8 @@ pub(crate) struct Model {
     pub(crate) endpoint: String,
     /// The prompt-cache routing key of the conversation this model serves.
     cache_key: String,
+    /// Keeps a local server running while this model is in use.
+    _local: Option<crate::local::Endpoint>,
 }
 
 /// How a model is spoken to, decided once when it is resolved. Every role
@@ -246,6 +260,7 @@ impl Models {
             processes: crate::plugins::Processes::default(),
             local: crate::local::Local::new(&state)?,
             credentials: Arc::default(),
+            windows: context::EndpointWindows::default(),
             state,
             http,
         })
@@ -373,27 +388,54 @@ impl Models {
                 Adapter::Native(Box::new(Native { provider, config }))
             }
         };
-        let mut metadata = self.catalog.metadata(&connection, &selection.model);
+        let params = ene_rpc::ModelParams::of(&selection);
+        let known = self.catalog.index();
+        let mut metadata =
+            self.catalog
+                .metadata(&connection, &selection.model, params.image_input, &known);
         metadata.embedding_dimensions =
             presets::embedding_width(&connection.adapter, &connection.endpoint, &selection.model);
-        let params = ene_rpc::ModelParams::of(&selection);
-        if let Some(accepts_images) = params
-            .image_input
-            .filter(|value| !*value || self.catalog.spec(&connection, &selection.model).is_none())
-        {
-            metadata.image_input = accepts_images;
-        }
-        let input_limit = self.catalog.context(&connection, &selection.model);
+        // Only a language model reads a context, so no other role is worth a
+        // request to its server.
+        let language = selection
+            .role
+            .as_known()
+            .and_then(ModelRole::kind)
+            .is_some_and(|kind| kind == ene_rpc::ModelKind::Language);
+        let window = self
+            .window(
+                &connection,
+                &selection.model,
+                &params,
+                language.then(|| context::Sizing::new(&connection, &base, &http, &self.windows)),
+                &known,
+            )
+            .await;
+        metadata.context_window = window.tokens;
+        metadata.context_source = window.source;
+        tracing::debug!(
+            model = %selection.model,
+            window = window.tokens,
+            source = window.source.name(),
+            "model context window"
+        );
+        // A catalog row may cap input below the window the model was sized
+        // with; the smaller of the two is what a request may carry.
+        let input_limit = self
+            .catalog
+            .context(&connection, &selection.model)
+            .map_or(window.tokens, |limit| limit.min(window.tokens));
         Ok(Model {
             cache_key: role_name(&selection),
             params,
             selection,
             connection,
             metadata,
-            input_limit,
+            input_limit: Some(input_limit),
             adapter,
             http,
             endpoint: base,
+            _local: None,
         })
     }
 
@@ -413,7 +455,7 @@ impl Models {
             .await?;
         use crate::local::catalog::Engine;
         let base = match spec.engine {
-            Engine::Whisper | Engine::Voicevox => running.url,
+            Engine::Whisper | Engine::Voicevox => running.url.clone(),
             Engine::Llama | Engine::Speech => format!("{}/v1", running.url),
         };
         let endpoint = url::Url::parse(&base)?;
@@ -423,13 +465,24 @@ impl Models {
             running.key.as_deref(),
             self.http.clone(),
         )?);
-        metadata.context_window = spec.context;
-        metadata.image_input = spec.serves(crate::local::catalog::Use::Vision);
-        metadata.embedding_dimensions = spec.dimensions;
+        // A model the host runs itself reads pictures when its engine holds
+        // them: the person may turn that off, but no setting gives an engine
+        // what it does not have.
         let params = ene_rpc::ModelParams::of(&selection);
-        if params.image_input == Some(false) {
-            metadata.image_input = false;
-        }
+        metadata.image_input =
+            spec.serves(crate::local::catalog::Use::Vision) && params.image_input != Some(false);
+        metadata.embedding_dimensions = spec.dimensions;
+        // The host starts the engine with the context its catalog gives the
+        // model; a number the person typed overrules what the prompt may use.
+        let window = context::defined(params.context_window, spec.context);
+        metadata.context_window = window.tokens;
+        metadata.context_source = window.source;
+        tracing::debug!(
+            model = %selection.model,
+            window = window.tokens,
+            source = window.source.name(),
+            "model context window"
+        );
         Ok(Model {
             cache_key: role_name(&selection),
             params,
@@ -447,6 +500,7 @@ impl Models {
             input_limit: None,
             http,
             endpoint: base,
+            _local: Some(running),
         })
     }
 
@@ -473,27 +527,83 @@ impl Models {
         let model = self.model(selection, connection.clone()).await?;
         self.verify_openrouter_key(&model).await?;
         let ids = model.models().await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| {
-                let metadata = self.catalog.metadata(&connection, &id);
-                let width =
-                    presets::embedding_width(&connection.adapter, &connection.endpoint, &id);
-                ene_rpc::ModelInfo {
-                    settings: role.map_or_else(Vec::new, |role| {
-                        fields(
-                            role,
-                            &self.catalog.reasoning_levels(&connection, &id),
-                            width,
-                        )
-                    }),
-                    image_input: metadata.image_input,
-                    embedding_dimensions: width,
-                    id,
-                    ..Default::default()
-                }
-            })
-            .collect())
+        // A language model is listed with the context window the host would
+        // use for it, which the settings show beside the number a person may
+        // type; no other role reads a context.
+        let language = role
+            .and_then(ModelRole::kind)
+            .is_some_and(|kind| kind == ene_rpc::ModelKind::Language);
+        let sizing = language.then(|| {
+            context::Sizing::new(
+                &model.connection,
+                &model.endpoint,
+                &model.http,
+                &self.windows,
+            )
+        });
+        let params = ene_rpc::ModelParams::default();
+        let known = self.catalog.index();
+        let mut listed = Vec::with_capacity(ids.len());
+        for id in ids {
+            let metadata = self.catalog.metadata(&connection, &id, None, &known);
+            let width = presets::embedding_width(&connection.adapter, &connection.endpoint, &id);
+            let window = match language {
+                true => Some(self.window(&connection, &id, &params, sizing, &known).await),
+                false => None,
+            };
+            listed.push(ene_rpc::ModelInfo {
+                settings: role.map_or_else(Vec::new, |role| {
+                    fields(
+                        role,
+                        &self.catalog.reasoning_levels(&connection, &id),
+                        width,
+                    )
+                }),
+                image_input: metadata.image_input,
+                embedding_dimensions: width,
+                context_window: window.map_or(0, |window| window.tokens),
+                context_source: window
+                    .map_or(ene_rpc::ContextSource::Unspecified, |window| {
+                        window.source.rpc()
+                    })
+                    .into(),
+                id,
+                ..Default::default()
+            });
+        }
+        Ok(listed)
+    }
+
+    /// The context window `model` is used with on `connection`, and where the
+    /// host learned it: the number on the assignment, what the connection's
+    /// server reports, the catalog's, then the default.
+    async fn window(
+        &self,
+        connection: &Connection,
+        model: &str,
+        params: &ene_rpc::ModelParams,
+        sizing: Option<context::Sizing<'_>>,
+        known: &catalog::ModelIndex,
+    ) -> context::Resolved {
+        // A listing resolves no window for the connection itself, whose
+        // selection names no model.
+        if model.is_empty() {
+            return context::resolve(params.context_window, None, None);
+        }
+        let row = self.catalog.context_window(connection, model);
+        // A vendor the catalog maps is answered by its own row; a model only
+        // some other provider lists, which is what a gateway serves, is looked
+        // for by id.
+        let catalog = match row {
+            Some(window) => Some(window),
+            None if catalog::vendor(connection).is_none() => known.window(model),
+            None => None,
+        };
+        let endpoint = match sizing {
+            Some(sizing) => sizing.endpoint(model).await,
+            None => None,
+        };
+        context::resolve(params.context_window, endpoint, catalog)
     }
 
     pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
@@ -783,8 +893,10 @@ impl Model {
             .then_some(u64::from(self.metadata.max_output_tokens.min(4096)))
     }
 
+    /// How many tokens of a prompt this model may be given: what its window
+    /// holds, less what a reply may take, and no more than it reads at once.
     pub(crate) fn budget(&self) -> usize {
-        let input = self.input_limit.unwrap_or(16_000);
+        let input = self.input_limit.unwrap_or(context::DEFAULT_CONTEXT_WINDOW);
         let available = if self.metadata.context_window > 0 {
             let reserve = self
                 .output_limit()
@@ -814,6 +926,150 @@ mod body_tests {
         };
         assert_eq!(bounded_body(response(), 4).await?, "abcd");
         assert!(bounded_body(response(), 3).await.is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod windows {
+    use super::*;
+
+    /// A stub server answering an OpenAI model list with `body`, as the
+    /// gateway a work model is reached on would.
+    async fn gateway(body: serde_json::Value) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        let router = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let _served: std::io::Result<()> = axum::serve(listener, router).await;
+        });
+        Ok((base, server))
+    }
+
+    /// The window a language model is used with, in the order the host tries:
+    /// the person's number, what the server reports, the catalog's, then the
+    /// default.
+    #[tokio::test]
+    async fn a_gateway_sizes_its_model_and_a_typed_number_overrules_it() -> Result<()> {
+        let (base, server) = gateway(serde_json::json!({"data":[
+            {"id":"deepseek-v4.1-flash-1017","context_length":131072}
+        ]}))
+        .await?;
+        let state = tempfile::tempdir()?;
+        let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
+        let models = Models::new(db, state.path().to_owned())?;
+        let assign = |params: &str| {
+            models.model(
+                ModelSelection {
+                    role: ModelRole::Work.into(),
+                    connection_id: "harbor".into(),
+                    model: "deepseek-v4.1-flash-1017".into(),
+                    params_json: params.into(),
+                    ..Default::default()
+                },
+                Connection {
+                    id: "harbor".into(),
+                    revision: 1,
+                    kind: ProviderKind::Model.into(),
+                    adapter: "openai-compatible".into(),
+                    endpoint: format!("{base}/v1"),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+        };
+        // No vendor maps this connection, so its own list is what sizes the
+        // model: room for the tool definitions a work run carries, where the
+        // default would have refused the run.
+        let sized = assign("").await?;
+        assert_eq!(sized.metadata.context_window, 131_072);
+        assert_eq!(sized.metadata.context_source, context::Source::Endpoint);
+        assert_eq!(sized.budget(), 131_072 - 1_024);
+        assert!(sized.budget() > 23_000);
+        // The number a person typed wins over everything.
+        let typed = assign(r#"{"context_window":32768}"#).await?;
+        assert_eq!(typed.metadata.context_window, 32_768);
+        assert_eq!(typed.metadata.context_source, context::Source::Manual);
+        assert_eq!(typed.budget(), 32_768 - 1_024);
+        server.abort();
+        Ok(())
+    }
+
+    /// A server that names no window, and one that answers nothing at all,
+    /// leave the default standing.
+    #[tokio::test]
+    async fn a_silent_server_leaves_the_default_window() -> Result<()> {
+        let (base, server) = gateway(serde_json::json!({"data":[{"id":"silent"}]})).await?;
+        let state = tempfile::tempdir()?;
+        let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
+        let models = Models::new(db, state.path().to_owned())?;
+        let assign = |id: &str, endpoint: String| {
+            let id = id.to_owned();
+            models.model(
+                ModelSelection {
+                    role: ModelRole::Work.into(),
+                    connection_id: id.clone(),
+                    model: "silent".into(),
+                    ..Default::default()
+                },
+                Connection {
+                    id,
+                    revision: 1,
+                    kind: ProviderKind::Model.into(),
+                    adapter: "openai-compatible".into(),
+                    endpoint,
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let silent = assign("harbor", format!("{base}/v1")).await?;
+        assert_eq!(
+            silent.metadata.context_window,
+            context::DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(silent.metadata.context_source, context::Source::Default);
+        assert_eq!(
+            silent.budget(),
+            context::DEFAULT_CONTEXT_WINDOW as usize - 1_024
+        );
+        // A server that answers nothing at all costs the default too.
+        let (unrouted, unreachable) = gateway(serde_json::json!({})).await?;
+        let answered = assign("quiet", format!("{unrouted}/v1")).await?;
+        assert_eq!(
+            answered.metadata.context_window,
+            context::DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(answered.metadata.context_source, context::Source::Default);
+        // A model that reads no context is never asked about.
+        let embedded = models
+            .model(
+                ModelSelection {
+                    role: ModelRole::Embedding.into(),
+                    connection_id: "harbor".into(),
+                    model: "silent".into(),
+                    ..Default::default()
+                },
+                Connection {
+                    id: "harbor".into(),
+                    revision: 1,
+                    kind: ProviderKind::Model.into(),
+                    adapter: "openai-compatible".into(),
+                    endpoint: format!("{base}/v1"),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(embedded.metadata.context_source, context::Source::Default);
+        server.abort();
+        unreachable.abort();
         Ok(())
     }
 }

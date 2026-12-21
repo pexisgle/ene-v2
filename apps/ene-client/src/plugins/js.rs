@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio_util::sync::CancellationToken;
 
 /// How long one synchronous run of plugin code may take.
 const BUDGET: Duration = Duration::from_secs(1);
@@ -39,10 +40,32 @@ pub(super) enum Message {
         tool: Option<String>,
         input: Vec<serde_json::Value>,
         reply: oneshot::Sender<Result<serde_json::Value>>,
+        /// Stops the call, and everything it started.
+        cancel: CancellationToken,
+    },
+    /// `ene.desktop.play` finished: the text to answer with and the handle of
+    /// the picture it took.
+    Played {
+        id: u64,
+        answer: Result<(String, String)>,
     },
     Event {
         name: String,
         data: serde_json::Value,
+    },
+    /// Asks the `ene.mcp.guard` handler of `server` whether this call may run.
+    Guard {
+        server: String,
+        tool: String,
+        args: serde_json::Value,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Shows a finished call to the `ene.mcp.on` handlers of `server`.
+    Observed {
+        server: String,
+        tool: String,
+        args: serde_json::Value,
+        result: serde_json::Value,
     },
     /// The native extension answered `ene.native.call` number `id`.
     NativeReply {
@@ -59,6 +82,8 @@ pub(crate) struct Tool {
     pub description: String,
     pub parameters: serde_json::Value,
     pub confirm: bool,
+    /// Whether the conversation may use it, or only the work.
+    pub dialogue: bool,
 }
 
 /// What `start` registered.
@@ -75,6 +100,13 @@ pub(super) struct Setup {
     pub effects: UnboundedSender<Effect>,
     /// The command that starts the native extension, if this OS has one.
     pub native: Option<Vec<std::ffi::OsString>>,
+    /// The programs this desktop runs, which `ene.desktop` refuses to touch.
+    pub processes: super::Processes,
+    /// Whether a card or the settings window is waiting for the user.
+    pub awaiting: super::Awaited,
+    /// What `ene.desktop.play` drives, where this desktop has one.
+    #[cfg(windows)]
+    pub play: super::Play,
 }
 
 /// Starts the plugin's thread and waits until its `start` has run.
@@ -84,10 +116,11 @@ pub(super) async fn spawn(setup: Setup) -> Result<(Sender<Message>, Started)> {
     let native = setup
         .native
         .clone()
-        .map(|command| super::native::bridge(command, inbox.clone()));
+        .map(|command| super::native::bridge(command, inbox.clone(), setup.processes.clone()));
+    let reporter = inbox.clone();
     std::thread::Builder::new()
         .name(format!("plugin-{}", setup.id))
-        .spawn(move || run(&setup, native, &messages, ready))?;
+        .spawn(move || run(&setup, native, &messages, ready, reporter))?;
     let started = started
         .await
         .context("the plugin stopped while starting")??;
@@ -112,10 +145,24 @@ struct State {
     /// Scene objects this plugin shows, with the character they belong to.
     scene: HashMap<String, (Option<String>, scene::Object)>,
     next_scene: u32,
-    pending: Vec<(
-        Persistent<Promise<'static>>,
-        oneshot::Sender<Result<serde_json::Value>>,
-    )>,
+    /// The `ene.mcp.guard` handler of each MCP server, called before a call.
+    guards: HashMap<String, Persistent<Function<'static>>>,
+    /// The `ene.mcp.on` handlers of each MCP server, which only watch results.
+    observers: HashMap<String, Vec<(u32, Persistent<Function<'static>>)>>,
+    pending: Vec<(Persistent<Promise<'static>>, Answer)>,
+    /// The token that stops the tool this plugin is serving.
+    cancel: CancellationToken,
+    /// Where a finished `ene.desktop.play` reports back.
+    inbox: Option<Sender<Message>>,
+    /// The `ene.desktop.play` promises that have not settled, by call number.
+    plays: HashMap<u64, (Persistent<Function<'static>>, Persistent<Function<'static>>)>,
+    next_play: u64,
+}
+
+/// What a settled promise answers: a tool call's value or a guard's verdict.
+enum Answer {
+    Call(oneshot::Sender<Result<serde_json::Value>>),
+    Guard(oneshot::Sender<Result<()>>),
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -125,9 +172,10 @@ fn run(
     native: Option<UnboundedSender<super::native::Request>>,
     messages: &Receiver<Message>,
     ready: oneshot::Sender<Result<Started>>,
+    reporter: Sender<Message>,
 ) {
     let deadline = Rc::new(Cell::new(Instant::now()));
-    let prepared = prepare(setup, native, &deadline);
+    let prepared = prepare(setup, native, &deadline, reporter);
     let (runtime, context, state) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -163,6 +211,7 @@ fn prepare(
     setup: &Setup,
     native: Option<UnboundedSender<super::native::Request>>,
     deadline: &Rc<Cell<Instant>>,
+    reporter: Sender<Message>,
 ) -> Result<(Runtime, Context, Shared)> {
     let runtime = Runtime::new()?;
     runtime.set_memory_limit(MEMORY);
@@ -174,6 +223,7 @@ fn prepare(
     let context = Context::full(&runtime)?;
     let state = Shared::default();
     state.borrow_mut().native = native;
+    state.borrow_mut().inbox = Some(reporter);
     context.with(|ctx| -> Result<()> {
         deadline.set(Instant::now() + BUDGET * 5);
         let ene = install(&ctx, &state, setup).catch(&ctx).map_err(js_error)?;
@@ -253,7 +303,96 @@ fn handle(ctx: &Ctx<'_>, state: &Shared, message: Message) {
         Message::Stop => {}
         Message::NativeReply { id, result } => settle_native(ctx, state, id, result),
         Message::Event { name, data } => dispatch(ctx, state, &name, &data),
-        Message::Call { tool, input, reply } => call(ctx, state, tool.as_deref(), &input, reply),
+        Message::Call {
+            tool,
+            input,
+            reply,
+            cancel,
+        } => call(ctx, state, tool.as_deref(), &input, reply, &cancel),
+        Message::Played { id, answer } => settle_play(ctx, state, id, answer),
+        Message::Guard {
+            server,
+            tool,
+            args,
+            reply,
+        } => guard(ctx, state, &server, &tool, &args, reply),
+        Message::Observed {
+            server,
+            tool,
+            args,
+            result,
+        } => observed(ctx, state, &server, &tool, &args, &result),
+    }
+}
+
+/// Asks the server's guard whether the call may run. A missing guard allows
+/// it; a throw, a rejection or a timeout refuses it.
+fn guard(
+    ctx: &Ctx<'_>,
+    state: &Shared,
+    server: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    reply: oneshot::Sender<Result<()>>,
+) {
+    let handler = state.borrow().guards.get(server).cloned();
+    let Some(handler) = handler else {
+        let _closed = reply.send(Ok(()));
+        return;
+    };
+    let called = (|| {
+        // A frozen copy: a guard can look at the arguments, not change them.
+        let args = frozen(ctx, args)?;
+        handler
+            .restore(ctx)?
+            .call::<_, Value>((tool.to_owned(), args))
+    })()
+    .catch(ctx);
+    match called {
+        Ok(value) => match value.as_promise() {
+            Some(promise) => state
+                .borrow_mut()
+                .pending
+                .push((Persistent::save(ctx, promise.clone()), Answer::Guard(reply))),
+            None => {
+                let _closed = reply.send(Ok(()));
+            }
+        },
+        Err(error) => {
+            let _closed = reply.send(Err(anyhow!("{error}")));
+        }
+    }
+}
+
+/// Shows a finished call to the server's `result` handlers, which watch only.
+fn observed(
+    ctx: &Ctx<'_>,
+    state: &Shared,
+    server: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    result: &serde_json::Value,
+) {
+    let handlers: Vec<_> = state
+        .borrow()
+        .observers
+        .get(server)
+        .into_iter()
+        .flatten()
+        .map(|(_, handler)| handler.clone())
+        .collect();
+    for handler in handlers {
+        let shown = (|| {
+            let args = frozen(ctx, args)?;
+            let result = frozen(ctx, result)?;
+            handler
+                .restore(ctx)?
+                .call::<_, Value>((tool.to_owned(), args, result))
+        })()
+        .catch(ctx);
+        if let Err(error) = shown {
+            tracing::warn!(server, tool, %error, "plugin MCP observer failed");
+        }
     }
 }
 
@@ -329,6 +468,48 @@ fn subscribe<'js>(
     })
 }
 
+/// Adds `handler` for the results of `server` and returns a function that
+/// removes it.
+fn subscribe_observed<'js>(
+    ctx: &Ctx<'js>,
+    state: &Shared,
+    server: String,
+    handler: Function<'js>,
+) -> rquickjs::Result<Function<'js>> {
+    let id = {
+        let mut state = state.borrow_mut();
+        state.next_handler += 1;
+        let id = state.next_handler;
+        state
+            .observers
+            .entry(server.clone())
+            .or_default()
+            .push((id, Persistent::save(ctx, handler)));
+        id
+    };
+    let state = state.clone();
+    Function::new(ctx.clone(), move || {
+        let mut state = state.borrow_mut();
+        if let Some(handlers) = state.observers.get_mut(&server) {
+            handlers.retain(|(other, _)| *other != id);
+            if handlers.is_empty() {
+                state.observers.remove(&server);
+            }
+        }
+    })
+}
+
+/// A deep copy of `value` the plugin code cannot change, so what a guard or an
+/// observer sees is never what the server is called with.
+fn frozen<'js>(ctx: &Ctx<'js>, value: &serde_json::Value) -> rquickjs::Result<Value<'js>> {
+    let copy = to_js(ctx, value)?;
+    let freeze: Function = ctx.globals().get(FREEZE)?;
+    freeze.call((copy,))
+}
+
+/// Declares the deep freeze helper the guards and observers use.
+const FREEZE: &str = "__eneFreeze";
+
 /// Runs `frame` handlers with the seconds since the last frame, once a
 /// frame is due.
 fn fire_frame(ctx: &Ctx<'_>, state: &Shared) {
@@ -355,7 +536,11 @@ fn call(
     tool: Option<&str>,
     input: &[serde_json::Value],
     reply: oneshot::Sender<Result<serde_json::Value>>,
+    cancel: &CancellationToken,
 ) {
+    // `ene.desktop.play` hands the run this token, so stopping the call stops
+    // the input it started.
+    state.borrow_mut().cancel = cancel.clone();
     let function = {
         let state = state.borrow();
         match tool {
@@ -386,7 +571,7 @@ fn call(
             Some(promise) => state
                 .borrow_mut()
                 .pending
-                .push((Persistent::save(ctx, promise.clone()), reply)),
+                .push((Persistent::save(ctx, promise.clone()), Answer::Call(reply))),
             None => {
                 let _closed = reply.send(from_js(ctx, value));
             }
@@ -401,27 +586,48 @@ fn call(
 fn settle(ctx: &Ctx<'_>, state: &Shared) {
     let pending = std::mem::take(&mut state.borrow_mut().pending);
     for (promise, reply) in pending {
-        if reply.is_closed() {
+        if reply.closed() {
             continue;
         }
         let Ok(restored) = promise.clone().restore(ctx) else {
             continue;
         };
-        let answer = match restored.state() {
-            PromiseState::Pending => {
-                state.borrow_mut().pending.push((promise, reply));
-                continue;
-            }
-            PromiseState::Resolved => restored
-                .result::<Value>()
-                .context("promise settled without a value")
-                .and_then(|value| from_js(ctx, value?)),
+        if let PromiseState::Pending = restored.state() {
+            state.borrow_mut().pending.push((promise, reply));
+            continue;
+        }
+        let failed = match restored.state() {
             PromiseState::Rejected => match restored.result::<Value>() {
-                Some(Err(error)) => Err(anyhow!("{}", error_text(ctx, error))),
-                _ => Err(anyhow!("the plugin rejected the call")),
+                Some(Err(error)) => Some(error_text(ctx, error)),
+                _ => Some("the plugin rejected the call".to_owned()),
             },
+            _ => None,
         };
-        let _closed = reply.send(answer);
+        match reply {
+            Answer::Call(reply) => {
+                let answer = match failed {
+                    Some(message) => Err(anyhow!("{message}")),
+                    None => restored
+                        .result::<Value>()
+                        .context("promise settled without a value")
+                        .and_then(|value| from_js(ctx, value?)),
+                };
+                let _closed = reply.send(answer);
+            }
+            Answer::Guard(reply) => {
+                let _closed =
+                    reply.send(failed.map_or(Ok(()), |message| Err(anyhow!("{message}"))));
+            }
+        }
+    }
+}
+
+impl Answer {
+    fn closed(&self) -> bool {
+        match self {
+            Self::Call(reply) => reply.is_closed(),
+            Self::Guard(reply) => reply.is_closed(),
+        }
     }
 }
 
@@ -576,10 +782,165 @@ fn install<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Resu
     ene.set("avatar", avatar(ctx, setup)?)?;
     ene.set("speak", speak(ctx, setup)?)?;
     ene.set("scene", scene::api(ctx, state, setup)?)?;
+    ene.set("mcp", mcp(ctx, state)?)?;
+    ene.set("desktop", desktop(ctx, state, setup)?)?;
     if state.borrow().native.is_some() {
         ene.set("native", native(ctx, state)?)?;
     }
+    // Guards and observers see frozen copies of what they are shown.
+    ctx.eval::<(), _>(
+        "globalThis.__eneFreeze = function freeze(value) {\n\
+           if (value && typeof value === 'object') {\n\
+             for (const key of Object.keys(value)) freeze(value[key]);\n\
+             Object.freeze(value);\n\
+           }\n\
+           return value;\n\
+         };",
+    )?;
     Ok(ene)
+}
+
+/// `ene.mcp`: `guard(server, fn)` decides whether a call may run, and
+/// `on(server, "result", fn)` watches what a call returned.
+fn mcp<'js>(ctx: &Ctx<'js>, state: &Shared) -> rquickjs::Result<Object<'js>> {
+    let api = Object::new(ctx.clone())?;
+    let guards = state.clone();
+    api.set(
+        "guard",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, server: String, handler: Function<'js>| {
+                guards
+                    .borrow_mut()
+                    .guards
+                    .insert(server, Persistent::save(&ctx, handler));
+            },
+        )?,
+    )?;
+    let observers = state.clone();
+    api.set(
+        "on",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  server: String,
+                  event: String,
+                  handler: Function<'js>|
+                  -> rquickjs::Result<Function<'js>> {
+                if event != "result" {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        "the only MCP event is \"result\"",
+                    ));
+                }
+                subscribe_observed(&ctx, &observers, server, handler)
+            },
+        )?,
+    )?;
+    Ok(api)
+}
+
+/// `ene.desktop`: what a plugin may know about this desktop, so a guard can
+/// refuse to operate on ene itself or while the user is being asked.
+fn desktop<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Result<Object<'js>> {
+    let api = Object::new(ctx.clone())?;
+    let processes = setup.processes.clone();
+    api.set(
+        "ownsProcess",
+        Function::new(ctx.clone(), move |pid: u32| processes.owns(pid))?,
+    )?;
+    let awaiting = setup.awaiting.clone();
+    api.set(
+        "awaitingUser",
+        Function::new(ctx.clone(), move || awaiting.get())?,
+    )?;
+    // Driving a window from the front exists only where the platform does it.
+    #[cfg(windows)]
+    api.set("play", play(ctx, state, setup)?)?;
+    Ok(api)
+}
+
+/// `ene.desktop.play({pid, window_id, front, steps})`: drives a window that is
+/// in front with the real pointer and keyboard, and resolves with the text and
+/// the picture it took. Windows only.
+#[cfg(windows)]
+fn play<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Result<Function<'js>> {
+    let bridge = setup.play.clone();
+    let inbox = state.borrow().inbox.clone();
+    let shared = state.clone();
+    Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, args: Opt<Value<'js>>| -> rquickjs::Result<Promise<'js>> {
+            let Some(inbox) = inbox.clone() else {
+                return Err(Exception::throw_message(&ctx, "this desktop cannot play"));
+            };
+            let args = args
+                .0
+                .map_or(Ok(serde_json::Value::Null), |value| from_js(&ctx, value))
+                .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?;
+            // Everything is checked before the desktop is touched, so a call it
+            // will not carry out sends nothing.
+            let request = super::play_arguments(&args)
+                .map_err(|error| Exception::throw_message(&ctx, &format!("{error:#}")))?;
+            let (promise, resolve, reject) = Promise::new(&ctx)?;
+            let mut state = shared.borrow_mut();
+            state.next_play += 1;
+            let id = state.next_play;
+            state.plays.insert(
+                id,
+                (
+                    Persistent::save(&ctx, resolve),
+                    Persistent::save(&ctx, reject),
+                ),
+            );
+            let cancel = state.cancel.clone();
+            drop(state);
+            // The desktop takes the pointer and the keyboard for as long as the
+            // steps hold them, so the wait happens on a thread of its own and the
+            // plugin keeps serving meanwhile.
+            let worker = bridge.clone();
+            let started = std::thread::Builder::new()
+                .name("plugin-play".into())
+                .spawn(move || {
+                    let answer = worker
+                        .perform(&request, &cancel)
+                        .map(|(text, frame)| (text, frame.id));
+                    let _reported = inbox.send(Message::Played { id, answer });
+                });
+            match started {
+                Ok(_worker) => Ok(promise),
+                Err(error) => {
+                    if let Ok(mut state) = shared.try_borrow_mut() {
+                        state.plays.remove(&id);
+                    }
+                    Err(Exception::throw_message(
+                        &ctx,
+                        &format!("cannot start the thread that plays: {error}"),
+                    ))
+                }
+            }
+        },
+    )
+}
+
+/// Answers a `ene.desktop.play` promise with what the desktop did.
+fn settle_play(ctx: &Ctx<'_>, state: &Shared, id: u64, answer: Result<(String, String)>) {
+    let Some((resolve, reject)) = state.borrow_mut().plays.remove(&id) else {
+        return;
+    };
+    let settled = match answer {
+        Ok((text, picture)) => resolve.restore(ctx).and_then(|resolve| {
+            let value = to_js(ctx, &serde_json::json!({"text": text, "picture": picture}))?;
+            resolve.call::<_, ()>((value,))
+        }),
+        Err(error) => reject.restore(ctx).and_then(|reject| {
+            let thrown = Exception::from_message(ctx.clone(), &format!("{error:#}"))?;
+            reject.call::<_, ()>((thrown,))
+        }),
+    };
+    if let Err(error) = settled.catch(ctx) {
+        tracing::warn!(%error, "could not settle a play call");
+    }
 }
 
 fn register<'js>(ctx: &Ctx<'js>, state: &Shared, spec: &Object<'js>) -> rquickjs::Result<()> {
@@ -615,6 +976,7 @@ fn register<'js>(ctx: &Ctx<'js>, state: &Shared, spec: &Object<'js>) -> rquickjs
             .unwrap_or_default(),
         parameters,
         confirm: spec.get::<_, Option<bool>>("confirm")?.unwrap_or(false),
+        dialogue: spec.get::<_, Option<bool>>("dialogue")?.unwrap_or(true),
     };
     let mut state = state.borrow_mut();
     if state.tools.iter().any(|(known, _)| known.name == tool.name) {

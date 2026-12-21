@@ -12,7 +12,9 @@ pub(crate) mod credential;
 pub(crate) mod providers;
 mod storage;
 
-pub(crate) use storage::{identifier, rule_id, save, save_setting, staged};
+pub(crate) use storage::{
+    dismiss, dismissal, dismissed, identifier, rule_id, save, save_setting, staged, undismiss,
+};
 
 pub(crate) async fn policy_rules(
     db: &mut sqlx::SqliteConnection,
@@ -188,6 +190,10 @@ impl Actor {
         let mut tx = self.db.begin().await?;
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id).await?;
+        // A bundled record the person deleted stays deleted on later starts.
+        if self.bundled_ids.contains(&dismissal(kind, &request.id)) {
+            dismiss(&mut tx, kind, &request.id).await?;
+        }
         if kind == "companion" {
             storage::forget_companion(&mut tx, &request.id).await?;
         }

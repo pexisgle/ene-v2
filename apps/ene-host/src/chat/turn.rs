@@ -224,6 +224,12 @@ impl TurnRunner {
             .quick_reply_output(dialogue, trace, answer, warm)
             .await?;
         let text = quick_reply_text(&streamed.text)?;
+        // A quick reply that wrote a call out as words has nothing to say: the
+        // head answers instead, and what it streamed is dropped with it.
+        if crate::model::leaks_tool_call_markup(&text) {
+            tracing::warn!(len = text.len(), "the quick reply held a tool call as text");
+            return None;
+        }
         // The quick reply becomes the companion's own message only while this
         // turn is still the companion's current one.
         if !self.keep_quick_reply(dialogue, &text).await {
@@ -705,8 +711,11 @@ async fn generate(
     let reply = generation
         .model
         .respond(
-            generation.prompt,
-            generation.tools,
+            Ask {
+                prompt: generation.prompt,
+                tools: generation.tools,
+                rounds: crate::model::DIALOGUE_TOOL_ROUNDS,
+            },
             &dialogue.cancel,
             generation.progress,
             |call| execute_tool(generation.host.clone(), dialogue.clone(), call),
