@@ -212,7 +212,7 @@ impl PluginProvider {
             .call(
                 "synthesize",
                 json!({"model": model, "voice": voice, "text": text, "speed": tuning.speed,
-                    "pitch": tuning.pitch, "style": tuning.style}),
+                    "params": tuning.params}),
                 None,
                 cancel,
             )
@@ -237,7 +237,7 @@ impl PluginProvider {
         ensure!(self.streaming_tts, "this provider does not stream speech");
         let params = self.common(
             json!({"model": model, "voice": voice, "speed": tuning.speed,
-            "pitch": tuning.pitch, "style": tuning.style}),
+            "params": tuning.params}),
         );
         let (notes, incoming) = mpsc::channel(NOTES_DEPTH);
         let (id, answer) = self

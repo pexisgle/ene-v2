@@ -1,5 +1,6 @@
 use crate::chat::turn::{Draft, TurnRunner};
 use crate::voice::latency::TurnTrace;
+use ene_core::speech_guide::SpeechGuide;
 use std::sync::Arc;
 
 use super::*;
@@ -121,20 +122,7 @@ pub(super) async fn start_dialogue(
     } else {
         None
     };
-    // The engine this turn speaks through is resolved here, while the actor is
-    // still in hand, so the spawned turn warms it without a round trip of its
-    // own. A scheduled turn is never heard, so it resolves nothing.
-    let speech = if trigger == Trigger::Schedule {
-        None
-    } else {
-        match crate::voice::speech_setup(actor, &companion.id).await {
-            Ok(setup) => setup,
-            Err(error) => {
-                tracing::debug!(%error, "the turn started without a speech setup");
-                None
-            }
-        }
-    };
+    let (speech, guide) = speech(actor, &companion.id, trigger, &mut context.system).await;
     let db = actor.db.clone();
     let cancel = actor.host.shutdown.child_token();
     actor.conversations.turns.insert(
@@ -162,6 +150,7 @@ pub(super) async fn start_dialogue(
         cancel,
         trigger,
         deferred: Default::default(),
+        guide,
     });
     actor.jobs.spawn(async move {
         let result = Box::pin(runner.answer(&dialogue, &mut context, trace, draft)).await;
@@ -340,8 +329,9 @@ async fn persist_dialogue(
     let reply =
         !text.trim().is_empty() && text.trim() != "<silent/>" && actor.claim(dialogue).await;
     if reply {
-        append_reply(actor, dialogue, &text).await?;
-        notify_character(actor, &dialogue.companion, &text).await;
+        let shown = dialogue.guide.strip(&text);
+        append_reply(actor, dialogue, &shown).await?;
+        notify_character(actor, &dialogue.companion, &shown).await;
     }
     if dialogue.trigger == Trigger::Schedule {
         crate::schedule::complete_schedule(actor, &dialogue.turn).await?;
@@ -427,6 +417,35 @@ async fn notify_character(actor: &mut Actor, companion: &str, text: &str) {
     {
         tracing::debug!(%error, "character dialogue event was not delivered");
     }
+}
+
+/// The engine this turn speaks through, resolved while the actor is still in
+/// hand so the spawned turn warms it without a round trip of its own, and how
+/// its speech model wants the reply written, which `system` is told. A
+/// scheduled turn is never heard, so it resolves nothing.
+async fn speech(
+    actor: &mut Actor,
+    companion: &str,
+    trigger: Trigger,
+    system: &mut String,
+) -> (Option<crate::voice::SpeechSetup>, SpeechGuide) {
+    if trigger == Trigger::Schedule {
+        return (None, SpeechGuide::default());
+    }
+    let setup = match crate::voice::speech_setup(actor, companion).await {
+        Ok(Some(setup)) => setup,
+        Ok(None) => return (None, SpeechGuide::default()),
+        Err(error) => {
+            tracing::debug!(%error, "the turn started without a speech setup");
+            return (None, SpeechGuide::default());
+        }
+    };
+    let guide = setup.guide();
+    if !guide.instructions.is_empty() {
+        system.push('\n');
+        system.push_str(&guide.instructions);
+    }
+    (Some(setup), guide)
 }
 
 impl Conversation {

@@ -96,8 +96,8 @@ async fn exchange(
     crate::model::read_stream(response, super::synthesis::MAX_AUDIO).await
 }
 
-/// The engine's speaker styles, as `id:speaker（style）`.
-pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<String>> {
+/// The engine's speaker styles, grouped by speaker.
+pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<ene_rpc::VoiceInfo>> {
     #[derive(serde::Deserialize)]
     struct Speaker {
         name: String,
@@ -117,7 +117,12 @@ pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<String>> {
             speaker
                 .styles
                 .into_iter()
-                .map(move |style| format!("{}:{}（{}）", style.id, speaker.name, style.name))
+                .map(move |style| ene_rpc::VoiceInfo {
+                    id: style.id.to_string(),
+                    label: style.name,
+                    group: speaker.name.clone(),
+                    ..Default::default()
+                })
         })
         .collect())
 }
@@ -306,6 +311,32 @@ fn missing_route(error: &rig_core::http_client::Error) -> bool {
         .is_some_and(|status| matches!(status.as_u16(), 404 | 405 | 501))
 }
 
+/// The voice settings VOICEVOX reads: the key in `params`, the audio query's
+/// field and the range the engine accepts.
+const PARAMS: [(&str, &str, std::ops::RangeInclusive<f32>); 3] = [
+    ("pitch", "pitchScale", -0.15..=0.15),
+    ("intonation", "intonationScale", 0.0..=2.0),
+    ("volume", "volumeScale", 0.0..=2.0),
+];
+
+/// The settings `PARAMS` reads, as the settings page shows them.
+pub(crate) fn settings() -> Vec<ene_rpc::SettingField> {
+    [
+        ("pitch", "音高（-0.15〜0.15）", "0"),
+        ("intonation", "抑揚（0〜2）", "1"),
+        ("volume", "音量（0〜2）", "1"),
+    ]
+    .into_iter()
+    .map(|(key, label, default)| ene_rpc::SettingField {
+        key: key.into(),
+        label: label.into(),
+        r#type: ene_rpc::setting_field::Type::Number.into(),
+        default_value: default.into(),
+        ..Default::default()
+    })
+    .collect()
+}
+
 /// The engine's own audio query, with the character's tuning and the silence a
 /// chunk of an utterance needs.
 async fn audio_query(
@@ -328,12 +359,11 @@ async fn audio_query(
         .as_object_mut()
         .context("invalid VOICEVOX audio query")?;
     fields.insert("speedScale".into(), tuning.speed.into());
-    fields.insert("pitchScale".into(), tuning.pitch.into());
     fields.insert("outputStereo".into(), false.into());
-    if let Ok(value) = tuning.style.parse::<f32>()
-        && value.is_finite()
-    {
-        fields.insert("intonationScale".into(), value.clamp(0., 2.).into());
+    for (key, field, range) in PARAMS {
+        if let Some(value) = tuning.number(key, range) {
+            fields.insert(field.into(), value.into());
+        }
     }
     // The engine pads every chunk with silence; only the first and the last of
     // an utterance need it, and each one costs the listener a pause.

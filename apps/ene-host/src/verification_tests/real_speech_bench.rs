@@ -179,7 +179,7 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
                     connection_id: voice.id.clone(),
                     ..Default::default()
                 });
-                companion.voice = "3".into();
+                speak_as(&mut companion, "3");
                 actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, voice.id))
@@ -199,7 +199,7 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
         .await?
         .into_owned();
     anyhow::ensure!(
-        voices.voices.iter().any(|id| id.starts_with("3:")),
+        voices.voices.voices.iter().any(|voice| voice.id == "3"),
         "the engine does not advertise speaker 3"
     );
     Ok(Bench {

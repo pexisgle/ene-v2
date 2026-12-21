@@ -637,11 +637,54 @@ impl Model {
 
     /// The voices this model speaks in; none when it names no list, so any
     /// voice may be typed.
-    pub(crate) async fn voices(&self) -> Result<Vec<String>> {
-        match self.adapter {
-            Adapter::Voicevox => crate::voice::voicevox::voices(self).await,
-            _ => Ok(Vec::new()),
-        }
+    /// The speakers this speech model offers and the settings a voice may
+    /// carry. Only VOICEVOX lists its speakers; any other engine takes the
+    /// speaker's name as it is typed. Every engine also takes how a spoken
+    /// reply is written, which its voice may change.
+    pub(crate) async fn voices(&self) -> Result<ene_rpc::VoiceCatalog> {
+        let text = |key: &str, label: &str, default: &str| ene_rpc::SettingField {
+            key: key.into(),
+            label: label.into(),
+            r#type: ene_rpc::setting_field::Type::Text.into(),
+            default_value: default.into(),
+            ..Default::default()
+        };
+        let mut catalog = match self.adapter {
+            Adapter::Voicevox => ene_rpc::VoiceCatalog {
+                voices: crate::voice::voicevox::voices(self).await?,
+                speed: true,
+                settings: crate::voice::voicevox::settings(),
+                ..Default::default()
+            },
+            Adapter::Plugin(_) => ene_rpc::VoiceCatalog {
+                custom_voice: true,
+                speed: true,
+                ..Default::default()
+            },
+            _ if self.gemini().is_some() => ene_rpc::VoiceCatalog {
+                custom_voice: true,
+                ..Default::default()
+            },
+            _ => ene_rpc::VoiceCatalog {
+                custom_voice: true,
+                speed: true,
+                settings: vec![text("instructions", "話し方の指示", "")],
+                ..Default::default()
+            },
+        };
+        catalog.settings.extend([
+            text(
+                "speech_guide",
+                "発言の書き方の指示（対話モデルに渡す）",
+                ene_core::speech_guide::PLAIN_TEXT,
+            ),
+            text(
+                "speech_markup",
+                "表示から除く書き方（angle・square・emoji をカンマ区切り）",
+                "",
+            ),
+        ]);
+        Ok(catalog)
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {

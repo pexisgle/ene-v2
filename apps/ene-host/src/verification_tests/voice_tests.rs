@@ -31,7 +31,7 @@ fn voice_fixture_router() -> axum::Router {
 async fn seed_voice_roles(actor: &mut Actor, endpoint: String, roles: &[Role]) -> Result<()> {
     seed_models(actor, endpoint, roles, None).await?;
     let mut companion = actor.companion("ene").await?;
-    companion.voice = "fixture-voice".into();
+    speak_as(&mut companion, "fixture-voice");
     actor.put_companion(companion).await?;
     Ok(())
 }
@@ -245,7 +245,7 @@ async fn voicevox_device(
                     connection_id: connection.id.clone(),
                     ..Default::default()
                 });
-                companion.voice = "3".into();
+                speak_as(&mut companion, "3");
                 actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, connection.id))
@@ -264,7 +264,7 @@ async fn voicevox_device(
         .await?
         .into_owned();
     anyhow::ensure!(
-        voices.voices.iter().any(|id| id.starts_with("3:")),
+        voices.voices.voices.iter().any(|voice| voice.id == "3"),
         "missing advertised voice"
     );
     let voice = w::VoiceServiceClient::new(http, config);
@@ -1713,7 +1713,7 @@ async fn voicevox_speech_queue(
                 connection_id: connection.id.clone(),
                 ..Default::default()
             });
-            companion.voice = "3".into();
+            speak_as(&mut companion, "3");
             actor.put_companion(companion).await?;
             activate_audio_device(actor, &["ene"]).await?;
             crate::voice::speech_queue(actor, "ene").await
@@ -1956,13 +1956,13 @@ async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
         })
         .await?;
     let mut companion = actor.companion("ene").await?;
-    companion.voice = "fixture-voice".into();
     companion.models.push(w::ModelSelection {
         role: Role::Synthesis.into(),
         connection_id: connection.id,
         model: "fixture".into(),
         ..Default::default()
     });
+    speak_as(&mut companion, "fixture-voice");
     actor.put_companion(companion).await?;
     Ok(())
 }

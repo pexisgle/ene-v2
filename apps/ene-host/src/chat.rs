@@ -34,6 +34,9 @@ pub(crate) struct Dialogue {
     pub cancel: CancellationToken,
     trigger: Trigger,
     deferred: std::sync::atomic::AtomicBool,
+    /// How the speech model wants the reply written; its markup never reaches
+    /// what the listener reads or the history.
+    guide: ene_core::speech_guide::SpeechGuide,
 }
 
 #[derive(Clone)]

@@ -764,6 +764,7 @@ async fn observe_stream(
     publisher: &mut Publisher,
 ) -> Observed {
     let mut chunker = SpeechChunker::new();
+    let mut markup = ene_core::speech_guide::MarkupFilter::new(&dialogue.guide);
     let mut silent = String::new();
     let mut first = true;
     while let Some(delta) = receive.recv().await {
@@ -776,6 +777,7 @@ async fn observe_stream(
         if cleared {
             speaker.reset();
             chunker.reset();
+            markup = ene_core::speech_guide::MarkupFilter::new(&dialogue.guide);
         }
         let text = visible_delta(
             dialogue.trigger,
@@ -788,7 +790,12 @@ async fn observe_stream(
             first = false;
             speaker.first_token();
         }
-        if !publisher.publish(host, dialogue, &text, cleared).await {
+        // The listener reads the reply without the speech model's markup,
+        // while the engine hears all of it.
+        if !publisher
+            .publish(host, dialogue, &markup.push(&text), cleared)
+            .await
+        {
             break;
         }
         if cleared {
@@ -798,18 +805,36 @@ async fn observe_stream(
             return speaker.observed();
         }
     }
-    // A reply that ended without punctuation still speaks: the listener hears
-    // the last clause instead of waiting for a boundary that never came. One
-    // whose turn was superseded speaks none of it, and none of the text it had
-    // not finished writing either.
-    let superseded = publisher.lost() || dialogue.cancel.is_cancelled();
+    finish_stream(host, dialogue, (chunker, markup), &mut speaker, publisher).await;
+    speaker.observed()
+}
+
+/// Shows and speaks what a reply still held when it ended.
+///
+/// A reply that ended without punctuation still speaks: the listener hears
+/// the last clause instead of waiting for a boundary that never came. One
+/// whose turn was superseded speaks none of it, and none of the text it had
+/// not finished writing either.
+async fn finish_stream(
+    host: &Host,
+    dialogue: &Arc<Dialogue>,
+    (mut chunker, mut markup): (SpeechChunker, ene_core::speech_guide::MarkupFilter),
+    speaker: &mut Speaker,
+    publisher: &mut Publisher,
+) {
+    if publisher.lost() || dialogue.cancel.is_cancelled() {
+        return;
+    }
+    // A bracket that never closed was ordinary text after all.
+    let rest = markup.finish();
+    if !rest.is_empty() {
+        publisher.publish(host, dialogue, &rest, false).await;
+    }
     if let Some(rest) = chunker.finish()
-        && !superseded
         && !speaker.send(host, dialogue, rest).await
     {
         tracing::debug!("the speech queue closed before the last clause");
     }
-    speaker.observed()
 }
 
 /// Speaks the clauses one delta completed, and answers whether the reply still
