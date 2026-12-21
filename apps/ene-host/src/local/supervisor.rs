@@ -228,16 +228,6 @@ impl Supervisor {
             .map(|server| server.memory_mb)
             .sum()
     }
-
-    pub(super) async fn list(&self) -> Vec<Running> {
-        let mut servers = self.servers.lock().await;
-        let mut list: Vec<Running> = servers
-            .values_mut()
-            .filter_map(|server| server.alive().then(|| server.view()))
-            .collect();
-        list.sort_by(|a, b| a.model.cmp(&b.model));
-        list
-    }
 }
 
 /// One running server as [`evictions`] weighs it.

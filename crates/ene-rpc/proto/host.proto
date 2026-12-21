@@ -274,6 +274,8 @@ message Settings {
   repeated Rule rules = 3;
   repeated Plugin plugins = 4;
   repeated ProbeResult last_checks = 6;
+  // How much of the machine the host's own models may use.
+  string resource_level = 7;
 }
 // A connection to save with, when `secret` is set, its new API key; an
 // empty secret removes the key.
@@ -284,20 +286,75 @@ message ConnectionChange {
 message ModelListRequest {
   string id = 1;
   ModelSelection.Role role = 2;
-  // Names one model to list the voices it speaks in instead.
+  // The one model GetModel describes; ListModels ignores it.
   string model = 3;
 }
-// The reasoning effort levels one listed model offers.
-message ModelReasoning {
+// One choice of a CHOICE setting: the value saved and the name shown.
+message SettingChoice {
+  string value = 1;
+  string label = 2;
+}
+// One setting a model takes, saved under `key` in the assignment's
+// `params_json`. The client draws it as the host describes it.
+message SettingField {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    TYPE_TEXT = 1;
+    TYPE_CHOICE = 2;
+    TYPE_NUMBER = 3;
+  }
+  string key = 1;
+  string label = 2;
+  Type type = 3;
+  repeated SettingChoice choices = 4;
+  string default_value = 5;
+}
+// Where a model the host downloads stands. Absent for a model that needs no
+// download.
+message InstallState {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_AVAILABLE = 1;
+    STATUS_RUNNING = 2;
+    STATUS_READY = 3;
+  }
+  Status status = 1;
+  // The model plus the engine it needs when that is missing.
+  uint64 download_mb = 2;
+  uint64 memory_mb = 3;
+  bool recommended = 4;
+  uint64 done_mb = 5;
+  // Why the last install of this model failed; empty when it did not.
+  string error = 6;
+  // What the running install is doing now.
+  string stage = 7;
+}
+message ModelInfo {
   string id = 1;
-  // The levels the model offers, lowest first. Empty when it offers none.
-  repeated ReasoningEffort levels = 2;
+  string label = 2;
+  repeated SettingField settings = 3;
+  bool image_input = 4;
+  uint32 embedding_dimensions = 5;
+  InstallState install = 6;
+  string license = 7;
+  string license_url = 8;
+  // The voices a speech model speaks in. Only GetModel fills it.
+  repeated string voices = 9;
 }
 message ModelList {
-  repeated string ids = 1;
+  repeated ModelInfo models = 1;
   int64 connection_revision = 2;
-  // One entry per id in `ids`, in the same order.
-  repeated ModelReasoning reasoning = 3;
+}
+// A model of one connection; an empty model names the connection's engines.
+message ModelRef {
+  string connection_id = 1;
+  string model_id = 2;
+}
+message InstallRequest {
+  ModelRef target = 1;
+  // The companion whose role gets the model once it is installed; none when empty.
+  string assign_to = 2;
+  ModelSelection.Role role = 3;
 }
 message ProviderList {
   repeated ProviderPreset presets = 1;
@@ -310,10 +367,6 @@ message ProviderPreset {
   string signup_url = 5;
   string options_json = 6;
   repeated ModelSelection.Role roles = 7;
-  // Default vector width for this preset. Zero means the width is unknown.
-  uint32 embedding_dimensions = 8;
-  // Fixed widths keyed by the ASCII-lowercase model name after the last slash.
-  map<string, uint32> model_embedding_dimensions = 9;
   string plugin_id = 10;
   string provider = 11;
   repeated string suggested_models = 12;
@@ -610,132 +663,10 @@ message ScreenFrame {
   bytes jpeg = 4;
 }
 
-// The local inference runtime the host installs and supervises: llama.cpp and
-// whisper.cpp servers plus models from its catalog.
-message LocalGpu {
-  string name = 1;
-  uint64 memory_mb = 2;
-  uint64 free_memory_mb = 3;
-  // `nvidia`, `amd`, `intel`, `apple` or `other`.
-  string vendor = 4;
-  // Built into the processor and sharing system memory.
-  bool integrated = 5;
-}
-message LocalHardware {
-  string os = 1;
-  string arch = 2;
-  uint64 memory_mb = 3;
-  uint64 available_memory_mb = 4;
-  uint32 cpus = 5;
-  repeated LocalGpu gpus = 6;
-  bool vulkan = 7;
-  // The newest CUDA major version the NVIDIA driver supports; zero without one.
-  uint32 cuda = 8;
-  uint64 disk_free_mb = 9;
-  // The same version with its minor part, such as `12.8`; empty without one.
-  string cuda_version = 10;
-}
-message LocalEngine {
-  // `llama.cpp` or `whisper.cpp`.
-  string engine = 1;
-  // The installed release tag; empty when not installed.
-  string version = 2;
-  // `cpu`, `vulkan`, `cuda`, `metal`, `rocm` or `sycl`.
-  string backend = 3;
-  // The newest release tag, once checked.
-  string latest_version = 4;
-  // The operator supplied the server through an environment variable.
-  bool external = 5;
-  // A prebuilt server exists for this platform.
-  bool available = 6;
-}
-message LocalModel {
-  string id = 1;
-  string label = 2;
-  repeated ModelSelection.Role roles = 3;
-  uint64 download_mb = 4;
-  uint64 memory_mb = 5;
-  string license = 6;
-  string license_url = 7;
-  bool installed = 8;
-  uint32 embedding_dimensions = 9;
-  bool image_input = 10;
-  string engine = 11;
-}
-message LocalChoice {
-  ModelSelection.Role role = 1;
-  string model_id = 2;
-  // Offloaded to the GPU.
-  bool gpu = 3;
-  // Stays loaded while its feature is on; otherwise loaded when used.
-  bool resident = 4;
-}
-message LocalRecommendation {
-  string backend = 1;
-  repeated LocalChoice choices = 2;
-  uint64 download_mb = 3;
-  repeated string notes = 4;
-  // The llama.cpp builds this machine can run, the recommended one first.
-  repeated string backends = 5;
-}
-message LocalJob {
-  string id = 1;
-  string stage = 2;
-  uint64 done_bytes = 3;
-  uint64 total_bytes = 4;
-  bool running = 5;
-  // Why the last job failed; empty when it did not.
-  string error = 6;
-}
-// Memory, in MiB, the local models may hold under the resource level.
-message LocalBudget {
-  uint64 resident_memory_mb = 1;
-  uint64 resident_gpu_mb = 2;
-  uint64 on_demand_memory_mb = 3;
-  uint64 on_demand_gpu_mb = 4;
-  // How long an on-demand model stays loaded after its last use.
-  uint32 idle_seconds = 5;
-}
-// A running local server.
-message LocalServer {
-  string model_id = 1;
-  // Resident memory the process holds now, in MiB.
-  uint64 memory_mb = 2;
-  bool gpu = 3;
-  bool resident = 4;
-  // Loaded and answering.
-  bool ready = 5;
-}
-message LocalResourceLevel {
-  // `light`, `standard` or `generous`.
+// How much of the machine the host's own models may use: `light`,
+// `standard` or `generous`.
+message ResourceLevel {
   string level = 1;
-}
-message LocalRuntime {
-  LocalHardware hardware = 1;
-  repeated LocalEngine engines = 2;
-  repeated LocalModel catalog = 3;
-  // The plan for every role this machine can run.
-  LocalRecommendation recommendation = 4;
-  LocalJob job = 5;
-  // The managed connection, once a setup created it.
-  string connection_id = 6;
-  // `light`, `standard` or `generous`.
-  string resource_level = 7;
-  LocalBudget budget = 8;
-  repeated LocalServer servers = 9;
-}
-message LocalSetupRequest {
-  // The roles to run locally. Dialogue stands for dialogue, work and
-  // reflection; the others for themselves.
-  repeated ModelSelection.Role roles = 1;
-  // Models the operator picked instead of the recommendation.
-  repeated LocalChoice choices = 2;
-  // Overrides the recommended backend when set.
-  string backend = 3;
-  // The companion whose roles the installed models are assigned to; none when empty.
-  string companion_id = 4;
-  // Changes the resource level first when set.
-  string resource_level = 5;
 }
 
 service HostService {
@@ -768,14 +699,13 @@ service SettingsService {
   rpc EraseHistory(Empty) returns (Empty);
   rpc PutConnection(ConnectionChange) returns (Connection);
   rpc DeleteConnection(Id) returns (Empty);
-  rpc ListProviders(Empty) returns (ProviderList);
-  rpc Models(ModelListRequest) returns (ModelList);
   rpc Probe(ProbeRequest) returns (ProbeResult);
   rpc PutPolicy(Policy) returns (Policy);
   rpc PutRule(Rule) returns (Rule);
   rpc DeleteRule(Id) returns (Empty);
   rpc PutPlugin(PluginChange) returns (Plugin);
   rpc DeletePlugin(Id) returns (Empty);
+  rpc PutResourceLevel(ResourceLevel) returns (Settings);
 }
 
 service VoiceService {
@@ -792,16 +722,13 @@ service ClientService {
   rpc Activate(ActivationRequest) returns (Activation);
 }
 
-service LocalRuntimeService {
-  rpc Get(Empty) returns (LocalRuntime);
-  // Starts installing the servers and models for the requested roles; poll Get
-  // for progress.
-  rpc Setup(LocalSetupRequest) returns (LocalJob);
-  rpc CheckUpdates(Empty) returns (LocalRuntime);
-  // Starts updating installed servers to their newest release.
-  rpc Update(Empty) returns (LocalJob);
-  rpc RemoveModel(Id) returns (LocalRuntime);
-  rpc Cancel(Empty) returns (Empty);
-  // Changes how much of the machine the local models may use.
-  rpc SetResourceLevel(LocalResourceLevel) returns (LocalRuntime);
+// The model providers: what can be added, the models each offers and the
+// downloads of those the host runs itself.
+service ProviderService {
+  rpc List(Empty) returns (ProviderList);
+  rpc ListModels(ModelListRequest) returns (ModelList);
+  rpc GetModel(ModelListRequest) returns (ModelInfo);
+  rpc Install(InstallRequest) returns (Empty);
+  rpc CancelInstall(ModelRef) returns (Empty);
+  rpc Uninstall(ModelRef) returns (Empty);
 }

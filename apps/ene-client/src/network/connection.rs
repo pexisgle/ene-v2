@@ -26,7 +26,7 @@ pub(super) struct Clients {
     pub(super) settings: w::SettingsServiceClient<HttpClient>,
     pub(super) device: w::ClientServiceClient<HttpClient>,
     pub(super) voice: w::VoiceServiceClient<HttpClient>,
-    pub(super) local: w::LocalRuntimeServiceClient<HttpClient>,
+    pub(super) providers: w::ProviderServiceClient<HttpClient>,
 }
 
 impl Clients {
@@ -62,7 +62,7 @@ impl Clients {
             settings: w::SettingsServiceClient::new(transport.clone(), config.clone()),
             device: w::ClientServiceClient::new(transport.clone(), config.clone()),
             voice: w::VoiceServiceClient::new(transport.clone(), config.clone()),
-            local: w::LocalRuntimeServiceClient::new(transport, config),
+            providers: w::ProviderServiceClient::new(transport, config),
         }
     }
 }

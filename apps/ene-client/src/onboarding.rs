@@ -196,9 +196,15 @@ impl Onboarding {
         } else {
             (StatusTone::Neutral, "未設定")
         };
-        let request = w::LocalSetupRequest {
-            roles: vec![Role::Synthesis.into()],
-            companion_id: companion.id.clone(),
+        let request = w::InstallRequest {
+            target: Some(w::ModelRef {
+                connection_id: crate::settings::LOCAL_CONNECTION.into(),
+                model_id: "voicevox".into(),
+                ..Default::default()
+            })
+            .into(),
+            assign_to: companion.id.clone(),
+            role: Role::Synthesis.into(),
             ..Default::default()
         };
         step_section("読み上げ（任意）", status, status_label, theme).child(
@@ -221,7 +227,7 @@ impl Onboarding {
                         theme,
                         deferred(cx, move |pod, _, cx| {
                             pod.apply_settings(
-                                Action::Local(crate::network::LocalAction::Setup(request.clone())),
+                                Action::Install(request.clone()),
                                 cx,
                             );
                         }),
