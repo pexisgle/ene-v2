@@ -796,7 +796,6 @@ mod tests {
             },
         ];
         for (kind, adapter, plugin_id, dialogue, synthesis) in [
-            (w::ProviderKind::Search, "", "", false, false),
             (w::ProviderKind::McpStdio, "", "", false, false),
             (w::ProviderKind::Agent, "", "", false, false),
             (w::ProviderKind::Model, "voicevox", "", false, true),

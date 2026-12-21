@@ -26,14 +26,12 @@ mod roles;
 mod save;
 mod setup;
 mod voice;
-mod web_search_card;
 mod widgets;
 
 pub(crate) use administration::capability_label;
 pub(crate) use chapters::Chapter;
 pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;
-use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
@@ -147,7 +145,8 @@ pub(crate) struct Settings {
     pub(super) export_voice: bool,
     pub(super) remote_endpoint: Entity<InputState>,
     pub(super) remote_token: Entity<InputState>,
-    pub(in crate::settings) search: web_search_card::SearchCard,
+    /// The open plugin settings form and the drafts its controls hold.
+    pub(in crate::settings) plugin_forms: plugins_section::SettingForms,
 }
 
 impl Settings {
@@ -157,6 +156,7 @@ impl Settings {
             let new = settings.connections.iter().find(|c| &c.id == id);
             old.zip(new).is_some_and(|(a, b)| a.revision == b.revision)
         });
+        self.plugin_forms.retain(&settings.plugins);
         self.data = settings;
     }
 
@@ -205,7 +205,7 @@ impl Settings {
             export_voice: true,
             remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
             remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
-            search: web_search_card::SearchCard::new(window, cx),
+            plugin_forms: plugins_section::SettingForms::default(),
         }
     }
 
@@ -218,12 +218,9 @@ impl Settings {
         config: &Path,
     ) {
         self.voice.rebind(window, cx);
-        self.search.rebind(window, cx);
         self.close_form();
         self.remote_current = crate::network::remote_endpoint(config);
         self.rebind_remote(window, cx);
-        let active = web_search_card::active(&self.data.connections).cloned();
-        self.search.sync(active.as_ref(), window, cx);
     }
 
     /// Rebuilds the two remote-host inputs for the window that will draw them.
@@ -340,10 +337,10 @@ impl Settings {
         self._field_watchers.clear();
     }
 
-    pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
+    pub(crate) fn disconnect(&mut self) {
         self.data = w::Settings::default();
         self.presets.clear();
-        self.search.disconnected(window, cx);
+        self.plugin_forms.close();
         self.close_form();
         self.expanded_connection = None;
     }

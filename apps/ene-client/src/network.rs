@@ -124,11 +124,6 @@ pub(crate) enum Action {
     /// Saves a connection with its new key, if any; an empty key removes it.
     PutConnection(w::Connection, Option<String>),
     DeleteConnection(w::Id),
-    /// Creates or updates the active web search connection, then its key.
-    SetupSearch {
-        connection: w::Connection,
-        secret: Option<String>,
-    },
     Models(String, w::model_selection::Role),
     /// Lists the voices one model speaks in.
     Voices(w::ModelSelection),

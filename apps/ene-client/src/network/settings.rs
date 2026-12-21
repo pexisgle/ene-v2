@@ -30,16 +30,6 @@ pub(super) async fn reload_providers(
     Ok(())
 }
 
-pub(super) async fn setup_search(
-    clients: &Clients,
-    connection: w::Connection,
-    secret: Option<String>,
-) -> Result<()> {
-    let secret = secret.filter(|value| !value.trim().is_empty());
-    save(clients, connection, secret).await?;
-    Ok(())
-}
-
 /// Reports whether the host can reach the connection behind a model.
 pub(super) async fn probe(
     clients: &Clients,

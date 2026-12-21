@@ -9,7 +9,6 @@ pub(crate) enum ConnectionPage {
     Providers,
     Models,
     Local,
-    Search,
     Mcp,
     Host,
 }
@@ -20,7 +19,6 @@ impl ConnectionPage {
             Self::Providers => "プロバイダー",
             Self::Models => "モデル割り当て",
             Self::Local => "ローカルモデル",
-            Self::Search => "Web 検索",
             Self::Mcp => "MCP",
             Self::Host => "ホスト",
         }
@@ -28,7 +26,9 @@ impl ConnectionPage {
 
     fn includes(self, connection: &w::Connection) -> bool {
         match connection.kind.as_known() {
-            Some(w::ProviderKind::Search) => self == Self::Search,
+            // The host still answers the retired search kind until it removes
+            // it; web search is configured from the plugins section now.
+            Some(w::ProviderKind::Search) => false,
             kind if is_mcp(kind) => self == Self::Mcp,
             _ => self == Self::Providers,
         }
@@ -55,7 +55,7 @@ pub(super) fn navigation(settings: &Settings, theme: &Theme, cx: &Context<Window
                 .h_flex()
                 .border_b_1()
                 .border_color(theme.border)
-                .children([Providers, Models, Local, Search, Mcp, Host].map(|page| {
+                .children([Providers, Models, Local, Mcp, Host].map(|page| {
                     let active = settings.connection_page == page;
                     let press = widgets::deferred(cx, move |window, _, cx| {
                         if window.editor().connection_page != page {
@@ -185,9 +185,6 @@ pub(super) fn render(
         .filter(|connection| page.includes(connection))
         .peekable();
     let mut body = div().v_flex().w_full().gap(px(12.));
-    if page == Search {
-        body = body.child(settings.search.render(settings, cx));
-    }
     let (title, empty_title, help) = match page {
         Providers => (
             "登録したプロバイダー",
@@ -199,7 +196,6 @@ pub(super) fn render(
             "MCP サーバーは未登録です",
             "サーバーを追加して、作業モデルが使えるツールを選びます。",
         ),
-        Search => ("登録した検索先", "", ""),
         Models | Local | Host => unreachable!(),
     };
     let add = add_button(page, cx);
@@ -207,7 +203,7 @@ pub(super) fn render(
         body = body
             .child(widgets::section_heading(title, add, &theme))
             .children(rows.map(|connection| connection_row::row(settings, connection, &theme, cx)));
-    } else if page != Search {
+    } else {
         body = body.child(empty_state(empty_title, help, add, &theme));
     }
     body.into_any_element()
