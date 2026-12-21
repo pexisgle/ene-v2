@@ -202,7 +202,9 @@ impl Workspace {
             tool.clone(),
             arguments,
         )?
-        .risk(risk);
+        .risk(risk)
+        .title(title_of(&request))
+        .receiver_label("ホストの作業フォルダー");
         for subject in subjects {
             intent = intent.subject(subject);
         }
@@ -248,6 +250,17 @@ fn subjects(request: &Request) -> Vec<Subject> {
 
 fn path_of(path: &Path) -> Subject {
     Subject::Path(path.display().to_string())
+}
+
+/// The card's title for one workspace operation, in the words a person reads.
+fn title_of(request: &Request) -> &'static str {
+    match request {
+        Request::Read { .. } => "ファイルを読む",
+        Request::Edit { .. } => "ファイルを編集",
+        Request::Write { .. } => "ファイルを書く",
+        Request::Search { .. } => "ファイルを検索",
+        Request::Shell { .. } => "コマンドを実行",
+    }
 }
 
 /// Runs one blocking workspace operation against the shared capability.

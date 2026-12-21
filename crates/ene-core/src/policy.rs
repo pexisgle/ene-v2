@@ -55,8 +55,10 @@ pub enum Subject {
 }
 
 impl Subject {
-    /// The text a rule pattern is matched against.
-    fn text(&self) -> String {
+    /// The text a rule pattern is matched against, and the line the approval
+    /// card shows for the subject: a command reads as its argv joined by
+    /// single spaces.
+    pub fn text(&self) -> String {
         match self {
             Self::Path(path) | Self::Url(path) => path.clone(),
             Self::Command(argv) => argv.join(" "),
@@ -66,7 +68,11 @@ impl Subject {
 
 /// One call a companion wants to make, as it will be executed, together with
 /// what the tool offering it declares about it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+///
+/// Equality is the call's identity, not its presentation: two intents that
+/// differ only in their title or receiver label are the same call, so display
+/// text can never make an approval verify differently.
+#[derive(Clone, Debug, Serialize)]
 pub struct PermissionIntent {
     receiver: String,
     operation: String,
@@ -74,6 +80,27 @@ pub struct PermissionIntent {
     risk: Risk,
     subjects: Vec<Subject>,
     device: Option<(String, u64)>,
+    /// The card's title, in the words of the tool that offers the call.
+    /// Presentation only: never matched, ruled on or verified, and left out
+    /// of the policy model's payload.
+    #[serde(skip)]
+    title: String,
+    /// The receiver as a person knows it. Presentation only, like `title`.
+    #[serde(skip)]
+    receiver_label: String,
+}
+
+impl PartialEq for PermissionIntent {
+    /// The exact call, without its presentation text: a card's title or
+    /// receiver label neither makes verification fail nor pass differently.
+    fn eq(&self, other: &Self) -> bool {
+        self.receiver == other.receiver
+            && self.operation == other.operation
+            && self.arguments == other.arguments
+            && self.risk == other.risk
+            && self.subjects == other.subjects
+            && self.device == other.device
+    }
 }
 
 impl PermissionIntent {
@@ -89,6 +116,8 @@ impl PermissionIntent {
             risk: Risk::Write,
             subjects: Vec::new(),
             device: None,
+            title: String::new(),
+            receiver_label: String::new(),
         };
         ensure!(
             !intent.receiver.is_empty() && !intent.operation.is_empty(),
@@ -126,6 +155,23 @@ impl PermissionIntent {
         self
     }
 
+    /// The title the approval card shows, in the words of the tool that offers
+    /// the call. Presentation only: it takes no part in matching, rules, run
+    /// grants, `always_arguments` or the approval binding.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// The receiver as a person knows it, where its machine identity would
+    /// mean nothing to them. Presentation only, like [`Self::title`].
+    #[must_use]
+    pub fn receiver_label(mut self, label: impl Into<String>) -> Self {
+        self.receiver_label = label.into();
+        self
+    }
+
     pub fn receiver(&self) -> &str {
         &self.receiver
     }
@@ -148,6 +194,19 @@ impl PermissionIntent {
 
     pub const fn device(&self) -> Option<&(String, u64)> {
         self.device.as_ref()
+    }
+
+    /// The card's title. Presentation only; see the [`Self::title`] builder.
+    ///
+    /// Named `title_text` because a builder and a getter cannot share a name.
+    pub fn title_text(&self) -> &str {
+        &self.title
+    }
+
+    /// The receiver as a person knows it. Presentation only; see the
+    /// [`Self::receiver_label`] builder.
+    pub fn receiver_label_text(&self) -> &str {
+        &self.receiver_label
     }
 }
 
@@ -729,6 +788,47 @@ mod tests {
         assert!(receiver_covered("mcp/a", "mcp/a.files"));
         assert!(!receiver_covered("mcp/a", "mcp/ab"));
         assert!(!receiver_covered("mcp/a", "other/mcp/a"));
+    }
+
+    #[test]
+    fn presentation_text_changes_no_decision() -> Result<()> {
+        let plain =
+            intent("work.write", json!({"path": "a.md"}))?.subject(Subject::Path("a.md".into()));
+        let dressed = intent("work.write", json!({"path": "a.md"}))?
+            .subject(Subject::Path("a.md".into()))
+            .title("ファイルを編集")
+            .receiver_label("ホストの作業フォルダー");
+        assert_eq!(plain, dressed, "display text is not the call's identity");
+        assert_eq!(plain.title_text(), "");
+        assert_eq!(dressed.title_text(), "ファイルを編集");
+        assert_eq!(dressed.receiver_label_text(), "ホストの作業フォルダー");
+        for mode in [Mode::Standard, Mode::Auto, Mode::Full] {
+            assert_eq!(
+                evaluate(&plain, &[], mode),
+                evaluate(&dressed, &[], mode),
+                "{mode:?}"
+            );
+        }
+        let deny = [rule("work.*", "*.md", RuleEffect::Deny)];
+        assert_eq!(
+            evaluate(&plain, &deny, Mode::Full),
+            evaluate(&dressed, &deny, Mode::Full)
+        );
+        assert_eq!(always_arguments(&plain), always_arguments(&dressed));
+        assert_eq!(
+            RunGrant::of("ene", "run", 7, &plain),
+            RunGrant::of("ene", "run", 7, &dressed)
+        );
+        assert_eq!(
+            offers_run_grant(&plain, &[], "run"),
+            offers_run_grant(&dressed, &[], "run")
+        );
+        // The policy model never sees display text.
+        assert_eq!(
+            assessment::payload(&plain, "request", "policy")?,
+            assessment::payload(&dressed, "request", "policy")?
+        );
+        Ok(())
     }
 
     #[test]
