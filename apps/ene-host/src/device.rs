@@ -53,7 +53,11 @@ impl Device {
         self.capabilities = self
             .declared
             .iter()
-            .filter(|capability| self.granted.contains(&capability.name))
+            .filter(|capability| {
+                self.granted
+                    .iter()
+                    .any(|name| name == grants::key(capability))
+            })
             .cloned()
             .collect();
     }
@@ -77,7 +81,10 @@ impl Device {
                 .iter()
                 .map(|capability| w::DeviceCapability {
                     capability: Some(capability.clone()).into(),
-                    granted: self.granted.contains(&capability.name),
+                    granted: self
+                        .granted
+                        .iter()
+                        .any(|name| name == grants::key(capability)),
                     ..Default::default()
                 })
                 .collect(),
@@ -102,10 +109,17 @@ fn cancel_message(id: &str) -> Send {
     }))
 }
 
-/// Screen input and gestures end with the connection: by the time the device
-/// is back, the screen or the conversation has moved on.
-fn immediate(capability: &str) -> bool {
-    capability == "desktop.input" || capability.starts_with("body.")
+/// Whether a call ends with the connection: the device says so, as gestures
+/// and screen work do, since by the time it is back the screen or the
+/// conversation has moved on.
+fn immediate(device: Option<&Device>, capability: &str) -> bool {
+    capability == "desktop.input"
+        || device.is_some_and(|device| {
+            device
+                .declared
+                .iter()
+                .any(|declared| declared.name == capability && declared.immediate)
+        })
 }
 
 pub(crate) struct CaptureReceipt {
@@ -272,6 +286,11 @@ pub(crate) async fn hello(
         return Err(conflict("a newer connection serves this device"));
     }
     let fresh = link.is_none_or(|link| link.number != number);
+    // What a person allowed for a run held for this connection's declaration.
+    actor
+        .approvals
+        .for_run
+        .retain(|grant| grant.device != id.as_str());
     let granted = match actor.devices.remove(&id) {
         Some(device) => device.granted,
         None => grants::load(actor, &id).await?,
@@ -374,9 +393,18 @@ pub(crate) fn disconnect(actor: &mut Actor, device: &str, number: u64) {
     }
     entry.link = None;
     entry.offline = Instant::now();
+    let entry = actor.devices.get(device);
+    let ending: std::collections::HashSet<String> = actor
+        .device_ops
+        .values()
+        .filter(|dispatch| {
+            dispatch.device == device && immediate(entry, &dispatch.operation.capability)
+        })
+        .map(|dispatch| dispatch.operation.capability.clone())
+        .collect();
     actor.observations.remove(device);
     stop_where(actor, "The device disconnected.", |dispatch| {
-        dispatch.device == device && immediate(&dispatch.operation.capability)
+        dispatch.device == device && ending.contains(&dispatch.operation.capability)
     });
 }
 
@@ -547,11 +575,9 @@ pub(crate) async fn dispatch(
         return Err(invalid("device binding required"));
     };
     let capability = action.operation();
-    let connected = actor
-        .devices
-        .get(device.as_str())
-        .is_some_and(Device::connected);
-    if immediate(capability) && !connected {
+    let entry = actor.devices.get(device.as_str());
+    let connected = entry.is_some_and(Device::connected);
+    if immediate(entry, capability) && !connected {
         return Err(conflict("the active device is not connected"));
     }
     if capability == "desktop.input" {
@@ -665,12 +691,7 @@ pub(crate) fn result(actor: &mut Actor, device: &str, result: w::OperationResult
         return Err(invalid("invalid device operation outcome"));
     }
     if let Some(frame) = result.frame.as_option() {
-        helpers::frame(
-            &result,
-            frame,
-            &dispatch.operation.capability,
-            &dispatch.operation.arguments_json,
-        )?;
+        helpers::frame(&result, frame)?;
         if dispatch.operation.capability == "desktop.input"
             && let Some(active) = actor
                 .activations
@@ -747,7 +768,11 @@ pub(crate) async fn connect(
     capabilities: Vec<w::Capability>,
 ) -> Result<(u64, mpsc::UnboundedReceiver<w::HostMessage>)> {
     let (sender, receiver) = mpsc::unbounded_channel();
-    let names: Vec<String> = capabilities.iter().map(|c| c.name.clone()).collect();
+    let mut names: Vec<String> = capabilities
+        .iter()
+        .map(|c| grants::key(c).to_owned())
+        .collect();
+    names.dedup();
     let number = next_number();
     let hello = w::DeviceHello {
         id: id.into(),

@@ -147,15 +147,19 @@ impl Store {
     }
 
     /// Begins a claimed operation, once.
-    pub(super) fn start(&self, key: &str) -> Option<(w::DeviceOperation, CancellationToken)> {
+    /// `immediate` says whether a capability stops the moment the host goes.
+    pub(super) fn start(
+        &self,
+        key: &str,
+        immediate: impl Fn(&str) -> bool,
+    ) -> Option<(w::DeviceOperation, CancellationToken)> {
         let mut inner = self.inner.lock();
         let Some(Entry::Offered(operation)) = inner.entries.get(key) else {
             return None;
         };
         let operation = operation.clone();
         let cancel = CancellationToken::new();
-        let immediate =
-            operation.capability == "desktop.input" || operation.capability.starts_with("body.");
+        let immediate = immediate(&operation.capability);
         inner
             .entries
             .insert(key.into(), Entry::Running(cancel.clone(), immediate));
@@ -264,10 +268,10 @@ impl Executor {
         }
         .await;
         let value = match &result {
-            Ok(value) => Some(value.to_string()),
+            Ok((value, _)) => Some(value.to_string()),
             Err(_) => None,
         };
-        let mut reply = device_result(command, result.map(|_| None));
+        let mut reply = device_result(command, result.map(|(_, frame)| frame));
         if let Some(value) = value {
             reply.result_json = value;
         }
@@ -370,9 +374,13 @@ mod tests {
             kinds(&mut sent),
             [("claim", "read".to_owned()), ("claim", "nod".to_owned())]
         );
-        let (_, work) = store.start("read").expect("a claimed offer starts");
-        assert!(store.start("read").is_none(), "an operation starts once");
-        let (_, gesture) = store.start("nod").expect("a claimed offer starts");
+        let body = |capability: &str| capability.starts_with("body.");
+        let (_, work) = store.start("read", body).expect("a claimed offer starts");
+        assert!(
+            store.start("read", body).is_none(),
+            "an operation starts once"
+        );
+        let (_, gesture) = store.start("nod", body).expect("a claimed offer starts");
         store.detach();
         assert!(gesture.is_cancelled(), "a gesture ends with the connection");
         assert!(!work.is_cancelled(), "work keeps running through a drop");
@@ -384,7 +392,7 @@ mod tests {
         store.offered(offer("read", "work.read"));
         assert_eq!(kinds(&mut later), [("result", "read".to_owned())]);
         store.offered(offer("other", "work.read"));
-        let (_, other) = store.start("other").expect("a claimed offer starts");
+        let (_, other) = store.start("other", body).expect("a claimed offer starts");
         store.cancel("other");
         assert!(other.is_cancelled());
     }

@@ -121,7 +121,15 @@ impl Network {
         match message.payload {
             Some(Host::Operation(operation)) => operations.offered(*operation),
             Some(Host::Start(id)) => {
-                if let Some((operation, cancel)) = operations.start(&id.id) {
+                let immediate = |capability: &str| {
+                    capability == "desktop.input"
+                        || self
+                            .device
+                            .capabilities
+                            .iter()
+                            .any(|declared| declared.name == capability && declared.immediate)
+                };
+                if let Some((operation, cancel)) = operations.start(&id.id, immediate) {
                     self.operate(operation, cancel, live);
                 }
             }
@@ -265,7 +273,7 @@ impl Network {
             .device
             .capabilities
             .iter()
-            .filter(|capability| !capability.name.starts_with("body."))
+            .filter(|capability| !capability.immediate)
             .cloned()
             .collect();
         if let Some(watcher) = self.renderer.as_ref().map(Renderer::status) {

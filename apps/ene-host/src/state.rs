@@ -115,6 +115,20 @@ pub(crate) struct Approvals {
     /// Counts the times a receiver changed; an approval given before the
     /// latest change fails its last check.
     pub revision: u64,
+    /// What a person allowed for the rest of one run. Kept in memory only.
+    pub for_run: Vec<RunGrant>,
+}
+
+/// "Allow for this run": the same companion, run, receiver and operation on
+/// the same device, until a receiver changes or the device says hello again.
+#[derive(PartialEq, Eq)]
+pub(crate) struct RunGrant {
+    pub companion: String,
+    pub run: String,
+    pub receiver: String,
+    pub operation: String,
+    pub device: String,
+    pub revision: u64,
 }
 
 impl Approvals {
@@ -124,6 +138,8 @@ impl Approvals {
         self.pending.retain(|_, approval| {
             approval.card.companion_id != companion || approval.card.run_id != run
         });
+        self.for_run
+            .retain(|grant| grant.companion != companion || grant.run != run);
         before - self.pending.len()
     }
 }

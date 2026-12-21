@@ -194,8 +194,10 @@ fn read_only(connection: &w::Connection, spec: &rmcp::model::Tool) -> bool {
 }
 
 async fn invoke(host: Host, context: Arc<WorkContext>, call: ToolCall) -> Result<ToolOutput> {
-    if matches!(call.function.name.as_str(), "device" | "desktop") {
-        return super::device_tool::invoke(&host, &context, call).await;
+    if call.function.name.starts_with("device_")
+        && let Some(output) = super::device_tool::invoke(&host, &context, &call).await?
+    {
+        return Ok(output);
     }
     invoke_text(host, context, call).await.map(Into::into)
 }
