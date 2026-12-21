@@ -271,14 +271,13 @@ fn start_audio(
     frame: &std::sync::Arc<overlay::core::frame::AvatarFrameState>,
     speaker: bool,
     updates: &mpsc::Sender<network::Update>,
-) -> (sound::PlaybackHandle, sound::Signal) {
+) -> sound::PlaybackHandle {
     let playback =
         sound::PlaybackHandle::spawn(std::sync::Arc::clone(frame), speaker, updates.clone());
     if speaker {
         playback.warm();
     }
-    let hint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    (playback, hint)
+    playback
 }
 
 /// Logs to stderr, at `info` unless `RUST_LOG` says otherwise.
@@ -335,7 +334,7 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
-    let (playback, early_commit) = start_audio(&frame, local.speaker, &updates);
+    let playback = start_audio(&frame, local.speaker, &updates);
     let (actions, requests) = mpsc::channel(64);
     let desktop = plugins::Desktop {
         renderer: renderer.clone(),
@@ -388,7 +387,6 @@ fn main() -> Result<()> {
         workspace: workspace.map(std::sync::Arc::new),
         voice: Some(voice_audio),
         playback: playback.clone(),
-        early_commit: std::sync::Arc::clone(&early_commit),
         perception: interactions,
         watch: network::WatchState::default(),
         #[cfg(target_os = "linux")]
@@ -412,7 +410,6 @@ fn main() -> Result<()> {
             managed_host: paths.local_host.is_some(),
             events: voice_events,
             playback,
-            early_commit,
             models,
         },
         tray_actions,
@@ -561,22 +558,16 @@ mod tests {
         local.vad = crate::sound::VadPreset {
             sensitivity: crate::sound::VadSensitivity::High,
             pause: crate::sound::VadPause::Long,
-            speculative: false,
             aec_enabled: false,
-            turn_mode: crate::sound::TurnMode::Speculative,
         };
         local.save(&path)?;
         assert_eq!(Local::load(&path)?.vad, local.vad);
         let saved = serde_json::to_value(&local)?;
         assert_eq!(saved["vad"]["sensitivity"], "high");
         assert_eq!(saved["vad"]["pause"], "long");
-        assert_eq!(saved["vad"]["speculative"], false);
         assert_eq!(saved["vad"]["aec_enabled"], false);
-        assert_eq!(saved["vad"]["turn_mode"], "speculative");
         let sensitivity = serde_json::from_value::<crate::sound::VadSensitivity>("normal".into())?;
         assert_eq!(sensitivity, crate::sound::VadSensitivity::Normal);
-        let turn_mode = serde_json::from_value::<crate::sound::TurnMode>("smart_turn".into())?;
-        assert_eq!(turn_mode, crate::sound::TurnMode::SmartTurn);
         Ok(())
     }
 
@@ -598,12 +589,11 @@ mod tests {
 
     #[test]
     fn a_vad_preset_written_before_the_new_fields_loads_with_their_defaults() -> Result<()> {
-        // A settings file from before AEC3 and Smart Turn existed.
+        // A settings file from before AEC3 existed, with a field since removed.
         let older =
             Local::parse(br#"{"vad":{"sensitivity":"high","pause":"long","speculative":false}}"#)?;
-        assert!(!older.vad.speculative);
+        assert_eq!(older.vad.pause, crate::sound::VadPause::Long);
         assert!(older.vad.aec_enabled, "the canceller defaults back on");
-        assert_eq!(older.vad.turn_mode, crate::sound::TurnMode::SmartTurn);
         Ok(())
     }
 }

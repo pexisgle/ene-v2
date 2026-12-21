@@ -1,7 +1,6 @@
 //! Microphone capture, hold-to-talk and playback state owned by the pod.
 
 use super::*;
-use std::sync::Arc;
 
 /// Whether the microphone is armed to listen on its own.
 pub(super) fn auto_mic(window: &Window) -> bool {
@@ -61,7 +60,6 @@ pub(super) fn microphone(window: &mut Window) -> Option<&Capture> {
             window.playback.far_end(),
             window.playback.amplitude(),
             window.local.vad,
-            Arc::clone(&window.early_commit),
             window.models.clone(),
             window.events.clone(),
         );

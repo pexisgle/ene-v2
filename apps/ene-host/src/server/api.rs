@@ -15,10 +15,7 @@ use connectrpc::{
 };
 use ene_rpc as w;
 use futures_util::StreamExt as _;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
@@ -366,79 +363,33 @@ impl w::VoiceService for Api {
     }
 }
 
-/// Decides when an interim transcript is worth asking for.
-///
-/// A pass needs at least this much freshly captured audio, and passes are
-/// spaced so a long utterance does not flood the transcription engine.
-const INTERIM_AUDIO_MILLIS: u32 = 800;
-const INTERIM_INTERVAL: Duration = Duration::from_millis(1_200);
-
-#[derive(Default)]
-struct Interim {
-    covered: usize,
-    last: Option<Instant>,
-}
-
-impl Interim {
-    /// Reports whether the audio accumulated since the last pass justifies one.
-    fn due(&mut self, buffered: usize, rate: u32, now: Instant) -> bool {
-        let needed = usize::try_from(u64::from(rate) * u64::from(INTERIM_AUDIO_MILLIS) / 1_000)
-            .unwrap_or(usize::MAX);
-        let fresh_frames = buffered.saturating_sub(self.covered) / 2;
-        if rate == 0 || fresh_frames < needed.max(1) {
-            return false;
-        }
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < INTERIM_INTERVAL)
-        {
-            return false;
-        }
-        self.covered = buffered;
-        self.last = Some(now);
-        true
-    }
-}
-
 /// The most audio one input stream may buffer, in bytes.
 const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Speech that runs this long stops the companion before it is transcribed.
+const INTERRUPT_AFTER: Duration = Duration::from_secs(1);
 
-/// The source one input stream is bound to for as long as it lasts.
-#[derive(Clone, PartialEq, Eq)]
-struct Binding {
-    device: String,
-    generation: u64,
-    rate: u32,
-    diagnostic: bool,
-}
+/// A transcription over the audio as it stood at a pause, with the bytes it
+/// covered.
+type Pass = (
+    usize,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<String>>,
+);
 
-/// One input stream's transcription state.
+/// One utterance's transcription state.
 ///
-/// Audio is buffered as it arrives and every transcription runs in a task of its
-/// own, so a chunk - above all the commit - is never held up behind a pass that
-/// is still running. The model behind those passes is resolved once for the
-/// whole stream.
+/// Audio is buffered as it arrives and every pause starts a pass of its own,
+/// so a chunk - above all the end - is never held up behind a pass that is
+/// still running. The model behind those passes is resolved once, at the start.
 struct SttSession {
     host: Host,
     trace: Arc<parking_lot::Mutex<crate::voice::latency::TurnTrace>>,
+    start: Option<(w::AudioStart, crate::voice::ResolvedStt)>,
     buffer: Vec<u8>,
-    binding: Option<Binding>,
-    resolved: Option<crate::voice::ResolvedStt>,
-    interim: Interim,
-    interim_task: Option<(CancellationToken, tokio::task::JoinHandle<Result<String>>)>,
-    /// A pass over the audio as it stood when the client asked for one, with
-    /// the bytes it covered.
-    speculative_task: Option<(
-        usize,
-        CancellationToken,
-        tokio::task::JoinHandle<Result<String>>,
-    )>,
-    /// A finished speculation the commit reuses as it is.
-    speculative_ready: Option<(usize, String, bool, Option<crate::chat::SpeculativeTurn>)>,
-    /// The client asked for one batch transcription at the commit, so the
-    /// recognizer is saved for it: no interim pass and no speculation run
-    /// while the speaker is still talking.
-    batch_only: bool,
+    pass: Option<Pass>,
+    /// What the last pass heard, the bytes it covered, and the draft it began.
+    heard: Option<(usize, String, Option<crate::chat::SpeculativeTurn>)>,
+    interrupted: bool,
     finished: bool,
 }
 
@@ -449,334 +400,166 @@ impl SttSession {
             trace: Arc::new(parking_lot::Mutex::new(
                 crate::voice::latency::TurnTrace::new(),
             )),
+            start: None,
             buffer: Vec::new(),
-            binding: None,
-            resolved: None,
-            interim: Interim::default(),
-            interim_task: None,
-            speculative_task: None,
-            speculative_ready: None,
-            batch_only: false,
+            pass: None,
+            heard: None,
+            interrupted: false,
             finished: false,
         }
     }
 
     /// Applies one event and answers the transcripts the client should see.
     async fn handle(&mut self, event: StreamEvent) -> Result<Vec<w::Transcription>, ConnectError> {
+        use w::audio_input::Event;
         match event {
+            // A stream that closes without `end` is dropped unheard.
             StreamEvent::Closed => {
-                self.cancel_tasks();
+                self.cancel_pass();
                 self.finished = true;
                 Ok(Vec::new())
             }
             StreamEvent::Chunk(Err(error)) => Err(error),
-            StreamEvent::Chunk(Ok(chunk)) => self.on_chunk(chunk).await,
-            StreamEvent::Interim(result) => Ok(self.interim_done(result)),
-            StreamEvent::Speculative(result) => self.speculative_done(result).await,
+            StreamEvent::Chunk(Ok(chunk)) => match chunk.event {
+                Some(Event::Start(start)) => self.begin(*start).await.map(|()| Vec::new()),
+                Some(Event::Pcm(pcm)) => self.accept(&pcm).await.map(|()| Vec::new()),
+                Some(Event::Pause(_)) => self.pause().map(|()| Vec::new()),
+                Some(Event::End(_)) => {
+                    self.finished = true;
+                    self.end().await
+                }
+                None => Err(ConnectError::invalid_argument("audio event required")),
+            },
+            StreamEvent::Pass(result) => self.heard(result).await,
         }
     }
 
-    /// Applies one client chunk: audio, an interruption, or the commit.
-    ///
-    /// A batch-only stream saves the recognizer for the commit alone, so its
-    /// chunks still resolve the engine - which keeps pre-warming the local
-    /// dialogue and speech models while the speaker talks - but never start
-    /// an interim pass or a speculation.
-    async fn on_chunk(
-        &mut self,
-        chunk: w::AudioInput,
-    ) -> Result<Vec<w::Transcription>, ConnectError> {
-        let mut answers = Vec::new();
-        if chunk.interrupt {
-            self.interrupt(&chunk).await?;
+    /// Binds the utterance to its device and resolves the engine, which also
+    /// warms the models the reply will need while the speaker talks.
+    async fn begin(&mut self, start: w::AudioStart) -> Result<(), ConnectError> {
+        if self.start.is_some() {
+            return Err(ConnectError::invalid_argument("audio already started"));
         }
-        if chunk.batch_only && !self.batch_only {
-            self.batch_only = true;
-            self.trace.lock().set_batch_only(true);
+        if !(8000..=192_000).contains(&start.sample_rate) {
+            return Err(ConnectError::invalid_argument("invalid sample rate"));
         }
-        if chunk.turn_detect_ms > 0 {
-            self.trace.lock().set_turn_detect_ms(chunk.turn_detect_ms);
+        self.trace.lock().stream_started();
+        let resolved =
+            crate::voice::resolve_stt(&self.host, start.device_id.clone(), start.generation)
+                .await
+                .map_err(rpc)?;
+        let push_to_talk = start.push_to_talk;
+        self.start = Some((start, resolved));
+        if push_to_talk {
+            self.interrupt().await?;
         }
-        if !chunk.pcm.is_empty() {
-            self.accept(&chunk)?;
-            self.stt().await?;
-        }
-        if !self.batch_only {
-            if chunk.speculative && !chunk.commit {
-                answers.extend(self.speculate().await?);
-            } else if !chunk.commit {
-                self.interim_pass().await?;
-            }
-        }
-        if chunk.commit {
-            answers.extend(self.commit(&chunk).await?);
-        }
-        Ok(answers)
+        Ok(())
     }
 
-    /// Stops the companion's playback, because the speaker took the turn back.
-    async fn interrupt(&mut self, chunk: &w::AudioInput) -> Result<(), ConnectError> {
-        let device = chunk.device_id.clone();
-        let generation = chunk.generation;
-        self.host
-            .call(move |actor| {
-                Box::pin(async move {
-                    let companion = crate::device::active(actor, &device, generation)?
-                        .companion_id
-                        .clone();
-                    crate::voice::stop_speech(actor, &companion);
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(rpc)
+    fn started(&self) -> Result<&(w::AudioStart, crate::voice::ResolvedStt), ConnectError> {
+        self.start
+            .as_ref()
+            .ok_or_else(|| ConnectError::invalid_argument("audio start required"))
     }
 
-    /// Binds the stream's source, buffers the audio and drops a speculation the
-    /// new audio has overtaken.
-    fn accept(&mut self, chunk: &w::AudioInput) -> Result<(), ConnectError> {
-        let binding = Binding {
-            device: chunk.device_id.clone(),
-            generation: chunk.generation,
-            rate: chunk.sample_rate,
-            diagnostic: chunk.diagnostic,
-        };
-        match &self.binding {
-            Some(previous) if previous != &binding => {
-                return Err(ConnectError::aborted("audio source changed"));
-            }
-            Some(_) => {}
-            None => {
-                self.trace.lock().stream_started();
-                self.binding = Some(binding);
-            }
-        }
-        if self.buffer.len() + chunk.pcm.len() > MAX_INPUT_BYTES {
+    /// Buffers audio, dropping a pass the speaker has since talked past, and
+    /// stops the companion once the speaker has talked for a while.
+    async fn accept(&mut self, pcm: &[u8]) -> Result<(), ConnectError> {
+        let rate = self.started()?.0.sample_rate;
+        if self.buffer.len() + pcm.len() > MAX_INPUT_BYTES {
             return Err(ConnectError::resource_exhausted("audio input too large"));
         }
-        self.buffer.extend_from_slice(&chunk.pcm);
-        self.drop_overtaken();
+        self.buffer.extend_from_slice(pcm);
+        self.cancel_pass();
+        let spoken = self.buffer.len() as u64 * 1_000 / (2 * u64::from(rate));
+        if spoken >= INTERRUPT_AFTER.as_millis() as u64 {
+            self.interrupt().await?;
+        }
         Ok(())
     }
 
-    /// Drops a speculation the speaker has already talked past: the turn it
-    /// drafted is no longer the turn the client will commit.
-    fn drop_overtaken(&mut self) {
-        let covered = self
-            .speculative_ready
-            .as_ref()
-            .map(|(covered, ..)| *covered)
-            .or_else(|| self.speculative_task.as_ref().map(|(covered, ..)| *covered));
-        if covered.is_some_and(|covered| covered < self.buffer.len()) {
-            self.cancel_interim();
-            self.cancel_speculation();
-        }
-    }
-
-    fn cancel_interim(&mut self) {
-        if let Some((cancel, _)) = self.interim_task.take() {
-            cancel.cancel();
-        }
-    }
-
-    /// Stops the speculative pass and drops the answer it already made, whose
-    /// draft stops with it.
-    fn cancel_speculation(&mut self) {
-        if let Some((_, cancel, _)) = self.speculative_task.take() {
-            cancel.cancel();
-        }
-        drop(self.speculative_ready.take());
-    }
-
-    fn cancel_tasks(&mut self) {
-        self.cancel_interim();
-        self.cancel_speculation();
-    }
-
-    /// The engine and rate this stream transcribes at, resolved once.
-    async fn stt(&mut self) -> Result<(crate::model::Model, u32), ConnectError> {
-        let Some(binding) = self.binding.clone() else {
-            return Err(ConnectError::internal("audio source is missing"));
-        };
-        if self.resolved.is_none() {
-            let resolved = crate::voice::resolve_stt(
-                &self.host,
-                binding.device,
-                binding.generation,
-                binding.diagnostic,
-            )
-            .await
-            .map_err(rpc)?;
-            self.resolved = Some(resolved);
-        }
-        let Some(resolved) = self.resolved.as_ref() else {
-            return Err(ConnectError::internal("transcription is unavailable"));
-        };
-        Ok((resolved.model.clone(), binding.rate))
-    }
-
-    /// Starts an interim pass once the speaker has added enough audio for one.
-    async fn interim_pass(&mut self) -> Result<(), ConnectError> {
-        if self.interim_task.is_some() {
-            return Ok(());
-        }
-        let Some(binding) = self.binding.clone() else {
-            return Ok(());
-        };
-        if !self
-            .interim
-            .due(self.buffer.len(), binding.rate, Instant::now())
-        {
-            return Ok(());
-        }
-        let (model, rate) = self.stt().await?;
-        let pcm = self.buffer.clone();
-        let token = self.host.shutdown.child_token();
-        let cancel = token.clone();
-        let task =
-            tokio::spawn(async move { crate::voice::transcribe(&model, rate, pcm, &cancel).await });
-        self.interim_task = Some((token, task));
-        Ok(())
-    }
-
-    /// A finished interim pass answers with what it heard, without taking the
-    /// turn.
-    fn interim_done(&mut self, result: Result<String>) -> Vec<w::Transcription> {
-        self.interim_task = None;
-        match result {
-            Ok(text) if !text.trim().is_empty() => vec![w::Transcription {
-                text,
-                is_final: false,
-                ..Default::default()
-            }],
-            Ok(_) => Vec::new(),
-            Err(error) => {
-                tracing::debug!(%error, "the interim transcript was skipped");
-                Vec::new()
-            }
-        }
-    }
-
-    /// Speculates the turn the client is about to commit.
-    async fn speculate(&mut self) -> Result<Vec<w::Transcription>, ConnectError> {
-        if self.buffer.is_empty() {
-            return Ok(Vec::new());
-        }
-        // A local engine answers one request at a time, so the interim pass
-        // gives way to the speculation the client is waiting for.
-        self.cancel_interim();
-        self.cancel_speculation();
-        self.trace.lock().speculative_started();
+    /// Transcribes the audio so far, because the speaker paused.
+    fn pause(&mut self) -> Result<(), ConnectError> {
+        let (start, resolved) = self.started()?;
         let covered = self.buffer.len();
-        let (model, rate) = self.stt().await?;
+        let done = self.heard.as_ref().map(|(at, ..)| *at);
+        let running = self.pass.as_ref().map(|(at, ..)| *at);
+        if covered == 0 || done == Some(covered) || running == Some(covered) {
+            return Ok(());
+        }
+        let (model, rate) = (resolved.model.clone(), start.sample_rate);
+        self.cancel_pass();
+        self.trace.lock().speculative_started();
         let pcm = self.buffer.clone();
         let token = self.host.shutdown.child_token();
         let cancel = token.clone();
         let task =
             tokio::spawn(async move { crate::voice::transcribe(&model, rate, pcm, &cancel).await });
-        self.speculative_task = Some((covered, token, task));
-        Ok(Vec::new())
+        self.pass = Some((covered, token, task));
+        Ok(())
     }
 
-    /// A finished speculation tells the client whether the turn is over, so it
-    /// can commit without waiting for the speaker to stop.
-    async fn speculative_done(
+    /// A finished pass answers with what it heard, stops the companion when it
+    /// heard more than a backchannel, and drafts the reply.
+    async fn heard(
         &mut self,
         result: Result<String>,
     ) -> Result<Vec<w::Transcription>, ConnectError> {
-        let Some((covered, _, _)) = self.speculative_task.take() else {
+        let Some((covered, ..)) = self.pass.take() else {
             return Ok(Vec::new());
         };
         let text = match result {
-            Ok(text) => text,
+            Ok(text) if ene_core::utterance::is_actionable_transcript(&text) => text,
+            Ok(_) => return Ok(Vec::new()),
             Err(error) => {
-                tracing::debug!(%error, "the speculative transcript was skipped");
+                tracing::debug!(%error, "the transcript at a pause was skipped");
                 return Ok(Vec::new());
             }
         };
-        if text.trim().is_empty() {
-            return Ok(Vec::new());
+        if !ene_core::utterance::is_backchannel(&text) {
+            self.interrupt().await?;
         }
-        let completeness = ene_core::turn_detect::assess_turn_completeness(&text);
-        let turn_complete = completeness == ene_core::turn_detect::TurnCompleteness::Complete;
-        let draft = self.draft(completeness, &text).await?;
+        let draft = self.draft(&text).await;
         let answer = w::Transcription {
             text: text.clone(),
-            is_final: false,
-            turn_complete_hint: turn_complete,
             ..Default::default()
         };
-        self.speculative_ready = Some((covered, text, turn_complete, draft));
+        self.heard = Some((covered, text, draft));
         Ok(vec![answer])
     }
 
-    /// Starts the draft the committed turn reuses, when nothing about this
-    /// stream forbids speculating.
-    async fn draft(
-        &mut self,
-        completeness: ene_core::turn_detect::TurnCompleteness,
-        text: &str,
-    ) -> Result<Option<crate::chat::SpeculativeTurn>, ConnectError> {
-        let Some(binding) = self.binding.clone() else {
-            return Ok(None);
+    /// Starts the draft the finished turn reuses, when one companion listens.
+    async fn draft(&self, text: &str) -> Option<crate::chat::SpeculativeTurn> {
+        let companions = &self.start.as_ref()?.1.companions;
+        let [companion] = companions.as_slice() else {
+            return None;
         };
-        let single = self
-            .resolved
-            .as_ref()
-            .is_some_and(|resolved| resolved.companions.len() == 1);
-        if binding.diagnostic
-            || !single
-            || completeness == ene_core::turn_detect::TurnCompleteness::Incomplete
-        {
-            return Ok(None);
-        }
-        let Some(companion) = self
-            .resolved
-            .as_ref()
-            .and_then(|resolved| resolved.companions.first().cloned())
-        else {
-            return Ok(None);
-        };
-        match crate::chat::start_speculative_turn(&self.host, companion, text.to_owned()).await {
-            Ok(turn) => Ok(Some(turn)),
-            Err(error) => {
-                tracing::debug!(%error, "the speculative turn was not started");
-                Ok(None)
-            }
-        }
+        crate::chat::start_speculative_turn(&self.host, companion.clone(), text.to_owned())
+            .await
+            .inspect_err(|error| tracing::debug!(%error, "the draft was not started"))
+            .ok()
     }
 
-    /// The client is done speaking: answers with the final transcript.
-    async fn commit(
-        &mut self,
-        chunk: &w::AudioInput,
-    ) -> Result<Vec<w::Transcription>, ConnectError> {
+    /// The speaker finished: answers with the final transcript and hands it to
+    /// the companions, unless it was only a backchannel while one was speaking.
+    async fn end(&mut self) -> Result<Vec<w::Transcription>, ConnectError> {
         self.trace.lock().commit_received();
-        self.cancel_interim();
-        let Some(binding) = self.binding.clone() else {
-            return Ok(Vec::new());
-        };
-        if binding.device != chunk.device_id
-            || binding.generation != chunk.generation
-            || binding.diagnostic != chunk.diagnostic
-        {
-            return Err(ConnectError::aborted(
-                "audio commit does not match its source",
-            ));
+        let start = self.started()?.0.clone();
+        let (text, hit, draft) = self.transcript().await?;
+        self.trace.lock().stt_done(hit);
+        if ene_core::utterance::is_backchannel(&text) && self.speaking().await? {
+            return Ok(vec![w::Transcription {
+                text,
+                is_final: true,
+                ..Default::default()
+            }]);
         }
-        self.interim = Interim::default();
-        let (text, speculative_hit, draft, turn_complete) = self.transcript().await?;
-        // The binding stays until the transcript is made: the fresh path of
-        // `transcript` still resolves the engine through it.
-        self.binding = None;
-        self.trace.lock().stt_done(speculative_hit, turn_complete);
+        if ene_core::utterance::is_actionable_transcript(&text) {
+            self.interrupt().await?;
+        }
         let transcription = crate::voice::submit_voice_transcript(
             &self.host,
-            crate::voice::TranscriptionTarget {
-                device: binding.device,
-                generation: binding.generation,
-                diagnostic: binding.diagnostic,
-            },
+            (start.device_id, start.generation),
             text,
             Some(self.trace.clone()),
             draft,
@@ -786,48 +569,73 @@ impl SttSession {
         Ok(vec![transcription])
     }
 
-    /// The final transcript of the audio buffered so far, reusing a speculation
-    /// that already covers all of it.
-    ///
-    /// A speculation that covers less audio than the speaker has since added is
-    /// stale, and its draft stops with it.
+    /// The final transcript, reusing the pass that already covers all of it.
     async fn transcript(
         &mut self,
-    ) -> Result<(String, bool, Option<crate::chat::SpeculativeTurn>, bool), ConnectError> {
+    ) -> Result<(String, bool, Option<crate::chat::SpeculativeTurn>), ConnectError> {
         let covered = self.buffer.len();
-        if let Some((at, text, turn_complete, draft)) = self.speculative_ready.take() {
-            if at == covered {
-                return Ok((text, true, draft, turn_complete));
-            }
-            drop(draft);
+        if let Some((at, text, draft)) = self.heard.take()
+            && at == covered
+        {
+            return Ok((text, true, draft));
         }
-        if let Some((at, cancel, task)) = self.speculative_task.take() {
-            if at == covered {
-                let text = task
-                    .await
-                    .map_err(|_| ConnectError::internal("the speculative pass stopped"))?
-                    .map_err(rpc)?;
-                let turn_complete = turn_complete(&text);
-                return Ok((text, true, None, turn_complete));
-            }
-            cancel.cancel();
+        if let Some((at, _, task)) = self.pass.take()
+            && at == covered
+        {
+            let text = task
+                .await
+                .map_err(|_| ConnectError::internal("the transcription stopped"))?
+                .map_err(rpc)?;
+            return Ok((text, true, None));
         }
-        let (model, rate) = self.stt().await?;
+        let (start, resolved) = self.started()?;
+        let (model, rate) = (resolved.model.clone(), start.sample_rate);
         let pcm = std::mem::take(&mut self.buffer);
         let cancel = self.host.shutdown.child_token();
         let _guard = cancel.clone().drop_guard();
         let text = crate::voice::transcribe(&model, rate, pcm, &cancel)
             .await
             .map_err(rpc)?;
-        let turn_complete = turn_complete(&text);
-        Ok((text, false, None, turn_complete))
+        Ok((text, false, None))
     }
-}
 
-/// Whether a transcript reads as a finished turn.
-fn turn_complete(text: &str) -> bool {
-    ene_core::turn_detect::assess_turn_completeness(text)
-        == ene_core::turn_detect::TurnCompleteness::Complete
+    /// Stops the companion that is speaking on this device, once.
+    async fn interrupt(&mut self) -> Result<(), ConnectError> {
+        if std::mem::replace(&mut self.interrupted, true) {
+            return Ok(());
+        }
+        let device = self.started()?.0.device_id.clone();
+        self.host
+            .call(move |actor| {
+                Box::pin(async move {
+                    if let Some(companion) = crate::voice::speaking_on(actor, &device) {
+                        crate::voice::stop_speech(actor, &companion);
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(rpc)
+    }
+
+    /// Whether a companion is still speaking on this device.
+    async fn speaking(&self) -> Result<bool, ConnectError> {
+        let device = self.started()?.0.device_id.clone();
+        self.host
+            .call(move |actor| {
+                Box::pin(async move { Ok(crate::voice::speaking_on(actor, &device).is_some()) })
+            })
+            .await
+            .map_err(rpc)
+    }
+
+    /// Stops the pass and drops what it heard, whose draft stops with it.
+    fn cancel_pass(&mut self) {
+        if let Some((_, cancel, _)) = self.pass.take() {
+            cancel.cancel();
+        }
+        drop(self.heard.take());
+    }
 }
 
 /// One thing the input stream produced: a client chunk or a finished pass.
@@ -835,22 +643,19 @@ enum StreamEvent {
     /// The client closed the stream, or the host is stopping.
     Closed,
     Chunk(Result<w::AudioInput, ConnectError>),
-    Interim(Result<String>),
-    Speculative(Result<String>),
+    Pass(Result<String>),
 }
 
 /// Waits for the next thing the stream produces.
 ///
 /// A finished pass is one branch of the same select as the client's next chunk,
-/// so a pass that is still running never delays a chunk, and above all never
-/// delays a commit.
+/// so a pass that is still running never delays a chunk.
 async fn next_event(
     host: &Host,
     requests: &mut InboundStream<w::AudioInput>,
     session: &mut SttSession,
 ) -> StreamEvent {
-    let interim = session.interim_task.is_some();
-    let speculative = session.speculative_task.is_some();
+    let running = session.pass.is_some();
     tokio::select! {
         () = host.shutdown.cancelled() => StreamEvent::Closed,
         item = requests.next() => match item {
@@ -858,29 +663,13 @@ async fn next_event(
             Some(Ok(request)) => StreamEvent::Chunk(Ok(request.to_owned_message())),
             Some(Err(error)) => StreamEvent::Chunk(Err(error)),
         },
-        result = await_interim(&mut session.interim_task), if interim => StreamEvent::Interim(result),
-        result = await_speculative(&mut session.speculative_task), if speculative => StreamEvent::Speculative(result),
+        result = await_pass(&mut session.pass), if running => StreamEvent::Pass(result),
     }
 }
 
-async fn await_interim(
-    task: &mut Option<(CancellationToken, tokio::task::JoinHandle<Result<String>>)>,
-) -> Result<String> {
-    match task {
-        Some((_, handle)) => handle.await.context("the interim pass stopped")?,
-        None => std::future::pending().await,
-    }
-}
-
-async fn await_speculative(
-    task: &mut Option<(
-        usize,
-        CancellationToken,
-        tokio::task::JoinHandle<Result<String>>,
-    )>,
-) -> Result<String> {
-    match task {
-        Some((_, _, handle)) => handle.await.context("the speculative pass stopped")?,
+async fn await_pass(pass: &mut Option<Pass>) -> Result<String> {
+    match pass {
+        Some((_, _, handle)) => handle.await.context("the transcription stopped")?,
         None => std::future::pending().await,
     }
 }
@@ -904,22 +693,6 @@ mod tests {
     use super::*;
     use crate::actor::Actor;
     use ene_rpc::event::Payload;
-
-    #[test]
-    fn an_interim_pass_waits_for_fresh_audio_and_a_spacing_gap() {
-        let mut interim = Interim::default();
-        let start = Instant::now();
-        // 0.4 s of 24 kHz audio is not enough for a pass.
-        assert!(!interim.due(19_200, 24_000, start));
-        // 0.8 s is, and the first pass is emitted straight away.
-        assert!(interim.due(38_400, 24_000, start));
-        // The same buffer twice is not new audio.
-        assert!(!interim.due(38_400, 24_000, start + Duration::from_secs(2)));
-        // Fresh audio inside the spacing window is still held back.
-        assert!(!interim.due(76_800, 24_000, start + Duration::from_millis(500)));
-        assert!(interim.due(76_800, 24_000, start + Duration::from_millis(1_300)));
-        assert!(!interim.due(76_800, 0, start + Duration::from_secs(30)));
-    }
 
     async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
         let state = tempfile::tempdir()?;

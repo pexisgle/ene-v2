@@ -429,23 +429,28 @@ message WorkList {
   repeated WorkSession items = 1;
 }
 
+// One utterance per stream: `start` once, then `pcm`, with a `pause` wherever
+// the speaker paused. `end` means the speaker finished; a stream that closes
+// without it is dropped, so a lost connection never starts a conversation.
 message AudioInput {
+  oneof event {
+    AudioStart start = 1;
+    bytes pcm = 2;
+    Empty pause = 3;
+    Empty end = 4;
+  }
+}
+message AudioStart {
   string device_id = 1;
   uint64 generation = 2;
-  bytes pcm = 3;
-  uint32 sample_rate = 4;
-  bool commit = 5;
-  bool interrupt = 6;
-  bool diagnostic = 7;
-  bool speculative = 8;
-  bool batch_only = 9;
-  uint32 turn_detect_ms = 10;
+  uint32 sample_rate = 3;
+  bool push_to_talk = 4;
 }
 message Transcription {
   string text = 1;
+  // Empty when the utterance started no conversation.
   string id = 2;
   bool is_final = 3;
-  bool turn_complete_hint = 4;
 }
 message AudioSubscription {
   string device_id = 1;

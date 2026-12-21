@@ -2,7 +2,7 @@
 //! and a speech probe.
 
 use super::*;
-use crate::sound::{TurnMode, VadPause, VadPreset, VadSensitivity, VoiceDiagnostics};
+use crate::sound::{VadPause, VadPreset, VadSensitivity, VoiceDiagnostics};
 use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 const DEFAULT_PHRASE: &str = "こんにちは。音声をテストしています。";
@@ -18,18 +18,12 @@ const PAUSES: [(&str, VadPause); 3] = [
     ("標準（約0.65秒）", VadPause::Normal),
     ("長め（約1.0秒）", VadPause::Long),
 ];
-/// How the gate decides an utterance is finished, in the picker's order.
-const TURN_MODES: [(&str, TurnMode); 2] = [
-    ("スマートターン（一括・高精度）", TurnMode::SmartTurn),
-    ("先読み認識（逐次）", TurnMode::Speculative),
-];
 
 pub(crate) struct VoiceTest {
     phrase: Entity<InputState>,
     pub(crate) recording: bool,
     /// Whether auto detection was on before the diagnostic test turned it off.
     restore_auto: bool,
-    pub(crate) transcript: String,
 }
 
 impl VoiceTest {
@@ -38,7 +32,6 @@ impl VoiceTest {
             phrase: line_input(window, cx, PHRASE_PLACEHOLDER, DEFAULT_PHRASE, false),
             recording: false,
             restore_auto: false,
-            transcript: String::new(),
         }
     }
 
@@ -119,24 +112,7 @@ impl VoiceTest {
                             }
                         },
                     ))
-                    .child(speculative_row(vad.speculative, theme, cx))
-                    .child(turn_mode_row(vad, theme, cx))
                     .child(aec_row(vad.aec_enabled, theme, cx))
-                    .when(!self.transcript.is_empty(), |card| {
-                        card.child(widgets::row_frame(
-                            true,
-                            "認識結果",
-                            None,
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .truncate()
-                                .child(self.transcript.clone())
-                                .into_any_element(),
-                            theme,
-                        ))
-                    })
                     .child(widgets::row_frame(
                         true,
                         "読み上げ",
@@ -219,63 +195,6 @@ fn preset_row(
                 selected: current,
                 placeholder: title,
                 choices,
-                on_select: select,
-            })
-            .into_any_element(),
-        theme,
-    )
-    .into_any_element()
-}
-
-/// The early-hint switch: recognize the pause before the utterance ends.
-fn speculative_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let tone = if on {
-        StatusTone::Ok.pill("有効", theme)
-    } else {
-        StatusTone::Neutral.pill("オフ", theme)
-    };
-    widgets::row_frame(
-        true,
-        "先読み音声認識",
-        Some(tone),
-        crate::ui::widgets::toggle_switch(
-            "voice-speculative",
-            on,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| {
-                window.set_vad_speculative(!on, cx);
-            }),
-        ),
-        theme,
-    )
-}
-
-/// How the gate decides an utterance is finished.
-fn turn_mode_row(vad: VadPreset, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let select = widgets::deferred_value(cx, move |window, value: &String, _, cx| {
-        if let Some((_, mode)) = TURN_MODES.iter().find(|(label, _)| label == value) {
-            window.set_vad_turn_mode(*mode, cx);
-        }
-    });
-    let current = TURN_MODES
-        .iter()
-        .find(|(_, mode)| *mode == vad.turn_mode)
-        .map_or(TURN_MODES[0].0, |(label, _)| *label);
-    widgets::row_frame(
-        true,
-        "ターン判定",
-        None,
-        div()
-            .w(px(220.))
-            .child(Picker {
-                id: "voice-turn-mode",
-                selected: current.to_owned(),
-                placeholder: "ターン判定",
-                choices: TURN_MODES
-                    .iter()
-                    .map(|(label, _)| Choice::plain((*label).to_owned()))
-                    .collect(),
                 on_select: select,
             })
             .into_any_element(),
@@ -404,7 +323,7 @@ fn mode_row(
         .child(widgets::action_button(
             "test-mic",
             if recording {
-                "録音を停止して認識"
+                "録音を停止して再生"
             } else {
                 "マイクをテスト"
             },

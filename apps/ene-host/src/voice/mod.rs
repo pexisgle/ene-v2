@@ -29,7 +29,7 @@ use crate::{
     model::{Model, Models},
     store,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use ene_rpc::{self as w, model_selection::Role};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -211,16 +211,13 @@ pub(crate) async fn resolve_stt(
     host: &Host,
     device: String,
     generation: u64,
-    diagnostic: bool,
 ) -> Result<ResolvedStt> {
     let (models, binding, companions, warmup) = host
         .call({
             let device = device.clone();
             move |actor| {
                 Box::pin(async move {
-                    let binding_id = crate::device::active(actor, &device, generation)?
-                        .companion_id
-                        .clone();
+                    crate::device::active(actor, &device, generation)?;
                     let mut db = actor.db.acquire().await?;
                     let mut companions: Vec<w::Companion> =
                         store::list(&mut db, "companion").await?;
@@ -233,7 +230,6 @@ pub(crate) async fn resolve_stt(
                     });
                     let selected = companions
                         .iter()
-                        .filter(|companion| !diagnostic || companion.id == binding_id)
                         .find(|companion| {
                             companion
                                 .models
@@ -242,7 +238,7 @@ pub(crate) async fn resolve_stt(
                         })
                         .ok_or_else(|| invalid("no transcription model configured"))?;
                     let selection = actor.selection(selected, Role::Transcription).await?;
-                    let warmup = collect_warmup(actor, &companions, diagnostic).await;
+                    let warmup = collect_warmup(actor, &companions).await;
                     Ok((actor.models.clone(), selection, companions, warmup))
                 })
             }
@@ -255,16 +251,8 @@ pub(crate) async fn resolve_stt(
 }
 
 /// Collects the dialogue and speech models the companions on this device use.
-async fn collect_warmup(
-    actor: &mut Actor,
-    companions: &[w::Companion],
-    diagnostic: bool,
-) -> Warmup {
+async fn collect_warmup(actor: &mut Actor, companions: &[w::Companion]) -> Warmup {
     let mut warmup = Warmup::new();
-    // A diagnostic pass answers the client alone, so nothing will speak.
-    if diagnostic {
-        return warmup;
-    }
     for companion in companions {
         if let Ok((selection, connection)) = actor.selection(companion, Role::Dialogue).await {
             warmup.push((selection, connection, String::new()));
@@ -288,6 +276,13 @@ fn start_warmup(models: &Models, warmup: Warmup) {
             }
         }));
     }
+}
+
+/// The companion holding the floor on `device`, if one is speaking there.
+pub(crate) fn speaking_on(actor: &Actor, device: &str) -> Option<String> {
+    let (companion, _) = actor.speech.floor.as_ref()?;
+    let active = actor.activations.get(companion.as_str())?;
+    (active.device_id == device).then(|| companion.clone())
 }
 
 pub(crate) fn stop_speech(actor: &mut Actor, companion: &str) {
@@ -432,76 +427,19 @@ pub(crate) async fn speak(actor: &mut Actor, request: w::SpeakRequest) -> Result
     Ok(reply)
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a verification test feeds the host a capture")
-)]
-pub(crate) struct AudioCapture {
-    pub device: String,
-    pub generation: u64,
-    pub rate: u32,
-    pub pcm: Vec<u8>,
-    pub diagnostic: bool,
-    /// Interim passes answer text without taking the turn; the commit is final.
-    /// An interim pass does no final-only work, and the resampling and encoding
-    /// it shares with the commit both run off the async runtime, so a pass while
-    /// the speaker is still talking never holds a worker.
-    pub finalize: bool,
-}
-
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a verification test feeds the host a capture")
-)]
+/// Transcribes one finished utterance and hands it to the companions.
+#[cfg(test)]
 pub(crate) async fn transcribe_capture(
     host: &Host,
-    capture: AudioCapture,
+    device: &str,
+    generation: u64,
+    pcm: Vec<u8>,
 ) -> Result<w::Transcription> {
-    let AudioCapture {
-        device,
-        generation,
-        rate,
-        pcm,
-        diagnostic,
-        finalize,
-    } = capture;
-    ensure!(
-        (8000..=192_000).contains(&rate)
-            && !pcm.is_empty()
-            && pcm.len().is_multiple_of(2)
-            && pcm.len() <= 4 * 1024 * 1024,
-        "invalid PCM input"
-    );
-    let resolved = resolve_stt(host, device.clone(), generation, diagnostic).await?;
+    let resolved = resolve_stt(host, device.to_owned(), generation).await?;
     let cancel = host.shutdown.child_token();
     let _cancel = cancel.clone().drop_guard();
-    let text = transcribe(&resolved.model, rate, pcm, &cancel).await?;
-    if !finalize {
-        return Ok(w::Transcription {
-            text,
-            is_final: false,
-            ..Default::default()
-        });
-    }
-    submit_voice_transcript(
-        host,
-        TranscriptionTarget {
-            device,
-            generation,
-            diagnostic,
-        },
-        text,
-        None,
-        None,
-    )
-    .await
-}
-
-/// The device one transcript belongs to.
-pub(crate) struct TranscriptionTarget {
-    pub(crate) device: String,
-    pub(crate) generation: u64,
-    pub(crate) diagnostic: bool,
+    let text = transcribe(&resolved.model, 16_000, pcm, &cancel).await?;
+    submit_voice_transcript(host, (device.to_owned(), generation), text, None, None).await
 }
 
 /// Hands a committed transcript to the companions listening on `device`.
@@ -511,19 +449,14 @@ pub(crate) struct TranscriptionTarget {
 /// begins.
 pub(crate) async fn submit_voice_transcript(
     host: &Host,
-    target: TranscriptionTarget,
+    (device, generation): (String, u64),
     text: String,
     trace: Option<Arc<parking_lot::Mutex<latency::TurnTrace>>>,
     speculative: Option<crate::chat::SpeculativeTurn>,
 ) -> Result<w::Transcription> {
-    let TranscriptionTarget {
-        device,
-        generation,
-        diagnostic,
-    } = target;
     // A transcript with nothing actionable - bare punctuation or a noise tag
     // like "[雑音]" - answers the client without ever starting a turn.
-    if !ene_core::turn_detect::is_actionable_transcript(&text) || diagnostic {
+    if !ene_core::utterance::is_actionable_transcript(&text) {
         host.call(move |actor| {
             Box::pin(async move {
                 crate::device::active(actor, &device, generation)?;
