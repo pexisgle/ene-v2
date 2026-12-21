@@ -286,7 +286,7 @@ fn add_rule_button(add_open: bool, cx: &Context<Window>) -> AnyElement {
             }
             window.editor().rule_effect = w::RuleEffect::Allow;
             let specs = [
-                FieldSpec::line("操作名（例: work.* / web_search）", String::new()),
+                FieldSpec::line("操作名（例: work.* / plugin.*）", String::new()),
                 FieldSpec::line("対象のパターン（任意。例: src/** / *.env）", String::new()),
                 FieldSpec::line("相手（任意。例: mcp/接続ID。空ならすべて）", String::new()),
             ];

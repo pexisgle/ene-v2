@@ -28,7 +28,7 @@ const ENV_PLACEHOLDER: &str = "環境変数（KEY=VALUE を改行区切り）";
 const HEADERS_PLACEHOLDER: &str = "カスタムヘッダー（Name: Value を改行区切り）";
 const CWD_PLACEHOLDER: &str = "作業ディレクトリ（cwd）";
 
-/// The two MCP transports; model and search connections have one kind each.
+/// The two MCP transports; a model connection has one kind of its own.
 const MCP_KINDS: [(w::ProviderKind, &str); 2] = [
     (w::ProviderKind::McpHttp, "MCP HTTP"),
     (w::ProviderKind::McpStdio, "MCP stdio"),

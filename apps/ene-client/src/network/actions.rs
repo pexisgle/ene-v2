@@ -1,5 +1,5 @@
 use super::connection::save_remote_host;
-use super::settings::{probe, reload, reload_providers, save, setup_search};
+use super::settings::{probe, reload, reload_providers, save};
 use super::*;
 
 pub(super) async fn call(
@@ -120,9 +120,7 @@ async fn call_custom(
     path: &Path,
 ) -> Result<()> {
     match action {
-        Action::Settings | Action::SetupSearch { .. } | Action::SetupModel(..) => {
-            call_setup(clients, updates, action).await
-        }
+        Action::Settings | Action::SetupModel(..) => call_setup(clients, updates, action).await,
         Action::Probe(query) => probe(clients, updates, query).await,
         Action::Models(id, role) => fetch_models(clients, updates, id, role).await,
         Action::Voices(model) => fetch_voices(clients, updates, model).await,
@@ -173,10 +171,6 @@ async fn call_setup(
         Action::Settings => {
             reload(clients, updates).await?;
             reload_providers(clients, updates).await
-        }
-        Action::SetupSearch { connection, secret } => {
-            setup_search(clients, connection, secret).await?;
-            reload(clients, updates).await
         }
         Action::SetupModel(companion, model) => setup_model(clients, companion, model).await,
         _ => Ok(()),
