@@ -519,7 +519,7 @@ mod tests {
                         partial_text: String::new(),
                     },
                 );
-                actor.approvals.for_run.push(crate::state::RunGrant {
+                actor.approvals.for_run.push(ene_core::policy::RunGrant {
                     companion: "ene".into(),
                     run: "turn".into(),
                     receiver: "workspace/local".into(),

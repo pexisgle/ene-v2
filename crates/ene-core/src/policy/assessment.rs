@@ -1,5 +1,5 @@
 //! Input and decision contract for the policy model of the auto mode.
-use super::Action;
+use super::PermissionIntent;
 use anyhow::Result;
 use serde_json::json;
 
@@ -7,7 +7,7 @@ pub const PROMPT: &str = "Assess this operation against the user's request and p
 
 /// The model's input, or `None` when it would not fit: an action, request or
 /// policy cut short could not authorize a call.
-pub fn payload(action: &Action, request: &str, policy: &str) -> Result<Option<String>> {
+pub fn payload(action: &PermissionIntent, request: &str, policy: &str) -> Result<Option<String>> {
     let action = serde_json::to_string(action)?;
     if action.chars().nth(6000).is_some()
         || request.chars().nth(4000).is_some()
@@ -39,10 +39,10 @@ mod tests {
 
     #[test]
     fn payload_requires_the_complete_action_request_and_policy() -> Result<()> {
-        let small = Action::new("workspace/local", "work.write", serde_json::Map::new())?;
+        let small = PermissionIntent::new("workspace/local", "work.write", serde_json::Map::new())?;
         let mut large = serde_json::Map::new();
         large.insert("text".into(), "字".repeat(6000).into());
-        let large = Action::new("workspace/local", "work.write", large)?;
+        let large = PermissionIntent::new("workspace/local", "work.write", large)?;
         assert!(payload(&small, "write a note", "policy")?.is_some());
         assert!(payload(&large, "", "")?.is_none());
         assert!(payload(&small, &"字".repeat(4001), "")?.is_none());

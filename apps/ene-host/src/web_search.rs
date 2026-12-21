@@ -5,7 +5,7 @@ use crate::{
     model::truncate,
 };
 use anyhow::{Result, ensure};
-use ene_core::policy::Action;
+use ene_core::policy::PermissionIntent;
 use ene_rpc::Connection;
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
@@ -84,7 +84,7 @@ pub(crate) async fn invoke(
     let limit = search.limit.unwrap_or(5).clamp(1, 20);
     let adapter = Adapter::parse(&connection.adapter)?;
     let endpoint = crate::model::check_endpoint(&connection.endpoint)?;
-    let action = Action::new(
+    let action = PermissionIntent::new(
         format!("web-search/{}", endpoint.origin().ascii_serialization()),
         "web_search",
         Map::from_iter([

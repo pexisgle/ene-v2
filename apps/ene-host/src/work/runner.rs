@@ -311,12 +311,17 @@ async fn call_external(
         ),
         "tool arguments do not match the schema"
     );
-    let action = Action::new(
+    // An MCP tool is approved per tool, and it declares no subject of its own.
+    let action = PermissionIntent::new(
         format!("mcp/{}", tool.peer.connection.id),
         tool.spec.name.to_string(),
         args,
     )?
-    .read_only(tool.read_only);
+    .risk(if tool.read_only {
+        Risk::ReadOnly
+    } else {
+        Risk::Write
+    });
     let expected = tool.peer.connection.clone();
     let name = tool.spec.name.clone();
     host.call(move |actor| {

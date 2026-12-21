@@ -1,6 +1,6 @@
 use crate::{actor::Host, approval::Operation, error::denied, model::truncate};
 use anyhow::{Context, Result, ensure};
-use ene_core::policy::Action;
+use ene_core::policy::{PermissionIntent, Risk, Subject};
 use ene_workspace::{Browse, Edit, EditArgs, ReadArgs, Search, Workspace as Files, WriteArgs};
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
@@ -164,7 +164,11 @@ impl Workspace {
         let mut request = arguments.clone();
         request.insert("operation".into(), json!(name));
         let request: Request = serde_json::from_value(Value::Object(request))?;
-        let read_only = matches!(request, Request::Read { .. } | Request::Search { .. });
+        let risk = match &request {
+            Request::Read { .. } | Request::Search { .. } => Risk::ReadOnly,
+            Request::Edit { .. } | Request::Write { .. } | Request::Shell { .. } => Risk::Write,
+        };
+        let mut subjects = subjects(&request);
         let mut argv = None;
         let mut arguments = arguments;
         if let Request::Shell { task } = &request {
@@ -173,6 +177,7 @@ impl Workspace {
                 .get(task)
                 .context("workspace task not configured")?;
             arguments.insert("argv".into(), json!(recipe));
+            subjects.push(Subject::Command(recipe.clone()));
             argv = Some(recipe);
         }
         let previous = if let Request::Edit { path, .. } = &request {
@@ -186,16 +191,19 @@ impl Workspace {
             None
         };
         let tool = format!("work.{name}");
-        let action = Action::new(
+        let mut intent = PermissionIntent::new(
             format!("workspace/{}", self.files.path().display()),
             tool.clone(),
             arguments,
         )?
-        .read_only(read_only);
-        let authorization = host.authorize(operation, action.clone()).await?;
+        .risk(risk);
+        for subject in subjects {
+            intent = intent.subject(subject);
+        }
+        let authorization = host.authorize(operation, intent.clone()).await?;
         crate::plugins::before_tool(host, operation, &tool).await?;
         let result = async {
-            host.verify_authorization(operation.clone(), action, authorization)
+            host.verify_authorization(operation.clone(), intent, authorization)
                 .await?;
             let cancel = &operation.cancel;
             if let Some(argv) = argv {
@@ -217,6 +225,23 @@ impl Workspace {
         crate::plugins::observe_tool(host, operation, &tool, result.is_err()).await;
         result
     }
+}
+
+/// The things a request acts on, as this tool declares them: every path it
+/// names, and the command a shell task runs. A rule pattern only ever sees
+/// these, never an argument name.
+fn subjects(request: &Request) -> Vec<Subject> {
+    match request {
+        Request::Read { path, .. } | Request::Edit { path, .. } | Request::Write { path, .. } => {
+            vec![path_of(path)]
+        }
+        Request::Search { path, .. } => path.iter().map(|path| path_of(path)).collect(),
+        Request::Shell { .. } => Vec::new(),
+    }
+}
+
+fn path_of(path: &Path) -> Subject {
+    Subject::Path(path.display().to_string())
 }
 
 /// Runs one blocking workspace operation against the shared capability.

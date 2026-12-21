@@ -16,7 +16,10 @@ use crate::{
     store,
 };
 use anyhow::{Context, Result, ensure};
-use ene_core::{mind::Prompt, policy::Action};
+use ene_core::{
+    mind::Prompt,
+    policy::{PermissionIntent, Risk},
+};
 use ene_rpc::{self as w, model_selection::Role};
 use rig_core::{
     completion::ToolDefinition,
@@ -621,7 +624,7 @@ mod tests {
                 ..Work::new(session.clone())
             },
         );
-        actor.approvals.for_run.push(crate::state::RunGrant {
+        actor.approvals.for_run.push(ene_core::policy::RunGrant {
             companion: "ene".into(),
             run: "run".into(),
             receiver: "workspace/local".into(),

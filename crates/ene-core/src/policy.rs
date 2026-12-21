@@ -1,26 +1,12 @@
 //! Approval rules: modes, allow/ask/deny rules and the answers a person may
-//! give in conversation. The host binds an approval to the exact [`Action`].
+//! give in conversation. The host binds an approval to the exact
+//! [`PermissionIntent`] the tool declares for its call.
 pub mod assessment;
 
 use anyhow::{Result, ensure};
 use globset::GlobBuilder;
 use serde::Serialize;
 use serde_json::{Map, Value};
-
-/// Argument keys whose values a rule pattern is matched against.
-const TARGET_KEYS: &[&str] = &[
-    "path",
-    "file",
-    "file_path",
-    "directory",
-    "dir",
-    "command",
-    "cmd",
-    "script",
-    "url",
-    "uri",
-    "endpoint",
-];
 
 /// Ordered by precedence when several rules match.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -42,44 +28,94 @@ pub enum Mode {
     Full,
 }
 
-/// One call a companion wants to make, as it will be executed.
+/// What a call can change, declared by the tool that offers it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    /// The call changes nothing, so no rule needs to match it.
+    ReadOnly,
+    /// The call may change something, so the mode decides.
+    #[default]
+    Write,
+}
+
+/// One thing a call acts on, declared by the tool that offers it.
+///
+/// Nothing is inferred from argument names: a rule pattern only ever sees what
+/// a tool declares here.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// A path inside the tool's own scope, normalized when it is declared.
+    Path(String),
+    /// One command as its argv, which a pattern sees joined by single spaces.
+    Command(Vec<String>),
+    /// A URL or host the call reaches.
+    Url(String),
+}
+
+impl Subject {
+    /// The text a rule pattern is matched against.
+    fn text(&self) -> String {
+        match self {
+            Self::Path(path) | Self::Url(path) => path.clone(),
+            Self::Command(argv) => argv.join(" "),
+        }
+    }
+}
+
+/// One call a companion wants to make, as it will be executed, together with
+/// what the tool offering it declares about it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Action {
+pub struct PermissionIntent {
     receiver: String,
     operation: String,
     arguments: Map<String, Value>,
-    read_only: bool,
+    risk: Risk,
+    subjects: Vec<Subject>,
     device: Option<(String, u64)>,
 }
 
-impl Action {
+impl PermissionIntent {
     pub fn new(
         receiver: impl Into<String>,
         operation: impl Into<String>,
         arguments: Map<String, Value>,
     ) -> Result<Self> {
-        let action = Self {
+        let intent = Self {
             receiver: receiver.into(),
             operation: operation.into(),
             arguments,
-            read_only: false,
+            risk: Risk::Write,
+            subjects: Vec::new(),
             device: None,
         };
         ensure!(
-            !action.receiver.is_empty() && !action.operation.is_empty(),
+            !intent.receiver.is_empty() && !intent.operation.is_empty(),
             "incomplete operation identity"
         );
         ensure!(
-            serde_json::to_vec(&action.arguments)?.len() <= 64 * 1024,
+            serde_json::to_vec(&intent.arguments)?.len() <= 64 * 1024,
             "operation arguments exceed limit"
         );
-        Ok(action)
+        Ok(intent)
     }
 
-    /// Marks a call that changes nothing, which needs no approval.
+    /// Declares what the call can change.
     #[must_use]
-    pub const fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+    pub const fn risk(mut self, risk: Risk) -> Self {
+        self.risk = risk;
+        self
+    }
+
+    /// Declares one thing the call acts on. A path is normalized here, so a
+    /// rule sees the same text the tool meant.
+    #[must_use]
+    pub fn subject(mut self, subject: Subject) -> Self {
+        self.subjects.push(match subject {
+            Subject::Path(path) => Subject::Path(normalized_path(&path)),
+            other => other,
+        });
         self
     }
 
@@ -103,100 +139,87 @@ impl Action {
     }
 
     pub const fn is_read_only(&self) -> bool {
-        self.read_only
+        matches!(self.risk, Risk::ReadOnly)
+    }
+
+    pub fn subjects(&self) -> &[Subject] {
+        &self.subjects
     }
 
     pub const fn device(&self) -> Option<&(String, u64)> {
         self.device.as_ref()
     }
+}
 
-    /// Paths, commands and URLs in the arguments, with `\` folded to `/`.
-    fn targets(&self) -> Vec<String> {
-        fn collect(key: Option<&str>, value: &Value, out: &mut Vec<String>) {
-            match value {
-                Value::Object(entries) => {
-                    for (name, value) in entries {
-                        collect(Some(name), value, out);
-                    }
-                }
-                Value::Array(values) => values.iter().for_each(|value| collect(key, value, out)),
-                Value::String(text)
-                    if !text.is_empty()
-                        && key.is_some_and(|key| {
-                            TARGET_KEYS
-                                .iter()
-                                .any(|known| known.eq_ignore_ascii_case(key))
-                        }) =>
-                {
-                    let text = text.replace('\\', "/");
-                    out.push(text.strip_prefix("./").unwrap_or(&text).to_owned());
-                }
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        for (key, value) in &self.arguments {
-            collect(Some(key), value, &mut out);
-        }
-        out
-    }
+/// A declared path with `\` folded to `/` and a leading `./` stripped.
+fn normalized_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    path.strip_prefix("./").unwrap_or(&path).to_owned()
 }
 
 /// A saved rule: `receiver: operation(pattern)` with an effect, and, when
 /// `arguments` is set, only for a call with exactly those arguments.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Rule<'a> {
+#[derive(Clone, Debug, Serialize)]
+pub struct Rule {
     /// Empty covers every receiver.
-    pub receiver: &'a str,
-    pub operation: &'a str,
-    pub pattern: &'a str,
-    pub arguments: Option<&'a Map<String, Value>>,
+    pub receiver: String,
+    pub operation: String,
+    pub pattern: String,
+    pub arguments: Option<Map<String, Value>>,
     pub effect: RuleEffect,
 }
 
-/// Argument keys that make a call a command, which "always allow" covers only
-/// with the very same arguments.
-const COMMAND_KEYS: &[&str] = &["command", "cmd", "script"];
+impl Rule {
+    /// A rule read back from storage. An allow whose bound arguments do not
+    /// parse is dropped rather than read as allowing any arguments.
+    pub fn saved(
+        receiver: impl Into<String>,
+        operation: impl Into<String>,
+        pattern: impl Into<String>,
+        arguments_json: &str,
+        effect: RuleEffect,
+    ) -> Option<Self> {
+        let arguments = serde_json::from_str::<Map<String, Value>>(arguments_json).ok();
+        let unreadable = !arguments_json.is_empty() && arguments.is_none();
+        (!unreadable || effect != RuleEffect::Allow).then(|| Self {
+            receiver: receiver.into(),
+            operation: operation.into(),
+            pattern: pattern.into(),
+            arguments,
+            effect,
+        })
+    }
 
-/// The arguments an "always allow" of `action` is bound to: all of them for a
-/// command, none (any arguments) otherwise.
-pub fn always_arguments(action: &Action) -> Option<&Map<String, Value>> {
-    COMMAND_KEYS
-        .iter()
-        .any(|key| action.arguments.contains_key(*key))
-        .then_some(&action.arguments)
-}
-
-impl Rule<'_> {
-    /// Whether this rule covers `action`. An allow pattern must cover every
-    /// target and never one that climbs out with `..`; an ask or deny pattern
-    /// needs only one, so a call cannot hide a target from it.
-    pub fn matches(&self, action: &Action) -> bool {
-        if !operation_matches(self.operation, &action.operation)
-            || !(self.receiver.is_empty() || self.receiver == action.receiver)
+    /// Whether this rule covers `intent`. An allow pattern must cover every
+    /// subject and never one that climbs out with `..`; an ask or deny pattern
+    /// needs only one, so a call cannot hide a subject from it.
+    pub fn matches(&self, intent: &PermissionIntent) -> bool {
+        if !operation_matches(&self.operation, &intent.operation)
+            || !(self.receiver.is_empty() || self.receiver == intent.receiver)
             || self
                 .arguments
-                .is_some_and(|arguments| *arguments != action.arguments)
+                .as_ref()
+                .is_some_and(|arguments| *arguments != intent.arguments)
         {
             return false;
         }
         if self.pattern.is_empty() {
             return true;
         }
-        let targets = action.targets();
-        let Ok(glob) = GlobBuilder::new(self.pattern).build() else {
+        let subjects: Vec<String> = intent.subjects.iter().map(Subject::text).collect();
+        let Ok(glob) = GlobBuilder::new(&self.pattern).build() else {
             return self.effect != RuleEffect::Allow;
         };
         let glob = glob.compile_matcher();
         match self.effect {
             RuleEffect::Allow => {
-                !targets.is_empty()
-                    && targets.iter().all(|target| {
-                        !target.split('/').any(|part| part == "..") && glob.is_match(target)
+                !subjects.is_empty()
+                    && subjects.iter().all(|subject| {
+                        !subject.split('/').any(|part| part == "..") && glob.is_match(subject)
                     })
             }
             RuleEffect::Ask | RuleEffect::Deny => {
-                targets.iter().any(|target| glob.is_match(target))
+                subjects.iter().any(|subject| glob.is_match(subject))
             }
         }
     }
@@ -214,6 +237,19 @@ fn operation_matches(pattern: &str, operation: &str) -> bool {
     }
 }
 
+/// The arguments an "always allow" of `intent` is bound to: all of them for a
+/// call that declares a command, none (any arguments) otherwise.
+///
+/// A command is approved per command, as Claude Code's Bash rules and Codex's
+/// exec policy do; every other tool, an MCP tool included, per tool.
+pub fn always_arguments(intent: &PermissionIntent) -> Option<&Map<String, Value>> {
+    intent
+        .subjects
+        .iter()
+        .any(|subject| matches!(subject, Subject::Command(_)))
+        .then_some(&intent.arguments)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gate {
     Allow,
@@ -224,24 +260,89 @@ pub enum Gate {
     Deny,
 }
 
-/// The strongest effect among the rules that cover `action`.
-pub fn ruled(action: &Action, rules: &[Rule<'_>]) -> Option<RuleEffect> {
+/// The strongest effect among the rules that cover `intent`.
+pub fn ruled(intent: &PermissionIntent, rules: &[Rule]) -> Option<RuleEffect> {
     rules
         .iter()
-        .filter(|rule| rule.matches(action))
+        .filter(|rule| rule.matches(intent))
         .map(|rule| rule.effect)
         .max()
 }
 
-pub fn gate(action: &Action, rules: &[Rule<'_>], mode: Mode) -> Gate {
-    match ruled(action, rules) {
+pub fn evaluate(intent: &PermissionIntent, rules: &[Rule], mode: Mode) -> Gate {
+    match ruled(intent, rules) {
         Some(RuleEffect::Deny) => Gate::Deny,
         Some(RuleEffect::Ask) => Gate::Ask,
         Some(RuleEffect::Allow) => Gate::Allow,
-        None if action.read_only || mode == Mode::Full => Gate::Allow,
+        None if intent.is_read_only() || mode == Mode::Full => Gate::Allow,
         None if mode == Mode::Auto => Gate::Assess,
         None => Gate::Ask,
     }
+}
+
+/// "Allow for this run": the same companion, run, receiver and operation on
+/// the same device, until a receiver changes or the device says hello again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunGrant {
+    pub companion: String,
+    pub run: String,
+    pub receiver: String,
+    pub operation: String,
+    pub device: String,
+    pub revision: u64,
+}
+
+impl RunGrant {
+    /// The grant an "allow for this run" of `intent` records.
+    pub fn of(
+        companion: impl Into<String>,
+        run: impl Into<String>,
+        revision: u64,
+        intent: &PermissionIntent,
+    ) -> Self {
+        Self {
+            companion: companion.into(),
+            run: run.into(),
+            receiver: intent.receiver.clone(),
+            operation: intent.operation.clone(),
+            device: intent
+                .device
+                .as_ref()
+                .map_or_else(String::new, |(device, _)| device.clone()),
+            revision,
+        }
+    }
+}
+
+/// Whether the card for `intent` may offer "allow for this run": an ask rule
+/// still wins, a call outside a run has nothing to cover, and a command is
+/// approved per command rather than for the rest of the run.
+pub fn offers_run_grant(intent: &PermissionIntent, rules: &[Rule], run: &str) -> bool {
+    !run.is_empty()
+        && ruled(intent, rules) != Some(RuleEffect::Ask)
+        && always_arguments(intent).is_none()
+}
+
+/// Whether `grant` covers `intent`: the run's grant repeats one call, not the
+/// run, so a call whose whole allowance is its own command is never covered.
+pub fn run_grant_covers(
+    grants: &[RunGrant],
+    grant: &RunGrant,
+    intent: &PermissionIntent,
+    rules: &[Rule],
+) -> bool {
+    always_arguments(intent).is_none()
+        && ruled(intent, rules) != Some(RuleEffect::Ask)
+        && grants.contains(grant)
+}
+
+/// Whether withdrawing `prefix` covers `receiver`: `mcp/<id>` covers `mcp/<id>`
+/// and `mcp/<id>.<tool server>`.
+pub fn receiver_covered(prefix: &str, receiver: &str) -> bool {
+    receiver == prefix
+        || receiver
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// A person's answer to a pending approval, typed or spoken.
@@ -292,18 +393,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn action(operation: &str, arguments: Value) -> Result<Action> {
+    fn intent(operation: &str, arguments: Value) -> Result<PermissionIntent> {
         let Value::Object(arguments) = arguments else {
             anyhow::bail!("object required");
         };
-        Action::new("workspace/local", operation, arguments)
+        PermissionIntent::new("workspace/local", operation, arguments)
     }
 
-    fn rule<'a>(operation: &'a str, pattern: &'a str, effect: RuleEffect) -> Rule<'a> {
+    fn rule(operation: &str, pattern: &str, effect: RuleEffect) -> Rule {
         Rule {
-            receiver: "",
-            operation,
-            pattern,
+            receiver: String::new(),
+            operation: operation.into(),
+            pattern: pattern.into(),
             arguments: None,
             effect,
         }
@@ -311,100 +412,200 @@ mod tests {
 
     #[test]
     fn an_allow_covers_only_its_receiver_and_a_command_only_its_arguments() -> Result<()> {
-        let mcp = |receiver: &str, arguments: Value| -> Result<Action> {
-            let Value::Object(arguments) = arguments else {
-                anyhow::bail!("object required");
-            };
-            Action::new(receiver, "create_issue", arguments)
-        };
-        let issue = mcp("mcp/a", json!({"title": "x"}))?;
+        let mcp = |receiver: &str| PermissionIntent::new(receiver, "create_issue", Map::new());
+        let issue = mcp("mcp/a")?;
         assert_eq!(always_arguments(&issue), None);
         let allow_a = Rule {
-            receiver: "mcp/a",
+            receiver: "mcp/a".into(),
             ..rule("create_issue", "", RuleEffect::Allow)
         };
-        assert_eq!(gate(&issue, &[allow_a], Mode::Standard), Gate::Allow);
-        let elsewhere = mcp("mcp/b", json!({"title": "x"}))?;
-        assert_eq!(gate(&elsewhere, &[allow_a], Mode::Standard), Gate::Ask);
-        let ls = action("work.run", json!({"command": "ls"}))?;
-        let bound = always_arguments(&ls).cloned();
+        assert_eq!(
+            evaluate(&issue, std::slice::from_ref(&allow_a), Mode::Standard),
+            Gate::Allow
+        );
+        assert_eq!(
+            evaluate(&mcp("mcp/b")?, &[allow_a], Mode::Standard),
+            Gate::Ask
+        );
+        let ls = intent("work.run", json!({"command": "ls"}))?
+            .subject(Subject::Command(vec!["ls".into()]));
         let allow_ls = Rule {
-            receiver: "workspace/local",
-            arguments: bound.as_ref(),
+            receiver: "workspace/local".into(),
+            arguments: always_arguments(&ls).cloned(),
             ..rule("work.run", "", RuleEffect::Allow)
         };
-        assert_eq!(gate(&ls, &[allow_ls], Mode::Standard), Gate::Allow);
-        let rm = action("work.run", json!({"command": "rm -rf ."}))?;
-        assert_eq!(gate(&rm, &[allow_ls], Mode::Standard), Gate::Ask);
+        assert_eq!(
+            evaluate(&ls, std::slice::from_ref(&allow_ls), Mode::Standard),
+            Gate::Allow
+        );
+        let rm =
+            intent("work.run", json!({"command": "rm -rf ."}))?.subject(Subject::Command(vec![
+                "rm".into(),
+                "-rf".into(),
+                ".".into(),
+            ]));
+        assert_eq!(evaluate(&rm, &[allow_ls], Mode::Standard), Gate::Ask);
+        Ok(())
+    }
+
+    #[test]
+    fn an_argument_named_command_binds_nothing_without_a_declared_command() -> Result<()> {
+        let guessed = intent("work.run", json!({"command": "ls"}))?;
+        assert_eq!(
+            always_arguments(&guessed),
+            None,
+            "a tool declares its commands; no argument name does"
+        );
+        let declared = intent("work.run", json!({"command": "ls"}))?
+            .subject(Subject::Command(vec!["ls".into()]));
+        assert_eq!(always_arguments(&declared), Some(declared.arguments()));
+        Ok(())
+    }
+
+    #[test]
+    fn patterns_ignore_arguments_the_tool_does_not_declare() -> Result<()> {
+        let undeclared = intent("work.write", json!({"path": "secret/.env"}))?;
+        let deny = rule("work.*", "*.env", RuleEffect::Deny);
+        assert!(
+            !deny.matches(&undeclared),
+            "an undeclared argument is no subject"
+        );
+        assert_eq!(
+            evaluate(&undeclared, std::slice::from_ref(&deny), Mode::Standard),
+            Gate::Ask
+        );
+        assert_eq!(
+            evaluate(
+                &undeclared,
+                &[rule("work.*", "src/**", RuleEffect::Allow)],
+                Mode::Standard
+            ),
+            Gate::Ask,
+            "an allow pattern needs a subject to cover"
+        );
+        assert_eq!(
+            evaluate(
+                &undeclared,
+                &[rule("work.*", "", RuleEffect::Allow)],
+                Mode::Standard
+            ),
+            Gate::Allow
+        );
+        let declared = intent("work.write", json!({"path": "secret/.env"}))?
+            .subject(Subject::Path("secret/.env".into()));
+        assert_eq!(evaluate(&declared, &[deny], Mode::Full), Gate::Deny);
         Ok(())
     }
 
     #[test]
     fn modes_decide_only_where_no_rule_matches() -> Result<()> {
-        let write = action("work.write", json!({"path": "a.md"}))?;
-        let read = action("work.read", json!({"path": "a.md"}))?.read_only(true);
-        assert_eq!(gate(&write, &[], Mode::Standard), Gate::Ask);
-        assert_eq!(gate(&write, &[], Mode::Auto), Gate::Assess);
-        assert_eq!(gate(&write, &[], Mode::Full), Gate::Allow);
-        assert_eq!(gate(&read, &[], Mode::Standard), Gate::Allow);
+        let write =
+            intent("work.write", json!({"path": "a.md"}))?.subject(Subject::Path("a.md".into()));
+        let read = intent("work.read", json!({"path": "a.md"}))?
+            .subject(Subject::Path("a.md".into()))
+            .risk(Risk::ReadOnly);
+        assert!(read.is_read_only() && !write.is_read_only());
+        assert_eq!(evaluate(&write, &[], Mode::Standard), Gate::Ask);
+        assert_eq!(evaluate(&write, &[], Mode::Auto), Gate::Assess);
+        assert_eq!(evaluate(&write, &[], Mode::Full), Gate::Allow);
+        assert_eq!(evaluate(&read, &[], Mode::Standard), Gate::Allow);
         let deny = [rule("work.*", "", RuleEffect::Deny)];
         let ask = [rule("work.read", "", RuleEffect::Ask)];
-        assert_eq!(gate(&write, &deny, Mode::Full), Gate::Deny);
-        assert_eq!(gate(&read, &ask, Mode::Full), Gate::Ask);
+        assert_eq!(evaluate(&write, &deny, Mode::Full), Gate::Deny);
+        assert_eq!(evaluate(&read, &ask, Mode::Full), Gate::Ask);
         Ok(())
     }
 
     #[test]
     fn deny_beats_ask_beats_allow() -> Result<()> {
-        let write = action("work.write", json!({"path": "src/main.rs"}))?;
+        let write = intent("work.write", json!({"path": "src/main.rs"}))?
+            .subject(Subject::Path("src/main.rs".into()));
         let allow = rule("work.write", "", RuleEffect::Allow);
         let ask = rule("work.*", "", RuleEffect::Ask);
         let deny = rule("work.write", "src/*", RuleEffect::Deny);
-        assert_eq!(gate(&write, &[allow], Mode::Standard), Gate::Allow);
-        assert_eq!(gate(&write, &[allow, ask], Mode::Standard), Gate::Ask);
         assert_eq!(
-            gate(&write, &[allow, ask, deny], Mode::Standard),
+            evaluate(&write, std::slice::from_ref(&allow), Mode::Standard),
+            Gate::Allow
+        );
+        assert_eq!(
+            evaluate(&write, &[allow, ask.clone()], Mode::Standard),
+            Gate::Ask
+        );
+        assert_eq!(
+            evaluate(
+                &write,
+                &[rule("work.write", "", RuleEffect::Allow), ask, deny],
+                Mode::Standard
+            ),
             Gate::Deny
         );
         Ok(())
     }
 
     #[test]
-    fn allow_patterns_cover_every_target_and_never_climb_out() -> Result<()> {
+    fn allow_patterns_cover_every_subject_and_never_climb_out() -> Result<()> {
         let allow = [rule("work.*", "src/**", RuleEffect::Allow)];
-        let inside = action("work.write", json!({"path": "./src\\lib.rs"}))?;
-        let escape = action("work.write", json!({"path": "src/../.env"}))?;
-        let mixed = action(
-            "work.move",
-            json!({"from": {"path": "src/a"}, "to": {"path": "b"}}),
-        )?;
-        let none = action("work.write", json!({"text": "hi"}))?;
-        assert_eq!(gate(&inside, &allow, Mode::Standard), Gate::Allow);
+        let inside = intent("work.write", json!({"path": "./src\\lib.rs"}))?
+            .subject(Subject::Path("./src\\lib.rs".into()));
+        let escape = intent("work.write", json!({"path": "src/../.env"}))?
+            .subject(Subject::Path("src/../.env".into()));
+        let mixed = intent("work.move", json!({"from": "src/a", "to": "b"}))?
+            .subject(Subject::Path("src/a".into()))
+            .subject(Subject::Path("b".into()));
+        let none = intent("work.write", json!({"text": "hi"}))?;
+        assert_eq!(
+            evaluate(&inside, &allow, Mode::Standard),
+            Gate::Allow,
+            "a declared path is normalized when it is declared"
+        );
         for call in [escape, mixed, none] {
-            assert_eq!(gate(&call, &allow, Mode::Standard), Gate::Ask);
+            assert_eq!(evaluate(&call, &allow, Mode::Standard), Gate::Ask);
         }
         Ok(())
     }
 
     #[test]
-    fn deny_patterns_catch_any_target() -> Result<()> {
+    fn deny_patterns_catch_any_subject() -> Result<()> {
         let deny = [rule("work.*", "*.env", RuleEffect::Deny)];
-        let mixed = action(
-            "work.move",
-            json!({"from": {"path": "a"}, "to": {"path": ".env"}}),
-        )?;
-        let command = action("work.bash", json!({"command": "cat .env"}))?;
-        assert_eq!(gate(&mixed, &deny, Mode::Full), Gate::Deny);
-        assert_eq!(gate(&command, &deny, Mode::Full), Gate::Deny);
+        let mixed = intent("work.move", json!({"from": "a", "to": ".env"}))?
+            .subject(Subject::Path("a".into()))
+            .subject(Subject::Path(".env".into()));
+        let command = intent("work.bash", json!({"argv": ["cat", ".env"]}))?
+            .subject(Subject::Command(vec!["cat".into(), ".env".into()]));
+        assert_eq!(evaluate(&mixed, &deny, Mode::Full), Gate::Deny);
+        assert_eq!(
+            evaluate(&command, &deny, Mode::Full),
+            Gate::Deny,
+            "a command reads as its argv"
+        );
         let broken = [rule("work.*", "[", RuleEffect::Deny)];
-        assert_eq!(gate(&command, &broken, Mode::Full), Gate::Deny);
+        assert_eq!(evaluate(&command, &broken, Mode::Full), Gate::Deny);
         assert!(!valid_pattern("["));
         Ok(())
     }
 
     #[test]
+    fn an_invalid_pattern_never_allows_but_always_asks_or_denies() -> Result<()> {
+        let write =
+            intent("work.write", json!({"path": "a.md"}))?.subject(Subject::Path("a.md".into()));
+        assert_eq!(
+            evaluate(
+                &write,
+                &[rule("work.*", "[", RuleEffect::Allow)],
+                Mode::Standard
+            ),
+            Gate::Ask
+        );
+        assert_eq!(
+            evaluate(&write, &[rule("work.*", "[", RuleEffect::Ask)], Mode::Full),
+            Gate::Ask
+        );
+        Ok(())
+    }
+
+    #[test]
     fn operation_names_match_exactly_or_by_prefix() -> Result<()> {
-        let call = action("mcp.github.create_issue", json!({}))?;
+        let call = intent("mcp.github.create_issue", json!({}))?;
         for (pattern, expected) in [
             ("mcp.github.*", Gate::Allow),
             ("mcp.*", Gate::Allow),
@@ -413,9 +614,121 @@ mod tests {
             ("", Gate::Ask),
         ] {
             let rules = [rule(pattern, "", RuleEffect::Allow)];
-            assert_eq!(gate(&call, &rules, Mode::Standard), expected, "{pattern}");
+            assert_eq!(
+                evaluate(&call, &rules, Mode::Standard),
+                expected,
+                "{pattern}"
+            );
         }
         Ok(())
+    }
+
+    #[test]
+    fn saved_rules_and_the_mode_reach_the_gate() -> Result<()> {
+        let write = intent("work.write", json!({"path": "notes.md"}))?
+            .subject(Subject::Path("notes.md".into()));
+        let allow = [Rule::saved("", "work.*", "", "", RuleEffect::Allow)
+            .ok_or_else(|| anyhow::anyhow!("an allow is kept"))?];
+        let ask = [Rule::saved("", "work.*", "", "", RuleEffect::Ask)
+            .ok_or_else(|| anyhow::anyhow!("an ask is kept"))?];
+        let deny = [Rule::saved("", "work.*", "", "", RuleEffect::Deny)
+            .ok_or_else(|| anyhow::anyhow!("a deny is kept"))?];
+        assert_eq!(evaluate(&write, &[], Mode::Standard), Gate::Ask);
+        assert_eq!(evaluate(&write, &[], Mode::Auto), Gate::Assess);
+        assert_eq!(evaluate(&write, &allow, Mode::Standard), Gate::Allow);
+        assert_eq!(evaluate(&write, &ask, Mode::Auto), Gate::Ask);
+        assert_eq!(evaluate(&write, &deny, Mode::Full), Gate::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_rules_drop_an_allow_whose_arguments_do_not_parse() -> Result<()> {
+        let plain = Rule::saved("mcp/a", "create_issue", "", "", RuleEffect::Allow)
+            .ok_or_else(|| anyhow::anyhow!("an allow is kept"))?;
+        assert_eq!(plain.arguments, None, "no bound arguments to read");
+        let broken = Rule::saved("mcp/a", "create_issue", "", "not json", RuleEffect::Allow);
+        assert!(
+            broken.is_none(),
+            "an unreadable allow would allow any arguments"
+        );
+        for effect in [RuleEffect::Ask, RuleEffect::Deny] {
+            let kept = Rule::saved("mcp/a", "create_issue", "", "not json", effect)
+                .ok_or_else(|| anyhow::anyhow!("{effect:?} is kept"))?;
+            assert_eq!(kept.arguments, None, "{effect:?} keeps asking or denying");
+        }
+        let bound = Rule::saved(
+            "mcp/a",
+            "create_issue",
+            "",
+            r#"{"command":"ls"}"#,
+            RuleEffect::Allow,
+        )
+        .ok_or_else(|| anyhow::anyhow!("an allow is kept"))?;
+        assert_eq!(
+            bound.arguments,
+            json!({"command": "ls"}).as_object().cloned()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_grant_covers_only_its_run_and_operation() -> Result<()> {
+        let click = PermissionIntent::new("mcp/server-a", "click", Map::new())?;
+        let other = PermissionIntent::new("mcp/server-a", "type", Map::new())?;
+        let grant = RunGrant::of("ene", "run", 7, &click);
+        assert_eq!(
+            grant,
+            RunGrant {
+                companion: "ene".into(),
+                run: "run".into(),
+                receiver: "mcp/server-a".into(),
+                operation: "click".into(),
+                device: String::new(),
+                revision: 7,
+            }
+        );
+        let grants = [grant.clone()];
+        assert!(run_grant_covers(&grants, &grant, &click, &[]));
+        let other_grant = RunGrant::of("ene", "run", 7, &other);
+        assert!(
+            !run_grant_covers(&grants, &other_grant, &other, &[]),
+            "another operation of the run is not covered"
+        );
+        let elsewhere = RunGrant::of("ene", "other", 7, &click);
+        assert!(
+            !run_grant_covers(&grants, &elsewhere, &click, &[]),
+            "another run is not covered"
+        );
+        let ask = [rule("click", "", RuleEffect::Ask)];
+        assert!(!run_grant_covers(&grants, &grant, &click, &ask));
+        let command = PermissionIntent::new("mcp/server-a", "click", Map::new())?
+            .subject(Subject::Command(vec!["rm -rf /".into()]));
+        assert!(
+            !run_grant_covers(&grants, &grant, &command, &[]),
+            "a run's grant repeats one call, not the run"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_card_offers_a_run_grant_only_where_it_would_cover() -> Result<()> {
+        let click = PermissionIntent::new("mcp/server-a", "click", Map::new())?;
+        assert!(offers_run_grant(&click, &[], "run"));
+        assert!(!offers_run_grant(&click, &[], ""), "no run to cover");
+        let ask = [rule("click", "", RuleEffect::Ask)];
+        assert!(!offers_run_grant(&click, &ask, "run"));
+        let command = PermissionIntent::new("mcp/server-a", "shell.run", Map::new())?
+            .subject(Subject::Command(vec!["ls".into()]));
+        assert!(!offers_run_grant(&command, &[], "run"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_prefix_covers_its_receiver_and_its_servers() {
+        assert!(receiver_covered("mcp/a", "mcp/a"));
+        assert!(receiver_covered("mcp/a", "mcp/a.files"));
+        assert!(!receiver_covered("mcp/a", "mcp/ab"));
+        assert!(!receiver_covered("mcp/a", "other/mcp/a"));
     }
 
     #[test]

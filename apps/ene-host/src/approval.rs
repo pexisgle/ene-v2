@@ -9,11 +9,10 @@ use crate::{
 };
 use anyhow::Result;
 use ene_core::policy::{
-    Action, DialogueAnswer, Gate, Mode, Rule, RuleEffect, always_arguments, assessment,
-    dialogue_answer, gate, ruled,
+    DialogueAnswer, Gate, Mode, PermissionIntent, Rule, RuleEffect, RunGrant, always_arguments,
+    assessment, dialogue_answer, offers_run_grant, receiver_covered, run_grant_covers,
 };
 use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
-use serde_json::{Map, Value};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +35,7 @@ pub(crate) struct Operation {
 
 /// Permission to run one exact call within one run.
 pub(crate) struct Authorization {
-    action: Action,
+    action: PermissionIntent,
     companion: String,
     run: String,
     revision: u64,
@@ -49,7 +48,7 @@ impl Authorization {
         &self,
         actor: &Actor,
         operation: &Operation,
-        action: &Action,
+        action: &PermissionIntent,
     ) -> Result<()> {
         if operation.cancel.is_cancelled()
             || self.companion != operation.companion
@@ -75,7 +74,7 @@ impl Host {
     pub(crate) async fn authorize(
         &self,
         operation: &Operation,
-        action: Action,
+        action: PermissionIntent,
     ) -> Result<Authorization> {
         let (decision, assessment, revision) = {
             let operation = operation.clone();
@@ -134,7 +133,7 @@ impl Host {
     pub(crate) async fn verify_authorization(
         &self,
         operation: Operation,
-        action: Action,
+        action: PermissionIntent,
         authorization: Authorization,
     ) -> Result<()> {
         self.call(move |actor| {
@@ -147,7 +146,7 @@ impl Host {
 async fn decide(
     actor: &mut Actor,
     operation: &Operation,
-    action: &Action,
+    action: &PermissionIntent,
 ) -> Result<(Gate, Option<Assessment>, u64)> {
     check_operation(actor, &operation.companion, &operation.run, action)?;
     let mut db = actor.db.acquire().await?;
@@ -179,7 +178,11 @@ async fn decide(
 }
 
 /// Asks the policy model; anything short of a confident allow asks a person.
-async fn assess(input: Option<Assessment>, operation: &Operation, action: &Action) -> bool {
+async fn assess(
+    input: Option<Assessment>,
+    operation: &Operation,
+    action: &PermissionIntent,
+) -> bool {
     let Some(input) = input else {
         return false;
     };
@@ -202,15 +205,16 @@ async fn assess(input: Option<Assessment>, operation: &Operation, action: &Actio
 pub(crate) async fn ask(
     actor: &mut Actor,
     operation: &Operation,
-    action: Action,
+    action: PermissionIntent,
 ) -> Result<oneshot::Receiver<bool>> {
     if operation.cancel.is_cancelled() {
         return Err(denied("operation cancelled"));
     }
     check_operation(actor, &operation.companion, &operation.run, &action)?;
     let (_, rules) = crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+    let rules = saved_rules(&rules);
     // An ask rule wins over any allow, so "always allow" would not take effect.
-    let asked = with_rules(&rules, |rules| ruled(&action, rules)) == Some(RuleEffect::Ask);
+    let asked = ene_core::policy::ruled(&action, &rules) == Some(RuleEffect::Ask);
     let card = w::Approval {
         id: id(),
         companion_id: operation.companion.clone(),
@@ -222,7 +226,7 @@ pub(crate) async fn ask(
             .device()
             .map_or_else(String::new, |(device, _)| device.clone()),
         always: (!asked).then(|| always_rule(&action)).transpose()?.into(),
-        for_run: !asked && !operation.run.is_empty() && always_arguments(&action).is_none(),
+        for_run: !asked && offers_run_grant(&action, &rules, &operation.run),
         ..Default::default()
     };
     store::audit(
@@ -324,7 +328,7 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
     tx.commit().await?;
     if choice == Choice::AllowForRun {
         let card = &pending.card;
-        actor.approvals.for_run.push(crate::state::RunGrant {
+        actor.approvals.for_run.push(RunGrant {
             companion: card.companion_id.clone(),
             run: card.run_id.clone(),
             receiver: card.receiver.clone(),
@@ -338,33 +342,35 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
 }
 
 /// Whether "allow for this run" covers `action`. An ask rule still asks, and a
-/// call whose whole allowance is its own arguments, as a command or a script
-/// is, is never covered: the run's grant repeats one call, not the run.
-fn for_run(actor: &Actor, rules: &[w::Rule], operation: &Operation, action: &Action) -> bool {
-    always_arguments(action).is_none()
-        && with_rules(rules, |rules| ruled(action, rules)) != Some(RuleEffect::Ask)
-        && actor
-            .approvals
-            .for_run
-            .contains(&run_grant(actor, operation, action))
-}
-
-/// The run grant that would cover `action` now.
-fn run_grant(actor: &Actor, operation: &Operation, action: &Action) -> crate::state::RunGrant {
-    crate::state::RunGrant {
-        companion: operation.companion.clone(),
-        run: operation.run.clone(),
-        receiver: action.receiver().to_owned(),
-        operation: action.operation().to_owned(),
-        device: action
-            .device()
-            .map_or_else(String::new, |(device, _)| device.clone()),
-        revision: actor.approvals.revision,
-    }
+/// call whose whole allowance is its own command is never covered: the run's
+/// grant repeats one call, not the run.
+fn for_run(
+    actor: &Actor,
+    rules: &[w::Rule],
+    operation: &Operation,
+    action: &PermissionIntent,
+) -> bool {
+    let grant = RunGrant::of(
+        operation.companion.clone(),
+        operation.run.clone(),
+        actor.approvals.revision,
+        action,
+    );
+    run_grant_covers(
+        &actor.approvals.for_run,
+        &grant,
+        action,
+        &saved_rules(rules),
+    )
 }
 
 /// Whether the run (or the device activation) the call belongs to is still live.
-fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -> Result<()> {
+fn check_operation(
+    actor: &Actor,
+    companion: &str,
+    run: &str,
+    action: &PermissionIntent,
+) -> Result<()> {
     let dialogue = action.device().is_some_and(|(device, _)| {
         actor.devices.get(device.as_str()).is_some_and(|device| {
             device
@@ -398,47 +404,41 @@ fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -
     Ok(())
 }
 
-pub(crate) fn evaluate(action: &Action, policy: &w::Policy, rules: &[w::Rule]) -> Gate {
+pub(crate) fn evaluate(action: &PermissionIntent, policy: &w::Policy, rules: &[w::Rule]) -> Gate {
     let mode = match policy.mode.as_known() {
         Some(w::ApprovalMode::Auto) => Mode::Auto,
         Some(w::ApprovalMode::Full) => Mode::Full,
         _ => Mode::Standard,
     };
-    with_rules(rules, |rules| gate(action, rules, mode))
+    ene_core::policy::evaluate(action, &saved_rules(rules), mode)
 }
 
-/// Reads saved rules for the policy. An allow whose arguments do not parse is
-/// dropped rather than read as allowing any arguments.
-fn with_rules<T>(rules: &[w::Rule], read: impl FnOnce(&[Rule<'_>]) -> T) -> T {
-    let arguments: Vec<Option<Map<String, Value>>> = rules
+/// Reads saved rules for the policy. An unknown effect is read as the safest
+/// one, and an allow whose arguments do not parse is dropped rather than read
+/// as allowing any arguments.
+fn saved_rules(rules: &[w::Rule]) -> Vec<Rule> {
+    rules
         .iter()
-        .map(|rule| serde_json::from_str(&rule.arguments_json).ok())
-        .collect();
-    let rules: Vec<_> = rules
-        .iter()
-        .zip(&arguments)
-        .filter_map(|(rule, arguments)| {
+        .filter_map(|rule| {
             let effect = match rule.effect.as_known() {
                 Some(w::RuleEffect::Allow) => RuleEffect::Allow,
                 Some(w::RuleEffect::Ask) => RuleEffect::Ask,
                 _ => RuleEffect::Deny,
             };
-            let unreadable = !rule.arguments_json.is_empty() && arguments.is_none();
-            (!unreadable || effect != RuleEffect::Allow).then_some(Rule {
-                receiver: &rule.receiver,
-                operation: &rule.operation,
-                pattern: &rule.pattern,
-                arguments: arguments.as_ref(),
+            Rule::saved(
+                rule.receiver.clone(),
+                rule.operation.clone(),
+                rule.pattern.clone(),
+                &rule.arguments_json,
                 effect,
-            })
+            )
         })
-        .collect();
-    read(&rules)
+        .collect()
 }
 
 /// The rule "always allow" saves for `action`: the same receiver and
 /// operation, and for a command the same arguments too.
-pub(crate) fn always_rule(action: &Action) -> Result<w::Rule> {
+pub(crate) fn always_rule(action: &PermissionIntent) -> Result<w::Rule> {
     let mut rule = w::Rule {
         receiver: action.receiver().to_owned(),
         operation: action.operation().to_owned(),
@@ -459,12 +459,9 @@ pub(crate) fn always_rule(action: &Action) -> Result<w::Rule> {
 /// or every rule when `all`.
 pub(crate) async fn revoke(actor: &mut Actor, prefixes: &[String], all: bool) -> Result<()> {
     let covered = |receiver: &str| {
-        prefixes.iter().any(|prefix| {
-            receiver == prefix
-                || receiver
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
+        prefixes
+            .iter()
+            .any(|prefix| receiver_covered(prefix, receiver))
     };
     actor.approvals.revision += 1;
     let refused: Vec<String> = actor
@@ -530,13 +527,14 @@ pub(crate) async fn revoke_capabilities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use ene_core::policy::Subject;
+    use serde_json::{Map, json};
 
-    fn action(operation: &str) -> Result<Action> {
+    fn action(operation: &str) -> Result<PermissionIntent> {
         let Some(arguments) = json!({"path": "notes.md"}).as_object().cloned() else {
             anyhow::bail!("object");
         };
-        Action::new("workspace/local", operation, arguments)
+        PermissionIntent::new("workspace/local", operation, arguments)
     }
 
     fn pending(id: &str, companion: &str) -> Result<(Pending, oneshot::Receiver<bool>)> {
@@ -550,32 +548,32 @@ mod tests {
         Ok((Pending { card, response }, answered))
     }
 
+    /// The mode and the gate are pure rules of ene-core; what the host adds is
+    /// the reading of saved rules, where an unknown effect is the safest one.
     #[test]
-    fn saved_rules_and_the_mode_reach_the_gate() -> Result<()> {
+    fn an_unknown_effect_is_read_as_the_safest_one() -> Result<()> {
         let write = action("work.write")?;
-        let rule = |effect: w::RuleEffect| w::Rule {
-            operation: "work.*".into(),
-            effect: effect.into(),
-            ..Default::default()
-        };
         let auto = w::Policy {
             mode: w::ApprovalMode::Auto.into(),
             ..Default::default()
         };
-        assert_eq!(evaluate(&write, &w::Policy::default(), &[]), Gate::Ask);
-        assert_eq!(evaluate(&write, &auto, &[]), Gate::Assess);
+        let allow = w::Rule {
+            operation: "work.*".into(),
+            effect: w::RuleEffect::Allow.into(),
+            ..Default::default()
+        };
         assert_eq!(
-            evaluate(&write, &auto, &[rule(w::RuleEffect::Allow)]),
+            evaluate(&write, &auto, std::slice::from_ref(&allow)),
             Gate::Allow
         );
-        assert_eq!(
-            evaluate(&write, &auto, &[rule(w::RuleEffect::Ask)]),
-            Gate::Ask
-        );
-        // An unknown effect is read as the safest one.
+        let ask = w::Rule {
+            effect: w::RuleEffect::Ask.into(),
+            ..allow.clone()
+        };
+        assert_eq!(evaluate(&write, &auto, &[ask]), Gate::Ask);
         let unknown = w::Rule {
             effect: 99.into(),
-            ..rule(w::RuleEffect::Allow)
+            ..allow
         };
         assert_eq!(evaluate(&write, &auto, &[unknown]), Gate::Deny);
         Ok(())
@@ -639,7 +637,7 @@ mod tests {
                     brief: String::new(),
                     cancel: CancellationToken::new(),
                 };
-                let click = |name: &str| Action::new("mcp/server-a", name, Map::new());
+                let click = |name: &str| PermissionIntent::new("mcp/server-a", name, Map::new());
                 let (mut pending, answered) = card("card", "mcp/server-a", None);
                 pending.card.operation = "click".into();
                 pending.card.run_id = "run".into();
@@ -700,11 +698,14 @@ mod tests {
                     brief: String::new(),
                     cancel: CancellationToken::new(),
                 };
-                let script = |script: &str| {
+                let script = |script: &str| -> Result<PermissionIntent> {
                     let Some(arguments) = json!({"script": script}).as_object().cloned() else {
                         anyhow::bail!("object");
                     };
-                    Action::new("mcp/server-a", "shell.run", arguments)
+                    Ok(
+                        PermissionIntent::new("mcp/server-a", "shell.run", arguments)?
+                            .subject(Subject::Command(vec![script.to_owned()])),
+                    )
                 };
                 // The card for a call with no command offers "allow for this run".
                 let (mut pending, answered) = card("card", "mcp/server-a", None);
@@ -722,9 +723,10 @@ mod tests {
                 resolve(actor, "card", Choice::AllowForRun, "card").await?;
                 assert!(answered.await?);
                 // The same operation with an empty call stays allowed…
-                let empty = Action::new("mcp/server-a", "shell.run", Map::new())?;
+                let empty = PermissionIntent::new("mcp/server-a", "shell.run", Map::new())?;
                 assert!(for_run(actor, &[], &operation(), &empty));
-                // …but a call whose whole meaning is its own script does not.
+                // …but a call that declares a command does not: the run's grant
+                // repeats one call, not the run.
                 assert!(
                     !for_run(actor, &[], &operation(), &script("rm -rf /")?),
                     "a run's grant repeats one call, not the run"
@@ -744,14 +746,17 @@ mod tests {
         let (host, running) = Actor::start(state.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {
-                let run = |command: &str| {
+                let run = |command: &str| -> Result<PermissionIntent> {
                     let Some(arguments) = json!({"command": command, "note": "x"})
                         .as_object()
                         .cloned()
                     else {
                         anyhow::bail!("object");
                     };
-                    Action::new("mcp/server-a", "shell.run", arguments)
+                    Ok(
+                        PermissionIntent::new("mcp/server-a", "shell.run", arguments)?
+                            .subject(Subject::Command(vec![command.to_owned()])),
+                    )
                 };
                 let shown = always_rule(&run("ls")?)?;
                 let (pending, answered) = card("card", "mcp/server-a", Some(shown.clone()));
