@@ -297,6 +297,10 @@ impl Actor {
         message: Message,
         client_id: Option<String>,
     ) -> Result<()> {
+        if message.role == Role::User {
+            self.talked
+                .insert(companion.to_owned(), tokio::time::Instant::now());
+        }
         let journal = self.journal(companion).await?;
         let wire = wire_message(companion, &message, journal.len());
         journal.append(Record::Entry { message, client_id }).await?;

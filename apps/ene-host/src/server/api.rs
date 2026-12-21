@@ -247,53 +247,48 @@ impl w::DebugService for Api {
 
 impl w::ClientService for Api {
     unary!(
-        set_capabilities,
-        w::DeviceCapabilityChange,
+        set_capability,
+        w::CapabilityGrant,
         w::Device,
         |actor, req| crate::device::grants::set(actor, req).await
     );
-    unary!(register_device, w::Device, w::Device, |actor, req| {
-        crate::device::register_device(actor, req).await
-    });
     unary!(
         activate,
         w::ActivationRequest,
         w::Activation,
         |actor, req| crate::device::activate(actor, req).await
     );
-    unary!(report_perception, w::Perception, w::Empty, |actor, req| {
-        crate::device::perception::perception(actor, req).await
-    });
-    unary!(claim, w::DeviceClaim, w::DeviceOperation, |actor, req| {
-        crate::device::claim_device(actor, &req)
-    });
-    unary!(complete, w::DeviceResult, w::Empty, |actor, req| {
-        crate::device::complete_device(actor, req)
-    });
 
-    async fn operations(
+    async fn connect(
         &self,
         _: RequestContext,
-        request: ServiceRequest<'_, w::AudioSubscription>,
-    ) -> ServiceResult<ServiceStream<w::DeviceOperation>> {
-        let request = request.to_owned_message();
+        mut requests: InboundStream<w::DeviceMessage>,
+    ) -> ServiceResult<ServiceStream<w::HostMessage>> {
+        use crate::device::{Connection, PING, SILENCE};
         let host = self.0.clone();
-        let (pending, mut rx) = host
-            .call(move |actor| {
-                Box::pin(async move {
-                    crate::device::subscribe_operations(
-                        actor,
-                        request.device_id,
-                        request.generation,
-                    )
-                })
-            })
-            .await
-            .map_err(rpc)?;
-        let stream: ServiceStream<w::DeviceOperation> = Box::pin(async_stream::try_stream! {
-            for value in pending { yield value; }
-            while let Some(value) = receive(&host, &mut rx).await? {
-                yield value;
+        let stream: ServiceStream<w::HostMessage> = Box::pin(async_stream::try_stream! {
+            let (sender, mut outbox) = tokio::sync::mpsc::unbounded_channel();
+            let mut connection = Connection::new(host.clone(), sender);
+            let mut ping = tokio::time::interval(PING);
+            let mut heard = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    () = host.shutdown.cancelled() => break,
+                    // Silence, an error or the end all drop the device.
+                    () = tokio::time::sleep_until(heard + SILENCE) => break,
+                    message = requests.next() => {
+                        let Some(Ok(message)) = message else { break };
+                        heard = tokio::time::Instant::now();
+                        if let Err(error) = connection.receive(message.to_owned_message()).await {
+                            tracing::debug!(%error, "a device message was refused");
+                        }
+                    }
+                    Some(message) = outbox.recv() => yield message,
+                    _ = ping.tick() => yield w::HostMessage {
+                        payload: Some(w::host_message::Payload::Ping(Box::default())),
+                        ..Default::default()
+                    },
+                }
             }
         });
         Response::ok(stream)
@@ -695,12 +690,17 @@ mod tests {
     use ene_rpc::event::Payload;
 
     async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
+        let (endpoint, _, shutdown) = test_host().await?;
+        Ok((endpoint, shutdown))
+    }
+
+    async fn test_host() -> Result<(String, Host, impl Future<Output = Result<()>>)> {
         let state = tempfile::tempdir()?;
         // `server::run` creates the avatar directory before the actor starts.
         std::fs::create_dir(state.path().join("avatars"))?;
         let (host, actor) = Actor::start(state.path().to_owned()).await?;
         let (endpoint, server) = crate::server::test_endpoint(host.clone()).await?;
-        Ok((endpoint, async move {
+        Ok((endpoint, host.clone(), async move {
             host.shutdown.cancel();
             server.await??;
             actor.await?;
@@ -768,20 +768,120 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn switching_active_device_delivers_audio_stop_to_previous_subscriber() -> Result<()> {
-        let (endpoint, shutdown) = test_server().await?;
-        let (http, config) = w::connect(&endpoint, "test-token")?;
-        let clients = w::ClientServiceClient::new(http.clone(), config.clone());
-        let voice = w::VoiceServiceClient::new(http, config);
-        for dev in ["dev-a", "dev-b"] {
-            clients
-                .register_device(w::Device {
-                    id: dev.into(),
-                    label: dev.into(),
-                    ..Default::default()
+    type Clients = w::ClientServiceClient<connectrpc::client::HttpClient>;
+
+    fn device_message(payload: w::device_message::Payload) -> w::DeviceMessage {
+        w::DeviceMessage {
+            payload: Some(payload),
+            ..Default::default()
+        }
+    }
+
+    /// Opens a device stream the way a client does: hello, then a ping well
+    /// within the silence limit. With `ping` off the device goes quiet, like
+    /// a laptop that slept with its connection still open.
+    async fn device(
+        clients: &Clients,
+        id: &str,
+        ping: bool,
+    ) -> Result<tokio::task::JoinHandle<bool>> {
+        let (mut send, mut receive) = clients.connect().await?.into_split();
+        send.send(device_message(w::device_message::Payload::Hello(Box::new(
+            w::DeviceHello {
+                id: id.into(),
+                label: id.into(),
+                ..Default::default()
+            },
+        ))))
+        .await?;
+        Ok(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(300));
+            loop {
+                tokio::select! {
+                    _ = tick.tick(), if ping => {
+                        let ping = device_message(w::device_message::Payload::Ping(Box::default()));
+                        if send.send(ping).await.is_err() {
+                            return false;
+                        }
+                    }
+                    message = receive.message::<w::HostMessage>() => {
+                        // The end of the host's stream is how a client learns it lost the host.
+                        if !matches!(message, Ok(Some(_))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    /// Waits until the host holds `id` with a live link, or without one.
+    async fn linked(host: &Host, id: &str, connected: bool) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let id = id.to_owned();
+            let now = host
+                .call(move |actor| {
+                    Box::pin(async move {
+                        Ok(actor
+                            .devices
+                            .get(&ene_core::id::ClientId::try_from(id)?)
+                            .is_some_and(crate::device::Device::connected))
+                    })
                 })
                 .await?;
+            if now == connected {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the link never became {connected}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_notices_a_dropped_or_silent_device_and_the_device_notices_the_host()
+    -> Result<()> {
+        let (endpoint, host, shutdown) = test_host().await?;
+        let (http, config) = w::connect(&endpoint, "test-token")?;
+        let clients = Clients::new(http, config);
+        // A closed connection is noticed at once.
+        let link = device(&clients, "laptop", true).await?;
+        linked(&host, "laptop", true).await?;
+        link.abort();
+        linked(&host, "laptop", false).await?;
+        // A connection that stays open but says nothing, as after a sleep,
+        // is noticed once the silence runs out.
+        let quiet = device(&clients, "laptop", false).await?;
+        linked(&host, "laptop", true).await?;
+        linked(&host, "laptop", false).await?;
+        assert!(quiet.await?, "the device must see its stream end");
+        // A device that keeps pinging stays linked past the silence limit.
+        let live = device(&clients, "laptop", true).await?;
+        linked(&host, "laptop", true).await?;
+        tokio::time::sleep(crate::device::SILENCE * 2).await;
+        linked(&host, "laptop", true).await?;
+        // A stopping host ends the stream, which is how the device learns.
+        shutdown.await?;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), live).await??,
+            "the device must see its stream end"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_active_device_delivers_audio_stop_to_previous_subscriber() -> Result<()> {
+        let (endpoint, host, shutdown) = test_host().await?;
+        let (http, config) = w::connect(&endpoint, "test-token")?;
+        let clients = Clients::new(http.clone(), config.clone());
+        let voice = w::VoiceServiceClient::new(http, config);
+        let mut links = Vec::new();
+        for dev in ["dev-a", "dev-b"] {
+            links.push(device(&clients, dev, true).await?);
+            linked(&host, dev, true).await?;
         }
         let active_a = clients
             .activate(w::ActivationRequest {
@@ -816,6 +916,7 @@ mod tests {
         assert_eq!(received.companion_id, "ene");
         assert_eq!(received.generation, active_a.generation);
         drop(output_a);
+        links.iter().for_each(tokio::task::JoinHandle::abort);
         shutdown.await?;
         Ok(())
     }

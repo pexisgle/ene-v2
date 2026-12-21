@@ -198,7 +198,8 @@ impl Actor {
                 crate::voice::stop_speech(self, &request.id);
                 crate::character::reactions::cancel_character_event(self, &request.id);
                 self.activations.remove(request.id.as_str());
-                self.observations.remove(&request.id);
+                let mut db = self.db.acquire().await?;
+                store::delete(&mut db, "watch", &request.id).await?;
                 self.announce_snapshot().await?;
             }
             _ => {}

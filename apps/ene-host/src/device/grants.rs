@@ -10,9 +10,38 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Grants {
-    revision: i64,
+struct Grants {
     names: Vec<String>,
+}
+
+/// What the local desktop of a host it started may do before the person
+/// changes anything.
+const MANAGED: [&str; 12] = [
+    "body.motion",
+    "body.expression",
+    "body.look_at",
+    "body.perch",
+    "eye.watch",
+    "desktop.input",
+    "work.read",
+    "work.grep",
+    "work.find",
+    "work.ls",
+    "work.write",
+    "work.edit",
+];
+
+/// The grants the person saved for a device, or the defaults.
+pub(super) async fn load(actor: &Actor, id: &ClientId) -> Result<Vec<String>> {
+    let mut db = actor.db.acquire().await?;
+    if let Some(grants) = store::get::<Grants>(&mut db, "device_grant", id.as_str()).await? {
+        return Ok(grants.names);
+    }
+    let mut names = actor.device_grants.clone();
+    if actor.managed_device.as_ref() == Some(id) {
+        names.extend(MANAGED.map(str::to_owned));
+    }
+    Ok(names)
 }
 
 pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
@@ -52,107 +81,30 @@ fn tool_schema(schema: &serde_json::Value) -> bool {
     })
 }
 
-pub(super) fn apply(
-    device: &mut w::Device,
-    grants: Option<&Grants>,
-    defaults: &[String],
-    managed: bool,
-) {
-    let names = grants.map_or(defaults, |grants| &grants.names);
-    device.grants_revision = grants.map_or(0, |grants| grants.revision);
-    device.capabilities = device
-        .declared_capabilities
-        .iter()
-        .filter(|capability| {
-            names.contains(&capability.name)
-                || (grants.is_none()
-                    && managed
-                    && matches!(
-                        capability.name.as_str(),
-                        "body.motion"
-                            | "body.expression"
-                            | "body.look_at"
-                            | "body.perch"
-                            | "eye.watch"
-                            | "desktop.input"
-                            | "work.read"
-                            | "work.grep"
-                            | "work.find"
-                            | "work.ls"
-                            | "work.write"
-                            | "work.edit"
-                    ))
-        })
-        .cloned()
-        .collect();
-    device.granted_names = if grants.is_some() {
-        names.to_vec()
-    } else {
-        device
-            .capabilities
-            .iter()
-            .map(|capability| capability.name.clone())
-            .collect()
-    };
-}
-
-pub(super) async fn update(
-    actor: &mut Actor,
-    id: ClientId,
-    device: w::Device,
-) -> Result<w::Device> {
-    if let Some(previous) = actor.devices.insert(id, device.clone())
-        && previous.capabilities != device.capabilities
-    {
-        actor
-            .device_ops
-            .retain(|_, pending| pending.operation.device_id != device.id);
-        actor
-            .approvals
-            .pending
-            .retain(|_, pending| pending.card.device_id != device.id);
-    }
-    actor.observations.retain(|companion, _| {
-        actor
-            .activations
-            .get(companion.as_str())
-            .is_none_or(|active| active.device_id != device.id)
-    });
-    actor.announce_snapshot().await?;
-    Ok(device)
-}
-
-pub(crate) async fn set(
-    actor: &mut Actor,
-    mut request: w::DeviceCapabilityChange,
-) -> Result<w::Device> {
-    let mut tx = actor.db.begin().await?;
+pub(crate) async fn set(actor: &mut Actor, request: w::CapabilityGrant) -> Result<w::Device> {
     let id = ClientId::try_from(request.device_id)?;
-    let mut device = actor
+    let device = actor
         .devices
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| missing("device not registered"))?;
-    request.names.sort_unstable();
-    request.names.dedup();
-    if !request.names.iter().all(|name| {
-        device.granted_names.contains(name)
-            || device
-                .declared_capabilities
-                .iter()
-                .any(|capability| capability.name == *name)
-    }) {
+        .get_mut(&id)
+        .ok_or_else(|| missing("the device is not connected"))?;
+    if request.granted && !device.declared.iter().any(|c| c.name == request.name) {
         return Err(invalid("capability is not declared by this device"));
     }
-    let previous: Option<Grants> = store::get(&mut tx, "device_grant", id.as_str()).await?;
+    device.granted.retain(|name| *name != request.name);
+    if request.granted {
+        device.granted.push(request.name);
+    }
+    device.refresh();
     let grants = Grants {
-        revision: previous.map_or(0, |grants| grants.revision) + 1,
-        names: request.names,
+        names: device.granted.clone(),
     };
-    store::put(&mut tx, "device_grant", id.as_str(), &grants).await?;
-    apply(&mut device, Some(&grants), &[], false);
-    tx.commit().await?;
-    update(actor, id, device).await
+    let wire = device.wire(id.as_str());
+    let mut db = actor.db.acquire().await?;
+    store::put(&mut db, "device_grant", id.as_str(), &grants).await?;
+    drop(db);
+    super::retire(actor, id.as_str());
+    actor.announce_snapshot().await?;
+    Ok(wire)
 }
 
 /// The dialogue tool name of a capability the dialogue model may call.

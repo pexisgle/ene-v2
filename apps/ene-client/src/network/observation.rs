@@ -1,10 +1,10 @@
-//! Foreground-window observation: the `eye.watch` rule, the periodic sample
-//! and the avatar interactions the renderer reports.
+//! Foreground-window observation: the `eye.watch` rules, the periodic sample
+//! and the avatar touches the renderer reports.
 
 use super::*;
 use std::sync::Arc;
 
-type DeviceClient = w::ClientServiceClient<HttpClient>;
+type Outbox = mpsc::UnboundedSender<w::DeviceMessage>;
 
 /// How often the foreground window is sampled.
 const SAMPLE: Duration = Duration::from_secs(5);
@@ -68,7 +68,7 @@ impl Target {
     }
 }
 
-/// The rule the host last registered.
+/// One rule the host registered.
 pub(crate) struct Watch {
     match_kind: MatchKind,
     notify_on: NotifyOn,
@@ -122,8 +122,49 @@ impl Watch {
     }
 }
 
-/// The rule the host registered; `None` means nothing is watched.
-pub(crate) type WatchState = Arc<parking_lot::Mutex<Option<Watch>>>;
+/// The rules of every companion on this device, by the id the host gave them.
+#[derive(Default)]
+pub(crate) struct Watches(Vec<(String, Watch)>);
+
+impl Watches {
+    /// The list the host sent; a rule this device cannot read is skipped.
+    pub(crate) fn parse(rules: &w::WatchRules) -> Self {
+        Self(
+            rules
+                .rules
+                .iter()
+                .filter_map(|rule| {
+                    let args = serde_json::from_str(&rule.arguments_json).ok()?;
+                    Some((rule.id.clone(), Watch::parse(args).ok()??))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The first transition this window represents and every rule it fired.
+    fn fired(
+        &self,
+        previous: Option<&ene_platform_os::Window>,
+        window: &ene_platform_os::Window,
+    ) -> (Option<NotifyOn>, Vec<String>) {
+        let mut first = None;
+        let mut ids = Vec::new();
+        for (id, rule) in &self.0 {
+            if let Some(notify_on) = rule.fires(previous, window) {
+                first.get_or_insert(notify_on);
+                ids.push(id.clone());
+            }
+        }
+        (first, ids)
+    }
+}
+
+/// The rules the host registered; empty means nothing is watched.
+pub(crate) type WatchState = Arc<parking_lot::Mutex<Watches>>;
 
 /// Whether this desktop can provide the foreground window required by `eye.watch`.
 pub(crate) fn supported() -> bool {
@@ -192,17 +233,14 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    /// The generations that watch this device; empty while observation is off.
-    fn targets(&self, device: &str) -> Vec<u64> {
-        if self.stale() {
-            return Vec::new();
-        }
-        self.active
-            .borrow()
-            .iter()
-            .filter(|active| active.device_id == device)
-            .map(|active| active.generation)
-            .collect()
+    /// Whether a companion on this device watches it now.
+    fn watching(&self, device: &str) -> bool {
+        !self.stale()
+            && self
+                .active
+                .borrow()
+                .iter()
+                .any(|active| active.device_id == device)
     }
 
     /// Whether the desktop is showing this session rather than a lock surface.
@@ -227,16 +265,13 @@ impl Sources {
             || self.active.has_changed().unwrap_or(true)
     }
 
-    /// The transition this window represents, if the `eye.watch` rule fired.
+    /// The transition this window represents and the rules it fired.
     fn trigger(
         &self,
         previous: Option<&ene_platform_os::Window>,
         window: &ene_platform_os::Window,
-    ) -> Option<NotifyOn> {
-        self.watch
-            .lock()
-            .as_ref()
-            .and_then(|rule| rule.fires(previous, window))
+    ) -> (Option<NotifyOn>, Vec<String>) {
+        self.watch.lock().fired(previous, window)
     }
 }
 
@@ -313,16 +348,9 @@ impl Progress {
     }
 
     /// Tells the host once that the screen went dark, then starts over.
-    async fn darkened(
-        &mut self,
-        screen: &mut Screen,
-        sources: &Sources,
-        clients: &DeviceClient,
-        device: &str,
-        targets: &[u64],
-    ) {
+    fn darkened(&mut self, screen: &mut Screen, sources: &Sources, outbox: &Outbox) {
         if self.sample.is_some() {
-            report_observation(sources, clients, device, targets, ("", ""), None).await;
+            report_observation(sources, outbox, ("", ""), None, Vec::new());
         }
         self.forget();
         screen.forget();
@@ -343,7 +371,7 @@ enum Perception {
 
 /// Samples the foreground window and reports what it sees to the host.
 pub(super) async fn observe_enabled(
-    clients: DeviceClient,
+    outbox: Outbox,
     device: String,
     mut sources: Sources,
     stop: CancellationToken,
@@ -378,12 +406,12 @@ pub(super) async fn observe_enabled(
                 progress.forget();
             }
             report = sources.touches.recv() => {
-                if let Ok(touch) = report && !sources.stale() && sources.unlocked() {
-                    report_touch(&clients, &device, &sources, touch, &mut last_touch).await;
+                if let Ok(touch) = report {
+                    report_touch(&outbox, &device, &sources, touch, &mut last_touch);
                 }
             }
             _ = samples.tick() => {
-                if !sample_once(&clients, &device, &mut sources, &mut screen, &mut progress, &stop).await {
+                if !sample_once(&outbox, &device, &mut sources, &mut screen, &mut progress, &stop).await {
                     break;
                 }
             }
@@ -393,15 +421,14 @@ pub(super) async fn observe_enabled(
 
 /// Returns `false` if the session ended during the sample.
 async fn sample_once(
-    clients: &DeviceClient,
+    outbox: &Outbox,
     device: &str,
     sources: &mut Sources,
     screen: &mut Screen,
     progress: &mut Progress,
     stop: &CancellationToken,
 ) -> bool {
-    let targets = sources.targets(device);
-    if targets.is_empty() {
+    if !sources.watching(device) {
         return true;
     }
     // One screen read per round: the lock state, the window and the optional
@@ -411,9 +438,7 @@ async fn sample_once(
     let ene_platform_os::ObservedWindow::Window(window) = observation.window else {
         // A locked or unreadable desktop stops the periodic reports; the host
         // is told once that the screen went dark.
-        progress
-            .darkened(screen, sources, clients, device, &targets)
-            .await;
+        progress.darkened(screen, sources, outbox);
         return true;
     };
     let sample = Sample {
@@ -421,7 +446,7 @@ async fn sample_once(
         title: window.title.clone(),
         idle: observation.idle_seconds.map(|idle| idle >= IDLE_THRESHOLD),
     };
-    let trigger = sources.trigger(progress.window.as_ref(), &window);
+    let (trigger, fired) = sources.trigger(progress.window.as_ref(), &window);
     let periodic = progress
         .reported
         .is_none_or(|at| at.elapsed() >= SCREEN_SAMPLE);
@@ -446,15 +471,7 @@ async fn sample_once(
     } else {
         None
     };
-    report_observation(
-        sources,
-        clients,
-        device,
-        &targets,
-        (&text, &interpretation),
-        frame.as_ref(),
-    )
-    .await;
+    report_observation(sources, outbox, (&text, &interpretation), frame, fired);
     progress.sample = Some(sample);
     progress.window = Some(window);
     if periodic {
@@ -485,34 +502,33 @@ async fn perceive(sources: &mut Sources, stop: &CancellationToken, sample: &Samp
     }
 }
 
-async fn report_observation(
+/// Sends the host this device's one report, unless observation was turned
+/// off meanwhile.
+fn report_observation(
     sources: &Sources,
-    clients: &DeviceClient,
-    device: &str,
-    targets: &[u64],
+    outbox: &Outbox,
     (text, interpretation): (&str, &str),
-    frame: Option<&w::ScreenFrame>,
+    frame: Option<w::ScreenFrame>,
+    fired: Vec<String>,
 ) {
-    for &generation in targets {
-        if sources.stale() {
-            return;
-        }
-        let _stale = clients
-            .report_perception(w::Perception {
-                device_id: device.into(),
-                generation,
-                observation: text.into(),
-                interpretation: interpretation.into(),
-                frame: frame.cloned().into(),
-                ..Default::default()
-            })
-            .await;
+    if sources.stale() {
+        return;
     }
+    let report = w::Perception {
+        observation: text.into(),
+        interpretation: interpretation.into(),
+        frame: frame.into(),
+        fired,
+        ..Default::default()
+    };
+    let payload = w::device_message::Payload::Perception(Box::new(report));
+    let _closed = outbox.send(operations::message(payload));
 }
 
-/// Reports one avatar interaction the renderer saw, at most once per interval.
-async fn report_touch(
-    clients: &DeviceClient,
+/// Sends a click on a companion of this device, at most once per interval.
+/// A touch needs no eyes: it is the person reaching out, not the screen.
+fn report_touch(
+    outbox: &Outbox,
     device: &str,
     sources: &Sources,
     touch: crate::overlay::renderer::AvatarTouch,
@@ -522,39 +538,29 @@ async fn report_touch(
     let crate::overlay::renderer::Gesture::Click(region) = touch.gesture else {
         return;
     };
-    let generation = sources
+    let here = sources
         .active
         .borrow()
         .iter()
-        .find(|entry| entry.device_id == device && entry.companion_id == touch.character)
-        .map(|entry| entry.generation);
-    let Some(generation) = generation else {
-        return;
-    };
+        .any(|entry| entry.device_id == device && entry.companion_id == touch.character);
     let now = tokio::time::Instant::now();
     last.retain(|_, previous| now.duration_since(*previous) < TOUCH_INTERVAL);
-    if last.contains_key(&touch.character) {
+    if !here || last.contains_key(&touch.character) {
         return;
     }
-    let mut report = json!({"interaction":"click", "character":touch.character});
-    if let Some(region) = region {
-        use crate::overlay::core::avatar::TouchRegion;
-        report["target"] = match region {
-            TouchRegion::Head => "head",
-            TouchRegion::Body => "body",
-        }
-        .into();
-    }
-    last.insert(touch.character, now);
-    report_observation(
-        sources,
-        clients,
-        device,
-        &[generation],
-        (&report.to_string(), ""),
-        None,
-    )
-    .await;
+    use crate::overlay::core::avatar::TouchRegion;
+    let region = match region {
+        Some(TouchRegion::Head) => "head",
+        Some(TouchRegion::Body) => "body",
+        None => "",
+    };
+    last.insert(touch.character.clone(), now);
+    let payload = w::device_message::Payload::Touch(Box::new(w::Touch {
+        companion_id: touch.character,
+        region: region.into(),
+        ..Default::default()
+    }));
+    let _closed = outbox.send(operations::message(payload));
 }
 
 #[cfg(test)]
@@ -714,82 +720,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn touching_the_avatar_only_crosses_the_network_with_both_grants() -> Result<()> {
+    async fn a_touch_reaches_the_host_without_the_eyes() -> Result<()> {
         use crate::overlay::renderer::AvatarTouch;
-        use connectrpc::{Response, Router, Server, handler_fn};
 
-        let (received, mut reports) = mpsc::unbounded_channel();
-        let router = Router::new().route(
-            "ene.host.v2.ClientService",
-            "ReportPerception",
-            handler_fn(move |_, req: w::Perception| {
-                let received = received.clone();
-                async move {
-                    let _closed = received.send(req);
-                    Response::ok(w::Empty::default())
-                }
-            }),
-        );
-        let server = Server::bind("127.0.0.1:0")
-            .await
-            .map_err(anyhow::Error::from_boxed)?;
-        let uri = format!("http://{}", server.local_addr()?).parse()?;
-        let server = tokio::spawn(server.serve(router));
-        let client = DeviceClient::new(
-            HttpClient::plaintext_http2_only(),
-            ClientConfig::new(uri).with_default_timeout(Duration::from_secs(2)),
-        );
+        let (outbox, mut sent) = mpsc::unbounded_channel();
         let (_active, active) = watch::channel(vec![w::Activation {
             device_id: "local".into(),
             companion_id: "ene".into(),
-            generation: 3,
             ..Default::default()
         }]);
-        let (ui, access) = watch::channel(DeviceAccess::new(false, false));
-        let (host, enabled) = watch::channel(true);
+        let (_ui, access) = watch::channel(DeviceAccess::new(false, false));
+        let (_host, enabled) = watch::channel(false);
         let (_events, touches) = tokio::sync::broadcast::channel(1);
         let (_plugins, plugins) = watch::channel(Arc::from([]));
-        let mut sources = Sources {
+        let sources = Sources {
             active,
             access,
             enabled,
             touches,
             plugins,
-            watch: Default::default(),
+            watch: WatchState::default(),
             #[cfg(target_os = "linux")]
             screen_lock: watch::channel(None).1,
         };
-        let touch = AvatarTouch {
-            character: "ene".into(),
+        let touch = |character: &str| AvatarTouch {
+            character: character.into(),
             gesture: crate::overlay::renderer::Gesture::Click(Some(
                 crate::overlay::core::avatar::TouchRegion::Body,
             )),
         };
-        for (local, grant) in [(false, true), (true, false), (true, true)] {
-            ui.send_modify(|access| access.set(local, false));
-            host.send_replace(grant);
-            sources.access.borrow_and_update();
-            sources.enabled.borrow_and_update();
-            report_touch(
-                &client,
-                "local",
-                &sources,
-                touch.clone(),
-                &mut HashMap::new(),
-            )
-            .await;
-            if local && grant {
-                let request = reports.try_recv()?;
-                assert_eq!(request.generation, 3);
-                assert_eq!(
-                    serde_json::from_str::<Value>(&request.observation)?,
-                    json!({"character":"ene","interaction":"click","target":"body"})
-                );
-            } else {
-                assert!(reports.try_recv().is_err());
-            }
-        }
-        server.abort();
+        let mut last = HashMap::new();
+        report_touch(&outbox, "local", &sources, touch("ene"), &mut last);
+        let Some(w::device_message::Payload::Touch(sent_touch)) = sent.try_recv()?.payload else {
+            anyhow::bail!("the touch was not sent");
+        };
+        assert_eq!(
+            (sent_touch.companion_id.as_str(), sent_touch.region.as_str()),
+            ("ene", "body")
+        );
+        // A second click within the interval, or on a companion elsewhere, stays here.
+        report_touch(&outbox, "local", &sources, touch("ene"), &mut last);
+        report_touch(
+            &outbox,
+            "local",
+            &sources,
+            touch("other"),
+            &mut HashMap::new(),
+        );
+        assert!(sent.try_recv().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn every_rule_a_window_fires_is_reported() {
+        let rule = |id: &str, target: &str| w::WatchRule {
+            id: id.into(),
+            arguments_json: json!({
+                "target_pattern": target,
+                "match_kind": "title",
+                "notify_on": "focus",
+                "enabled": true,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let watches = Watches::parse(&w::WatchRules {
+            rules: vec![rule("a", "ene"), rule("b", "main"), rule("c", "other")],
+            ..Default::default()
+        });
+        let (first, fired) = watches.fired(None, &window("ene — main"));
+        assert_eq!(first, Some(NotifyOn::Focus));
+        assert_eq!(fired, ["a", "b"]);
     }
 }

@@ -37,37 +37,6 @@ async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn body_operation_stream(
-    actor: &mut Actor,
-) -> Result<tokio::sync::broadcast::Receiver<w::DeviceOperation>> {
-    let id = "desktop".to_owned();
-    actor.devices.insert(
-        ene_core::id::ClientId::try_from(id.clone())?,
-        w::Device {
-            id: id.clone(),
-            capabilities: vec![w::Capability {
-                name: "body.motion".into(),
-                schema_json: "{}".into(),
-                read_only: true,
-                dialogue: true,
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-    );
-    actor.activations.insert(
-        ene_core::id::CompanionId::try_from("ene".to_owned())?,
-        w::Activation {
-            companion_id: "ene".into(),
-            device_id: id.clone(),
-            generation: 1,
-            ..Default::default()
-        },
-    );
-    let (_, rx) = crate::device::subscribe_operations(actor, id, 1)?;
-    Ok(rx)
-}
-
 fn remember(text: &str, importance: u32) -> w::MemoryChange {
     w::MemoryChange {
         operation: w::memory_change::Operation::Remember.into(),
@@ -283,11 +252,17 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
         Box::pin(async move {
             if let Some(changed) = changed {
                 assert!(
-                    crate::device::dispatch(actor, &operation, &changed, &authorization).is_err()
+                    crate::device::dispatch(actor, &operation, &changed, &authorization)
+                        .await
+                        .is_err()
                 );
             }
             operation.cancel.cancel();
-            assert!(crate::device::dispatch(actor, &operation, &approved, &authorization).is_err());
+            assert!(
+                crate::device::dispatch(actor, &operation, &approved, &authorization)
+                    .await
+                    .is_err()
+            );
             assert!(actor.device_ops.is_empty());
             Ok(())
         })
@@ -404,37 +379,24 @@ async fn seed_streamed_dialogue(actor: &mut Actor, base: String) -> Result<()> {
 /// Registers the desktop fixture, activates the companion on it, and publishes the
 /// first perception. Returns the generation that perception carried.
 async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
-    crate::device::register_device(
+    crate::device::connect(
         actor,
-        w::Device {
-            id: "fixture-desktop".into(),
-            eyes_enabled: true,
-            capabilities: vec![
-                w::Capability {
-                    name: "eye.watch".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    read_only: true,
-                    ..Default::default()
-                },
-                w::Capability {
-                    name: "body.motion".into(),
-                    schema_json: r#"{"type":"object"}"#.into(),
-                    read_only: true,
-                    dialogue: true,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        },
-    )
-    .await?;
-    crate::device::grants::set(
-        actor,
-        w::DeviceCapabilityChange {
-            device_id: "fixture-desktop".into(),
-            names: vec!["eye.watch".into(), "body.motion".into()],
-            ..Default::default()
-        },
+        "fixture-desktop",
+        vec![
+            w::Capability {
+                name: "eye.watch".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                read_only: true,
+                ..Default::default()
+            },
+            w::Capability {
+                name: "body.motion".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                read_only: true,
+                dialogue: true,
+                ..Default::default()
+            },
+        ],
     )
     .await?;
     let active = crate::device::activate(
@@ -448,9 +410,8 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
     .await?;
     crate::device::perception::perception(
         actor,
+        "fixture-desktop",
         w::Perception {
-            device_id: active.device_id,
-            generation: active.generation,
             observation: "foreground fixture only".into(),
             interpretation: "fixture interpretation".into(),
             ..Default::default()
@@ -467,7 +428,7 @@ async fn wait_for_observation(host: &Host) -> Result<()> {
                 Box::pin(async {
                     Ok(actor
                         .observations
-                        .get("ene")
+                        .get("fixture-desktop")
                         .is_some_and(|current| current.value.is_some()))
                 })
             })
@@ -519,8 +480,7 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
             })
         })
         .await?;
-    let generation = host
-        .call(|actor| Box::pin(async move { seed_dialogue_activation(actor).await }))
+    host.call(|actor| Box::pin(async move { seed_dialogue_activation(actor).await }))
         .await?;
     wait_for_observation(&host).await?;
     host.call(|actor| {
@@ -559,17 +519,14 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
         Box::pin(async move {
             crate::device::perception::perception(
                 actor,
-                w::Perception {
-                    device_id: "fixture-desktop".into(),
-                    generation,
-                    ..Default::default()
-                },
+                "fixture-desktop",
+                w::Perception::default(),
             )
             .await?;
             assert!(
                 actor
                     .observations
-                    .get("ene")
+                    .get("fixture-desktop")
                     .is_none_or(|current| current.value.is_none())
             );
             Ok(())

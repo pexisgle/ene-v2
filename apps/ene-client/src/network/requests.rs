@@ -3,7 +3,7 @@
 //! Everything the connection loop must not wait on is handed to `forward`, which
 //! runs the round-trip in a worker task and reports the outcome as an update.
 
-use super::session::{activate, upsert_activation};
+use super::session::upsert_activation;
 use super::*;
 
 /// Applies one request from the desktop.
@@ -16,7 +16,12 @@ pub(super) async fn request(
         Action::AvatarScale(scale) => resize(scale, live).await,
         Action::ResetHistory => reset_history(network, live).await,
         Action::Activate(companion) => {
-            let entry = activate(&live.clients, &live.device, &companion, false).await?;
+            let request = w::ActivationRequest {
+                device_id: live.device.clone(),
+                companion_id: companion,
+                ..Default::default()
+            };
+            let entry = live.clients.device.activate(request).await?.into_owned();
             live.state
                 .activation
                 .send_if_modified(|active| upsert_activation(active, entry));
