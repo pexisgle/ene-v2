@@ -59,10 +59,12 @@ pub(crate) async fn run(
         connection: connection.clone(),
         receiver: format!("agent/{}", connection.id),
     };
-    let action = permission.action(
-        "harness.prompt",
-        serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
-    )?;
+    let action = permission
+        .action(
+            "harness.prompt",
+            serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
+        )?
+        .title("作業を依頼");
     let cwd = if connection.cwd.trim().is_empty() {
         let work = host
             .call(|actor| Box::pin(async { Ok(actor.state.join("work")) }))
@@ -154,13 +156,21 @@ struct HarnessPermission {
 
 impl HarnessPermission {
     fn action(&self, name: &str, arguments: Map<String, Value>) -> Result<PermissionIntent> {
-        PermissionIntent::new(self.receiver.clone(), name, arguments)
+        Ok(
+            PermissionIntent::new(self.receiver.clone(), name, arguments)?
+                // Presentation only: the connection as a person named it.
+                .receiver_label(self.connection.name.clone()),
+        )
     }
 
     /// The intent of one ACP tool call: an execute call is bound to the exact
-    /// command it runs, and a call that names locations is bound to them.
+    /// command it runs, and a call that names locations is bound to them. The
+    /// card shows the call's own title when the agent gave one.
     fn call_intent(&self, name: &str, call: &ToolCallUpdate) -> Result<PermissionIntent> {
         let mut intent = self.action(name, arguments_of(call))?;
+        if let Some(title) = &call.fields.title {
+            intent = intent.title(title.clone());
+        }
         for subject in subjects_of(call) {
             intent = intent.subject(subject);
         }

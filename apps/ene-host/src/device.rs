@@ -586,6 +586,10 @@ pub(crate) fn prepare_device(
     Ok(
         PermissionIntent::new(format!("device/{}", active.device_id), capability, args)?
             .risk(risk)
+            // Presentation only: the capability's own words, and the device
+            // as a person named it, never its identifier.
+            .title(declared.description.clone())
+            .receiver_label(device.label.clone())
             .on_device(active.device_id.clone(), active.generation),
     )
 }

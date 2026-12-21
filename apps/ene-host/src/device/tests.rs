@@ -746,3 +746,79 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
     assert!(!helpers::read_only(&plugin) && plugin.immediate);
     assert!(grants::dialogue_tool(&plugin).is_some());
 }
+
+/// A device call carries the capability's own words as its title and the
+/// device's name as its receiver label, never the device's identifier.
+#[tokio::test]
+async fn a_device_call_is_titled_and_labelled_as_a_person_knows_them() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let (sender, _inbox) = mpsc::unbounded_channel();
+            hello(
+                actor,
+                next_number(),
+                sender,
+                w::DeviceHello {
+                    id: "laptop".into(),
+                    label: "リビングの端末".into(),
+                    capabilities: vec![w::Capability {
+                        name: "body.motion".into(),
+                        schema_json: json!({"type": "object"}).to_string(),
+                        description: "からだを動かす".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            grant(actor, "body.motion").await?;
+            let action = prepare_device(actor, "ene", "body.motion", Map::new())?;
+            assert_eq!(action.title_text(), "からだを動かす");
+            assert_eq!(action.receiver_label_text(), "リビングの端末");
+            assert_eq!(action.receiver(), "device/laptop");
+            // A device that declared no description and no name leaves both
+            // empty rather than falling back to its identifier.
+            let (sender, _inbox) = mpsc::unbounded_channel();
+            hello(
+                actor,
+                next_number(),
+                sender,
+                w::DeviceHello {
+                    id: "phone".into(),
+                    capabilities: vec![capability("work.read")],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            grants::set(
+                actor,
+                w::CapabilityGrant {
+                    device_id: "phone".into(),
+                    name: "work.read".into(),
+                    granted: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            activate(
+                actor,
+                w::ActivationRequest {
+                    companion_id: "ene".into(),
+                    device_id: "phone".into(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let plain = prepare_device(actor, "ene", "work.read", Map::new())?;
+            assert_eq!(plain.title_text(), "");
+            assert_eq!(plain.receiver_label_text(), "");
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}

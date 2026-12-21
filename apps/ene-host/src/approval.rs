@@ -9,8 +9,9 @@ use crate::{
 };
 use anyhow::Result;
 use ene_core::policy::{
-    DialogueAnswer, Gate, Mode, PermissionIntent, Rule, RuleEffect, RunGrant, always_arguments,
-    assessment, dialogue_answer, offers_run_grant, receiver_covered, run_grant_covers,
+    DialogueAnswer, Gate, Mode, PermissionIntent, Rule, RuleEffect, RunGrant, Subject,
+    always_arguments, assessment, dialogue_answer, offers_run_grant, receiver_covered,
+    run_grant_covers,
 };
 use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
 use futures_util::future::BoxFuture;
@@ -290,6 +291,16 @@ pub(crate) async fn ask(
             .map_or_else(String::new, |(device, _)| device.clone()),
         always: (!asked).then(|| always_rule(&action)).transpose()?.into(),
         for_run: !asked && offers_run_grant(&action, &rules, &operation.run),
+        title: action.title_text().to_owned(),
+        subjects: action.subjects().iter().map(Subject::text).collect(),
+        receiver_label: action.receiver_label_text().to_owned(),
+        risk: card_risk(&action).into(),
+        grant_scope: if in_dialogue_turn(actor, &operation.companion, &operation.run, &action) {
+            w::GrantScope::Turn
+        } else {
+            w::GrantScope::Run
+        }
+        .into(),
         ..Default::default()
     };
     store::audit(
@@ -427,14 +438,29 @@ fn for_run(
     )
 }
 
-/// Whether the run (or the device activation) the call belongs to is still live.
-fn check_operation(
-    actor: &Actor,
-    companion: &str,
-    run: &str,
-    action: &PermissionIntent,
-) -> Result<()> {
-    let dialogue = action.device().is_some_and(|(device, _)| {
+/// The risk the card shows, from what the tool declared: a call that runs a
+/// command is a command whatever else it touches, then a read-only call, then
+/// any other change.
+fn card_risk(action: &PermissionIntent) -> w::ApprovalRisk {
+    if action
+        .subjects()
+        .iter()
+        .any(|subject| matches!(subject, Subject::Command(_)))
+    {
+        w::ApprovalRisk::Command
+    } else if action.is_read_only() {
+        w::ApprovalRisk::ReadOnly
+    } else {
+        w::ApprovalRisk::Change
+    }
+}
+
+/// Whether the call belongs to a dialogue turn rather than a work run: a
+/// dialogue capability of the call's device, made in the companion's live
+/// conversation turn. A turn's run grant lasts only for the turn, so the card
+/// says so.
+fn in_dialogue_turn(actor: &Actor, companion: &str, run: &str, action: &PermissionIntent) -> bool {
+    action.device().is_some_and(|(device, _)| {
         actor.devices.get(device.as_str()).is_some_and(|device| {
             device
                 .capabilities
@@ -445,7 +471,17 @@ fn check_operation(
         .conversations
         .turns
         .get(companion)
-        .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());
+        .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled())
+}
+
+/// Whether the run (or the device activation) the call belongs to is still live.
+fn check_operation(
+    actor: &Actor,
+    companion: &str,
+    run: &str,
+    action: &PermissionIntent,
+) -> Result<()> {
+    let dialogue = in_dialogue_turn(actor, companion, run, action);
     if !run.is_empty()
         && !dialogue
         && !actor.work.values().any(|work| {
@@ -1320,5 +1356,160 @@ mod tests {
         assert!(!String::new().failed());
         assert!(!true.failed(), "an allow settled the call");
         assert!(false.failed(), "a refusal did not");
+    }
+
+    /// The card shows what the tool declared: its title, the receiver as a
+    /// person knows it, one line per subject, and the risk of the call.
+    #[tokio::test]
+    async fn the_card_carries_what_the_tool_declared() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let mut events = events(&host).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let operation = Operation {
+                    companion: "ene".into(),
+                    run: String::new(),
+                    brief: String::new(),
+                    cancel: actor.host.shutdown.child_token(),
+                };
+                let command = PermissionIntent::new("workspace/local", "work.shell", Map::new())?
+                    .subject(Subject::Command(vec!["cargo".into(), "test".into()]))
+                    .title("コマンドを実行")
+                    .receiver_label("ホストの作業フォルダー");
+                ask(actor, &operation, command).await?;
+                let read = PermissionIntent::new("workspace/local", "work.read", Map::new())?
+                    .subject(Subject::Path("notes.md".into()))
+                    .risk(Risk::ReadOnly)
+                    .title("ファイルを読む")
+                    .receiver_label("ホストの作業フォルダー");
+                ask(actor, &operation, read).await?;
+                let write = PermissionIntent::new("workspace/local", "work.write", Map::new())?
+                    .subject(Subject::Path("notes.md".into()))
+                    .title("ファイルを書く")
+                    .receiver_label("ホストの作業フォルダー");
+                ask(actor, &operation, write).await?;
+                Ok(())
+            })
+        })
+        .await?;
+
+        let command = next_card(&mut events).await?;
+        assert_eq!(command.risk.as_known(), Some(w::ApprovalRisk::Command));
+        assert_eq!(command.subjects, ["cargo test"]);
+        assert_eq!(command.title, "コマンドを実行");
+        assert_eq!(command.receiver_label, "ホストの作業フォルダー");
+
+        let read = next_card(&mut events).await?;
+        assert_eq!(read.risk.as_known(), Some(w::ApprovalRisk::ReadOnly));
+        assert_eq!(read.subjects, ["notes.md"]);
+        assert_eq!(read.title, "ファイルを読む");
+
+        let write = next_card(&mut events).await?;
+        assert_eq!(write.risk.as_known(), Some(w::ApprovalRisk::Change));
+        assert_eq!(write.title, "ファイルを書く");
+        assert_eq!(
+            write.grant_scope.as_known(),
+            Some(w::GrantScope::Run),
+            "no dialogue turn is under way"
+        );
+        stop(&host, running).await
+    }
+
+    /// A card raised in a dialogue turn scopes its run grant to the turn; the
+    /// device's own words title the call.
+    #[tokio::test]
+    async fn a_dialogue_turn_card_scopes_its_grant_to_the_turn() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let mut events = events(&host).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                crate::device::connect(
+                    actor,
+                    "laptop",
+                    vec![w::Capability {
+                        name: "body.motion".into(),
+                        schema_json: r#"{"type":"object"}"#.into(),
+                        description: "からだを動かす".into(),
+                        dialogue: true,
+                        ..Default::default()
+                    }],
+                )
+                .await?;
+                crate::device::activate(
+                    actor,
+                    w::ActivationRequest {
+                        companion_id: "ene".into(),
+                        device_id: "laptop".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let cancel = actor.host.shutdown.child_token();
+                actor.conversations.turns.insert(
+                    "ene".into(),
+                    crate::actor::Turn {
+                        id: "turn-1".into(),
+                        cancel: cancel.clone(),
+                        partial_text: String::new(),
+                    },
+                );
+                let action =
+                    crate::device::prepare_device(actor, "ene", "body.motion", Map::new())?;
+                let operation = Operation {
+                    companion: "ene".into(),
+                    run: "turn-1".into(),
+                    brief: String::new(),
+                    cancel,
+                };
+                ask(actor, &operation, action).await?;
+                Ok(())
+            })
+        })
+        .await?;
+        let card = next_card(&mut events).await?;
+        assert_eq!(card.grant_scope.as_known(), Some(w::GrantScope::Turn));
+        assert_eq!(card.title, "からだを動かす");
+        assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Change));
+        stop(&host, running).await
+    }
+
+    /// A card raised in a work run scopes its run grant to the run.
+    #[tokio::test]
+    async fn a_work_run_card_scopes_its_grant_to_the_run() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let mut events = events(&host).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                // One active work run, started in this same turn so nothing
+                // can end it before the card is raised.
+                let receipt = actor
+                    .submit_work(
+                        w::WorkInput {
+                            companion_id: "ene".into(),
+                            instruction: "write a note".into(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await?;
+                let operation = Operation {
+                    companion: "ene".into(),
+                    run: receipt.id,
+                    brief: "write a note".into(),
+                    cancel: actor.host.shutdown.child_token(),
+                };
+                let action = PermissionIntent::new("workspace/local", "work.write", Map::new())?;
+                ask(actor, &operation, action).await?;
+                Ok(())
+            })
+        })
+        .await?;
+        let card = next_card(&mut events).await?;
+        assert_eq!(
+            card.grant_scope.as_known(),
+            Some(w::GrantScope::Run),
+            "a work run is not a dialogue turn"
+        );
+        stop(&host, running).await
     }
 }
