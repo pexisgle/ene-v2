@@ -39,6 +39,29 @@ pub use roles::ModelKind;
 mod params;
 pub use params::ModelParams;
 
+/// The type name a refused call's `ErrorDetail` carries.
+pub const ERROR_DETAIL: &str = "ene.host.v2.ErrorDetail";
+
+/// The reason the host attached to a refused call, or `Unspecified` when it
+/// attached none this build knows.
+#[must_use]
+pub fn error_reason(error: &connectrpc::ConnectError) -> ErrorReason {
+    use base64::Engine as _;
+    let base64 = base64::engine::general_purpose::STANDARD_NO_PAD;
+    error
+        .details
+        .iter()
+        .filter(|detail| detail.type_url.ends_with(ERROR_DETAIL))
+        .filter_map(|detail| {
+            base64
+                .decode(detail.value.as_deref()?.trim_end_matches('='))
+                .ok()
+        })
+        .filter_map(|bytes| <ErrorDetail as buffa::Message>::decode_from_slice(&bytes).ok())
+        .find_map(|detail| detail.reason.as_known())
+        .unwrap_or(ErrorReason::Unspecified)
+}
+
 /// The JSON record for protected host discovery and remote settings.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct HostTarget {

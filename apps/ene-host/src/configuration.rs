@@ -1,6 +1,6 @@
 use crate::{
     actor::{Actor, id},
-    error::{conflict, invalid, missing},
+    error::invalid,
     model::check_endpoint,
     store,
 };
@@ -65,12 +65,12 @@ impl Actor {
                     .as_known()
                     .is_none_or(|role| role == w::model_selection::Role::Unspecified)
             {
-                return Err(invalid("model role must be assigned once"));
+                return Err(crate::error::reject(ene_rpc::ErrorReason::ModelRequired));
             }
             let connection =
                 store::get::<w::Connection>(&mut db, "connection", &model.connection_id)
                     .await?
-                    .ok_or_else(|| missing("provider not found"))?;
+                    .ok_or_else(|| crate::error::reject(ene_rpc::ErrorReason::ProviderNotFound))?;
             validate_params(&self.models.catalog, &connection, model)?;
         }
         drop(db);
@@ -86,7 +86,7 @@ impl Actor {
         }
         identifier(&value.id)?;
         if value.name.trim().is_empty() {
-            return Err(invalid("provider name required"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::NameRequired));
         }
         check_kind(&value)?;
         let mut db = self.db.acquire().await?;
@@ -97,7 +97,7 @@ impl Actor {
             && !serde_json::from_str::<serde_json::Value>(&value.options_json)
                 .is_ok_and(|options| options.is_object())
         {
-            return Err(invalid("provider options must be a JSON object"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject));
         }
         crate::model::CompatibleApi::of(&value)?;
         let stored = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
@@ -141,7 +141,7 @@ impl Actor {
         let mut db = self.db.acquire().await?;
         let previous: Option<w::Policy> = store::get(&mut db, "policy", "owner").await?;
         if previous.map_or(0, |policy| policy.revision) != value.revision {
-            return Err(conflict("the policy changed since it was read"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::ChangedElsewhere));
         }
         value.revision += 1;
         drop(db);
@@ -163,7 +163,7 @@ impl Actor {
                 || serde_json::from_str::<serde_json::Value>(&value.arguments_json)
                     .is_ok_and(|arguments| arguments.is_object()))
         {
-            return Err(invalid("valid rule operation and pattern required"));
+            return Err(crate::error::reject(ene_rpc::ErrorReason::InvalidRule));
         }
         if value
             .effect
@@ -189,14 +189,7 @@ impl Actor {
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;
         store::delete(&mut tx, kind, &request.id).await?;
         if kind == "companion" {
-            sqlx::query("DELETE FROM schedules WHERE companion_id=?")
-                .bind(&request.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM records WHERE kind='activation' AND id=?")
-                .bind(&request.id)
-                .execute(&mut *tx)
-                .await?;
+            storage::forget_companion(&mut tx, &request.id).await?;
         }
         let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
         let response = w::Empty::default();
@@ -212,8 +205,12 @@ impl Actor {
                 crate::voice::stop_speech(self, &request.id);
                 crate::character::reactions::cancel_character_event(self, &request.id);
                 self.activations.remove(request.id.as_str());
-                let mut db = self.db.acquire().await?;
-                store::delete(&mut db, "watch", &request.id).await?;
+                // A reflection still on its way finds its companion gone.
+                self.conversations.reflecting.remove(&request.id);
+                self.conversations.unanswered.remove(&request.id);
+                self.talked.remove(&request.id);
+                self.work
+                    .retain(|_, work| work.session.companion_id != request.id);
                 self.announce_snapshot().await?;
             }
             _ => {}
@@ -274,7 +271,7 @@ fn validate_params(
 
 pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
     if serde_json::to_vec(profile)?.len() > 16_000 {
-        return Err(invalid("profile must fit within 16 KiB"));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::ProfileTooLarge));
     }
     Ok(())
 }
@@ -291,8 +288,8 @@ fn check_kind(value: &w::Connection) -> Result<()> {
         }
         Some(w::ProviderKind::Model) if value.adapter == "plugin" => {
             if value.plugin_id.is_empty() || value.provider.is_empty() {
-                return Err(invalid(
-                    "a plugin provider needs its plugin and provider id",
+                return Err(crate::error::reject(
+                    ene_rpc::ErrorReason::IncompleteConnection,
                 ));
             }
             if value.endpoint.is_empty() {
@@ -315,6 +312,8 @@ fn check_kind(value: &w::Connection) -> Result<()> {
         {
             Ok(())
         }
-        _ => Err(invalid("unsupported provider configuration")),
+        _ => Err(crate::error::reject(
+            ene_rpc::ErrorReason::IncompleteConnection,
+        )),
     }
 }

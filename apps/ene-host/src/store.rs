@@ -146,9 +146,7 @@ pub(crate) async fn put_setting<T: Setting>(
             .fetch_optional(&mut **tx)
             .await?;
     if stored.unwrap_or(0) != value.revision() {
-        return Err(crate::error::conflict(
-            "the setting changed since it was read",
-        ));
+        return Err(crate::error::reject(ene_rpc::ErrorReason::ChangedElsewhere));
     }
     let revision = sqlx::query_scalar(
         "UPDATE settings_revision SET revision=revision+1 WHERE id=1 RETURNING revision",

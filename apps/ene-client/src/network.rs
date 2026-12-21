@@ -110,7 +110,7 @@ pub(crate) struct Network {
     pub plugin_catalog: crate::plugins::Catalog,
     pub stop: CancellationToken,
     pub speaker: bool,
-    pub avatar_scale: f32,
+    pub avatar_sizes: AvatarSizes,
     /// Renders this VRM for every companion instead of the character's avatar.
     pub avatar_model: Option<PathBuf>,
     pub workspace: Option<std::sync::Arc<crate::workspace::Workspace>>,
@@ -159,7 +159,8 @@ pub(crate) enum Action {
     PutCompanion(w::Companion),
     DeleteCompanion(w::Id),
     EraseHistory,
-    AvatarScale(f32),
+    /// Sets one companion's size on this device, or with no companion the default.
+    AvatarScale(Option<String>, f32),
     Speak(String, String),
     Import(PathBuf),
     Export(w::ExportRequest, PathBuf),
@@ -178,6 +179,44 @@ pub(crate) enum Action {
     ResourceLevel(String),
 }
 
+/// How large each companion is drawn on this device. The size belongs to the
+/// screen, not to the companion, so it never reaches the host.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AvatarSizes {
+    #[serde(rename = "avatar_scale")]
+    pub(crate) default: f32,
+    #[serde(rename = "avatar_sizes")]
+    pub(crate) companions: std::collections::BTreeMap<String, f32>,
+}
+
+impl Default for AvatarSizes {
+    fn default() -> Self {
+        Self {
+            default: 100.0,
+            companions: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl AvatarSizes {
+    pub(crate) fn of(&self, companion: &str) -> f32 {
+        self.companions
+            .get(companion)
+            .copied()
+            .unwrap_or(self.default)
+    }
+
+    pub(crate) fn set(&mut self, companion: Option<String>, percent: f32) {
+        match companion {
+            Some(id) => {
+                self.companions.insert(id, percent);
+            }
+            None => self.default = percent,
+        }
+    }
+}
+
 pub(crate) enum Update {
     WatchAvailable(bool),
     Connection(bool),
@@ -187,7 +226,7 @@ pub(crate) enum Update {
     Providers(w::ProviderList),
     ClientPlugins(crate::plugins::Preferences, Vec<crate::plugins::Row>),
     Workspace(PathBuf),
-    AvatarScale(f32),
+    AvatarScale(Option<String>, f32),
     Voice(crate::sound::VoiceDiagnostics),
     Transcription {
         text: String,
@@ -278,7 +317,7 @@ impl Network {
                 renderer,
                 self.assets.clone(),
                 self.avatar_model.clone(),
-                self.avatar_scale,
+                self.avatar_sizes.clone(),
             )
         });
         let mut state = ConnectionState {
@@ -314,7 +353,7 @@ impl Network {
         connection: &watch::Sender<Option<Clients>>,
         state: &mut ConnectionState,
     ) -> Option<bool> {
-        let (clients, local) = match Clients::connect(
+        let (clients, _) = match Clients::connect(
             &self.discovery,
             &self.remote_config,
             self.connection_override,
@@ -328,7 +367,7 @@ impl Network {
             }
         };
         connection.send_replace(Some(clients.clone()));
-        let result = Box::pin(self.connected(clients, local, state)).await;
+        let result = Box::pin(self.connected(clients, state)).await;
         connection.send_replace(None);
         state.activation.send_replace(Vec::new());
         state.avatars.iter().for_each(AvatarModels::disconnect);

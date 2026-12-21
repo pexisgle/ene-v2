@@ -13,7 +13,7 @@ pub(super) async fn request(
     live: &mut Session<'_>,
 ) -> Result<()> {
     match action {
-        Action::AvatarScale(scale) => resize(scale, live).await,
+        Action::AvatarScale(companion, percent) => resize(companion, percent, live).await,
         Action::EraseHistory => {
             live.clients
                 .settings
@@ -55,18 +55,16 @@ pub(super) async fn request(
 /// Runs one host round-trip off the connection loop and reports the outcome.
 async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action, config: &Path) {
     let setup = matches!(action, Action::SetupModel(..));
-    let saving = Saving::of(&action);
     let Err(error) = Box::pin(call(&clients, &updates, action, config)).await else {
         if setup {
             let _closed = updates.send(Update::SetupFinished).await;
         }
         return;
     };
-    let message = error
+    let reason = error
         .downcast_ref::<connectrpc::ConnectError>()
-        .and_then(|error| error.message.as_deref())
-        .unwrap_or("操作に失敗しました。");
-    let message = explain(saving, message).to_owned();
+        .map_or(w::ErrorReason::Unspecified, w::error_reason);
+    let message = explain(reason).to_owned();
     let update = if setup {
         Update::SetupFailed(message)
     } else {
@@ -75,84 +73,54 @@ async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action
     let _closed = updates.send(update).await;
 }
 
-/// The settings save a host rejection answers, so its message is explained
-/// only where it means that form's missing or invalid input.
-#[derive(Clone, Copy)]
-enum Saving {
-    Connection,
-    Companion,
-    Rule,
-    Other,
-}
-
-impl Saving {
-    fn of(action: &Action) -> Self {
-        match action {
-            Action::PutConnection(..) | Action::SetupSearch { .. } => Self::Connection,
-            Action::PutCompanion(_) => Self::Companion,
-            Action::PutRule(_) => Self::Rule,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// Explains a host rejection in Japanese, leaving unknown messages as sent.
-fn explain(saving: Saving, message: &str) -> &str {
-    match (saving, message) {
-        (Saving::Connection, "provider name required") => "接続先の名前を入力してください。",
-        (
-            Saving::Connection,
-            "invalid provider endpoint" | "provider endpoint requires HTTPS or local HTTP",
-        ) => {
-            "URL を確認してください。HTTPS またはローカルの HTTP を指定し、クエリや # 以降は除いてください。"
-        }
-        (Saving::Connection, "a plugin provider needs its plugin and provider id") => {
-            "プラグインのプロバイダーには、プラグイン ID とプロバイダー ID が必要です。"
-        }
-        (Saving::Connection, "unsupported provider configuration") => {
-            "接続方式に必要な項目を入力してください。"
-        }
-        (Saving::Connection, "provider options must be a JSON object") => {
-            "詳細設定には JSON オブジェクトを入力してください。"
-        }
-        (Saving::Companion, "companion name required") => "名前を入力してください。",
-        (Saving::Companion, "profile must fit within 16 KiB") => {
-            "性格の設定は 16 KiB 以内に収めてください。"
-        }
-        (Saving::Companion, "invalid companion settings") => {
-            "アバターと声の値を確認してください。表示サイズは 50〜200 で指定します。"
-        }
-        (Saving::Companion, "model role must be assigned once") => "モデル ID を指定してください。",
-        (Saving::Companion, "provider not found") => "接続先を選んでください。",
-        (Saving::Rule, "valid rule operation and pattern required") => {
-            "ルールを適用する操作を、空白を含めずに入力してください。"
-        }
-        (_, "companion has an active turn") => {
-            "会話中のため削除できません。返事が終わってから削除してください。"
-        }
-        (_, "companion has running work") => {
+/// Explains a refused call in Japanese. The host's own English never reaches
+/// the screen, so a reason this build does not know reads as a plain failure.
+fn explain(reason: w::ErrorReason) -> &'static str {
+    use w::ErrorReason as R;
+    match reason {
+        R::ChangedElsewhere => "ほかの端末で変更されました。開き直してから保存してください。",
+        R::CompanionTalking => "会話中のため削除できません。返事が終わってから削除してください。",
+        R::CompanionWorking => {
             "作業中のため削除できません。作業が終わるのを待つか、チャットで作業を止めるよう伝えてから削除してください。"
         }
-        (_, "system keychain unavailable") => {
+        R::NameRequired => "名前を入力してください。",
+        R::InvalidEndpoint => {
+            "URL を確認してください。HTTPS またはローカルの HTTP を指定し、クエリや # 以降は除いてください。"
+        }
+        R::IncompleteConnection => "接続方式に必要な項目を入力してください。",
+        R::OptionsNotObject => "詳細設定には JSON オブジェクトを入力してください。",
+        R::ProfileTooLarge => "性格の設定は 16 KiB 以内に収めてください。",
+        R::InvalidCompanion => "姿と声の値を確認してください。",
+        R::ModelRequired => "モデルを選んでください。",
+        R::ProviderNotFound => "接続先が見つかりません。選び直してください。",
+        R::InvalidRule => "ルールを適用する操作を、空白を含めずに入力してください。",
+        R::KeychainUnavailable => {
             "OS のキーチェーンを使えないため API キーを保存できません。キーチェーンを有効にするか、環境変数で指定してください。"
         }
-        (_, "the setting changed since it was read") => {
-            "ほかの端末で変更されました。開き直してから保存してください。"
-        }
-        (_, "the archive holds no valid plugin") => {
+        R::InvalidPlugin => {
             "フォルダーに正しい plugin.json がないか、展開できないファイルが含まれています。"
         }
-        (_, "the plugin archive is too large") => "プラグインが大きすぎます（32 MiB まで）。",
-        (_, "host operation failed") => "操作に失敗しました。",
-        _ => message,
+        R::PluginTooLarge => "プラグインが大きすぎます（32 MiB まで）。",
+        R::ProviderRejectedCredentials => {
+            "接続先に API キーを断られました。キーを確認してください。"
+        }
+        R::ProviderDenied => "接続先で使う権限がありません。",
+        R::ProviderRateLimited => "接続先の利用上限に達しました。しばらくしてから試してください。",
+        R::ProviderRejectedRequest => "接続先に断られました。モデルと詳細設定を確認してください。",
+        R::ProviderHasNoModel => "接続先にそのモデルがありません。",
+        R::ProviderUnavailable => "接続先につながりません。",
+        R::Unspecified => "操作に失敗しました。",
     }
 }
 
-async fn resize(scale: f32, live: &Session<'_>) -> Result<()> {
+async fn resize(companion: Option<String>, percent: f32, live: &Session<'_>) -> Result<()> {
     if let Some(avatars) = &live.state.avatars {
-        avatars.resize(scale);
-        live.state.updates.send(Update::AvatarScale(scale)).await?;
+        avatars.resize(companion.clone(), percent);
     }
+    live.state
+        .updates
+        .send(Update::AvatarScale(companion, percent))
+        .await?;
     Ok(())
 }
 
@@ -211,24 +179,26 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Session<'_>
 
 #[cfg(test)]
 mod tests {
-    use super::{Saving, explain};
+    use super::{explain, w};
 
     #[test]
-    fn host_rejections_are_explained_only_for_the_form_they_answer() {
+    fn a_refusal_is_explained_by_its_reason_and_never_in_the_hosts_words() {
+        let refused = |reason: w::ErrorReason| {
+            let detail = w::ErrorDetail {
+                reason: reason.into(),
+                ..Default::default()
+            };
+            connectrpc::ConnectError::invalid_argument("name required").with_detail(
+                connectrpc::ErrorDetail::from_message(w::ERROR_DETAIL, &detail),
+            )
+        };
+        let shown = |error: &connectrpc::ConnectError| explain(w::error_reason(error));
         assert_eq!(
-            explain(Saving::Companion, "provider not found"),
-            "接続先を選んでください。"
+            shown(&refused(w::ErrorReason::NameRequired)),
+            "名前を入力してください。"
         );
         assert_eq!(
-            explain(Saving::Other, "provider not found"),
-            "provider not found"
-        );
-        assert_eq!(
-            explain(Saving::Connection, "provider name required"),
-            "接続先の名前を入力してください。"
-        );
-        assert_eq!(
-            explain(Saving::Rule, "host operation failed"),
+            shown(&connectrpc::ConnectError::invalid_argument("name required")),
             "操作に失敗しました。"
         );
     }

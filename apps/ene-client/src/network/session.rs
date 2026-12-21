@@ -14,7 +14,6 @@ const SILENCE: Duration = Duration::from_secs(25);
 pub(super) struct Session<'a> {
     pub(super) clients: Clients,
     pub(super) state: &'a mut ConnectionState,
-    pub(super) local: bool,
     pub(super) device: String,
     pub(super) speaking: watch::Sender<bool>,
     pub(super) eye_enabled: watch::Sender<bool>,
@@ -33,7 +32,6 @@ impl Network {
     pub(super) async fn connected(
         &mut self,
         clients: Clients,
-        local: bool,
         state: &mut ConnectionState,
     ) -> Result<()> {
         let mut avatar_status = self.renderer.as_ref().map(Renderer::status);
@@ -54,7 +52,7 @@ impl Network {
         let Some(Payload::Snapshot(snapshot)) = first.payload.as_ref() else {
             anyhow::bail!("host did not send an initial snapshot");
         };
-        let mut live = self.attach(clients, local, state, outbox, snapshot);
+        let mut live = self.attach(clients, state, outbox, snapshot);
         let _close = live.scope.clone().drop_guard();
         live.sync_avatar(snapshot);
         live.state.updates.send(Update::Connection(true)).await?;
@@ -154,7 +152,6 @@ impl Network {
     fn attach<'s>(
         &self,
         clients: Clients,
-        local: bool,
         state: &'s mut ConnectionState,
         outbox: mpsc::UnboundedSender<w::DeviceMessage>,
         snapshot: &w::Snapshot,
@@ -191,7 +188,6 @@ impl Network {
         Session {
             clients,
             state,
-            local,
             device,
             speaking,
             eye_enabled,
@@ -351,7 +347,7 @@ impl Session<'_> {
 
     fn sync_avatar(&self, snapshot: &w::Snapshot) {
         if let Some(avatars) = &self.state.avatars {
-            avatars.snapshot(snapshot, (!self.local).then_some(&self.clients.state));
+            avatars.snapshot(snapshot, Some(&self.clients.state));
         }
     }
 
