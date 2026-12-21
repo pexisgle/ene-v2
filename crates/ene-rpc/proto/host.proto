@@ -530,6 +530,36 @@ message Approval {
   // Whether the card offers "allow for this run": a run's call that no ask
   // rule matched and that is not a command.
   bool for_run = 9;
+  // What the call does, in the words of the tool that offers it, for a person
+  // to read first (for example "ファイルを変更").
+  string title = 10;
+  // What the call acts on, as the tool declares it: paths, commands and URLs,
+  // one per entry.
+  repeated string subjects = 11;
+  // The receiver as a person knows it: a device's, a plugin's or a
+  // connection's name. `receiver` stays the machine identity.
+  string receiver_label = 12;
+  ApprovalRisk risk = 13;
+  // How long "allow for this run" lasts when the card offers it.
+  GrantScope grant_scope = 14;
+}
+// What an approved call may do, from what its tool declares.
+enum ApprovalRisk {
+  APPROVAL_RISK_UNSPECIFIED = 0;
+  // Changes nothing.
+  APPROVAL_RISK_READ_ONLY = 1;
+  // Changes or sends something.
+  APPROVAL_RISK_CHANGE = 2;
+  // Runs a command.
+  APPROVAL_RISK_COMMAND = 3;
+}
+// The span "allow for this run" covers.
+enum GrantScope {
+  GRANT_SCOPE_UNSPECIFIED = 0;
+  // The work run the call belongs to.
+  GRANT_SCOPE_RUN = 1;
+  // The conversation turn the call belongs to.
+  GRANT_SCOPE_TURN = 2;
 }
 message ApprovalAnswer {
   string id = 1;
@@ -554,6 +584,31 @@ message Plugin {
   repeated string capabilities = 6;
   string version = 7;
   string description = 8;
+  // What the plugin asks the person to fill in, as its plugin.json declares
+  // it under `user_config`.
+  repeated PluginSetting settings = 9;
+  // Shipped with the host: it can be switched and configured, never replaced
+  // or deleted.
+  bool bundled = 10;
+  // Why the plugin's servers do not start, such as a required setting that is
+  // empty; empty when nothing stops them.
+  string problem = 11;
+}
+// One setting a plugin declares.
+message PluginSetting {
+  string key = 1;
+  string title = 2;
+  string description = 3;
+  // Kept in the host's credential store and never sent back.
+  bool sensitive = 4;
+  bool required = 5;
+  // The values to pick from; free text when empty.
+  repeated string choices = 6;
+  // The saved value, or the default when none is saved. Always empty for a
+  // sensitive setting.
+  string value = 7;
+  // Whether a value is saved, which is all a sensitive setting tells.
+  bool configured = 8;
 }
 
 // Switches a plugin, or installs one from the zip of its folder; the id comes
@@ -562,6 +617,8 @@ message PluginChange {
   string id = 1;
   optional bool enabled = 2;
   optional bytes archive = 3;
+  // Setting values to save, by key; an empty value removes the saved one.
+  map<string, string> settings = 4;
 }
 
 message WorkSession {
