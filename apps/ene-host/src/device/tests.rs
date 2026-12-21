@@ -227,10 +227,15 @@ impl Fixture {
                 })
             })
             .await?;
-        let authorization = self.host.authorize(&operation, approved).await?;
+        let approved = self.host.authorize(&operation, approved).await?;
+        // What `guarded` does for a real call: verify the approval and offer
+        // the call in one turn, so nothing can change in between.
         self.host
             .call(move |actor| {
-                Box::pin(async move { dispatch(actor, &operation, &action, &authorization).await })
+                Box::pin(async move {
+                    approved.verify(actor, &operation, &action)?;
+                    dispatch(actor, &operation, &action).await
+                })
             })
             .await
     }
