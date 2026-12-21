@@ -337,9 +337,12 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
     actor.announce_snapshot().await
 }
 
-/// Whether "allow for this run" covers `action`. An ask rule still asks.
+/// Whether "allow for this run" covers `action`. An ask rule still asks, and a
+/// call whose whole allowance is its own arguments, as a command or a script
+/// is, is never covered: the run's grant repeats one call, not the run.
 fn for_run(actor: &Actor, rules: &[w::Rule], operation: &Operation, action: &Action) -> bool {
-    with_rules(rules, |rules| ruled(action, rules)) != Some(RuleEffect::Ask)
+    always_arguments(action).is_none()
+        && with_rules(rules, |rules| ruled(action, rules)) != Some(RuleEffect::Ask)
         && actor
             .approvals
             .for_run
@@ -435,7 +438,7 @@ fn with_rules<T>(rules: &[w::Rule], read: impl FnOnce(&[Rule<'_>]) -> T) -> T {
 
 /// The rule "always allow" saves for `action`: the same receiver and
 /// operation, and for a command the same arguments too.
-fn always_rule(action: &Action) -> Result<w::Rule> {
+pub(crate) fn always_rule(action: &Action) -> Result<w::Rule> {
     let mut rule = w::Rule {
         receiver: action.receiver().to_owned(),
         operation: action.operation().to_owned(),
@@ -484,6 +487,44 @@ pub(crate) async fn revoke(actor: &mut Actor, prefixes: &[String], all: bool) ->
     }
     tx.commit().await?;
     actor.announce_snapshot().await
+}
+
+/// Withdraws what was allowed on `device` for the capabilities it no longer
+/// declares as it did: the calls they name are a different receiver now, so
+/// their cards are refused, their standing allows go, and an approval given
+/// before this fails its last check.
+pub(crate) async fn revoke_capabilities(
+    actor: &mut Actor,
+    device: &str,
+    operations: &[String],
+) -> Result<()> {
+    let receiver = format!("device/{device}");
+    let named = |operation: &str| operations.iter().any(|name| name == operation);
+    actor.approvals.revision += 1;
+    let refused: Vec<String> = actor
+        .approvals
+        .pending
+        .values()
+        .filter(|pending| pending.card.device_id == device && named(&pending.card.operation))
+        .map(|pending| pending.card.id.clone())
+        .collect();
+    for id in refused {
+        if let Some(pending) = actor.approvals.pending.remove(&id) {
+            let _closed = pending.response.send(false);
+        }
+    }
+    let mut tx = actor.db.begin().await?;
+    for rule in store::list::<w::Rule>(&mut tx, "rule").await? {
+        // Only an allow goes: an ask or a deny still holds the new receiver.
+        if rule.receiver == receiver
+            && named(&rule.operation)
+            && rule.effect == w::RuleEffect::Allow
+        {
+            store::delete(&mut tx, "rule", &rule.id).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -637,6 +678,56 @@ mod tests {
                 assert!(
                     actor.approvals.for_run.is_empty(),
                     "the run's end clears it"
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_grant_never_covers_a_call_that_carries_a_command() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let operation = || Operation {
+                    companion: "ene".into(),
+                    run: "run".into(),
+                    brief: String::new(),
+                    cancel: CancellationToken::new(),
+                };
+                let script = |script: &str| {
+                    let Some(arguments) = json!({"script": script}).as_object().cloned() else {
+                        anyhow::bail!("object");
+                    };
+                    Action::new("mcp/server-a", "shell.run", arguments)
+                };
+                // The card for a call with no command offers "allow for this run".
+                let (mut pending, answered) = card("card", "mcp/server-a", None);
+                pending.card.operation = "shell.run".into();
+                pending.card.run_id = "run".into();
+                pending.card.arguments_json = "{}".into();
+                actor.approvals.pending.insert("card".into(), pending);
+                actor
+                    .approvals
+                    .pending
+                    .get_mut("card")
+                    .ok_or_else(|| anyhow::anyhow!("still pending"))?
+                    .card
+                    .for_run = true;
+                resolve(actor, "card", Choice::AllowForRun, "card").await?;
+                assert!(answered.await?);
+                // The same operation with an empty call stays allowed…
+                let empty = Action::new("mcp/server-a", "shell.run", Map::new())?;
+                assert!(for_run(actor, &[], &operation(), &empty));
+                // …but a call whose whole meaning is its own script does not.
+                assert!(
+                    !for_run(actor, &[], &operation(), &script("rm -rf /")?),
+                    "a run's grant repeats one call, not the run"
                 );
                 Ok(())
             })

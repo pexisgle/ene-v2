@@ -1,8 +1,96 @@
 use super::*;
 use crate::actor::Actor;
+use ene_core::policy::Gate;
 
 type Inbox = mpsc::UnboundedReceiver<w::HostMessage>;
 type Answer = oneshot::Receiver<w::OperationResult>;
+
+/// A declaration from `laptop`.
+fn greet(capabilities: Vec<w::Capability>) -> w::DeviceHello {
+    w::DeviceHello {
+        id: "laptop".into(),
+        capabilities,
+        ..Default::default()
+    }
+}
+
+/// `laptop` says hello again with `capabilities`.
+async fn join(actor: &mut Actor, capabilities: Vec<w::Capability>) -> Result<()> {
+    let (sender, _inbox) = mpsc::unbounded_channel();
+    hello(actor, next_number(), sender, greet(capabilities)).await?;
+    Ok(())
+}
+
+/// A plugin tool as the client declares it: the plugin's revision rides in the
+/// schema, so a rewritten plugin declares a different one.
+fn click(revision: &str) -> w::Capability {
+    w::Capability {
+        group: "plugin.foo".into(),
+        schema_json: json!({
+            "type": "object",
+            "$comment": revision,
+            "properties": {"target": {"type": "string"}},
+        })
+        .to_string(),
+        ..capability("plugin.foo.click")
+    }
+}
+
+/// The standing allow a person's "always allow" gives a device call, through
+/// the card and the answer they would use.
+async fn allow(actor: &mut Actor, capability: &str) -> Result<()> {
+    let action = Action::new("device/laptop", capability, Map::new())?;
+    let shown = crate::approval::always_rule(&action)?;
+    let (response, _answered) = oneshot::channel();
+    actor.approvals.pending.insert(
+        "card".into(),
+        crate::approval::Pending {
+            card: w::Approval {
+                id: "card".into(),
+                companion_id: "ene".into(),
+                receiver: action.receiver().to_owned(),
+                operation: action.operation().to_owned(),
+                device_id: "laptop".into(),
+                always: Some(shown).into(),
+                ..Default::default()
+            },
+            response,
+        },
+    );
+    crate::approval::answer(
+        actor,
+        w::ApprovalAnswer {
+            id: "card".into(),
+            choice: w::approval_answer::Choice::AlwaysAllow.into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The person's switch for one group of the laptop's capabilities.
+async fn grant(actor: &mut Actor, name: &str) -> Result<()> {
+    grants::set(
+        actor,
+        w::CapabilityGrant {
+            device_id: "laptop".into(),
+            name: name.into(),
+            granted: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The gate a call on the laptop's `capability` meets with the saved rules.
+async fn asked(actor: &mut Actor, capability: &str) -> Result<Gate> {
+    let action = Action::new("device/laptop", capability, Map::new())?;
+    let (policy, rules) =
+        crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+    Ok(crate::approval::evaluate(&action, &policy, &rules))
+}
 
 fn capability(name: &str) -> w::Capability {
     w::Capability {
@@ -416,6 +504,157 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
                 }
             }
             assert_eq!(latest.context("watch list")?.len(), 1);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edited_plugin_is_a_different_receiver_and_is_allowed_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("1")]).await?;
+            allow(actor, "plugin.foo.click").await?;
+            grant(actor, "plugin.foo").await?;
+            assert_eq!(asked(actor, "plugin.foo.click").await?, Gate::Allow);
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+
+            // The plugin was rewritten: the revision in its schema changed.
+            let revision = actor.approvals.revision;
+            join(actor, vec![click("2")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Ask,
+                "an edited plugin asks again"
+            );
+            assert!(
+                actor.approvals.revision > revision,
+                "an approval taken before it fails its last check"
+            );
+            assert!(
+                !actor.devices["laptop"].offers("plugin.foo.click"),
+                "the group is granted again by the person"
+            );
+
+            // The same declaration again is the same receiver: it keeps both.
+            allow(actor, "plugin.foo.click").await?;
+            grant(actor, "plugin.foo").await?;
+            let kept = actor.approvals.revision;
+            join(actor, vec![click("2")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Allow,
+                "an unchanged plugin keeps what it was allowed"
+            );
+            assert_eq!(actor.approvals.revision, kept);
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_device_grant_default_applies_to_a_device_with_nothing_saved() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            // The person never touched the switches, so the defaults decide.
+            actor.device_grants = vec!["work.read".into()];
+            join(
+                actor,
+                vec![capability("work.read"), capability("body.motion")],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("work.read"));
+            assert!(!actor.devices["laptop"].offers("body.motion"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The next start's defaults decide again, not what the first one heard.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            actor.device_grants = vec!["body.motion".into()];
+            join(
+                actor,
+                vec![capability("work.read"), capability("body.motion")],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("body.motion"));
+            assert!(
+                !actor.devices["laptop"].offers("work.read"),
+                "a saved default would freeze what the person never chose"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_plugin_is_allowed_again_after_a_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("1")]).await?;
+            grant(actor, "plugin.foo").await?;
+            allow(actor, "plugin.foo.click").await?;
+            assert_eq!(asked(actor, "plugin.foo.click").await?, Gate::Allow);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The next start knows the declaration only from what it saved.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("1")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Allow,
+                "an unchanged plugin keeps what it was allowed"
+            );
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The plugin was replaced while the host was away.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(actor, vec![click("2")]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Ask,
+                "a plugin replaced while the host was away asks again"
+            );
+            assert!(!actor.devices["laptop"].offers("plugin.foo.click"));
             Ok(())
         })
     })

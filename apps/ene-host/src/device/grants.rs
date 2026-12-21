@@ -14,6 +14,27 @@ struct Grants {
     names: Vec<String>,
 }
 
+impl Grants {
+    fn of(device: &super::Device) -> Self {
+        Self {
+            names: device.granted.clone(),
+        }
+    }
+}
+
+/// What a device declared when it last said hello: each capability's name and
+/// schema. Kept apart from its grants, which a person may never have saved, so
+/// the defaults stay defaults.
+const DECLARED: &str = "device_declared";
+
+/// A declaration as it is kept.
+pub(super) fn fingerprint(declared: &[w::Capability]) -> Vec<(String, String)> {
+    declared
+        .iter()
+        .map(|capability| (capability.name.clone(), capability.schema_json.clone()))
+        .collect()
+}
+
 /// What the local desktop of a host it started may do before the person
 /// changes anything. Screen control is not here: it is a plugin to enable.
 const MANAGED: [&str; 11] = [
@@ -30,8 +51,9 @@ const MANAGED: [&str; 11] = [
     "work.edit",
 ];
 
-/// The grants the person saved for a device, or the defaults.
-pub(super) async fn load(actor: &Actor, id: &ClientId) -> Result<Vec<String>> {
+/// The grants the person saved for a device, or the defaults, which stay live
+/// until the person saves something.
+pub(super) async fn saved(actor: &Actor, id: &ClientId) -> Result<Vec<String>> {
     let mut db = actor.db.acquire().await?;
     if let Some(grants) = store::get::<Grants>(&mut db, "device_grant", id.as_str()).await? {
         return Ok(grants.names);
@@ -41,6 +63,33 @@ pub(super) async fn load(actor: &Actor, id: &ClientId) -> Result<Vec<String>> {
         names.extend(MANAGED.map(str::to_owned));
     }
     Ok(names)
+}
+
+/// What a device declared the last time it said hello, or nothing if this is
+/// the first it is heard of.
+pub(super) async fn declared(actor: &Actor, id: &ClientId) -> Result<Vec<(String, String)>> {
+    let mut db = actor.db.acquire().await?;
+    Ok(store::get(&mut db, DECLARED, id.as_str())
+        .await?
+        .unwrap_or_default())
+}
+
+/// Keeps what a device declared, so the next start can still tell a rewritten
+/// plugin from one that was approved.
+pub(super) async fn remember(actor: &mut Actor, id: &ClientId) -> Result<()> {
+    let Some(device) = actor.devices.get(id) else {
+        return Ok(());
+    };
+    let declared = fingerprint(&device.declared);
+    let mut db = actor.db.acquire().await?;
+    store::put(&mut db, DECLARED, id.as_str(), &declared).await?;
+    Ok(())
+}
+
+async fn save(actor: &mut Actor, id: &str, grants: Grants) -> Result<()> {
+    let mut db = actor.db.acquire().await?;
+    store::put(&mut db, "device_grant", id, &grants).await?;
+    Ok(())
 }
 
 /// The most capabilities one device may declare.
@@ -77,6 +126,7 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
                 .any(|name| name.len() > MAX_PRESETS)
             || !names.insert(&capability.name)
             || capability.group.len() > MAX_NAME
+            || !named_in_group(capability)
             || capability.schema_json.len() > MAX_SCHEMA
             || !tool_schema(&serde_json::from_str(&capability.schema_json)?)
             || !aliases.insert(alias)
@@ -85,6 +135,16 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the capability belongs to the group it asks to be granted with. One
+/// switch grants a whole group, so a name outside it would be granted by a
+/// switch that reads as covering something else.
+fn named_in_group(capability: &w::Capability) -> bool {
+    capability.group.is_empty()
+        || capability
+            .name
+            .starts_with(&format!("{}.", capability.group))
 }
 
 /// Validates a device's declaration, saying in the log why it was refused: the
@@ -131,13 +191,9 @@ pub(crate) async fn set(actor: &mut Actor, request: w::CapabilityGrant) -> Resul
         device.granted.push(request.name);
     }
     device.refresh();
-    let grants = Grants {
-        names: device.granted.clone(),
-    };
+    let grants = Grants::of(device);
     let wire = device.wire(id.as_str());
-    let mut db = actor.db.acquire().await?;
-    store::put(&mut db, "device_grant", id.as_str(), &grants).await?;
-    drop(db);
+    save(actor, id.as_str(), grants).await?;
     super::retire(actor, id.as_str());
     actor.announce_snapshot().await?;
     Ok(wire)
@@ -150,6 +206,30 @@ pub(crate) fn key(capability: &w::Capability) -> &str {
     } else {
         &capability.group
     }
+}
+
+/// Forgets the grants a device holds for `groups`, in memory and on disk, so a
+/// group whose declaration changed is granted again by the person.
+pub(super) async fn forget(actor: &mut Actor, device: &str, groups: &[String]) -> Result<()> {
+    let Some(entry) = actor.devices.get_mut(device) else {
+        return Ok(());
+    };
+    let held = entry.granted.len();
+    entry.granted.retain(|name| !groups.contains(name));
+    if entry.granted.len() == held {
+        return Ok(());
+    }
+    entry.refresh();
+    let grants = Grants::of(entry);
+    save(actor, device, grants).await
+}
+
+/// The group a plugin gives its own tool names, which is what a person grants
+/// with one switch: `plugin.<id>.<tool>` belongs to `plugin.<id>`.
+pub(super) fn group(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("plugin.")?;
+    let end = rest.find('.')?;
+    Some(name[.."plugin.".len() + end].to_owned())
 }
 
 /// The dialogue tool name of a capability the dialogue model may call.
@@ -185,6 +265,26 @@ fn body_capabilities_with_the_same_tool_name_are_rejected() {
         ..motion.clone()
     };
     assert!(validate(&[motion, shadow]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn a_capability_outside_the_group_it_is_granted_with_is_refused() {
+    let named = |name: &str, group: &str| w::Capability {
+        name: name.into(),
+        group: group.into(),
+        schema_json: "{}".into(),
+        ..Default::default()
+    };
+    // One switch grants a group, so a name in it is granted with it; the
+    // managed defaults name no group at all.
+    assert!(validate(&[named("plugin.party.wave", "plugin.party")]).is_ok());
+    assert!(validate(&[named("body.motion", "")]).is_ok());
+    assert!(validate(&[named("plugin.party.wave", "plugin.other")]).is_err());
+    assert!(
+        validate(&[named("plugin.party", "plugin.party")]).is_err(),
+        "a group alone is no tool of it"
+    );
 }
 
 #[cfg(test)]
