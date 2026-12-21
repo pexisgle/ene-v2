@@ -8,7 +8,6 @@ use crate::{
     network::Action,
     settings::{Settings, SetupStep},
     ui::{
-        dropdown::{Choice, Picker},
         icons::{Icon, icon},
         theme::Theme,
         widgets::{ButtonStyle, StatusTone, Tone, deferred, disclosure_row, pill_button},
@@ -20,17 +19,14 @@ use gpui::base::StyledExt;
 use gpui::component::input::{Input, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div,
-    px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window as GpuiWindow, div, px,
 };
 
 pub(crate) struct Onboarding {
     name: Entity<InputState>,
     name_for: String,
     name_open: bool,
-    speaker: Option<String>,
-    voice_open: bool,
     busy: bool,
     /// A model setup is running; its success closes the assignment form.
     assigning: bool,
@@ -42,8 +38,6 @@ impl Onboarding {
             name: cx.new(|cx| InputState::new(window, cx)),
             name_for: String::new(),
             name_open: false,
-            speaker: None,
-            voice_open: false,
             busy: false,
             assigning: false,
         }
@@ -107,7 +101,7 @@ impl Onboarding {
                     })
                     .when(step == SetupStep::Model, |this| {
                         this.child(self.voice_step(
-                            settings.presets.iter().find(|p| p.adapter == "voicevox"),
+                            companion,
                             companion.models.iter().any(|m| m.role == Role::Synthesis),
                             &theme,
                             cx,
@@ -192,58 +186,48 @@ impl Onboarding {
 
     fn voice_step(
         &self,
-        preset: Option<&w::ProviderPreset>,
+        companion: &w::Companion,
         configured: bool,
         theme: &Theme,
         cx: &Context<Window>,
     ) -> gpui::Div {
-        let speakers = preset.map_or(&[][..], |p| p.suggested_models.as_slice());
-        let selected = self
-            .speaker
-            .as_ref()
-            .filter(|s| speakers.contains(s))
-            .or_else(|| speakers.first())
-            .cloned()
-            .unwrap_or_default();
-        let busy = self.busy;
         let (status, status_label) = if configured {
             (StatusTone::Ok, "設定済み")
-        } else if preset.is_some() {
-            (StatusTone::Neutral, "未設定")
         } else {
-            (StatusTone::Neutral, "候補なし")
+            (StatusTone::Neutral, "未設定")
         };
-        step_section("読み上げ（任意）", status, status_label, theme)
-            .when(preset.is_some(), |this| {
-                this.child(div().h_flex().child(disclosure_row(
-                    "onboard-voice-options",
-                    "VOICEVOX の設定",
-                    self.voice_open,
-                    theme,
-                    deferred(cx, |pod, _, cx| {
-                        pod.onboarding.voice_open = !pod.onboarding.voice_open;
-                        cx.notify();
-                    }),
-                )))
-            })
-            .when(preset.is_some() && self.voice_open, |this| {
-                this.when(!speakers.is_empty(), |row| {
-                    row.child(speaker_picker(speakers, selected.clone(), cx))
-                })
+        let request = w::LocalSetupRequest {
+            roles: vec![Role::Synthesis.into()],
+            companion_id: companion.id.clone(),
+            ..Default::default()
+        };
+        step_section("読み上げ（任意）", status, status_label, theme).child(
+            div()
+                .v_flex()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.ink_muted)
+                        .child("VOICEVOX をこの PC に入れて返事を読み上げます（約 2 GB）。利用規約: https://voicevox.hiroshiba.jp/term/"),
+                )
                 .child(
                     div().h_flex().child(pill_button(
                         "onboard-voicevox",
-                        "VOICEVOXを起動して使う",
+                        "規約に同意して VOICEVOX を入れる",
                         ButtonStyle::new(Tone::Mint)
                             .icon(Icon::Volume2)
-                            .enabled(!busy),
+                            .enabled(!self.busy && !configured),
                         theme,
                         deferred(cx, move |pod, _, cx| {
-                            pod.start_voice_setup(selected.clone(), cx);
+                            pod.apply_settings(
+                                Action::Local(crate::network::LocalAction::Setup(request.clone())),
+                                cx,
+                            );
                         }),
                     )),
-                )
-            })
+                ),
+        )
     }
 }
 
@@ -354,42 +338,4 @@ fn open_button(
         theme,
         deferred(cx, move |pod, window, cx| pod.open_setup(step, window, cx)),
     )
-}
-
-fn speaker_picker(
-    speakers: &[String],
-    selected: String,
-    cx: &Context<Window>,
-) -> impl IntoElement + use<> {
-    let pod = cx.entity();
-    Picker {
-        id: "onboard-speakers",
-        selected,
-        placeholder: "話者を選択",
-        choices: speakers.iter().cloned().map(Choice::speaker).collect(),
-        on_select: move |value: String, _: &mut GpuiWindow, cx: &mut App| {
-            pod.update(cx, |pod, cx| {
-                pod.onboarding.speaker = Some(value);
-                cx.notify();
-            });
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn speaker_options_keep_the_voicevox_style_id_when_selected() {
-        use gpui::component::select::SelectItem;
-        for style in ["3:ずんだもん（ノーマル）", "540:追加された話者"] {
-            let choice = Choice::speaker(style.to_owned());
-            let (id, label) = style.split_once(':').unwrap();
-            assert!(id.parse::<u64>().is_ok());
-            assert_eq!(choice.title().as_str(), label);
-            assert_eq!(choice.value(), style);
-            assert_eq!(choice.detail, Some(format!("ID: {id}")));
-        }
-    }
 }

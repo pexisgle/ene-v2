@@ -70,7 +70,7 @@ impl Actor {
                 store::get::<w::Connection>(&mut db, "connection", &model.connection_id)
                     .await?
                     .ok_or_else(|| missing("provider not found"))?;
-            validate_effort(&self.models.catalog, &connection, model)?;
+            validate_params(&self.models.catalog, &connection, model)?;
         }
         drop(db);
         let saved = save_setting(&self.db, value).await?;
@@ -249,18 +249,18 @@ pub(crate) fn receivers(connection: &str) -> [String; 2] {
     [format!("mcp/{connection}"), format!("agent/{connection}")]
 }
 
-/// Refuses an effort the model does not offer.
+/// Refuses settings that cannot be read and an effort the model does not offer.
 ///
 /// A model the host's catalog does not know is answered from its provider's
 /// table, so only a level the provider itself rules out is refused here.
-fn validate_effort(
+fn validate_params(
     catalog: &crate::model::catalog::ModelCatalog,
     connection: &w::Connection,
     model: &w::ModelSelection,
 ) -> Result<()> {
-    let Some(effort) = model.reasoning_effort.as_known() else {
-        return Ok(());
-    };
+    let params =
+        w::ModelParams::parse(&model.params_json).map_err(|_| invalid("invalid model settings"))?;
+    let effort = params.effort();
     if effort == w::ReasoningEffort::Unspecified
         || catalog
             .reasoning_levels(connection, &model.model)

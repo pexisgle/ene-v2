@@ -71,7 +71,7 @@ impl w::SettingsService for Api {
         let (models, connection) = self.connection(id).await?;
         let connection_revision = connection.revision;
         let ids = models
-            .list(query.role.as_known(), connection.clone())
+            .list(query.role.as_known(), &query.model, connection.clone())
             .await
             .map_err(rpc)?;
         let reasoning = ids
@@ -208,8 +208,8 @@ async fn check(
                     .map_err(rpc)?;
             }
             Some(Role::Embedding) => {
-                let expected = if model.selection.dimensions != 0 {
-                    model.selection.dimensions
+                let expected = if model.params.dimensions() != 0 {
+                    model.params.dimensions()
                 } else {
                     model.metadata.embedding_dimensions
                 };
@@ -238,7 +238,7 @@ async fn check(
             }
         }
     } else {
-        models.list(None, connection).await.map_err(rpc)?;
+        models.list(None, "", connection).await.map_err(rpc)?;
     }
     Ok(w::ProbeResult::default())
 }

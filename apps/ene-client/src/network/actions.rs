@@ -1,5 +1,5 @@
 use super::connection::save_remote_host;
-use super::settings::{probe, reload, reload_providers, save, setup_search, setup_voice};
+use super::settings::{probe, reload, reload_providers, save, setup_search};
 use super::*;
 
 pub(super) async fn call(
@@ -120,12 +120,12 @@ async fn call_custom(
     path: &Path,
 ) -> Result<()> {
     match action {
-        Action::Settings
-        | Action::SetupVoice { .. }
-        | Action::SetupSearch { .. }
-        | Action::SetupModel(..) => call_setup(clients, updates, action).await,
+        Action::Settings | Action::SetupSearch { .. } | Action::SetupModel(..) => {
+            call_setup(clients, updates, action).await
+        }
         Action::Probe(query) => probe(clients, updates, query).await,
         Action::Models(id, role) => fetch_models(clients, updates, id, role).await,
+        Action::Voices(model) => fetch_voices(clients, updates, model).await,
         Action::McpTools(id) => fetch_mcp_tools(clients, updates, id).await,
         Action::History(companion, before) => history(clients, updates, companion, before).await,
         Action::Send(query) => send_message(clients, updates, query).await,
@@ -151,14 +151,6 @@ async fn call_setup(
         Action::Settings => {
             reload(clients, updates).await?;
             reload_providers(clients, updates).await
-        }
-        Action::SetupVoice {
-            companion,
-            style,
-            preset,
-        } => {
-            setup_voice(clients, *companion, style, preset).await?;
-            reload(clients, updates).await
         }
         Action::SetupSearch { connection, secret } => {
             setup_search(clients, connection, secret).await?;
@@ -191,6 +183,25 @@ async fn fetch_models(
             list: models,
         })
         .await?;
+    Ok(())
+}
+
+async fn fetch_voices(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    model: w::ModelSelection,
+) -> Result<()> {
+    let voices = clients
+        .settings
+        .models(w::ModelListRequest {
+            id: model.connection_id,
+            role: model.role,
+            model: model.model,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    updates.send(Update::Voices(voices.ids)).await?;
     Ok(())
 }
 

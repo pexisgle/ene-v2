@@ -2,7 +2,7 @@
 //!
 //! The host detects its memory and GPU and recommends a model per role. The
 //! page lets the user tick the roles to run locally, swap a model, and start
-//! one setup that downloads the llama.cpp / whisper.cpp servers and the
+//! one setup that downloads the engines and the
 //! models, then assigns them to the selected companion.
 
 use super::*;
@@ -10,7 +10,7 @@ use crate::network::LocalAction;
 use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 /// The roles the page offers, each standing for the uses the host fills.
-const LOCAL_ROLES: [(Role, &str, &str); 4] = [
+const LOCAL_ROLES: [(Role, &str, &str); 5] = [
     (
         Role::Embedding,
         "埋め込み",
@@ -30,6 +30,11 @@ const LOCAL_ROLES: [(Role, &str, &str); 4] = [
         Role::Transcription,
         "音声認識",
         "話しかけた声を文字にします（whisper.cpp）。",
+    ),
+    (
+        Role::Synthesis,
+        "読み上げ",
+        "返事を声にします（VOICEVOX）。",
     ),
 ];
 

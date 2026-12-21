@@ -147,6 +147,8 @@ pub(crate) struct Settings {
     pub(crate) data: w::Settings,
     pub(crate) presets: Vec<w::ProviderPreset>,
     pub(crate) models: BTreeMap<(String, i32), ListedModels>,
+    /// The voices the companion's speech model speaks in.
+    pub(crate) voices: Vec<String>,
     pub(crate) mcp_tools: Vec<String>,
     /// The saved remote HTTPS endpoint, when one is configured.
     pub(crate) remote_current: Option<String>,
@@ -221,6 +223,7 @@ impl Settings {
             data: w::Settings::default(),
             presets: Vec::new(),
             models: BTreeMap::new(),
+            voices: Vec::new(),
             mcp_tools: Vec::new(),
             remote_current: None,
             voice: voice::VoiceTest::new(window, cx),
@@ -416,13 +419,7 @@ impl Settings {
 
     /// Speaker identifiers offered by the voice picker.
     pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
-        self.models
-            .iter()
-            .filter(|((_, role), _)| *role == Role::Synthesis as i32)
-            .flat_map(|(_, listed)| &listed.ids)
-            .cloned()
-            .map(Choice::speaker)
-            .collect()
+        self.voices.iter().cloned().map(Choice::speaker).collect()
     }
 
     /// The ids a connection listed for the role being edited.
