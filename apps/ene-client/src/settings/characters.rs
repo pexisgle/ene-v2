@@ -22,10 +22,9 @@ pub(super) fn row(
         .gap(px(12.))
         .child(div().flex_1().min_w_0().child(identity(character, theme)))
         .child(actions(snapshot, character, editing, cx));
-    let editor = editing.then(|| character_form::render(settings, snapshot, cx));
+    let editor = editing.then(|| character_form::render(settings, cx));
     widgets::card(theme)
         .child(row)
-        .children(character_form::preview_reply(settings, Some(&id), theme))
         .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
         .when(settings.editing(Form::Package, &id), |card| {
             card.child(widgets::expansion_fence(
@@ -83,9 +82,6 @@ fn actions(
         .iter()
         .any(|companion| companion.character_id == character.id);
     let mut commands = Vec::new();
-    if let Some(model) = dialogue_model(snapshot, character) {
-        commands.push(preview_button(character, &model, cx));
-    }
     commands.push(export_button(character, cx));
     commands.push(delete_button(character, in_use, cx));
     div()
@@ -142,25 +138,6 @@ fn export_button(character: &w::Character, cx: &Context<Window>) -> action_menu:
     })
 }
 
-/// Asks the host for one reply from the companion's dialogue model.
-fn preview_button(
-    character: &w::Character,
-    model: &w::ModelSelection,
-    cx: &Context<Window>,
-) -> action_menu::Command {
-    let id = character.id.clone();
-    let profile = (*character.profile).clone();
-    let model = model.clone();
-    action_menu::Command::new(
-        "応答を試す",
-        Icon::Sparkles,
-        cx,
-        move |window, _, cx| {
-            window.preview_character(Some(id.clone()), profile.clone(), model.clone(), cx);
-        },
-    )
-}
-
 /// Deletes the character once the confirmation card is answered.
 fn delete_button(
     character: &w::Character,
@@ -180,7 +157,7 @@ fn delete_button(
         move |window, gpui, cx| {
             window.confirm_action(
                 Confirmation::delete("キャラクターを削除しますか？", name.clone()),
-                Action::DeleteCharacter(w::DeleteRequest {
+                Action::DeleteCharacter(w::Id {
                     id: id.clone(),
                     ..Default::default()
                 }),
@@ -190,20 +167,4 @@ fn delete_button(
         },
     )
     .enabled(!in_use)
-}
-
-/// The dialogue model of the companion standing in for this character.
-fn dialogue_model(snapshot: &w::Snapshot, character: &w::Character) -> Option<w::ModelSelection> {
-    snapshot
-        .companions
-        .iter()
-        .find(|companion| companion.character_id == character.id)
-        .or_else(|| snapshot.companions.first())
-        .and_then(|companion| {
-            companion
-                .models
-                .iter()
-                .find(|model| model.role == Role::Dialogue)
-        })
-        .cloned()
 }

@@ -23,7 +23,6 @@ pub(crate) fn remote_endpoint(config: &Path) -> Option<String> {
 pub(super) struct Clients {
     pub(super) state: w::HostServiceClient<HttpClient>,
     pub(super) chat: w::ChatServiceClient<HttpClient>,
-    pub(super) work: w::WorkServiceClient<HttpClient>,
     pub(super) settings: w::SettingsServiceClient<HttpClient>,
     pub(super) device: w::ClientServiceClient<HttpClient>,
     pub(super) voice: w::VoiceServiceClient<HttpClient>,
@@ -35,14 +34,7 @@ impl Clients {
         &self,
         device: w::Device,
     ) -> Result<w::Device, connectrpc::ConnectError> {
-        Ok(self
-            .device
-            .register_device(w::DeviceChange {
-                device: Some(device).into(),
-                ..Default::default()
-            })
-            .await?
-            .into_owned())
+        Ok(self.device.register_device(device).await?.into_owned())
     }
 
     pub(super) fn connect(
@@ -74,7 +66,6 @@ impl Clients {
                     .with_default_max_message_size(48 * 1024 * 1024),
             ),
             chat: w::ChatServiceClient::new(transport.clone(), config.clone()),
-            work: w::WorkServiceClient::new(transport.clone(), config.clone()),
             settings: w::SettingsServiceClient::new(transport.clone(), config.clone()),
             device: w::ClientServiceClient::new(transport.clone(), config.clone()),
             voice: w::VoiceServiceClient::new(transport.clone(), config.clone()),

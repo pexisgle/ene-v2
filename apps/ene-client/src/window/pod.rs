@@ -288,23 +288,6 @@ fn failed_draft_banner(text: &str, theme: &Theme, cx: &Context<Window>) -> AnyEl
         .into_any_element()
 }
 
-/// The emergency stop for background work, kept compact inside the bubble.
-pub(super) fn stop_banner(work_id: String, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let pod = cx.entity();
-    banner("バックグラウンド作業を実行中です", true, theme)
-        .child(pill_button(
-            "work-emergency-stop",
-            "作業を停止",
-            ButtonStyle::new(Tone::Danger).icon(Icon::CircleStop),
-            theme,
-            move |_, cx| {
-                let work_id = work_id.clone();
-                pod.update(cx, |this, _| stop_work(this, &work_id));
-            },
-        ))
-        .into_any_element()
-}
-
 fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> gpui::Div {
     let (bg, fg) = if danger {
         (theme.danger_soft, theme.danger_fg)
@@ -333,12 +316,4 @@ fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> g
                 .truncate()
                 .child(text.into()),
         )
-}
-
-/// Asks the host to stop one background work session.
-fn stop_work(window: &mut Window, work_id: &str) {
-    window.submit(Action::StopWork(w::StopRequest {
-        id: work_id.to_owned(),
-        ..Default::default()
-    }));
 }

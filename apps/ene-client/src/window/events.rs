@@ -61,20 +61,6 @@ pub(super) fn apply_update(
                 this.settings.mcp_tools = tools;
             }
         }
-        Update::PreviewReply(id, result) => {
-            if this.settings.preview_pending != Some(id) {
-                return;
-            }
-            this.settings.preview_pending = None;
-            match result {
-                Ok(text) => this.settings.preview_reply = text,
-                Err(error) => {
-                    this.notice = error
-                        .message
-                        .unwrap_or_else(|| "応答プレビューに失敗しました。".into())
-                }
-            }
-        }
         Update::RemoteHost(endpoint) => {
             this.settings.remote_current = endpoint;
             this.notice = "既定のホスト接続先を保存しました。".into();
@@ -153,27 +139,11 @@ fn connection(
     window.playback.clear();
     window.voice.reset();
     window.voice.stt_status = "未接続".into();
-    window.conversations.disconnect();
+    // A new connection rebuilds the conversations from its snapshot.
+    window.conversations = Default::default();
 }
 
 fn apply_event(this: &mut Window, event: w::Event) {
-    let cursor = event.cursor.into_option().unwrap_or_default();
-    if this
-        .cursor
-        .as_ref()
-        .is_some_and(|old| old.epoch == cursor.epoch && old.sequence >= cursor.sequence)
-        && !matches!(event.payload, Some(Payload::Snapshot(_)))
-    {
-        return;
-    }
-    if this
-        .cursor
-        .as_ref()
-        .is_some_and(|old| old.epoch != cursor.epoch)
-    {
-        this.conversations = Default::default();
-    }
-    this.cursor = Some(cursor);
     match event.payload {
         Some(Payload::Snapshot(snapshot)) => {
             this.conversations.restore_snapshot(&snapshot);
@@ -197,16 +167,6 @@ fn apply_event(this: &mut Window, event: w::Event) {
         Some(payload @ (Payload::Message(_) | Payload::Turn(_) | Payload::Delta(_))) => {
             this.conversations.apply(payload);
         }
-        Some(Payload::Work(work)) => {
-            this.snapshot.work.retain(|previous| previous.id != work.id);
-            if work
-                .runs
-                .iter()
-                .any(|run| run.outcome == w::Outcome::Running)
-            {
-                this.snapshot.work.push(*work);
-            }
-        }
         Some(Payload::Approval(approval)) => {
             this.snapshot
                 .approvals
@@ -216,11 +176,7 @@ fn apply_event(this: &mut Window, event: w::Event) {
         Some(Payload::Notice(note))
             if note.companion_id.is_empty() || note.companion_id == this.companion =>
         {
-            this.notice = if note.memory_status == w::memory_change_result::Status::Erased {
-                "この記憶は消去済みです。".into()
-            } else {
-                note.text
-            };
+            this.notice = note.text;
         }
         Some(Payload::Activation(active)) => {
             if active.companion_id == this.playback.companion() && active.device_id != this.local.id

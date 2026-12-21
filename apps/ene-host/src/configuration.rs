@@ -45,14 +45,8 @@ impl Actor {
         })
     }
 
-    pub(crate) async fn put_character(
-        &mut self,
-        request: w::CharacterChange,
-    ) -> Result<w::Character> {
-        let mut value = request
-            .character
-            .into_option()
-            .ok_or_else(|| invalid("character required"))?;
+    pub(crate) async fn put_character(&mut self, request: w::Character) -> Result<w::Character> {
+        let mut value = request;
         let profile = value
             .profile
             .as_option()
@@ -67,14 +61,8 @@ impl Actor {
         Ok(saved)
     }
 
-    pub(crate) async fn put_companion(
-        &mut self,
-        request: w::CompanionChange,
-    ) -> Result<w::Companion> {
-        let mut value = request
-            .companion
-            .into_option()
-            .ok_or_else(|| invalid("companion required"))?;
+    pub(crate) async fn put_companion(&mut self, request: w::Companion) -> Result<w::Companion> {
+        let mut value = request;
         if value.id.is_empty() {
             value.id = id();
         }
@@ -121,14 +109,8 @@ impl Actor {
         Ok(saved)
     }
 
-    pub(crate) async fn put_connection(
-        &mut self,
-        request: w::ConnectionChange,
-    ) -> Result<w::Connection> {
-        let mut value = request
-            .connection
-            .into_option()
-            .ok_or_else(|| invalid("provider required"))?;
+    pub(crate) async fn put_connection(&mut self, request: w::Connection) -> Result<w::Connection> {
+        let mut value = request;
         if value.id.is_empty() {
             value.id = id();
         }
@@ -173,11 +155,8 @@ impl Actor {
         Ok(value)
     }
 
-    pub(crate) async fn put_policy(&mut self, request: w::PolicyChange) -> Result<w::Policy> {
-        let mut value = request
-            .policy
-            .into_option()
-            .ok_or_else(|| invalid("policy required"))?;
+    pub(crate) async fn put_policy(&mut self, request: w::Policy) -> Result<w::Policy> {
+        let mut value = request;
         if value.text.len() > 12_000 {
             return Err(invalid("policy exceeds size limit"));
         }
@@ -188,11 +167,8 @@ impl Actor {
         save(&self.db, "policy", "owner", value).await
     }
 
-    pub(crate) async fn put_rule(&mut self, request: w::RuleChange) -> Result<w::Rule> {
-        let mut value = request
-            .rule
-            .into_option()
-            .ok_or_else(|| invalid("rule required"))?;
+    pub(crate) async fn put_rule(&mut self, request: w::Rule) -> Result<w::Rule> {
+        let mut value = request;
         value.operation = value.operation.trim().to_owned();
         value.pattern = value.pattern.trim().to_owned();
         if value.operation.is_empty()
@@ -221,7 +197,7 @@ impl Actor {
     pub(crate) async fn delete_record(
         &mut self,
         kind: &'static str,
-        request: w::DeleteRequest,
+        request: w::Id,
     ) -> Result<w::Empty> {
         let mut tx = self.db.begin().await?;
         storage::validate_delete(self, &mut tx, kind, &request.id).await?;

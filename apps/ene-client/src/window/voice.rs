@@ -44,12 +44,6 @@ pub(super) fn stop_or_cancel(window: &mut Window, cx: &mut Context<Window>) {
     if !window.notice.is_empty() {
         window.notice.clear();
         cx.notify();
-        return;
-    }
-    if window.conversation().running() || window.playback.speaking() {
-        window.playback.clear();
-        stop_response(window);
-        cx.notify();
     }
 }
 
@@ -113,14 +107,4 @@ pub(crate) fn stop_voice_test(window: &mut Window) {
         }
     }
     window.playback.interrupt();
-}
-
-/// Asks the host to stop the running turn for the active companion.
-pub(super) fn stop_response(window: &mut Window) {
-    if !window.companion.is_empty() {
-        window.submit(Action::Stop(w::StopRequest {
-            id: window.companion.clone(),
-            ..Default::default()
-        }));
-    }
 }

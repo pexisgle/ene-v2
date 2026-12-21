@@ -65,10 +65,10 @@ fn ms(duration: Duration) -> u64 {
 async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
     crate::device::register_device(
         actor,
-        device_change(w::Device {
+        w::Device {
             id: "test-audio".into(),
             ..Default::default()
-        }),
+        },
     )
     .await?;
     let mut generation = 0;
@@ -154,30 +154,22 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
         .call(move |actor| {
             Box::pin(async move {
                 let model = actor
-                    .put_connection(w::ConnectionChange {
-                        connection: Some(w::Connection {
-                            name: "Bench dialogue".into(),
-                            adapter: "openai-compatible".into(),
-                            endpoint: format!("{base}/v1"),
-                            enabled: true,
-                            kind: w::ProviderKind::Model.into(),
-                            ..Default::default()
-                        })
-                        .into(),
+                    .put_connection(w::Connection {
+                        name: "Bench dialogue".into(),
+                        adapter: "openai-compatible".into(),
+                        endpoint: format!("{base}/v1"),
+                        enabled: true,
+                        kind: w::ProviderKind::Model.into(),
                         ..Default::default()
                     })
                     .await?;
                 let voice = actor
-                    .put_connection(w::ConnectionChange {
-                        connection: Some(w::Connection {
-                            name: "Bench voice".into(),
-                            adapter: "voicevox".into(),
-                            endpoint: engine,
-                            enabled: true,
-                            kind: w::ProviderKind::Model.into(),
-                            ..Default::default()
-                        })
-                        .into(),
+                    .put_connection(w::Connection {
+                        name: "Bench voice".into(),
+                        adapter: "voicevox".into(),
+                        endpoint: engine,
+                        enabled: true,
+                        kind: w::ProviderKind::Model.into(),
                         ..Default::default()
                     })
                     .await?;
@@ -199,12 +191,7 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
                     ..Default::default()
                 })
                 .into();
-                actor
-                    .put_companion(w::CompanionChange {
-                        companion: Some(companion).into(),
-                        ..Default::default()
-                    })
-                    .await?;
+                actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, voice.id))
             })

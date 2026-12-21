@@ -17,9 +17,7 @@ pub(super) async fn call(
         | Action::DeleteRule(_)
         | Action::PutPlugin(_)
         | Action::DeletePlugin(_) => call_write(clients, updates, action).await,
-        Action::Stop(_)
-        | Action::StopWork(_)
-        | Action::Answer(_)
+        Action::Answer(_)
         | Action::DeviceCapabilities(_)
         | Action::PutCharacter(_)
         | Action::DeleteCharacter(_)
@@ -36,7 +34,7 @@ async fn call_write(
 ) -> Result<()> {
     match action {
         Action::PutConnection(query, secret) => {
-            let key = query.connection.id.clone();
+            let key = query.id.clone();
             let result = clients
                 .settings
                 .put_connection(query)
@@ -84,9 +82,7 @@ async fn call_write(
 
 async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
     match action {
-        Action::Stop(query) => clients.chat.stop(query).await.map(drop)?,
-        Action::StopWork(query) => clients.work.stop(query).await.map(drop)?,
-        Action::Answer(query) => clients.settings.answer(query).await.map(drop)?,
+        Action::Answer(query) => clients.chat.answer(query).await.map(drop)?,
         Action::DeviceCapabilities(query) => {
             clients.device.set_capabilities(query).await.map(drop)?;
         }
@@ -115,15 +111,6 @@ async fn call_custom(
         Action::McpTools(id) => fetch_mcp_tools(clients, updates, id).await,
         Action::History(companion, before) => history(clients, updates, companion, before).await,
         Action::Send(query) => send_message(clients, updates, query).await,
-        Action::Preview(id, query) => {
-            let preview = clients
-                .state
-                .preview(query)
-                .await
-                .map(|reply| reply.into_owned().text);
-            updates.send(Update::PreviewReply(id, preview)).await?;
-            Ok(())
-        }
         Action::Import(path) => import(clients, path).await,
         Action::Export(request, path) => export(clients, updates, request, path).await,
         Action::Speak(companion, text) => speak(clients, companion, text).await,
@@ -149,10 +136,11 @@ async fn call_setup(
         }
         Action::SetupVoice {
             companion,
+            character,
             style,
             preset,
         } => {
-            setup_voice(clients, &companion, style, preset).await?;
+            setup_voice(clients, *companion, *character, style, preset).await?;
             reload(clients, updates).await
         }
         Action::SetupSearch { connection, secret } => {
@@ -288,13 +276,7 @@ async fn setup_model(
         }
     }
     companion.models.push(model);
-    clients
-        .state
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    clients.state.put_companion(companion).await?;
     Ok(())
 }
 

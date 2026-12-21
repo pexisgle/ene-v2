@@ -31,12 +31,7 @@ fn voice_fixture_router() -> axum::Router {
 async fn seed_voice_roles(actor: &mut Actor, endpoint: String, roles: &[Role]) -> Result<()> {
     let mut character = actor.snapshot().await?.characters.remove(0);
     character.voice = "fixture-voice".into();
-    actor
-        .put_character(w::CharacterChange {
-            character: Some(character).into(),
-            ..Default::default()
-        })
-        .await?;
+    actor.put_character(character).await?;
     seed_models(actor, endpoint, roles, None).await?;
     Ok(())
 }
@@ -52,10 +47,10 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
 async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
     crate::device::register_device(
         actor,
-        device_change(w::Device {
+        w::Device {
             id: "test-audio".into(),
             ..Default::default()
-        }),
+        },
     )
     .await?;
     let mut generation = 0;
@@ -156,15 +151,11 @@ async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
     )
     .await?;
     actor
-        .put_companion(w::CompanionChange {
-            companion: Some(w::Companion {
-                id: "ken".into(),
-                character_id: "ene".into(),
-                name: "ケン".into(),
-                models: first.models,
-                ..Default::default()
-            })
-            .into(),
+        .put_companion(w::Companion {
+            id: "ken".into(),
+            character_id: "ene".into(),
+            name: "ケン".into(),
+            models: first.models,
             ..Default::default()
         })
         .await?;
@@ -257,16 +248,12 @@ async fn voicevox_device(
         .call(move |actor| {
             Box::pin(async move {
                 let connection = actor
-                    .put_connection(w::ConnectionChange {
-                        connection: Some(w::Connection {
-                            name: "Voice test".into(),
-                            adapter: "voicevox".into(),
-                            endpoint,
-                            enabled: true,
-                            kind: w::ProviderKind::Model.into(),
-                            ..Default::default()
-                        })
-                        .into(),
+                    .put_connection(w::Connection {
+                        name: "Voice test".into(),
+                        adapter: "voicevox".into(),
+                        endpoint,
+                        enabled: true,
+                        kind: w::ProviderKind::Model.into(),
                         ..Default::default()
                     })
                     .await?;
@@ -282,12 +269,7 @@ async fn voicevox_device(
                     ..Default::default()
                 })
                 .into();
-                actor
-                    .put_companion(w::CompanionChange {
-                        companion: Some(companion).into(),
-                        ..Default::default()
-                    })
-                    .await?;
+                actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, connection.id))
             })
@@ -1759,16 +1741,12 @@ async fn voicevox_speech_queue(
     host.call(move |actor| {
         Box::pin(async move {
             let connection = actor
-                .put_connection(w::ConnectionChange {
-                    connection: Some(w::Connection {
-                        name: "Voice test".into(),
-                        adapter: "voicevox".into(),
-                        endpoint,
-                        enabled: true,
-                        kind: w::ProviderKind::Model.into(),
-                        ..Default::default()
-                    })
-                    .into(),
+                .put_connection(w::Connection {
+                    name: "Voice test".into(),
+                    adapter: "voicevox".into(),
+                    endpoint,
+                    enabled: true,
+                    kind: w::ProviderKind::Model.into(),
                     ..Default::default()
                 })
                 .await?;
@@ -1784,12 +1762,7 @@ async fn voicevox_speech_queue(
                 ..Default::default()
             })
             .into();
-            actor
-                .put_companion(w::CompanionChange {
-                    companion: Some(companion).into(),
-                    ..Default::default()
-                })
-                .await?;
+            actor.put_companion(companion).await?;
             activate_audio_device(actor, &["ene"]).await?;
             crate::voice::speech_queue(actor, "ene").await
         })
@@ -2020,40 +1993,27 @@ async fn spoken_until(
 async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
     crate::plugins::put_plugin(
         actor,
-        w::PluginChange {
-            plugin: Some(w::Plugin {
-                id: plugin.into(),
-                enabled: true,
-                ..Default::default()
-            })
-            .into(),
+        w::Plugin {
+            id: plugin.into(),
+            enabled: true,
             ..Default::default()
         },
     )
     .await?;
     let connection = actor
-        .put_connection(w::ConnectionChange {
-            connection: Some(w::Connection {
-                name: "fixture".into(),
-                adapter: "plugin".into(),
-                plugin_id: plugin.into(),
-                provider: "acme-tts".into(),
-                enabled: true,
-                kind: w::ProviderKind::Model.into(),
-                ..Default::default()
-            })
-            .into(),
+        .put_connection(w::Connection {
+            name: "fixture".into(),
+            adapter: "plugin".into(),
+            plugin_id: plugin.into(),
+            provider: "acme-tts".into(),
+            enabled: true,
+            kind: w::ProviderKind::Model.into(),
             ..Default::default()
         })
         .await?;
     let mut character = actor.snapshot().await?.characters.remove(0);
     character.voice = "fixture-voice".into();
-    actor
-        .put_character(w::CharacterChange {
-            character: Some(character).into(),
-            ..Default::default()
-        })
-        .await?;
+    actor.put_character(character).await?;
     let mut companion = actor.companion("ene").await?;
     companion.models.push(w::ModelSelection {
         role: Role::Synthesis.into(),
@@ -2061,12 +2021,7 @@ async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
         model: "fixture".into(),
         ..Default::default()
     });
-    actor
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    actor.put_companion(companion).await?;
     Ok(())
 }
 

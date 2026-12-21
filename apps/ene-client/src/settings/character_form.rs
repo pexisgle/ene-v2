@@ -83,12 +83,7 @@ pub(super) fn open(
 }
 
 /// The editor body, drawn inside the row's expansion fence.
-pub(super) fn render(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let theme = Theme::strawberry_milk();
+pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let creating = settings.creating(Form::Character);
     let templates = creating.then(|| character_template::row(settings, cx));
     let field = |index| match index {
@@ -106,11 +101,6 @@ pub(super) fn render(
         .child(forms::Detail::Personality.section(settings, cx, (3..AVATAR).map(field)))
         .child(forms::Detail::Avatar.section(settings, cx, std::iter::once_with(|| field(AVATAR))))
         .child(forms::Detail::Voice.section(settings, cx, (VOICE..=STYLE).map(field)))
-        .when_some(
-            preview_reply(settings, None, &theme),
-            gpui::ParentElement::child,
-        )
-        .child(preview_action(settings, snapshot, cx))
         .child(forms::footer(settings, Form::Character, cx))
         .into_any_element()
 }
@@ -303,67 +293,4 @@ fn tuning_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
             )),
         &theme,
     )
-}
-
-pub(super) fn preview_reply(
-    settings: &Settings,
-    row: Option<&str>,
-    theme: &Theme,
-) -> Option<AnyElement> {
-    let reply = &settings.preview_reply;
-    if reply.is_empty() || settings.preview_row.as_deref() != row {
-        return None;
-    }
-    Some(
-        div()
-            .w_full()
-            .rounded(px(10.))
-            .bg(theme.accent_soft)
-            .px(px(12.))
-            .py(px(8.))
-            .text_xs()
-            .text_color(theme.accent_soft_fg)
-            .child(format!("プレビュー応答: {reply}"))
-            .into_any_element(),
-    )
-}
-
-fn preview_action(settings: &Settings, snapshot: &w::Snapshot, cx: &Context<Window>) -> AnyElement {
-    let model = snapshot
-        .companions
-        .first()
-        .and_then(|companion| {
-            companion
-                .models
-                .iter()
-                .find(|model| model.role == Role::Dialogue)
-        })
-        .cloned();
-    let pending = settings.preview_pending.is_some() && settings.preview_row.is_none();
-    let can_preview = model.is_some() && !pending;
-    let label = if pending {
-        "試用中…"
-    } else {
-        "プレビュー"
-    };
-    div()
-        .w_full()
-        .h_flex()
-        .child(widgets::action_button(
-            "character-preview",
-            label,
-            ButtonStyle::new(Tone::Soft)
-                .icon(Icon::Sparkles)
-                .enabled(can_preview),
-            cx,
-            move |window, _, cx| {
-                let Some(model) = model.clone() else { return };
-                let profile = save::profile(window.editor(), cx);
-                if profile.name.trim().is_empty() {
-                    return;
-                }
-                window.preview_character(None, profile, model, cx);
-            },
-        ))
-        .into_any_element()
 }

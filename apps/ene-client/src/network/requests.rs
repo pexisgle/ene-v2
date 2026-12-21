@@ -121,6 +121,12 @@ fn explain(saving: Saving, message: &str) -> &str {
         (Saving::Rule, "valid rule operation pattern required") => {
             "ルールを適用する操作を、空白を含めずに入力してください。"
         }
+        (_, "companion has an active turn") => {
+            "会話中のため削除できません。返事が終わってから削除してください。"
+        }
+        (_, "companion has running work") => {
+            "作業中のため削除できません。作業が終わるのを待つか、チャットで作業を止めるよう伝えてから削除してください。"
+        }
         (_, "system keychain unavailable") => {
             "OS のキーチェーンを使えないため API キーを保存できません。キーチェーンを有効にするか、環境変数で指定してください。"
         }

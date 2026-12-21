@@ -158,11 +158,8 @@ pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>
 }
 
 /// Installs the folder `path` names, when it is set, then stores the switch.
-pub(crate) async fn put_plugin(actor: &mut Actor, request: w::PluginChange) -> Result<w::Plugin> {
-    let change = request
-        .plugin
-        .into_option()
-        .ok_or_else(|| invalid("plugin required"))?;
+pub(crate) async fn put_plugin(actor: &mut Actor, request: w::Plugin) -> Result<w::Plugin> {
+    let change = request;
     let source = PathBuf::from(change.path.trim());
     let target = manifest::folder(&actor.state, &change.id);
     if !change.path.trim().is_empty() && source != target {
@@ -191,10 +188,7 @@ pub(crate) async fn put_plugin(actor: &mut Actor, request: w::PluginChange) -> R
 }
 
 /// Removes a plugin's folder as well as its record.
-pub(crate) async fn delete_plugin(
-    actor: &mut Actor,
-    request: w::DeleteRequest,
-) -> Result<w::Empty> {
+pub(crate) async fn delete_plugin(actor: &mut Actor, request: w::Id) -> Result<w::Empty> {
     let folder = manifest::folder(&actor.state, &request.id);
     let id = request.id.clone();
     let deleted = actor.delete_record("plugin", request).await?;

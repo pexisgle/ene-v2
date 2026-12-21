@@ -101,7 +101,6 @@ fn capsule(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
                 },
             ))
         })
-        .children(stop_orb(window, theme, cx))
         .child(send_orb(window, theme, cx))
 }
 
@@ -136,7 +135,6 @@ fn voice_bar(window: &Window, theme: &Theme, cx: &Context<Window>) -> gpui::Div 
                 .h_flex()
                 .child(transcript(window, theme)),
         )
-        .children(stop_orb(window, theme, cx))
         .child(circle_icon_button(
             "pod-voice-keyboard",
             CircleButtonStyle::new(Icon::Keyboard, "文字で入力", INNER_ORB, 14.),
@@ -167,26 +165,6 @@ fn transcript(window: &Window, theme: &Theme) -> gpui::Div {
         .text_color(color)
         .truncate()
         .child(text)
-}
-
-/// Interrupts a reply that is still being written or read aloud.
-fn stop_orb(window: &Window, theme: &Theme, cx: &Context<Window>) -> Option<AnyElement> {
-    if !window.conversation().running() && !window.playback.speaking() {
-        return None;
-    }
-    let pod = cx.entity();
-    Some(circle_icon_button(
-        "pod-stop-response",
-        CircleButtonStyle::new(Icon::Close, "応答を停止", INNER_ORB, 14.).tone(Tone::Danger),
-        theme,
-        move |_, cx| {
-            pod.update(cx, |window, cx| {
-                window.playback.interrupt();
-                voice::stop_response(window);
-                cx.notify();
-            })
-        },
-    ))
 }
 
 /// The borderless input pill, whose send orb brightens once there is text.

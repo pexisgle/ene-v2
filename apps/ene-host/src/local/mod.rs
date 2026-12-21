@@ -1308,22 +1308,12 @@ pub(crate) async fn apply(actor: &mut crate::actor::Actor, applied: Applied) -> 
             crate::store::get::<w::Connection>(&mut db, "connection", CONNECTION_ID).await?
         };
         if existing.is_none_or(|existing| !existing.enabled || existing.endpoint != ENDPOINT) {
-            actor
-                .put_connection(w::ConnectionChange {
-                    connection: Some(connection()).into(),
-                    ..Default::default()
-                })
-                .await?;
+            actor.put_connection(connection()).await?;
         }
         if !applied.companion_id.is_empty() {
             let mut companion = actor.companion(&applied.companion_id).await?;
             assign(&mut companion.models, &applied.choices);
-            actor
-                .put_companion(w::CompanionChange {
-                    companion: Some(companion).into(),
-                    ..Default::default()
-                })
-                .await?;
+            actor.put_companion(companion).await?;
         }
         Ok(())
     }

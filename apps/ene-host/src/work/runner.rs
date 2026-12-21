@@ -375,18 +375,14 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
     let (host, running) = Actor::start(state.path().to_owned()).await?;
     host.call(|actor| {
         Box::pin(async move {
-            let request = w::ConnectionChange {
-                connection: Some(w::Connection {
-                    id: "fixture".into(),
-                    name: "Fixture".into(),
-                    endpoint: "http://127.0.0.1:1234/mcp".into(),
-                    kind: w::ProviderKind::McpHttp.into(),
-                    enabled: true,
-                    mcp_tools: Some(w::McpToolScope {
-                        names: vec!["list".into()],
-                        ..Default::default()
-                    })
-                    .into(),
+            let request = w::Connection {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                endpoint: "http://127.0.0.1:1234/mcp".into(),
+                kind: w::ProviderKind::McpHttp.into(),
+                enabled: true,
+                mcp_tools: Some(w::McpToolScope {
+                    names: vec!["list".into()],
                     ..Default::default()
                 })
                 .into(),
@@ -397,7 +393,7 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
             actor
                 .delete_record(
                     "connection",
-                    w::DeleteRequest {
+                    w::Id {
                         id: previous.id.clone(),
                         ..Default::default()
                     },

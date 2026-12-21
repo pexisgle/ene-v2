@@ -158,16 +158,12 @@ impl Fixture {
 /// the quick reply role on a model of its own.
 async fn seed_two_stage(actor: &mut Actor, endpoint: String, roles: &[Role]) -> Result<()> {
     let connection = actor
-        .put_connection(w::ConnectionChange {
-            connection: Some(w::Connection {
-                name: "fixture".into(),
-                endpoint,
-                enabled: true,
-                kind: w::ProviderKind::Model.into(),
-                adapter: "openai-compatible".into(),
-                ..Default::default()
-            })
-            .into(),
+        .put_connection(w::Connection {
+            name: "fixture".into(),
+            endpoint,
+            enabled: true,
+            kind: w::ProviderKind::Model.into(),
+            adapter: "openai-compatible".into(),
             ..Default::default()
         })
         .await?;
@@ -184,12 +180,7 @@ async fn seed_two_stage(actor: &mut Actor, endpoint: String, roles: &[Role]) -> 
             },
             ..Default::default()
         }));
-    actor
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    actor.put_companion(companion).await?;
     Ok(())
 }
 
@@ -198,7 +189,7 @@ async fn seed_two_stage(actor: &mut Actor, endpoint: String, roles: &[Role]) -> 
 async fn activate_fixture_device(actor: &mut Actor) -> Result<()> {
     crate::device::register_device(
         actor,
-        device_change(w::Device {
+        w::Device {
             id: "fixture-desktop".into(),
             capabilities: vec![
                 w::Capability {
@@ -213,7 +204,7 @@ async fn activate_fixture_device(actor: &mut Actor) -> Result<()> {
                 },
             ],
             ..Default::default()
-        }),
+        },
     )
     .await?;
     crate::device::grants::set(
@@ -664,12 +655,7 @@ async fn a_group_of_companions_never_opens_with_a_quick_reply() -> Result<()> {
                 let mut second = actor.companion("ene").await?;
                 second.id = "second".into();
                 second.name = "セカンド".into();
-                actor
-                    .put_companion(w::CompanionChange {
-                        companion: Some(second).into(),
-                        ..Default::default()
-                    })
-                    .await?;
+                actor.put_companion(second).await?;
                 Ok(())
             })
         })

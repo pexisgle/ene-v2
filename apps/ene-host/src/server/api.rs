@@ -27,7 +27,7 @@ pub(super) fn router(host: Host, guard: auth::Guard) -> axum::Router {
     let router = w::HostServiceExt::register(api.clone(), connectrpc::Router::new());
     let router = w::ChatServiceExt::register(api.clone(), router);
     let router = w::SettingsServiceExt::register(api.clone(), router);
-    let router = w::WorkServiceExt::register(api.clone(), router);
+    let router = w::DebugServiceExt::register(api.clone(), router);
     let router = w::VoiceServiceExt::register(api.clone(), router);
     let router = w::ClientServiceExt::register(api.clone(), router);
     let router = w::LocalRuntimeServiceExt::register(api, router);
@@ -110,33 +110,18 @@ mod local;
 mod settings;
 
 impl w::HostService for Api {
-    unary!(get_snapshot, w::Empty, w::Snapshot, |actor, _req| actor
-        .snapshot()
+    unary!(put_character, w::Character, w::Character, |actor, req| {
+        actor.put_character(req).await
+    });
+    unary!(delete_character, w::Id, w::Empty, |actor, req| actor
+        .delete_record("character", req)
         .await);
-    unary!(
-        put_character,
-        w::CharacterChange,
-        w::Character,
-        |actor, req| actor.put_character(req).await
-    );
-    unary!(
-        delete_character,
-        w::DeleteRequest,
-        w::Empty,
-        |actor, req| actor.delete_record("character", req).await
-    );
-    unary!(
-        put_companion,
-        w::CompanionChange,
-        w::Companion,
-        |actor, req| actor.put_companion(req).await
-    );
-    unary!(
-        delete_companion,
-        w::DeleteRequest,
-        w::Empty,
-        |actor, req| actor.delete_record("companion", req).await
-    );
+    unary!(put_companion, w::Companion, w::Companion, |actor, req| {
+        actor.put_companion(req).await
+    });
+    unary!(delete_companion, w::Id, w::Empty, |actor, req| actor
+        .delete_record("companion", req)
+        .await);
     async fn export_character(
         &self,
         _: RequestContext,
@@ -179,6 +164,57 @@ impl w::HostService for Api {
             .map_err(rpc)?;
         Response::ok(value)
     }
+    async fn subscribe(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, w::Empty>,
+    ) -> ServiceResult<ServiceStream<w::Event>> {
+        let host = self.0.clone();
+        let stream: ServiceStream<w::Event> = Box::pin(async_stream::try_stream! {
+            // A subscriber that falls behind starts over from a fresh snapshot.
+            'subscribe: loop {
+                let (snapshot, mut events) = host
+                    .call(|actor| Box::pin(actor.subscribe()))
+                    .await
+                    .map_err(rpc)?;
+                yield snapshot;
+                loop {
+                    let event = tokio::select! {
+                        () = host.shutdown.cancelled() => break 'subscribe,
+                        event = events.recv() => event,
+                    };
+                    match event {
+                        Ok(event) => yield event,
+                        Err(RecvError::Lagged(_)) => continue 'subscribe,
+                        Err(RecvError::Closed) => break 'subscribe,
+                    }
+                }
+            }
+        });
+        Response::ok(stream)
+    }
+}
+
+impl w::ChatService for Api {
+    unary!(send, w::SendRequest, w::Receipt, |actor, req| actor
+        .send(req)
+        .await);
+    unary!(answer, w::ApprovalAnswer, w::Empty, |actor, req| {
+        crate::approval::answer(actor, req).await
+    });
+    unary!(get_history, w::HistoryRequest, w::History, |actor, req| {
+        actor.history(req).await
+    });
+}
+
+impl w::DebugService for Api {
+    unary!(list_work, w::Empty, w::WorkList, |actor, _req| {
+        let mut db = actor.db.acquire().await?;
+        Ok(w::WorkList {
+            items: store::list(&mut db, "work").await?,
+            ..Default::default()
+        })
+    });
     unary!(get_mind, w::Id, w::Mind, |actor, req| crate::memory::mind(
         actor, &req.id
     )
@@ -207,106 +243,12 @@ impl w::HostService for Api {
         |actor, req| crate::memory::change_memory(actor, req).await
     );
 
-    async fn preview(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, w::PreviewRequest>,
-    ) -> ServiceResult<w::Text> {
-        let request = request.to_owned_message();
-        let profile = request
-            .profile
-            .into_option()
-            .ok_or_else(|| ConnectError::invalid_argument("profile required"))?;
-        crate::configuration::validate_profile(&profile).map_err(rpc)?;
-        if request.input.trim().is_empty() || request.input.len() > 4096 {
-            return Err(ConnectError::invalid_argument("invalid preview input"));
-        }
-        let selection = request
-            .model
-            .into_option()
-            .ok_or_else(|| ConnectError::invalid_argument("model required"))?;
-        let (models, connection) = self.connection(selection.connection_id.clone()).await?;
-        let model = guarded(&self.0, models.model(selection, connection)).await?;
-        let system = format!(
-            "Reply once using the following fictional character profile.\n{}",
-            crate::character::persona(profile).prompt()
-        );
-        let text = guarded(&self.0, model.text(&system, &request.input)).await?;
-        Response::ok(w::Text {
-            text,
-            ..Default::default()
-        })
-    }
-
-    async fn subscribe(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, w::SubscribeRequest>,
-    ) -> ServiceResult<ServiceStream<w::Event>> {
-        let after = request.to_owned_message().after.into_option();
-        let host = self.0.clone();
-        let (initial, mut events) = host
-            .call(move |actor| Box::pin(async move { actor.subscribe_since(after).await }))
-            .await
-            .map_err(rpc)?;
-        let stream: ServiceStream<w::Event> = Box::pin(async_stream::try_stream! {
-            for event in initial {
-                yield event;
-            }
-            loop {
-                let event = tokio::select! {
-                    () = host.shutdown.cancelled() => break,
-                    event = events.recv() => event,
-                };
-                match event {
-                    Ok(event) => yield event,
-                    Err(RecvError::Lagged(_)) => {
-                        let (initial, fresh) = host
-                            .call(|actor| Box::pin(actor.subscribe_since(None)))
-                            .await
-                            .map_err(rpc)?;
-                        events = fresh;
-                        for event in initial {
-                            yield event;
-                        }
-                    }
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        });
-        Response::ok(stream)
-    }
-}
-
-impl w::ChatService for Api {
-    unary!(send, w::SendRequest, w::Receipt, |actor, req| actor
-        .send(req)
-        .await);
-    unary!(stop, w::StopRequest, w::Empty, |actor, req| actor
-        .stop_chat(req)
-        .await);
-    unary!(get_history, w::HistoryRequest, w::History, |actor, req| {
-        actor.history(req).await
-    });
-}
-
-impl w::WorkService for Api {
-    unary!(list, w::Empty, w::WorkList, |actor, _req| {
-        let mut db = actor.db.acquire().await?;
-        Ok(w::WorkList {
-            items: store::list(&mut db, "work").await?,
+    unary!(audit_history, w::AuditQuery, w::Audit, |actor, req| {
+        Ok(w::Audit {
+            items: store::audit_history(&actor.db, req.before, req.limit).await?,
             ..Default::default()
         })
     });
-    unary!(send, w::WorkInput, w::Receipt, |actor, req| actor
-        .send_work(req)
-        .await);
-    unary!(stop, w::StopRequest, w::Empty, |actor, req| actor
-        .end_work(req, false)
-        .await);
-    unary!(close, w::StopRequest, w::Empty, |actor, req| actor
-        .end_work(req, true)
-        .await);
 }
 
 impl w::ClientService for Api {
@@ -316,7 +258,7 @@ impl w::ClientService for Api {
         w::Device,
         |actor, req| crate::device::grants::set(actor, req).await
     );
-    unary!(register_device, w::DeviceChange, w::Device, |actor, req| {
+    unary!(register_device, w::Device, w::Device, |actor, req| {
         crate::device::register_device(actor, req).await
     });
     unary!(
@@ -1040,7 +982,7 @@ mod tests {
         let (endpoint, shutdown) = test_server().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let client = w::HostServiceClient::new(http, config);
-        let mut stream = client.subscribe(w::SubscribeRequest::default()).await?;
+        let mut stream = client.subscribe(w::Empty::default()).await?;
         let Some(first) = stream.message::<w::Event>().await? else {
             anyhow::bail!("missing first snapshot");
         };
@@ -1050,7 +992,7 @@ mod tests {
         assert_eq!(snapshot.companions[0].id, "ene");
         let (http, config) = w::connect(&endpoint, "wrong-token")?;
         let error = w::HostServiceClient::new(http, config)
-            .get_snapshot(w::Empty::default())
+            .delete_companion(w::Id::default())
             .await
             .expect_err("a wrong token must be rejected");
         assert_eq!(error.code, connectrpc::ErrorCode::Unauthenticated);
@@ -1067,13 +1009,9 @@ mod tests {
         let voice = w::VoiceServiceClient::new(http, config);
         for dev in ["dev-a", "dev-b"] {
             clients
-                .register_device(w::DeviceChange {
-                    device: Some(w::Device {
-                        id: dev.into(),
-                        label: dev.into(),
-                        ..Default::default()
-                    })
-                    .into(),
+                .register_device(w::Device {
+                    id: dev.into(),
+                    label: dev.into(),
                     ..Default::default()
                 })
                 .await?;

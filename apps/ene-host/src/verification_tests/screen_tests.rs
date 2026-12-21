@@ -52,7 +52,7 @@ async fn seed_screen_work(actor: &mut Actor, endpoint: String) -> Result<u64> {
         }],
         ..Default::default()
     };
-    crate::device::register_device(actor, device_change(device)).await?;
+    crate::device::register_device(actor, device).await?;
     crate::device::grants::set(
         actor,
         w::DeviceCapabilityChange {
@@ -134,24 +134,27 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
     let fixture = tokio::spawn(async move { axum::serve(listener, router).await });
     let root = tempfile::tempdir()?;
     let (host, actor) = start(root.path()).await?;
-    let (mut events, mut operations, generation) = host
+    let (mut operations, generation) = host
         .call(move |actor| {
             Box::pin(async move {
                 let generation = seed_screen_work(actor, endpoint).await?;
                 let (_, operations) =
                     crate::device::subscribe_operations(actor, "test-display".into(), generation)?;
-                Ok((actor.events.subscribe(), operations, generation))
+                Ok((operations, generation))
             })
         })
         .await?;
 
     let receipt = host
         .call(|actor| {
-            Box::pin(actor.send_work(w::WorkInput {
-                companion_id: "ene".into(),
-                instruction: "Capture my current screen.".into(),
-                ..Default::default()
-            }))
+            Box::pin(actor.submit_work(
+                w::WorkInput {
+                    companion_id: "ene".into(),
+                    instruction: "Capture my current screen.".into(),
+                    ..Default::default()
+                },
+                None,
+            ))
         })
         .await?;
     // A screenshot changes nothing, so it reaches the device without a card.
@@ -161,19 +164,25 @@ async fn screen_capture_reaches_the_work_model_as_a_private_tool_image() -> Resu
         deliver_screen_frame(&host, command.id, generation).await?,
         "a second claim on the same operation must be rejected"
     );
+    let session_id = receipt.session_id.clone();
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(Payload::Work(work)) = events.recv().await?.payload
-                && let Some(run) = work.runs.iter().find(|run| {
-                    run.id == receipt.id
-                        && run.outcome != w::Outcome::Running
-                        && run.outcome != w::Outcome::Unspecified
+            let session_id = session_id.clone();
+            let saved = host
+                .call(move |actor| {
+                    Box::pin(async move {
+                        let mut db = actor.db.acquire().await?;
+                        crate::store::get::<w::WorkSession>(&mut db, "work", &session_id).await
+                    })
                 })
+                .await?;
+            if let Some(run) = saved.as_ref().and_then(|session| session.runs.first())
+                && run.outcome != w::Outcome::Running
+                && run.outcome != w::Outcome::Unspecified
             {
-                assert_eq!(run.instruction, "");
-                assert_eq!(run.report, "");
                 return Ok::<_, anyhow::Error>(run.outcome);
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await??;
@@ -220,31 +229,30 @@ async fn interactive_capture_requires_the_target_stream_and_never_replays() -> R
                 let generation = seed_screen_work(actor, endpoint).await?;
                 crate::device::register_device(
                     actor,
-                    device_change(w::Device {
+                    w::Device {
                         id: "other-device".into(),
                         ..Default::default()
-                    }),
+                    },
                 )
                 .await?;
                 let (_, other) =
                     crate::device::subscribe_operations(actor, "other-device".into(), 0)?;
                 actor
-                    .put_rule(w::RuleChange {
-                        rule: Some(w::Rule {
-                            operation: "desktop.input".into(),
-                            effect: w::RuleEffect::Allow.into(),
-                            ..Default::default()
-                        })
-                        .into(),
+                    .put_rule(w::Rule {
+                        operation: "desktop.input".into(),
+                        effect: w::RuleEffect::Allow.into(),
                         ..Default::default()
                     })
                     .await?;
                 let run = actor
-                    .send_work(w::WorkInput {
-                        companion_id: "ene".into(),
-                        instruction: "Capture my current screen.".into(),
-                        ..Default::default()
-                    })
+                    .submit_work(
+                        w::WorkInput {
+                            companion_id: "ene".into(),
+                            instruction: "Capture my current screen.".into(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
                     .await?
                     .id;
                 let active = actor

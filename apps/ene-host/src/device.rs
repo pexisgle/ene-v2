@@ -74,14 +74,8 @@ pub(crate) fn subscribe_operations(
     Ok((pending, receiver))
 }
 
-pub(crate) async fn register_device(
-    actor: &mut Actor,
-    request: w::DeviceChange,
-) -> Result<w::Device> {
-    let mut device = request
-        .device
-        .into_option()
-        .ok_or_else(|| invalid("device is missing"))?;
+pub(crate) async fn register_device(actor: &mut Actor, request: w::Device) -> Result<w::Device> {
+    let mut device = request;
     let mut db = actor.db.acquire().await?;
     if device.id.is_empty() {
         device.id = id();
@@ -468,17 +462,13 @@ mod tests {
                 Box::pin(async move {
                     register_device(
                         actor,
-                        w::DeviceChange {
-                            device: Some(w::Device {
-                                id: "test-device".into(),
-                                capabilities: vec![w::Capability {
-                                    name: "work.read".into(),
-                                    schema_json: json!({"type":"object"}).to_string(),
-                                    ..Default::default()
-                                }],
+                        w::Device {
+                            id: "test-device".into(),
+                            capabilities: vec![w::Capability {
+                                name: "work.read".into(),
+                                schema_json: json!({"type":"object"}).to_string(),
                                 ..Default::default()
-                            })
-                            .into(),
+                            }],
                             ..Default::default()
                         },
                     )
@@ -503,13 +493,9 @@ mod tests {
                     )
                     .await?;
                     actor
-                        .put_rule(w::RuleChange {
-                            rule: Some(w::Rule {
-                                operation: "work.read".into(),
-                                effect: w::RuleEffect::Allow.into(),
-                                ..Default::default()
-                            })
-                            .into(),
+                        .put_rule(w::Rule {
+                            operation: "work.read".into(),
+                            effect: w::RuleEffect::Allow.into(),
                             ..Default::default()
                         })
                         .await?;

@@ -66,13 +66,6 @@ pub(crate) fn body_operation_stream(
     Ok(rx)
 }
 
-fn rule_change(rule: w::Rule) -> w::RuleChange {
-    w::RuleChange {
-        rule: Some(rule).into(),
-        ..Default::default()
-    }
-}
-
 fn remember(text: &str, importance: u32) -> w::MemoryChange {
     w::MemoryChange {
         operation: w::memory_change::Operation::Remember.into(),
@@ -83,13 +76,6 @@ fn remember(text: &str, importance: u32) -> w::MemoryChange {
             ..Default::default()
         })
         .into(),
-        ..Default::default()
-    }
-}
-
-fn device_change(device: w::Device) -> w::DeviceChange {
-    w::DeviceChange {
-        device: Some(device).into(),
         ..Default::default()
     }
 }
@@ -243,15 +229,13 @@ async fn a_recreated_rule_takes_a_new_revision_and_the_last_write_wins() -> Resu
     let (_root, host, running) = boot().await?;
     host.call(|actor| {
         Box::pin(async {
-            let change = |mode: w::RuleEffect| {
-                rule_change(w::Rule {
-                    operation: "work.read".into(),
-                    effect: mode.into(),
-                    ..Default::default()
-                })
+            let change = |mode: w::RuleEffect| w::Rule {
+                operation: "work.read".into(),
+                effect: mode.into(),
+                ..Default::default()
             };
             let old = actor.put_rule(change(w::RuleEffect::Allow)).await?;
-            let delete = w::DeleteRequest {
+            let delete = w::Id {
                 id: old.id.clone(),
                 ..Default::default()
             };
@@ -312,7 +296,8 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
 }
 
 #[tokio::test]
-async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapshot() -> Result<()> {
+async fn cancelling_dialogue_removes_its_pending_approval_and_publishes_the_snapshot() -> Result<()>
+{
     let (_root, host, running) = boot().await?;
     host.call(|actor| Box::pin(async {
         let generation = seed_dialogue_activation(actor).await?;
@@ -332,10 +317,7 @@ async fn stopping_dialogue_removes_its_pending_approval_and_publishes_the_snapsh
         }, action).await?;
         assert_eq!(actor.snapshot().await?.approvals.len(), 1);
         let mut events = actor.events.subscribe();
-        actor.stop_chat(w::StopRequest {
-            id: "ene".into(),
-            ..Default::default()
-        }).await?;
+        actor.cancel_turn("ene").await;
         assert!(cancel.is_cancelled());
         assert!(actor.approvals.pending.is_empty());
         assert!(matches!(
@@ -387,16 +369,12 @@ async fn seed_models(
     image_input: Option<bool>,
 ) -> Result<w::Companion> {
     let connection = actor
-        .put_connection(w::ConnectionChange {
-            connection: Some(w::Connection {
-                name: "fixture".into(),
-                endpoint,
-                enabled: true,
-                kind: w::ProviderKind::Model.into(),
-                adapter: "openai-compatible".into(),
-                ..Default::default()
-            })
-            .into(),
+        .put_connection(w::Connection {
+            name: "fixture".into(),
+            endpoint,
+            enabled: true,
+            kind: w::ProviderKind::Model.into(),
+            adapter: "openai-compatible".into(),
             ..Default::default()
         })
         .await?;
@@ -410,12 +388,7 @@ async fn seed_models(
             image_input,
             ..Default::default()
         }));
-    actor
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await
+    actor.put_companion(companion).await
 }
 
 /// Points the companion's dialogue model at the streaming fixture and pins one
@@ -431,7 +404,7 @@ async fn seed_streamed_dialogue(actor: &mut Actor, base: String) -> Result<()> {
 async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
     crate::device::register_device(
         actor,
-        device_change(w::Device {
+        w::Device {
             id: "fixture-desktop".into(),
             eyes_enabled: true,
             capabilities: vec![w::Capability {
@@ -440,7 +413,7 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
                 ..Default::default()
             }],
             ..Default::default()
-        }),
+        },
     )
     .await?;
     crate::device::grants::set(
@@ -674,12 +647,7 @@ async fn seed_embedding_role(actor: &mut Actor) -> Result<()> {
         role: Role::Embedding.into(),
         ..companion.models[0].clone()
     });
-    actor
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    actor.put_companion(companion).await?;
     Ok(())
 }
 
@@ -767,11 +735,14 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
                 seed_streamed_dialogue(actor, base).await?;
                 seed_embedding_role(actor).await?;
                 actor
-                    .send_work(w::WorkInput {
-                        companion_id: "ene".into(),
-                        instruction: "summarize the notes".into(),
-                        ..Default::default()
-                    })
+                    .submit_work(
+                        w::WorkInput {
+                            companion_id: "ene".into(),
+                            instruction: "summarize the notes".into(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
                     .await
             })
         })
@@ -785,20 +756,10 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
         Duration::from_secs(3),
         host.call(move |actor| {
             Box::pin(async move {
-                let active = actor.snapshot().await?.work;
-                assert_eq!(active.len(), 1);
-                assert_eq!(active[0].runs[0].outcome, w::Outcome::Running);
-                assert_eq!(active[0].runs[0].instruction, "");
-                actor
-                    .end_work(
-                        w::StopRequest {
-                            id: receipt.session_id.clone(),
-                            ..Default::default()
-                        },
-                        false,
-                    )
-                    .await?;
-                assert_eq!(actor.snapshot().await?.work, []);
+                let active = &actor.work[&receipt.session_id].session;
+                assert_eq!(active.runs[0].outcome, w::Outcome::Running);
+                actor.stop_session(&receipt.session_id, None).await?;
+                assert!(actor.work.is_empty());
                 let mut db = actor.db.acquire().await?;
                 let saved: w::WorkSession = crate::store::get(&mut db, "work", &receipt.session_id)
                     .await?
@@ -1287,12 +1248,7 @@ async fn choose_dialogue_effort(actor: &mut Actor, effort: w::ReasoningEffort) -
             model.reasoning_effort = effort.into();
         }
     }
-    actor
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    actor.put_companion(companion).await?;
     Ok(())
 }
 
@@ -1586,16 +1542,12 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
                 Box::pin(async move {
                     seed_models(actor, format!("{base}/v1"), &[Role::Dialogue], None).await?;
                     let speech = actor
-                        .put_connection(w::ConnectionChange {
-                            connection: Some(w::Connection {
-                                name: "slow speech".into(),
-                                adapter: "voicevox".into(),
-                                endpoint: base,
-                                enabled: true,
-                                kind: w::ProviderKind::Model.into(),
-                                ..Default::default()
-                            })
-                            .into(),
+                        .put_connection(w::Connection {
+                            name: "slow speech".into(),
+                            adapter: "voicevox".into(),
+                            endpoint: base,
+                            enabled: true,
+                            kind: w::ProviderKind::Model.into(),
                             ..Default::default()
                         })
                         .await?;
@@ -1606,12 +1558,7 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
                         model: "3".into(),
                         ..Default::default()
                     });
-                    actor
-                        .put_companion(w::CompanionChange {
-                            companion: Some(companion).into(),
-                            ..Default::default()
-                        })
-                        .await?;
+                    actor.put_companion(companion).await?;
                     Ok(actor.events.subscribe())
                 })
             }
