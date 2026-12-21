@@ -252,7 +252,17 @@ impl Rule {
     /// Whether this rule covers `intent`. An allow pattern must cover every
     /// subject and never one that climbs out with `..`; an ask or deny pattern
     /// needs only one, so a call cannot hide a subject from it.
+    ///
+    /// A call that runs a command is allowed only by an allow bound to its
+    /// exact arguments, the way [`always_arguments`] binds one: an allow for
+    /// the tool alone would cover every command it may ever run.
     pub fn matches(&self, intent: &PermissionIntent) -> bool {
+        if self.effect == RuleEffect::Allow
+            && self.arguments.is_none()
+            && always_arguments(intent).is_some()
+        {
+            return false;
+        }
         if !operation_matches(&self.operation, &intent.operation)
             || !(self.receiver.is_empty() || self.receiver == intent.receiver)
             || self
@@ -518,6 +528,62 @@ mod tests {
         let declared = intent("work.run", json!({"command": "ls"}))?
             .subject(Subject::Command(vec!["ls".into()]));
         assert_eq!(always_arguments(&declared), Some(declared.arguments()));
+        Ok(())
+    }
+
+    /// An allow that names no arguments covers the tool, not every command it
+    /// may ever run: a call that declares a command is allowed only by an
+    /// allow bound to its exact arguments.
+    #[test]
+    fn an_allow_without_arguments_covers_no_command() -> Result<()> {
+        let ls = intent("work.run", json!({"command": "ls"}))?
+            .subject(Subject::Command(vec!["ls".into()]));
+        let bare = rule("work.run", "", RuleEffect::Allow);
+        assert!(
+            !bare.matches(&ls),
+            "an allow for the tool alone would cover every command"
+        );
+        assert_eq!(
+            evaluate(&ls, std::slice::from_ref(&bare), Mode::Standard),
+            Gate::Ask
+        );
+        // The same operation without a declared command is still covered.
+        let guessed = intent("work.run", json!({"command": "ls"}))?;
+        assert!(bare.matches(&guessed));
+        assert_eq!(
+            evaluate(&guessed, std::slice::from_ref(&bare), Mode::Standard),
+            Gate::Allow
+        );
+        // Bound to the exact arguments, the allow covers exactly that command.
+        let bound = Rule {
+            arguments: always_arguments(&ls).cloned(),
+            ..bare.clone()
+        };
+        assert!(bound.matches(&ls));
+        assert_eq!(
+            evaluate(&ls, std::slice::from_ref(&bound), Mode::Standard),
+            Gate::Allow
+        );
+        let rm =
+            intent("work.run", json!({"command": "rm -rf ."}))?.subject(Subject::Command(vec![
+                "rm".into(),
+                "-rf".into(),
+                ".".into(),
+            ]));
+        assert!(!bound.matches(&rm));
+        // An ask or a deny still holds every command of the tool.
+        let deny = rule("work.run", "", RuleEffect::Deny);
+        assert!(deny.matches(&ls));
+        assert_eq!(
+            evaluate(&ls, std::slice::from_ref(&deny), Mode::Standard),
+            Gate::Deny
+        );
+        let ask = rule("work.run", "", RuleEffect::Ask);
+        assert!(ask.matches(&ls));
+        assert_eq!(
+            evaluate(&ls, std::slice::from_ref(&ask), Mode::Standard),
+            Gate::Ask
+        );
         Ok(())
     }
 

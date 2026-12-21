@@ -315,16 +315,25 @@ fn account(plugin: &str, key: &str) -> String {
     format!("plugin/{plugin}/{key}")
 }
 
+/// The plugins on disk, from the folders the person installs and from the
+/// host's own `host-plugins` folder.
 async fn discover(state: &Path) -> Result<Vec<Found>> {
-    let roots = roots(state);
+    discover_in(state, bundled_root()).await
+}
+
+/// [`discover`], with the folder the host ships its plugins in given by the
+/// caller, so a test can say what the host ships.
+async fn discover_in(state: &Path, bundled: Option<PathBuf>) -> Result<Vec<Found>> {
+    let roots = roots(state, bundled);
     tokio::task::spawn_blocking(move || {
         let mut found = Vec::new();
         for (root, bundled) in roots {
             found.extend(read_root(&root, bundled));
         }
         // A plugin the host already ships wins over an installed copy of the
-        // same id, which installing refuses anyway.
-        found.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id).then(a.bundled.cmp(&b.bundled)));
+        // same id, which installing refuses anyway: the sort puts the bundled
+        // copy first, and the first one of an id is the one kept.
+        found.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id).then(b.bundled.cmp(&a.bundled)));
         let mut unique: Vec<Found> = Vec::new();
         for plugin in found {
             match unique.last() {
@@ -372,9 +381,9 @@ fn read_root(root: &Path, bundled: bool) -> Vec<Found> {
 
 /// The folders plugins are read from: the ones the person installs, then the
 /// host's own.
-fn roots(state: &Path) -> Vec<(PathBuf, bool)> {
+fn roots(state: &Path, bundled: Option<PathBuf>) -> Vec<(PathBuf, bool)> {
     let mut roots = vec![(state.join("plugins"), false)];
-    roots.extend(bundled_root().map(|root| (root, true)));
+    roots.extend(bundled.map(|root| (root, true)));
     roots
 }
 
@@ -930,6 +939,90 @@ mod tests {
 
     async fn bundled_ids_of(host: &Host) -> Result<Vec<String>> {
         host.call(|actor| Box::pin(bundled_ids(actor))).await
+    }
+
+    /// Writes `<root>/<id>/plugin.json` with `manifest`.
+    fn folder(root: &Path, id: &str, manifest: &str) -> Result<PathBuf> {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("plugin.json"), manifest)?;
+        Ok(dir)
+    }
+
+    /// A plugin the host ships with wins over an installed copy of the same
+    /// id: the installed copy would otherwise inherit the bundled record's
+    /// switch and rules, and the install refusal would no longer see the id.
+    #[tokio::test]
+    async fn a_bundled_plugin_wins_over_an_installed_copy_with_its_id() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let bundled = tempfile::tempdir()?;
+        let installed = folder(
+            &state.path().join("plugins"),
+            "acme",
+            r#"{"id":"acme","name":"Acme (installed)","hooks":{"after_tool":[["true"]]}}"#,
+        )?;
+        let shipped = folder(
+            bundled.path(),
+            "acme",
+            r#"{"id":"acme","name":"Acme","providers":[]}"#,
+        )?;
+        let found = discover_in(state.path(), Some(bundled.path().to_owned())).await?;
+        let [acme] = found.as_slice() else {
+            anyhow::bail!("one plugin expected, found {}", found.len());
+        };
+        assert_eq!(acme.manifest.id, "acme");
+        assert!(acme.bundled, "the copy the host ships with wins");
+        assert_eq!(acme.dir, shipped, "read from the host's own folder");
+        assert_eq!(acme.manifest.name, "Acme");
+        assert_ne!(acme.dir, installed);
+        Ok(())
+    }
+
+    /// The refusal to install over a plugin the host ships with still sees the
+    /// id when a folder of the same id sits among the installed ones.
+    ///
+    /// The actor reads the host's own folder itself, so this pins the bundled
+    /// id the host really ships.
+    #[tokio::test]
+    async fn an_installed_copy_does_not_hide_a_bundled_plugin_from_the_refusal() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let shadow = folder(
+            &state.path().join("plugins"),
+            "web-search",
+            r#"{"id":"web-search","name":"Web search (installed)","providers":[]}"#,
+        )?;
+        let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
+        assert!(
+            bundled_ids_of(&host)
+                .await?
+                .contains(&"web-search".to_owned()),
+            "a folder with the bundled id does not hide it"
+        );
+        // The record the shadowed folder is listed with is the bundled one.
+        let listed = host
+            .call(|actor| Box::pin(sync(&actor.db, &actor.state)))
+            .await?;
+        let search = listed
+            .iter()
+            .find(|plugin| plugin.id == "web-search")
+            .context("web-search")?;
+        assert!(search.bundled);
+        let bundled: Manifest = serde_json::from_slice(&std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host-plugins/web-search/plugin.json"),
+        )?)?;
+        assert_eq!(search.label, bundled.name);
+        assert_ne!(search.label, "Web search (installed)");
+        // Installing over the bundled plugin is refused all the same.
+        let overwrite = w::PluginChange {
+            id: "web-search".into(),
+            archive: Some(zipped(&[(
+                "plugin.json",
+                &std::fs::read_to_string(shadow.join("plugin.json"))?,
+            )])?),
+            ..Default::default()
+        };
+        assert!(put_plugin(&host, overwrite).await.is_err());
+        off(&host, running).await
     }
 
     /// A secret is kept without ever coming back, and a value the settings of

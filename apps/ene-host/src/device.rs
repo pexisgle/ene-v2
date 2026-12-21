@@ -333,8 +333,9 @@ pub(crate) async fn hello(
 /// A plugin carries its revision in its capability schemas, so an edited or
 /// replaced plugin declares different ones: it is another receiver, and the
 /// approval a person gave the old one does not carry over. Its standing
-/// allows, its group grant and any waiting card go, and an approval taken
-/// before the re-declaration fails its last check.
+/// allows, its group grant and any waiting card go, an approval taken
+/// before the re-declaration fails its last check, and a call it had already
+/// offered but not started is stopped rather than started on the new one.
 async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String)]) -> Result<()> {
     let declared = actor
         .devices
@@ -359,6 +360,14 @@ async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String
     if operations.is_empty() {
         return Ok(());
     }
+    // A call already offered for one of the changed capabilities is never
+    // started on the new declaration: it was approved against the old one,
+    // whose allow is going now.
+    stop_where(actor, "The capability changed.", |dispatch| {
+        dispatch.device == device
+            && !dispatch.started
+            && operations.contains(&dispatch.operation.capability)
+    });
     grants::forget(actor, device, &groups).await?;
     crate::approval::revoke_capabilities(actor, device, &operations).await
 }

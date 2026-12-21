@@ -568,6 +568,66 @@ async fn an_edited_plugin_is_a_different_receiver_and_is_allowed_again() -> Resu
     Ok(())
 }
 
+/// A capability redeclared with another schema is another receiver: a call
+/// already offered for the old one is stopped rather than started on the new
+/// one, whose allow it was never approved against.
+#[tokio::test]
+async fn a_redeclared_capability_stops_the_call_it_had_not_started() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (id, answer) = fixture.offer("work.read").await?;
+    let offered = id.clone();
+    // The device says hello again, declaring `work.read` with another schema.
+    let mut inbox = fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                let (sender, inbox) = mpsc::unbounded_channel();
+                let changed = w::Capability {
+                    schema_json: json!({
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                    })
+                    .to_string(),
+                    ..capability("work.read")
+                };
+                let greeting = w::DeviceHello {
+                    id: "laptop".into(),
+                    capabilities: vec![changed, capability("body.motion")],
+                    ..Default::default()
+                };
+                hello(actor, next_number(), sender, greeting).await?;
+                assert!(
+                    !actor.device_ops.contains_key(&offered),
+                    "the offer for the old declaration is gone"
+                );
+                Ok(inbox)
+            })
+        })
+        .await?;
+    // The device is told to stop, and never hears a start.
+    assert_eq!(ids(&sent(&mut inbox)), [("cancel", id.clone())]);
+    // Nothing ran, so the run hears the call did nothing.
+    let answer = answer.await?;
+    assert_eq!(answer.outcome, w::Outcome::Failed);
+    assert!(
+        answer.result_json.contains("capability changed"),
+        "{}",
+        answer.result_json
+    );
+    // And it is never started on the new declaration.
+    let offered = id.clone();
+    fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                assert!(claim(actor, "laptop", &offered).is_err());
+                Ok(())
+            })
+        })
+        .await?;
+    fixture.stop().await
+}
+
 #[tokio::test]
 async fn a_changed_device_grant_default_applies_to_a_device_with_nothing_saved() -> Result<()> {
     let root = tempfile::tempdir()?;
