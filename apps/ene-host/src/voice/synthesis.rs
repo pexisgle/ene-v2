@@ -489,11 +489,8 @@ impl PhraseCache {
         self.evict();
     }
 
-    /// Forgets every remembered phrase.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the tests clear the phrase cache")
-    )]
+    /// Forgets every remembered phrase, so a test sees an empty cache.
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;

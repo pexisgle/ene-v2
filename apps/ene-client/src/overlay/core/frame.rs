@@ -47,7 +47,9 @@ impl AvatarFrameState {
         self.active.load(Ordering::Relaxed)
     }
 
-    #[cfg_attr(not(any(test, target_os = "linux")), expect(dead_code))]
+    /// Locks the avatar's frame where the screen lock was noticed; only Linux
+    /// watches the screen lock, and only a test drives it elsewhere.
+    #[cfg(any(test, target_os = "linux"))]
     pub fn set_locked(&self, locked: bool) {
         self.locked.store(locked, Ordering::Relaxed);
     }
