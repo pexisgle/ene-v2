@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use super::Chapter;
-use gpui::component::{Sizable as _, alert::Alert, scroll::ScrollableElement as _};
+use gpui::component::{Sizable as _, alert::Alert};
 
 pub(super) fn field_error(message: &'static str) -> Alert {
     let theme = Theme::strawberry_milk();
@@ -31,15 +31,13 @@ pub(super) fn field_error(message: &'static str) -> Alert {
         .border_color(theme.danger.alpha(0.35))
 }
 
-/// A bounded list of independent choices with native checkbox keyboard behaviour.
+/// A list of independent choices with native checkbox keyboard behaviour.
+///
+/// The list grows to fit every entry instead of scrolling inside a fixed
+/// height: the settings page itself scrolls, so no entry hides behind an inner
+/// scrollbar that is easy to miss.
 pub(super) fn checklist(id: &'static str) -> impl gpui::ParentElement + IntoElement {
-    div()
-        .w_full()
-        .max_h(px(216.))
-        .v_flex()
-        .gap(px(2.))
-        .overflow_y_scrollbar()
-        .id(id)
+    div().w_full().v_flex().gap(px(2.)).id(id)
 }
 
 pub(super) fn checkbox(
