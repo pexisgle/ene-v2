@@ -151,6 +151,7 @@ pub(crate) fn watch_capability() -> w::Capability {
                       report it as soon as it matches."
             .into(),
         schema_json: capability_schema::<Rule>().to_string(),
+        read_only: true,
         ..Default::default()
     }
 }

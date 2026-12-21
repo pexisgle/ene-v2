@@ -35,13 +35,19 @@ struct FileTool {
     run: fn(&Workspace, Value) -> Result<Output>,
 }
 
-// Declare each tool's advertised schema and parser together.
+// Declare each tool's advertised schema and parser together. A tool marked
+// `(read_only)` changes nothing, so the host runs it without approval.
 macro_rules! file_tools {
-    ($prefix:literal; $($name:literal: $args:ty, $description:literal, $run:expr;)+) => {
+    (@read_only) => { false };
+    (@read_only read_only) => { true };
+    ($prefix:literal; $($name:literal $(($read_only:ident))?: $args:ty, $description:literal, $run:expr;)+) => {
         pub(crate) const PREFIX: &str = $prefix;
         const FILE_TOOLS: &[FileTool] = &[$(FileTool {
             name: concat!($prefix, $name),
-            spec: |workspace| workspace.spec::<$args>($name, $description),
+            spec: |workspace| w::Capability {
+                read_only: file_tools!(@read_only $($read_only)?),
+                ..workspace.spec::<$args>($name, $description)
+            },
             run: |workspace, input| ($run)(workspace, &workspace.arguments::<$args>(input)?),
         }),+];
     };
@@ -49,17 +55,17 @@ macro_rules! file_tools {
 
 file_tools! {
     "work.";
-    "read": ene_workspace::ReadArgs, "Read text by line or a PNG, JPEG, GIF or WebP image.",
+    "read" (read_only): ene_workspace::ReadArgs, "Read text by line or a PNG, JPEG, GIF or WebP image.",
         Workspace::read;
     "write": ene_workspace::WriteArgs, "Create a UTF-8 file in an existing folder, or replace one whose revision was read.",
         Workspace::write;
     "edit": ene_workspace::EditArgs, "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.",
         Workspace::edit;
-    "grep": ene_workspace::GrepArgs, "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
+    "grep" (read_only): ene_workspace::GrepArgs, "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
         Workspace::grep;
-    "find": ene_workspace::FindArgs, "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
+    "find" (read_only): ene_workspace::FindArgs, "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
         Workspace::find;
-    "ls": ene_workspace::Browse, "List a directory. Path defaults to the workspace.",
+    "ls" (read_only): ene_workspace::Browse, "List a directory. Path defaults to the workspace.",
         Workspace::list;
 }
 

@@ -307,13 +307,18 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
 
 /// Whether the run (or the device activation) the call belongs to is still live.
 fn check_operation(actor: &Actor, companion: &str, run: &str, action: &Action) -> Result<()> {
-    let dialogue = action.device().is_some()
-        && (action.operation().starts_with("body.") || action.operation().starts_with("eye."))
-        && actor
-            .conversations
-            .turns
-            .get(companion)
-            .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());
+    let dialogue = action.device().is_some_and(|(device, _)| {
+        actor.devices.get(device.as_str()).is_some_and(|device| {
+            device
+                .capabilities
+                .iter()
+                .any(|capability| capability.name == action.operation() && capability.dialogue)
+        })
+    }) && actor
+        .conversations
+        .turns
+        .get(companion)
+        .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled());
     if !run.is_empty()
         && !dialogue
         && !actor.work.values().any(|work| {

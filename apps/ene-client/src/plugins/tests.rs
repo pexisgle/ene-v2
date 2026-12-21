@@ -60,7 +60,7 @@ async fn tools_run_with_their_arguments_and_move_the_avatar() -> Result<()> {
     let capabilities = plugin.capabilities();
     assert_eq!(capabilities[0].name, "body.plugin.party.double");
     assert!(capabilities[0].schema_json.contains("$comment"));
-    assert_eq!(capabilities[1].approval, Approval::AlwaysConfirm);
+    assert!(capabilities[0].read_only && !capabilities[1].read_only);
     let cancel = CancellationToken::new();
     let value = plugin
         .run_tool("body.plugin.party.double", json!({"n": 21}), "ene", &cancel)
