@@ -1,10 +1,8 @@
 use super::*;
-use crate::overlay::models::{
-    AvatarSource, InstalledModels, ModelSources, avatar_sources, bundled,
-};
+use crate::overlay::models::{InstalledModels, ModelSources};
 use connectrpc::ErrorCode;
 use sha2::{Digest as _, Sha256};
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 type Host = w::HostServiceClient<HttpClient>;
 
@@ -16,7 +14,7 @@ pub(crate) struct AvatarModels {
 #[derive(Clone)]
 struct Desired {
     appearance: Option<Arc<Appearance>>,
-    scale: f32,
+    sizes: AvatarSizes,
 }
 
 /// Only the avatar fields of a host snapshot.
@@ -26,33 +24,22 @@ struct Desired {
 /// avatar download.
 struct Appearance {
     snapshot: w::Snapshot,
-    remote: Option<Host>,
+    host: Option<Host>,
 }
 
 /// The fields model resolution reads, taken out of a full host snapshot.
-fn avatar_fields(snapshot: &w::Snapshot) -> (Vec<w::Character>, Vec<w::Companion>) {
-    let mut characters: Vec<_> = snapshot
-        .characters
-        .iter()
-        .map(|character| w::Character {
-            id: character.id.clone(),
-            avatar: character.avatar.clone(),
-            ..Default::default()
-        })
-        .collect();
-    characters.sort_by(|left, right| left.id.cmp(&right.id));
+fn avatar_fields(snapshot: &w::Snapshot) -> Vec<w::Companion> {
     let mut companions: Vec<_> = snapshot
         .companions
         .iter()
         .map(|companion| w::Companion {
             id: companion.id.clone(),
-            character_id: companion.character_id.clone(),
-            avatar_override: companion.avatar_override.clone(),
+            avatar: companion.avatar.clone(),
             ..Default::default()
         })
         .collect();
     companions.sort_by(|left, right| left.id.cmp(&right.id));
-    (characters, companions)
+    companions
 }
 
 impl AvatarModels {
@@ -60,11 +47,11 @@ impl AvatarModels {
         renderer: Renderer,
         assets: PathBuf,
         model: Option<PathBuf>,
-        scale: f32,
+        sizes: AvatarSizes,
     ) -> Self {
         let (desired, changes) = watch::channel(Desired {
             appearance: None,
-            scale,
+            sizes,
         });
         Self {
             desired,
@@ -72,29 +59,30 @@ impl AvatarModels {
         }
     }
 
-    pub(crate) fn snapshot(&self, snapshot: &w::Snapshot, remote: Option<&Host>) {
-        let (characters, companions) = avatar_fields(snapshot);
+    pub(crate) fn snapshot(&self, snapshot: &w::Snapshot, host: Option<&Host>) {
+        let companions = avatar_fields(snapshot);
         self.desired.send_if_modified(|desired| {
-            if desired.appearance.as_ref().is_some_and(|previous| {
-                previous.snapshot.characters == characters
-                    && previous.snapshot.companions == companions
-            }) {
+            if desired
+                .appearance
+                .as_ref()
+                .is_some_and(|previous| previous.snapshot.companions == companions)
+            {
                 return false;
             }
             desired.appearance = Some(Arc::new(Appearance {
                 snapshot: w::Snapshot {
-                    characters,
                     companions,
                     ..Default::default()
                 },
-                remote: remote.cloned(),
+                host: host.cloned(),
             }));
             true
         });
     }
 
-    pub(super) fn resize(&self, scale: f32) {
-        self.desired.send_modify(|desired| desired.scale = scale);
+    pub(super) fn resize(&self, companion: Option<String>, percent: f32) {
+        self.desired
+            .send_modify(|desired| desired.sizes.set(companion, percent));
     }
 
     pub(super) fn disconnect(&self) {
@@ -121,7 +109,7 @@ async fn reconcile(
     let mut downloaded = HashMap::new();
     let mut retry = false;
     loop {
-        let Desired { appearance, scale } = changes.borrow_and_update().clone();
+        let Desired { appearance, sizes } = changes.borrow_and_update().clone();
         let generation = status.borrow_and_update().generation;
         if !source
             .as_ref()
@@ -133,10 +121,10 @@ async fn reconcile(
             retry = model.is_none()
                 && appearance
                     .as_ref()
-                    .is_some_and(|target| target.remote.is_some());
+                    .is_some_and(|target| target.host.is_some());
         }
         if let (Some(appearance), Some(generation)) = (appearance, generation) {
-            if retry && let Some(remote) = &appearance.remote {
+            if retry && let Some(host) = &appearance.host {
                 retry = tokio::select! {
                     biased;
                     changed = changes.changed() => {
@@ -147,7 +135,7 @@ async fn reconcile(
                         if changed.is_err() { return; }
                         continue;
                     },
-                    retry = resolve(remote, &appearance.snapshot, &mut downloaded) => retry,
+                    retry = resolve(host, &appearance.snapshot, &mut downloaded) => retry,
                 };
             }
             let _result = renderer
@@ -157,8 +145,7 @@ async fn reconcile(
                     &mut installed,
                     ModelSources {
                         assets: &assets,
-                        local: appearance.remote.is_none(),
-                        scale,
+                        sizes: &sizes,
                         override_model: model.as_deref(),
                         downloaded: &downloaded,
                     },
@@ -176,28 +163,27 @@ async fn reconcile(
     }
 }
 
+/// Fetches each avatar the companions use that is not cached yet. The same
+/// for the host on this PC and on another: an avatar is read by its ID and
+/// kept under it, and a body that does not match the ID is never used.
 async fn resolve(
-    clients: &Host,
+    host: &Host,
     snapshot: &w::Snapshot,
-    downloaded: &mut HashMap<AvatarSource, Option<PathBuf>>,
+    downloaded: &mut HashMap<String, Option<PathBuf>>,
 ) -> bool {
     let Some(dirs) = directories::ProjectDirs::from("", "", "ene") else {
         return false;
     };
     let cache = dirs.cache_dir().join("avatars");
     let mut retry = false;
-    let mut visited = HashSet::new();
-    for (_, key, name) in avatar_sources(snapshot) {
-        if name.is_empty()
-            || bundled(name).is_some()
-            || downloaded.contains_key(&key)
-            || !visited.insert(key.clone())
-        {
+    for companion in &snapshot.companions {
+        let id = companion.avatar.trim();
+        if id.is_empty() || downloaded.contains_key(id) {
             continue;
         }
-        match fetch(clients, &cache, &key).await {
+        match fetch(host, &cache, id).await {
             Ok(path) => {
-                downloaded.insert(key, path);
+                downloaded.insert(id.to_owned(), path);
             }
             Err(_) => retry = true,
         }
@@ -205,21 +191,23 @@ async fn resolve(
     retry
 }
 
-async fn fetch(clients: &Host, cache: &Path, source: &AvatarSource) -> Result<Option<PathBuf>> {
-    let (id, companion_id) = match source {
-        AvatarSource::Character(id) => (id.as_str(), ""),
-        AvatarSource::Companion(id) => ("", id.as_str()),
-    };
-    let result = clients
-        .export_character(w::ExportRequest {
+async fn fetch(host: &Host, cache: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let name = format!("{id}.vrm");
+    let path = cache.join(&name);
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    if path.is_file() {
+        return Ok(Some(path));
+    }
+    let result = host
+        .get_avatar(w::Id {
             id: id.into(),
-            companion_id: companion_id.into(),
-            avatar: true,
             ..Default::default()
         })
         .await;
-    let package = match result {
-        Ok(package) => package.into_owned(),
+    let data = match result {
+        Ok(avatar) => avatar.into_owned().data,
         Err(error) => match error.code {
             ErrorCode::InvalidArgument
             | ErrorCode::NotFound
@@ -229,26 +217,15 @@ async fn fetch(clients: &Host, cache: &Path, source: &AvatarSource) -> Result<Op
             _ => return Err(error.into()),
         },
     };
-    if package.avatar.is_empty() || package.avatar.len() > 32 * 1024 * 1024 {
+    if hex::encode(Sha256::digest(&data)) != id {
         return Ok(None);
     }
-    let name = format!(
-        "{}.vrm",
-        base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            Sha256::digest(&package.avatar)
-        )
-    );
     let cache = cache.to_owned();
     tokio::task::spawn_blocking(move || {
         if let Some(parent) = cache.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let dir = private_fs::PrivateDir::ensure(&cache)?;
-        let path = cache.join(&name);
-        if !path.is_file() {
-            dir.write_atomic_durable(&name, &package.avatar)?;
-        }
+        private_fs::PrivateDir::ensure(&cache)?.write_atomic_durable(&name, &data)?;
         Ok(Some(path))
     })
     .await?
@@ -279,13 +256,9 @@ mod tests {
             Ok::<_, std::io::Error>(())
         });
         let snapshot = w::Snapshot {
-            characters: vec![w::Character {
-                id: "custom".into(),
-                avatar: "custom.vrm".into(),
-                ..Default::default()
-            }],
             companions: vec![w::Companion {
-                character_id: "custom".into(),
+                id: "custom".into(),
+                avatar: "a".repeat(64),
                 ..Default::default()
             }],
             ..Default::default()
@@ -294,10 +267,8 @@ mod tests {
         assert!(resolve(&host, &snapshot, &mut downloaded).await);
         assert!(!resolve(&host, &snapshot, &mut downloaded).await);
         server.await??;
-        assert_eq!(
-            downloaded.get(&AvatarSource::Character("custom".into())),
-            Some(&None)
-        );
+        // The empty body does not match the ID, so it is never used.
+        assert_eq!(downloaded.get(&"a".repeat(64)), Some(&None));
         assert!(!resolve(&host, &snapshot, &mut downloaded).await);
         Ok(())
     }
@@ -306,7 +277,7 @@ mod tests {
     async fn appearance_changes_are_independent_of_other_host_events() -> Result<()> {
         let (desired, mut published) = watch::channel(Desired {
             appearance: None,
-            scale: 100.0,
+            sizes: AvatarSizes::default(),
         });
         let avatars = AvatarModels {
             desired,
@@ -323,9 +294,9 @@ mod tests {
         avatars.snapshot(&snapshot, None);
         assert!(!published.has_changed()?);
 
-        avatars.resize(120.0);
+        avatars.resize(Some("ene".into()), 120.0);
         let resized = published.borrow_and_update().clone();
-        assert_eq!(resized.scale, 120.0);
+        assert_eq!(resized.sizes.of("ene"), 120.0);
         assert!(Arc::ptr_eq(
             &first,
             &resized.appearance.context("resized appearance")?
@@ -346,7 +317,7 @@ mod tests {
     async fn only_avatar_fields_invalidate_downloads() -> Result<()> {
         let (desired, mut published) = watch::channel(Desired {
             appearance: None,
-            scale: 100.0,
+            sizes: AvatarSizes::default(),
         });
         let avatars = AvatarModels {
             desired,
@@ -355,12 +326,11 @@ mod tests {
         let mut snapshot = w::Snapshot {
             characters: vec![w::Character {
                 id: "ene".into(),
-                avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],
             companions: vec![w::Companion {
                 id: "companion".into(),
-                character_id: "ene".into(),
+                avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -372,14 +342,14 @@ mod tests {
             .clone()
             .context("initial appearance")?;
 
-        snapshot.characters[0].revision = 7;
+        snapshot.characters[0].name = "material".into();
         snapshot.companions[0].revision = 9;
         snapshot.companions[0].name = "renamed".into();
         snapshot.host_version = "changed".into();
         avatars.snapshot(&snapshot, None);
         assert!(!published.has_changed()?);
 
-        snapshot.characters[0].avatar = "custom.vrm".into();
+        snapshot.companions[0].avatar = "custom.vrm".into();
         avatars.snapshot(&snapshot, None);
         let changed = published
             .borrow_and_update()

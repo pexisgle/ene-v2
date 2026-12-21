@@ -1,7 +1,7 @@
 use crate::{
     actor::{Actor, id},
     configuration::validate_profile,
-    error::{invalid, missing},
+    error::invalid,
     store,
 };
 use anyhow::Result;
@@ -30,78 +30,60 @@ impl CharacterExport {
     }
 }
 
+/// Packs the chosen parts of a companion for distribution. Conversations,
+/// memories and keys are never part of it.
 pub(crate) async fn prepare_character_export(
     actor: &Actor,
     request: w::ExportRequest,
 ) -> Result<CharacterExport> {
-    if !request.companion_id.is_empty() {
-        if !request.id.is_empty() || !request.avatar || request.profile || request.voice {
-            return Err(invalid(
-                "companion export supports only the avatar override",
-            ));
-        }
-        let companion = actor.companion(&request.companion_id).await?;
-        let model = companion
-            .avatar_override
-            .as_option()
-            .and_then(|body| body.model.as_deref())
-            .filter(|model| !model.is_empty())
-            .ok_or_else(|| missing("companion avatar override not found"))?;
-        return Ok(CharacterExport {
-            package: w::CharacterPackage {
-                version: 1,
-                ..Default::default()
-            },
-            avatar: Some(PathBuf::from(model)),
-        });
-    }
-    let mut db = actor.db.acquire().await?;
-    let character = store::get::<w::Character>(&mut db, "character", &request.id)
-        .await?
-        .ok_or_else(|| missing("character not found"))?;
+    let companion = actor.companion(&request.companion_id).await?;
     let package = w::CharacterPackage {
         version: 1,
+        name: companion.name,
         profile: if request.profile {
-            character.profile
+            companion.profile
         } else {
             Default::default()
         },
-        voice: request.voice.then_some(character.voice),
-        voice_tuning: if request.voice {
-            character.voice_tuning
+        voices: if request.voice {
+            companion.voices
         } else {
-            Default::default()
+            Vec::new()
         },
         ..Default::default()
     };
     Ok(CharacterExport {
         package,
-        avatar: (request.avatar && !character.avatar.is_empty())
-            .then(|| PathBuf::from(character.avatar)),
+        avatar: request
+            .avatar
+            .then(|| avatar_path(&actor.state.join("avatars"), &companion.avatar))
+            .flatten(),
     })
 }
 
 /// A validated character import whose avatar is already stored by content,
 /// so a large model is never hashed or written on the host actor.
 pub(crate) struct CharacterImport {
-    character_id: String,
     package: w::CharacterPackage,
-    avatar: Option<PathBuf>,
+    avatar: Option<String>,
 }
 
 impl CharacterImport {
     /// Checks the package and stores its avatar under `avatars`. This blocks
     /// on hashing and file IO, so it runs on a blocking thread.
-    pub(crate) fn prepare(avatars: &Path, mut request: w::ImportRequest) -> Result<Self> {
-        let mut package = request
-            .package
-            .take()
-            .ok_or_else(|| invalid("character package required"))?;
+    pub(crate) fn prepare(avatars: &Path, mut package: w::CharacterPackage) -> Result<Self> {
         if package.version != 1 || package.avatar.len() > MAX_AVATAR_BYTES {
             return Err(invalid("unsupported character package"));
         }
-        if package.profile.is_set() {
-            validate_profile(&package.profile)?;
+        if package.name.trim().is_empty()
+            || (!package.profile.is_set() && package.avatar.is_empty() && package.voices.is_empty())
+        {
+            return Err(invalid(
+                "a character needs a name and a mind, avatar or voice",
+            ));
+        }
+        if let Some(profile) = package.profile.as_option() {
+            validate_profile(profile)?;
         }
         let avatar = std::mem::take(&mut package.avatar);
         let avatar = if avatar.is_empty() {
@@ -109,69 +91,225 @@ impl CharacterImport {
         } else {
             Some(store_avatar(avatars, &avatar)?)
         };
-        Ok(Self {
-            character_id: request.character_id,
-            package,
-            avatar,
-        })
+        Ok(Self { package, avatar })
     }
 }
 
-/// Writes a VRM under its content digest, once.
-fn store_avatar(avatars: &Path, bytes: &[u8]) -> Result<PathBuf> {
+/// Writes a VRM under its content digest, once, and answers that digest:
+/// the avatar's ID everywhere, on any host and any desktop.
+fn store_avatar(avatars: &Path, bytes: &[u8]) -> Result<String> {
     if model_metadata(bytes).is_none() {
         return Err(invalid("invalid VRM asset"));
     }
-    let path = avatars.join(format!("{}.vrm", hex::encode(Sha256::digest(bytes))));
+    let digest = hex::encode(Sha256::digest(bytes));
+    let path = avatars.join(format!("{digest}.vrm"));
     if !path.try_exists()? {
         let staging = avatars.join(format!("{}.tmp", id()));
         std::fs::write(&staging, bytes)?;
         std::fs::rename(&staging, &path)?;
     }
-    Ok(path)
+    Ok(digest)
 }
 
+pub(crate) fn is_avatar_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Where an avatar ID is stored; nothing for a string that is not an ID.
+fn avatar_path(avatars: &Path, id: &str) -> Option<PathBuf> {
+    is_avatar_id(id).then(|| avatars.join(format!("{id}.vrm")))
+}
+
+/// The stored model of an avatar a material or companion uses. Any other ID,
+/// or a string that is not one, reads nothing.
+pub(crate) async fn avatar_file(actor: &Actor, id: &str) -> Result<PathBuf> {
+    let mut db = actor.db.acquire().await?;
+    let used = store::list::<w::Character>(&mut db, "character")
+        .await?
+        .iter()
+        .any(|character| character.avatar == id)
+        || store::list::<w::Companion>(&mut db, "companion")
+            .await?
+            .iter()
+            .any(|companion| companion.avatar == id);
+    avatar_path(&actor.state.join("avatars"), id)
+        .filter(|_| used)
+        .ok_or_else(|| crate::error::missing("avatar not found"))
+}
+
+pub(crate) async fn read_avatar_file(path: PathBuf) -> Result<Vec<u8>> {
+    read_avatar(&path).await
+}
+
+/// Writes the bundled material from `assets/` and completes the bundled
+/// companions, so a state created by an earlier version keeps up with what
+/// ships without losing anything the person set.
+///
+/// The material is rewritten on every start, because it belongs to the assets.
+/// A companion is created when it is missing and otherwise only gains what it
+/// has none of: its avatar, name and profile stay as soon as they are set.
+/// Whatever the person deleted stays deleted: `delete_record` marks it and
+/// this leaves the mark alone.
+pub(crate) async fn refresh_bundled(actor: &Actor, seeds: Vec<bundled::Seed>) -> Result<()> {
+    if seeds.is_empty() {
+        tracing::warn!("no bundled character found; starting without a companion");
+    }
+    let mut tx = actor.db.begin().await?;
+    for seed in seeds {
+        refresh_material(&mut tx, &seed.character).await?;
+        if let Some(companion) = seed.companion {
+            refresh_companion(&mut tx, &companion).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Writes the bundled material unless the person deleted it.
+async fn refresh_material(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    character: &w::Character,
+) -> Result<()> {
+    if !crate::configuration::dismissed(tx, "character", &character.id).await? {
+        store::put(tx, "character", &character.id, character).await?;
+    }
+    Ok(())
+}
+
+/// Creates the bundled companion, or gives a stored one what it has none of.
+async fn refresh_companion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    seed: &w::Companion,
+) -> Result<()> {
+    if crate::configuration::dismissed(tx, "companion", &seed.id).await? {
+        return Ok(());
+    }
+    match store::get::<w::Companion>(tx, "companion", &seed.id).await? {
+        None => {
+            let mut creating = seed.clone();
+            store::put_setting(tx, &mut creating).await?;
+        }
+        Some(mut stored) => {
+            if fill_from_seed(&mut stored, seed) {
+                store::put_setting(tx, &mut stored).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Gives a stored companion the bundled values it has none of; answers whether
+/// anything changed. A value the person set is never overwritten.
+fn fill_from_seed(stored: &mut w::Companion, seed: &w::Companion) -> bool {
+    let mut changed = false;
+    if stored.avatar.is_empty() && !seed.avatar.is_empty() {
+        stored.avatar.clone_from(&seed.avatar);
+        changed = true;
+    }
+    if stored.name.trim().is_empty() && !seed.name.is_empty() {
+        stored.name.clone_from(&seed.name);
+        changed = true;
+    }
+    let profiled = stored
+        .profile
+        .as_option()
+        .is_some_and(|profile| !blank_profile(profile));
+    let bundled = seed
+        .profile
+        .as_option()
+        .filter(|profile| !blank_profile(profile));
+    if !profiled && let Some(profile) = bundled {
+        stored.profile = Some(profile.clone()).into();
+        changed = true;
+    }
+    changed
+}
+
+/// Whether a profile says nothing at all, so the bundled one may fill it.
+fn blank_profile(profile: &w::Profile) -> bool {
+    profile.persona.trim().is_empty()
+        && profile.speech.trim().is_empty()
+        && profile.facets.is_empty()
+        && profile.examples.is_empty()
+        && profile.background.is_empty()
+        && profile.expressions.is_empty()
+}
+
+/// Stores every avatar that is still named by a file path (bundled ones, and
+/// those saved by earlier versions) under its ID, then deletes the stored
+/// models nothing uses any more. `bundled` are the host's own copies, which an
+/// earlier version named relative to the assets folder.
+pub(crate) async fn settle_avatars(actor: &Actor, bundled: &[PathBuf]) -> Result<()> {
+    let avatars = actor.state.join("avatars");
+    let mut tx = actor.db.begin().await?;
+    let mut used = std::collections::HashSet::new();
+    for mut character in store::list::<w::Character>(&mut tx, "character").await? {
+        if adopt(&avatars, &mut character.avatar, bundled) {
+            store::put(&mut tx, "character", &character.id.clone(), &character).await?;
+        }
+        used.insert(character.avatar);
+    }
+    for mut companion in store::list::<w::Companion>(&mut tx, "companion").await? {
+        if adopt(&avatars, &mut companion.avatar, bundled) {
+            store::put_setting(&mut tx, &mut companion).await?;
+        }
+        used.insert(companion.avatar);
+    }
+    tx.commit().await?;
+    for entry in std::fs::read_dir(&avatars)?.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name
+            .strip_suffix(".vrm")
+            .is_some_and(|id| used.contains(id))
+        {
+            let _removed = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Turns a path into an ID; answers whether `avatar` changed.
+fn adopt(avatars: &Path, avatar: &mut String, bundled: &[PathBuf]) -> bool {
+    if avatar.is_empty() || is_avatar_id(avatar) {
+        return false;
+    }
+    let path = match avatar.strip_prefix("assets/") {
+        Some(rest) => bundled.iter().find(|path| path.ends_with(rest)).cloned(),
+        None => Some(PathBuf::from(&*avatar)),
+    };
+    *avatar = path
+        .and_then(|path| std::fs::read(path).ok())
+        .filter(|bytes| bytes.len() <= MAX_AVATAR_BYTES)
+        .and_then(|bytes| store_avatar(avatars, &bytes).ok())
+        .unwrap_or_default();
+    true
+}
+
+/// Registers a package as a new material; an import never overwrites one.
 pub(crate) async fn import_character(
     actor: &mut Actor,
     import: CharacterImport,
 ) -> Result<w::Character> {
-    let CharacterImport {
-        character_id,
-        package,
-        avatar,
-    } = import;
-    let mut db = actor.db.acquire().await?;
-    let mut character = if character_id.is_empty() {
-        w::Character {
-            id: id(),
-            profile: Some(w::Profile {
-                name: "コンパニオン".into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        }
-    } else {
-        store::get(&mut db, "character", &character_id)
-            .await?
-            .ok_or_else(|| missing("character not found"))?
+    let CharacterImport { package, avatar } = import;
+    let character = w::Character {
+        id: id(),
+        name: package.name,
+        profile: package.profile,
+        avatar: avatar.unwrap_or_default(),
+        voices: package.voices,
+        ..Default::default()
     };
-    if package.profile.is_set() {
-        character.profile = package.profile;
-    }
-    if let Some(voice) = package.voice {
-        character.voice = voice;
-    }
-    if package.voice_tuning.is_set() {
-        character.voice_tuning = package.voice_tuning;
-    }
-    if let Some(path) = avatar {
-        character.avatar = path.to_string_lossy().into_owned();
-    }
+    let mut db = actor.db.acquire().await?;
+    store::put(&mut db, "character", &character.id, &character).await?;
+    // A material the person creates again with the same id is theirs, even
+    // when a bundled one of that id was deleted.
+    crate::configuration::undismiss(&mut db, "character", &character.id).await?;
     drop(db);
-    let saved = crate::configuration::save_setting(&actor.db, character).await?;
     actor.announce_snapshot().await?;
-    Ok(saved)
+    Ok(character)
 }
 
 async fn export_avatar(package: &mut w::CharacterPackage, path: &Path) {
@@ -241,9 +379,8 @@ fn can_redistribute(data: &[u8]) -> bool {
     })
 }
 
-pub(crate) fn profile(persona: ene_core::persona::Persona) -> w::Profile {
-    w::Profile {
-        name: persona.name,
+pub(crate) fn profile(persona: ene_core::persona::Persona) -> (String, w::Profile) {
+    let profile = w::Profile {
         persona: persona.persona,
         speech: persona.speech,
         facets: persona.facets,
@@ -251,12 +388,13 @@ pub(crate) fn profile(persona: ene_core::persona::Persona) -> w::Profile {
         background: persona.background,
         expressions: persona.expressions,
         ..Default::default()
-    }
+    };
+    (persona.name, profile)
 }
 
-pub(crate) fn persona(profile: w::Profile) -> ene_core::persona::Persona {
+pub(crate) fn persona(name: String, profile: w::Profile) -> ene_core::persona::Persona {
     ene_core::persona::Persona {
-        name: profile.name,
+        name,
         persona: profile.persona,
         speech: profile.speech,
         facets: profile.facets,
@@ -271,33 +409,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn packages_preserve_voice_tuning_and_respect_the_export_scope() -> Result<()> {
+    async fn packages_preserve_voices_and_respect_the_export_scope() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (host, running) = Actor::start(dir.path().to_owned()).await?;
-        let character = host
+        let companion = host
             .call(|actor| {
                 Box::pin(async move {
-                    let mut character = actor
-                        .snapshot()
-                        .await?
-                        .characters
-                        .into_iter()
-                        .find(|character| character.id == "ene")
-                        .ok_or_else(|| missing("default character not found"))?;
-                    character.voice = "fixture-speaker".into();
-                    character.voice_tuning = Some(w::VoiceTuning {
-                        speed: 1.3,
-                        pitch: -0.1,
-                        style: "fixture style".into(),
+                    let mut companion = actor.companion("ene").await?;
+                    companion.voices = vec![w::Voice {
+                        model: "fixture-model".into(),
+                        voice: "fixture-speaker".into(),
+                        speed: Some(1.3),
+                        params_json: r#"{"pitch":-0.1}"#.into(),
                         ..Default::default()
-                    })
-                    .into();
-                    actor
-                        .put_character(w::CharacterChange {
-                            character: Some(character).into(),
-                            ..Default::default()
-                        })
-                        .await
+                    }];
+                    actor.put_companion(companion).await
                 })
             })
             .await?;
@@ -306,7 +432,7 @@ mod tests {
                 Box::pin(prepare_character_export(
                     actor,
                     w::ExportRequest {
-                        id: "ene".into(),
+                        companion_id: "ene".into(),
                         voice: true,
                         ..Default::default()
                     },
@@ -320,7 +446,7 @@ mod tests {
                 Box::pin(prepare_character_export(
                     actor,
                     w::ExportRequest {
-                        id: "ene".into(),
+                        companion_id: "ene".into(),
                         profile: true,
                         ..Default::default()
                     },
@@ -329,20 +455,344 @@ mod tests {
             .await?
             .finish()
             .await;
-        assert!(profile.voice.is_none() && !profile.voice_tuning.is_set());
-        assert_eq!(voice.voice.as_deref(), Some(character.voice.as_str()));
-        let import = CharacterImport::prepare(
-            &dir.path().join("avatars"),
-            w::ImportRequest {
-                package: Some(voice).into(),
-                ..Default::default()
-            },
-        )?;
+        assert_eq!(profile.voices, Vec::<w::Voice>::new());
+        assert_eq!(voice.voices, companion.voices);
+        let import = CharacterImport::prepare(&dir.path().join("avatars"), voice)?;
         let imported = host
             .call(move |actor| Box::pin(import_character(actor, import)))
             .await?;
-        assert_eq!(imported.voice_tuning, character.voice_tuning);
-        assert_eq!(imported.voice, character.voice);
+        assert_eq!(imported.voices, companion.voices);
+        assert_eq!(imported.name, companion.name);
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_companion_keeps_its_copy_and_refuses_a_stale_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let companion = actor.companion("ene").await?;
+                let material = w::Id {
+                    id: "ene".into(),
+                    ..Default::default()
+                };
+                actor.delete_record("character", material).await?;
+                assert_eq!(actor.companion("ene").await?, companion);
+                let mut renamed = companion.clone();
+                renamed.name = "新しい名前".into();
+                actor.put_companion(renamed).await?;
+                let mut stale = companion;
+                stale.name = "古い名前".into();
+                assert!(actor.put_companion(stale).await.is_err());
+                assert_eq!(actor.companion("ene").await?.name, "新しい名前");
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn avatars_are_stored_by_id_and_unused_ones_go_at_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bundled = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/characters/ene/ENE.vrm"),
+        )?;
+        let id = hex::encode(Sha256::digest(&bundled));
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        let avatar = host
+            .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
+            .await?;
+        assert_eq!(avatar, id);
+        // A name an earlier version saved, and files nothing uses.
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut companion = actor.companion("ene").await?;
+                companion.avatar = "assets/characters/ene/ENE.vrm".into();
+                let mut tx = actor.db.begin().await?;
+                store::put_setting(&mut tx, &mut companion).await?;
+                tx.commit().await?;
+                Ok(())
+            })
+        })
+        .await?;
+        let avatars = dir.path().join("avatars");
+        std::fs::write(avatars.join(format!("{}.vrm", "0".repeat(64))), b"unused")?;
+        std::fs::write(avatars.join("left.tmp"), b"partial")?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) = Actor::start(dir.path().to_owned()).await?;
+        let avatar = host
+            .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
+            .await?;
+        assert_eq!(avatar, id);
+        let mut left: Vec<_> = std::fs::read_dir(&avatars)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [format!("{id}.vrm")]);
+        let missing = host
+            .call(|actor| Box::pin(async move { avatar_file(actor, "../ene.db").await }))
+            .await;
+        assert!(missing.is_err());
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    /// A bundled seed shaped like `assets/characters/ene`, with the name and
+    /// the persona this test writes into `character.toml` instead.
+    fn seed(name: &str, persona: &str) -> bundled::Seed {
+        let avatar = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/characters/ene/ENE.vrm")
+            .to_string_lossy()
+            .into_owned();
+        let profile = w::Profile {
+            persona: persona.into(),
+            ..Default::default()
+        };
+        bundled::Seed {
+            character: w::Character {
+                id: "ene".into(),
+                name: name.into(),
+                profile: Some(profile.clone()).into(),
+                avatar: avatar.clone(),
+                ..Default::default()
+            },
+            companion: Some(w::Companion {
+                id: "ene".into(),
+                name: name.into(),
+                profile: Some(profile).into(),
+                avatar,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The persona a stored companion carries, as the tests compare it.
+    async fn persona(actor: &Actor) -> Result<String> {
+        Ok(actor
+            .companion("ene")
+            .await?
+            .profile
+            .as_option()
+            .map_or_else(String::new, |profile| profile.persona.clone()))
+    }
+
+    #[tokio::test]
+    async fn a_stored_bundled_companion_gains_the_avatar_and_profile_it_lacks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        // What an earlier version left behind: a companion with neither.
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut companion = actor.companion("ene").await?;
+                companion.avatar.clear();
+                companion.name.clear();
+                companion.profile = Default::default();
+                let mut tx = actor.db.begin().await?;
+                store::put_setting(&mut tx, &mut companion).await?;
+                tx.commit().await?;
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        let (avatar, name, persona) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let companion = actor.companion("ene").await?;
+                    Ok((companion.avatar, companion.name, persona(actor).await?))
+                })
+            })
+            .await?;
+        assert!(is_avatar_id(&avatar), "{avatar}");
+        assert_eq!((name.as_str(), persona.as_str()), ("エネ", "明るい"));
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_companion_that_has_its_own_avatar_and_profile_keeps_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let own = "a".repeat(64);
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        host.call({
+            let own = own.clone();
+            move |actor| {
+                Box::pin(async move {
+                    let mut companion = actor.companion("ene").await?;
+                    companion.avatar = own;
+                    companion.name = "自分の名前".into();
+                    companion.profile = Some(w::Profile {
+                        persona: "自分で決めた".into(),
+                        ..Default::default()
+                    })
+                    .into();
+                    let mut tx = actor.db.begin().await?;
+                    store::put_setting(&mut tx, &mut companion).await?;
+                    tx.commit().await?;
+                    Ok(())
+                })
+            }
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        let companion = host
+            .call(|actor| Box::pin(async move { actor.companion("ene").await }))
+            .await?;
+        assert_eq!(companion.avatar, own);
+        assert_eq!(companion.name, "自分の名前");
+        assert_eq!(
+            companion
+                .profile
+                .as_option()
+                .map(|profile| profile.persona.clone()),
+            Some("自分で決めた".into())
+        );
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_bundled_companion_is_created_on_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        // Removed without a dismissal, as a state from before the refresh was.
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut db = actor.db.acquire().await?;
+                store::delete(&mut db, "companion", "ene").await?;
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        let (avatar, persona) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    Ok((actor.companion("ene").await?.avatar, persona(actor).await?))
+                })
+            })
+            .await?;
+        assert!(is_avatar_id(&avatar), "{avatar}");
+        assert_eq!(persona, "明るい");
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deleted_bundled_companion_and_material_are_not_created_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                actor
+                    .delete_record(
+                        "companion",
+                        w::Id {
+                            id: "ene".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                actor
+                    .delete_record(
+                        "character",
+                        w::Id {
+                            id: "ene".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        let (companion, material) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let mut db = actor.db.acquire().await?;
+                    Ok((
+                        store::get::<w::Companion>(&mut db, "companion", "ene")
+                            .await?
+                            .is_some(),
+                        store::get::<w::Character>(&mut db, "character", "ene")
+                            .await?
+                            .is_some(),
+                    ))
+                })
+            })
+            .await?;
+        assert!(!companion, "the deleted companion came back");
+        assert!(!material, "the deleted material came back");
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_bundled_material_reaches_the_stored_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, running) =
+            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        host.shutdown.cancel();
+        running.await?;
+        let (host, running) = Actor::start_with(
+            dir.path().to_owned(),
+            vec![seed("新しい名前", "新しい人格")],
+        )
+        .await?;
+        let (name, persona, companion) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let mut db = actor.db.acquire().await?;
+                    let material = store::get::<w::Character>(&mut db, "character", "ene")
+                        .await?
+                        .unwrap_or_default();
+                    Ok((
+                        material.name,
+                        material
+                            .profile
+                            .as_option()
+                            .map_or_else(String::new, |profile| profile.persona.clone()),
+                        actor.companion("ene").await?.name,
+                    ))
+                })
+            })
+            .await?;
+        assert_eq!(
+            (name.as_str(), persona.as_str()),
+            ("新しい名前", "新しい人格")
+        );
+        // The companion follows the seed only where it is still empty.
+        assert_eq!(companion, "エネ");
         host.shutdown.cancel();
         running.await?;
         Ok(())
@@ -359,14 +809,11 @@ mod tests {
         bytes
     }
 
-    fn avatar_import(avatar: Vec<u8>) -> w::ImportRequest {
-        w::ImportRequest {
-            package: Some(w::CharacterPackage {
-                version: 1,
-                avatar,
-                ..Default::default()
-            })
-            .into(),
+    fn avatar_import(avatar: Vec<u8>) -> w::CharacterPackage {
+        w::CharacterPackage {
+            version: 1,
+            name: "fixture".into(),
+            avatar,
             ..Default::default()
         }
     }
@@ -377,9 +824,11 @@ mod tests {
         let model = vrm();
         let first = CharacterImport::prepare(avatars.path(), avatar_import(model.clone()))?;
         let second = CharacterImport::prepare(avatars.path(), avatar_import(model.clone()))?;
-        let path = first.avatar.clone().unwrap_or_default();
-        assert_eq!(second.avatar, Some(path.clone()));
-        assert_eq!(std::fs::read(&path)?, model);
+        let id = first.avatar.clone().unwrap_or_default();
+        assert_eq!(second.avatar, Some(id.clone()));
+        assert_eq!(id, hex::encode(Sha256::digest(&model)));
+        let path = avatar_path(avatars.path(), &id).unwrap_or_default();
+        assert_eq!(std::fs::read(path)?, model);
         assert_eq!(first.package.avatar, Vec::<u8>::new());
         assert_eq!(std::fs::read_dir(avatars.path())?.count(), 1);
         let invalid =

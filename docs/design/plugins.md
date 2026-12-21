@@ -28,7 +28,7 @@
 ## ホストプラグイン
 
 ホストのデータフォルダー（既定は OS 標準のデータ領域の `ene-host/`、`--state-dir` で変更）の `plugins/<id>/plugin.json` に置きます。
-設定画面でフォルダーを指定すると、ホストはそれを `plugins/<id>/` へ複写して導入します。フォルダーを直接置いた場合も起動時と設定の読み込み時に見つけますが、利用者が有効にするまでは無効のままです。有効・無効はどの端末の設定画面からでも切り替えられ、変更すると動いている子プロセスは止まり、次の呼び出しで起動し直します。
+設定画面でフォルダーを選ぶと、クライアントがそれを zip にして送り、ホストが `plugins/<id>/` に展開して導入します。リモートのホストにも入れられます。展開はアクターの外で行い、フォルダーの外へ出るパス、リンク、32 MiB を超える zip、展開して 128 MiB またはファイル 2,000 個を超えるものは断ります。入れ替えたプラグインは無効になり、その MCP サーバーへの許可は消えます。有効にした状態で送ることはできません。フォルダーを直接置いた場合も起動時と設定の読み込み時に見つけますが、利用者が有効にするまでは無効のままです。有効・無効はどの端末の設定画面からでも切り替えられ、変更すると動いている子プロセスは止まり、次の呼び出しで起動し直します。
 
 本体に組み込んだプロバイダーはプラグインとしては扱わず、接続の `adapter` で選びます。
 
@@ -55,8 +55,9 @@
     // 宣言だけ：既知の API 形式（openai / anthropic / gemini / voicevox）
     { "id": "acme-llm", "name": "Acme", "kinds": ["llm", "embedding"], "api": "openai",
       "endpoint": "https://api.acme.ai/v1", "signup_url": "https://acme.ai/keys" },
-    // 独自 API は子プロセスで実装する
-    { "id": "acme-tts", "name": "Acme 音声", "kinds": ["tts"], "command": ["./acme-tts"] }
+    // 独自 API は子プロセスで実装する。読み上げを一文ずつ受け取るなら streaming_tts
+    { "id": "acme-tts", "name": "Acme 音声", "kinds": ["tts"], "command": ["./acme-tts"],
+      "streaming_tts": true }
   ],
   "mcp_servers": { "acme": { "command": ["./acme-mcp"], "env": { "ACME_MODE": "fast" } } },
   "agents": [{ "id": "acme-agent", "name": "Acme 調査", "command": ["./agent"] }],
@@ -67,6 +68,7 @@
 `kinds` は `llm`・`embedding`・`tts`・`stt` から選びます。各プロバイダーは `api` か `command` のどちらか一方を持ちます。`api` の `openai` は OpenAI のプロトコルを話す独自サーバーを表し、接続の `adapter` は `openai-compatible` になります。
 `command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か PATH 上のコマンドです。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
 子プロセスはプラグインフォルダーで起動し、ホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
+`streaming_tts` は任意で、既定は false です。読み上げのプロバイダーがこれを true にすると、ホストは一文ごとの `synthesize` ではなく、発話全体を一つの `synthesize/open` のセッションで読み上げます（下記）。
 
 `mcp_servers` は有効な間、ホストの作業に stdio の MCP サーバーとして加わります。`agents` は設定画面のプリセットに並び、選ぶとその ACP エージェントを動かす接続（種類 `AGENT`）になります。
 
@@ -87,12 +89,16 @@
 | --- | --- | --- |
 | `models/list` | なし | `{models: [{id}]}` |
 | `generate` | `model`、`messages`、`tools`、`max_tokens` | `{text, tool_calls: [{id, name, arguments}], stop, usage: {input_tokens, output_tokens}}` |
-| `synthesize` | `model`、`voice`、`text`、`speed`、`pitch`、`style` | `{audio}`（base64 の WAV） |
+| `synthesize` | `model`、`voice`、`text`、`speed`、`params`（コンパニオンの声の設定。保存された JSON をそのまま渡す） | `{audio}`（base64 の WAV） |
+| `synthesize/open` | `model`、`voice`、`speed`、`params` | `{}`（`synthesize/end` を受け取ってから） |
 | `transcribe` | `model`、`audio`（base64 の 16 kHz WAV）、`language` | `{text}` |
 | `embed` | `model`、`inputs`、`dimensions` | `{vectors}` |
 
 `messages` はよくあるチャット形式です。`role` は `system`・`user`・`assistant`・`tool` で、`user` の `content` は `{type: "text", text}` と `{type: "image", media_type, data}` の配列、`assistant` は `content` と `tool_calls`、`tool` は `tool_call_id`・`name`・`is_error`・`content` を持ちます。
 生成の途中経過は `generate/delta` 通知 `{request, text}` で送ります。`request` は元のリクエストの `id` です。`stop` が `"length"` なら長さ切れとして扱います。
+
+`synthesize/open` は読み上げのセッションで、`streaming_tts` を宣言したプロバイダーだけが使われます。ホストはこのリクエストを発話の間ずっと開いたままにし、文ができるたびに `synthesize/text` 通知 `{request, text}` で届け、発話の終わりに `synthesize/end` 通知 `{request}` を送ります。`request` は開いたリクエストの `id` です。子プロセスは音声を `synthesize/audio` 通知 `{request, pcm, rate}` で返します。`pcm` は 16 ビット little-endian モノラルの PCM を base64 にしたもので、長さは偶数、`rate` は 8000〜192000 の標本化周波数です。
+子プロセスは `synthesize/end` を受け取ったら、それまでの音声をすべて送ってから結果 `{}` を返します。ホストは結果を受け取るまでに届いた音声をすべて再生します。取り消しはほかの呼び出しと同じ `$/cancelRequest` で、セッションのタイムアウトだけは長く、600 秒です。セッションを開けなかったとき、または `streaming_tts` のないプロバイダーでは、これまでどおり一文ごとの `synthesize` で読み上げます。
 
 ### ハーネス：ACP ＋ `_ene/*` 拡張
 
@@ -132,7 +138,7 @@
 ## クライアントプラグイン
 
 設定画面から取り込むと、デスクトップのデータフォルダー（既定は OS 標準のローカルデータ領域の `ene/`、`--config-dir` で変更）の `plugins/<id>/` に複写され、有効になります。そこへ直接置いたフォルダーは、設定画面で有効にするまで動きません。
-実行ファイルと同じ場所の `plugins/` に置いたものは同梱扱いで、無効にするまで動きます。`ene-client --plugin <フォルダー>` はその起動の間だけ、複写せずにそのフォルダーを動かします（開発用）。
+実行ファイルと同じ場所の `plugins/` に置いたものは同梱扱いで、無効にするまで動きます。`"enabled_by_default": false` を書いた同梱のプラグインは、利用者が有効にするまで動きません（`downloads` も取得しません）。設定画面は、有効にする前に何を取得するか（名前・版・大きさ）、見せるライセンス、ツールの結果が作業モデルの提供元へ送られることを並べます。同梱の例は [画面操作](../../plugins/computer-use/) です。`ene-client --plugin <フォルダー>` はその起動の間だけ、複写せずにそのフォルダーを動かします（開発用）。
 クライアントは組み込みの JavaScript エンジン（QuickJS）でプラグインを動かすため、同じプラグインが Windows と Linux で同じように動きます。
 スマホは別のクライアントとして作るため、このプラグインの対象外です。
 
@@ -143,6 +149,7 @@
   "name": "パーティー",
   "version": "1.0.0",
   "main": "main.js",           // 既定は main.js
+  "enabled_by_default": true,  // 同梱のときだけ効く。偽なら有効にするまで動かない
   // 任意：OS 機能を足すネイティブ拡張
   "native": { "windows": "native/party.dll", "linux": "native/libparty.so" },
   "motions": { "wave": "motions/wave.vrma" }
@@ -168,16 +175,77 @@ export function start(ene) {
 | 領域 | API | 内容 | 状態 |
 | --- | --- | --- | --- |
 | アバター | `ene.avatar.expression(name)`・`motion(name, {loop})`・`lookAt({yaw, pitch})` | 表情・モーション（`motions` に宣言したもの、または同梱のもの）・視線。どれも `{character}` で対象を選び、省くとこの端末の全キャラクター | 実装済み |
-| ツール | `ene.tools.register({name, description, parameters, confirm, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる | 実装済み |
+| ツール | `ene.tools.register({name, description, parameters, confirm, dialogue, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる。`confirm` なら承認が要り、`dialogue`（既定 true）が偽なら作業からだけ使える | 実装済み |
 | 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
 | イベント | `ene.on(name, fn)` | `touch`（クリック。`{character, region}`）・`drag`（持ち上げと着地。`{character, active}`）・`frame`（毎秒 30 回。`{dt}`）・`lock`（`{locked}`、Linux）。戻り値の関数を呼ぶと止まる。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く | 実装済み |
 | その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
 | シーン | `ene.scene.add(model, options)`・`emit(options)`・`set(id, options)`・`remove(id)` | `add` はプラグインのフォルダーにある glTF（`.glb`/`.gltf`）を、`emit` はパーティクルをキャラクターの骨に付け、ID を返す（下記）。プラグインが止まると消える | 実装済み |
 | 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
+| MCP | `ene.mcp.guard(server, fn)`・`ene.mcp.on(server, "result", fn)` | `guard` はそのサーバーへの呼び出しの直前 `(tool, args)` で呼び、例外・時間切れ・停止中は実行させない。`on` は結果を `(tool, args, result)` で見るだけで、変えられない（下記） | 実装済み |
+| 端末 | `ene.desktop.ownsProcess(pid)`・`ene.desktop.awaitingUser()` | 相手のプロセスが ene 自身か（ene が起動した子プロセスを含む）、承認カード・設定・初回のセットアップを表示中かを確かめる。窓が変わるたびに状態から計算し直す | 実装済み |
+| 前面の操作 | `ene.desktop.play({pid, window_id, front, steps})` | 本物のマウスとキーで、前面の窓を操作し、`{text, picture}` で解決する Promise を返す。Windows だけにあり、ほかの環境では `undefined`。相手・前面・入力の直前の確認は Rust で行う（[画面操作](computer-use.md#前面で操作するplay)） | 実装済み |
 | ネイティブ拡張 | `ene.native.call(name, args)`・`ene.native.on(event, fn)` | 同梱したネイティブ拡張の関数を呼び、イベントを受け取る（下記） | 実装済み |
 
 `main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。
-`端末能力` の名前は `body.plugin.<プラグイン ID>.<ツール名>` で、スキーマにはプラグインのフォルダー全体のダイジェストが入ります。プラグインを書き換えると別の受け手になり、承認はやり直しになります。
+`端末能力` の名前は `plugin.<プラグイン ID>.<ツール名>` で、スキーマにはプラグインのフォルダー全体のダイジェストが入ります。プラグインを書き換えると別の受け手になり、承認はやり直しになります。
+許可は `plugin.<プラグイン ID>`（`group`）単位で、1 つのスイッチでそのプラグインのツールすべてを許可します。どのツールも `immediate` で、ホストとの接続が切れたらすぐ終わります。
+
+`run` が返した値に `picture`（`ene.desktop.play` が返した、Rust が持つフレームへの不透明なハンドル）が入っていれば、クライアントはそのフレームを呼び出しの画像として取り出し、残りを JSON の結果にします。知らないハンドルは無視し、使わなかったフレームは最新の 1 枚だけを残すので、たまりません。操作と確認を 1 回の呼び出しで済ませるための仕組みです。
+
+`plugin.json` の `mcp_servers` に書いた MCP サーバーのツールも、同じ名前の付け方で申告します。
+
+```jsonc
+"mcp_servers": {
+  "cua": {
+    "command": ["./bin/cua-driver", "mcp"],  // ./ はプラグインのフォルダーの中
+    "env": { "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false" },
+    "when": ["windows", "linux-x11"],          // 省くとどこでも。ほかに macos・linux・linux-wayland
+    "tools": {                                 // 申告するツール。ほかのツールは呼ばない
+      "list_windows": {},                      // `{}` はサーバーが宣言したとおりに申告する
+      "click": {
+        "description": "…",                    // サーバーの説明を置き換える（省略可）
+        "arguments": {                         // 書くと、この引数だけを申告する
+          "pid": "…",                          // その引数の説明を置き換える
+          "x": null                            // null はサーバーの説明のまま
+        }
+      }
+    },
+    "exclusive": true,                         // 呼び出しを 1 つずつ順番に行う
+    "max_line_chars": 400                      // 結果の 1 行の長さの上限（文字）。省くとそのまま
+  },
+  "wayland": { "command": ["${download:computer-use-linux}/computer-use-linux", "mcp"],
+               "when": ["linux-wayland"], "tools": { "list_windows": {} },
+               "exclusive": true, "max_line_chars": 400 }
+}
+```
+
+- サーバーはプラグインと一緒に起動し、プラグインと一緒に止まります。起動できなければプラグインは動きません。
+- `tools` は、サーバーのツールのうち何を申告するかをツール名ごとに書きます。`{}` はサーバーが宣言したとおりに申告し、`description` はサーバーの説明を置き換え、`arguments` を書くとその引数だけを申告します（`null` はサーバーの説明のまま）。書いた順ではなく名前順に並ぶので、申告は毎回同じになります。
+- 引数の形はサーバーが申告した `inputSchema` から作ります。名前を書いた引数だけを残し、型・`enum`・範囲はサーバーのまま、`required` は残った引数だけに絞り、`additionalProperties` を false にします。書いた引数をサーバーが宣言していないとき、サーバーが必須にしている引数を申告しないとき、`anyOf` や `$ref` のように引数をまとめて扱う書き方と両立しないときは、**そのツールを申告せず**、理由をログに残します（失敗するしかないツールをモデルに見せないため）。
+- 申告していない引数で呼ばれたら、`guard` より前にその場で断り、断った引数と申告している引数を伝えます。モデルは形にない引数を作れてしまうので、引数を黙って落として実行することはありません（承認した引数と実行する引数は必ず同じ）。
+- `${data}` は、そのプラグインだけのデータフォルダー（クライアントのデータフォルダーの `plugins-data/<プラグイン ID>/`。起動したときに作る）に置き換わります。サーバーの設定や状態の置き場所を `env` で指定し、利用者が自分で入れた同じプログラムと混ざらないようにします。`command` でも使えます。`${download:<名前>}` と `${data}` 以外の `${…}` は、そのままサーバーへ渡さず、起動できない理由にします。
+- MCP のツールは作業でだけ使え（`dialogue` ではない）、サーバーが `readOnlyHint` を申告したものだけ確認なしで動きます。ツールの名前が JavaScript のツールやほかのサーバーと重なったら、そのプラグインは動きません。
+- 結果は `{"text": …}`（60 KiB まで。超えた分は省いたと伝える）で、最初の画像は大きさを変えずに JPEG にしてホストへ送ります。一辺が 1568 ピクセルを超える画像は送らず、その旨を文字で伝えます。
+- `max_line_chars`（省略可。80〜100,000 文字。範囲の外は起動できない理由にします）を書くと、結果の文字を 1 行ずつ、ホストへ送る前にその文字数まで縮めます。行は `\n` だけで区切り、`\r` は行の中身としてそのまま残します。上限を超えた行は、先頭の `max_line_chars` 文字と、省いた文字数を書いた ` …[N chars omitted]` にし、末尾が部品の閉じ（`… actions=[invoke]]`）なら最後の 80 文字も残します。要素の一覧では、開いている文書の全文が 1 つの部品の値として 1 つの行に入るため、これがないと後ろに並ぶタブやボタンがモデルに届きません（[画面操作](computer-use.md)）。縮めるのは結果の文字だけで、引数・画像・承認はそのままです。
+- 呼び出した後に答えがないまま止まったとき（取り消し・60 秒の時間切れ・サーバーの停止）は、結果を「わからない」として返します。
+- `exclusive` を付けたサーバーの呼び出しは、1 つずつ届いた順に行います。
+- `ene.mcp.guard(server, fn)` はそのサーバーへの呼び出しの直前に `(tool, args)` で呼びます。例外を投げる、時間切れになる、プラグインが止まっている、のいずれかなら実行しません。`args` は凍結した複製なので、**承認した引数と実行する引数は必ず同じ**になります。`ene.mcp.on(server, "result", fn)` は結果を `(tool, args, result)` で見るだけで、結果は変えられません。
+- サーバーが落ちたら、実行中だった呼び出しは「わからない」として終え、やり直しません。次の呼び出しで起動し直し（1 秒・2 秒・4 秒…と間を空け、上限あり）、ツールの一覧を申告し直します。短い間に何度も起動に失敗したら、そのプラグインは使えないものとして申告から外し、設定画面に理由を出します。
+- サーバーが `tools` に書いたツールを 1 つも申告できなかったら（名前が違う版を入れたとき、引数が合わないときなど）、黙って何も申告しないままにせず、理由を設定画面に出します。
+
+`downloads` は、プラグインを有効にしたときに取得するプログラムを宣言します。必要なサーバーの分だけを、クライアントのデータフォルダーの `downloads/<プラグイン ID>/<名前>/<版>/` に置きます（同梱のフォルダーには書きません）。大きさと SHA-256 が合ったものだけを使い、合わなければ何も使いません。`${download:<名前>}` はそのフォルダーに置き換わります。`.zip` と `.tar.gz` は展開し、そうでないものは URL の最後の部分をそのままファイル名にして置きます（`command` にはその名前まで書きます）。この環境に合う版がないプラグインは使えないものとして、理由を設定画面に出します。
+
+```jsonc
+"downloads": {
+  "cua-driver": {
+    "version": "0.73.1",                       // 版を固定する
+    "license": "LICENSE-cua-driver.txt",       // 有効にする前に見せるライセンス
+    "windows-x86_64": { "url": "https://…", "sha256": "…", "size": 67108864 },
+    "linux-x86_64": { "url": "https://…", "sha256": "…", "size": 0 }
+  }
+}
+```
+
 
 描画はすべて ene のレンダラー（wgpu）が行い、プラグインは素材と命令を渡すだけなので、OS による違いはありません。重い計算はシェーダーで行います。
 JavaScript は本体のプロセスで、プラグインごとのスレッドと QuickJS のランタイム（メモリ上限 64 MiB）で動きます。1 回の同期的な実行が 1 秒を超えると例外で止め、呼び出しは失敗として扱うので、プラグインの誤りで本体が落ちたり固まったりすることはありません。

@@ -4,7 +4,12 @@ use super::*;
 use crate::ui::widgets::ButtonStyle;
 
 /// The whole block: the mode, the `work.*` shortcut, the policy and the rules.
-pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+pub(super) fn card(
+    settings: &Settings,
+    local: &crate::Local,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> AnyElement {
     let policy = (*settings.data.policy).clone();
     let add_open = settings.creating(Form::Rule);
     div()
@@ -17,7 +22,7 @@ pub(super) fn card(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
                 .child(mode_row(&policy, theme, cx))
                 .child(work_shortcut_row(settings, theme, cx))
                 .child(policy_text_row(&policy, theme, cx))
-                .children(rules(settings, theme, cx))
+                .children(rules(settings, local, theme, cx))
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
                         theme,
@@ -70,10 +75,7 @@ fn mode_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyEleme
             ButtonStyle::new(if mode == current { Tone::Primary } else { Tone::Ghost }),
             theme,
             widgets::deferred(cx, move |window, gpui, cx| {
-                let action = Action::Policy(w::PolicyChange {
-                    policy: Some(changed.clone()).into(),
-                    ..Default::default()
-                });
+                let action = Action::Policy(changed.clone());
                 if mode == w::ApprovalMode::Full {
                     window.confirm_action(
                         Confirmation::new("全承認にしますか？", "全承認にする", Icon::Shield)
@@ -133,17 +135,13 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
             theme,
             widgets::deferred(cx, move |window, _, cx| {
                 let action = match &allowed {
-                    Some(id) => Action::DeleteRule(w::DeleteRequest {
+                    Some(id) => Action::DeleteRule(w::Id {
                         id: id.clone(),
                         ..Default::default()
                     }),
-                    None => Action::PutRule(w::RuleChange {
-                        rule: Some(w::Rule {
-                            operation: "work.*".into(),
-                            effect: w::RuleEffect::Allow.into(),
-                            ..Default::default()
-                        })
-                        .into(),
+                    None => Action::PutRule(w::Rule {
+                        operation: "work.*".into(),
+                        effect: w::RuleEffect::Allow.into(),
                         ..Default::default()
                     }),
                 };
@@ -194,23 +192,36 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
         .into_any_element()
 }
 
-/// How a rule reads in the list: `operation(pattern)`.
-fn rule_label(rule: &w::Rule) -> String {
-    if rule.pattern.is_empty() {
-        rule.operation.clone()
-    } else {
-        format!("{}({})", rule.operation, rule.pattern)
+/// How a rule reads: `receiver: operation(pattern) arguments`, leaving out
+/// what it does not narrow. The operation is named the way the rest of the
+/// screen names it, so a plugin's tool shows the plugin the person turned on.
+pub(crate) fn rule_label(rule: &w::Rule, plugins: &[crate::plugins::Row]) -> String {
+    let mut label = capability_label(&rule.operation, plugins);
+    if !rule.pattern.is_empty() {
+        label = format!("{label}({})", rule.pattern);
     }
+    if !rule.receiver.is_empty() {
+        label = format!("{}: {label}", rule.receiver);
+    }
+    if !rule.arguments_json.is_empty() {
+        label = format!("{label} {}", rule.arguments_json);
+    }
+    label
 }
 
-fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
+fn rules(
+    settings: &Settings,
+    local: &crate::Local,
+    theme: &Theme,
+    cx: &Context<Window>,
+) -> Vec<AnyElement> {
     settings
         .data
         .rules
         .iter()
         .map(|rule| {
             let id = rule.id.clone();
-            let label = rule_label(rule);
+            let label = rule_label(rule, &local.plugin_rows);
             div()
                 .w_full()
                 .border_t_1()
@@ -243,7 +254,7 @@ fn rules(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyEle
                         window.confirm_action(
                             Confirmation::new("ルールを解除しますか？", "解除する", Icon::Shield)
                                 .subject(label.clone()),
-                            Action::DeleteRule(w::DeleteRequest {
+                            Action::DeleteRule(w::Id {
                                 id: id.clone(),
                                 ..Default::default()
                             }),
@@ -277,6 +288,7 @@ fn add_rule_button(add_open: bool, cx: &Context<Window>) -> AnyElement {
             let specs = [
                 FieldSpec::line("操作名（例: work.* / web_search）", String::new()),
                 FieldSpec::line("対象のパターン（任意。例: src/** / *.env）", String::new()),
+                FieldSpec::line("相手（任意。例: mcp/接続ID。空ならすべて）", String::new()),
             ];
             let settings = window.editor();
             settings.open(Form::Rule, String::new(), specs, gpui, cx);

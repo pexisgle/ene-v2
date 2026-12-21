@@ -80,13 +80,16 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
             window.connected && window.expanded && !setup && !approvals,
             &theme,
         ))
-        .when(!window.notice.is_empty(), |this| {
+        // A card's choices must stay in view, so a notice waits until the
+        // person has answered it.
+        .when(!window.notice.is_empty() && !approvals, |this| {
             this.child(notice_strip(window, &theme, cx))
         })
         .when_some(failed_draft(window), |this, text| {
             this.child(failed_draft_banner(&text, &theme, cx))
         })
-        .child(bubble_body(window, &theme, cx));
+        .child(bubble_body(window, &theme, cx))
+        .child(window.painted.cover());
     div()
         .relative()
         .w_full()
@@ -95,7 +98,7 @@ fn render_bubble_stage(window: &Window, cx: &Context<Window>) -> AnyElement {
         .v_flex()
         .gap(px(4.))
         .child(bubble)
-        .when(tail, |this| this.child(tail_dot(&theme)))
+        .when(tail, |this| this.child(tail_dot(&theme, &window.painted)))
         .child(badge(window, state, &theme, true))
         .into_any_element()
 }
@@ -106,16 +109,55 @@ fn bubble_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyEleme
         return offline_body(window, theme, cx);
     }
     if layout::approvals_pending(window) {
-        return approval_list(window, cx);
+        return approvals::render_pending(window, cx);
     }
     if let Some(companion) = layout::onboarding_companion(window) {
-        return window
-            .onboarding
-            .render(&window.settings, companion, cx)
-            .into_any_element();
+        return setup_body(window, theme, companion, cx);
     }
 
     chat::bubble_body(window, theme, cx)
+}
+
+/// First-run setup: the form scrolls, the actions that finish it stay put.
+///
+/// The form asks for more room than the pod has, so its actions live outside
+/// the scrolling area: the buttons that start the conversation, open another
+/// connection or install the voice are always on screen.
+fn setup_body(
+    window: &Window,
+    theme: &Theme,
+    companion: &w::Companion,
+    cx: &Context<Window>,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .v_flex()
+        .gap(px(8.))
+        .child(
+            div()
+                .id("onboarding-scroll")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(window.onboarding.render(&window.settings, companion, cx)),
+        )
+        .when_some(
+            window.onboarding.actions(&window.settings, companion, cx),
+            |this, actions| {
+                this.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(actions),
+                )
+            },
+        )
+        .into_any_element()
 }
 
 fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -154,20 +196,6 @@ fn offline_body(window: &Window, theme: &Theme, cx: &Context<Window>) -> AnyElem
                 });
             },
         )))
-        .into_any_element()
-}
-
-/// The scrollable approval area, which never shares space with the composer.
-fn approval_list(window: &Window, cx: &Context<Window>) -> AnyElement {
-    let cards = approvals::render_approval_cards(window, cx);
-    div()
-        .v_flex()
-        .gap(px(8.))
-        .flex_1()
-        .min_h_0()
-        .id("approval-list")
-        .overflow_y_scroll()
-        .children(cards)
         .into_any_element()
 }
 
@@ -216,13 +244,14 @@ fn badge(window: &Window, state: layout::PodState, theme: &Theme, floating: bool
                 "{} ・ {}",
                 layout::companion_name(window),
                 state.word()
-            )),
+            ))
+            .child(window.painted.cover()),
         false,
     )
 }
 
 /// The `12px` tail dot below the bubble, with the rest of the row draggable.
-fn tail_dot(theme: &Theme) -> gpui::Div {
+fn tail_dot(theme: &Theme, painted: &click_through::Painted) -> gpui::Div {
     div()
         .w_full()
         .flex()
@@ -239,6 +268,7 @@ fn tail_dot(theme: &Theme) -> gpui::Div {
                 .border_color(theme.border_float)
                 .shadow(theme.float_shadow()),
         )
+        .child(painted.cover())
 }
 
 /// The text of a send that has not reached the host, if any.
@@ -288,23 +318,6 @@ fn failed_draft_banner(text: &str, theme: &Theme, cx: &Context<Window>) -> AnyEl
         .into_any_element()
 }
 
-/// The emergency stop for background work, kept compact inside the bubble.
-pub(super) fn stop_banner(work_id: String, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let pod = cx.entity();
-    banner("バックグラウンド作業を実行中です", true, theme)
-        .child(pill_button(
-            "work-emergency-stop",
-            "作業を停止",
-            ButtonStyle::new(Tone::Danger).icon(Icon::CircleStop),
-            theme,
-            move |_, cx| {
-                let work_id = work_id.clone();
-                pod.update(cx, |this, _| stop_work(this, &work_id));
-            },
-        ))
-        .into_any_element()
-}
-
 fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> gpui::Div {
     let (bg, fg) = if danger {
         (theme.danger_soft, theme.danger_fg)
@@ -333,12 +346,4 @@ fn banner(text: impl Into<gpui::SharedString>, danger: bool, theme: &Theme) -> g
                 .truncate()
                 .child(text.into()),
         )
-}
-
-/// Asks the host to stop one background work session.
-fn stop_work(window: &mut Window, work_id: &str) {
-    window.submit(Action::StopWork(w::StopRequest {
-        id: work_id.to_owned(),
-        ..Default::default()
-    }));
 }

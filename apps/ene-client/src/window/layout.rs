@@ -9,13 +9,29 @@ pub(crate) const MINI_MIN_HEIGHT: f32 = 232.;
 /// Tallest the mini bubble grows before the transcript takes over.
 pub(super) const MINI_MAX_HEIGHT: f32 = 400.;
 /// Height reserved while approvals are pending; their buttons must never clip.
+///
+/// The details of a card scroll, so this is a floor that leaves room for one
+/// card's answers and the dock at any display the window can be shown on.
 pub(super) const APPROVAL_HEIGHT: f32 = 440.;
+/// Room the opened argument panel adds before the details have to scroll.
+const APPROVAL_ARGUMENTS_HEIGHT: f32 = 140.;
+/// Everything around a card's answers: the dock, the pod's padding, the panel
+/// chrome, the card's padding and the height of its answers.
+const APPROVAL_CHROME: f32 = 292.;
 /// Height the companion switcher popover needs to stay fully visible.
 pub(super) const POPOVER_HEIGHT: f32 = 420.;
 /// Expanded chat.
 pub(super) const EXPANDED_HEIGHT: f32 = 540.;
 /// First-run setup, which is the tallest the bubble gets.
+///
+/// Its actions are pinned below the scrolling form, so this is the room the
+/// form gets on a tall display rather than the height of the whole panel.
 pub(super) const ONBOARDING_HEIGHT: f32 = 560.;
+/// What an open setup form asks for, when the display has the height.
+const ONBOARDING_FORM_HEIGHT: f32 = 660.;
+/// Everything around the scrolling part of the first-run setup: the dock, the
+/// pod's padding, the panel chrome and the pinned actions.
+const ONBOARDING_CHROME: f32 = 230.;
 /// The bare dock: padding, the badge row and the composer capsule.
 pub(crate) const DOCK_HEIGHT: f32 = 112.;
 /// The panel shell around a docked strip: badge overlap, padding, drag strip.
@@ -30,7 +46,6 @@ pub(super) enum PodState {
     Offline,
     Approval,
     Onboarding,
-    Working,
     Speaking,
     Sending,
     Streaming,
@@ -46,7 +61,6 @@ impl PodState {
             Self::Offline => "未接続",
             Self::Approval => "確認待ち",
             Self::Onboarding => "初期設定",
-            Self::Working => "作業中",
             Self::Speaking => "発話中",
             Self::Sending => "送信中",
             Self::Streaming => "返答を考え中",
@@ -60,11 +74,9 @@ impl PodState {
         match self {
             PodState::Approval | PodState::Offline => theme.danger,
             PodState::Connecting | PodState::Sending | PodState::Streaming => theme.amber,
-            PodState::Onboarding
-            | PodState::Working
-            | PodState::Speaking
-            | PodState::Listening
-            | PodState::Idle => theme.mint,
+            PodState::Onboarding | PodState::Speaking | PodState::Listening | PodState::Idle => {
+                theme.mint
+            }
         }
     }
 }
@@ -76,7 +88,6 @@ pub(super) struct PodStatus {
     pub ever_connected: bool,
     pub approvals: bool,
     pub onboarding: bool,
-    pub working: bool,
     pub speaking: bool,
     pub sending: bool,
     pub streaming: bool,
@@ -98,9 +109,6 @@ impl PodStatus {
         }
         if self.onboarding {
             return PodState::Onboarding;
-        }
-        if self.working {
-            return PodState::Working;
         }
         if self.speaking {
             return PodState::Speaking;
@@ -128,27 +136,11 @@ pub(super) fn pod_status(window: &Window) -> PodStatus {
         ever_connected: window.ever_connected,
         approvals: approvals_pending(window),
         onboarding: onboarding_companion(window).is_some(),
-        working: running_work(window).is_some(),
-        speaking: !window.playback.utterance.is_empty(),
+        speaking: window.playback.speaking(),
         sending: window.draft.as_ref().is_some_and(|draft| draft.sending),
         streaming: window.conversation().running(),
         listening: !window.voice.interim_text.is_empty() || window.voice.gate_open,
     }
-}
-
-/// The companion id this device is actively driving, if any.
-pub(super) fn running_work(window: &Window) -> Option<String> {
-    window
-        .snapshot
-        .work
-        .iter()
-        .filter(|work| work.companion_id == window.companion)
-        .find(|work| {
-            work.runs
-                .iter()
-                .any(|run| run.outcome == w::Outcome::Running)
-        })
-        .map(|work| work.id.clone())
 }
 
 /// The companion whose dialogue model is still unset, if setup is owed.
@@ -180,7 +172,6 @@ fn dock_rows(window: &Window) -> usize {
     [
         !window.notice.is_empty(),
         window.draft.as_ref().is_some_and(|draft| !draft.sending),
-        running_work(window).is_some(),
         chat::offers_greeting(window),
     ]
     .into_iter()
@@ -208,7 +199,7 @@ pub(super) fn panel_shown(window: &Window) -> bool {
 /// popover and onboarding each need room the speech estimate cannot see.
 pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
     if onboarding_companion(window).is_some() {
-        return gpui::size(px(POD_WIDTH), px(ONBOARDING_HEIGHT));
+        return gpui::size(px(POD_WIDTH), px(onboarding_height(window)));
     }
     if window.expanded {
         return gpui::size(px(POD_WIDTH), px(EXPANDED_HEIGHT));
@@ -227,7 +218,7 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
         height = height.max(280.);
     }
     if approvals_pending(window) {
-        height = height.max(APPROVAL_HEIGHT);
+        height = height.max(approval_height(window));
     }
     if window.menu_open {
         height = height.max(POPOVER_HEIGHT);
@@ -236,6 +227,49 @@ pub(super) fn desired_size(window: &Window) -> gpui::Size<gpui::Pixels> {
         height += 28.;
     }
     gpui::size(px(POD_WIDTH), px(height))
+}
+
+/// The height the current approval needs, and the room its answers must keep.
+///
+/// The answers of a pending card are pinned below its scrolling details, so the
+/// window only has to be tall enough for them and for the opened arguments.
+pub(super) fn approval_height(window: &Window) -> f32 {
+    let expanded = window
+        .snapshot
+        .approvals
+        .first()
+        .is_some_and(|card| window.expanded_approvals.contains(&card.id));
+    approval_height_for(expanded)
+}
+
+/// [`approval_height`] for a card whose arguments are open or closed.
+fn approval_height_for(arguments_open: bool) -> f32 {
+    let height = if arguments_open {
+        APPROVAL_HEIGHT + APPROVAL_ARGUMENTS_HEIGHT
+    } else {
+        APPROVAL_HEIGHT
+    };
+    // The window is never taller than the display, so a short one still has to
+    // leave room for the answers.
+    height.max(APPROVAL_CHROME)
+}
+
+/// The height the first-run setup asks for.
+///
+/// The window is clamped to the display, so a short one keeps the form and its
+/// pinned actions inside the room it has; an open form gets more when it can.
+pub(super) fn onboarding_height(window: &Window) -> f32 {
+    onboarding_height_for(window.settings.setup_step(&window.companion).is_some())
+}
+
+/// [`onboarding_height`] for a setup form that is open or closed.
+fn onboarding_height_for(form_open: bool) -> f32 {
+    let height = if form_open {
+        ONBOARDING_FORM_HEIGHT
+    } else {
+        ONBOARDING_HEIGHT
+    };
+    height.max(ONBOARDING_CHROME)
 }
 
 /// The mini bubble height estimated from the visible speech text.
@@ -280,7 +314,8 @@ pub(super) fn apply_size(
             && let Some(pod) = ene_platform_os::window::PodWindow::for_window(gpui_window)
         {
             window.resize_anchor = None;
-            pod.anchor_bottom(bottom);
+            // The move belongs to the window procedure, so it waits for this update.
+            click_through::after_update(cx, gpui_window, move || pod.anchor_bottom(bottom));
         }
         return;
     }
@@ -315,7 +350,6 @@ mod tests {
             ever_connected: state == PodState::Offline,
             approvals: state == PodState::Approval,
             onboarding: state == PodState::Onboarding,
-            working: state == PodState::Working,
             speaking: state == PodState::Speaking,
             sending: state == PodState::Sending,
             streaming: state == PodState::Streaming,
@@ -324,12 +358,11 @@ mod tests {
     }
 
     /// Every badge state in resolution order.
-    const STATES: [PodState; 10] = [
+    const STATES: [PodState; 9] = [
         PodState::Connecting,
         PodState::Offline,
         PodState::Approval,
         PodState::Onboarding,
-        PodState::Working,
         PodState::Speaking,
         PodState::Sending,
         PodState::Streaming,
@@ -337,7 +370,7 @@ mod tests {
         PodState::Idle,
     ];
 
-    /// The badge must be able to say all ten states, each with its own word.
+    /// The badge must be able to say all nine states, each with its own word.
     #[test]
     fn every_pod_state_has_its_own_status_word() {
         let mut words: Vec<&str> = STATES.iter().map(|state| state.word()).collect();
@@ -365,11 +398,36 @@ mod tests {
     fn with_live_flag(mut status: PodStatus, state: PodState) -> PodStatus {
         status.approvals |= state == PodState::Approval;
         status.onboarding |= state == PodState::Onboarding;
-        status.working |= state == PodState::Working;
         status.speaking |= state == PodState::Speaking;
         status.sending |= state == PodState::Sending;
         status.streaming |= state == PodState::Streaming;
         status.listening |= state == PodState::Listening;
         status
+    }
+
+    /// The reserved height leaves room for one card's answers and the dock, so
+    /// a pending approval can always be answered, even on the shortest display
+    /// the window is ever clamped to.
+    #[test]
+    fn answers_of_a_pending_approval_keep_their_room() {
+        const SHORTEST_DISPLAY: f32 = 600.;
+        let closed = approval_height_for(false).min(SHORTEST_DISPLAY);
+        let opened = approval_height_for(true).min(SHORTEST_DISPLAY);
+        assert!(closed >= APPROVAL_CHROME);
+        assert!(opened >= APPROVAL_CHROME);
+        assert!(opened > closed);
+    }
+
+    /// The first-run actions are pinned below the form, so the reserved height
+    /// has to leave room for them and the dock on any display the pod is shown
+    /// on, whether the setup form is open or not.
+    #[test]
+    fn setup_actions_keep_their_room() {
+        const SHORTEST_DISPLAY: f32 = 600.;
+        let closed = onboarding_height_for(false).min(SHORTEST_DISPLAY);
+        let opened = onboarding_height_for(true).min(SHORTEST_DISPLAY);
+        assert!(closed >= ONBOARDING_CHROME);
+        assert!(opened >= ONBOARDING_CHROME);
+        assert!(opened > closed);
     }
 }

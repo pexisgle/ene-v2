@@ -5,7 +5,10 @@
 //! spell out exactly what leaves the machine.
 
 use super::*;
-use crate::ui::widgets::{ButtonStyle, StatusTone};
+use crate::{
+    plugins::Row,
+    ui::widgets::{ButtonStyle, StatusTone},
+};
 
 pub(super) fn device_chapter(
     settings: &Settings,
@@ -34,12 +37,11 @@ pub(super) fn device_chapter(
             &theme,
             cx,
         ))
-        .child(settings.voice.card(voice, &theme, cx))
-        .child(policy::card(settings, &theme, cx))
+        .child(settings.voice.card(voice, studio.local.vad, &theme, cx))
+        .child(policy::card(settings, studio.local, &theme, cx))
         .child(plugins_section::plugins_and_danger(
             settings,
             studio.local,
-            studio.managed,
             &theme,
             cx,
         ))
@@ -89,7 +91,7 @@ fn hardware_card(
             move |window, _, cx| window.apply_settings(Action::Activate(target.clone()), cx),
         )
     };
-    let mut card = widgets::card(theme)
+    widgets::card(theme)
         .child(widgets::row_frame(
             false,
             "対話の担当端末",
@@ -109,22 +111,18 @@ fn hardware_card(
                 } else {
                     "オンの間、ウィンドウと活動情報を、設定されたモデルの提供元に送ります。"
                 }),
-        );
-    if crate::computer::available() {
-        card = card
-            .child(input_row(local, theme, cx))
-            .child(
-                div()
-                    .px(px(16.))
-                    .pb(px(12.))
-                    .text_xs()
-                    .text_color(theme.ink_muted)
-                    .child(
-                        "オンの間、手はこの端末のアプリを操作できます。作業で取得した画面は作業モデルの提供元へ送ります。",
-                    ),
-            );
-    }
-    card.child(speaker_row(local, theme, cx))
+        )
+        .child(
+            div()
+                .px(px(16.))
+                .pb(px(12.))
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(
+                    "画面の取得と操作は「プラグイン」の「画面操作」をオンにすると使えます。画面は作業モデルの提供元へ送ります。",
+                ),
+        )
+        .child(speaker_row(local, theme, cx))
         .child(pod_row(studio.pod_visible, theme, cx))
         .when(studio.managed, |card| {
             card.child(host_exit_row(local.stop_host_on_exit, theme, cx))
@@ -158,29 +156,7 @@ fn eyes_row(
             off_dot: false,
         },
         widgets::deferred(cx, move |window, _, cx| {
-            window.set_device_access(Some(!eyes), None, cx);
-        }),
-        theme,
-    )
-}
-
-fn input_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let input = local.input;
-    switch_row(
-        "dev-computer-use",
-        if crate::computer::portal_session() {
-            "共有ポータルでの画面取得"
-        } else {
-            "画面取得と操作"
-        },
-        Switch {
-            on: input,
-            enabled: true,
-            status: if input { "許可中" } else { "停止中" },
-            off_dot: false,
-        },
-        widgets::deferred(cx, move |window, _, cx| {
-            window.set_device_access(None, Some(!input), cx);
+            window.set_device_access(Some(!eyes), cx);
         }),
         theme,
     )
@@ -271,14 +247,14 @@ fn switch_row(
 }
 
 fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let scale = local.avatar_scale;
+    let scale = local.avatar.default;
     let choices = [75, 100, 125, 150]
         .into_iter()
         .map(|percent| Choice::plain(format!("{percent}%")))
         .collect();
     let select = widgets::deferred_value(cx, |window, value: &String, _, cx| {
         if let Ok(percent) = value.trim_end_matches('%').parse::<f32>() {
-            window.apply_settings(Action::AvatarScale(percent), cx);
+            window.apply_settings(Action::AvatarScale(None, percent), cx);
         }
     });
     div()
@@ -375,13 +351,22 @@ fn capabilities_block(
 ) -> AnyElement {
     // The device this desktop is registered as, when the snapshot knows it.
     let device = snapshot.devices.iter().find(|device| device.id == local.id);
-    let capabilities = device.map_or(&[][..], |device| device.declared_capabilities.as_slice());
-    let granted = device.map_or(0, |device| {
-        capabilities
-            .iter()
-            .filter(|capability| device.granted_names.contains(&capability.name))
-            .count()
-    });
+    // One switch per group: a plugin's tools are granted together.
+    let mut capabilities: Vec<(String, bool)> = Vec::new();
+    for entry in device.map_or(&[][..], |device| device.capabilities.as_slice()) {
+        let capability = entry.capability.as_option();
+        let key = capability.map_or("", |capability| {
+            if capability.group.is_empty() {
+                &capability.name
+            } else {
+                &capability.group
+            }
+        });
+        if !capabilities.iter().any(|(seen, _)| seen == key) {
+            capabilities.push((key.to_owned(), entry.granted));
+        }
+    }
+    let granted = capabilities.iter().filter(|(_, granted)| *granted).count();
     let summary = if capabilities.is_empty() {
         "登録なし".to_owned()
     } else {
@@ -423,25 +408,20 @@ fn capabilities_block(
             |body, device| {
                 body.child(
                     widgets::checklist("capability-list").children(capabilities.iter().map(
-                        |capability| {
+                        |(name, granted)| {
                             let id = device.id.clone();
-                            let name = capability.name.clone();
-                            let granted = device.granted_names.contains(&name);
-                            let mut names = device.granted_names.clone();
-                            if granted {
-                                names.retain(|current| current != &name);
-                            } else {
-                                names.push(name.clone());
-                            }
+                            let name = name.clone();
+                            let granted = *granted;
                             widgets::checkbox(
                                 format!("capability-{name}"),
-                                capability_label(&name),
+                                capability_label(&name, &local.plugin_rows),
                                 granted,
                                 widgets::deferred(cx, move |window, _, cx| {
                                     window.apply_settings(
-                                        Action::DeviceCapabilities(w::DeviceCapabilityChange {
+                                        Action::Grant(w::CapabilityGrant {
                                             device_id: id.clone(),
-                                            names: names.clone(),
+                                            name: name.clone(),
+                                            granted: !granted,
                                             ..Default::default()
                                         }),
                                         cx,
@@ -456,7 +436,7 @@ fn capabilities_block(
         .into_any_element()
 }
 
-fn capability_label(name: &str) -> String {
+pub(crate) fn capability_label(name: &str, plugins: &[Row]) -> String {
     let label = match name {
         "work.read" => "ファイルを読む",
         "work.write" => "ファイルを作成・上書きする",
@@ -464,13 +444,96 @@ fn capability_label(name: &str) -> String {
         "work.grep" => "ファイル内の文字を検索する",
         "work.find" => "ファイルを名前で探す",
         "work.ls" => "フォルダーの中身を一覧する",
-        "work.bash" => "作業フォルダーでコマンドを実行する",
-        "desktop.input" => "画面を取得・操作する",
+        "work.bash" | "work.powershell" => "作業フォルダーでコマンドを実行する",
         "body.look_at" => "アバターの視線を動かす",
         "body.expression" => "アバターの表情を変える",
         "body.perch" => "アバターの位置と姿勢を変える",
         "body.motion" => "アバターのモーションを再生する",
-        _ => return name.to_owned(),
+        _ => match plugin_tool(name, plugins) {
+            Some(label) => return format!("{label}（{name}）"),
+            None => return name.to_owned(),
+        },
     };
     format!("{label}（{name}）")
+}
+
+/// A plugin's tool as the person knows it: the plugin by the name its manifest
+/// gives, then the tool it offers. A plugin alone is the group one switch
+/// grants.
+///
+/// A plugin id is lowercase letters, digits and hyphens (its `plugin.json`), so
+/// the id ends at the first dot after `plugin.` and the tool name is the rest.
+/// A plugin this desktop does not list keeps its id.
+fn plugin_tool(name: &str, plugins: &[Row]) -> Option<String> {
+    let rest = name
+        .strip_prefix("plugin.")
+        .filter(|rest| !rest.is_empty())?;
+    let (id, tool) = rest.split_once('.').unwrap_or((rest, ""));
+    let plugin = plugins
+        .iter()
+        .find(|plugin| plugin.id == id)
+        .map_or(id, |plugin| plugin.name.as_str());
+    Some(match tool {
+        "" => plugin.to_owned(),
+        tool => format!("{plugin}：{tool}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::download;
+
+    fn plugin(id: &str, name: &str) -> Row {
+        Row {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            bundled: true,
+            enabled: true,
+            active: true,
+            removable: false,
+            status: None,
+            to_enable: None,
+            download: download::Progress::default(),
+        }
+    }
+
+    /// A capability reads as what it does and the name the host knows it by.
+    #[test]
+    fn a_capability_is_named_after_what_it_does() {
+        assert_eq!(
+            capability_label("work.grep", &[]),
+            "ファイル内の文字を検索する（work.grep）"
+        );
+        // A name nothing describes keeps itself.
+        assert_eq!(capability_label("eye.watch", &[]), "eye.watch");
+    }
+
+    /// A plugin's tool is named after the plugin manifest, not the id the
+    /// capability is written with.
+    #[test]
+    fn a_plugins_tool_is_named_after_its_manifest() {
+        let plugins = [plugin("computer-use", "画面操作")];
+        assert_eq!(
+            capability_label("plugin.computer-use.click", &plugins),
+            "画面操作：click（plugin.computer-use.click）"
+        );
+        // The tool is everything after the id, dots included: only the id is
+        // held to letters, digits and hyphens.
+        assert_eq!(
+            capability_label("plugin.computer-use.click.now", &plugins),
+            "画面操作：click.now（plugin.computer-use.click.now）"
+        );
+        // The group a switch grants holds no tool.
+        assert_eq!(
+            capability_label("plugin.computer-use", &plugins),
+            "画面操作（plugin.computer-use）"
+        );
+        // A plugin this desktop does not list keeps its id.
+        assert_eq!(
+            capability_label("plugin.elsewhere.click", &plugins),
+            "elsewhere：click（plugin.elsewhere.click）"
+        );
+    }
 }

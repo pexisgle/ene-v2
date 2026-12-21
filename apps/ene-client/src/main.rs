@@ -60,8 +60,6 @@ struct Args {
     #[arg(long, hide = true)]
     native_extension: Option<PathBuf>,
     #[arg(long)]
-    allow_input: bool,
-    #[arg(long)]
     connect_only: bool,
 }
 
@@ -70,14 +68,15 @@ struct Args {
 struct Local {
     id: String,
     eyes: bool,
-    input: bool,
     speaker: bool,
     stop_host_on_exit: bool,
     desktop_plugins: plugins::Preferences,
     #[serde(skip)]
     plugin_rows: Vec<plugins::Row>,
     workspace: Option<PathBuf>,
-    avatar_scale: f32,
+    #[serde(flatten)]
+    avatar: network::AvatarSizes,
+    vad: crate::sound::VadPreset,
 }
 
 impl Default for Local {
@@ -85,13 +84,13 @@ impl Default for Local {
         Self {
             id: id(),
             eyes: false,
-            input: false,
             speaker: true,
             stop_host_on_exit: true,
             desktop_plugins: plugins::Preferences::default(),
             plugin_rows: Vec::new(),
             workspace: None,
-            avatar_scale: 100.0,
+            avatar: network::AvatarSizes::default(),
+            vad: crate::sound::VadPreset::default(),
         }
     }
 }
@@ -164,9 +163,41 @@ impl Args {
     }
 }
 
+/// This repository's development host folder, which `cargo` also points
+/// `ENE_DEV_HOST_DIR` at.
+///
+/// It is built from the crate folder's ancestors rather than with `..`, which
+/// the host's private folder check refuses.
+fn repo_dev_host() -> PathBuf {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .ancestors()
+        .nth(2)
+        .unwrap_or(manifest)
+        .join("target")
+        .join("run")
+        .join("host")
+}
+
+/// The development host folder this launch uses, unless it keeps the user's
+/// regular state.
+///
+/// An explicit `ENE_DEV_HOST_DIR` always wins. A debug build started straight
+/// from `target/debug`, without cargo to set the variable, falls back to this
+/// repository's `target/run/host`, so a development desktop never reads the
+/// installed host's state.
+fn dev_host_dir(explicit: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    explicit
+        .map(PathBuf::from)
+        .or_else(|| cfg!(debug_assertions).then(repo_dev_host))
+}
+
 /// Where the desktop looks for its host, renderer and assets.
 pub(crate) struct Paths {
     discovery: PathBuf,
+    /// The development host folder this launch resolved, handed to the host it
+    /// starts so both use the same state.
+    dev_host: Option<PathBuf>,
     pub(crate) plugin_data: PathBuf,
     local_host: Option<PathBuf>,
     pub(crate) assets: PathBuf,
@@ -176,12 +207,14 @@ pub(crate) struct Paths {
 impl Paths {
     fn resolve(args: &Args, dirs: &ProjectDirs) -> Result<Self> {
         let using_default = args.connection.is_none();
+        let dev_host = dev_host_dir(std::env::var_os("ENE_DEV_HOST_DIR"));
         let discovery = args
             .connection
             .clone()
             .or_else(|| {
-                std::env::var_os("ENE_DEV_HOST_DIR")
-                    .map(|dir| PathBuf::from(dir).join("runtime/connection.json"))
+                dev_host
+                    .as_ref()
+                    .map(|dir| dir.join("runtime/connection.json"))
             })
             .or_else(|| {
                 // The local host's own runtime folder, where it publishes how to reach it.
@@ -231,6 +264,7 @@ impl Paths {
             .unwrap_or_else(|| dirs.data_local_dir().to_owned());
         Ok(Self {
             discovery,
+            dev_host,
             plugin_data,
             local_host,
             assets,
@@ -258,6 +292,24 @@ fn launch_renderer(
     )
     .inspect_err(|error| tracing::warn!(%error, "avatar overlay unavailable"))
     .ok()
+}
+
+/// Starts the output thread and the hint the recognizer sets.
+///
+/// The device lives on its own thread, so a reply never touches the render loop,
+/// and the echo guard reads the same meter the lips do. Warming it here means
+/// the first reply plays without opening a device first.
+fn start_audio(
+    frame: &std::sync::Arc<overlay::core::frame::AvatarFrameState>,
+    speaker: bool,
+    updates: &mpsc::Sender<network::Update>,
+) -> sound::PlaybackHandle {
+    let playback =
+        sound::PlaybackHandle::spawn(std::sync::Arc::clone(frame), speaker, updates.clone());
+    if speaker {
+        playback.warm();
+    }
+    playback
 }
 
 /// Logs to stderr, at `info` unless `RUST_LOG` says otherwise.
@@ -314,6 +366,7 @@ fn main() -> Result<()> {
     )
     .unzip();
     let (updates, incoming) = mpsc::channel(96);
+    let playback = start_audio(&frame, local.speaker, &updates);
     let (actions, requests) = mpsc::channel(64);
     let desktop = plugins::Desktop {
         renderer: renderer.clone(),
@@ -330,29 +383,27 @@ fn main() -> Result<()> {
         &args.plugin,
     )?;
     if missing || selected.unavailable {
-        let _sent = updates.try_send(network::Update::Notice(
-            "一部の端末プラグインを読み込めません。設定を確認してください。".into(),
-        ));
+        warn_unavailable_plugins(&updates);
     }
+    // The window holds the same handle the plugin catalog hands its guards, so
+    // it can report an approval card or the settings without a round trip.
+    let awaiting = plugin_catalog.awaiting_user();
     local.plugin_rows = selected.rows;
     let workspace = workspace::Workspace::probe(local.workspace.as_deref());
-    let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(
-        local.eyes,
-        local.input || args.allow_input,
-    ));
-    let capabilities = workspace
-        .as_ref()
-        .map_or_else(Vec::new, workspace::Workspace::specs);
-    let device = w::Device {
-        id: args.device_id(&local),
-        label: args.client_name.clone(),
-        capabilities,
-        eyes_enabled: local.eyes,
-        ..Default::default()
-    };
+    let (access, permissions) = tokio::sync::watch::channel(network::DeviceAccess::new(local.eyes));
+    let device = device_identity(&args, &local, workspace.as_ref());
     let (voice_events, voice_audio) = mpsc::unbounded_channel();
+    // The pinned Silero and Smart Turn models download themselves: the
+    // microphone runs on the bundled earshot detector until they verify, and
+    // the capture worker hot-swaps them in the moment they do.
+    let models = sound::voice_model_wiring();
+    let _sent = voice_events.send(sound::VoiceEvent::EngineStatus(
+        sound::PREPARING_LABEL.to_owned(),
+    ));
+    spawn_voice_model_loader(&runtime, &config, models.clone(), voice_events.clone());
     let network = Network {
         discovery: paths.discovery,
+        dev_host: paths.dev_host,
         connection_override: args.connection.is_some(),
         remote_config: network::remote_path(&config),
         local_host: paths.local_host.clone(),
@@ -364,10 +415,11 @@ fn main() -> Result<()> {
         plugin_catalog,
         stop: stop.clone(),
         speaker: local.speaker,
-        avatar_scale: local.avatar_scale,
+        avatar_sizes: local.avatar.clone(),
         avatar_model: paths.model,
         workspace: workspace.map(std::sync::Arc::new),
         voice: Some(voice_audio),
+        playback: playback.clone(),
         perception: interactions,
         watch: network::WatchState::default(),
         #[cfg(target_os = "linux")]
@@ -390,12 +442,87 @@ fn main() -> Result<()> {
             local,
             managed_host: paths.local_host.is_some(),
             events: voice_events,
-            frame,
+            playback,
+            models,
+            awaiting,
         },
         tray_actions,
         open_settings: args.open_settings,
     });
     stop.cancel();
+    shutdown(tray, overlay_joined.as_ref(), &network_joined, runtime);
+    Ok(())
+}
+
+/// The identity and capabilities this device announces to the host.
+fn device_identity(
+    args: &Args,
+    local: &Local,
+    workspace: Option<&workspace::Workspace>,
+) -> w::DeviceHello {
+    let capabilities = workspace.map_or_else(Vec::new, workspace::Workspace::specs);
+    w::DeviceHello {
+        id: args.device_id(local),
+        label: args.client_name.clone(),
+        capabilities,
+        ..Default::default()
+    }
+}
+
+/// Warns the user in the UI when some desktop plugins failed to load.
+fn warn_unavailable_plugins(updates: &mpsc::Sender<network::Update>) {
+    let _sent = updates.try_send(network::Update::Notice(
+        "一部の端末プラグインを読み込めません。設定を確認してください。".into(),
+    ));
+}
+
+/// Spawns the background task that downloads, verifies and installs the
+/// pinned voice models.
+///
+/// The capture worker polls the wiring's slot, so the task only fills it and
+/// raises the ready flag; a failure reports the offline engine label instead.
+fn spawn_voice_model_loader(
+    runtime: &tokio::runtime::Runtime,
+    config: &Path,
+    models: sound::VoiceModelWiring,
+    events: mpsc::UnboundedSender<sound::VoiceEvent>,
+) {
+    let models_dir = config.with_file_name("models");
+    runtime.spawn(async move {
+        let loaded = match sound::ensure_voice_models(models_dir).await {
+            Ok(paths) => {
+                match tokio::task::spawn_blocking(move || sound::load_voice_models(&paths)).await {
+                    Ok(Ok(engines)) => Ok(engines),
+                    Ok(Err(error)) => Err(error),
+                    Err(join) => Err(anyhow::anyhow!("the voice model loader stopped: {join}")),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        match loaded {
+            Ok(engines) => {
+                *models.slot.lock() = Some(engines);
+                models
+                    .ready
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the voice models could not be loaded");
+                let _closed = events.send(sound::VoiceEvent::EngineStatus(
+                    sound::OFFLINE_LABEL.to_owned(),
+                ));
+            }
+        }
+    });
+}
+
+/// Stops every worker, waiting for the ones that own a thread or a stream.
+fn shutdown(
+    tray: ene_platform_os::tray::TrayHandle,
+    overlay_joined: Option<&std::sync::mpsc::Receiver<()>>,
+    network_joined: &std::sync::mpsc::Receiver<()>,
+    runtime: tokio::runtime::Runtime,
+) {
     // Joining the tray thread is what removes the icon from the shell.
     drop(tray);
     if let Some(joined) = overlay_joined {
@@ -403,12 +530,24 @@ fn main() -> Result<()> {
     }
     let _finished = network_joined.recv_timeout(std::time::Duration::from_secs(6));
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_development_host_dir_wins_and_a_debug_build_falls_back_to_the_repository() {
+        let explicit = PathBuf::from("/tmp/ene-dev-host");
+        assert_eq!(
+            dev_host_dir(Some(explicit.clone().into_os_string())),
+            Some(explicit)
+        );
+        assert_eq!(
+            dev_host_dir(None),
+            cfg!(debug_assertions).then(repo_dev_host)
+        );
+    }
 
     #[test]
     fn a_new_install_reuses_its_device_id_before_preferences_are_changed() -> Result<()> {
@@ -448,12 +587,59 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("desktop-v2.json");
         let mut local = Local::load(&path)?;
-        local.avatar_scale = 140.0;
+        local.avatar.set(Some("ene".into()), 140.0);
         local.save(&path)?;
-        assert_eq!(Local::load(&path)?.avatar_scale, 140.0);
+        assert_eq!(Local::load(&path)?.avatar.of("ene"), 140.0);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         write_json_atomic(&path, &local)?;
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_settings_file_round_trips_the_vad_preset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop-v2.json");
+        let mut local = Local::load(&path)?;
+        local.vad = crate::sound::VadPreset {
+            sensitivity: crate::sound::VadSensitivity::High,
+            pause: crate::sound::VadPause::Long,
+            aec_enabled: false,
+        };
+        local.save(&path)?;
+        assert_eq!(Local::load(&path)?.vad, local.vad);
+        let saved = serde_json::to_value(&local)?;
+        assert_eq!(saved["vad"]["sensitivity"], "high");
+        assert_eq!(saved["vad"]["pause"], "long");
+        assert_eq!(saved["vad"]["aec_enabled"], false);
+        let sensitivity = serde_json::from_value::<crate::sound::VadSensitivity>("normal".into())?;
+        assert_eq!(sensitivity, crate::sound::VadSensitivity::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn a_settings_file_without_a_vad_preset_still_loads() -> Result<()> {
+        let local = Local::parse(br#"{"id":"device-1","avatar_scale":120.0}"#)?;
+        assert_eq!(local.vad, crate::sound::VadPreset::default());
+        assert!((local.avatar.of("ene") - 120.0).abs() < f32::EPSILON);
+        let partial = Local::parse(br#"{"vad":{"sensitivity":"low"}}"#)?;
+        assert_eq!(
+            partial.vad,
+            crate::sound::VadPreset {
+                sensitivity: crate::sound::VadSensitivity::Low,
+                ..crate::sound::VadPreset::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_vad_preset_written_before_the_new_fields_loads_with_their_defaults() -> Result<()> {
+        // A settings file from before AEC3 existed, with a field since removed.
+        let older =
+            Local::parse(br#"{"vad":{"sensitivity":"high","pause":"long","speculative":false}}"#)?;
+        assert_eq!(older.vad.pause, crate::sound::VadPause::Long);
+        assert!(older.vad.aec_enabled, "the canceller defaults back on");
         Ok(())
     }
 }

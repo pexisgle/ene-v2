@@ -13,23 +13,17 @@ pub struct Request {
     pub command: Command,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlacementChanges {
-    pub monitor: bool,
-    pub position: bool,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Add {
         character: String,
         config: CharacterConfig,
     },
-    /// Preserves local placement fields whose bindings did not change.
+    /// Changes the model, motion or size. Where the avatar stands is the
+    /// desktop's own, so the config's monitor and position are ignored.
     Update {
         character: String,
         config: CharacterConfig,
-        placement: PlacementChanges,
     },
     Motion {
         character: String,

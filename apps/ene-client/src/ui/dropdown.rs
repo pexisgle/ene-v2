@@ -24,20 +24,6 @@ impl Choice {
             detail: None,
         }
     }
-
-    /// A VOICEVOX speaker listed as `id:name`, shown by name with its style
-    /// ID beneath; the value keeps the whole entry.
-    pub(crate) fn speaker(value: String) -> Self {
-        let (label, detail) = match value.split_once(':') {
-            Some((id, name)) => (name.to_owned(), Some(format!("ID: {id}"))),
-            None => (value.clone(), None),
-        };
-        Self {
-            value,
-            label,
-            detail,
-        }
-    }
 }
 
 impl SelectItem for Choice {

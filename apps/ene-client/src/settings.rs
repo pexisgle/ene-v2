@@ -7,9 +7,9 @@
 mod action_menu;
 mod administration;
 mod chapters;
-mod character_form;
 mod character_template;
 mod characters;
+mod companion_form;
 mod companions;
 mod connection_row;
 mod connections;
@@ -29,6 +29,7 @@ mod voice;
 mod web_search_card;
 mod widgets;
 
+pub(crate) use administration::capability_label;
 pub(crate) use chapters::Chapter;
 pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;
@@ -36,7 +37,8 @@ use fields::ProviderInputs;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
-pub(in crate::settings) use roles::ROLES;
+pub(crate) use local_models::{LOCAL_CONNECTION, explain};
+pub(crate) use policy::rule_label;
 pub(crate) use setup::SetupStep;
 
 use crate::{
@@ -69,7 +71,6 @@ const REMOTE_TOKEN: &str = "Owner Bearer トークン";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Form {
     Provider,
-    Character,
     Companion,
     Credential,
     Role,
@@ -109,13 +110,16 @@ impl Studio<'_> {
     }
 }
 
+/// The models one connection listed for one role.
+pub(crate) type ListedModels = Vec<w::ModelInfo>;
+
 pub(crate) struct Settings {
     pub(crate) data: w::Settings,
     pub(crate) presets: Vec<w::ProviderPreset>,
-    pub(crate) models: BTreeMap<(String, i32), Vec<String>>,
+    pub(crate) models: BTreeMap<(String, i32), ListedModels>,
+    /// The voices the companion's speech model speaks in.
+    pub(crate) voices: w::VoiceCatalog,
     pub(crate) mcp_tools: Vec<String>,
-    pub(crate) preview_reply: String,
-    pub(crate) preview_row: Option<String>,
     /// The saved remote HTTPS endpoint, when one is configured.
     pub(crate) remote_current: Option<String>,
     pub(crate) voice: voice::VoiceTest,
@@ -134,9 +138,7 @@ pub(crate) struct Settings {
     /// The inputs are entities of their own, so without these the open body
     /// would keep whatever it derived from their values when the form opened.
     _field_watchers: Vec<Subscription>,
-    pub(super) preview_pending: Option<uuid::Uuid>,
     pub(super) connection: w::Connection,
-    pub(super) character: w::Character,
     pub(super) companion: w::Companion,
     pub(super) role: Role,
     pub(super) rule_effect: w::RuleEffect,
@@ -146,14 +148,6 @@ pub(crate) struct Settings {
     pub(super) remote_endpoint: Entity<InputState>,
     pub(super) remote_token: Entity<InputState>,
     pub(in crate::settings) search: web_search_card::SearchCard,
-    /// The host's local runtime as last read; `None` until the page asks.
-    pub(crate) local_runtime: Option<w::LocalRuntime>,
-    /// The roles the local setup will run.
-    pub(in crate::settings) local_roles: Vec<Role>,
-    /// Models the user picked instead of the recommendation, by role.
-    pub(in crate::settings) local_choices: BTreeMap<i32, String>,
-    /// The llama.cpp build the user picked instead of the recommendation.
-    pub(in crate::settings) local_backend: Option<String>,
 }
 
 impl Settings {
@@ -169,18 +163,17 @@ impl Settings {
     pub(crate) fn receive_models(
         &mut self,
         id: String,
-        revision: i64,
         role: w::model_selection::Role,
-        ids: Vec<String>,
+        list: w::ModelList,
     ) {
-        if revision == 0
+        if list.connection_revision == 0
             || self
                 .data
                 .connections
                 .iter()
-                .any(|c| c.id == id && c.revision == revision)
+                .any(|c| c.id == id && c.revision == list.connection_revision)
         {
-            self.models.insert((id, role as i32), ids);
+            self.models.insert((id, role as i32), list.models);
         }
     }
 
@@ -189,9 +182,8 @@ impl Settings {
             data: w::Settings::default(),
             presets: Vec::new(),
             models: BTreeMap::new(),
+            voices: w::VoiceCatalog::default(),
             mcp_tools: Vec::new(),
-            preview_reply: String::new(),
-            preview_row: None,
             remote_current: None,
             voice: voice::VoiceTest::new(window, cx),
             panels: Panels::default(),
@@ -204,9 +196,7 @@ impl Settings {
             form_error: None,
             fields: Vec::new(),
             _field_watchers: Vec::new(),
-            preview_pending: None,
             connection: w::Connection::default(),
-            character: w::Character::default(),
             companion: w::Companion::default(),
             role: Role::Dialogue,
             rule_effect: w::RuleEffect::Allow,
@@ -216,10 +206,6 @@ impl Settings {
             remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
             remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
             search: web_search_card::SearchCard::new(window, cx),
-            local_runtime: None,
-            local_roles: local_models::default_roles(),
-            local_choices: BTreeMap::new(),
-            local_backend: None,
         }
     }
 
@@ -328,6 +314,12 @@ impl Settings {
         self._field_watchers = fields::watch(&self.fields, cx);
     }
 
+    /// The watchers that redraw the studio when an input of the open form
+    /// changes, so a body can watch a control of its own too.
+    pub(in crate::settings) fn field_watchers(&mut self) -> &mut Vec<Subscription> {
+        &mut self._field_watchers
+    }
+
     pub(crate) fn finish_connection_write(&mut self, key: &str, saved_id: Option<String>) {
         if self.pending_connection_write.as_deref() != Some(key) {
             return;
@@ -351,7 +343,6 @@ impl Settings {
     pub(crate) fn disconnect(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
         self.data = w::Settings::default();
         self.presets.clear();
-        self.local_runtime = None;
         self.search.disconnected(window, cx);
         self.close_form();
         self.expanded_connection = None;
@@ -359,9 +350,6 @@ impl Settings {
 
     pub(crate) fn clear_editor_results(&mut self) {
         self.mcp_tools.clear();
-        self.preview_reply.clear();
-        self.preview_row = None;
-        self.preview_pending = None;
     }
 
     /// The kind of editor the studio is showing, if any.
@@ -376,6 +364,11 @@ impl Settings {
             .is_some_and(|(open, row)| *open == form && row == target)
     }
 
+    /// The saved row the open form edits, empty while creating one.
+    pub(super) fn target(&self) -> &str {
+        self.editor.as_ref().map_or("", |(_, row)| row.as_str())
+    }
+
     /// True when the open form creates a new item of this kind.
     pub(super) fn creating(&self, form: Form) -> bool {
         self.editor
@@ -385,24 +378,22 @@ impl Settings {
 
     /// Speaker identifiers offered by the voice picker.
     pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
-        self.models
+        self.voices
+            .voices
             .iter()
-            .filter(|((_, role), _)| *role == Role::Synthesis as i32)
-            .flat_map(|(_, ids)| ids)
-            .cloned()
-            .map(Choice::speaker)
+            .map(|voice| Choice {
+                value: voice.id.clone(),
+                label: format!("{}（{}）", voice.group, voice.label),
+                detail: Some(format!("ID: {}", voice.id)),
+            })
             .collect()
     }
 
-    /// The ids a connection listed for the role being edited.
-    pub(in crate::settings) fn models_for(&self, connection: &str) -> Vec<Choice> {
+    /// The models a connection listed for the role being edited.
+    pub(in crate::settings) fn listed(&self, connection: &str) -> &[w::ModelInfo] {
         self.models
             .get(&(connection.to_owned(), self.role as i32))
-            .into_iter()
-            .flatten()
-            .cloned()
-            .map(Choice::plain)
-            .collect()
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn render(

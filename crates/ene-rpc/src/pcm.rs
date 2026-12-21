@@ -38,9 +38,9 @@ fn to_i16(sample: f32) -> i16 {
     (value * 32_767.0).round() as i16
 }
 
-pub use audio::{StreamingResampler, resample_pcm16_mono};
+pub use audio::{StreamingResampler, fade_in, fade_out, resample_pcm16_mono};
 
-/// Rate conversion, shared by the host and the desktop.
+/// Rate conversion and edge shaping, shared by the host and the desktop.
 mod audio {
     use super::{SAMPLE_BYTES, decode, encode};
     use anyhow::{Context as _, Result, bail, ensure};
@@ -90,6 +90,40 @@ mod audio {
             .process_all(&input, samples.len(), None)
             .map_err(convert_error)?;
         Ok(output.take_data())
+    }
+
+    /// The phase one step of a raised-cosine ramp has reached, from 0 to 1.
+    fn ramp_phase(step: usize, ramp: usize) -> f32 {
+        std::f32::consts::PI * (step as f32 + 1.) / ramp as f32
+    }
+
+    /// The phase of a ramp at `step` of `ramp`, which starts at silence so the
+    /// first faded sample is silence itself.
+    fn head_phase(step: usize, ramp: usize) -> f32 {
+        std::f32::consts::PI * step as f32 / ramp as f32
+    }
+
+    /// Ramps the first `len` samples up from silence.
+    ///
+    /// The ramp covers `min(len, samples.len())` samples, so a clip shorter
+    /// than the ramp it asked for is faded all the way to its end.
+    pub fn fade_in(samples: &mut [f32], len: usize) {
+        let ramp = len.min(samples.len());
+        for (step, sample) in samples[..ramp].iter_mut().enumerate() {
+            *sample *= 0.5 * (1. - head_phase(step, ramp).cos());
+        }
+    }
+
+    /// Ramps the last `len` samples down into silence.
+    ///
+    /// The ramp covers `min(len, samples.len())` samples, so the head of a clip
+    /// shorter than the ramp it asked for is faded as well.
+    pub fn fade_out(samples: &mut [f32], len: usize) {
+        let ramp = len.min(samples.len());
+        let start = samples.len() - ramp;
+        for (step, sample) in samples[start..].iter_mut().enumerate() {
+            *sample *= 0.5 * (1. + ramp_phase(step, ramp).cos());
+        }
     }
 
     /// A streaming sample-rate converter that keeps its filter state across chunks.
@@ -194,11 +228,25 @@ mod audio {
             Ok(())
         }
 
-        /// Flushes the filter tail so the end of an utterance is not clipped.
-        pub fn finish(&mut self) -> Result<Vec<f32>> {
+        /// How many output samples the converter is still holding.
+        ///
+        /// The input that does not fill a chunk and the filter tail both wait
+        /// here until more input arrives or [`Self::finish`] flushes them, so
+        /// this is the audio a caller would strand by staying silent.
+        pub fn stranded(&self) -> usize {
+            usize::try_from(self.stranded_frames()).unwrap_or(usize::MAX)
+        }
+
+        /// The frames [`Self::finish`] would add, at the converter's own rate.
+        fn stranded_frames(&self) -> u128 {
             let total = (u128::from(self.input_frames) * u128::from(self.to))
                 .div_ceil(u128::from(self.from));
-            let remaining = usize::try_from(total.saturating_sub(u128::from(self.output_frames)))?;
+            total.saturating_sub(u128::from(self.output_frames))
+        }
+
+        /// Flushes the filter tail so the end of an utterance is not clipped.
+        pub fn finish(&mut self) -> Result<Vec<f32>> {
+            let remaining = usize::try_from(self.stranded_frames())?;
             let mut tail = Vec::new();
             while tail.len() < remaining {
                 self.step(&mut tail)?;
@@ -319,6 +367,79 @@ mod audio {
                 produced.iter().any(|sample| sample.abs() > 0.05),
                 "the converted signal must stay audible"
             );
+        }
+
+        #[test]
+        fn a_fade_in_ramps_the_head_of_a_clip_from_silence() {
+            let mut samples = [1.; 8];
+            fade_in(&mut samples, 4);
+            let head = &samples[..4];
+            assert!(
+                head[0] < head[1] && head[1] < head[2] && head[2] < head[3],
+                "the ramp must rise: {head:?}"
+            );
+            assert!(head[0] < 0.1, "the ramp starts near silence: {head:?}");
+            assert!(
+                samples[4..].iter().all(|sample| *sample == 1.),
+                "the rest is untouched"
+            );
+        }
+
+        #[test]
+        fn a_fade_out_ramps_the_tail_of_a_clip_into_silence() {
+            let mut samples = [1.; 8];
+            fade_out(&mut samples, 4);
+            let tail = &samples[4..];
+            assert!(
+                tail[0] > tail[1] && tail[1] > tail[2] && tail[2] > tail[3],
+                "the ramp must fall: {tail:?}"
+            );
+            assert!(tail[3] < 0.1, "the ramp ends near silence: {tail:?}");
+            assert!(
+                samples[..4].iter().all(|sample| *sample == 1.),
+                "the head is untouched"
+            );
+        }
+
+        #[test]
+        fn a_ramp_longer_than_the_clip_fades_the_whole_clip() {
+            let mut short = [1.; 3];
+            fade_in(&mut short, 16);
+            assert!(short[0] < short[1] && short[1] < short[2]);
+            let mut short = [1.; 3];
+            fade_out(&mut short, 16);
+            assert!(short[0] > short[1] && short[1] > short[2] && short[2] < 0.1);
+            // Nothing to ramp is not an error.
+            let mut empty: [f32; 0] = [];
+            fade_in(&mut empty, 8);
+            fade_out(&mut empty, 8);
+            let mut untouched = [0.5; 2];
+            fade_in(&mut untouched, 0);
+            fade_out(&mut untouched, 0);
+            assert_eq!(untouched, [0.5, 0.5]);
+        }
+
+        #[test]
+        fn a_partial_chunk_waits_in_the_converter_until_it_is_flushed() {
+            let mut filter = StreamingResampler::new(WIRE_RATE, 48_000).unwrap();
+            assert_eq!(filter.stranded(), 0, "a fresh converter holds nothing");
+            let produced = filter.push(&tone(WIRE_RATE, 517)).unwrap();
+            let expected = 517 * 2;
+            assert!(
+                produced.len() < expected,
+                "the rest of the packet must wait: {}",
+                produced.len()
+            );
+            let stranded = filter.stranded();
+            assert!(stranded > 0, "the tail of a packet is stranded");
+            assert_eq!(
+                produced.len() + stranded,
+                expected,
+                "what waits is exactly what is missing"
+            );
+            let tail = filter.finish().unwrap();
+            assert_eq!(tail.len(), stranded, "finish flushes what it held");
+            assert_eq!(filter.stranded(), 0);
         }
 
         #[test]

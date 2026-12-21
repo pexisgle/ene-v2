@@ -53,6 +53,10 @@ pub(crate) struct Provider {
     pub signup_url: String,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Whether the command answers `synthesize/open` with a session that takes
+    /// the utterance's text as it arrives, instead of one call per sentence.
+    #[serde(default)]
+    pub streaming_tts: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -175,6 +179,32 @@ pub(crate) fn folder(state: &Path, id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provider_says_whether_it_streams_speech_and_defaults_to_no() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("plugin.json"),
+            r#"{"id":"acme","name":"Acme","providers":[
+                {"id":"acme-tts","name":"Acme","kinds":["tts"],"command":["./tts"],"streaming_tts":true},
+                {"id":"acme-voice","name":"Acme","kinds":["tts"],"command":["./voice"]}]}"#,
+        )?;
+        let manifest = Manifest::read(dir.path())?;
+        assert!(
+            manifest
+                .provider("acme-tts")
+                .context("no streaming provider")?
+                .streaming_tts
+        );
+        assert!(
+            !manifest
+                .provider("acme-voice")
+                .context("no sentence provider")?
+                .streaming_tts,
+            "a provider only streams speech when it says so"
+        );
+        Ok(())
+    }
 
     #[test]
     fn commands_resolve_in_the_plugin_folder_or_on_path() -> Result<()> {

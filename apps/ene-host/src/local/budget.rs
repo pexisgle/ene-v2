@@ -45,6 +45,9 @@ pub(crate) struct Budget {
     pub on_demand_gpu_mb: u64,
     /// The GPU memory llama.cpp leaves free when it fits a model.
     pub gpu_margin_mb: u64,
+    /// Host memory an interactive chat server may keep its prompt cache in, so
+    /// a prefix shared by consecutive turns is not evaluated again.
+    pub cache_ram_mb: u32,
     /// How long an on-demand model stays loaded after its last use.
     pub idle: Duration,
     /// Threads an on-demand model computes with; resident ones use fewer.
@@ -81,6 +84,7 @@ impl Budget {
                 on_demand_cpu_mb: share(memory, 25).min(available(2048)),
                 on_demand_gpu_mb: share(gpu, 50),
                 gpu_margin_mb: share(gpu, 50).max(1024),
+                cache_ram_mb: 256,
                 idle: Duration::from_secs(3 * 60),
                 threads: half_cores.min(4),
             },
@@ -90,6 +94,7 @@ impl Budget {
                 on_demand_cpu_mb: share(memory, 35).min(available(2048)),
                 on_demand_gpu_mb: share(gpu, 65),
                 gpu_margin_mb: share(gpu, 35).max(1024),
+                cache_ram_mb: 512,
                 idle: Duration::from_secs(10 * 60),
                 threads: half_cores.min(6),
             },
@@ -99,6 +104,7 @@ impl Budget {
                 on_demand_cpu_mb: share(memory, 50).min(available(1024)),
                 on_demand_gpu_mb: share(gpu, 85),
                 gpu_margin_mb: share(gpu, 15).max(1024),
+                cache_ram_mb: 1024,
                 idle: Duration::from_secs(30 * 60),
                 threads: half_cores,
             },
@@ -112,7 +118,12 @@ impl Budget {
         budget
     }
 
-    /// Everything on-demand models may hold at once.
+    /// Everything on-demand models may hold at once. Each placement is held to
+    /// its own ceiling, so the servers weigh the two halves separately.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the servers weigh each placement separately")
+    )]
     pub(crate) fn on_demand_mb(&self) -> u64 {
         self.on_demand_cpu_mb + self.on_demand_gpu_mb
     }
@@ -149,6 +160,7 @@ mod tests {
         assert_eq!(budget.on_demand_cpu_mb, 4096);
         assert_eq!(budget.on_demand_gpu_mb, 4096);
         assert_eq!(budget.threads, 4);
+        assert_eq!(budget.cache_ram_mb, 256);
         // A large machine does not raise the resident ceiling.
         assert_eq!(
             Budget::of(&machine(128, 24), Level::Light).resident_cpu_mb,
@@ -168,9 +180,14 @@ mod tests {
             assert!(pair[0].on_demand_gpu_mb < pair[1].on_demand_gpu_mb);
             assert!(pair[0].idle < pair[1].idle);
             assert!(pair[0].gpu_margin_mb > pair[1].gpu_margin_mb);
+            assert!(pair[0].cache_ram_mb < pair[1].cache_ram_mb);
         }
         // Free memory caps what on-demand models may take.
         assert_eq!(budgets[2].on_demand_cpu_mb, 16 * 1024 - 1024);
+        assert_eq!(
+            budgets[0].on_demand_mb(),
+            budgets[0].on_demand_cpu_mb + budgets[0].on_demand_gpu_mb
+        );
     }
 
     #[test]

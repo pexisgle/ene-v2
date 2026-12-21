@@ -11,12 +11,27 @@ fn available<'a>(actor: &'a Actor, companion: &str) -> &'a [w::Capability] {
 }
 
 pub(super) async fn definitions(host: &Host, companion: &str) -> Result<Vec<ToolDefinition>> {
+    definitions_matching(host, companion, |_| true).await
+}
+
+/// The tool definitions of the capabilities `keep` accepts, in the order the
+/// device declared them.
+///
+/// The filter reads the capability's own name, so a caller narrows what it may
+/// call before any declaration becomes a tool: the quick reply answers with the
+/// device's `body.*` gestures alone.
+pub(super) async fn definitions_matching(
+    host: &Host,
+    companion: &str,
+    keep: impl Fn(&w::Capability) -> bool,
+) -> Result<Vec<ToolDefinition>> {
     let companion = companion.to_owned();
     let capabilities = host
         .call(move |actor| Box::pin(async move { Ok(available(actor, &companion).to_vec()) }))
         .await?;
     capabilities
         .into_iter()
+        .filter(keep)
         .filter_map(|cap| Some((dialogue_tool(&cap)?, cap)))
         .map(|(name, cap)| {
             let mut description = cap.description;
@@ -46,7 +61,7 @@ pub(super) async fn invoke(
     let operation = Operation {
         companion: companion.clone(),
         run: turn.clone(),
-        brief: dialogue.direct.clone().unwrap_or_default(),
+        brief: dialogue.direct().unwrap_or_default().to_owned(),
         cancel: dialogue.cancel.clone(),
     };
     let action = host
@@ -58,8 +73,7 @@ pub(super) async fn invoke(
                     .ok_or_else(|| missing("device capability no longer available"))?;
                 let action =
                     crate::device::prepare_device(actor, &companion, &capability.name, input)?;
-                super::tools::check_tool(actor, &dialogue, action.operation().starts_with("body."))
-                    .await?;
+                super::tools::check_tool(actor, &dialogue, true).await?;
                 Ok(action)
             })
         })
@@ -76,10 +90,11 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
     let dialogue = std::sync::Arc::new(Dialogue {
         companion: "ene".into(),
         turn: "group".into(),
-        direct: Some("move".into()),
+        input: "move".into(),
         cancel: host.shutdown.child_token(),
         trigger: Trigger::Group,
         deferred: Default::default(),
+        guide: Default::default(),
     });
     let mut stream = host
         .call({
@@ -98,7 +113,17 @@ async fn losing_dialogue_cannot_publish_a_body_operation() -> Result<()> {
                             partial_text: String::new(),
                         },
                     );
-                    crate::verification_tests::body_operation_stream(actor)
+                    let body = w::Capability {
+                        name: "body.motion".into(),
+                        schema_json: "{}".into(),
+                        read_only: true,
+                        dialogue: true,
+                        ..Default::default()
+                    };
+                    let (_, mut stream) =
+                        crate::device::connect(actor, "desktop", vec![body]).await?;
+                    while stream.try_recv().is_ok() {}
+                    Ok(stream)
                 })
             }
         })

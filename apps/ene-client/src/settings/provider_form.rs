@@ -362,7 +362,7 @@ fn key_field(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                 move |_, cx| cx.open_url(&url),
             ))
         });
-    widgets::labeled_field(label, row, theme)
+    widgets::labeled_field(*label, row, theme)
 }
 
 fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -376,10 +376,10 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
             let purpose = if preset.kind == w::ProviderKind::Agent {
                 Some("作業エージェント".to_owned())
             } else {
-                ROLES
+                Role::ASSIGNABLE
                     .iter()
-                    .find(|(role, _)| preset.roles.contains(&(*role).into()))
-                    .map(|(_, label)| (*label).to_owned())
+                    .find(|role| preset.roles.contains(&(**role).into()))
+                    .map(|role| super::roles::face(*role).label.to_owned())
             };
             Choice {
                 value: preset.label.clone(),
@@ -453,6 +453,30 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                     widgets::deferred(cx, |window, _, cx| {
                         let scope = window.editor().connection.mcp_tools.get_or_insert_default();
                         scope.all = !scope.all;
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .h_flex()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.ink_muted)
+                        .child("サーバーが「読み取り専用」と示すツールは確認せずに使う"),
+                )
+                .child(crate::ui::widgets::toggle_switch(
+                    "mcp-trust-read-only",
+                    settings.connection.trust_read_only,
+                    true,
+                    theme,
+                    widgets::deferred(cx, |window, _, cx| {
+                        let connection = &mut window.editor().connection;
+                        connection.trust_read_only = !connection.trust_read_only;
                         cx.notify();
                     }),
                 )),

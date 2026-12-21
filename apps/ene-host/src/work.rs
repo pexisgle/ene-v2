@@ -5,20 +5,19 @@ mod status;
 mod tools;
 
 use runner::run_work;
-pub(crate) use status::active_work;
-use status::{halt_session, session_status};
+use status::halt_session;
 
 use crate::{
     actor::{Actor, Host, Turn, id, now},
     approval::Operation,
     error::{conflict, denied, invalid, missing},
     mcp::Mcp,
-    model::{Models, ToolOutput, truncate},
+    model::{Ask, Models, ToolOutput, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::{mind::Prompt, policy::Action};
-use ene_rpc::{self as w, event::Payload, model_selection::Role};
+use ene_rpc::{self as w, model_selection::Role};
 use rig_core::{
     completion::ToolDefinition,
     message::{ToolCall, ToolName},
@@ -94,20 +93,15 @@ impl Actor {
             if changed {
                 store::put(&mut db, "work", &id, &session).await?;
             }
-            if !session.closed
-                && session
-                    .runs
-                    .iter()
-                    .any(|run| run.outcome == w::Outcome::Unspecified)
+            if session
+                .runs
+                .iter()
+                .any(|run| run.outcome == w::Outcome::Unspecified)
             {
                 self.work.insert(id, Work::new(session));
             }
         }
         Ok(())
-    }
-
-    pub(crate) async fn send_work(&mut self, request: w::WorkInput) -> Result<w::Receipt> {
-        self.submit_work(request, None).await
     }
 
     pub(crate) async fn submit_work(
@@ -159,9 +153,6 @@ impl Actor {
             .get(companion.id.as_str())
             .map(|active| active.device_id.as_str());
         bind_device(&mut session, &request.device_id, active);
-        if session.closed {
-            return Err(conflict("work session is closed"));
-        }
         if session
             .runs
             .iter()
@@ -238,7 +229,6 @@ impl Actor {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let status = session_status(&session, Some(&operation.run));
         store::put(&mut *self.db.acquire().await?, "work", session_id, &session).await?;
         let work = self
             .work
@@ -252,7 +242,6 @@ impl Actor {
         });
         work.last_activity = Instant::now();
         work.warned = false;
-        self.emit(Payload::Work(Box::new(status)));
         let host = self.host.clone();
         let models = self.models.clone();
         let session_id = session_id.to_owned();
@@ -317,8 +306,15 @@ impl Actor {
                 run.outcome = w::Outcome::Completed.into();
                 run.report.clone_from(report);
             }
-            Err(error) => {
-                let error = error.downcast_ref::<crate::error::ApiError>();
+            Err(failure) => {
+                // Only the error chain reaches the log: tool failures carry
+                // fixed text, provider failures only their status.
+                tracing::warn!(
+                    run = run_id,
+                    error = format!("{failure:#}"),
+                    "work run failed"
+                );
+                let error = failure.downcast_ref::<crate::error::ApiError>();
                 run.outcome =
                     if error.is_some_and(|error| error.0 == connectrpc::ErrorCode::Unknown) {
                         w::Outcome::Unknown
@@ -327,20 +323,23 @@ impl Actor {
                     }
                     .into();
                 run.report = error
-                    .map_or(
-                        "作業を完了できませんでした。外部操作の結果を確認してください。",
-                        |error| error.1,
-                    )
+                    .map_or_else(|| failure_report(failure), |error| error.1)
                     .into();
             }
         }
         let companion = session.companion_id.clone();
-        let report = run.report.clone();
+        // The outcome leads the report: a bare failure text such as "check the
+        // external effect" reads as work still under way.
+        let state = match run.outcome.as_known() {
+            Some(w::Outcome::Completed) => "finished",
+            Some(w::Outcome::Unknown) => "ended without knowing whether its last step took effect",
+            _ => "failed and is no longer running",
+        };
+        let report = format!("[Work outcome] The work {state}. {}", run.report);
         let mut db = self.db.acquire().await?;
         store::put(&mut db, "work", session_id, &session).await?;
         work.active = None;
         work.session = session;
-        let status = session_status(&work.session, Some(run_id));
         if !work
             .session
             .runs
@@ -350,59 +349,27 @@ impl Actor {
             self.work.remove(session_id);
         }
         drop(db);
-        self.approvals
-            .pending
-            .retain(|_, pending| pending.card.run_id != run_id);
-        self.emit(Payload::Work(Box::new(status)));
-        self.conversations
-            .report(companion, format!("[Work outcome] {report}"));
+        // The run is over: what a person allowed for it goes with it, and the
+        // cards it left are answered no.
+        let withdrawn = self.approvals.revoke(&companion, run_id);
+        self.conversations.report(companion, report);
+        if withdrawn != 0 {
+            self.announce_snapshot().await?;
+        }
         Ok(())
     }
 
-    /// Stops a work session's runs, or closes the session when `close` is set.
-    pub(crate) async fn end_work(
-        &mut self,
-        request: w::StopRequest,
-        close: bool,
-    ) -> Result<w::Empty> {
-        if close {
-            self.close_session(&request.id).await?;
-        } else {
-            self.stop_session(&request.id, None).await?;
-        }
-        Ok(w::Empty::default())
-    }
-
     pub(crate) async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()> {
+        // Reporting success here would hide a wrong ID from the model.
         let Some(work) = self.work.get(session) else {
-            return Ok(());
+            return Err(missing(
+                "no running work has this session ID; check it with list",
+            ));
         };
         if scope.is_some_and(|scope| scope != work.session.companion_id) {
             return Err(denied("work belongs to another companion"));
         }
-        halt_session(self, session, false).await
-    }
-
-    async fn close_session(&mut self, session: &str) -> Result<()> {
-        if self.work.contains_key(session) {
-            return halt_session(self, session, true).await;
-        }
-        let mut db = self.db.acquire().await?;
-        let Some(mut session_value) =
-            store::get::<w::WorkSession>(&mut db, "work", session).await?
-        else {
-            return Ok(());
-        };
-        if session_value.closed {
-            return Ok(());
-        }
-        session_value.closed = true;
-        store::put(&mut db, "work", session, &session_value).await?;
-        drop(db);
-        let status = session_status(&session_value, None);
-        self.emit(Payload::Work(Box::new(status)));
-        self.announce_snapshot().await?;
-        Ok(())
+        halt_session(self, session).await
     }
 
     pub(crate) async fn tick_work(&mut self) {
@@ -424,8 +391,23 @@ impl Actor {
                 tracing::warn!("queued work could not start");
             }
         }
+        // A run waiting on the person has not stalled: the wait is theirs.
+        let waiting: std::collections::HashSet<String> = self
+            .approvals
+            .pending
+            .values()
+            .map(|pending| pending.card.run_id.clone())
+            .collect();
         let mut notices = Vec::new();
         for work in self.work.values_mut() {
+            if work
+                .active
+                .as_ref()
+                .is_some_and(|active| waiting.contains(&active.id))
+            {
+                work.last_activity = Instant::now();
+                continue;
+            }
             if work.active.is_some()
                 && !work.warned
                 && work.last_activity.elapsed() >= Duration::from_secs(120)
@@ -441,7 +423,7 @@ impl Actor {
             }
         }
         for (companion, message) in notices {
-            self.notice(companion, message);
+            self.notice(companion, message, "作業が2分以上進んでいません。".into());
         }
     }
 
@@ -457,6 +439,23 @@ impl Actor {
         work.last_activity = Instant::now();
         work.warned = false;
         true
+    }
+}
+
+/// What the person reads when a run ends on a failure of its own rather than a
+/// refusal: the cause where the turn names one, so they know what to change.
+fn failure_report(failure: &anyhow::Error) -> &'static str {
+    match failure.to_string().as_str() {
+        crate::model::TOOL_CONTEXT_EXCEEDED | "input exceeds model context" => {
+            "作業の途中経過が作業モデルの扱える長さを超えたため止めました。より長い文脈を扱えるモデルを作業に割り当てると続けられます。"
+        }
+        crate::model::TOOL_ROUND_LIMIT => {
+            "操作の回数が1回の作業の上限に達したため止めました。途中までの操作は反映されている場合があります。"
+        }
+        crate::model::TOOL_CALL_AS_TEXT => {
+            "作業モデルが操作の指示を正しい形式で出せなかったため止めました。別のモデルを作業に割り当てると改善する場合があります。"
+        }
+        _ => "作業を完了できませんでした。外部操作の結果を確認してください。",
     }
 }
 
@@ -511,11 +510,14 @@ mod tests {
             .call(|actor| {
                 Box::pin(async move {
                     actor
-                        .send_work(w::WorkInput {
-                            companion_id: "ene".into(),
-                            instruction: "summarize the notes".into(),
-                            ..Default::default()
-                        })
+                        .submit_work(
+                            w::WorkInput {
+                                companion_id: "ene".into(),
+                                instruction: "summarize the notes".into(),
+                                ..Default::default()
+                            },
+                            None,
+                        )
                         .await
                 })
             })
@@ -553,7 +555,7 @@ mod tests {
                     instruction: "check a fixture".into(),
                     ..Default::default()
                 };
-                let accepted = actor.send_work(request).await?;
+                let accepted = actor.submit_work(request, None).await?;
                 assert!(actor.work["retry"].active.is_none());
                 assert_eq!(
                     actor.work["retry"].session.runs[0].outcome,
@@ -595,6 +597,113 @@ mod tests {
                         .context("work missing")?;
                 assert_eq!(stored.runs.len(), 1);
                 assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    /// Gives a session one active run, with what a person allowed for it and a
+    /// card it left waiting.
+    fn current_run(actor: &mut Actor, session: &mut w::WorkSession) {
+        let cancel = actor.host.shutdown.child_token();
+        actor.work.insert(
+            session.id.clone(),
+            Work {
+                active: Some(Turn {
+                    id: "run".into(),
+                    cancel,
+                    partial_text: String::new(),
+                }),
+                ..Work::new(session.clone())
+            },
+        );
+        actor.approvals.for_run.push(crate::state::RunGrant {
+            companion: "ene".into(),
+            run: "run".into(),
+            receiver: "workspace/local".into(),
+            operation: "work.write".into(),
+            device: String::new(),
+            revision: actor.approvals.revision,
+        });
+        let (response, _answered) = tokio::sync::oneshot::channel();
+        actor.approvals.pending.insert(
+            "card".into(),
+            crate::approval::Pending {
+                card: w::Approval {
+                    id: "card".into(),
+                    companion_id: "ene".into(),
+                    run_id: "run".into(),
+                    ..Default::default()
+                },
+                response,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![w::Run {
+                        id: "run".into(),
+                        outcome: w::Outcome::Running.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                current_run(actor, &mut session);
+                actor
+                    .finish_work("session", "run", &Ok("done".into()))
+                    .await?;
+                assert!(
+                    actor.approvals.for_run.is_empty(),
+                    "the run's grant ends with it"
+                );
+                assert!(
+                    actor.approvals.pending.is_empty(),
+                    "a card for a finished run is answered no"
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_halted_session_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![w::Run {
+                        id: "run".into(),
+                        outcome: w::Outcome::Running.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                current_run(actor, &mut session);
+                actor.stop_session("session", None).await?;
+                assert!(
+                    actor.approvals.for_run.is_empty(),
+                    "an interrupted run grants nothing"
+                );
+                assert!(actor.approvals.pending.is_empty());
                 Ok(())
             })
         })
@@ -647,11 +756,7 @@ mod tests {
                 )
                 .execute(&actor.db)
                 .await?;
-                let request = w::StopRequest {
-                    id: "session".into(),
-                    ..Default::default()
-                };
-                assert!(actor.end_work(request.clone(), false).await.is_err());
+                assert!(actor.stop_session("session", None).await.is_err());
                 assert!(cancel.is_cancelled());
                 assert!(actor.work["session"].active.is_none());
                 assert!(
@@ -665,8 +770,11 @@ mod tests {
                 sqlx::query("DROP TRIGGER fail_stop")
                     .execute(&actor.db)
                     .await?;
-                actor.end_work(request, false).await?;
+                actor.stop_session("session", None).await?;
                 assert!(!actor.work.contains_key("session"));
+                // A finished or unknown session is an error, so a wrong ID is visible.
+                assert!(actor.stop_session("session", None).await.is_err());
+                assert!(actor.stop_session("unknown", None).await.is_err());
                 let mut db = actor.db.acquire().await?;
                 let saved: w::WorkSession = store::get(&mut db, "work", "session")
                     .await?
@@ -684,5 +792,17 @@ mod tests {
         host.shutdown.cancel();
         running.await?;
         Ok(())
+    }
+
+    #[test]
+    fn a_run_that_outgrew_its_context_says_so() {
+        let context = anyhow::anyhow!(crate::model::TOOL_CONTEXT_EXCEEDED);
+        assert!(failure_report(&context).contains("長さを超えた"));
+        let rounds = anyhow::anyhow!(crate::model::TOOL_ROUND_LIMIT);
+        assert!(failure_report(&rounds).contains("上限"));
+        let as_text = anyhow::anyhow!(crate::model::TOOL_CALL_AS_TEXT);
+        assert!(failure_report(&as_text).contains("正しい形式で出せなかった"));
+        let other = anyhow::anyhow!("socket closed");
+        assert!(failure_report(&other).contains("外部操作の結果を確認"));
     }
 }

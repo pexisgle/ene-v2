@@ -42,6 +42,10 @@ pub(crate) struct Conversations {
     /// The message count a running reflection already covers, so one
     /// companion never starts two reflections over the same transcript.
     pub reflecting: HashMap<String, u64>,
+    /// The spoken input each companion's running turn answers, `(turn, text)`,
+    /// while that turn has shown, said and done nothing: a speaker who goes on
+    /// talking is then still saying the same thing.
+    pub unanswered: HashMap<String, (String, String)>,
 }
 
 impl Conversations {
@@ -108,6 +112,23 @@ impl Conversations {
 #[derive(Default)]
 pub(crate) struct Approvals {
     pub pending: BTreeMap<String, Pending>,
+    /// Counts the times a receiver changed; an approval given before the
+    /// latest change fails its last check.
+    pub revision: u64,
+    /// What a person allowed for the rest of one run. Kept in memory only.
+    pub for_run: Vec<RunGrant>,
+}
+
+/// "Allow for this run": the same companion, run, receiver and operation on
+/// the same device, until a receiver changes or the device says hello again.
+#[derive(PartialEq, Eq)]
+pub(crate) struct RunGrant {
+    pub companion: String,
+    pub run: String,
+    pub receiver: String,
+    pub operation: String,
+    pub device: String,
+    pub revision: u64,
 }
 
 impl Approvals {
@@ -117,6 +138,8 @@ impl Approvals {
         self.pending.retain(|_, approval| {
             approval.card.companion_id != companion || approval.card.run_id != run
         });
+        self.for_run
+            .retain(|grant| grant.companion != companion || grant.run != run);
         before - self.pending.len()
     }
 }
@@ -129,4 +152,7 @@ impl Approvals {
 pub(crate) struct Speech {
     pub speaking: HashMap<String, CancellationToken>,
     pub floor: Option<(String, String)>,
+    /// How many input streams are open on each device: a voice that has not
+    /// started there waits until the speaker is done.
+    pub listening: HashMap<String, usize>,
 }

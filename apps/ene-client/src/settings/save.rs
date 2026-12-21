@@ -85,7 +85,6 @@ pub(super) fn save_form(
     let drafts = Drafts { settings, cx };
     let action = match form {
         Form::Credential => credential_action(&drafts).ok_or("API キーを入力してください。"),
-        Form::Character => Ok(character_action(&drafts)),
         Form::Provider => provider_action(&drafts),
         Form::Companion | Form::Role => companion_action(&drafts, form),
         Form::Policy => Ok(policy_action(&drafts)),
@@ -93,20 +92,7 @@ pub(super) fn save_form(
         Form::Plugin if drafts.text(0).is_empty() => {
             Err("プラグインのフォルダーを選んでください。")
         }
-        Form::Plugin => {
-            let target = settings.editor.as_ref().map_or("", |(_, row)| row.as_str());
-            let installed = settings.data.plugins.iter().find(|p| p.id == target);
-            if !target.is_empty() && installed.is_none() {
-                Err("更新対象のプラグインが見つかりません。")
-            } else {
-                let mut plugin = installed.cloned().unwrap_or_default();
-                plugin.path = drafts.text(0);
-                Ok(Action::PutPlugin(w::PluginChange {
-                    plugin: Some(plugin).into(),
-                    ..Default::default()
-                }))
-            }
-        }
+        Form::Plugin => Ok(Action::InstallPlugin(PathBuf::from(drafts.text(0)))),
         Form::ClientPlugin => {
             client_plugin_action(&drafts).ok_or("プラグインのフォルダーを選んでください。")
         }
@@ -166,13 +152,7 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
         })
         .into();
     let secret = Some(drafts.unmask(API_KEY)).filter(|key| !key.is_empty());
-    Ok(Action::PutConnection(
-        w::ConnectionChange {
-            connection: Some(connection).into(),
-            ..Default::default()
-        },
-        secret,
-    ))
+    Ok(Action::PutConnection(connection, secret))
 }
 
 fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
@@ -181,158 +161,73 @@ fn credential_action(drafts: &Drafts<'_>) -> Option<Action> {
     if secret.is_empty() {
         return None;
     }
-    Some(Action::Credential(w::CredentialChange {
-        connection_id: settings.connection.id.clone(),
-        secret: Some(secret),
-        ..Default::default()
-    }))
-}
-
-pub(super) fn profile(settings: &Settings, cx: &App) -> w::Profile {
-    let drafts = Drafts { settings, cx };
-    w::Profile {
-        name: drafts.text(0),
-        persona: drafts.text(1),
-        speech: drafts.text(2),
-        facets: drafts.lines(3),
-        examples: drafts.lines(4),
-        background: drafts.lines(5),
-        expressions: drafts.lines(6),
-        ..Default::default()
-    }
-}
-
-fn character_action(drafts: &Drafts<'_>) -> Action {
-    let profile = profile(drafts.settings, drafts.cx);
-    let mut character = drafts.settings.character.clone();
-    character.profile = Some(profile).into();
-    character.avatar = drafts.text(7);
-    character.voice = drafts.text(8);
-    character.voice_tuning = Some(w::VoiceTuning {
-        speed: tuning(&drafts.text(9), 1.0, 0.5, 2.0),
-        pitch: tuning(&drafts.text(10), 0.0, -0.15, 0.15),
-        style: drafts.text(11),
-        ..Default::default()
-    })
-    .into();
-    Action::PutCharacter(w::CharacterChange {
-        character: Some(character).into(),
-        ..Default::default()
-    })
+    Some(Action::PutConnection(
+        settings.connection.clone(),
+        Some(secret),
+    ))
 }
 
 fn companion_action(drafts: &Drafts<'_>, form: Form) -> Result<Action, &'static str> {
     let settings = drafts.settings;
     let mut companion = settings.companion.clone();
     if form == Form::Companion {
-        let name = drafts.text(0);
-        if !name.is_empty() {
-            companion.name = name;
+        companion.name = drafts.text(0);
+        companion.profile = Some(w::Profile {
+            persona: drafts.text(1),
+            speech: drafts.text(2),
+            facets: drafts.lines(3),
+            examples: drafts.lines(4),
+            background: drafts.lines(5),
+            expressions: drafts.lines(6),
+            ..Default::default()
+        })
+        .into();
+        companion.avatar = drafts.text(7);
+        let params_json = drafts.text(10);
+        if !params_json.trim().is_empty()
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&params_json)
+                .is_err()
+        {
+            return Err("声の設定の JSON を確認してください。");
         }
-        let text = |index| {
-            let value = drafts.text(index);
-            (!value.is_empty()).then_some(value)
-        };
-        let number = |index| {
-            text(index)
-                .map(|text| {
-                    text.parse::<f32>().map_err(|_| match index {
-                        3 | 4 => "「アバターと配置」の初期位置を数値で入力してください。",
-                        5 => "「アバターと配置」の表示サイズを数値で入力してください。",
-                        7 => "「声と読み上げ」の話速を数値で入力してください。",
-                        _ => "「声と読み上げ」の音高を数値で入力してください。",
-                    })
-                })
-                .transpose()
-        };
-        let position = match (number(3)?, number(4)?) {
-            (None, None) => None,
-            (Some(x), Some(y)) => Some(w::AvatarPosition {
-                x,
-                y,
-                ..Default::default()
-            }),
-            _ => return Err("「アバターと配置」の初期位置は、X と Y の両方を入力してください。"),
-        };
-        let avatar = w::AvatarOverride {
-            model: text(1),
-            monitor: text(2),
-            position: position.into(),
-            size_percent: number(5)?,
-            ..Default::default()
-        };
-        let voice = w::VoiceOverride {
-            speaker: text(6),
-            speed: number(7)?,
-            pitch: number(8)?,
-            style: text(9),
-            ..Default::default()
-        };
-        companion.avatar_override = Some(avatar).into();
-        companion.voice_override = Some(voice).into();
-    } else {
-        let model = drafts.text(0);
-        let previous = companion
-            .models
-            .iter()
-            .find(|m| {
-                m.role == settings.role
-                    && m.connection_id == settings.connection.id
-                    && m.model == model
-            })
-            .cloned()
-            .unwrap_or_default();
-        companion.models.retain(|model| model.role != settings.role);
-        companion.models.push(w::ModelSelection {
-            role: settings.role.into(),
-            connection_id: settings.connection.id.clone(),
+        // The voice belongs to the speech model the companion speaks with now;
+        // the voices it keeps for other models stay as they are.
+        let model = super::companion_form::speech_model(&companion);
+        companion.voices.retain(|voice| voice.model != model);
+        companion.voices.push(w::Voice {
             model,
-            dimensions: dimensions(drafts, settings.role),
-            ..previous
+            voice: drafts.text(8),
+            speed: Some(tuning(&drafts.text(9), 1.0, 0.5, 2.0)),
+            params_json,
+            ..Default::default()
         });
-    }
-    Ok(Action::PutCompanion(w::CompanionChange {
-        companion: Some(companion).into(),
-        ..Default::default()
-    }))
-}
-
-/// The vector width an embedding assignment pins, `0` for every other role.
-fn dimensions(drafts: &Drafts<'_>, role: Role) -> u32 {
-    if role != Role::Embedding {
-        return 0;
-    }
-    let fixed = super::role_editor::model_dimensions(
-        &drafts.settings.presets,
-        &drafts.settings.connection,
-        &drafts.text(0),
-    );
-    if fixed != 0 {
-        fixed
     } else {
-        drafts.text(1).parse::<u32>().unwrap_or_default()
+        let selection = super::role_editor::selection(
+            settings.role,
+            settings.connection.id.clone(),
+            drafts.text(0),
+            &drafts.text(1),
+        )
+        .ok_or("モデルの設定の JSON を確認してください。")?;
+        companion.models.retain(|model| model.role != settings.role);
+        companion.models.push(selection);
     }
+    Ok(Action::PutCompanion(companion))
 }
 
 fn policy_action(drafts: &Drafts<'_>) -> Action {
     let settings = drafts.settings;
     let mut policy = (*settings.data.policy).clone();
     policy.text = drafts.text(0);
-    Action::Policy(w::PolicyChange {
-        policy: Some(policy).into(),
-        ..Default::default()
-    })
+    Action::Policy(policy)
 }
 
 fn rule_action(drafts: &Drafts<'_>) -> Action {
-    Action::PutRule(w::RuleChange {
-        rule: Some(w::Rule {
-            operation: drafts.text(0),
-            pattern: drafts.text(1),
-            effect: drafts.settings.rule_effect.into(),
-            ..Default::default()
-        })
-        .into(),
+    Action::PutRule(w::Rule {
+        operation: drafts.text(0),
+        pattern: drafts.text(1),
+        receiver: drafts.text(2),
+        effect: drafts.settings.rule_effect.into(),
         ..Default::default()
     })
 }
@@ -343,12 +238,12 @@ fn package_action(drafts: &Drafts<'_>) -> Option<Action> {
     if path.is_empty() {
         return None;
     }
-    if settings.character.id.is_empty() {
+    if settings.target().is_empty() {
         return Some(Action::Import(PathBuf::from(path)));
     }
     Some(Action::Export(
         w::ExportRequest {
-            id: settings.character.id.clone(),
+            companion_id: settings.target().to_owned(),
             profile: settings.export_profile,
             avatar: settings.export_avatar,
             voice: settings.export_voice,
@@ -362,10 +257,7 @@ fn package_action(drafts: &Drafts<'_>) -> Option<Action> {
 pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Action {
     let mut next = companion.clone();
     next.resident = resident;
-    Action::PutCompanion(w::CompanionChange {
-        companion: Some(next).into(),
-        ..Default::default()
-    })
+    Action::PutCompanion(next)
 }
 
 #[cfg(test)]

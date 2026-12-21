@@ -1,5 +1,5 @@
 use super::connection::save_remote_host;
-use super::settings::{probe, reload, reload_providers, setup_search, setup_voice};
+use super::settings::{probe, reload, reload_providers, save, setup_search};
 use super::*;
 
 pub(super) async fn call(
@@ -11,17 +11,14 @@ pub(super) async fn call(
     match action {
         Action::PutConnection(..)
         | Action::DeleteConnection(_)
-        | Action::Credential(_)
         | Action::Policy(_)
         | Action::PutRule(_)
         | Action::DeleteRule(_)
         | Action::PutPlugin(_)
+        | Action::InstallPlugin(_)
         | Action::DeletePlugin(_) => call_write(clients, updates, action).await,
-        Action::Stop(_)
-        | Action::StopWork(_)
-        | Action::Answer(_)
-        | Action::DeviceCapabilities(_)
-        | Action::PutCharacter(_)
+        Action::Answer(_)
+        | Action::Grant(_)
         | Action::DeleteCharacter(_)
         | Action::PutCompanion(_)
         | Action::DeleteCompanion(_) => call_plain(clients, action).await,
@@ -36,41 +33,33 @@ async fn call_write(
 ) -> Result<()> {
     match action {
         Action::PutConnection(query, secret) => {
-            let key = query.connection.id.clone();
-            let result = clients
-                .settings
-                .put_connection(query)
-                .await
-                .map(|reply| reply.into_owned().id);
+            let key = query.id.clone();
+            let result = save(clients, query, secret).await;
             updates
                 .send(Update::ConnectionWrite {
                     key,
-                    saved_id: result.as_ref().ok().cloned(),
+                    saved_id: result.as_ref().ok().map(|saved| saved.id.clone()),
                 })
                 .await?;
-            let connection_id = result?;
-            if let Some(secret) = secret {
-                let change = w::CredentialChange {
-                    connection_id,
-                    secret: Some(secret),
-                    ..Default::default()
-                };
-                if let Err(error) = clients.settings.set_credential(change).await {
-                    // The connection is saved; show it before reporting the key.
-                    reload(clients, updates).await?;
-                    return Err(error.into());
-                }
-            }
+            result?;
         }
         Action::DeleteConnection(query) => {
             clients.settings.delete_connection(query).await.map(drop)?;
         }
-        Action::Credential(query) => clients.settings.set_credential(query).await.map(drop)?,
         Action::Policy(query) => clients.settings.put_policy(query).await.map(drop)?,
         Action::PutRule(query) => clients.settings.put_rule(query).await.map(drop)?,
         Action::DeleteRule(query) => clients.settings.delete_rule(query).await.map(drop)?,
         Action::PutPlugin(query) => {
             clients.settings.put_plugin(query).await?;
+            reload_providers(clients, updates).await?;
+        }
+        Action::InstallPlugin(folder) => {
+            let archive = tokio::task::spawn_blocking(move || zip_folder(&folder)).await??;
+            let change = w::PluginChange {
+                archive: Some(archive),
+                ..Default::default()
+            };
+            clients.settings.put_plugin(change).await?;
             reload_providers(clients, updates).await?;
         }
         Action::DeletePlugin(query) => {
@@ -82,17 +71,42 @@ async fn call_write(
     reload(clients, updates).await
 }
 
+/// Packs a plugin folder, with paths relative to it, for the host to unpack.
+fn zip_folder(folder: &Path) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                let name = path
+                    .strip_prefix(folder)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let options = zip::write::SimpleFileOptions::default();
+                #[cfg(unix)]
+                let options = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    options.unix_permissions(std::fs::metadata(&path)?.permissions().mode())
+                };
+                zip.start_file(name, options)?;
+                zip.write_all(&std::fs::read(&path)?)?;
+            }
+        }
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
 async fn call_plain(clients: &Clients, action: Action) -> Result<()> {
     match action {
-        Action::Stop(query) => clients.chat.stop(query).await.map(drop)?,
-        Action::StopWork(query) => clients.work.stop(query).await.map(drop)?,
-        Action::Answer(query) => clients.settings.answer(query).await.map(drop)?,
-        Action::DeviceCapabilities(query) => {
-            clients.device.set_capabilities(query).await.map(drop)?;
-        }
-        Action::PutCharacter(query) => clients.state.put_character(query).await.map(drop)?,
+        Action::Answer(query) => clients.chat.answer(query).await.map(drop)?,
+        Action::Grant(query) => clients.device.set_capability(query).await.map(drop)?,
         Action::DeleteCharacter(query) => clients.state.delete_character(query).await.map(drop)?,
-        Action::PutCompanion(query) => clients.state.put_companion(query).await.map(drop)?,
+        Action::PutCompanion(query) => put_companion(clients, query).await?,
         Action::DeleteCompanion(query) => clients.state.delete_companion(query).await.map(drop)?,
         _ => {}
     }
@@ -106,24 +120,15 @@ async fn call_custom(
     path: &Path,
 ) -> Result<()> {
     match action {
-        Action::Settings
-        | Action::SetupVoice { .. }
-        | Action::SetupSearch { .. }
-        | Action::SetupModel(..) => call_setup(clients, updates, action).await,
+        Action::Settings | Action::SetupSearch { .. } | Action::SetupModel(..) => {
+            call_setup(clients, updates, action).await
+        }
         Action::Probe(query) => probe(clients, updates, query).await,
         Action::Models(id, role) => fetch_models(clients, updates, id, role).await,
+        Action::Voices(model) => fetch_voices(clients, updates, model).await,
         Action::McpTools(id) => fetch_mcp_tools(clients, updates, id).await,
         Action::History(companion, before) => history(clients, updates, companion, before).await,
         Action::Send(query) => send_message(clients, updates, query).await,
-        Action::Preview(id, query) => {
-            let preview = clients
-                .state
-                .preview(query)
-                .await
-                .map(|reply| reply.into_owned().text);
-            updates.send(Update::PreviewReply(id, preview)).await?;
-            Ok(())
-        }
         Action::Import(path) => import(clients, path).await,
         Action::Export(request, path) => export(clients, updates, request, path).await,
         Action::Speak(companion, text) => speak(clients, companion, text).await,
@@ -132,7 +137,29 @@ async fn call_custom(
             updates.send(Update::RemoteHost(saved)).await?;
             Ok(())
         }
-        Action::Local(local) => super::local_runtime::run(clients, updates, local).await,
+        Action::Install(request) => super::install::run(clients, updates, request).await,
+        Action::CancelInstall(target) => {
+            clients.providers.cancel_install(target).await?;
+            Ok(())
+        }
+        Action::Uninstall(target, role) => {
+            let id = target.connection_id.clone();
+            clients.providers.uninstall(target).await?;
+            fetch_models(clients, updates, id, role).await
+        }
+        Action::ResourceLevel(level) => {
+            let settings = clients
+                .settings
+                .put_resource_level(w::ResourceLevel {
+                    level,
+                    ..Default::default()
+                })
+                .await?;
+            updates
+                .send(Update::Settings(settings.into_owned()))
+                .await?;
+            Ok(())
+        }
         _ => anyhow::bail!("connection action routed to an RPC worker"),
     }
 }
@@ -147,14 +174,6 @@ async fn call_setup(
             reload(clients, updates).await?;
             reload_providers(clients, updates).await
         }
-        Action::SetupVoice {
-            companion,
-            style,
-            preset,
-        } => {
-            setup_voice(clients, &companion, style, preset).await?;
-            reload(clients, updates).await
-        }
         Action::SetupSearch { connection, secret } => {
             setup_search(clients, connection, secret).await?;
             reload(clients, updates).await
@@ -164,15 +183,15 @@ async fn call_setup(
     }
 }
 
-async fn fetch_models(
+pub(super) async fn fetch_models(
     clients: &Clients,
     updates: &mpsc::Sender<Update>,
     id: String,
     role: w::model_selection::Role,
 ) -> Result<()> {
     let models = clients
-        .settings
-        .models(w::ModelListRequest {
+        .providers
+        .list_models(w::ModelListRequest {
             role: role.into(),
             id: id.clone(),
             ..Default::default()
@@ -182,10 +201,32 @@ async fn fetch_models(
     updates
         .send(Update::Models {
             connection: id,
-            revision: models.connection_revision,
             role,
-            ids: models.ids,
+            list: models,
         })
+        .await?;
+    Ok(())
+}
+
+async fn fetch_voices(
+    clients: &Clients,
+    updates: &mpsc::Sender<Update>,
+    model: w::ModelSelection,
+) -> Result<()> {
+    let voices = clients
+        .providers
+        .get_model(w::ModelListRequest {
+            id: model.connection_id,
+            role: model.role,
+            model: model.model,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    updates
+        .send(Update::Voices(
+            voices.voices.into_option().unwrap_or_default(),
+        ))
         .await?;
     Ok(())
 }
@@ -195,15 +236,16 @@ async fn fetch_mcp_tools(
     updates: &mpsc::Sender<Update>,
     id: String,
 ) -> Result<()> {
-    let tools = clients
+    let tested = clients
         .settings
-        .mcp_tools(w::Id {
-            id: id.clone(),
+        .probe(w::ProbeRequest {
+            connection_id: id.clone(),
             ..Default::default()
         })
         .await?
         .into_owned();
-    updates.send(Update::McpTools(id, tools.ids)).await?;
+    let names = tested.tools.into_iter().map(|tool| tool.name).collect();
+    updates.send(Update::McpTools(id, names)).await?;
     Ok(())
 }
 
@@ -289,17 +331,41 @@ async fn setup_model(
         }
     }
     companion.models.push(model);
-    clients
-        .state
-        .put_companion(w::CompanionChange {
-            companion: Some(companion).into(),
-            ..Default::default()
-        })
-        .await?;
+    clients.state.put_companion(companion).await?;
     Ok(())
 }
 
 /// Reads one character package from disk and imports it.
+/// Saves a companion. A VRM file picked in the editor is first imported as an
+/// avatar-only material, and the companion takes that avatar's ID.
+async fn put_companion(clients: &Clients, mut companion: w::Companion) -> Result<()> {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let avatar = companion.avatar.trim();
+    let is_id = avatar.len() == 64 && avatar.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !avatar.is_empty() && !is_id {
+        let path = PathBuf::from(avatar);
+        let name = path.file_stem().map_or_else(
+            || "VRM".to_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let bytes = tokio::fs::read(&path).await?;
+        ensure!(bytes.len() <= LIMIT, "avatar file too large");
+        let material = clients
+            .state
+            .import_character(w::CharacterPackage {
+                version: 1,
+                name,
+                avatar: bytes,
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        companion.avatar = material.avatar;
+    }
+    clients.state.put_companion(companion).await?;
+    Ok(())
+}
+
 async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 48 * 1024 * 1024;
@@ -312,14 +378,8 @@ async fn import(clients: &Clients, path: PathBuf) -> Result<()> {
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() as u64 <= LIMIT, "character file too large");
-    let package = serde_json::from_slice(&bytes)?;
-    clients
-        .state
-        .import_character(w::ImportRequest {
-            package: Some(package).into(),
-            ..Default::default()
-        })
-        .await?;
+    let package: w::CharacterPackage = serde_json::from_slice(&bytes)?;
+    clients.state.import_character(package).await?;
     Ok(())
 }
 

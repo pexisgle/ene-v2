@@ -266,18 +266,19 @@ mod tests {
         let snapshot = w::Snapshot {
             companions: vec![w::Companion {
                 id: "companion".into(),
-                character_id: "character".into(),
-                ..Default::default()
-            }],
-            characters: vec![w::Character {
-                id: "character".into(),
                 avatar: "assets/characters/ene/ENE.vrm".into(),
                 ..Default::default()
             }],
             ..Default::default()
         };
         let mut status = renderer.status();
-        let avatars = crate::network::AvatarModels::launch(renderer.clone(), assets, None, 100.0);
+        let model = assets.join("characters/ene/ENE.vrm");
+        let avatars = crate::network::AvatarModels::launch(
+            renderer.clone(),
+            assets,
+            Some(model),
+            crate::network::AvatarSizes::default(),
+        );
         avatars.snapshot(&snapshot, None);
         for generation in [1, 2] {
             tokio::time::timeout(

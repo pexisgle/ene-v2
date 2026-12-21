@@ -1,7 +1,7 @@
 //! The speech options a connection carries in its `options_json`.
 //!
-//! A raw transcription endpoint names its path and language here, and a local
-//! VOICEVOX connection may name the engine executable to start.
+//! A raw transcription endpoint names its path here. How a model is used
+//! (language, keywords, extra request fields) is the assignment's own.
 
 use crate::error::invalid;
 use anyhow::Result;
@@ -11,8 +11,6 @@ use ene_rpc::Connection;
 #[serde(default)]
 pub(crate) struct Options {
     pub(crate) path: Option<String>,
-    pub(crate) engine_path: Option<std::path::PathBuf>,
-    pub(crate) language: Option<String>,
 }
 
 impl Options {
@@ -22,14 +20,6 @@ impl Options {
             return Ok(Self::default());
         }
         serde_json::from_str(options).map_err(|_| invalid("invalid speech connection options"))
-    }
-
-    pub(crate) fn language(&self) -> Option<String> {
-        self.language
-            .as_deref()
-            .map(str::trim)
-            .filter(|language| !language.is_empty())
-            .map(str::to_owned)
     }
 
     /// The request path, defaulting when the options do not name it.
@@ -60,11 +50,13 @@ mod tests {
 
     #[test]
     fn an_empty_option_block_keeps_the_defaults() {
-        let options = Options::parse(&connection("")).unwrap();
-        assert_eq!(
-            options.path("/audio/transcriptions"),
-            "/audio/transcriptions"
-        );
+        for options in ["", "{}"] {
+            let options = Options::parse(&connection(options)).unwrap();
+            assert_eq!(
+                options.path("/audio/transcriptions"),
+                "/audio/transcriptions"
+            );
+        }
     }
 
     #[test]
