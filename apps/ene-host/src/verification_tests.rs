@@ -275,19 +275,21 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
         brief: "watch the active window".into(),
         cancel: host.shutdown.child_token(),
     };
-    let authorization = host.authorize(&operation, approved.clone()).await?;
+    // The approval is verified before `dispatch` is reached; what the device
+    // sees is decided by its own check of the capability it still offers.
+    let _authorization = host.authorize(&operation, approved.clone()).await?;
     host.call(move |actor| {
         Box::pin(async move {
             if let Some(changed) = changed {
                 assert!(
-                    crate::device::dispatch(actor, &operation, &changed, &authorization)
+                    crate::device::dispatch(actor, &operation, &changed)
                         .await
                         .is_err()
                 );
             }
             operation.cancel.cancel();
             assert!(
-                crate::device::dispatch(actor, &operation, &approved, &authorization)
+                crate::device::dispatch(actor, &operation, &approved)
                     .await
                     .is_err()
             );

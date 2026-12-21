@@ -13,7 +13,8 @@ use ene_core::policy::{
     assessment, dialogue_answer, offers_run_grant, receiver_covered, run_grant_covers,
 };
 use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
-use std::time::Duration;
+use futures_util::future::BoxFuture;
+use std::{future::Future, time::Duration};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -129,18 +130,80 @@ impl Host {
         }
         Ok(authorization)
     }
+}
 
-    pub(crate) async fn verify_authorization(
-        &self,
-        operation: Operation,
-        action: PermissionIntent,
-        authorization: Authorization,
-    ) -> Result<()> {
-        self.call(move |actor| {
-            Box::pin(async move { authorization.verify(actor, &operation, &action) })
-        })
-        .await
+/// Whether a finished guarded call did what it said it would, as the hooks that
+/// watch it are told.
+pub(crate) trait Outcome {
+    fn failed(&self) -> bool;
+}
+
+/// A report: a call that returned is a call that ran.
+impl Outcome for String {
+    fn failed(&self) -> bool {
+        false
     }
+}
+
+/// A permission answer: only an allow settled the call.
+impl Outcome for bool {
+    fn failed(&self) -> bool {
+        !self
+    }
+}
+
+/// A device result: anything short of a completed operation failed.
+impl Outcome for w::OperationResult {
+    fn failed(&self) -> bool {
+        self.outcome != w::Outcome::Completed
+    }
+}
+
+/// The one path a guarded tool call takes.
+///
+/// A hook is asked first and may only refuse; the approval decides the rest;
+/// one actor turn verifies the approval and commits what the call needs, so
+/// nothing the approval was bound to can change in between; the call itself
+/// runs off the actor. However it ends, the hooks that watch it are told.
+/// `commit` is what must happen on the actor before the call reaches its
+/// receiver, and sees the state its own checks just verified.
+pub(crate) async fn guarded<P, T, C, F, Fut>(
+    host: &Host,
+    operation: &Operation,
+    intent: PermissionIntent,
+    commit: C,
+    finish: F,
+) -> Result<T>
+where
+    C: for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, Result<P>> + Send + 'static,
+    P: Send + 'static,
+    F: FnOnce(P) -> Fut + Send,
+    Fut: Future<Output = Result<T>> + Send,
+    T: Outcome + Send,
+{
+    let call = async {
+        if operation.cancel.is_cancelled() {
+            return Err(denied("operation cancelled"));
+        }
+        crate::plugins::before_tool(host, operation, &intent).await?;
+        let authorization = host.authorize(operation, intent.clone()).await?;
+        let prepared = {
+            let operation = operation.clone();
+            let candidate = intent.clone();
+            host.call(move |actor| {
+                Box::pin(async move {
+                    authorization.verify(actor, &operation, &candidate)?;
+                    commit(actor).await
+                })
+            })
+            .await?
+        };
+        finish(prepared).await
+    };
+    let result = call.await;
+    let failed = result.as_ref().map_or(true, Outcome::failed);
+    crate::plugins::observe_tool(host, operation, intent.operation(), failed).await;
+    result
 }
 
 async fn decide(
@@ -463,27 +526,13 @@ pub(crate) async fn revoke(actor: &mut Actor, prefixes: &[String], all: bool) ->
             .iter()
             .any(|prefix| receiver_covered(prefix, receiver))
     };
-    actor.approvals.revision += 1;
-    let refused: Vec<String> = actor
-        .approvals
-        .pending
-        .values()
-        .filter(|pending| covered(&pending.card.receiver))
-        .map(|pending| pending.card.id.clone())
-        .collect();
-    for id in refused {
-        if let Some(pending) = actor.approvals.pending.remove(&id) {
-            let _closed = pending.response.send(false);
-        }
-    }
-    let mut tx = actor.db.begin().await?;
-    for rule in store::list::<w::Rule>(&mut tx, "rule").await? {
-        if covered(&rule.receiver) && (all || rule.effect == w::RuleEffect::Allow) {
-            store::delete(&mut tx, "rule", &rule.id).await?;
-        }
-    }
-    tx.commit().await?;
-    actor.announce_snapshot().await
+    withdraw(
+        actor,
+        |card| covered(&card.receiver),
+        |rule| covered(&rule.receiver) && (all || rule.effect == w::RuleEffect::Allow),
+        true,
+    )
+    .await
 }
 
 /// Withdraws what was allowed on `device` for the capabilities it no longer
@@ -497,12 +546,35 @@ pub(crate) async fn revoke_capabilities(
 ) -> Result<()> {
     let receiver = format!("device/{device}");
     let named = |operation: &str| operations.iter().any(|name| name == operation);
+    withdraw(
+        actor,
+        |card| card.device_id == device && named(&card.operation),
+        // Only an allow goes: an ask or a deny still holds the new receiver.
+        |rule| {
+            rule.receiver == receiver
+                && named(&rule.operation)
+                && rule.effect == w::RuleEffect::Allow
+        },
+        false,
+    )
+    .await
+}
+
+/// Withdraws every card `refuse` names and every saved rule `delete` names, in
+/// one transaction, after bumping the revision so an approval given before this
+/// fails its last check. `announce` publishes the new snapshot.
+async fn withdraw(
+    actor: &mut Actor,
+    refuse: impl Fn(&w::Approval) -> bool,
+    delete: impl Fn(&w::Rule) -> bool,
+    announce: bool,
+) -> Result<()> {
     actor.approvals.revision += 1;
     let refused: Vec<String> = actor
         .approvals
         .pending
         .values()
-        .filter(|pending| pending.card.device_id == device && named(&pending.card.operation))
+        .filter(|pending| refuse(&pending.card))
         .map(|pending| pending.card.id.clone())
         .collect();
     for id in refused {
@@ -512,23 +584,27 @@ pub(crate) async fn revoke_capabilities(
     }
     let mut tx = actor.db.begin().await?;
     for rule in store::list::<w::Rule>(&mut tx, "rule").await? {
-        // Only an allow goes: an ask or a deny still holds the new receiver.
-        if rule.receiver == receiver
-            && named(&rule.operation)
-            && rule.effect == w::RuleEffect::Allow
-        {
+        if delete(&rule) {
             store::delete(&mut tx, "rule", &rule.id).await?;
         }
     }
     tx.commit().await?;
+    if announce {
+        actor.announce_snapshot().await?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ene_core::policy::Subject;
+    use crate::error::conflict;
+    use ene_core::policy::{Risk, Subject};
     use serde_json::{Map, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     fn action(operation: &str) -> Result<PermissionIntent> {
         let Some(arguments) = json!({"path": "notes.md"}).as_object().cloned() else {
@@ -843,5 +919,406 @@ mod tests {
         host.shutdown.cancel();
         running.await?;
         Ok(())
+    }
+
+    /// Records how far one guarded call got: its commit, and then its finish.
+    #[derive(Clone, Default)]
+    struct Called {
+        committed: Arc<AtomicBool>,
+        ran: Arc<AtomicBool>,
+    }
+
+    impl Called {
+        fn commit_ran(&self) -> bool {
+            self.committed.load(Ordering::SeqCst)
+        }
+
+        fn finish_ran(&self) -> bool {
+            self.ran.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn boot() -> Result<(tempfile::TempDir, Host, tokio::task::JoinHandle<()>)> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        Ok((state, host, running))
+    }
+
+    async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    /// A call that changes something, so the mode has to decide it.
+    fn write(operation: &str) -> Result<PermissionIntent> {
+        PermissionIntent::new("workspace/local", operation, Map::new())
+            .map(|intent| intent.risk(Risk::Write))
+    }
+
+    fn operation(host: &Host) -> Operation {
+        Operation {
+            companion: "ene".into(),
+            run: String::new(),
+            brief: String::new(),
+            cancel: host.shutdown.child_token(),
+        }
+    }
+
+    /// Runs one guarded call, recording in `called` that its commit ran and then
+    /// that the call itself ran.
+    async fn run(host: &Host, intent: PermissionIntent, called: &Called) -> Result<String> {
+        let (commit, ran) = (called.committed.clone(), called.ran.clone());
+        guarded(
+            host,
+            &operation(host),
+            intent,
+            move |_actor| {
+                Box::pin(async move {
+                    commit.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+            move |()| async move {
+                ran.store(true, Ordering::SeqCst);
+                Ok("done".to_owned())
+            },
+        )
+        .await
+    }
+
+    async fn save(host: &Host, effect: w::RuleEffect, operation: &str) -> Result<()> {
+        let operation = operation.to_owned();
+        host.call(move |actor| {
+            Box::pin(async move {
+                let rules = actor.settings().await?.rules;
+                let saved = rules.iter().find(|rule| rule.operation == operation);
+                actor
+                    .put_rule(w::Rule {
+                        operation: operation.clone(),
+                        effect: effect.into(),
+                        revision: saved.map_or(0, |rule| rule.revision),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await
+    }
+
+    /// What the guard plugin left behind: the record of its `before_tool` run
+    /// and of the `after_tool` events it was given.
+    struct Guard {
+        before: std::path::PathBuf,
+        after: std::path::PathBuf,
+    }
+
+    impl Guard {
+        fn ran_before(&self) -> bool {
+            self.before.is_file()
+        }
+
+        /// What the hooks were told about the call, as they were told it.
+        fn observed(&self) -> Result<String> {
+            Ok(std::fs::read_to_string(&self.after)?)
+        }
+    }
+
+    /// Installs and enables a plugin whose `before_tool` hook answers `before`
+    /// and whose `after_tool` hook keeps the event it is given in its own
+    /// folder.
+    async fn hook(host: &Host, before: &str) -> Result<Guard> {
+        let state = host
+            .call(|actor| Box::pin(async { Ok(actor.state.clone()) }))
+            .await?;
+        let dir = state.join("plugins").join("guard");
+        std::fs::create_dir_all(&dir)?;
+        // The answer travels in a file rather than on a command line, so no
+        // shell has to quote it; `type` and `cat` both read it as it is.
+        std::fs::write(dir.join("answer.json"), before)?;
+        let manifest = json!({
+            "id": "guard",
+            "name": "Guard",
+            "hooks": {
+                // The first command only records that its hook ran; the second
+                // answers, and a hook that fails or answers nothing is ignored.
+                "before_tool": [
+                    {
+                        "windows": ["cmd", "/c", "echo ran > before.txt"],
+                        "linux": ["sh", "-c", "echo ran > before.txt"],
+                        "macos": ["sh", "-c", "echo ran > before.txt"],
+                    },
+                    {
+                        "windows": ["cmd", "/c", "type answer.json"],
+                        "linux": ["sh", "-c", "cat answer.json"],
+                        "macos": ["sh", "-c", "cat answer.json"],
+                    },
+                ],
+                // A filter keeps the event the host handed the hook.
+                "after_tool": [{
+                    "windows": ["cmd", "/c", "findstr is_error > after.txt"],
+                    "linux": ["sh", "-c", "cat > after.txt"],
+                    "macos": ["sh", "-c", "cat > after.txt"],
+                }],
+            },
+        });
+        std::fs::write(dir.join("plugin.json"), manifest.to_string())?;
+        host.call(|actor| {
+            Box::pin(async move {
+                crate::plugins::switch(actor, "guard".into(), true)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await?;
+        Ok(Guard {
+            before: dir.join("before.txt"),
+            after: dir.join("after.txt"),
+        })
+    }
+
+    async fn events(host: &Host) -> Result<tokio::sync::broadcast::Receiver<w::Event>> {
+        host.call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+            .await
+    }
+
+    async fn next_card(
+        events: &mut tokio::sync::broadcast::Receiver<w::Event>,
+    ) -> Result<w::Approval> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await?;
+                if let Some(Payload::Approval(card)) = event.payload {
+                    return Ok::<_, anyhow::Error>(*card);
+                }
+            }
+        })
+        .await?
+    }
+
+    async fn answer_card(host: &Host, id: &str, choice: Choice) -> Result<()> {
+        let request = w::ApprovalAnswer {
+            id: id.into(),
+            choice: choice.into(),
+            ..Default::default()
+        };
+        host.call(move |actor| Box::pin(answer(actor, request)))
+            .await
+            .map(|_| ())
+    }
+
+    /// A hook can only refuse: it may say no to a call a saved rule allows.
+    #[tokio::test]
+    async fn a_hook_that_denies_refuses_a_call_its_rule_allows() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let guard = hook(&host, r#"{"deny":"not this one"}"#).await?;
+        save(&host, w::RuleEffect::Allow, "work.write").await?;
+        let called = Called::default();
+        let result = run(&host, write("work.write")?, &called).await;
+        assert!(result.is_err(), "the hook refused a call the rule allows");
+        assert!(guard.ran_before(), "the hook was asked first");
+        assert!(!called.commit_ran(), "the commit never ran");
+        assert!(!called.finish_ran(), "the call never ran");
+        let pending = host
+            .call(|actor| Box::pin(async { Ok(actor.approvals.pending.len()) }))
+            .await?;
+        assert_eq!(pending, 0, "no card was raised for a refused call");
+        assert!(
+            guard.observed()?.contains("\"is_error\":true"),
+            "the hooks were told the call did not run"
+        );
+        stop(&host, running).await
+    }
+
+    /// A hook cannot loosen a rule or skip a card: only a deny has an effect.
+    #[tokio::test]
+    async fn a_hook_that_allows_loosens_nothing() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let guard = hook(&host, r#"{"allow":true}"#).await?;
+        save(&host, w::RuleEffect::Deny, "work.write").await?;
+        let called = Called::default();
+        assert!(
+            run(&host, write("work.write")?, &called).await.is_err(),
+            "a deny rule still refuses a call a hook allows"
+        );
+        assert!(guard.ran_before(), "the hook answered, and was ignored");
+        assert!(!called.commit_ran(), "the commit never ran");
+        assert!(!called.finish_ran(), "the call never ran");
+
+        // In the standard mode a write still raises the card a person answers.
+        let mut events = events(&host).await?;
+        let edit = write("work.edit")?;
+        let waiting = tokio::spawn({
+            let host = host.clone();
+            async move {
+                let called = Called::default();
+                let result = run(&host, edit, &called).await;
+                (result, called)
+            }
+        });
+        let card = next_card(&mut events).await?;
+        assert_eq!(card.operation, "work.edit", "a hook cannot skip the card");
+        answer_card(&host, &card.id, Choice::Deny).await?;
+        let (result, called) = waiting.await?;
+        assert!(result.is_err());
+        assert!(!called.commit_ran(), "the commit never ran");
+        assert!(!called.finish_ran(), "the call never ran");
+        stop(&host, running).await
+    }
+
+    /// The hook is asked before the rules, so a call it refuses never makes a
+    /// person wait on a card.
+    #[tokio::test]
+    async fn a_hook_that_denies_refuses_before_a_card_is_raised() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let guard = hook(&host, r#"{"deny":"stop"}"#).await?;
+        let mut events = events(&host).await?;
+        let called = Called::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&host, write("work.write")?, &called),
+        )
+        .await?;
+        assert!(result.is_err(), "the hook refused without asking");
+        assert!(guard.ran_before(), "the hook refused before the rules");
+        assert!(!called.commit_ran(), "the commit never ran");
+        assert!(!called.finish_ran(), "the call never ran");
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| !matches!(event.payload, Some(Payload::Approval(_)))),
+            "no card was raised"
+        );
+        let pending = host
+            .call(|actor| Box::pin(async { Ok(actor.approvals.pending.len()) }))
+            .await?;
+        assert_eq!(pending, 0);
+        stop(&host, running).await
+    }
+
+    /// Answering a card and moving the receiver in one turn leaves nothing
+    /// approved: the approval was given before the change the revision counts.
+    #[tokio::test]
+    async fn an_approval_and_a_change_in_the_same_turn_never_commit() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let mut events = events(&host).await?;
+        let intent = write("work.write")?;
+        let waiting = tokio::spawn({
+            let host = host.clone();
+            async move {
+                let called = Called::default();
+                let result = run(&host, intent, &called).await;
+                (result, called)
+            }
+        });
+        let card = next_card(&mut events).await?;
+        host.call(move |actor| {
+            Box::pin(async move {
+                let request = w::ApprovalAnswer {
+                    id: card.id,
+                    choice: Choice::Allow.into(),
+                    ..Default::default()
+                };
+                answer(actor, request).await?;
+                // What a receiver changing would do in the same turn.
+                actor.approvals.revision += 1;
+                Ok(())
+            })
+        })
+        .await?;
+        let (result, called) = waiting.await?;
+        assert!(
+            result.is_err(),
+            "an approval given before a change does not cover the call"
+        );
+        assert!(!called.commit_ran(), "the commit never ran");
+        assert!(!called.finish_ran(), "the call never ran");
+        stop(&host, running).await
+    }
+
+    /// The commit runs in the turn that verified the approval, sees what the
+    /// verification saw, and its own refusal fails the whole call.
+    #[tokio::test]
+    async fn a_commit_that_finds_the_receiver_changed_fails_the_call() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        save(&host, w::RuleEffect::Allow, "work.write").await?;
+        let revision = host
+            .call(|actor| Box::pin(async { Ok(actor.approvals.revision) }))
+            .await?;
+        let ran = Arc::new(AtomicBool::new(false));
+        let finish = ran.clone();
+        let result = guarded(
+            &host,
+            &operation(&host),
+            write("work.write")?,
+            move |actor| {
+                Box::pin(async move {
+                    assert_eq!(
+                        actor.approvals.revision, revision,
+                        "the commit sees the state the verification saw"
+                    );
+                    Err::<(), _>(conflict("tool receiver changed"))
+                })
+            },
+            move |()| async move {
+                finish.store(true, Ordering::SeqCst);
+                Ok("done".to_owned())
+            },
+        )
+        .await;
+        let error = result.expect_err("the commit refused the call");
+        assert_eq!(
+            error
+                .downcast_ref::<crate::error::ApiError>()
+                .map(|error| error.0),
+            Some(connectrpc::ErrorCode::Aborted),
+            "the commit's own refusal reaches the caller"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "the call never ran");
+        stop(&host, running).await
+    }
+
+    /// A device result counts as a failure unless the device completed it, and
+    /// the hooks are told so.
+    #[tokio::test]
+    async fn a_failed_device_result_reaches_the_hooks_as_a_failure() -> Result<()> {
+        let (_state, host, running) = boot().await?;
+        let guard = hook(&host, "{}").await?;
+        save(&host, w::RuleEffect::Allow, "body.motion").await?;
+        let intent = PermissionIntent::new("device/laptop", "body.motion", Map::new())?;
+        let result = guarded(
+            &host,
+            &operation(&host),
+            intent,
+            move |_actor| Box::pin(async { Ok::<(), anyhow::Error>(()) }),
+            move |()| async move {
+                Ok(w::OperationResult {
+                    outcome: w::Outcome::Failed.into(),
+                    ..Default::default()
+                })
+            },
+        )
+        .await?;
+        assert!(result.failed(), "a failed operation is a failed call");
+        assert!(
+            guard.observed()?.contains("\"is_error\":true"),
+            "the hooks were told the device did not complete the call"
+        );
+        stop(&host, running).await
+    }
+
+    /// What each outcome a guarded call can answer says about the hooks.
+    #[test]
+    fn only_a_completed_device_result_is_a_success() {
+        let of = |outcome: w::Outcome| w::OperationResult {
+            outcome: outcome.into(),
+            ..Default::default()
+        };
+        assert!(!of(w::Outcome::Completed).failed());
+        assert!(of(w::Outcome::Failed).failed());
+        assert!(of(w::Outcome::Unknown).failed());
+        assert!(!String::new().failed());
+        assert!(!true.failed(), "an allow settled the call");
+        assert!(false.failed(), "a refusal did not");
     }
 }

@@ -128,7 +128,7 @@
 | --- | --- | --- |
 | `perception` | `observation`・`interpretation` | 置き換えた `observation`・`interpretation`（個人情報の除去）。`observation` を空にするとその知覚を捨てる |
 | `before_speech` | `companion_id` | `{"speed": 1.2}`（0.5〜2 に丸める） |
-| `before_tool` | `companion_id`・`tool` | `{"deny": "理由"}` で拒否。引数の書き換えはできない |
+| `before_tool` | `companion_id`・`tool`・`receiver`・`arguments`（正規化済み・読み取り専用） | `{"deny": "理由"}` で拒否。`allow` などほかの項目は無視され、承認の前に動くのでルールを緩めることもカードを省くこともできない |
 | `after_tool` | `companion_id`・`tool`・`failed` | なし（観察のみ） |
 | `activated`・`conversation_finished` | `companion_id`、終了時は最後の発話 `text` | `{"say": "本文"}` でキャラクターに話させる |
 

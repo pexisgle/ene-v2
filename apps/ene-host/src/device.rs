@@ -7,7 +7,7 @@ pub(crate) mod perception;
 
 use crate::{
     actor::{Actor, Host, id},
-    approval::{Authorization, Operation},
+    approval::Operation,
     error::{conflict, denied, invalid, missing},
     store,
 };
@@ -590,15 +590,22 @@ pub(crate) fn prepare_device(
     )
 }
 
-/// Offers an approved call to its device. Nothing reaches a device before the
-/// approval, and only the exact call approved.
+/// The operation one committed call offered its device, and the answer to wait
+/// for.
+pub(crate) type Offered = (String, oneshot::Receiver<w::OperationResult>);
+
+/// Offers an approved call to its device, as the commit of a guarded call.
+/// Nothing reaches a device before the approval, and only the exact call
+/// approved: the caller verified the approval in this same turn, and the device
+/// must still declare the capability it was approved for.
 pub(crate) async fn dispatch(
     actor: &mut Actor,
     operation: &Operation,
     action: &PermissionIntent,
-    authorization: &Authorization,
-) -> Result<(String, oneshot::Receiver<w::OperationResult>)> {
-    authorization.verify(actor, operation, action)?;
+) -> Result<Offered> {
+    if operation.cancel.is_cancelled() {
+        return Err(denied("operation cancelled"));
+    }
     // The device must still offer the capability the call was approved for.
     if prepare_device(
         actor,
@@ -722,44 +729,41 @@ impl Host {
         operation: &Operation,
         action: PermissionIntent,
     ) -> Result<w::OperationResult> {
-        let authorization = self.authorize(operation, action.clone()).await?;
-        let tool = action.operation().to_owned();
-        crate::plugins::before_tool(self, operation, &tool).await?;
-        let result = async {
-            let operation = Operation {
-                brief: String::new(),
-                ..operation.clone()
-            };
-            let cancel = operation.cancel.clone();
-            let (id, result) = self
-                .call(move |actor| {
-                    Box::pin(async move { dispatch(actor, &operation, &action, &authorization).await })
-                })
-                .await?;
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    let _stopped = self.call(move |actor| Box::pin(async move {
-                        stop_where(actor, "The run was stopped.", |dispatch| dispatch.operation.id == id);
-                        Ok(())
-                    })).await;
-                    Err(denied("operation cancelled"))
+        // The offer itself is what the actor must do before the call runs.
+        let scope = Operation {
+            brief: String::new(),
+            ..operation.clone()
+        };
+        let candidate = action.clone();
+        let cancel = operation.cancel.clone();
+        crate::approval::guarded(
+            self,
+            operation,
+            action,
+            move |actor| {
+                Box::pin(async move { dispatch(actor, &scope, &candidate).await })
+            },
+            move |(id, result)| async move {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        let _stopped = self.call(move |actor| Box::pin(async move {
+                            stop_where(actor, "The run was stopped.", |dispatch| dispatch.operation.id == id);
+                            Ok(())
+                        })).await;
+                        Err(denied("operation cancelled"))
+                    }
+                    result = result => Ok(result.unwrap_or_else(|_| w::OperationResult {
+                        outcome: w::Outcome::Unknown.into(),
+                        result_json: json!({
+                            "status":"OUTCOME_UNCERTAIN",
+                            "reason":"The device did not return a result. Verify the actual outcome before taking further action."
+                        }).to_string(),
+                        ..Default::default()
+                    })),
                 }
-                result = result => Ok(result.unwrap_or_else(|_| w::OperationResult {
-                    outcome: w::Outcome::Unknown.into(),
-                    result_json: json!({
-                        "status":"OUTCOME_UNCERTAIN",
-                        "reason":"The device did not return a result. Verify the actual outcome before taking further action."
-                    }).to_string(),
-                    ..Default::default()
-                })),
-            }
-        }
-        .await;
-        let failed = result
-            .as_ref()
-            .map_or(true, |reply| reply.outcome != w::Outcome::Completed);
-        crate::plugins::observe_tool(self, operation, &tool, failed).await;
-        result
+            },
+        )
+        .await
     }
 }
 

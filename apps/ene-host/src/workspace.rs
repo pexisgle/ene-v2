@@ -1,7 +1,13 @@
-use crate::{actor::Host, approval::Operation, error::denied, model::truncate};
+use crate::{
+    actor::{Actor, Host},
+    approval::Operation,
+    error::denied,
+    model::truncate,
+};
 use anyhow::{Context, Result, ensure};
 use ene_core::policy::{PermissionIntent, Risk, Subject};
 use ene_workspace::{Browse, Edit, EditArgs, ReadArgs, Search, Workspace as Files, WriteArgs};
+use futures_util::future::BoxFuture;
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -200,11 +206,7 @@ impl Workspace {
         for subject in subjects {
             intent = intent.subject(subject);
         }
-        let authorization = host.authorize(operation, intent.clone()).await?;
-        crate::plugins::before_tool(host, operation, &tool).await?;
-        let result = async {
-            host.verify_authorization(operation.clone(), intent, authorization)
-                .await?;
+        crate::approval::guarded(host, operation, intent, nothing, move |()| async move {
             let cancel = &operation.cancel;
             if let Some(argv) = argv {
                 let (program, args) = argv.split_first().context("workspace task is empty")?;
@@ -220,11 +222,15 @@ impl Workspace {
                 dispatch(files, request, previous.as_deref())
             })
             .await
-        }
-        .await;
-        crate::plugins::observe_tool(host, operation, &tool, result.is_err()).await;
-        result
+        })
+        .await
     }
+}
+
+/// A workspace call changes nothing on the actor before it runs: the file
+/// capability is the receiver the approval was verified against.
+fn nothing<'a>(_: &'a mut Actor) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async { Ok(()) })
 }
 
 /// The things a request acts on, as this tool declares them: every path it

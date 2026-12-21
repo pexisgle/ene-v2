@@ -324,43 +324,32 @@ async fn call_external(
     });
     let expected = tool.peer.connection.clone();
     let name = tool.spec.name.clone();
-    host.call(move |actor| {
-        Box::pin(async move { check_mcp_receiver(actor, &expected, &name).await })
-    })
-    .await?;
-    crate::plugins::before_tool(host, operation, &tool.spec.name).await?;
-    let authorization = host.authorize(operation, action.clone()).await?;
-    let expected = tool.peer.connection.clone();
-    let name = tool.spec.name.clone();
-    let candidate = action.clone();
-    let scope = operation.clone();
-    host.call(move |actor| {
-        Box::pin(async move {
-            authorization.verify(actor, &scope, &candidate)?;
-            check_mcp_receiver(actor, &expected, &name).await
-        })
-    })
-    .await?;
-    let params = rmcp::model::CallToolRequestParams::new(tool.spec.name.clone())
-        .with_arguments(action.arguments().clone());
-    let call = tokio::time::timeout(Duration::from_secs(90), tool.peer.service.call_tool(params));
-    let result = tokio::select! {
-        biased;
-        () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
-        result = call => result,
-    };
-    let Ok(Ok(result)) = result else {
-        anyhow::bail!("external operation did not finish; check its result before retrying");
-    };
-    crate::plugins::observe_tool(
+    let arguments = action.arguments().clone();
+    crate::approval::guarded(
         host,
         operation,
-        &tool.spec.name,
-        result.is_error == Some(true),
+        action,
+        move |actor| Box::pin(async move { check_mcp_receiver(actor, &expected, &name).await }),
+        move |()| async move {
+            let params = rmcp::model::CallToolRequestParams::new(tool.spec.name.clone())
+                .with_arguments(arguments);
+            let call =
+                tokio::time::timeout(Duration::from_secs(90), tool.peer.service.call_tool(params));
+            let result = tokio::select! {
+                biased;
+                () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
+                result = call => result,
+            };
+            let Ok(Ok(result)) = result else {
+                anyhow::bail!(
+                    "external operation did not finish; check its result before retrying"
+                );
+            };
+            ensure!(result.is_error != Some(true), "external operation failed");
+            Ok(serde_json::to_string(&result)?)
+        },
     )
-    .await;
-    ensure!(result.is_error != Some(true), "external operation failed");
-    Ok(serde_json::to_string(&result)?)
+    .await
 }
 
 async fn check_mcp_receiver(actor: &Actor, expected: &w::Connection, name: &str) -> Result<()> {

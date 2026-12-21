@@ -4,6 +4,7 @@
 use super::manifest::HookEvent;
 use crate::{actor::Host, approval::Operation, error::denied};
 use anyhow::{Context as _, Result};
+use ene_core::policy::PermissionIntent;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::{path::Path, time::Duration};
@@ -105,11 +106,26 @@ pub(crate) async fn before_speech(db: &SqlitePool, state: &Path, companion: &str
 }
 
 /// Refuses the call when a hook answers `{"deny": "reason"}`.
-pub(crate) async fn before_tool(host: &Host, operation: &Operation, tool: &str) -> Result<()> {
+///
+/// The hook is asked before the rules are read, and it can only refuse: any
+/// `allow` or other field it answers is ignored, so a plugin can neither
+/// loosen a saved rule nor skip the card a person would have seen.
+pub(crate) async fn before_tool(
+    host: &Host,
+    operation: &Operation,
+    intent: &PermissionIntent,
+) -> Result<()> {
     let Some((db, state)) = context(host).await else {
         return Ok(());
     };
-    let input = json!({"event": "before_tool", "companion_id": operation.companion, "tool": tool});
+    let tool = intent.operation();
+    let input = json!({
+        "event": "before_tool",
+        "companion_id": operation.companion,
+        "tool": tool,
+        "receiver": intent.receiver(),
+        "arguments": intent.arguments(),
+    });
     for (plugin, decision) in run(&db, &state, HookEvent::BeforeTool, input).await {
         if let Some(reason) = decision["deny"].as_str() {
             tracing::info!(plugin_id = %plugin, tool, reason, "a hook refused the tool call");

@@ -56,13 +56,13 @@ pub(crate) async fn run(
     let permission = HarnessPermission {
         host: host.clone(),
         operation: operation.clone(),
+        connection: connection.clone(),
         receiver: format!("agent/{}", connection.id),
     };
     let action = permission.action(
         "harness.prompt",
         serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
     )?;
-    let authorization = host.authorize(operation, action.clone()).await?;
     let cwd = if connection.cwd.trim().is_empty() {
         let work = host
             .call(|actor| Box::pin(async { Ok(actor.state.join("work")) }))
@@ -89,51 +89,57 @@ pub(crate) async fn run(
             operation.brief
         )
     };
-    let run = async {
-        // Verify the approval and that the connection was not disabled or
-        // changed since, in one actor turn so nothing can change in between.
-        let (scope, expected) = (operation.clone(), connection.clone());
-        host.call(move |actor| {
-            Box::pin(async move {
-                authorization.verify(actor, &scope, &action)?;
-                let current = actor.connection(&expected.id).await?;
-                if current != expected || !current.enabled {
-                    return Err(conflict("harness receiver changed"));
-                }
-                Ok(())
-            })
-        })
-        .await?;
-        let saved = host
-            .call({
-                let key = session_key.clone();
-                move |actor| {
+    // The approval covers this connection as it was: a disabled or changed
+    // connection is a different receiver, checked in the same turn.
+    let expected = connection.clone();
+    let finish = {
+        let session_key = session_key.clone();
+        move |()| async move {
+            let saved = host
+                .call({
+                    let key = session_key.clone();
+                    move |actor| {
+                        Box::pin(async move {
+                            let mut db = actor.db.acquire().await?;
+                            store::get::<String>(&mut db, "acp_session", &key).await
+                        })
+                    }
+                })
+                .await?;
+            let (report, resumable) =
+                acp(permission, cwd, &command, &env, prompt, saved.clone()).await?;
+            if saved.is_none()
+                && let Some(resumable) = resumable
+            {
+                host.call(move |actor| {
                     Box::pin(async move {
                         let mut db = actor.db.acquire().await?;
-                        store::get::<String>(&mut db, "acp_session", &key).await
+                        store::put(&mut db, "acp_session", &session_key, &resumable).await
                     })
-                }
-            })
-            .await?;
-        let (report, resumable) =
-            acp(permission, cwd, &command, &env, prompt, saved.clone()).await?;
-        if saved.is_none()
-            && let Some(resumable) = resumable
-        {
-            host.call(move |actor| {
-                Box::pin(async move {
-                    let mut db = actor.db.acquire().await?;
-                    store::put(&mut db, "acp_session", &session_key, &resumable).await
                 })
-            })
-            .await?;
+                .await?;
+            }
+            Ok(report)
         }
-        Ok(report)
     };
     tokio::select! {
         biased;
         () = operation.cancel.cancelled() => Err(denied("harness cancelled")),
-        result = run => result,
+        result = crate::approval::guarded(
+            host,
+            operation,
+            action,
+            move |actor| {
+                Box::pin(async move {
+                    let current = actor.connection(&expected.id).await?;
+                    if current != expected || !current.enabled {
+                        return Err(conflict("harness receiver changed"));
+                    }
+                    Ok(())
+                })
+            },
+            finish,
+        ) => result,
     }
 }
 
@@ -141,6 +147,8 @@ pub(crate) async fn run(
 struct HarnessPermission {
     host: Host,
     operation: Operation,
+    /// The connection the approval is bound to, as it was when the run started.
+    connection: Connection,
     receiver: String,
 }
 
@@ -182,24 +190,30 @@ impl HarnessPermission {
                 .context("tool name missing")?
                 .to_owned();
             let action = self.call_intent(&name, &call)?;
-            let authorization = self.host.authorize(&self.operation, action.clone()).await?;
-            crate::plugins::before_tool(&self.host, &self.operation, &name).await?;
-            Ok::<_, anyhow::Error>((name, action, authorization))
+            // The approval is bound to this connection as it was; a disabled or
+            // changed one is a different receiver, checked in the same turn.
+            let expected = self.connection.clone();
+            // Allowing here only lets the harness make the call; what the host
+            // itself would run is guarded on its own.
+            crate::approval::guarded(
+                &self.host,
+                &self.operation,
+                action,
+                move |actor| {
+                    Box::pin(async move {
+                        let current = actor.connection(&expected.id).await?;
+                        if current != expected || !current.enabled {
+                            return Err(conflict("harness receiver changed"));
+                        }
+                        Ok(())
+                    })
+                },
+                |()| async { Ok::<bool, anyhow::Error>(true) },
+            )
+            .await
         }
         .await;
-        let tool = decision
-            .as_ref()
-            .map_or("harness.tool", |(name, _, _)| name);
-        crate::plugins::observe_tool(&self.host, &self.operation, tool, decision.is_err()).await;
-        let allowed = match decision {
-            Ok((_, action, authorization)) => self
-                .host
-                .verify_authorization(self.operation.clone(), action, authorization)
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        let kind = if allowed {
+        let kind = if matches!(decision, Ok(true)) {
             PermissionOptionKind::AllowOnce
         } else {
             PermissionOptionKind::RejectOnce
@@ -596,6 +610,10 @@ for line in sys.stdin:
                 run: "second-run".into(),
                 brief: "new instruction only".into(),
                 cancel: CancellationToken::new(),
+            },
+            connection: Connection {
+                id: "fixture".into(),
+                ..Default::default()
             },
             receiver: "fixture".into(),
         };

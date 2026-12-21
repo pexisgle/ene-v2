@@ -92,42 +92,42 @@ pub(crate) async fn invoke(
             ("limit".into(), json!(limit)),
         ]),
     )?;
-    let authorization = host.authorize(operation, action.clone()).await?;
-    crate::plugins::before_tool(host, operation, "web_search").await?;
-    let result = async {
-        let models = host
-            .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
-            .await?;
-        let key = search_key(&models, connection, adapter).await?;
-        let stop = &operation.cancel;
-        until_cancelled(stop, "work stopped", wait_for_slot(adapter, &endpoint)).await?;
-        let admitted = connection.clone();
-        let scope = operation.clone();
-        host.call(move |actor| {
+    let admitted = connection.clone();
+    crate::approval::guarded(
+        host,
+        operation,
+        action,
+        move |actor| {
             Box::pin(async move {
-                authorization.verify(actor, &scope, &action)?;
                 if actor.connection(&admitted.id).await? != admitted {
                     return Err(conflict("search connection changed"));
                 }
                 Ok(())
             })
-        })
-        .await?;
-        let fetched = fetch(
-            &models.http,
-            adapter,
-            endpoint,
-            &search.query,
-            limit,
-            key.as_deref(),
-        );
-        let bytes = until_cancelled(stop, "work stopped", fetched).await??;
-        let body: Value = serde_json::from_slice(&bytes)?;
-        Ok::<String, anyhow::Error>(parse_hits(adapter, &connection.name, &body, limit).to_string())
-    }
-    .await;
-    crate::plugins::observe_tool(host, operation, "web_search", result.is_err()).await;
-    result
+        },
+        move |()| async move {
+            let models = host
+                .call(|actor| Box::pin(async { Ok(actor.models.clone()) }))
+                .await?;
+            let key = search_key(&models, connection, adapter).await?;
+            let stop = &operation.cancel;
+            until_cancelled(stop, "work stopped", wait_for_slot(adapter, &endpoint)).await?;
+            let fetched = fetch(
+                &models.http,
+                adapter,
+                endpoint,
+                &search.query,
+                limit,
+                key.as_deref(),
+            );
+            let bytes = until_cancelled(stop, "work stopped", fetched).await??;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            Ok::<String, anyhow::Error>(
+                parse_hits(adapter, &connection.name, &body, limit).to_string(),
+            )
+        },
+    )
+    .await
 }
 
 pub(crate) async fn probe(
