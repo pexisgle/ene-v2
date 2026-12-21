@@ -389,6 +389,12 @@ type VoiceClient = w::VoiceServiceClient<connectrpc::client::HttpClient>;
 /// How long a latency test waits for an answer before it calls it a failure.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How long a whole utterance's final transcript may take. It answers only
+/// after the audio, the recognizer and the actor have each had their turn, and
+/// a loaded machine stretches every one of them, so the deadline guards
+/// against a hang rather than against a slow turn.
+const UTTERANCE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The start of an utterance on the fixture microphone.
 fn opened(generation: u64) -> w::AudioInput {
     let start = w::AudioStart {
@@ -732,8 +738,9 @@ async fn marker(
 /// The receiving half of a bidi stream has no nameable type outside the
 /// generated client, so the loop is a macro the callers expand in place.
 macro_rules! transcribed {
-    ($receive:expr, $is_final:expr) => {{
-        tokio::time::timeout(ANSWER_TIMEOUT, async {
+    ($receive:expr, $is_final:expr) => {{ transcribed!($receive, $is_final, ANSWER_TIMEOUT) }};
+    ($receive:expr, $is_final:expr, $timeout:expr) => {{
+        tokio::time::timeout($timeout, async {
             loop {
                 let Some(message) = $receive.message::<w::Transcription>().await? else {
                     anyhow::bail!("the input stream ended early");
@@ -1234,7 +1241,7 @@ async fn an_utterance_without_a_pause_is_transcribed_once_at_its_end() -> Result
     );
     send.send(ended()).await?;
     send.close_send();
-    let final_transcript = transcribed!(&mut receive, true);
+    let final_transcript = transcribed!(&mut receive, true, UTTERANCE_TIMEOUT);
     assert_eq!(final_transcript.text, "明日の夕飯、何が食べたいかある？");
     assert_eq!(script.requests.load(Counting::Relaxed), 1);
     floor.host.shutdown.cancel();

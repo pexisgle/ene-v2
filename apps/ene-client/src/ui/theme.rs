@@ -164,7 +164,8 @@ pub(crate) fn init_components(cx: &mut gpui::App) {
     });
 }
 
-#[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
+/// The UI font every platform but Linux names outright.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn ui_font_family() -> &'static str {
     "Yu Gothic UI"
 }

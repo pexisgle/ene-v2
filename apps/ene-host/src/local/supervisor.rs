@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -18,15 +21,63 @@ use crate::error::ApiError;
 
 /// Where a running server listens and the key it requires.
 ///
-/// Every copy holds the server: while one is alive, as in a model a work run
-/// is still answering through, the server is neither stopped for idleness nor
-/// to make room for another.
+/// Every copy may be kept for as long as its holder likes - a cached model, a
+/// work run still waiting on an approval - and keeps nothing alive: a server is
+/// protected only by the [`Lease`] each request in flight holds, so the idle
+/// time to live runs between requests, as it does for llama-swap.
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
     /// `http://127.0.0.1:<port>`; llama.cpp's OpenAI API is under `/v1`.
     pub url: String,
     pub key: Option<String>,
-    lease: Arc<()>,
+    /// The requests in flight to the server, shared by every copy.
+    requests: Arc<InFlight>,
+}
+
+impl Endpoint {
+    /// Holds the server for as long as the guard lives: one request to it, and
+    /// the stream that answers it. Nothing else keeps it up.
+    pub(crate) fn hold(&self) -> Lease {
+        Lease(self.requests.begin())
+    }
+
+    /// Whether a request to this server is in flight.
+    fn leased(&self) -> bool {
+        self.requests.count() > 0
+    }
+}
+
+/// The requests in flight to one server.
+///
+/// A copy of an [`Endpoint`] shares this count without raising it; only a
+/// [`Lease`] does, so a copy left somewhere does not read as a server in use.
+#[derive(Debug, Default)]
+struct InFlight(AtomicUsize);
+
+impl InFlight {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Counts one more request in flight and hands back the server it holds.
+    fn begin(self: &Arc<Self>) -> Arc<Self> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Arc::clone(self)
+    }
+}
+
+/// One request in flight to a local server.
+///
+/// While a guard lives the supervisor neither stops the server for idleness
+/// nor takes its memory for another; dropping it, as the request answers or its
+/// stream ends, ends the hold.
+#[derive(Debug)]
+pub(crate) struct Lease(Arc<InFlight>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl PartialEq for Endpoint {
@@ -94,9 +145,9 @@ impl Server {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Whether anyone outside the supervisor still holds this server.
+    /// Whether a request to this server is in flight.
     fn leased(&self) -> bool {
-        Arc::strong_count(&self.endpoint.lease) > 1
+        self.endpoint.leased()
     }
 
     /// What the server looks like from outside, whether or not it is alive.
@@ -152,7 +203,7 @@ impl Supervisor {
             } else {
                 servers.remove(&id);
                 if !launch.resident {
-                    evict(&mut servers, &launch);
+                    evict(&mut servers, &launch)?;
                 }
                 let server = spawn(&launch)?;
                 let endpoint = server.endpoint.clone();
@@ -267,8 +318,10 @@ struct Occupant {
 /// until its model fits the budget that placement allows.
 ///
 /// A CPU-placed speech model and a GPU-placed chat model draw on two different
-/// pools, so one never evicts the other.
-fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) {
+/// pools, so one never evicts the other. When the memory does not fit even
+/// after every evictable server has gone, the ones left are resident or in
+/// use, and the launch is refused rather than overcommitting the machine.
+fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) -> Result<()> {
     let budget_mb = if launch.gpu {
         launch.gpu_budget_mb
     } else {
@@ -286,9 +339,41 @@ fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) {
             last_used: server.last_used,
         })
         .collect();
-    for id in evictions(&occupants, budget_mb, launch.memory_mb, launch.gpu) {
+    let stopped = evictions(&occupants, budget_mb, launch.memory_mb, launch.gpu);
+    if !fits(
+        &occupants,
+        &stopped,
+        budget_mb,
+        launch.memory_mb,
+        launch.gpu,
+    ) {
+        bail!("the model does not fit the memory budget while other models are in use");
+    }
+    for id in stopped {
         servers.remove(&id);
     }
+    Ok(())
+}
+
+/// Whether `needed_mb` fits `budget_mb` beside the on-demand servers on `gpu`
+/// that stopping `stopped` leaves running.
+fn fits(
+    occupants: &[Occupant],
+    stopped: &[String],
+    budget_mb: u64,
+    needed_mb: u64,
+    gpu: bool,
+) -> bool {
+    if budget_mb == 0 {
+        return true;
+    }
+    let left: u64 = occupants
+        .iter()
+        .filter(|occupant| occupant.gpu == gpu && !occupant.resident)
+        .filter(|occupant| !stopped.contains(&occupant.id))
+        .map(|occupant| occupant.memory_mb)
+        .sum();
+    left + needed_mb <= budget_mb
 }
 
 /// The servers to stop, oldest first, so that `needed_mb` fits `budget_mb`
@@ -542,7 +627,7 @@ fn spawn(launch: &Launch) -> Result<Server> {
         endpoint: Endpoint {
             url: format!("http://127.0.0.1:{port}"),
             key,
-            lease: Arc::default(),
+            requests: Arc::default(),
         },
         last_used: Instant::now(),
         ready: false,
@@ -769,6 +854,116 @@ mod tests {
             leased: false,
             last_used,
         }
+    }
+
+    fn endpoint(url: &str) -> Endpoint {
+        Endpoint {
+            url: url.into(),
+            key: None,
+            requests: Arc::default(),
+        }
+    }
+
+    /// The server `id` weighs as, whether a request to it is in flight at all.
+    fn weighing(
+        id: &str,
+        memory_mb: u64,
+        gpu: bool,
+        last_used: Instant,
+        endpoint: &Endpoint,
+    ) -> Occupant {
+        Occupant {
+            leased: endpoint.leased(),
+            ..occupant(id, memory_mb, gpu, false, last_used)
+        }
+    }
+
+    #[test]
+    fn a_copy_of_an_endpoint_is_no_reason_to_keep_its_server() {
+        let now = Instant::now();
+        let endpoint = endpoint("http://127.0.0.1:4100");
+        // A cached model, or a run still waiting on an approval, holds a copy
+        // of the endpoint for as long as it likes.
+        let kept = endpoint.clone();
+        assert!(!endpoint.leased(), "a copy is no request in flight");
+        assert_eq!(
+            evictions(
+                &[weighing(
+                    "gemma-4-e4b",
+                    4000,
+                    true,
+                    now - Duration::from_secs(600),
+                    &endpoint
+                )],
+                4000,
+                4000,
+                true
+            ),
+            ["gemma-4-e4b"],
+            "the idle server goes, however many copies are left around"
+        );
+        drop(kept);
+    }
+
+    #[test]
+    fn a_request_in_flight_keeps_its_server() {
+        let now = Instant::now();
+        let endpoint = endpoint("http://127.0.0.1:4100");
+        let lease = endpoint.hold();
+        assert!(endpoint.leased(), "a held lease is a request in flight");
+        assert_eq!(
+            evictions(
+                &[weighing(
+                    "gemma-4-e4b",
+                    4000,
+                    true,
+                    now - Duration::from_secs(600),
+                    &endpoint
+                )],
+                4000,
+                4000,
+                true
+            ),
+            [] as [&str; 0],
+            "the server the request is answering through stays"
+        );
+        drop(lease);
+        assert!(!endpoint.leased(), "the request ended");
+    }
+
+    #[test]
+    fn a_launch_that_cannot_fit_the_budget_is_refused() {
+        let now = Instant::now();
+        let mut held = occupant(
+            "gemma-4-e4b",
+            6000,
+            true,
+            false,
+            now - Duration::from_secs(600),
+        );
+        held.leased = true;
+        let occupants = [held, occupant("qwen3.5-4b", 3000, true, false, now)];
+        // Stopping the idle server leaves 6000 MB in use, so a 4000 MB model
+        // does not fit an 8000 MB budget beside it.
+        let stopped = evictions(&occupants, 8000, 4000, true);
+        assert_eq!(stopped, ["qwen3.5-4b"]);
+        assert!(
+            !fits(&occupants, &stopped, 8000, 4000, true),
+            "the launch must be refused rather than overcommit the machine"
+        );
+        // The same launch fits a second later, once that request is over.
+        let free = [occupant(
+            "gemma-4-e4b",
+            6000,
+            true,
+            false,
+            now - Duration::from_secs(600),
+        )];
+        let stopped = evictions(&free, 8000, 4000, true);
+        assert_eq!(stopped, ["gemma-4-e4b"]);
+        assert!(fits(&free, &stopped, 8000, 4000, true));
+        // Zero is no limit at all.
+        assert!(fits(&occupants, &[], 0, 4000, true));
     }
 
     #[test]

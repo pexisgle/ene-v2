@@ -65,6 +65,7 @@ data-url = "0.3"
 ene-core = { path = "crates/ene-core" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-rpc = { path = "crates/ene-rpc" }
+ene-vrm-wgpu = { path = "crates/ene-vrm-wgpu" }
 ene-workspace = { path = "crates/ene-workspace" }
 flume = { version = "0.12", default-features = false, features = ["async"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }

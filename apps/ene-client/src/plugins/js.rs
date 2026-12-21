@@ -44,8 +44,8 @@ pub(super) enum Message {
         cancel: CancellationToken,
     },
     /// `ene.desktop.play` finished: the text to answer with and the handle of
-    /// the picture it took.
-    #[cfg_attr(not(windows), expect(dead_code))]
+    /// the picture it took. Windows only.
+    #[cfg(windows)]
     Played {
         id: u64,
         answer: Result<(String, String)>,
@@ -156,8 +156,9 @@ struct State {
     /// Where a finished `ene.desktop.play` reports back.
     inbox: Option<Sender<Message>>,
     /// The `ene.desktop.play` promises that have not settled, by call number.
+    #[cfg(windows)]
     plays: HashMap<u64, (Persistent<Function<'static>>, Persistent<Function<'static>>)>,
-    #[cfg_attr(not(windows), expect(dead_code))]
+    #[cfg(windows)]
     next_play: u64,
 }
 
@@ -311,6 +312,7 @@ fn handle(ctx: &Ctx<'_>, state: &Shared, message: Message) {
             reply,
             cancel,
         } => call(ctx, state, tool.as_deref(), &input, reply, &cancel),
+        #[cfg(windows)]
         Message::Played { id, answer } => settle_play(ctx, state, id, answer),
         Message::Guard {
             server,
@@ -929,7 +931,9 @@ fn play<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Result<
     )
 }
 
-/// Answers a `ene.desktop.play` promise with what the desktop did.
+/// Answers a `ene.desktop.play` promise with what the desktop did. Windows
+/// only.
+#[cfg(windows)]
 fn settle_play(ctx: &Ctx<'_>, state: &Shared, id: u64, answer: Result<(String, String)>) {
     let Some((resolve, reject)) = state.borrow_mut().plays.remove(&id) else {
         return;
