@@ -341,14 +341,26 @@ flowchart TB
 
 ---
 
-## 10. 現行実装との差分と既知の問題（2026-12-22 時点）
+## 10. 実装の状況（2026-12-22 時点）
 
-この設計はまだ実装されていません。§1 の課題はすべて main に残っています（承認と検証の呼び出し口が `device.rs`・`web_search.rs`・`work/harness.rs`・`work/runner.rs`・`workspace.rs`・`approval.rs` に分散、`before_tool` / `observe_tool` は加えて `plugins/` にもある。`policy.rs` の `TARGET_KEYS`、`web_search.rs` も残存）。
+段階 0 と段階 1 の中核をブランチ `refactor/stage1-approval-core` で実装しました（[実装着手計画](implementation-plan.md)）。設計からの主な決定と、まだ残っているものは次のとおりです。
 
-PR スタックの検証と Windows 実機確認で、この設計に関わる次の問題が見つかっています。詳細と段階計画は [抽象化設計の実装着手計画](implementation-plan.md) を参照してください。
+### 10-1. 実装したもの
 
-- **純粋な承認規則がホストにある**（A2）: `for_run`・`with_rules`・`revoke` の範囲判定が `apps/ene-host/src/approval.rs` にある。§7 の承認エンジンを ene-core に置くときに一緒に移す。
-- **「この作業の間は許可」の効力がラベルと合わない**（A3）: 対話ターンでは「このターンのあいだ」しか効かず、引数を伴う操作は実行許可の対象外で毎回確認が出る。§7-4 の寿命 × 粒度を UI に正しく出す必要がある。
-- **承認カードが機械向けの受け手を表示する**（A4）: 受け手が `device/<UUID>` のまま表示され、要約も切れる。§7-2 の `PermissionIntent` に人間向け要約と受け手の表示名を持たせる。
-- **公開機能の一覧でプラグインの機能が隠れる**（B1）: 一覧が高さ 216px のスクロール領域で、末尾の `plugin.computer-use` が見えなかった。§9-3 のグループ表示・編集体験で解消する。
-- **OS 固有の親プロセス探索がクライアントの中心にある**（C1）: `ene-mcp`（§8-2）を切り出すときに ene-platform-os へ移す。
+- **`PermissionIntent`（§7-2）**: `crates/ene-core/src/policy.rs`。受け手・操作・正規化済み引数・`Risk`（`ReadOnly` / `Write`）・`Subject`（`Path` / `Command(argv)` / `Url`）・端末を、ツール自身が申告します。`TARGET_KEYS`・`COMMAND_KEYS` のキー名推測は削除しました。ルールの pattern は申告された対象に照合します。§7-2 の `group`・4 段階の `RiskLevel`・`summary.detail` は、今使う実装がないため入れていません（過剰な抽象化を避ける）。
+- **純粋な承認規則の移動（A2）**: 保存ルールの読み込み（`Rule::saved`）、実行許可（`RunGrant`・`run_grant_covers`・`offers_run_grant`）、受け手の範囲判定（`receiver_covered`）を ene-core に移しました。
+- **唯一の実行経路（§5、§7-1）**: `apps/ene-host/src/approval.rs` の `guarded`。順序は「取り消しの確認 → `before_tool` → 承認 → 1 アクターターン内で `verify` と `commit` → アクター外の `finish` → `after_tool`」です。ワークスペース・MCP・端末・ACP の `harness.prompt` と `session/request_permission` がすべてこの関数を通ります。`ToolExecutor` の trait 階層ではなく、1 関数と 2 つのクロージャに留めました。
+- **`before_tool` は `deny` だけ（§9-1 の決定）**: 承認より前に動き、受け手と正規化済み引数を読み取り専用で受け取ります。`allow` などほかの答えは無視します。`ask` を入れなかったのは、ルールの `Ask` で同じことが書け、フックが確認を強制できると無人実行のときに止まる経路が増えるためです。
+- **許可の粒度（§7-4）**: 利用者の判断で、MCP のツールと対象を申告しない操作は「常に許可」「この作業の間は許可」ともにツール単位（L3）、`Subject::Command` を申告する呼び出しは引数完全一致（L1）で、実行許可の対象外としました。シェル系の扱いは Claude Code（`Bash(npm run test:*)` のようなコマンド単位の許可）、Codex CLI（コマンドごとの承認と sandbox）、Goose（ツールごとの許可、シェルは毎回確認が既定）と比べ、コマンドを別扱いにする点で一致させています。以前のキー名推測による引数の束縛より MCP 側は緩くなりますが、推測が外れて毎回確認が出る状態より予測しやすいと判断しました。
+- **承認カード（A3・A4）**: proto の `Approval` に `title`・`subjects`・`receiver_label`・`risk`・`grant_scope` を足し、ホストが埋めます。クライアントの翻訳表は削除し、対話ターンでは「この応答の間は許可」と表示します。
+- **ツールサーバーの一本化（§3 の `McpSource`）**: 手動の MCP 接続とプラグインの `mcp_servers` を、受け手 `mcp/<接続 ID>`・`plugin/<プラグイン ID>.<サーバー名>` の一つの一覧で扱い、偽の `Connection` と `starts_with("plugin.")` 分岐を削除しました。再確認はサーバーのダイジェストの比較です。
+- **プラグインの設定と Web 検索**: MCPB 形式の `user_config` で設定と秘密値を宣言できるようにし（比較は [プラグイン拡張](plugins.md#プラグインの設定user_config)）、`ProviderKind::Search`・`web_search.rs`・専用の設定カードを削除して、Web 検索を同梱のホストプラグイン `host-plugins/web-search/`（rmcp の stdio サーバー `ene-web-search`）にしました。
+- **公開機能の一覧（B1）**: 供給元ごとの見出しで分け、高さ 216px の内側スクロールをやめました。
+- **ローカル推論サーバーのリース（A1）**: リースを `Endpoint` の複製の寿命ではなく実行中のリクエストに持たせ、予算に収まらない起動は断ります。Ollama の `keep_alive`（最後の要求からの時間で解放）と llama-swap の TTL（同じく最後の要求から）を比べ、ene では承認待ちで止まった作業がサーバーを抱え続けないよう「リクエストの間だけ保持し、あとはアイドル期限で解放する」形にしました。
+
+### 10-2. 残っているもの
+
+- **ツールの正規 ID と公開名の統一**（`external_N` の廃止、`ToolRegistry`）と **`ene-mcp` の切り出し（C1、§8-2）**: 次の段階で行います。
+- **`eye.watch`（§9-2）**: `device::dispatch` の名前による分岐が残っています。ホストが持つ監視状態をどこに置くかは Node モデルと `ToolRegistry` に依存するため、そちらと一緒に決めます。
+- **ACP の `harness.prompt`** は対象（`Subject`）を申告しません。依頼文は自由文で、照合できる対象がないためです。
+- §9-3（ルールの `group` 列と設定画面）と §9-4（OS サンドボックス）は未着手です。
