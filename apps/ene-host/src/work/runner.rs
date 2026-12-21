@@ -296,7 +296,15 @@ async fn call_external(
         Risk::ReadOnly
     } else {
         Risk::Write
-    });
+    })
+    .title(
+        tool.spec
+            .title
+            .clone()
+            .or_else(|| tool.spec.annotations.as_ref()?.title.clone())
+            .unwrap_or_else(|| tool.spec.name.to_string()),
+    )
+    .receiver_label(tool.server.label.clone());
     let expected = tool.server.clone();
     let name = tool.spec.name.clone();
     let arguments = action.arguments().clone();

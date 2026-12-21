@@ -26,9 +26,6 @@ impl ConnectionPage {
 
     fn includes(self, connection: &w::Connection) -> bool {
         match connection.kind.as_known() {
-            // The host still answers the retired search kind until it removes
-            // it; web search is configured from the plugins section now.
-            Some(w::ProviderKind::Search) => false,
             kind if is_mcp(kind) => self == Self::Mcp,
             _ => self == Self::Providers,
         }
