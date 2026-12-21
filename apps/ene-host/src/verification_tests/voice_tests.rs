@@ -29,10 +29,10 @@ fn voice_fixture_router() -> axum::Router {
 /// Publishes the voice fixture, gives the character its fixture voice, and
 /// selects the given roles on one fixture connection.
 async fn seed_voice_roles(actor: &mut Actor, endpoint: String, roles: &[Role]) -> Result<()> {
-    let mut character = actor.snapshot().await?.characters.remove(0);
-    character.voice = "fixture-voice".into();
-    actor.put_character(character).await?;
     seed_models(actor, endpoint, roles, None).await?;
+    let mut companion = actor.companion("ene").await?;
+    companion.voice = "fixture-voice".into();
+    actor.put_companion(companion).await?;
     Ok(())
 }
 
@@ -153,7 +153,6 @@ async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
     actor
         .put_companion(w::Companion {
             id: "ken".into(),
-            character_id: "ene".into(),
             name: "ケン".into(),
             models: first.models,
             ..Default::default()
@@ -264,11 +263,7 @@ async fn voicevox_device(
                     connection_id: connection.id.clone(),
                     ..Default::default()
                 });
-                companion.voice_override = Some(w::VoiceOverride {
-                    speaker: Some("3".into()),
-                    ..Default::default()
-                })
-                .into();
+                companion.voice = "3".into();
                 actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, connection.id))
@@ -1757,11 +1752,7 @@ async fn voicevox_speech_queue(
                 connection_id: connection.id.clone(),
                 ..Default::default()
             });
-            companion.voice_override = Some(w::VoiceOverride {
-                speaker: Some("3".into()),
-                ..Default::default()
-            })
-            .into();
+            companion.voice = "3".into();
             actor.put_companion(companion).await?;
             activate_audio_device(actor, &["ene"]).await?;
             crate::voice::speech_queue(actor, "ene").await
@@ -2011,10 +2002,8 @@ async fn seed_plugin_voice(actor: &mut Actor, plugin: &str) -> Result<()> {
             ..Default::default()
         })
         .await?;
-    let mut character = actor.snapshot().await?.characters.remove(0);
-    character.voice = "fixture-voice".into();
-    actor.put_character(character).await?;
     let mut companion = actor.companion("ene").await?;
+    companion.voice = "fixture-voice".into();
     companion.models.push(w::ModelSelection {
         role: Role::Synthesis.into(),
         connection_id: connection.id,

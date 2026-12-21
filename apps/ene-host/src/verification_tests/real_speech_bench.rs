@@ -186,11 +186,7 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
                     connection_id: voice.id.clone(),
                     ..Default::default()
                 });
-                companion.voice_override = Some(w::VoiceOverride {
-                    speaker: Some("3".into()),
-                    ..Default::default()
-                })
-                .into();
+                companion.voice = "3".into();
                 actor.put_companion(companion).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, voice.id))

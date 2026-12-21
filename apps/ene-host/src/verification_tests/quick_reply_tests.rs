@@ -658,6 +658,7 @@ async fn a_group_of_companions_never_opens_with_a_quick_reply() -> Result<()> {
                 let mut second = actor.companion("ene").await?;
                 second.id = "second".into();
                 second.name = "セカンド".into();
+                second.revision = 0;
                 actor.put_companion(second).await?;
                 Ok(())
             })

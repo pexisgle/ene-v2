@@ -110,9 +110,6 @@ mod local;
 mod settings;
 
 impl w::HostService for Api {
-    unary!(put_character, w::Character, w::Character, |actor, req| {
-        actor.put_character(req).await
-    });
     unary!(delete_character, w::Id, w::Empty, |actor, req| actor
         .delete_record("character", req)
         .await);
@@ -142,7 +139,7 @@ impl w::HostService for Api {
     async fn import_character(
         &self,
         _: RequestContext,
-        request: ServiceRequest<'_, w::ImportRequest>,
+        request: ServiceRequest<'_, w::CharacterPackage>,
     ) -> ServiceResult<w::Character> {
         let request = request.to_owned_message();
         let avatars = self
@@ -961,13 +958,10 @@ mod tests {
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let client = w::HostServiceClient::new(http, config);
         let character = client
-            .import_character(w::ImportRequest {
-                package: Some(w::CharacterPackage {
-                    version: 1,
-                    avatar: large_vrm(8 * 1024 * 1024),
-                    ..Default::default()
-                })
-                .into(),
+            .import_character(w::CharacterPackage {
+                version: 1,
+                name: "fixture".into(),
+                avatar: large_vrm(8 * 1024 * 1024),
                 ..Default::default()
             })
             .await?

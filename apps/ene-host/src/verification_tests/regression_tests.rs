@@ -86,6 +86,7 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
         Box::pin(async move {
             let mut other = actor.companion("ene").await?;
             other.id = "other".into();
+            other.revision = 0;
             actor.put_companion(other).await?;
             for device in ["one", "two"] {
                 crate::device::register_device(
