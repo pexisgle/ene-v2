@@ -4,12 +4,10 @@ pub(super) async fn halt_session(actor: &mut Actor, session: &str) -> Result<()>
     let Some(work) = actor.work.get_mut(session) else {
         return Ok(());
     };
-    if let Some(active) = work.active.take() {
+    let companion = work.session.companion_id.clone();
+    let ending = work.active.take();
+    if let Some(active) = &ending {
         active.cancel.cancel();
-        actor
-            .approvals
-            .pending
-            .retain(|_, pending| pending.card.run_id != active.id);
     }
     for run in &mut work.session.runs {
         if matches!(
@@ -24,6 +22,11 @@ pub(super) async fn halt_session(actor: &mut Actor, session: &str) -> Result<()>
     store::put(&mut db, "work", session, &work.session).await?;
     actor.work.remove(session);
     drop(db);
+    // The interrupted run is over: what a person allowed for it and the cards
+    // it left go, so nothing waits for an answer that no longer matters.
+    if let Some(active) = ending {
+        actor.approvals.revoke(&companion, &active.id);
+    }
     actor.announce_snapshot().await?;
     Ok(())
 }

@@ -2608,7 +2608,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tray-icon",
- "url",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",

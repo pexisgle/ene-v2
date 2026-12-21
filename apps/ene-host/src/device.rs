@@ -284,9 +284,15 @@ pub(crate) async fn hello(
         .approvals
         .for_run
         .retain(|grant| grant.device != id.as_str());
-    let granted = match actor.devices.remove(&id) {
-        Some(device) => device.granted,
-        None => grants::load(actor, &id).await?,
+    // What this device declared before and what it holds, so an edited plugin
+    // can be told from a reconnecting one: in memory while it is known, as the
+    // last start saved it otherwise.
+    let (previous, granted) = match actor.devices.remove(&id) {
+        Some(device) => (grants::fingerprint(&device.declared), device.granted),
+        None => (
+            grants::declared(actor, &id).await?,
+            grants::saved(actor, &id).await?,
+        ),
     };
     let mut device = Device {
         label: hello.label,
@@ -298,6 +304,8 @@ pub(crate) async fn hello(
     };
     device.refresh();
     actor.devices.insert(id.clone(), device);
+    grants::remember(actor, &id).await?;
+    redeclared(actor, id.as_str(), &previous).await?;
     retire(actor, id.as_str());
     if fresh {
         reconcile(actor, id.as_str(), &hello.unfinished);
@@ -318,6 +326,41 @@ pub(crate) async fn hello(
     }
     actor.announce_snapshot().await?;
     Ok(id.as_str().to_owned())
+}
+
+/// Withdraws what an earlier declaration covered but this one does not.
+///
+/// A plugin carries its revision in its capability schemas, so an edited or
+/// replaced plugin declares different ones: it is another receiver, and the
+/// approval a person gave the old one does not carry over. Its standing
+/// allows, its group grant and any waiting card go, and an approval taken
+/// before the re-declaration fails its last check.
+async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String)]) -> Result<()> {
+    let declared = actor
+        .devices
+        .get(device)
+        .map_or_default(|entry| grants::fingerprint(&entry.declared));
+    let mut operations = Vec::new();
+    let mut groups = Vec::new();
+    for (name, schema) in previous {
+        let unchanged = declared
+            .iter()
+            .any(|(current, current_schema)| current == name && current_schema == schema);
+        if unchanged {
+            continue;
+        }
+        operations.push(name.clone());
+        if let Some(group) = grants::group(name)
+            && !groups.contains(&group)
+        {
+            groups.push(group);
+        }
+    }
+    if operations.is_empty() {
+        return Ok(());
+    }
+    grants::forget(actor, device, &groups).await?;
+    crate::approval::revoke_capabilities(actor, device, &operations).await
 }
 
 /// Stops what a device can no longer do: operations and approvals of a

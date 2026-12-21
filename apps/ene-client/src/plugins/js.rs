@@ -45,6 +45,7 @@ pub(super) enum Message {
     },
     /// `ene.desktop.play` finished: the text to answer with and the handle of
     /// the picture it took.
+    #[cfg_attr(not(windows), expect(dead_code))]
     Played {
         id: u64,
         answer: Result<(String, String)>,
@@ -156,6 +157,7 @@ struct State {
     inbox: Option<Sender<Message>>,
     /// The `ene.desktop.play` promises that have not settled, by call number.
     plays: HashMap<u64, (Persistent<Function<'static>>, Persistent<Function<'static>>)>,
+    #[cfg_attr(not(windows), expect(dead_code))]
     next_play: u64,
 }
 
@@ -842,7 +844,11 @@ fn mcp<'js>(ctx: &Ctx<'js>, state: &Shared) -> rquickjs::Result<Object<'js>> {
 
 /// `ene.desktop`: what a plugin may know about this desktop, so a guard can
 /// refuse to operate on ene itself or while the user is being asked.
-fn desktop<'js>(ctx: &Ctx<'js>, state: &Shared, setup: &Setup) -> rquickjs::Result<Object<'js>> {
+fn desktop<'js>(
+    ctx: &Ctx<'js>,
+    #[cfg_attr(not(windows), expect(unused_variables))] state: &Shared,
+    setup: &Setup,
+) -> rquickjs::Result<Object<'js>> {
     let api = Object::new(ctx.clone())?;
     let processes = setup.processes.clone();
     api.set(

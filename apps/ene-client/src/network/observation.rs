@@ -250,7 +250,7 @@ impl Sources {
     /// trusted, and an unknown lock state counts as locked.
     fn unlocked(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if crate::computer::wayland_session() {
+        if ene_platform_os::computer::wayland_session() {
             return shows_session(*self.screen_lock.borrow());
         }
         true

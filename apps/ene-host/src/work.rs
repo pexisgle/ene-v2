@@ -349,10 +349,13 @@ impl Actor {
             self.work.remove(session_id);
         }
         drop(db);
-        self.approvals
-            .pending
-            .retain(|_, pending| pending.card.run_id != run_id);
+        // The run is over: what a person allowed for it goes with it, and the
+        // cards it left are answered no.
+        let withdrawn = self.approvals.revoke(&companion, run_id);
         self.conversations.report(companion, report);
+        if withdrawn != 0 {
+            self.announce_snapshot().await?;
+        }
         Ok(())
     }
 
@@ -594,6 +597,113 @@ mod tests {
                         .context("work missing")?;
                 assert_eq!(stored.runs.len(), 1);
                 assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    /// Gives a session one active run, with what a person allowed for it and a
+    /// card it left waiting.
+    fn current_run(actor: &mut Actor, session: &mut w::WorkSession) {
+        let cancel = actor.host.shutdown.child_token();
+        actor.work.insert(
+            session.id.clone(),
+            Work {
+                active: Some(Turn {
+                    id: "run".into(),
+                    cancel,
+                    partial_text: String::new(),
+                }),
+                ..Work::new(session.clone())
+            },
+        );
+        actor.approvals.for_run.push(crate::state::RunGrant {
+            companion: "ene".into(),
+            run: "run".into(),
+            receiver: "workspace/local".into(),
+            operation: "work.write".into(),
+            device: String::new(),
+            revision: actor.approvals.revision,
+        });
+        let (response, _answered) = tokio::sync::oneshot::channel();
+        actor.approvals.pending.insert(
+            "card".into(),
+            crate::approval::Pending {
+                card: w::Approval {
+                    id: "card".into(),
+                    companion_id: "ene".into(),
+                    run_id: "run".into(),
+                    ..Default::default()
+                },
+                response,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![w::Run {
+                        id: "run".into(),
+                        outcome: w::Outcome::Running.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                current_run(actor, &mut session);
+                actor
+                    .finish_work("session", "run", &Ok("done".into()))
+                    .await?;
+                assert!(
+                    actor.approvals.for_run.is_empty(),
+                    "the run's grant ends with it"
+                );
+                assert!(
+                    actor.approvals.pending.is_empty(),
+                    "a card for a finished run is answered no"
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_halted_session_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![w::Run {
+                        id: "run".into(),
+                        outcome: w::Outcome::Running.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                current_run(actor, &mut session);
+                actor.stop_session("session", None).await?;
+                assert!(
+                    actor.approvals.for_run.is_empty(),
+                    "an interrupted run grants nothing"
+                );
+                assert!(actor.approvals.pending.is_empty());
                 Ok(())
             })
         })

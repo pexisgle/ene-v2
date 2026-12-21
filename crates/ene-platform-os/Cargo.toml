@@ -37,7 +37,6 @@ xcap = { version = "0.9.10", default-features = false }
 raw-window-handle = "0.6"
 ksni = "0.3.8"
 rustix.workspace = true
-url.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
