@@ -251,41 +251,42 @@ pub(super) async fn forget(actor: &mut Actor, device: &str, changed: &[String]) 
 }
 
 #[cfg(test)]
-#[test]
-fn a_capability_outside_the_group_it_is_granted_with_is_refused() {
-    let named = |name: &str, group: &str| w::Capability {
-        name: name.into(),
-        group: group.into(),
-        schema_json: "{}".into(),
-        ..Default::default()
-    };
-    // One switch grants a group, so a name in it is granted with it; the
-    // managed defaults name no group at all.
-    assert!(validate(&[named("plugin.party.wave", "plugin.party")]).is_ok());
-    assert!(validate(&[named("body.motion", "")]).is_ok());
-    assert!(validate(&[named("plugin.party.wave", "plugin.other")]).is_err());
-    assert!(
-        validate(&[named("plugin.party", "plugin.party")]).is_err(),
-        "a group alone is no tool of it"
-    );
-}
+mod validate_tests {
+    use super::*;
 
-#[cfg(test)]
-#[test]
-fn capability_schemas_must_be_plain_objects_at_the_top() {
-    let with = |schema: serde_json::Value| w::Capability {
-        name: "body.look_at".into(),
-        schema_json: schema.to_string(),
-        ..Default::default()
-    };
-    assert!(validate(&[with(serde_json::json!({"type": "object"}))]).is_ok());
-    for schema in [
-        serde_json::json!({"type": "object", "anyOf": [{"required": ["reset"]}]}),
-        serde_json::json!({"type": "object", "oneOf": []}),
-        serde_json::json!({"type": "string"}),
-        serde_json::json!([]),
-    ] {
-        assert!(validate(&[with(schema)]).is_err());
+    fn named(name: &str, group: &str) -> w::Capability {
+        w::Capability {
+            name: name.into(),
+            group: group.into(),
+            schema_json: "{}".into(),
+            ..Default::default()
+        }
+    }
+
+    /// One switch grants a group, so a name outside it is refused; and a schema
+    /// providers reject is refused at hello, never sent to a model.
+    #[test]
+    fn a_declaration_names_a_tool_of_its_group_and_a_plain_schema() {
+        assert!(validate(&[named("plugin.party.wave", "plugin.party")]).is_ok());
+        assert!(validate(&[named("body.motion", "")]).is_ok());
+        assert!(validate(&[named("plugin.party.wave", "plugin.other")]).is_err());
+        assert!(
+            validate(&[named("plugin.party", "plugin.party")]).is_err(),
+            "a group alone is no tool of it"
+        );
+        let with = |schema: serde_json::Value| w::Capability {
+            schema_json: schema.to_string(),
+            ..named("body.look_at", "")
+        };
+        assert!(validate(&[with(serde_json::json!({"type": "object"}))]).is_ok());
+        for schema in [
+            serde_json::json!({"type": "object", "anyOf": [{"required": ["reset"]}]}),
+            serde_json::json!({"type": "object", "oneOf": []}),
+            serde_json::json!({"type": "string"}),
+            serde_json::json!([]),
+        ] {
+            assert!(validate(&[with(schema)]).is_err());
+        }
     }
 }
 

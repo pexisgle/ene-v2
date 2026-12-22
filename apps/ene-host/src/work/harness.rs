@@ -453,7 +453,8 @@ fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
-    use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
+    use crate::testing::{TestHost, operation};
+    use ene_rpc::{self as w, approval_answer::Choice};
     use std::time::Duration;
 
     #[test]
@@ -595,17 +596,14 @@ mod progress_tests {
 
     /// A person at the card of one agent's connection.
     struct Asked {
-        _state: tempfile::TempDir,
-        running: tokio::task::JoinHandle<()>,
+        host: TestHost,
         permission: HarnessPermission,
-        events: tokio::sync::broadcast::Receiver<w::Event>,
     }
 
     impl Asked {
         async fn start() -> Result<Self> {
-            let state = tempfile::tempdir()?;
-            let (host, running) = Actor::start(state.path().to_owned()).await?;
-            let (connection, events) = host
+            let host = TestHost::new().await?;
+            let connection = host
                 .call(|actor| {
                     Box::pin(async move {
                         let connection = w::Connection {
@@ -615,50 +613,23 @@ mod progress_tests {
                             enabled: true,
                             ..Default::default()
                         };
-                        let connection = actor.put_connection(connection).await?;
-                        Ok((connection, actor.events.subscribe()))
+                        actor.put_connection(connection).await
                     })
                 })
                 .await?;
-            let operation = Operation {
-                companion: "ene".into(),
-                run: String::new(),
-                brief: String::new(),
-                cancel: host.shutdown.child_token(),
+            let permission = HarnessPermission {
+                host: host.host.clone(),
+                operation: operation(&host, ""),
+                connection,
             };
-            Ok(Self {
-                _state: state,
-                running,
-                permission: HarnessPermission {
-                    host,
-                    operation,
-                    connection,
-                },
-                events,
-            })
+            Ok(Self { host, permission })
         }
 
         /// What the agent is told when a person answers the card with `choice`.
         async fn answered(&mut self, call: ToolCallUpdate, choice: Choice) -> Result<bool> {
             let asked = tokio::spawn(outcome(self.permission.clone(), call));
-            let card = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Some(Payload::Approval(card)) = self.events.recv().await?.payload {
-                        return Ok::<_, anyhow::Error>(card);
-                    }
-                }
-            })
-            .await
-            .context("the call ran without a card")??;
-            let answer = w::ApprovalAnswer {
-                id: card.id.clone(),
-                choice: choice.into(),
-                ..Default::default()
-            };
-            self.permission
-                .host
-                .call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
-                .await?;
+            let card = self.host.next_card().await?;
+            self.host.answer(&card, choice).await?;
             Ok(asked.await?)
         }
 
@@ -668,12 +639,6 @@ mod progress_tests {
             tokio::time::timeout(Duration::from_secs(5), asked)
                 .await
                 .context("the call waits on a card")
-        }
-
-        async fn stop(self) -> Result<()> {
-            self.permission.host.shutdown.cancel();
-            self.running.await?;
-            Ok(())
         }
     }
 
@@ -714,7 +679,7 @@ mod progress_tests {
         assert!(agent.unasked(command("call-2", "cargo test")).await?);
         let other = command("call-3", "cargo clean");
         assert!(!agent.answered(other, Choice::Deny).await?);
-        agent.stop().await
+        Ok(())
     }
 
     /// An agent may leave the kind out of its request. Allowing that call always
@@ -727,7 +692,7 @@ mod progress_tests {
         assert!(agent.unasked(shell("call-2", "cargo test")).await?);
         let other = shell("call-3", "cargo clean");
         assert!(!agent.answered(other, Choice::Deny).await?);
-        agent.stop().await
+        Ok(())
     }
 }
 

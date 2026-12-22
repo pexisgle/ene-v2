@@ -5,12 +5,6 @@ use crate::error::invalid;
 use anyhow::Result;
 use ene_rpc as w;
 
-/// Whether a capability call changes nothing on the device, so it needs no
-/// approval: only what the capability declares, never its name.
-pub(super) fn read_only(capability: &w::Capability) -> bool {
-    capability.read_only
-}
-
 /// Any capability may return one picture, but only with a completed result
 /// and only when it looks like a bounded JPEG.
 pub(super) fn frame(result: &w::OperationResult, frame: &w::ScreenFrame) -> Result<()> {

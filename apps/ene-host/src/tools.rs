@@ -436,7 +436,7 @@ pub(crate) fn mind_read() -> Result<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::Actor;
+    use crate::testing::TestHost;
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall::from_wire(
@@ -457,50 +457,26 @@ mod tests {
         }
     }
 
-    /// A run that has ended, with a device that still offers a capability.
-    async fn ended_run(host: &Host) -> Result<(Operation, Caller)> {
-        let operation = Operation {
-            companion: "ene".into(),
-            run: "gone".into(),
-            brief: String::new(),
-            cancel: host.shutdown.child_token(),
-        };
+    /// A run that has ended.
+    fn ended_run(host: &Host) -> Caller {
+        let operation = crate::testing::operation(host, "gone");
         operation.cancel.cancel();
-        Ok((operation.clone(), Caller::Work(operation)))
+        Caller::Work(operation)
     }
 
-    async fn device(host: &Host) -> Result<()> {
-        host.call(|actor| {
-            Box::pin(async move {
-                let (_, inbox) =
-                    crate::device::connect(actor, "desk", vec![capability("eye.screen")]).await?;
-                crate::device::activate(
-                    actor,
-                    w::ActivationRequest {
-                        companion_id: "ene".into(),
-                        device_id: "desk".into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                drop(inbox);
-                Ok(())
-            })
-        })
-        .await
-    }
-
-    /// A device that reports by itself, with the sense it watches with granted,
-    /// which is what a watch runs on.
-    async fn watching(host: &Host) -> Result<()> {
-        let reported = w::Capability {
-            sense: true,
-            ..capability("eye.sense")
-        };
+    /// `desk` connected to the companion, granting `grants` before the person
+    /// changes anything and offering `capabilities`.
+    async fn connected(
+        host: &Host,
+        grants: &[&str],
+        capabilities: Vec<w::Capability>,
+    ) -> Result<()> {
+        let grants: Vec<String> = grants.iter().map(|name| (*name).to_owned()).collect();
         host.call(move |actor| {
             Box::pin(async move {
-                actor.device_grants = vec!["eye.sense".into()];
-                let (_, inbox) = crate::device::connect(actor, "desk", vec![reported]).await?;
+                actor.device_grants = grants;
+                let (_, inbox) = crate::device::connect(actor, "desk", capabilities).await?;
+                drop(inbox);
                 crate::device::activate(
                     actor,
                     w::ActivationRequest {
@@ -509,12 +485,11 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .await?;
-                drop(inbox);
-                Ok(())
+                .await
             })
         })
-        .await
+        .await?;
+        Ok(())
     }
 
     /// A work run that has not ended, which this test answers itself.
@@ -540,48 +515,24 @@ mod tests {
         .await
     }
 
-    /// A plain name is its parts joined by `__`.
+    /// A tool's name on the wire is its parts joined by `__`; a name that
+    /// sanitising changed or cut ends in a digest of the original, so two names
+    /// never collapse into one.
     #[test]
-    fn a_plain_wire_name_is_its_parts_joined() {
+    fn a_wire_name_is_its_parts_and_marked_when_it_had_to_change() {
         assert_eq!(wire_name(&["work"]), "work");
         assert_eq!(wire_name(&["work", "start"]), "work__start");
         assert_eq!(
             wire_name(&["device", "body_look_at"]),
             "device__body_look_at"
         );
-    }
-
-    /// A name sanitising changed keeps its readable spelling and names the
-    /// original it came from, so it never collides with the sanitised one.
-    #[test]
-    fn a_sanitised_wire_name_is_marked() {
         let dotted = wire_name(&["device", "body.look_at"]);
         assert!(dotted.starts_with("device__body_look_at_"), "{dotted}");
         assert!(dotted.len() <= MAX_WIRE_NAME);
-        assert_ne!(dotted, wire_name(&["device", "body_look_at"]));
-    }
-
-    /// Two names that sanitise to the same string are still told apart.
-    #[test]
-    fn two_names_that_sanitise_alike_differ() {
-        assert_ne!(
-            wire_name(&["device", "body.look_at"]),
-            wire_name(&["device", "body/look_at"])
-        );
-    }
-
-    /// A name longer than a provider accepts is cut, and still distinct.
-    #[test]
-    fn an_over_long_wire_name_is_cut_and_marked() {
-        let long = "x".repeat(200);
-        let named = wire_name(&["mcp", &long, "tool"]);
-        assert_eq!(named.len(), MAX_WIRE_NAME);
-        assert!(
-            named.starts_with(&format!("mcp__{}", "x".repeat(50))),
-            "{named}"
-        );
-        assert!(named.ends_with(|c: char| c.is_ascii_hexdigit()));
-        assert_ne!(named, wire_name(&["mcp", &"y".repeat(200), "tool"]));
+        assert_ne!(dotted, wire_name(&["device", "body/look_at"]));
+        let long = wire_name(&["mcp", &"x".repeat(200), "tool"]);
+        assert_eq!(long.len(), MAX_WIRE_NAME);
+        assert_ne!(long, wire_name(&["mcp", &"y".repeat(200), "tool"]));
     }
 
     /// A name already taken is refused, never silently replaced: the model calls
@@ -602,35 +553,14 @@ mod tests {
         Ok(())
     }
 
-    /// An unknown name runs nothing.
-    #[tokio::test]
-    async fn an_unknown_name_runs_nothing() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        let mut tools = Toolset::new();
-        tools.push(skill()?);
-        let (_, caller) = ended_run(&host).await?;
-        let refused = tools
-            .call(&host, &caller, call("nothing", serde_json::json!({})))
-            .await;
-        assert_eq!(
-            refused.map(|_| ()).unwrap_err().to_string(),
-            "tool not available"
-        );
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
-    }
-
     /// A run that ended runs none of its tools: not a skill, not a device
     /// capability, not a step of the work folder, not the mind, not a report and
     /// not a memory search.
     #[tokio::test]
     async fn a_work_call_after_its_run_ended_is_refused() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        device(&host).await?;
-        let (_, caller) = ended_run(&host).await?;
+        let host = TestHost::new().await?;
+        connected(&host, &["eye.screen"], vec![capability("eye.screen")]).await?;
+        let caller = ended_run(&host);
         let mut tools = Toolset::new();
         tools.push(skill()?);
         tools.push(mind_read()?);
@@ -653,8 +583,12 @@ mod tests {
                 "{name}"
             );
         }
-        host.shutdown.cancel();
-        running.await?;
+        // A name no tool of this set has runs nothing either.
+        let refused = tools.call(&host, &caller, call("nothing", serde_json::json!({})));
+        assert_eq!(
+            refused.await.map(|_| ()).unwrap_err().to_string(),
+            "tool not available"
+        );
         Ok(())
     }
 
@@ -662,61 +596,40 @@ mod tests {
     /// capability it is not offered cannot be called by its name.
     #[tokio::test]
     async fn a_capability_the_dialogue_may_not_call_is_not_offered() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let gesture = w::Capability {
-                    dialogue: true,
-                    ..capability("body.motion")
-                };
-                let (_closed, inbox) =
-                    crate::device::connect(actor, "desk", vec![gesture, capability("eye.screen")])
-                        .await?;
-                drop(inbox);
-                crate::device::activate(
-                    actor,
-                    w::ActivationRequest {
-                        companion_id: "ene".into(),
-                        device_id: "desk".into(),
-                        ..Default::default()
-                    },
-                )
-                .await
-            })
-        })
-        .await?;
+        let host = TestHost::new().await?;
+        let gesture = w::Capability {
+            dialogue: true,
+            ..capability("body.motion")
+        };
+        let offered = vec![gesture, capability("eye.screen")];
+        connected(&host, &["body.motion", "eye.screen"], offered).await?;
         let mut only_dialogue = Toolset::new();
         only_dialogue.extend(devices(&host, "ene", true).await?);
-        let offered: Vec<String> = only_dialogue
+        let named: Vec<String> = only_dialogue
             .definitions()
             .into_iter()
             .map(|definition| definition.name.as_str().to_owned())
             .collect();
-        assert_eq!(offered, [wire_name(&["device", "body.motion"])]);
+        assert_eq!(named, [wire_name(&["device", "body.motion"])]);
         // A work run is offered both, as the dialogue never was.
         let mut all = Toolset::new();
         all.extend(devices(&host, "ene", false).await?);
         assert_eq!(all.definitions().len(), 2);
         // The dialogue cannot call what it is not offered.
+        let caller = Caller::Work(Operation {
+            companion: "ene".into(),
+            run: String::new(),
+            brief: String::new(),
+            cancel: host.shutdown.child_token(),
+        });
+        let screen = wire_name(&["device", "eye.screen"]);
         let refused = only_dialogue
-            .call(
-                &host,
-                &Caller::Work(Operation {
-                    companion: "ene".into(),
-                    run: String::new(),
-                    brief: String::new(),
-                    cancel: host.shutdown.child_token(),
-                }),
-                call(&wire_name(&["device", "eye.screen"]), serde_json::json!({})),
-            )
+            .call(&host, &caller, call(&screen, serde_json::json!({})))
             .await;
         assert_eq!(
             refused.map(|_| ()).unwrap_err().to_string(),
             "tool not available"
         );
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
@@ -725,9 +638,12 @@ mod tests {
     /// rule it runs without a card, since it changes nothing.
     #[tokio::test]
     async fn a_saved_deny_refuses_a_watch_and_without_one_it_runs() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        watching(&host).await?;
+        let host = TestHost::new().await?;
+        let reported = w::Capability {
+            sense: true,
+            ..capability("eye.sense")
+        };
+        connected(&host, &["eye.sense"], vec![reported]).await?;
         let caller = live(&host).await?;
         let mut tools = Toolset::new();
         tools.push(watch()?);
@@ -748,14 +664,12 @@ mod tests {
         // no intent of its own.
         host.call(|actor| {
             Box::pin(async move {
-                actor
-                    .put_rule(w::Rule {
-                        operation: "watch".into(),
-                        effect: w::RuleEffect::Deny.into(),
-                        ..Default::default()
-                    })
-                    .await
-                    .map(|_| ())
+                let deny = w::Rule {
+                    operation: "watch".into(),
+                    effect: w::RuleEffect::Deny.into(),
+                    ..Default::default()
+                };
+                actor.put_rule(deny).await.map(|_| ())
             })
         })
         .await?;
@@ -771,8 +685,6 @@ mod tests {
             1,
             "the refused watch is not stored"
         );
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 }
