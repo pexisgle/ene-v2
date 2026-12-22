@@ -127,7 +127,13 @@ impl Actor {
         Ok(())
     }
 
-    pub(crate) async fn trigger(&mut self, companion_id: &str, text: String) -> Result<()> {
+    /// Starts a turn for an event that is kept nowhere: one that arrives while
+    /// its companion is answering something else is dropped, never queued in
+    /// front of that turn. Answers whether it started one.
+    pub(crate) async fn trigger(&mut self, companion_id: &str, text: String) -> Result<bool> {
+        if self.conversations.turns.contains_key(companion_id) {
+            return Ok(false);
+        }
         let companion = self.companion(companion_id).await?;
         dialogue::start_dialogue(
             self,
@@ -139,7 +145,8 @@ impl Actor {
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        Ok(self.conversations.turns.contains_key(companion_id))
     }
 
     /// Starts a grouped utterance, carrying the timings of the spoken turn
@@ -227,12 +234,16 @@ impl Actor {
         Ok(())
     }
 
-    /// Whether `dialogue` is still its companion's current turn.
+    /// Whether `dialogue` is still its companion's current turn. A cancelled
+    /// one is not: an inbox entry's id is its turn's id again on the next
+    /// attempt.
     fn is_current_turn(&self, dialogue: &Dialogue) -> bool {
-        self.conversations
-            .turns
-            .get(&dialogue.companion)
-            .is_some_and(|turn| turn.id == dialogue.turn)
+        !dialogue.cancel.is_cancelled()
+            && self
+                .conversations
+                .turns
+                .get(&dialogue.companion)
+                .is_some_and(|turn| turn.id == dialogue.turn)
     }
 
     pub(crate) async fn claim(&mut self, dialogue: &Dialogue) -> bool {
@@ -261,20 +272,27 @@ impl Actor {
         true
     }
 
-    pub(crate) async fn schedule_event(
+    /// Starts the turn that answers one inbox entry. Its id is the entry's, so
+    /// every attempt answers the same entry; a scheduled request is the only
+    /// event whose turn may act on the companion's own behalf.
+    pub(crate) async fn answer_event(
         &mut self,
         companion_id: &str,
-        turn_id: String,
-        text: String,
+        turn: String,
+        event: &ene_core::event::Event,
     ) -> Result<()> {
         let companion = self.companion(companion_id).await?;
+        let trigger = match event {
+            ene_core::event::Event::ScheduleDue { .. } => Trigger::Schedule,
+            _ => Trigger::Event,
+        };
         dialogue::start_dialogue(
             self,
             companion,
             dialogue::TurnStart {
-                turn: turn_id,
-                input: text,
-                trigger: Trigger::Schedule,
+                turn,
+                input: event.prompt(),
+                trigger,
                 ..Default::default()
             },
         )

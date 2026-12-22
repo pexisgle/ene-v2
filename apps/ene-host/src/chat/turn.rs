@@ -315,7 +315,7 @@ impl TurnRunner {
         self.host
             .call(move |actor| {
                 Box::pin(async move {
-                    if dialogue.cancel.is_cancelled() || !actor.is_current_turn(&dialogue) {
+                    if !actor.is_current_turn(&dialogue) {
                         return Ok(false);
                     }
                     actor

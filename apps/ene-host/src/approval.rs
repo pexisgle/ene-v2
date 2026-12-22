@@ -4,13 +4,17 @@
 use crate::{
     actor::{Actor, Host, id},
     error::{denied, invalid, missing},
+    inbox,
     model::Models,
     store,
 };
 use anyhow::Result;
-use ene_core::policy::{
-    DialogueAnswer, Gate, Mode, PermissionIntent, Rule, RuleEffect, RunGrant, Subject, assessment,
-    dialogue_answer, receiver_covered, run_grant_applies,
+use ene_core::{
+    event::Event,
+    policy::{
+        DialogueAnswer, Gate, Mode, PermissionIntent, Rule, RuleEffect, RunGrant, Subject,
+        assessment, dialogue_answer, receiver_covered, run_grant_applies,
+    },
 };
 use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
 use futures_util::future::BoxFuture;
@@ -279,10 +283,15 @@ pub(crate) async fn ask(
     )
     .await?;
     let (response, receive) = oneshot::channel();
-    actor.conversations.report(
-        card.companion_id.clone(),
-        format!("[Approval pending] {}", card.operation),
-    );
+    inbox::push(
+        &mut *actor.db.acquire().await?,
+        &card.companion_id,
+        &card.id,
+        &Event::ApprovalPending {
+            operation: card.operation.clone(),
+        },
+    )
+    .await?;
     actor.emit(Payload::Approval(Box::new(card.clone())));
     let pending = Pending {
         card,
