@@ -241,7 +241,7 @@ impl Actor {
         actor.restore(seeds).await?;
         let (initialized, mut ready) = oneshot::channel();
         let running = tokio::spawn(async move {
-            // Register packages and migrate receivers before a schedule or embedding job can run.
+            // Finish starting up before a schedule or embedding job can run.
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => return,
