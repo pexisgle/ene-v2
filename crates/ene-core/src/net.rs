@@ -42,9 +42,30 @@ pub fn safe_http_url(url: &url::Url) -> bool {
         }
 }
 
+/// Whether `url` names this machine.
+pub fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        None => false,
+    }
+}
+
+/// A service address a person entered: safe to contact, encrypted unless it is
+/// on this machine, and without a query or fragment.
+pub fn service_url(text: &str) -> Option<url::Url> {
+    url::Url::parse(text).ok().filter(|url| {
+        safe_http_url(url)
+            && (url.scheme() == "https" || is_loopback(url))
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::safe_http_url;
+    use super::{safe_http_url, service_url};
 
     fn safe(text: &str) -> bool {
         url::Url::parse(text).is_ok_and(|url| safe_http_url(&url))
@@ -95,6 +116,21 @@ mod tests {
             "fe80::1",
         ] {
             assert!(!allowed_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_service_is_encrypted_unless_it_is_on_this_machine() {
+        for (text, allowed) in [
+            ("https://example.com/v1", true),
+            ("http://localhost:8080/", true),
+            ("http://[::1]:8080/", true),
+            ("http://example.com/", false),
+            ("https://example.com/?key=1", false),
+            ("https://example.com/#part", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(service_url(text).is_some(), allowed, "{text}");
         }
     }
 }
