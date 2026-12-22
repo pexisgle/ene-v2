@@ -1,14 +1,10 @@
 //! The HTTP client of one model connection: it sends only to the connection's
 //! own origin and attaches the stored credential the way its API expects.
 use crate::local::{Endpoint, Lease};
-use futures_util::Stream;
+use futures_util::StreamExt;
 use http::{HeaderName, HeaderValue, Request, Response};
 use rig_core::http_client::{
-    self, BoxedStream, Bytes, HttpClientExt, LazyBody, MultipartForm, StreamingResponse,
-};
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
+    self, Bytes, HttpClientExt, LazyBody, MultipartForm, StreamingResponse,
 };
 
 #[derive(Clone)]
@@ -68,7 +64,7 @@ impl ConnectionHttp {
 
     /// The hold one request takes on the local server it reaches, if any.
     fn hold(&self) -> Option<Lease> {
-        self.local.as_ref().map(Endpoint::hold)
+        self.local.as_ref().and_then(Endpoint::hold)
     }
 
     /// Checks the request stays on the endpoint's origin and authenticates it;
@@ -101,50 +97,6 @@ fn left_endpoint() -> http_client::Error {
     http_client::Error::permanent(std::io::Error::other("request left the provider endpoint"))
 }
 
-/// `response` with the hold taken on its server carried by its body: the body
-/// is read after the request returns, and the server stays held until it is.
-fn held(response: Response<LazyBody>, lease: Option<Lease>) -> Response<LazyBody> {
-    let Some(lease) = lease else {
-        return response;
-    };
-    let (parts, body) = response.into_parts();
-    let body: LazyBody = Box::pin(async move {
-        let _lease = lease;
-        body.await
-    });
-    Response::from_parts(parts, body)
-}
-
-/// `response` with the hold taken on its server carried by its stream: an
-/// answer that streams keeps the server held until its last chunk arrives.
-fn streamed(response: StreamingResponse, lease: Option<Lease>) -> StreamingResponse {
-    let Some(lease) = lease else {
-        return response;
-    };
-    let (parts, body) = response.into_parts();
-    Response::from_parts(
-        parts,
-        Box::pin(Held {
-            body,
-            _lease: lease,
-        }),
-    )
-}
-
-/// A server's streaming answer, which holds the server until it ends.
-struct Held {
-    body: BoxedStream,
-    _lease: Lease,
-}
-
-impl Stream for Held {
-    type Item = http_client::Result<Bytes>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.get_mut().body).poll_next(cx)
-    }
-}
-
 impl HttpClientExt for ConnectionHttp {
     fn send(
         &self,
@@ -152,10 +104,19 @@ impl HttpClientExt for ConnectionHttp {
     ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
         let prepared = self.prepare(request);
         let transport = self.transport.clone();
-        let lease = self.hold();
+        let held = self.hold();
         async move {
-            let answer = transport.send(prepared.ok_or_else(left_endpoint)?).await?;
-            Ok(held(answer, lease))
+            let (parts, body) = transport
+                .send(prepared.ok_or_else(left_endpoint)?)
+                .await?
+                .into_parts();
+            // The body is read after the request returns, and the server stays
+            // held until it is.
+            let body: LazyBody = Box::pin(async move {
+                let _held = held;
+                body.await
+            });
+            Ok(Response::from_parts(parts, body))
         }
     }
 
@@ -165,12 +126,17 @@ impl HttpClientExt for ConnectionHttp {
     ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
         let prepared = self.prepare(request);
         let transport = self.transport.clone();
-        let lease = self.hold();
+        let held = self.hold();
         async move {
-            let answer = transport
+            let (parts, body) = transport
                 .send_multipart(prepared.ok_or_else(left_endpoint)?)
-                .await?;
-            Ok(held(answer, lease))
+                .await?
+                .into_parts();
+            let body: LazyBody = Box::pin(async move {
+                let _held = held;
+                body.await
+            });
+            Ok(Response::from_parts(parts, body))
         }
     }
 
@@ -178,11 +144,16 @@ impl HttpClientExt for ConnectionHttp {
         &self,
         request: Request<Bytes>,
     ) -> http_client::Result<StreamingResponse> {
-        let lease = self.hold();
-        let answer = self
+        let held = self.hold();
+        let (parts, body) = self
             .transport
             .send_streaming(self.prepare(request).ok_or_else(left_endpoint)?)
-            .await?;
-        Ok(streamed(answer, lease))
+            .await?
+            .into_parts();
+        // An answer that streams keeps the server held until its last chunk.
+        let body = body.inspect(move |_| {
+            let _held = &held;
+        });
+        Ok(Response::from_parts(parts, Box::pin(body)))
     }
 }
