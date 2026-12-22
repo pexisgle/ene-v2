@@ -380,20 +380,15 @@ pub struct RunGrant {
 impl RunGrant {
     /// The grant an "allow for this run" records: one call of one run.
     #[must_use]
-    pub fn of(
-        companion: &str,
-        run: &str,
-        revision: u64,
-        receiver: &str,
-        operation: &str,
-        device: &str,
-    ) -> Self {
+    pub fn of(companion: &str, run: &str, revision: u64, intent: &PermissionIntent) -> Self {
         Self {
             companion: companion.to_owned(),
             run: run.to_owned(),
-            receiver: receiver.to_owned(),
-            operation: operation.to_owned(),
-            device: device.to_owned(),
+            receiver: intent.receiver().to_owned(),
+            operation: intent.operation().to_owned(),
+            device: intent
+                .device()
+                .map_or_else(String::new, |(device, _)| device.clone()),
             revision,
         }
     }
@@ -760,7 +755,7 @@ mod tests {
         ] {
             assert_eq!(run_grant_applies(call, rules, run), applies, "{call:?}");
         }
-        let grant = RunGrant::of("ene", "run", 7, "mcp/server-a", "click", "");
+        let grant = RunGrant::of("ene", "run", 7, &click);
         let built = (grant.companion.as_str(), grant.run.as_str(), grant.revision);
         assert_eq!(built, ("ene", "run", 7));
         assert_eq!(grant.receiver, "mcp/server-a");
@@ -770,13 +765,16 @@ mod tests {
         );
         // Another run, call, receiver, device, companion or revision is another
         // grant, and only an exact one covers.
+        let typed = PermissionIntent::new("mcp/server-a", "type", Map::new())?;
+        let elsewhere = PermissionIntent::new("mcp/other", "click", Map::new())?;
+        let on_laptop = click.clone().on_device("laptop", 1);
         for other in [
-            RunGrant::of("ene", "other", 7, "mcp/server-a", "click", ""),
-            RunGrant::of("ene", "run", 7, "mcp/server-a", "type", ""),
-            RunGrant::of("ene", "run", 7, "mcp/other", "click", ""),
-            RunGrant::of("ene", "run", 7, "mcp/server-a", "click", "laptop"),
-            RunGrant::of("other", "run", 7, "mcp/server-a", "click", ""),
-            RunGrant::of("ene", "run", 6, "mcp/server-a", "click", ""),
+            RunGrant::of("ene", "other", 7, &click),
+            RunGrant::of("ene", "run", 7, &typed),
+            RunGrant::of("ene", "run", 7, &elsewhere),
+            RunGrant::of("ene", "run", 7, &on_laptop),
+            RunGrant::of("other", "run", 7, &click),
+            RunGrant::of("ene", "run", 6, &click),
         ] {
             assert_ne!(grant, other, "another call of the run");
         }
@@ -812,9 +810,7 @@ mod tests {
             let bare = evaluate(&plain, &deny, mode);
             assert_eq!(bare, evaluate(&dressed, &deny, mode), "{mode:?}");
         }
-        let grant = |call: &PermissionIntent| {
-            RunGrant::of("ene", "run", 7, call.receiver(), call.operation(), "")
-        };
+        let grant = |call: &PermissionIntent| RunGrant::of("ene", "run", 7, call);
         assert_eq!(grant(&plain), grant(&dressed));
         // The policy model never sees display text.
         let plain_payload = assessment::payload(&plain, "request", "policy")?;

@@ -42,18 +42,20 @@ async fn allow(actor: &mut Actor, capability: &str) -> Result<()> {
     let action = PermissionIntent::new("device/laptop", capability, Map::new())?;
     let shown = crate::approval::always_rule(&action)?;
     let (response, _answered) = oneshot::channel();
+    let card = w::Approval {
+        id: "card".into(),
+        companion_id: "ene".into(),
+        receiver: action.receiver().to_owned(),
+        operation: action.operation().to_owned(),
+        device_id: "laptop".into(),
+        always: Some(shown).into(),
+        ..Default::default()
+    };
     actor.approvals.pending.insert(
         "card".into(),
         crate::approval::Pending {
-            card: w::Approval {
-                id: "card".into(),
-                companion_id: "ene".into(),
-                receiver: action.receiver().to_owned(),
-                operation: action.operation().to_owned(),
-                device_id: "laptop".into(),
-                always: Some(shown).into(),
-                ..Default::default()
-            },
+            card,
+            intent: action,
             response,
         },
     );
@@ -203,25 +205,17 @@ impl Fixture {
         })
     }
 
-    /// Approves `capability` with `path` and offers it to the device; the
-    /// approval binds the exact arguments, so `offered` may differ from it.
+    /// Approves `capability` with `path` and offers that call to the device.
+    /// `unbound` offers a call of the same capability that carries none of what
+    /// the device declares for it, which is never the approved one.
     async fn offer_with(
         &self,
         capability: &str,
         path: &str,
-        offered: &str,
+        unbound: bool,
     ) -> Result<(String, Answer)> {
-        let (capability, path, offered) =
-            (capability.to_owned(), path.to_owned(), offered.to_owned());
-        let prepare = move |actor: &Actor, path: &str| {
-            prepare_device(
-                actor,
-                "ene",
-                &capability,
-                Map::from_iter([("path".into(), json!(path))]),
-            )
-        };
-        let (operation, approved, action) = self
+        let (capability, path) = (capability.to_owned(), path.to_owned());
+        let (operation, approved) = self
             .host
             .call(move |actor| {
                 Box::pin(async move {
@@ -243,25 +237,40 @@ impl Fixture {
                         brief: String::new(),
                         cancel: actor.host.shutdown.child_token(),
                     };
-                    Ok((operation, prepare(actor, &path)?, prepare(actor, &offered)?))
+                    let approved = prepare_device(
+                        actor,
+                        "ene",
+                        &capability,
+                        Map::from_iter([("path".into(), json!(path))]),
+                    )?;
+                    Ok((operation, approved))
                 })
             })
             .await?;
+        let intent = if unbound {
+            PermissionIntent::new(
+                approved.receiver().to_owned(),
+                approved.operation().to_owned(),
+                approved.arguments().clone(),
+            )?
+        } else {
+            approved.clone()
+        };
         let approved = self.host.authorize(&operation, approved).await?;
         // What `guarded` does for a real call: verify the approval and offer
         // the call in one turn, so nothing can change in between.
         self.host
             .call(move |actor| {
                 Box::pin(async move {
-                    approved.verify(actor, &operation, &action)?;
-                    dispatch(actor, &operation, &action).await
+                    approved.verify(actor)?;
+                    dispatch(actor, &operation, &intent).await
                 })
             })
             .await
     }
 
     async fn offer(&self, capability: &str) -> Result<(String, Answer)> {
-        self.offer_with(capability, "notes.txt", "notes.txt").await
+        self.offer_with(capability, "notes.txt", false).await
     }
 
     async fn stop(self) -> Result<()> {
@@ -274,12 +283,13 @@ impl Fixture {
 #[tokio::test]
 async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects() -> Result<()> {
     let mut fixture = Fixture::new().await?;
-    // Nothing but the exact approved call reaches the device.
+    // Nothing but the call the device declares reaches it.
     assert!(
         fixture
-            .offer_with("work.read", "notes.txt", "other.txt")
+            .offer_with("work.read", "notes.txt", true)
             .await
-            .is_err()
+            .is_err(),
+        "the call another declaration would offer is refused"
     );
     assert_eq!(sent(&mut fixture.inbox).len(), 0);
     let (id, answer) = fixture.offer("work.read").await?;

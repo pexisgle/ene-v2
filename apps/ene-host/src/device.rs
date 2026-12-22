@@ -606,12 +606,15 @@ pub(crate) fn senses(actor: &Actor, companion: &str) -> bool {
         .is_some_and(Device::senses)
 }
 
-pub(crate) fn prepare_device(
-    actor: &Actor,
+/// The call of `operation` naming `args` on the companion's active device, bound
+/// to the activation it happens on: the receiver, the device as a person named
+/// it, and that device.
+fn on_active_device<'a>(
+    actor: &'a Actor,
     companion: &str,
-    capability: &str,
+    operation: &str,
     args: Map<String, Value>,
-) -> Result<PermissionIntent> {
+) -> Result<(PermissionIntent, &'a Device)> {
     let active = actor
         .activations
         .get(companion)
@@ -620,6 +623,18 @@ pub(crate) fn prepare_device(
         .devices
         .get(active.device_id.as_str())
         .ok_or_else(|| missing("the device is not connected"))?;
+    let intent = PermissionIntent::new(receiver(&active.device_id), operation, args)?
+        .receiver_label(device.label.clone())
+        .on_device(active.device_id.clone(), active.generation);
+    Ok((intent, device))
+}
+pub(crate) fn prepare_device(
+    actor: &Actor,
+    companion: &str,
+    capability: &str,
+    args: Map<String, Value>,
+) -> Result<PermissionIntent> {
+    let (intent, device) = on_active_device(actor, companion, capability, args)?;
     let declared = device
         .capabilities
         .iter()
@@ -630,7 +645,7 @@ pub(crate) fn prepare_device(
         return Err(invalid("capability is not a tool"));
     }
     let schema: Value = serde_json::from_str(&declared.schema_json)?;
-    if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
+    if !jsonschema::is_valid(&schema, &Value::Object(intent.arguments().clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
     // What the call acts on is the capability's own declaration, read from the
@@ -647,11 +662,7 @@ pub(crate) fn prepare_device(
     } else {
         declared.title.clone()
     };
-    let mut intent = PermissionIntent::new(receiver(&active.device_id), capability, args)?
-        .risk(risk)
-        .title(title)
-        .receiver_label(device.label.clone())
-        .on_device(active.device_id.clone(), active.generation);
+    let mut intent = intent.risk(risk).title(title);
     for subject in declared_subjects(declared, intent.arguments())? {
         intent = intent.subject(subject);
     }
@@ -673,21 +684,10 @@ pub(crate) fn prepare_watch(
     companion: &str,
     args: Map<String, Value>,
 ) -> Result<PermissionIntent> {
-    let active = actor
-        .activations
-        .get(companion)
-        .ok_or_else(|| missing("no active device"))?;
-    let device = actor
-        .devices
-        .get(active.device_id.as_str())
-        .ok_or_else(|| missing("the device is not connected"))?;
-    Ok(
-        PermissionIntent::new(receiver(&active.device_id), "watch", args)?
-            .risk(Risk::ReadOnly)
-            .title("ウィンドウの変化を見張る")
-            .receiver_label(device.label.clone())
-            .on_device(active.device_id.clone(), active.generation),
-    )
+    let (intent, _) = on_active_device(actor, companion, "watch", args)?;
+    Ok(intent
+        .risk(Risk::ReadOnly)
+        .title("ウィンドウの変化を見張る"))
 }
 
 /// The subjects one call carries, from what its capability declares. A declared
@@ -739,19 +739,13 @@ pub(crate) async fn dispatch(
         return Err(denied("operation cancelled"));
     }
     // The device must still offer the capability the call was approved for.
-    if prepare_device(
-        actor,
-        &operation.companion,
-        action.operation(),
-        action.arguments().clone(),
-    )? != *action
-    {
+    let (capability, arguments) = (action.operation(), action.arguments().clone());
+    if prepare_device(actor, &operation.companion, capability, arguments)? != *action {
         return Err(conflict("device capability changed after approval"));
     }
     let Some((device, _)) = action.device() else {
         return Err(invalid("device binding required"));
     };
-    let capability = action.operation();
     let entry = actor.devices.get(device.as_str());
     let connected = entry.is_some_and(Device::connected);
     if immediate(entry, capability) && !connected {
@@ -851,19 +845,12 @@ impl Host {
         action: PermissionIntent,
     ) -> Result<w::OperationResult> {
         // The offer itself is what the actor must do before the call runs.
-        let scope = Operation {
-            brief: String::new(),
-            ..operation.clone()
-        };
-        let candidate = action.clone();
-        let cancel = operation.cancel.clone();
+        let (scope, cancel) = (operation.clone(), operation.cancel.clone());
         crate::approval::guarded(
             self,
             operation,
             action,
-            move |actor| {
-                Box::pin(async move { dispatch(actor, &scope, &candidate).await })
-            },
+            move |actor, intent| Box::pin(async move { dispatch(actor, &scope, intent).await }),
             move |(id, result)| async move {
                 tokio::select! {
                     () = cancel.cancelled() => {

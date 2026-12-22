@@ -275,19 +275,18 @@ fn device_tool(capability: &w::Capability) -> Result<Tool> {
             let capability = name.clone();
             Box::pin(async move {
                 let operation = caller.operation();
-                let asked = caller.clone();
                 let action = host
                     .call(move |actor| {
                         Box::pin(async move {
                             let action = crate::device::prepare_device(
                                 actor,
-                                asked.companion(),
+                                caller.companion(),
                                 capability.as_str(),
                                 args,
                             )?;
                             // The call is offered only after the turn or run
                             // that makes it is known to still be able to act.
-                            asked.check(actor, true).await?;
+                            caller.check(actor, true).await?;
                             Ok(action)
                         })
                     })
@@ -360,8 +359,7 @@ pub(crate) fn memory_search() -> Result<Tool> {
                         .unwrap_or(10),
                     ..Default::default()
                 };
-                let asked = caller.clone();
-                host.call(move |actor| Box::pin(async move { asked.check(actor, true).await }))
+                host.call(move |actor| Box::pin(async move { caller.check(actor, true).await }))
                     .await?;
                 let memories = host.search_memories(query, &cancel).await?;
                 Ok(serde_json::to_string(&memories)?.into())
@@ -422,32 +420,27 @@ pub(crate) fn watch() -> Result<Tool> {
                 let rule: crate::device::perception::Watch =
                     serde_json::from_value(Value::Object(args.clone()))?;
                 let operation = caller.operation();
-                let companion = caller.companion().to_owned();
-                let asked = caller.clone();
-                let intent = {
-                    let (companion, arguments) = (companion.clone(), args.clone());
-                    host.call(move |actor| {
-                        Box::pin(async move {
-                            crate::device::prepare_watch(actor, &companion, arguments)
-                        })
+                let named = caller.companion().to_owned();
+                let intent = host
+                    .call(move |actor| {
+                        Box::pin(async move { crate::device::prepare_watch(actor, &named, args) })
                     })
-                    .await?
-                };
+                    .await?;
                 let recorded = crate::approval::guarded(
                     &host,
                     &operation,
                     intent,
-                    move |actor| {
+                    move |actor, _| {
                         Box::pin(async move {
-                            asked.check(actor, false).await?;
+                            caller.check(actor, false).await?;
                             // The device may have lost its sense, or moved,
                             // since the run began; the watches belong to the
                             // device it is on now, and the approval was bound to
                             // that one.
-                            if !crate::device::senses(actor, &companion) {
+                            if !crate::device::senses(actor, caller.companion()) {
                                 return Err(denied("the device has no sense to watch with"));
                             }
-                            crate::device::perception::watch(actor, &companion, &rule).await
+                            crate::device::perception::watch(actor, caller.companion(), &rule).await
                         })
                     },
                     |()| async { Ok("Watch recorded.".to_owned()) },
