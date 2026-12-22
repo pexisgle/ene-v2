@@ -148,8 +148,7 @@ pub(crate) struct Actor {
     pub state: PathBuf,
     pub models: Models,
     pub jobs: JoinSet<()>,
-    /// Journals, turns, group claims and the reports and notices waiting for a
-    /// turn.
+    /// Journals, turns and group claims in flight.
     pub conversations: Conversations,
     pub(crate) character_reactions: HashMap<String, crate::character::reactions::Pending>,
     pub work: HashMap<String, crate::work::Work>,
@@ -270,9 +269,7 @@ impl Actor {
                         }
                     }
                     _ = timer.tick() => {
-                        if actor.tick().await.is_err() {
-                            tracing::warn!("schedule processing failed");
-                        }
+                        actor.tick().await;
                     }
                 }
             }
@@ -502,10 +499,8 @@ impl Actor {
         Ok(())
     }
 
-    /// Tells the client something without asking the companion to answer it:
-    /// the companion reads `for_model`, the person sees `text` in their words.
-    pub(crate) fn notice(&mut self, companion_id: String, for_model: String, text: String) {
-        self.conversations.queue_notice(&companion_id, for_model);
+    /// Tells the client something without asking the companion to answer it.
+    pub(crate) fn notice(&mut self, companion_id: String, text: String) {
         self.emit(Payload::Notice(Box::new(w::Notice {
             companion_id,
             text,
@@ -513,17 +508,23 @@ impl Actor {
         })));
     }
 
-    async fn tick(&mut self) -> Result<()> {
+    /// A step that fails is tried again on the next tick, and never keeps the
+    /// ones after it from running.
+    pub(crate) async fn tick(&mut self) {
         self.tick_work().await;
-        if let Some((companion, text)) = self.conversations.next_report() {
-            self.trigger(&companion, text).await?;
+        let steps = [
+            ("schedules", crate::schedule::queue_due(&self.db).await),
+            ("inbox", crate::inbox::deliver(self).await),
+            ("devices", crate::device::expire(self).await),
+        ];
+        for (step, result) in steps {
+            if result.is_err() {
+                tracing::warn!(step, "a tick step failed");
+            }
         }
-        crate::schedule::tick_schedule(self).await?;
-        crate::device::expire(self).await?;
         let now = tokio::time::Instant::now();
         self.observations
             .retain(|_, observation| observation.expires > now);
-        Ok(())
     }
 }
 

@@ -1,26 +1,19 @@
 use crate::{
     actor::{Actor, id, now},
     error::invalid,
+    inbox,
     model::truncate,
 };
 use anyhow::Result;
-use croner::Cron;
+use croner::{Cron, errors::CronError};
+use ene_core::event::Event;
 use serde_json::{Map, Value, json};
 use sqlx::FromRow;
 
 #[derive(FromRow)]
-struct Delivery {
-    schedule_id: String,
-    companion_id: String,
-    instruction: String,
-    turn_id: String,
-    once: bool,
-    work_started: bool,
-}
-
-#[derive(FromRow)]
 struct Schedule {
     id: String,
+    companion_id: String,
     instruction: String,
     cron: Option<String>,
     zone: String,
@@ -46,11 +39,20 @@ pub(crate) async fn schedule_tool(
                 })).collect::<Vec<_>>())?)
         }
         "delete" => {
+            // The entry waiting for this companion goes with the schedule, even
+            // when a once-only schedule already left its instruction to it.
+            let mut tx = actor.db.begin().await?;
+            sqlx::query("DELETE FROM inbox WHERE source=? AND companion_id=?")
+                .bind(text("id"))
+                .bind(companion)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("DELETE FROM schedules WHERE id=? AND companion_id=?")
                 .bind(text("id"))
                 .bind(companion)
-                .execute(&actor.db)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             Ok("Schedule removed.".into())
         }
         "create" => {
@@ -62,8 +64,9 @@ pub(crate) async fn schedule_tool(
             } else {
                 text("zone")
             };
+            // A cron with no date ahead is refused like a time already past.
             let due = match cron {
-                Some(cron) => next(cron, zone, now())?,
+                Some(cron) => next(cron, zone, now())?.unwrap_or_default(),
                 None => parse_run_at(text("at"), zone)?,
             };
             if due <= now() || instruction.trim().is_empty() || instruction.len() > 8_000 {
@@ -87,131 +90,51 @@ pub(crate) async fn schedule_tool(
     }
 }
 
-/// Selects the columns of a [`Delivery`] with the given `WHERE` clause.
-macro_rules! delivery {
-    ($filter:literal) => {
-        concat!(
-            "SELECT s.id AS schedule_id, s.companion_id, s.instruction, d.turn_id, d.work_started, s.cron IS NULL AS once
-             FROM schedule_deliveries d JOIN schedules s ON s.id=d.schedule_id ",
-            $filter
-        )
-    };
-}
-
-pub(crate) async fn tick_schedule(actor: &mut Actor) -> Result<()> {
-    queue_due(&actor.db, now()).await?;
-    let rows: Vec<Delivery> = sqlx::query_as(delivery!(
-        "WHERE d.ready_at<=? AND s.companion_id NOT IN (SELECT value FROM json_each(?))
-         ORDER BY d.ready_at, d.due LIMIT 32"
-    ))
-    .bind(now())
-    .bind(serde_json::to_string(
-        &actor.conversations.turns.keys().collect::<Vec<_>>(),
-    )?)
-    .fetch_all(&actor.db)
-    .await?;
-    for delivery in rows {
-        if actor
-            .conversations
-            .turns
-            .contains_key(&delivery.companion_id)
-        {
-            continue;
-        }
-        if deliver_schedule(actor, delivery).await.is_err() {
-            tracing::warn!("scheduled turn could not start");
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn complete_schedule(actor: &Actor, turn: &str) -> Result<()> {
-    let delivery = sqlx::query_as(delivery!("WHERE d.turn_id=?"))
-        .bind(turn)
-        .fetch_optional(&actor.db)
-        .await?;
-    if let Some(delivery) = delivery {
-        acknowledge(&actor.db, delivery).await?;
-    }
-    Ok(())
-}
-
-async fn deliver_schedule(actor: &mut Actor, delivery: Delivery) -> Result<()> {
-    let delivered = delivery.work_started
-        || actor
-            .journal(&delivery.companion_id)
-            .await?
-            .has_message(&delivery.turn_id, ene_core::mind::Role::Assistant)
-            .await?;
-    if delivered {
-        return acknowledge(&actor.db, delivery).await;
-    }
-    sqlx::query(
-        "UPDATE schedule_deliveries
-         SET ready_at=?+min(300,5*(1<<min(attempts,6))), attempts=attempts+1
-         WHERE turn_id=?",
-    )
-    .bind(now())
-    .bind(&delivery.turn_id)
-    .execute(&actor.db)
-    .await?;
-    actor
-        .schedule_event(
-            &delivery.companion_id,
-            delivery.turn_id,
-            format!(
-                "[Scheduled request] {}",
-                truncate(&delivery.instruction, 8000)
-            ),
-        )
-        .await
-}
-
-async fn queue_due(db: &sqlx::SqlitePool, now: i64) -> Result<()> {
+/// Turns every due schedule into an inbox entry, which is then the only copy of
+/// the instruction: an entry still waiting keeps its schedule from firing again.
+pub(crate) async fn queue_due(db: &sqlx::SqlitePool) -> Result<()> {
     let mut tx = db.begin().await?;
     let rows: Vec<Schedule> = sqlx::query_as(
         "SELECT s.* FROM schedules s WHERE s.due<=?
-         AND NOT EXISTS(SELECT 1 FROM schedule_deliveries d WHERE d.schedule_id=s.id)
+         AND NOT EXISTS(SELECT 1 FROM inbox i WHERE i.source=s.id)
          ORDER BY s.due LIMIT 32",
     )
-    .bind(now)
+    .bind(now())
     .fetch_all(&mut *tx)
     .await?;
     for row in rows {
-        if let Some(cron) = row.cron.as_deref() {
-            let due = next(cron, &row.zone, now)?;
-            sqlx::query("UPDATE schedules SET due=? WHERE id=?")
-                .bind(due)
-                .bind(&row.id)
-                .execute(&mut *tx)
-                .await?;
+        let due = match row.cron.as_deref() {
+            Some(cron) => next(cron, &row.zone, now())?,
+            None => None,
+        };
+        match due {
+            Some(due) => {
+                sqlx::query("UPDATE schedules SET due=? WHERE id=?")
+                    .bind(due)
+                    .bind(&row.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // A schedule with no time left has said what it had to: its entry
+            // carries it.
+            None => {
+                sqlx::query("DELETE FROM schedules WHERE id=?")
+                    .bind(&row.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
-        sqlx::query(
-            "INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at) VALUES(?,?,?,?)",
+        inbox::push(
+            &mut tx,
+            &row.companion_id,
+            &row.id,
+            &Event::ScheduleDue {
+                instruction: truncate(&row.instruction, 8000).into(),
+            },
         )
-        .bind(row.id)
-        .bind(row.due)
-        .bind(id())
-        .bind(now)
-        .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
-    Ok(())
-}
-
-async fn acknowledge(db: &sqlx::SqlitePool, delivery: Delivery) -> Result<()> {
-    if delivery.once {
-        sqlx::query("DELETE FROM schedules WHERE id=?")
-            .bind(delivery.schedule_id)
-            .execute(db)
-            .await?;
-    } else {
-        sqlx::query("DELETE FROM schedule_deliveries WHERE turn_id=?")
-            .bind(delivery.turn_id)
-            .execute(db)
-            .await?;
-    }
     Ok(())
 }
 
@@ -241,16 +164,17 @@ fn parse_run_at(text: &str, zone: &str) -> Result<i64> {
         .map_err(|_| invalid("run_at is outside the supported range"))
 }
 
-fn next(cron: &str, zone: &str, now: i64) -> Result<i64> {
+/// When `cron` falls due after `now`, or nothing once its dates have run out.
+fn next(cron: &str, zone: &str, now: i64) -> Result<Option<i64>> {
     let date = jiff::ZonedDateTime::new(
         jiff::Timestamp::from_second(now)?,
         jiff::tz::TimeZone::get(zone)?,
     );
-    Ok(cron
-        .parse::<Cron>()?
-        .find_next_occurrence(&date, false)?
-        .timestamp()
-        .as_second())
+    match cron.parse::<Cron>()?.find_next_occurrence(&date, false) {
+        Ok(next) => Ok(Some(next.timestamp().as_second())),
+        Err(CronError::TimeSearchLimitExceeded) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]

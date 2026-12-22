@@ -127,8 +127,7 @@ pub(super) async fn forget_companion(
         "DELETE FROM memories WHERE companion_id=?1 AND shared=0",
         "DELETE FROM skills WHERE companion_id=?1",
         "DELETE FROM reflection_checkpoints WHERE companion_id=?1",
-        "DELETE FROM schedule_deliveries WHERE schedule_id IN \
-         (SELECT id FROM schedules WHERE companion_id=?1)",
+        "DELETE FROM inbox WHERE companion_id=?1",
         "DELETE FROM schedules WHERE companion_id=?1",
         "DELETE FROM records WHERE kind IN ('activation','mind','watch') AND id=?1",
         "DELETE FROM records WHERE kind='work' AND json_extract(body,'$.companionId')=?1",

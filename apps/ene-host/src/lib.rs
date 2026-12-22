@@ -8,6 +8,7 @@ mod cli;
 mod configuration;
 mod device;
 mod error;
+mod inbox;
 mod journal;
 mod keyring;
 mod local;
