@@ -54,7 +54,7 @@ impl SelectItem for Choice {
 
 #[derive(IntoElement)]
 pub(crate) struct Picker<F: Fn(String, &mut Window, &mut App) + 'static> {
-    pub(crate) id: &'static str,
+    pub(crate) id: SharedString,
     pub(crate) selected: String,
     pub(crate) placeholder: &'static str,
     pub(crate) choices: Vec<Choice>,

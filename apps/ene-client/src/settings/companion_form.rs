@@ -167,7 +167,7 @@ fn materials(snapshot: &w::Snapshot, cx: &Context<Window>) -> AnyElement {
     widgets::labeled_field(
         "キャラクターから写す（任意）",
         Picker {
-            id: "companion-material",
+            id: "companion-material".into(),
             selected: String::new(),
             placeholder: "キャラクターを選ぶ",
             choices: snapshot
@@ -284,7 +284,7 @@ fn voice_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyEl
     });
     let empty = choices.is_empty();
     let picker = Picker {
-        id: "companion-voice",
+        id: "companion-voice".into(),
         placeholder: "接続の既定を使用",
         selected,
         choices,

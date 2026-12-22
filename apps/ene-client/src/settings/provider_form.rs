@@ -199,7 +199,7 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
     widgets::labeled_field(
         "接続方式",
         Picker {
-            id: "provider-kind",
+            id: "provider-kind".into(),
             selected: MCP_KINDS
                 .iter()
                 .find(|(k, _)| current == *k)
@@ -284,7 +284,7 @@ fn api_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEl
     widgets::labeled_field(
         "API",
         Picker {
-            id: "provider-compatible-api",
+            id: "provider-compatible-api".into(),
             placeholder: "API を選択",
             selected: selected.to_owned(),
             choices: COMPATIBLE_APIS
@@ -415,7 +415,7 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
     widgets::labeled_field(
         "サービス",
         Picker {
-            id: "provider-preset",
+            id: "provider-preset".into(),
             placeholder: "サービスを選ぶか、下の欄に直接入力",
             selected,
             choices,
