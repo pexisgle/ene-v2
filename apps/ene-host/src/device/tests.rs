@@ -277,6 +277,21 @@ async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects
 }
 
 #[tokio::test]
+async fn a_call_of_an_ended_run_or_another_activation_raises_no_card() -> Result<()> {
+    use crate::approval::ask;
+    let (mut actor, _inbox) = laptop().await?;
+    let call = prepare_device(&actor, "ene", "work.read", Map::new())?;
+    let live = operation(&actor.host, "");
+    assert!(ask(&mut actor, &live, call.clone()).await.is_ok());
+    let ended = operation(&actor.host, "ended");
+    assert!(ask(&mut actor, &ended, call.clone()).await.is_err());
+    let generation = actor.activations["ene"].generation;
+    let other = call.on_device("laptop", generation + 1);
+    assert!(ask(&mut actor, &live, other).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_running_operation_the_device_lost_is_uncertain() -> Result<()> {
     let (mut actor, _inbox) = laptop().await?;
     let (id, answer) = offer(&mut actor, "work.read").await?;
