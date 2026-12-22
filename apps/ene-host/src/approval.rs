@@ -554,7 +554,7 @@ pub(crate) async fn revoke_capabilities(
     device: &str,
     operations: &[String],
 ) -> Result<()> {
-    let receiver = format!("device/{device}");
+    let receiver = crate::device::receiver(device);
     let named = |operation: &str| operations.iter().any(|name| name == operation);
     withdraw(
         actor,

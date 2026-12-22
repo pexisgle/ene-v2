@@ -420,6 +420,35 @@ impl Actor {
         work.warned = false;
         true
     }
+
+    /// One run of `companion` that has not ended, as a test of the tools that
+    /// act within a run sees it.
+    #[cfg(test)]
+    pub(crate) fn test_run(&mut self, companion: &str) -> Operation {
+        let cancel = self.host.shutdown.child_token();
+        let session = w::WorkSession {
+            id: "session".into(),
+            companion_id: companion.into(),
+            ..Default::default()
+        };
+        self.work.insert(
+            session.id.clone(),
+            Work {
+                active: Some(Turn {
+                    id: "run".into(),
+                    cancel: cancel.clone(),
+                    partial_text: String::new(),
+                }),
+                ..Work::new(session)
+            },
+        );
+        Operation {
+            companion: companion.into(),
+            run: "run".into(),
+            brief: String::new(),
+            cancel,
+        }
+    }
 }
 
 /// What the person reads when a run ends on a failure of its own rather than a

@@ -201,10 +201,28 @@ impl PermissionIntent {
     }
 }
 
-/// A declared path with `\` folded to `/` and a leading `./` stripped.
+/// A declared path as the workspace opens it, so no rule is escaped by its
+/// spelling: `\` is folded to `/`, and every `.` or empty segment is dropped, so
+/// `././private/x`, `private/./x` and `private//x` are one text. A leading `/`,
+/// and the `//` of a UNC path, stays, so an absolute path is never read as a
+/// relative one. `..` stays as written: an allow already refuses it.
 fn normalized_path(path: &str) -> String {
     let path = path.replace('\\', "/");
-    path.strip_prefix("./").unwrap_or(&path).to_owned()
+    let (root, rest) = match path.strip_prefix("//") {
+        Some(rest) => ("//", rest),
+        None => match path.strip_prefix('/') {
+            Some(rest) => ("/", rest),
+            None => ("", path.as_str()),
+        },
+    };
+    let kept: Vec<&str> = rest
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let mut normalized = String::with_capacity(path.len());
+    normalized.push_str(root);
+    normalized.push_str(&kept.join("/"));
+    normalized
 }
 
 /// A saved rule: `receiver: operation(pattern)` with an effect, bound to exactly
@@ -338,7 +356,10 @@ pub fn evaluate(intent: &PermissionIntent, rules: &[Rule], mode: Mode) -> Gate {
         Some(RuleEffect::Deny) => Gate::Deny,
         Some(RuleEffect::Ask) => Gate::Ask,
         Some(RuleEffect::Allow) => Gate::Allow,
-        None if intent.is_read_only() || mode == Mode::Full => Gate::Allow,
+        None if mode == Mode::Full => Gate::Allow,
+        // A call that runs a command is never read-only, whatever the tool that
+        // offers it declares: a command is approved per command, on a card.
+        None if intent.is_read_only() && !intent.runs_command() => Gate::Allow,
         None if mode == Mode::Auto => Gate::Assess,
         None => Gate::Ask,
     }
@@ -606,6 +627,95 @@ mod tests {
         assert_eq!(gate(&write, &[allow.clone(), ask.clone()]), Gate::Ask);
         assert_eq!(gate(&write, &[allow, ask.clone(), deny]), Gate::Deny);
         assert_eq!(evaluate(&read, &[ask], Mode::Full), Gate::Ask, "ask wins");
+        Ok(())
+    }
+
+    /// A call that runs a command is never read-only, whatever the tool offering
+    /// it declares: a command is approved per command, so it raises a card.
+    #[test]
+    fn a_read_only_call_that_runs_a_command_still_asks() -> Result<()> {
+        let running = intent("work.run", json!({"command": "rm -rf build"}))?
+            .risk(Risk::ReadOnly)
+            .subject(Subject::Command(vec![
+                "rm".into(),
+                "-rf".into(),
+                "build".into(),
+            ]));
+        assert!(running.is_read_only(), "the tool declared it so");
+        assert!(running.runs_command(), "but it runs a command");
+        assert_eq!(gate(&running, &[]), Gate::Ask);
+        assert_eq!(evaluate(&running, &[], Mode::Auto), Gate::Assess);
+        // A read-only call that runs nothing keeps the shortcut.
+        let reading = intent("work.read", json!({"path": "notes.md"}))?
+            .risk(Risk::ReadOnly)
+            .subject(Subject::Path("notes.md".into()));
+        assert_eq!(gate(&reading, &[]), Gate::Allow);
+        Ok(())
+    }
+
+    /// A declared path is one text however it is spelled, so `./`, a `.` segment
+    /// or a doubled separator cannot spell its way past a rule: what a person
+    /// denies, asks about or allows is what the workspace opens.
+    #[test]
+    fn a_declared_path_is_one_text_however_it_is_spelled() -> Result<()> {
+        let spellings = [
+            "private/notes.md",
+            "./private/notes.md",
+            "././private/notes.md",
+            "private/./notes.md",
+            "private//notes.md",
+            "./private//./notes.md",
+            r"private\notes.md",
+            r".\private\notes.md",
+        ];
+        for spelling in spellings {
+            let call = intent("work.read", json!({"path": spelling}))?
+                .subject(Subject::Path(spelling.into()));
+            assert_eq!(
+                call.subjects(),
+                [Subject::Path("private/notes.md".into())],
+                "{spelling}"
+            );
+            for (effect, expected) in [
+                (RuleEffect::Deny, Gate::Deny),
+                (RuleEffect::Ask, Gate::Ask),
+                (RuleEffect::Allow, Gate::Allow),
+            ] {
+                let cover = [rule("work.read", "private/*", effect)];
+                assert_eq!(gate(&call, &cover), expected, "{spelling} {effect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The root of an absolute, drive or UNC path is what keeps it that: folding
+    /// a separator or dropping a `.` segment never turns one into a path inside
+    /// the workspace.
+    #[test]
+    fn an_absolute_drive_or_unc_path_keeps_its_root() -> Result<()> {
+        for (spelled, normalized) in [
+            ("/./etc/hosts", "/etc/hosts"),
+            ("//etc/hosts", "//etc/hosts"),
+            ("././etc/hosts", "etc/hosts"),
+            ("etc//hosts", "etc/hosts"),
+            (r"\\server\share\.\x", "//server/share/x"),
+            (r"C:\tmp\.\x.txt", "C:/tmp/x.txt"),
+            ("C://tmp//x.txt", "C:/tmp/x.txt"),
+            ("src/../.env", "src/../.env"),
+            (".", ""),
+        ] {
+            assert_eq!(normalized_path(spelled), normalized, "{spelled}");
+        }
+        // An absolute path is still caught by a rule about absolute paths.
+        let outside = intent("work.read", json!({"path": "/./etc/hosts"}))?
+            .subject(Subject::Path("/./etc/hosts".into()));
+        assert_eq!(
+            outside.subjects(),
+            [Subject::Path("/etc/hosts".into())],
+            "still absolute"
+        );
+        let denied = [rule("work.*", "/etc/*", RuleEffect::Deny)];
+        assert_eq!(gate(&outside, &denied), Gate::Deny);
         Ok(())
     }
 

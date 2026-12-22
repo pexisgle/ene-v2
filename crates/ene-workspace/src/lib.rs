@@ -81,8 +81,13 @@ pub fn safe_path(path: &Path) -> Result<()> {
 
 /// `.git`, dotenv files, in-flight temporary files, private keys and any stream
 /// name (`:` in NTFS opens an alternate data stream).
+///
+/// A name ending in a dot or a space is refused on every system, not only on
+/// Windows where it opens as the name without it: `server.pem.` must never reach
+/// the `server.pem` this refuses.
 fn is_protected(name: &str) -> bool {
-    name.contains(':')
+    name.ends_with(['.', ' '])
+        || name.contains(':')
         || name == ".git"
         || name.starts_with(".env")
         || name.starts_with(".ene-")
@@ -304,6 +309,7 @@ impl Workspace {
     /// New files are exclusive; edits go through a temporary file that replaces
     /// the destination only after the approved revision is re-checked on disk.
     fn save(&self, path: &Path, content: &str, previous: Option<&[u8]>) -> Result<()> {
+        safe_path(path)?;
         ensure!(content.len() <= FILE_LIMIT, "file exceeds the 4 MiB limit");
         let (dir, name) = open_parent(&self.dir, path)?;
         let existing = dir.symlink_metadata(&name);
@@ -758,6 +764,11 @@ mod tests {
             "secrets.key",
             "notes.txt:stream",
             "sub/notes.PEM",
+            // Windows opens `server.pem.` and `server.pem ` as `server.pem`.
+            "server.pem.",
+            "server.pem ",
+            "a/notes.txt.",
+            "a/notes.txt ",
         ] {
             assert!(
                 safe_path(Path::new(path)).is_err(),
@@ -879,6 +890,33 @@ mod tests {
             revision: read.revision,
         });
         assert!(ambiguous.is_err());
+        Ok(())
+    }
+
+    /// A file created without a revision is a file the workspace creates, so it
+    /// is held to the names every other tool refuses: `.env`, a hook of `.git`
+    /// and a private key are refused instead of written.
+    #[test]
+    fn a_new_file_is_held_to_the_names_the_workspace_refuses() -> Result<()> {
+        let (directory, workspace) = workspace()?;
+        for path in [".env", ".env.local", ".git/hooks/x", "keys/server.pem"] {
+            assert!(
+                workspace
+                    .write(&write_args(path, "x", None))
+                    .map(|_| ())
+                    .is_err(),
+                "{path} must be refused"
+            );
+        }
+        assert!(!directory.path().join(".env").exists());
+        assert!(!directory.path().join(".git").exists());
+        assert!(!directory.path().join("keys").exists());
+        // A name the workspace writes is still written.
+        workspace.write(&write_args("notes.txt", "a", None))?;
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("notes.txt"))?,
+            "a"
+        );
         Ok(())
     }
 
