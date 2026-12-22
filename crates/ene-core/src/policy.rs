@@ -551,6 +551,8 @@ mod tests {
             let rules = [rule("work.*", pattern, RuleEffect::Ask)];
             assert_eq!(evaluate(&call, &rules, Mode::Full), expected, "{pattern}");
         }
+        let unread = [rule("work.*", "[", RuleEffect::Allow)];
+        assert_eq!(gate(&cmd(&["cat", ".env"]), &unread), Gate::Ask);
         assert!(valid_pattern(r"secrets\*.txt") && !valid_pattern("["));
     }
 

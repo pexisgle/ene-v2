@@ -467,6 +467,8 @@ async fn stop_and_disable(host: &Host, id: &str, staging: &Path) -> Result<()> {
                     .into_iter()
                     .find(|plugin| plugin.id() == id);
                 let Some(plugin) = found else {
+                    // A folder removed while the host runs may have left its switch on.
+                    store::delete(&mut *actor.db.acquire().await?, "plugin", &id).await?;
                     return Ok(false);
                 };
                 if plugin.bundled {
@@ -825,7 +827,7 @@ mod tests {
             enabled: Some(true),
             ..Default::default()
         };
-        assert!(put_plugin(&host, switched).await?.enabled);
+        assert!(put_plugin(&host, switched.clone()).await?.enabled);
         host.call(|actor| Box::pin(allow(actor, "plugin/acme.files")))
             .await?;
         let replaced = install(&[("plugin.json", MANIFEST), ("bin/tool", "new")])?;
@@ -841,6 +843,12 @@ mod tests {
             0,
             "the allow went with the old contents"
         );
+
+        // A folder removed by hand leaves no switch for the next install.
+        assert!(put_plugin(&host, switched).await?.enabled);
+        std::fs::remove_dir_all(host.state().join("plugins/acme"))?;
+        let again = install(&[("plugin.json", MANIFEST)])?;
+        assert!(!put_plugin(&host, again).await?.enabled);
         host.stop().await?;
         Ok(())
     }
