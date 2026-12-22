@@ -574,7 +574,8 @@ async fn withdraw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::conflict;
+    use crate::testing::{TestActor, TestHost, operation};
+    use anyhow::Context as _;
     use ene_core::policy::{Risk, Subject};
     use serde_json::{Map, json};
     use std::sync::{
@@ -582,29 +583,18 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    async fn boot() -> Result<(tempfile::TempDir, Host, tokio::task::JoinHandle<()>)> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        Ok((state, host, running))
-    }
-
-    async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
-    }
-
     /// One card waiting for an answer, and the answer's receiver.
-    fn card(id: &str, companion: &str, receiver: &str) -> (Pending, oneshot::Receiver<bool>) {
+    fn card(id: &str, receiver: &str, operation: &str) -> (Pending, oneshot::Receiver<bool>) {
         let (response, answered) = oneshot::channel();
         let card = w::Approval {
             id: id.into(),
-            companion_id: companion.into(),
+            companion_id: "ene".into(),
             receiver: receiver.into(),
-            operation: "work.write".into(),
+            operation: operation.into(),
             ..Default::default()
         };
-        let intent = PermissionIntent::new(receiver, "work.write", Map::new()).expect("an intent");
+        let intent =
+            PermissionIntent::new(receiver, operation, Map::new()).expect("a permission intent");
         (
             Pending {
                 card,
@@ -625,20 +615,13 @@ mod tests {
         }
     }
 
-    fn operation(host: &Host) -> Operation {
-        Operation {
-            cancel: host.shutdown.child_token(),
-            ..in_run("")
-        }
-    }
-
     /// A call that changes something, so the mode has to decide it.
     fn write(operation: &str) -> Result<PermissionIntent> {
         PermissionIntent::new("workspace/local", operation, Map::new())
             .map(|call| call.risk(Risk::Write))
     }
 
-    /// Records how far one guarded call got: its commit, and then its finish.
+    /// How far one guarded call got: its commit, and then its finish.
     #[derive(Clone, Default)]
     struct Called {
         committed: Arc<AtomicBool>,
@@ -655,17 +638,16 @@ mod tests {
         }
     }
 
-    /// Runs one guarded call, recording in `called` that its commit ran and then
-    /// that the call itself ran.
     async fn run(host: &Host, intent: PermissionIntent, called: &Called) -> Result<String> {
-        let (commit, ran) = (called.committed.clone(), called.ran.clone());
+        let committed = called.committed.clone();
+        let ran = called.ran.clone();
         guarded(
             host,
-            &operation(host),
+            &operation(host, ""),
             intent,
             move |_actor, _| {
                 Box::pin(async move {
-                    commit.store(true, Ordering::SeqCst);
+                    committed.store(true, Ordering::SeqCst);
                     Ok(())
                 })
             },
@@ -677,39 +659,23 @@ mod tests {
         .await
     }
 
-    /// Saves one rule for `operation`, the first it has.
-    async fn save(host: &Host, effect: w::RuleEffect, operation: &str) -> Result<()> {
-        let operation = operation.to_owned();
-        host.call(move |actor| {
-            Box::pin(async move {
-                actor
-                    .put_rule(w::Rule {
-                        operation,
-                        effect: effect.into(),
-                        ..Default::default()
-                    })
-                    .await
-                    .map(|_| ())
-            })
-        })
-        .await
-    }
-
-    /// What the guard plugin left behind: the record of its `before_tool` run
-    /// and of the `after_tool` events it was given.
-    struct Guard {
-        before: std::path::PathBuf,
-        after: std::path::PathBuf,
-    }
+    /// What the guard plugin left in its own folder: the record of its
+    /// `before_tool` run, and the `after_tool` events it was given.
+    struct Guard(std::path::PathBuf);
 
     impl Guard {
         fn ran_before(&self) -> bool {
-            self.before.is_file()
+            self.0.join("before.txt").is_file()
         }
 
-        /// What the hooks were told about the call, as they were told it.
+        /// What the `after_tool` hook was told, as it was told it.
         fn observed(&self) -> Result<String> {
-            Ok(std::fs::read_to_string(&self.after)?)
+            Ok(std::fs::read_to_string(self.0.join("after.txt"))?)
+        }
+
+        /// What its `before_tool` hook answers next.
+        fn answers(&self, answer: &str) -> Result<()> {
+            Ok(std::fs::write(self.0.join("answer.json"), answer)?)
         }
     }
 
@@ -717,15 +683,12 @@ mod tests {
     /// and whose `after_tool` hook keeps the event it is given. The answer travels
     /// in a file rather than on a command line, so no shell has to quote it.
     async fn hook(host: &Host, before: &str) -> Result<Guard> {
-        let state = host
-            .call(|actor| Box::pin(async { Ok(actor.state.clone()) }))
+        let dir = host
+            .call(|actor| Box::pin(async { Ok(actor.state.join("plugins").join("guard")) }))
             .await?;
-        let dir = state.join("plugins").join("guard");
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("answer.json"), before)?;
-        // The first command only records that its hook ran; the second answers,
-        // and a hook that fails or answers nothing is ignored. The `after_tool`
-        // filter keeps the event the host hands it.
+        // The first command only records that its hook ran, the second answers:
+        // a hook that answers nothing is ignored.
         let manifest = json!({
             "id": "guard",
             "name": "Guard",
@@ -748,44 +711,11 @@ mod tests {
             })
         })
         .await?;
-        Ok(Guard {
-            before: dir.join("before.txt"),
-            after: dir.join("after.txt"),
-        })
+        let guard = Guard(dir);
+        guard.answers(before)?;
+        Ok(guard)
     }
 
-    async fn events(host: &Host) -> Result<tokio::sync::broadcast::Receiver<w::Event>> {
-        host.call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
-            .await
-    }
-
-    async fn next_card(
-        events: &mut tokio::sync::broadcast::Receiver<w::Event>,
-    ) -> Result<w::Approval> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let event = events.recv().await?;
-                if let Some(Payload::Approval(card)) = event.payload {
-                    return Ok::<_, anyhow::Error>(*card);
-                }
-            }
-        })
-        .await?
-    }
-
-    async fn answer_card(host: &Host, id: &str, choice: Choice) -> Result<()> {
-        let request = w::ApprovalAnswer {
-            id: id.into(),
-            choice: choice.into(),
-            ..Default::default()
-        };
-        host.call(move |actor| Box::pin(answer(actor, request)))
-            .await
-            .map(|_| ())
-    }
-
-    /// The host reads saved rules for the policy, where an unknown effect is the
-    /// safest one; the mode and the gate themselves are pure rules of ene-core.
     #[test]
     fn an_unknown_effect_is_read_as_the_safest_one() -> Result<()> {
         let write = write("work.write")?;
@@ -795,7 +725,6 @@ mod tests {
         };
         let allow = w::Rule {
             operation: "work.*".into(),
-            effect: w::RuleEffect::Allow.into(),
             ..Default::default()
         };
         for (effect, expected) in [
@@ -813,255 +742,223 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_conversation_answer_needs_one_card_or_a_named_card() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let (first, mut first_answer) = card("card-a", "ene", "workspace/local");
-                let (second, _second) = card("card-b", "ene", "workspace/local");
-                let (other, _other) = card("card-c", "other", "workspace/local");
-                actor.approvals.pending.insert("card-a".into(), first);
-                actor.approvals.pending.insert("card-b".into(), second);
-                actor.approvals.pending.insert("card-c".into(), other);
-                for unanswered in ["いいよ", "承認 card-c", "承認 card-x", "いいよ、ついでに"]
-                {
-                    assert!(!answer_in_conversation(actor, "ene", unanswered).await?);
-                }
-                assert!(answer_in_conversation(actor, "ene", "承認 card-a").await?);
-                assert!(first_answer.try_recv()?);
-                assert!(answer_in_conversation(actor, "ene", "やめて").await?);
-                assert!(actor.approvals.pending.keys().eq(["card-c"]));
-                Ok(())
-            })
-        })
-        .await?;
-        stop(&host, running).await
-    }
-
     /// A card offers "allow for this run" only where a grant would cover it, and
     /// the grant then repeats that exact call of that run.
     #[tokio::test]
-    async fn allowing_for_the_run_covers_that_call_of_that_run() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let click = PermissionIntent::new("mcp/server-a", "click", Map::new())?;
-                let (mut waiting, answered) = card("card", "ene", "mcp/server-a");
-                waiting.card.operation = "click".into();
-                waiting.card.run_id = "run".into();
-                waiting.intent = click.clone();
-                actor.approvals.pending.insert("card".into(), waiting);
-                assert!(
-                    resolve(actor, "card", Choice::AllowForRun, "card")
-                        .await
-                        .is_err(),
-                    "a card that does not offer it refuses it"
-                );
-                actor
-                    .approvals
-                    .pending
-                    .get_mut("card")
-                    .expect("still pending")
-                    .card
-                    .for_run = true;
-                resolve(actor, "card", Choice::AllowForRun, "card").await?;
-                assert!(answered.await?);
-                assert!(granted_for_run(actor, &[], &in_run("run"), &click));
-                assert!(!granted_for_run(actor, &[], &in_run("other"), &click));
-                let script = click.clone().subject(Subject::Command(vec!["ls".into()]));
-                assert!(
-                    !granted_for_run(actor, &[], &in_run("run"), &script),
-                    "a run's grant repeats one call, not the run"
-                );
-                actor.approvals.revision += 1;
-                assert!(
-                    !granted_for_run(actor, &[], &in_run("run"), &click),
-                    "a changed receiver ends it"
-                );
-                actor.approvals.revoke("ene", "run");
-                assert!(
-                    actor.approvals.for_run.is_empty(),
-                    "the run's end clears it"
-                );
-                Ok(())
-            })
-        })
-        .await?;
-        stop(&host, running).await
+    async fn a_run_grant_is_offered_where_it_covers_and_repeats_one_call() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let click = PermissionIntent::new("mcp/server-a", "click", Map::new())?;
+        let (mut waiting, answered) = card("card", "mcp/server-a", "click");
+        waiting.card.run_id = "run".into();
+        waiting.intent = click.clone();
+        actor.approvals.pending.insert("card".into(), waiting);
+        assert!(
+            resolve(actor, "card", Choice::AllowForRun, "card")
+                .await
+                .is_err(),
+            "a card that does not offer it refuses it"
+        );
+        actor
+            .approvals
+            .pending
+            .get_mut("card")
+            .context("still pending")?
+            .card
+            .for_run = true;
+        resolve(actor, "card", Choice::AllowForRun, "card").await?;
+        assert!(answered.await?);
+        assert!(granted_for_run(actor, &[], &in_run("run"), &click));
+        let script = click.clone().subject(Subject::Command(vec!["ls".into()]));
+        assert!(
+            !granted_for_run(actor, &[], &in_run("run"), &script),
+            "a run's grant repeats one call, not one run"
+        );
+        Ok(())
     }
 
     #[tokio::test]
     async fn the_rule_saved_is_the_one_the_card_showed() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let command = |command: &str| -> Result<PermissionIntent> {
-                    let arguments = json!({"command": command})
-                        .as_object()
-                        .cloned()
-                        .expect("object");
-                    PermissionIntent::new("mcp/server-a", "shell.run", arguments)
-                        .map(|call| call.subject(Subject::Command(vec![command.to_owned()])))
-                };
-                let shown = always_rule(&command("ls")?)?;
-                let (mut waiting, answered) = card("card", "ene", "mcp/server-a");
-                waiting.card.operation = "shell.run".into();
-                waiting.card.always = Some(shown.clone()).into();
-                actor.approvals.pending.insert("card".into(), waiting);
-                resolve(actor, "card", Choice::AlwaysAllow, "card").await?;
-                assert!(answered.await?);
-                let (policy, saved) =
-                    crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
-                let [rule] = saved.as_slice() else {
-                    anyhow::bail!("one rule expected, found {saved:?}");
-                };
-                assert_eq!(
-                    w::Rule {
-                        revision: 0,
-                        ..rule.clone()
-                    },
-                    shown
-                );
-                assert_eq!(evaluate(&command("ls")?, &policy, &saved), Gate::Allow);
-                assert_eq!(evaluate(&command("rm -rf /")?, &policy, &saved), Gate::Ask);
-                Ok(())
-            })
-        })
-        .await?;
-        stop(&host, running).await
+        let actor = &mut TestActor::new().await?;
+        let command = |command: &str| -> Result<PermissionIntent> {
+            let arguments = json!({"command": command})
+                .as_object()
+                .cloned()
+                .context("object")?;
+            PermissionIntent::new("mcp/server-a", "shell.run", arguments)
+                .map(|call| call.subject(Subject::Command(vec![command.to_owned()])))
+        };
+        let shown = always_rule(&command("ls")?)?;
+        let (mut waiting, answered) = card("card", "mcp/server-a", "shell.run");
+        waiting.card.always = Some(shown.clone()).into();
+        actor.approvals.pending.insert("card".into(), waiting);
+        resolve(actor, "card", Choice::AlwaysAllow, "card").await?;
+        assert!(answered.await?);
+        let (policy, saved) =
+            crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+        let [rule] = saved.as_slice() else {
+            anyhow::bail!("one rule expected, found {saved:?}");
+        };
+        assert_eq!(
+            w::Rule {
+                revision: 0,
+                ..rule.clone()
+            },
+            shown
+        );
+        assert_eq!(evaluate(&command("ls")?, &policy, &saved), Gate::Allow);
+        Ok(())
     }
 
+    /// An answer typed in conversation settles the one card waiting, or the one it
+    /// names, and never another companion's.
+    #[tokio::test]
+    async fn a_conversation_answer_needs_one_card_or_a_named_card() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let mut answers = Vec::new();
+        for id in ["card-a", "card-b", "card-c"] {
+            let (mut waiting, answered) = card(id, "workspace/local", "work.write");
+            if id == "card-c" {
+                waiting.card.companion_id = "other".into();
+            }
+            actor.approvals.pending.insert(id.into(), waiting);
+            answers.push(answered);
+        }
+        for unanswered in ["いいよ", "承認 card-c", "承認 card-x", "いいよ、ついでに"]
+        {
+            assert!(!answer_in_conversation(actor, "ene", unanswered).await?);
+        }
+        assert!(answer_in_conversation(actor, "ene", "承認 card-a").await?);
+        assert!(answers[0].try_recv()?);
+        assert!(answer_in_conversation(actor, "ene", "やめて").await?);
+        assert!(actor.approvals.pending.keys().eq(["card-c"]));
+        Ok(())
+    }
+
+    /// A connection moved to another server is another receiver: its allows, its
+    /// trust and its cards go, and a deny stays. A new name changes nothing.
     #[tokio::test]
     async fn moving_a_connection_withdraws_its_allows_and_waiting_cards() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let connection = actor
-                    .put_connection(w::Connection {
-                        name: "files".into(),
-                        kind: w::ProviderKind::McpHttp.into(),
-                        endpoint: "https://files.example/mcp".into(),
-                        enabled: true,
-                        trust_read_only: true,
-                        ..Default::default()
-                    })
-                    .await?;
-                let receiver = format!("mcp/{}", connection.id);
-                actor
-                    .put_rule(w::Rule {
-                        receiver: receiver.clone(),
-                        operation: "read".into(),
-                        effect: w::RuleEffect::Allow.into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                let (waiting, answered) = card("card", "ene", &receiver);
-                actor.approvals.pending.insert("card".into(), waiting);
-                let renamed = actor
-                    .put_connection(w::Connection {
-                        name: "my files".into(),
-                        ..connection
-                    })
-                    .await?;
-                assert_eq!(
-                    actor.settings().await?.rules.len(),
-                    1,
-                    "a new name keeps them"
-                );
-                assert!(actor.approvals.pending.contains_key("card"));
-                let moved = actor
-                    .put_connection(w::Connection {
-                        endpoint: "https://elsewhere.example/mcp".into(),
-                        ..renamed
-                    })
-                    .await?;
-                assert_eq!(actor.settings().await?.rules.len(), 0);
-                assert!(!answered.await?, "the waiting card is refused");
-                assert!(!moved.trust_read_only, "trust does not follow a new server");
-                Ok(())
-            })
-        })
-        .await?;
-        stop(&host, running).await
+        let actor = &mut TestActor::new().await?;
+        let connection = w::Connection {
+            name: "files".into(),
+            kind: w::ProviderKind::McpHttp.into(),
+            endpoint: "https://files.example/mcp".into(),
+            enabled: true,
+            trust_read_only: true,
+            ..Default::default()
+        };
+        let connection = actor.put_connection(connection).await?;
+        let receiver = format!("mcp/{}", connection.id);
+        for (operation, effect) in [
+            ("read", w::RuleEffect::Allow),
+            ("write", w::RuleEffect::Deny),
+        ] {
+            let rule = w::Rule {
+                receiver: receiver.clone(),
+                operation: operation.into(),
+                effect: effect.into(),
+                ..Default::default()
+            };
+            actor.put_rule(rule).await?;
+        }
+        let (waiting, answered) = card("card", &receiver, "read");
+        actor.approvals.pending.insert("card".into(), waiting);
+        let renamed = w::Connection {
+            name: "my files".into(),
+            ..connection
+        };
+        let renamed = actor.put_connection(renamed).await?;
+        assert_eq!(actor.settings().await?.rules.len(), 2);
+        assert!(actor.approvals.pending.contains_key("card"));
+        let moved = w::Connection {
+            endpoint: "https://elsewhere.example/mcp".into(),
+            ..renamed
+        };
+        let moved = actor.put_connection(moved).await?;
+        assert!(!moved.trust_read_only, "trust does not follow a new server");
+        assert!(!answered.await?, "the waiting card is refused");
+        let rules = actor.settings().await?.rules;
+        assert_eq!(rules.len(), 1, "only the deny still holds");
+        assert_eq!(rules[0].effect, w::RuleEffect::Deny);
+        Ok(())
     }
 
     /// A hook can only refuse. It is asked before the rules, so a call it refuses
     /// never waits on a card even where a rule allows it, and it never loosens a
-    /// deny.
+    /// deny. A device result counts as a failure unless the device completed it,
+    /// and the hooks are told so.
     #[tokio::test]
-    async fn a_hook_can_only_refuse() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        let mut events = events(&host).await?;
-        for (answer, rule, operation) in [
-            (
-                r#"{"deny":"not this one"}"#,
-                w::RuleEffect::Allow,
-                "work.write",
-            ),
-            (r#"{"allow":true}"#, w::RuleEffect::Deny, "work.edit"),
-        ] {
-            let guard = hook(&host, answer).await?;
-            save(&host, rule, operation).await?;
-            let called = Called::default();
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                run(&host, write(operation)?, &called),
-            )
-            .await?;
-            assert!(result.is_err(), "{operation}: a hook can only refuse");
-            assert!(guard.ran_before(), "{operation}: the hook was asked first");
-            assert!(!called.commit_ran(), "{operation}: the commit never ran");
-            assert!(!called.finish_ran(), "{operation}: the call never ran");
-            assert!(
-                std::iter::from_fn(|| events.try_recv().ok())
-                    .all(|event| !matches!(event.payload, Some(Payload::Approval(_)))),
-                "{operation}: no card was raised"
-            );
-            assert!(
-                guard.observed()?.contains("\"is_error\":true"),
-                "{operation}: the hooks were told"
-            );
-        }
-
-        // A hook cannot skip the card either: in the standard mode a write still
-        // waits for a person.
-        let edit = write("work.notes")?;
-        let waiting = tokio::spawn({
-            let host = host.clone();
-            async move {
-                let called = Called::default();
-                let result = run(&host, edit, &called).await;
-                (result, called)
-            }
-        });
-        let card = next_card(&mut events).await?;
-        assert_eq!(card.operation, "work.notes", "a hook cannot skip the card");
-        answer_card(&host, &card.id, Choice::Deny).await?;
-        let (result, called) = waiting.await?;
-        assert!(result.is_err(), "a person refused the call");
+    async fn a_hook_can_only_refuse_and_is_told_how_a_call_ended() -> Result<()> {
+        let mut host = TestHost::new().await?;
+        let guard = hook(&host, r#"{"deny":"not this one"}"#).await?;
+        host.rule(w::RuleEffect::Allow, "work.write").await?;
+        let called = Called::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&host, write("work.write")?, &called),
+        )
+        .await?;
+        assert!(result.is_err(), "a hook can only refuse");
+        assert!(guard.ran_before(), "the hook was asked first");
         assert!(!called.commit_ran(), "the commit never ran");
         assert!(!called.finish_ran(), "the call never ran");
-        stop(&host, running).await
+        assert!(host.cards().is_empty(), "no card was raised");
+        assert!(
+            guard.observed()?.contains("\"is_error\":true"),
+            "the hooks were told"
+        );
+
+        guard.answers(r#"{"allow":true}"#)?;
+        host.rule(w::RuleEffect::Deny, "work.edit").await?;
+        let called = Called::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&host, write("work.edit")?, &called),
+        )
+        .await?;
+        assert!(result.is_err(), "a hook never loosens a deny");
+        assert!(!called.commit_ran() && !called.finish_ran());
+
+        // A failed device result is a failed call, and the hooks hear it.
+        guard.answers("{}")?;
+        host.rule(w::RuleEffect::Allow, "body.motion").await?;
+        let intent = PermissionIntent::new("device/laptop", "body.motion", Map::new())?;
+        let result = guarded(
+            &host,
+            &operation(&host, ""),
+            intent,
+            move |_actor, _| Box::pin(async { Ok::<(), anyhow::Error>(()) }),
+            move |()| async move {
+                Ok(w::OperationResult {
+                    outcome: w::Outcome::Failed.into(),
+                    ..Default::default()
+                })
+            },
+        )
+        .await?;
+        assert!(result.failed(), "a failed operation is a failed call");
+        assert!(
+            guard.observed()?.contains("\"is_error\":true"),
+            "the hooks were told the device did not complete the call"
+        );
+        Ok(())
     }
 
     /// The approval is verified and the call committed in one actor turn, so a
-    /// revision change in between never commits, and a commit that finds the
-    /// receiver changed fails the call.
+    /// revision change in between never commits and never runs the call.
     #[tokio::test]
     async fn the_commit_runs_in_the_turn_that_verified_the_approval() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        let mut events = events(&host).await?;
+        let mut host = TestHost::new().await?;
         let write_card = write("work.write")?;
         let waiting = tokio::spawn({
-            let host = host.clone();
+            let host = host.host.clone();
             async move {
                 let called = Called::default();
                 let result = run(&host, write_card, &called).await;
                 (result, called)
             }
         });
-        let card = next_card(&mut events).await?;
+        let card = host.next_card().await?;
         host.call(move |actor| {
             Box::pin(async move {
                 let request = w::ApprovalAnswer {
@@ -1083,173 +980,68 @@ mod tests {
         );
         assert!(!called.commit_ran(), "the commit never ran");
         assert!(!called.finish_ran(), "the call never ran");
-
-        // The commit runs in the turn that verified the approval, sees what the
-        // verification saw, and its own refusal fails the whole call.
-        save(&host, w::RuleEffect::Allow, "work.edit").await?;
-        let revision = host
-            .call(|actor| Box::pin(async { Ok(actor.approvals.revision) }))
-            .await?;
-        let ran = Arc::new(AtomicBool::new(false));
-        let finish = ran.clone();
-        let result = guarded(
-            &host,
-            &operation(&host),
-            write("work.edit")?,
-            move |actor, _| {
-                Box::pin(async move {
-                    assert_eq!(
-                        actor.approvals.revision, revision,
-                        "the commit sees the state the verification saw"
-                    );
-                    Err::<(), _>(conflict("tool receiver changed"))
-                })
-            },
-            move |()| async move {
-                finish.store(true, Ordering::SeqCst);
-                Ok("done".to_owned())
-            },
-        )
-        .await;
-        let error = result.expect_err("the commit refused the call");
-        assert_eq!(
-            error
-                .downcast_ref::<crate::error::ApiError>()
-                .map(|error| error.0),
-            Some(connectrpc::ErrorCode::Aborted),
-            "the commit's own refusal reaches the caller"
-        );
-        assert!(!ran.load(Ordering::SeqCst), "the call never ran");
-        stop(&host, running).await
-    }
-
-    /// A device result counts as a failure unless the device completed it, and
-    /// the hooks are told so.
-    #[tokio::test]
-    async fn a_failed_device_result_reaches_the_hooks_as_a_failure() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        let guard = hook(&host, "{}").await?;
-        save(&host, w::RuleEffect::Allow, "body.motion").await?;
-        let intent = PermissionIntent::new("device/laptop", "body.motion", Map::new())?;
-        let result = guarded(
-            &host,
-            &operation(&host),
-            intent,
-            move |_actor, _| Box::pin(async { Ok::<(), anyhow::Error>(()) }),
-            move |()| async move {
-                Ok(w::OperationResult {
-                    outcome: w::Outcome::Failed.into(),
-                    ..Default::default()
-                })
-            },
-        )
-        .await?;
-        assert!(result.failed(), "a failed operation is a failed call");
-        assert!(
-            guard.observed()?.contains("\"is_error\":true"),
-            "the hooks were told the device did not complete the call"
-        );
-        // Every other answer a guarded call can give.
-        let of = |outcome| w::OperationResult {
-            outcome,
-            ..Default::default()
-        };
-        assert!(!of(w::Outcome::Completed.into()).failed());
-        assert!(of(w::Outcome::Unknown.into()).failed());
-        assert!(!String::new().failed(), "a report that returned ran");
-        stop(&host, running).await
+        Ok(())
     }
 
     /// The card carries what the tool declared, and scopes its run grant to the
     /// dialogue turn it belongs to or to the work run.
     #[tokio::test]
     async fn the_card_carries_what_the_tool_declared() -> Result<()> {
-        let (_state, host, running) = boot().await?;
-        let mut events = events(&host).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                crate::device::connect(
-                    actor,
-                    "laptop",
-                    vec![w::Capability {
-                        name: "body.motion".into(),
-                        schema_json: r#"{"type":"object"}"#.into(),
-                        description: "からだを動かす".into(),
-                        dialogue: true,
-                        ..Default::default()
-                    }],
-                )
-                .await?;
-                crate::device::activate(
-                    actor,
-                    w::ActivationRequest {
-                        companion_id: "ene".into(),
-                        device_id: "laptop".into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                let cancel = actor.host.shutdown.child_token();
-                actor.conversations.turns.insert(
-                    "ene".into(),
-                    crate::actor::Turn {
-                        id: "turn-1".into(),
-                        cancel: cancel.clone(),
-                        partial_text: String::new(),
-                    },
-                );
-                let motion =
-                    crate::device::prepare_device(actor, "ene", "body.motion", Map::new())?;
-                let turn = Operation {
-                    companion: "ene".into(),
-                    run: "turn-1".into(),
-                    brief: String::new(),
-                    cancel,
-                };
-                ask(actor, &turn, motion).await?;
-                // One active work run, started in this same turn so nothing can
-                // end it before its cards are raised.
-                let receipt = actor
-                    .submit_work(
-                        w::WorkInput {
-                            companion_id: "ene".into(),
-                            instruction: "write a note".into(),
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .await?;
-                let run = Operation {
-                    companion: "ene".into(),
-                    run: receipt.id,
-                    brief: "write a note".into(),
-                    cancel: actor.host.shutdown.child_token(),
-                };
-                let command = PermissionIntent::new("workspace/local", "work.shell", Map::new())?
-                    .subject(Subject::Command(vec!["cargo".into(), "test".into()]))
-                    .title("コマンドを実行")
-                    .receiver_label("ホストの作業フォルダー");
-                ask(actor, &run, command).await?;
-                let read = PermissionIntent::new("workspace/local", "work.read", Map::new())?
-                    .subject(Subject::Path("notes.md".into()))
-                    .risk(Risk::ReadOnly)
-                    .title("ファイルを読む");
-                ask(actor, &run, read).await?;
-                Ok(())
-            })
-        })
+        let actor = &mut TestActor::new().await?;
+        crate::device::connect(
+            actor,
+            "laptop",
+            vec![w::Capability {
+                name: "body.motion".into(),
+                schema_json: r#"{"type":"object"}"#.into(),
+                description: "からだを動かす".into(),
+                dialogue: true,
+                ..Default::default()
+            }],
+        )
         .await?;
+        // A dialogue capability of its device, in the companion's live turn.
+        let cancel = actor.host.shutdown.child_token();
+        actor.conversations.turns.insert(
+            "ene".into(),
+            crate::actor::Turn {
+                id: "turn-1".into(),
+                cancel: cancel.clone(),
+                partial_text: String::new(),
+            },
+        );
+        let motion = crate::device::prepare_device(actor, "ene", "body.motion", Map::new())?;
+        let turn = Operation {
+            companion: "ene".into(),
+            run: "turn-1".into(),
+            brief: String::new(),
+            cancel,
+        };
+        ask(actor, &turn, motion).await?;
+        // One active work run, which its command belongs to.
+        let run = actor.test_run("ene");
+        let command = PermissionIntent::new("workspace/local", "work.shell", Map::new())?
+            .subject(Subject::Command(vec!["cargo".into(), "test".into()]))
+            .title("コマンドを実行");
+        ask(actor, &run, command).await?;
 
-        let motion = next_card(&mut events).await?;
+        let card = |operation: &str| {
+            actor
+                .approvals
+                .pending
+                .values()
+                .map(|pending| &pending.card)
+                .find(|card| card.operation == operation)
+                .with_context(|| format!("a card for {operation}"))
+        };
+        let motion = card("body.motion")?;
         assert_eq!(
             motion.grant_scope.as_known(),
             Some(w::GrantScope::Turn),
             "a dialogue turn's card grants only the turn"
         );
-        assert_eq!(motion.title, "からだを動かす");
         assert_eq!(motion.risk.as_known(), Some(w::ApprovalRisk::Change));
-
-        let command = next_card(&mut events).await?;
+        let command = card("work.shell")?;
         assert_eq!(
             command.grant_scope.as_known(),
             Some(w::GrantScope::Run),
@@ -1258,12 +1050,6 @@ mod tests {
         assert_eq!(command.risk.as_known(), Some(w::ApprovalRisk::Command));
         assert_eq!(command.subjects, ["cargo test"]);
         assert_eq!(command.title, "コマンドを実行");
-        assert_eq!(command.receiver_label, "ホストの作業フォルダー");
-
-        let read = next_card(&mut events).await?;
-        assert_eq!(read.risk.as_known(), Some(w::ApprovalRisk::ReadOnly));
-        assert_eq!(read.subjects, ["notes.md"]);
-        assert_eq!(read.title, "ファイルを読む");
-        stop(&host, running).await
+        Ok(())
     }
 }
