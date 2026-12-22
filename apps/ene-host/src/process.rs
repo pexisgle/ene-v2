@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::{path::Path, process::Output};
+use std::path::Path;
 use tokio::process::{ChildStdin, ChildStdout};
 
 pub(crate) use ene_workspace::process::Child;
@@ -26,19 +26,6 @@ pub(crate) fn spawn_with(
         command.env(name, value);
     }
     ene_workspace::process::spawn(command)
-}
-
-/// Run a command to completion under the same containment, keeping at most
-/// 16 KiB of each stream.
-pub(crate) async fn output(mut command: tokio::process::Command) -> Result<Output> {
-    ene_workspace::process::isolate_environment(&mut command);
-    let bounded = ene_workspace::process::output_bounded(command, 16_384).await?;
-    anyhow::ensure!(!bounded.truncated, "task output exceeds limit");
-    Ok(Output {
-        status: bounded.status,
-        stdout: bounded.stdout,
-        stderr: bounded.stderr,
-    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
