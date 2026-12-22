@@ -14,6 +14,11 @@ pub mod tray;
 #[cfg(target_os = "linux")]
 pub mod observe_linux;
 #[cfg(target_os = "linux")]
+#[path = "process_linux.rs"]
+pub mod process;
+#[cfg(not(target_os = "linux"))]
+pub mod process;
+#[cfg(target_os = "linux")]
 pub mod screen_lock;
 
 #[cfg(windows)]

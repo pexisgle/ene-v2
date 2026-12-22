@@ -145,12 +145,7 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
-        // A URL with no service picked is saved as a compatible server too.
-        .when(
-            kind == w::ProviderKind::Model
-                && matches!(adapter(settings, cx).as_str(), "" | COMPATIBLE),
-            |body| body.child(api_picker(settings, &theme, cx)),
-        )
+        .children(choice_settings(settings, &theme, cx))
         .when(
             settings.creating(Form::Provider)
                 && matches!(kind, w::ProviderKind::Model | w::ProviderKind::McpHttp),
@@ -216,89 +211,105 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
     )
 }
 
-/// The adapter of a server that only speaks OpenAI's protocol.
-pub(super) const COMPATIBLE: &str = "openai-compatible";
-
-/// The completion APIs an OpenAI-compatible server may serve: the `api` value
-/// its options carry, the label and what the choice means.
-const COMPATIBLE_APIS: [(&str, &str, &str); 2] = [
-    ("chat", "Chat Completions", "互換サーバーのほとんどが対応"),
-    (
-        "responses",
-        "Responses",
-        "OpenAI の新しい API。対応するサーバーのみ",
-    ),
-];
-
-/// The `api` an options JSON names; `chat` when it names none or is not JSON.
-fn compatible_api(options: &str) -> &'static str {
-    let named = serde_json::from_str::<serde_json::Value>(options)
-        .ok()
-        .and_then(|options| options.get("api")?.as_str().map(str::to_owned));
-    COMPATIBLE_APIS
+/// The connection the host keeps for its own runtime: the preset that names
+/// one, since no other connection is made for it.
+pub(crate) fn local_connection(settings: &Settings) -> &str {
+    settings
+        .presets
         .iter()
-        .find(|(api, ..)| Some(*api) == named.as_deref())
-        .map_or("chat", |(api, ..)| api)
+        .find_map(|preset| {
+            (!preset.connection_id.is_empty()).then_some(preset.connection_id.as_str())
+        })
+        .unwrap_or_default()
 }
 
-/// `options` naming `api`, keeping every other option; `None` when `options`
-/// is not a JSON object. Chat Completions is the default, so choosing it
-/// leaves no `api` behind.
-fn with_compatible_api(options: &str, api: &str) -> Option<String> {
-    let mut value = if options.trim().is_empty() {
+/// The options JSON with `field` set to `value`, or without its key when the
+/// value is the field's default; `None` when the options are not a JSON object.
+fn with_choice(options: &str, field: &w::SettingField, value: &str) -> Option<String> {
+    let mut json = if options.trim().is_empty() {
         serde_json::json!({})
     } else {
         serde_json::from_str::<serde_json::Value>(options).ok()?
     };
-    let object = value.as_object_mut()?;
-    if api == "chat" {
-        object.remove("api");
+    let object = json.as_object_mut()?;
+    if value == field.default_value {
+        object.remove(&field.key);
     } else {
-        object.insert("api".into(), api.into());
+        object.insert(field.key.clone(), value.into());
     }
     Some(if object.is_empty() {
         String::new()
     } else {
-        value.to_string()
+        json.to_string()
     })
 }
 
-/// The API picker of an OpenAI-compatible server, kept in the options JSON.
-fn api_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let selected = compatible_api(&settings.fields[OPTIONS_JSON].1.text(cx));
-    let select = widgets::deferred_value(cx, |window, api: &String, gpui, cx| {
-        let settings = window.editor();
-        let options = settings.fields[OPTIONS_JSON].1.text(cx);
-        match with_compatible_api(&options, api) {
-            Some(options) => {
-                settings.set_field_value(OPTIONS_JSON, options, gpui, cx);
-                settings.form_error = None;
-            }
-            None => {
-                settings.form_error =
-                    Some("詳細設定（JSON）を JSON オブジェクトに直してから API を選んでください。");
-            }
-        }
-        cx.notify();
-    });
-    widgets::labeled_field(
-        "API",
-        Picker {
-            id: "provider-compatible-api".into(),
-            placeholder: "API を選択",
-            selected: selected.to_owned(),
-            choices: COMPATIBLE_APIS
-                .iter()
-                .map(|(api, label, detail)| Choice {
-                    value: (*api).to_owned(),
-                    label: (*label).to_owned(),
-                    detail: Some((*detail).to_owned()),
-                })
-                .collect(),
-            on_select: select,
-        },
-        theme,
-    )
+/// A picker for each choice the preset serving this connection declares, kept
+/// under its key in the options JSON.
+fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
+    // What the form names now, which a picked service fills in before any save.
+    let typed = w::Connection {
+        adapter: settings.fields[ADAPTER].1.text(cx),
+        plugin_id: settings.fields[PLUGIN_ID].1.text(cx),
+        provider: settings.fields[PROVIDER].1.text(cx),
+        ..settings.connection.clone()
+    };
+    let Some(preset) = settings
+        .presets
+        .iter()
+        .find(|preset| super::role_editor::describes(preset, &typed))
+    else {
+        return Vec::new();
+    };
+    let saved: serde_json::Value =
+        serde_json::from_str(&settings.fields[OPTIONS_JSON].1.text(cx)).unwrap_or_default();
+    preset
+        .settings
+        .iter()
+        .filter(|field| field.r#type == w::setting_field::Type::Choice)
+        .map(|field| {
+            let key = field.clone();
+            let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
+                let settings = window.editor();
+                let options = settings.fields[OPTIONS_JSON].1.text(cx);
+                match with_choice(&options, &key, value) {
+                    Some(options) => {
+                        settings.set_field_value(OPTIONS_JSON, options, gpui, cx);
+                        settings.form_error = None;
+                    }
+                    None => {
+                        settings.form_error = Some(
+                            "詳細設定（JSON）を JSON オブジェクトに直してから選んでください。",
+                        );
+                    }
+                }
+                cx.notify();
+            });
+            widgets::labeled_field(
+                field.label.clone(),
+                Picker {
+                    id: format!("provider-choice-{}", field.key).into(),
+                    placeholder: "選ぶ",
+                    selected: saved
+                        .get(&field.key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&field.default_value)
+                        .to_owned(),
+                    choices: field
+                        .choices
+                        .iter()
+                        .map(|choice| Choice {
+                            value: choice.value.clone(),
+                            label: choice.label.clone(),
+                            detail: (!choice.detail.is_empty()).then(|| choice.detail.clone()),
+                        })
+                        .collect(),
+                    on_select: select,
+                },
+                theme,
+            )
+        })
+        .collect()
 }
 
 fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -371,7 +382,7 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
         .iter()
         .filter(|preset| !preset.roles.is_empty() || preset.kind == w::ProviderKind::Agent)
         // The local runtime's connection is made by its own setup page.
-        .filter(|preset| preset.adapter != "local")
+        .filter(|preset| preset.connection_id.is_empty())
         .map(|preset| {
             let purpose = if preset.kind == w::ProviderKind::Agent {
                 Some("作業エージェント".to_owned())
@@ -565,29 +576,50 @@ fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> A
 }
 
 #[cfg(test)]
-mod compatible_api_tests {
-    use super::{compatible_api, with_compatible_api};
+mod choice_setting_tests {
+    use super::with_choice;
 
+    fn field() -> ene_rpc::SettingField {
+        ene_rpc::SettingField {
+            key: "api".into(),
+            label: "API".into(),
+            r#type: ene_rpc::setting_field::Type::Choice.into(),
+            choices: ["chat", "responses"]
+                .iter()
+                .map(|value| ene_rpc::SettingChoice {
+                    value: (*value).into(),
+                    label: (*value).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            default_value: "chat".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A choice writes its key into the options JSON, keeps the rest, and the
+    /// default leaves nothing behind.
     #[test]
-    fn the_api_choice_lives_in_the_options_and_keeps_the_rest() {
-        assert_eq!(compatible_api(""), "chat");
-        assert_eq!(compatible_api("not json"), "chat");
-        assert_eq!(compatible_api(r#"{"api":"responses"}"#), "responses");
-        assert_eq!(compatible_api(r#"{"api":"soap"}"#), "chat");
-
-        let chosen = with_compatible_api(r#"{"path":"/x"}"#, "responses").expect("object");
-        assert_eq!(compatible_api(&chosen), "responses");
-        assert!(chosen.contains(r#""path":"/x""#), "{chosen}");
-        // Chat Completions is the default, so it leaves nothing behind.
+    fn the_choice_lives_in_the_options_and_keeps_the_rest() {
+        let field = field();
+        let chosen = with_choice(r#"{"path":"/x"}"#, &field, "responses").expect("object");
         assert_eq!(
-            with_compatible_api(r#"{"api":"responses"}"#, "chat").as_deref(),
-            Some("")
+            serde_json::from_str::<serde_json::Value>(&chosen).expect("json"),
+            serde_json::json!({"path": "/x", "api": "responses"})
         );
         assert_eq!(
-            with_compatible_api("", "responses").as_deref(),
+            with_choice(&chosen, &field, "chat").as_deref(),
+            Some(r#"{"path":"/x"}"#)
+        );
+        assert_eq!(
+            with_choice("", &field, "responses").as_deref(),
             Some(r#"{"api":"responses"}"#)
         );
-        assert!(with_compatible_api("[1]", "responses").is_none());
-        assert!(with_compatible_api("{oops", "responses").is_none());
+        assert_eq!(
+            with_choice(r#"{"api":"responses"}"#, &field, "chat").as_deref(),
+            Some("")
+        );
+        assert!(with_choice("[1]", &field, "responses").is_none());
+        assert!(with_choice("{oops", &field, "responses").is_none());
     }
 }

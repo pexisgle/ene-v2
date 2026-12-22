@@ -40,6 +40,17 @@ pub(crate) enum AdapterKind {
 /// Where Sakura serves its speech API.
 const TTS_PATH: &str = "/tts/v1";
 
+/// The completion APIs an OpenAI-compatible server may serve: the `api` value
+/// its options carry, the label and what the choice means.
+const COMPATIBLE_APIS: [(&str, &str, &str); 2] = [
+    ("chat", "Chat Completions", "互換サーバーのほとんどが対応"),
+    (
+        "responses",
+        "Responses",
+        "OpenAI の新しい API。対応するサーバーのみ",
+    ),
+];
+
 /// Every adapter the host ships with: the one list both directions read.
 const KINDS: [AdapterKind; 10] = [
     AdapterKind::OpenAi,
@@ -114,6 +125,31 @@ impl AdapterKind {
         match self {
             Self::Raw => r#"{"path":"/asr"}"#,
             _ => "",
+        }
+    }
+
+    /// The settings a person may choose for a connection of this kind, saved
+    /// under their keys in its `options_json`: an OpenAI-compatible server
+    /// answers on the API its options name.
+    pub(crate) fn settings(self) -> Vec<ene_rpc::SettingField> {
+        match self {
+            Self::Compatible => vec![ene_rpc::SettingField {
+                key: "api".into(),
+                label: "API".into(),
+                r#type: ene_rpc::setting_field::Type::Choice.into(),
+                choices: COMPATIBLE_APIS
+                    .iter()
+                    .map(|(value, label, detail)| ene_rpc::SettingChoice {
+                        value: (*value).into(),
+                        label: (*label).into(),
+                        detail: (*detail).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                default_value: "chat".into(),
+                ..Default::default()
+            }],
+            _ => Vec::new(),
         }
     }
 

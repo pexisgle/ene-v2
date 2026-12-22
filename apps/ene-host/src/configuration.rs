@@ -90,6 +90,7 @@ impl Actor {
         if value.name.trim().is_empty() {
             return Err(crate::error::reject(ene_rpc::ErrorReason::NameRequired));
         }
+        normalized(&mut value);
         check_kind(&value)?;
         let mut db = self.db.acquire().await?;
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
@@ -274,6 +275,19 @@ pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
     Ok(())
 }
 
+/// A model connection with an endpoint and no service picked names no adapter:
+/// the client sends it empty and the host stores it as the compatible one.
+fn normalized(value: &mut w::Connection) {
+    if value.kind.as_known() == Some(w::ProviderKind::Model)
+        && value.adapter.is_empty()
+        && !value.endpoint.is_empty()
+    {
+        value.adapter = crate::model::adapters::AdapterKind::Compatible
+            .as_str()
+            .into();
+    }
+}
+
 /// Checks the fields a connection's kind needs, including that a plugin
 /// connection's endpoint is one its package may reach, so a wrong URL is
 /// reported when it is saved rather than on first use.
@@ -308,5 +322,41 @@ fn check_kind(value: &w::Connection) -> Result<()> {
         _ => Err(crate::error::reject(
             ene_rpc::ErrorReason::IncompleteConnection,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client sends an empty adapter for a Model connection that has an
+    /// endpoint and no service picked: the host stores the compatible one.
+    #[test]
+    fn a_model_url_with_no_service_is_saved_as_a_compatible_server() {
+        let mut connection = w::Connection {
+            kind: w::ProviderKind::Model.into(),
+            endpoint: "https://harbor.example/v1".into(),
+            ..Default::default()
+        };
+        normalized(&mut connection);
+        assert_eq!(
+            connection.adapter,
+            crate::model::adapters::AdapterKind::Compatible.as_str()
+        );
+        // A picked service keeps its adapter, and a URL-less connection keeps
+        // its empty one, which check_kind then refuses.
+        let mut named = w::Connection {
+            adapter: "openai".into(),
+            ..connection
+        };
+        normalized(&mut named);
+        assert_eq!(named.adapter, "openai");
+        let mut empty = w::Connection {
+            kind: w::ProviderKind::Model.into(),
+            endpoint: String::new(),
+            ..Default::default()
+        };
+        normalized(&mut empty);
+        assert_eq!(empty.adapter, "");
     }
 }

@@ -34,8 +34,8 @@ use connections::is_mcp;
 pub(in crate::settings) use fields::{FieldInput, FieldSpec};
 use fields::{line_input, multiline_input};
 use gpui::base::StyledExt;
-pub(crate) use local_models::{LOCAL_CONNECTION, explain};
 pub(crate) use policy::rule_label;
+pub(crate) use provider_form::local_connection;
 pub(crate) use setup::SetupStep;
 
 use crate::{
@@ -266,7 +266,7 @@ impl Settings {
     }
 
     pub(crate) fn offers(&self, connection: &w::Connection, role: Role) -> bool {
-        role_editor::available(&self.presets, &self.data.plugins, connection, role)
+        role_editor::available(&self.presets, connection, role)
     }
 
     pub(crate) fn show_connections(&mut self, page: ConnectionPage) {

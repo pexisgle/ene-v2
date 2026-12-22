@@ -25,14 +25,6 @@ pub(crate) struct Workspace {
     binding: String,
 }
 
-/// What a workspace call returned: what the model reads, and the one picture a
-/// read may carry.
-#[derive(Debug)]
-pub(crate) struct Output {
-    pub(crate) metadata: Value,
-    pub(crate) frame: Option<w::ScreenFrame>,
-}
-
 impl Workspace {
     pub(crate) fn probe(configured: Option<&Path>) -> Option<Self> {
         let root = match configured {
@@ -99,9 +91,18 @@ impl Workspace {
         }
     }
 
+    /// Whether `capability` is one of the tools this folder declares.
+    pub(crate) fn serves(&self, capability: &str) -> bool {
+        capability.starts_with(PREFIX)
+    }
+
     /// Runs one capability the host approved, refusing a call bound to another
     /// folder and returning a picture as the frame the host reads.
-    pub(crate) async fn run(self: Arc<Self>, capability: &str, input: Value) -> Result<Output> {
+    pub(crate) async fn run(
+        self: Arc<Self>,
+        capability: &str,
+        input: Value,
+    ) -> Result<(Value, Option<w::ScreenFrame>)> {
         let name = capability
             .strip_prefix(PREFIX)
             .context("unknown workspace tool")?;
@@ -114,16 +115,16 @@ impl Workspace {
             _ => bail!("the workspace has changed"),
         }
         let output = ene_workspace::tools::run(&self.inner, tool, Value::Object(arguments)).await?;
-        Ok(Output {
-            metadata: output.metadata,
-            frame: output.image.map(|image| w::ScreenFrame {
+        Ok((
+            output.metadata,
+            output.image.map(|image| w::ScreenFrame {
                 id: crate::network::id(),
                 jpeg: image.jpeg,
                 width: image.width,
                 height: image.height,
                 ..Default::default()
             }),
-        })
+        ))
     }
 }
 

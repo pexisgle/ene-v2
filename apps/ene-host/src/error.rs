@@ -81,6 +81,31 @@ impl Rejected {
             Reason::ProviderUnavailable | Reason::Unspecified => {
                 (ErrorCode::Unavailable, "configured provider unavailable")
             }
+            // An install failure the client explains with its own words.
+            Reason::Cancelled => (ErrorCode::Canceled, "the install was cancelled"),
+            Reason::ChecksumMismatch => (
+                ErrorCode::DataLoss,
+                "downloaded file does not match its published checksum",
+            ),
+            Reason::DiskFull => (
+                ErrorCode::ResourceExhausted,
+                "not enough free disk space for the local models",
+            ),
+            Reason::MemoryInsufficient => (
+                ErrorCode::ResourceExhausted,
+                "this machine has too little memory for the chosen roles",
+            ),
+            Reason::DownloadUnreachable => (ErrorCode::Unavailable, "download source unreachable"),
+            Reason::ServerStartFailed => (
+                ErrorCode::Unavailable,
+                "local server failed to start; the model may not fit in memory",
+            ),
+            Reason::Busy => (ErrorCode::Aborted, "another local runtime job is running"),
+            Reason::NoPrebuiltServer => (
+                ErrorCode::FailedPrecondition,
+                "no prebuilt server for this platform",
+            ),
+            Reason::InstallFailed => (ErrorCode::Internal, "the local install failed"),
         }
     }
 }

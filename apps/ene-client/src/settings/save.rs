@@ -125,13 +125,12 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.provider = drafts.text(PROVIDER);
     connection.credential_env = Some(drafts.text(CREDENTIAL_ENV)).filter(|name| !name.is_empty());
     connection.adapter = drafts.text(ADAPTER);
-    if connection.kind == w::ProviderKind::Model && connection.adapter.is_empty() {
-        // A name and URL with no service picked describe an OpenAI-compatible
-        // server, as the service picker's hint invites.
-        if connection.endpoint.is_empty() {
-            return Err("サービスを選ぶか、接続先の URL を入力してください。");
-        }
-        super::provider_form::COMPATIBLE.clone_into(&mut connection.adapter);
+    if connection.kind == w::ProviderKind::Model
+        && connection.adapter.is_empty()
+        && connection.endpoint.is_empty()
+    {
+        // A model server with no URL to reach either says nothing.
+        return Err("サービスを選ぶか、接続先の URL を入力してください。");
     }
     connection.options_json = drafts.text(OPTIONS_JSON);
     connection.cwd = drafts.text(CWD);

@@ -5,7 +5,9 @@
 //! size and SHA-256 match. Redirects are followed by hand so every hop stays
 //! on HTTPS and on an address the host may reach.
 use super::source::Artifact;
+use crate::error::reject;
 use anyhow::{Context as _, Result, bail, ensure};
+use ene_rpc::ErrorReason;
 use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256};
 use std::path::{Component, Path, PathBuf};
@@ -56,14 +58,12 @@ pub(crate) async fn fetch(
         let chunk = tokio::select! {
             () = cancel.cancelled() => {
                 file.flush().await?;
-                bail!(crate::error::ApiError(connectrpc::ErrorCode::Canceled, "download cancelled"));
+                bail!(reject(ErrorReason::Cancelled));
             }
             chunk = stream.next() => chunk,
         };
         let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|_| {
-            crate::error::ApiError(connectrpc::ErrorCode::Unavailable, "download interrupted")
-        })?;
+        let chunk = chunk.map_err(|_| reject(ErrorReason::DownloadUnreachable))?;
         have += chunk.len() as u64;
         ensure!(
             artifact.size == 0 || have <= artifact.size,
@@ -79,10 +79,7 @@ pub(crate) async fn fetch(
     let digest = hex::encode(hasher.finalize());
     if digest != artifact.sha256 || (artifact.size > 0 && have != artifact.size) {
         tokio::fs::remove_file(&partial).await?;
-        bail!(crate::error::ApiError(
-            connectrpc::ErrorCode::DataLoss,
-            "downloaded file does not match its published checksum"
-        ));
+        bail!(reject(ErrorReason::ChecksumMismatch));
     }
     tokio::fs::rename(&partial, destination).await?;
     Ok(())
@@ -99,10 +96,7 @@ pub(crate) async fn small(
     let body = crate::model::bounded_body(response, limit).await?;
     ensure!(
         hex::encode(Sha256::digest(&body)) == artifact.sha256,
-        crate::error::ApiError(
-            connectrpc::ErrorCode::DataLoss,
-            "downloaded file does not match its published checksum"
-        )
+        reject(ErrorReason::ChecksumMismatch)
     );
     Ok(body.to_vec())
 }
@@ -154,12 +148,10 @@ async fn request(http: &reqwest::Client, url: &str, offset: u64) -> Result<reqwe
         if offset > 0 {
             builder = builder.header(http::header::RANGE, format!("bytes={offset}-"));
         }
-        let response = builder.send().await.map_err(|_| {
-            crate::error::ApiError(
-                connectrpc::ErrorCode::Unavailable,
-                "download source unreachable",
-            )
-        })?;
+        let response = builder
+            .send()
+            .await
+            .map_err(|_| reject(ErrorReason::DownloadUnreachable))?;
         let status = response.status();
         if status.is_redirection() {
             let location = response
