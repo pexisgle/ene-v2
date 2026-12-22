@@ -33,7 +33,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use supervisor::Endpoint;
+pub(crate) use supervisor::{Endpoint, Lease};
 
 /// The managed connection's id and its fixed logical endpoint. The real port
 /// changes with every start, so it is never part of the connection: vectors

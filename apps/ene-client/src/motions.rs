@@ -130,20 +130,12 @@ impl Catalog {
         })
     }
 
-    /// Looks a motion up by name, alias or, as earlier versions did, by the
-    /// stem of its file.
+    /// Looks a motion up by name or alias.
     fn entry(&self, name: &str) -> Option<&Entry> {
         let key = normalize(name);
         self.motions
             .iter()
             .find(|entry| entry.name == key || entry.aliases.contains(&key))
-            .or_else(|| {
-                self.motions.iter().find(|entry| {
-                    Path::new(&entry.file)
-                        .file_stem()
-                        .is_some_and(|stem| normalize(&stem.to_string_lossy()) == key)
-                })
-            })
     }
 
     /// The installed clip a motion name refers to.
@@ -271,11 +263,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn names_aliases_and_file_stems_resolve_to_the_same_clip() {
+    fn names_and_aliases_resolve_to_the_same_clip() {
         let catalog = Catalog::load(&repository());
         let sit = catalog.clip("sit_idle");
         assert!(sit.is_some());
-        for name in ["sit", "SIT-IDLE", "perch-idle", "perch_idle"] {
+        for name in ["sit", "SIT-IDLE"] {
             assert_eq!(catalog.clip(name), sit, "{name}");
         }
         assert_eq!(catalog.clip("../motions/perch-idle"), None);

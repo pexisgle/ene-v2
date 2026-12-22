@@ -27,61 +27,6 @@ pub(super) fn line_input(
     })
 }
 
-/// An unsaved key belongs to the endpoint where it was typed.
-pub(super) struct ProviderInputs {
-    pub(super) endpoint: Entity<InputState>,
-    pub(super) secret: Entity<InputState>,
-    _subscription: gpui::Subscription,
-}
-
-impl ProviderInputs {
-    pub(super) fn new(
-        endpoint: (&'static str, impl Into<SharedString>),
-        secret: (&'static str, impl Into<SharedString>),
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) -> Self {
-        let endpoint = line_input(window, cx, endpoint.0, endpoint.1, false);
-        let secret = line_input(window, cx, secret.0, secret.1, true);
-        let draft = secret.clone();
-        let subscription = cx.subscribe_in(
-            &endpoint,
-            window,
-            move |_, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    draft.update(cx, |input, cx| input.set_value("", window, cx));
-                    cx.notify();
-                }
-            },
-        );
-        Self {
-            endpoint,
-            secret,
-            _subscription: subscription,
-        }
-    }
-
-    pub(super) fn clear_key(&self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
-        self.secret
-            .update(cx, |input, cx| input.set_value("", window, cx));
-    }
-
-    pub(super) fn select(
-        &self,
-        endpoint: &str,
-        changed_receiver: bool,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        if changed_receiver || self.endpoint.read(cx).value().as_str() != endpoint {
-            self.clear_key(window, cx);
-            self.endpoint.update(cx, |input, cx| {
-                input.set_value(endpoint.to_owned(), window, cx)
-            });
-        }
-    }
-}
-
 pub(super) fn multiline_input(
     window: &mut GpuiWindow,
     cx: &mut Context<Window>,

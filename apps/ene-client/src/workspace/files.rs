@@ -36,7 +36,10 @@ struct FileTool {
 }
 
 // Declare each tool's advertised schema and parser together. A tool marked
-// `(read_only)` changes nothing, so the host runs it without approval.
+// `(read_only)` changes nothing, so the host runs it without approval, and
+// every tool's subject is declared here, beside it: a rule pattern and the card
+// read the `path` argument a call names, which the host never guesses from its
+// name.
 macro_rules! file_tools {
     (@read_only) => { false };
     (@read_only read_only) => { true };
@@ -46,6 +49,11 @@ macro_rules! file_tools {
             name: concat!($prefix, $name),
             spec: |workspace| w::Capability {
                 read_only: file_tools!(@read_only $($read_only)?),
+                subjects: vec![w::CapabilitySubject {
+                    argument: "path".into(),
+                    kind: w::SubjectKind::Path.into(),
+                    ..Default::default()
+                }],
                 ..workspace.spec::<$args>($name, $description)
             },
             run: |workspace, input| ($run)(workspace, &workspace.arguments::<$args>(input)?),
@@ -257,5 +265,37 @@ mod tests {
             "changed by user"
         );
         Ok(())
+    }
+
+    /// The subject a tool declares names an argument its own schema has, or the
+    /// host refuses the whole declaration and the desktop loses every tool it
+    /// offered. Nothing on the host reads an argument's name instead.
+    fn declares(spec: &w::Capability, argument: &str, kind: w::SubjectKind) -> Result<()> {
+        let schema: Value = serde_json::from_str(&spec.schema_json)?;
+        let declared = spec.subjects.first().context("a declared subject")?;
+        assert_eq!(spec.subjects.len(), 1, "{}", spec.name);
+        assert_eq!(declared.argument, argument, "{}", spec.name);
+        assert_eq!(declared.kind.as_known(), Some(kind), "{}", spec.name);
+        assert!(
+            schema["properties"].get(argument).is_some(),
+            "{} names an argument its schema has",
+            spec.name
+        );
+        Ok(())
+    }
+
+    /// Every tool the desktop offers declares what its call acts on: each file
+    /// tool its `path`, and the shell its `command`, which a rule approves per
+    /// command.
+    #[test]
+    fn every_workspace_tool_declares_the_argument_it_acts_on() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = Workspace::open(directory.path())?;
+        for tool in FILE_TOOLS {
+            declares(&(tool.spec)(&workspace), "path", w::SubjectKind::Path)?;
+        }
+        let shell = shell::spec(&workspace);
+        assert!(shell::owns(&shell.name));
+        declares(&shell, "command", w::SubjectKind::Command)
     }
 }

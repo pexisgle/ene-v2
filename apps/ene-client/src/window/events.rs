@@ -8,7 +8,7 @@ pub(super) fn apply_update(
 ) {
     match update {
         Update::WatchAvailable(available) => this.watch_available = available,
-        Update::Connection(value) => connection(this, value, window, cx),
+        Update::Connection(value) => connection(this, value),
         Update::Event(event) => apply_event(this, event, window, cx),
         Update::History(id, before, page) => this.conversations.history(id, before, page),
         Update::Settings(settings) => {
@@ -96,12 +96,7 @@ pub(super) fn apply_update(
     cx.notify();
 }
 
-fn connection(
-    window: &mut Window,
-    connected: bool,
-    gpui: &mut GpuiWindow,
-    cx: &mut Context<Window>,
-) {
+fn connection(window: &mut Window, connected: bool) {
     let was_connected = window.connected;
     window.connected = connected;
     window.ever_connected |= connected;
@@ -111,7 +106,7 @@ fn connection(
     }
     if was_connected {
         window.onboarding.disconnected();
-        window.settings.disconnect(gpui, cx);
+        window.settings.disconnect();
     }
     window.settings.clear_editor_results();
     window.settings.models.clear();

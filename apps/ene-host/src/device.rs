@@ -7,13 +7,13 @@ pub(crate) mod perception;
 
 use crate::{
     actor::{Actor, Host, id},
-    approval::{Authorization, Operation},
+    approval::Operation,
     error::{conflict, denied, invalid, missing},
     store,
 };
 use anyhow::{Context, Result};
 use ene_core::id::{ClientId, CompanionId};
-use ene_core::policy::Action;
+use ene_core::policy::{PermissionIntent, Risk, Subject};
 use ene_rpc::{self as w, event::Payload, host_message::Payload as Send};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -333,8 +333,9 @@ pub(crate) async fn hello(
 /// A plugin carries its revision in its capability schemas, so an edited or
 /// replaced plugin declares different ones: it is another receiver, and the
 /// approval a person gave the old one does not carry over. Its standing
-/// allows, its group grant and any waiting card go, and an approval taken
-/// before the re-declaration fails its last check.
+/// allows, its group grant and any waiting card go, an approval taken
+/// before the re-declaration fails its last check, and a call it had already
+/// offered but not started is stopped rather than started on the new one.
 async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String)]) -> Result<()> {
     let declared = actor
         .devices
@@ -359,6 +360,14 @@ async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String
     if operations.is_empty() {
         return Ok(());
     }
+    // A call already offered for one of the changed capabilities is never
+    // started on the new declaration: it was approved against the old one,
+    // whose allow is going now.
+    stop_where(actor, "The capability changed.", |dispatch| {
+        dispatch.device == device
+            && !dispatch.started
+            && operations.contains(&dispatch.operation.capability)
+    });
     grants::forget(actor, device, &groups).await?;
     crate::approval::revoke_capabilities(actor, device, &operations).await
 }
@@ -559,7 +568,7 @@ pub(crate) fn prepare_device(
     companion: &str,
     capability: &str,
     args: Map<String, Value>,
-) -> Result<Action> {
+) -> Result<PermissionIntent> {
     let active = actor
         .activations
         .get(companion)
@@ -577,23 +586,75 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    let read_only = helpers::read_only(declared);
-    Ok(
-        Action::new(format!("device/{}", active.device_id), capability, args)?
-            .read_only(read_only)
-            .on_device(active.device_id.clone(), active.generation),
-    )
+    // What the call acts on is the capability's own declaration, read from the
+    // arguments it names: never the capability's name nor an argument's.
+    let risk = if helpers::read_only(declared) {
+        Risk::ReadOnly
+    } else {
+        Risk::Write
+    };
+    let mut intent =
+        PermissionIntent::new(format!("device/{}", active.device_id), capability, args)?
+            .risk(risk)
+            // Presentation only: the capability's own words, and the device
+            // as a person named it, never its identifier.
+            .title(declared.description.clone())
+            .receiver_label(device.label.clone())
+            .on_device(active.device_id.clone(), active.generation);
+    for subject in declared_subjects(declared, intent.arguments())? {
+        intent = intent.subject(subject);
+    }
+    Ok(intent)
 }
 
-/// Offers an approved call to its device. Nothing reaches a device before the
-/// approval, and only the exact call approved.
+/// The subjects one call carries, from what its capability declares. A declared
+/// command is refused when the call does not name it, since a command is
+/// approved per command and a call approved as a tool call would run anything.
+fn declared_subjects(
+    capability: &w::Capability,
+    arguments: &Map<String, Value>,
+) -> Result<Vec<Subject>> {
+    let mut subjects = Vec::with_capacity(capability.subjects.len());
+    for declared in &capability.subjects {
+        let text = match arguments.get(declared.argument.as_str()) {
+            Some(Value::String(text)) => Some(text),
+            // A path or a URL the call does not name is nothing to approve.
+            None => None,
+            Some(_) => return Err(invalid("capability subject is not text")),
+        };
+        let subject = match (declared.kind.as_known(), text) {
+            (Some(w::SubjectKind::Command), Some(text)) => Subject::Command(vec![text.clone()]),
+            (Some(w::SubjectKind::Command), None) => {
+                return Err(invalid("capability command is missing"));
+            }
+            (Some(w::SubjectKind::Path), Some(text)) => Subject::Path(text.clone()),
+            (Some(w::SubjectKind::Url), Some(text)) => Subject::Url(text.clone()),
+            (Some(w::SubjectKind::Path | w::SubjectKind::Url), None) => continue,
+            // A kind the host does not know was refused when the device said
+            // hello; a declaration that reaches here is not one to approve.
+            _ => return Err(invalid("capability subject is not declared")),
+        };
+        subjects.push(subject);
+    }
+    Ok(subjects)
+}
+
+/// The operation one committed call offered its device, and the answer to wait
+/// for.
+pub(crate) type Offered = (String, oneshot::Receiver<w::OperationResult>);
+
+/// Offers an approved call to its device, as the commit of a guarded call.
+/// Nothing reaches a device before the approval, and only the exact call
+/// approved: the caller verified the approval in this same turn, and the device
+/// must still declare the capability it was approved for.
 pub(crate) async fn dispatch(
     actor: &mut Actor,
     operation: &Operation,
-    action: &Action,
-    authorization: &Authorization,
-) -> Result<(String, oneshot::Receiver<w::OperationResult>)> {
-    authorization.verify(actor, operation, action)?;
+    action: &PermissionIntent,
+) -> Result<Offered> {
+    if operation.cancel.is_cancelled() {
+        return Err(denied("operation cancelled"));
+    }
     // The device must still offer the capability the call was approved for.
     if prepare_device(
         actor,
@@ -715,46 +776,43 @@ impl Host {
     pub(crate) async fn run_device(
         &self,
         operation: &Operation,
-        action: Action,
+        action: PermissionIntent,
     ) -> Result<w::OperationResult> {
-        let authorization = self.authorize(operation, action.clone()).await?;
-        let tool = action.operation().to_owned();
-        crate::plugins::before_tool(self, operation, &tool).await?;
-        let result = async {
-            let operation = Operation {
-                brief: String::new(),
-                ..operation.clone()
-            };
-            let cancel = operation.cancel.clone();
-            let (id, result) = self
-                .call(move |actor| {
-                    Box::pin(async move { dispatch(actor, &operation, &action, &authorization).await })
-                })
-                .await?;
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    let _stopped = self.call(move |actor| Box::pin(async move {
-                        stop_where(actor, "The run was stopped.", |dispatch| dispatch.operation.id == id);
-                        Ok(())
-                    })).await;
-                    Err(denied("operation cancelled"))
+        // The offer itself is what the actor must do before the call runs.
+        let scope = Operation {
+            brief: String::new(),
+            ..operation.clone()
+        };
+        let candidate = action.clone();
+        let cancel = operation.cancel.clone();
+        crate::approval::guarded(
+            self,
+            operation,
+            action,
+            move |actor| {
+                Box::pin(async move { dispatch(actor, &scope, &candidate).await })
+            },
+            move |(id, result)| async move {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        let _stopped = self.call(move |actor| Box::pin(async move {
+                            stop_where(actor, "The run was stopped.", |dispatch| dispatch.operation.id == id);
+                            Ok(())
+                        })).await;
+                        Err(denied("operation cancelled"))
+                    }
+                    result = result => Ok(result.unwrap_or_else(|_| w::OperationResult {
+                        outcome: w::Outcome::Unknown.into(),
+                        result_json: json!({
+                            "status":"OUTCOME_UNCERTAIN",
+                            "reason":"The device did not return a result. Verify the actual outcome before taking further action."
+                        }).to_string(),
+                        ..Default::default()
+                    })),
                 }
-                result = result => Ok(result.unwrap_or_else(|_| w::OperationResult {
-                    outcome: w::Outcome::Unknown.into(),
-                    result_json: json!({
-                        "status":"OUTCOME_UNCERTAIN",
-                        "reason":"The device did not return a result. Verify the actual outcome before taking further action."
-                    }).to_string(),
-                    ..Default::default()
-                })),
-            }
-        }
-        .await;
-        let failed = result
-            .as_ref()
-            .map_or(true, |reply| reply.outcome != w::Outcome::Completed);
-        crate::plugins::observe_tool(self, operation, &tool, failed).await;
-        result
+            },
+        )
+        .await
     }
 }
 

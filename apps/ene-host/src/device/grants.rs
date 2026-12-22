@@ -27,12 +27,33 @@ impl Grants {
 /// the defaults stay defaults.
 const DECLARED: &str = "device_declared";
 
-/// A declaration as it is kept.
+/// A declaration as it is kept: each capability's name, and the schema it is
+/// recognised by. What the capability says its arguments act on is folded into
+/// that schema, because a record a database already holds is a pair of strings:
+/// a capability whose subjects changed reads as re-declared.
 pub(super) fn fingerprint(declared: &[w::Capability]) -> Vec<(String, String)> {
     declared
         .iter()
-        .map(|capability| (capability.name.clone(), capability.schema_json.clone()))
+        .map(|capability| (capability.name.clone(), recognized_by(capability)))
         .collect()
+}
+
+/// The text a declaration is recognised by: its schema, then the subjects it
+/// declares when it declares any, in the order it declares them.
+fn recognized_by(capability: &w::Capability) -> String {
+    if capability.subjects.is_empty() {
+        return capability.schema_json.clone();
+    }
+    let subjects: Vec<String> = capability
+        .subjects
+        .iter()
+        .map(|subject| format!("{}:{}", subject.argument, subject.kind.to_i32()))
+        .collect();
+    format!(
+        "{}\nsubjects\n{}",
+        capability.schema_json,
+        subjects.join("\n")
+    )
 }
 
 /// What the local desktop of a host it started may do before the person
@@ -107,6 +128,8 @@ const MAX_NAME: usize = 100;
 const MAX_SCHEMA: usize = 8000;
 /// The most presets one capability may offer, and how long each may be.
 const MAX_PRESETS: usize = 128;
+/// The most subjects one capability may declare.
+const MAX_SUBJECTS: usize = 8;
 
 pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
     if capabilities.len() > MAX_CAPABILITIES {
@@ -117,6 +140,7 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
     for capability in capabilities {
         // Work sees every capability as a tool, so no two may share a name.
         let alias = tool_name(&capability.name);
+        let schema = serde_json::from_str(&capability.schema_json)?;
         if capability.name.is_empty()
             || capability.name.len() > MAX_NAME
             || capability.presets.len() > MAX_PRESETS
@@ -128,13 +152,34 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
             || capability.group.len() > MAX_NAME
             || !named_in_group(capability)
             || capability.schema_json.len() > MAX_SCHEMA
-            || !tool_schema(&serde_json::from_str(&capability.schema_json)?)
+            || !tool_schema(&schema)
+            || !declares_subjects(capability, &schema)
             || !aliases.insert(alias)
         {
             return Err(invalid("invalid capability declaration"));
         }
     }
     Ok(())
+}
+
+/// Whether every subject a capability declares names an argument of its own
+/// schema and a kind the host knows. An approval rule only ever sees what is
+/// declared here, so an argument the schema does not have would approve
+/// something the call cannot carry, and a kind the host cannot read is one no
+/// rule could match.
+fn declares_subjects(capability: &w::Capability, schema: &serde_json::Value) -> bool {
+    let properties = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object);
+    capability.subjects.len() <= MAX_SUBJECTS
+        && capability.subjects.iter().all(|subject| {
+            !subject.argument.is_empty()
+                && matches!(
+                    subject.kind.as_known(),
+                    Some(w::SubjectKind::Path | w::SubjectKind::Command | w::SubjectKind::Url)
+                )
+                && properties.is_some_and(|properties| properties.contains_key(&subject.argument))
+        })
 }
 
 /// Whether the capability belongs to the group it asks to be granted with. One

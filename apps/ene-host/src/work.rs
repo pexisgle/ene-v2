@@ -16,7 +16,10 @@ use crate::{
     store,
 };
 use anyhow::{Context, Result, ensure};
-use ene_core::{mind::Prompt, policy::Action};
+use ene_core::{
+    mind::Prompt,
+    policy::{PermissionIntent, Risk},
+};
 use ene_rpc::{self as w, model_selection::Role};
 use rig_core::{
     completion::ToolDefinition,
@@ -37,15 +40,19 @@ pub(crate) struct Work {
     warned: bool,
 }
 
+/// One external tool this run offers.
 struct Tool {
     peer: Arc<Mcp>,
+    /// The server the tool came from, as it was when the list was built. A
+    /// call is approved for this receiver, and its digest is checked again
+    /// before the call reaches the server.
+    server: crate::plugins::McpServer,
     spec: rmcp::model::Tool,
     read_only: bool,
 }
 
 struct WorkContext {
     image_input: bool,
-    search: Option<w::Connection>,
     operation: Operation,
     tools: BTreeMap<String, Tool>,
 }
@@ -621,7 +628,7 @@ mod tests {
                 ..Work::new(session.clone())
             },
         );
-        actor.approvals.for_run.push(crate::state::RunGrant {
+        actor.approvals.for_run.push(ene_core::policy::RunGrant {
             companion: "ene".into(),
             run: "run".into(),
             receiver: "workspace/local".into(),

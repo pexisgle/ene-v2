@@ -1,6 +1,6 @@
 use super::*;
 use crate::actor::Actor;
-use ene_core::policy::Gate;
+use ene_core::policy::{Gate, run_grant_applies};
 
 type Inbox = mpsc::UnboundedReceiver<w::HostMessage>;
 type Answer = oneshot::Receiver<w::OperationResult>;
@@ -39,7 +39,7 @@ fn click(revision: &str) -> w::Capability {
 /// The standing allow a person's "always allow" gives a device call, through
 /// the card and the answer they would use.
 async fn allow(actor: &mut Actor, capability: &str) -> Result<()> {
-    let action = Action::new("device/laptop", capability, Map::new())?;
+    let action = PermissionIntent::new("device/laptop", capability, Map::new())?;
     let shown = crate::approval::always_rule(&action)?;
     let (response, _answered) = oneshot::channel();
     actor.approvals.pending.insert(
@@ -86,7 +86,7 @@ async fn grant(actor: &mut Actor, name: &str) -> Result<()> {
 
 /// The gate a call on the laptop's `capability` meets with the saved rules.
 async fn asked(actor: &mut Actor, capability: &str) -> Result<Gate> {
-    let action = Action::new("device/laptop", capability, Map::new())?;
+    let action = PermissionIntent::new("device/laptop", capability, Map::new())?;
     let (policy, rules) =
         crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
     Ok(crate::approval::evaluate(&action, &policy, &rules))
@@ -227,10 +227,15 @@ impl Fixture {
                 })
             })
             .await?;
-        let authorization = self.host.authorize(&operation, approved).await?;
+        let approved = self.host.authorize(&operation, approved).await?;
+        // What `guarded` does for a real call: verify the approval and offer
+        // the call in one turn, so nothing can change in between.
         self.host
             .call(move |actor| {
-                Box::pin(async move { dispatch(actor, &operation, &action, &authorization).await })
+                Box::pin(async move {
+                    approved.verify(actor, &operation, &action)?;
+                    dispatch(actor, &operation, &action).await
+                })
             })
             .await
     }
@@ -563,6 +568,66 @@ async fn an_edited_plugin_is_a_different_receiver_and_is_allowed_again() -> Resu
     Ok(())
 }
 
+/// A capability redeclared with another schema is another receiver: a call
+/// already offered for the old one is stopped rather than started on the new
+/// one, whose allow it was never approved against.
+#[tokio::test]
+async fn a_redeclared_capability_stops_the_call_it_had_not_started() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (id, answer) = fixture.offer("work.read").await?;
+    let offered = id.clone();
+    // The device says hello again, declaring `work.read` with another schema.
+    let mut inbox = fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                let (sender, inbox) = mpsc::unbounded_channel();
+                let changed = w::Capability {
+                    schema_json: json!({
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                    })
+                    .to_string(),
+                    ..capability("work.read")
+                };
+                let greeting = w::DeviceHello {
+                    id: "laptop".into(),
+                    capabilities: vec![changed, capability("body.motion")],
+                    ..Default::default()
+                };
+                hello(actor, next_number(), sender, greeting).await?;
+                assert!(
+                    !actor.device_ops.contains_key(&offered),
+                    "the offer for the old declaration is gone"
+                );
+                Ok(inbox)
+            })
+        })
+        .await?;
+    // The device is told to stop, and never hears a start.
+    assert_eq!(ids(&sent(&mut inbox)), [("cancel", id.clone())]);
+    // Nothing ran, so the run hears the call did nothing.
+    let answer = answer.await?;
+    assert_eq!(answer.outcome, w::Outcome::Failed);
+    assert!(
+        answer.result_json.contains("capability changed"),
+        "{}",
+        answer.result_json
+    );
+    // And it is never started on the new declaration.
+    let offered = id.clone();
+    fixture
+        .host
+        .call(move |actor| {
+            Box::pin(async move {
+                assert!(claim(actor, "laptop", &offered).is_err());
+                Ok(())
+            })
+        })
+        .await?;
+    fixture.stop().await
+}
+
 #[tokio::test]
 async fn a_changed_device_grant_default_applies_to_a_device_with_nothing_saved() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -740,4 +805,377 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
     };
     assert!(!helpers::read_only(&plugin) && plugin.immediate);
     assert!(grants::dialogue_tool(&plugin).is_some());
+}
+
+/// A device call carries the capability's own words as its title and the
+/// device's name as its receiver label, never the device's identifier.
+#[tokio::test]
+async fn a_device_call_is_titled_and_labelled_as_a_person_knows_them() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let (sender, _inbox) = mpsc::unbounded_channel();
+            hello(
+                actor,
+                next_number(),
+                sender,
+                w::DeviceHello {
+                    id: "laptop".into(),
+                    label: "リビングの端末".into(),
+                    capabilities: vec![w::Capability {
+                        name: "body.motion".into(),
+                        schema_json: json!({"type": "object"}).to_string(),
+                        description: "からだを動かす".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            grant(actor, "body.motion").await?;
+            let action = prepare_device(actor, "ene", "body.motion", Map::new())?;
+            assert_eq!(action.title_text(), "からだを動かす");
+            assert_eq!(action.receiver_label_text(), "リビングの端末");
+            assert_eq!(action.receiver(), "device/laptop");
+            // A device that declared no description and no name leaves both
+            // empty rather than falling back to its identifier.
+            let (sender, _inbox) = mpsc::unbounded_channel();
+            hello(
+                actor,
+                next_number(),
+                sender,
+                w::DeviceHello {
+                    id: "phone".into(),
+                    capabilities: vec![capability("work.read")],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            grants::set(
+                actor,
+                w::CapabilityGrant {
+                    device_id: "phone".into(),
+                    name: "work.read".into(),
+                    granted: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            activate(
+                actor,
+                w::ActivationRequest {
+                    companion_id: "ene".into(),
+                    device_id: "phone".into(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let plain = prepare_device(actor, "ene", "work.read", Map::new())?;
+            assert_eq!(plain.title_text(), "");
+            assert_eq!(plain.receiver_label_text(), "");
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// A capability that declares what its arguments act on, as a client does: its
+/// schema names the arguments a call carries, and its subjects say what each
+/// one holds. Nothing is inferred from either name on the host.
+fn declaring(
+    name: &str,
+    properties: &[&str],
+    subjects: &[(&str, w::SubjectKind)],
+) -> w::Capability {
+    let mut schema = json!({"type": "object", "properties": {}});
+    for property in properties {
+        schema["properties"][*property] = json!({"type": "string"});
+    }
+    w::Capability {
+        schema_json: schema.to_string(),
+        subjects: subjects
+            .iter()
+            .map(|(argument, kind)| w::CapabilitySubject {
+                argument: (*argument).into(),
+                kind: (*kind).into(),
+                ..Default::default()
+            })
+            .collect(),
+        read_only: false,
+        ..capability(name)
+    }
+}
+
+/// The policy a person who changed nothing keeps.
+fn standard() -> w::Policy {
+    w::Policy {
+        mode: w::ApprovalMode::Standard.into(),
+        ..Default::default()
+    }
+}
+
+/// A command is approved per command: the rule "always allow" saves for one
+/// command allows that command alone, and no run grant covers a command.
+#[tokio::test]
+async fn a_declared_command_is_approved_per_command_and_never_for_the_run() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(
+                actor,
+                vec![declaring(
+                    "work.powershell",
+                    &["command"],
+                    &[("command", w::SubjectKind::Command)],
+                )],
+            )
+            .await?;
+            grant(actor, "work.powershell").await?;
+            let call = |command: &str| {
+                prepare_device(
+                    actor,
+                    "ene",
+                    "work.powershell",
+                    Map::from_iter([("command".into(), json!(command))]),
+                )
+            };
+            let ls = call("ls")?;
+            assert!(ls.runs_command(), "the declaration makes it a command");
+            let always = crate::approval::always_rule(&ls)?;
+            assert_eq!(always.arguments_json, r#"{"command":"ls"}"#);
+            assert_eq!(
+                crate::approval::evaluate(&ls, &standard(), std::slice::from_ref(&always)),
+                Gate::Allow,
+                "the command the person allowed"
+            );
+            let rm = call("rm -rf /")?;
+            assert_eq!(
+                crate::approval::evaluate(&rm, &standard(), std::slice::from_ref(&always)),
+                Gate::Ask,
+                "an allow for `ls` runs no other command"
+            );
+            assert!(
+                !run_grant_applies(&ls, &[], "run") && !run_grant_applies(&rm, &[], "run"),
+                "a run grant covers no command"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// A deny rule reaches what a device call declares: the path it names is the
+/// subject a pattern matches, and a call that names none adds none.
+#[tokio::test]
+async fn a_deny_pattern_matches_the_path_a_device_call_declares() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(
+                actor,
+                vec![
+                    declaring("work.write", &["path"], &[("path", w::SubjectKind::Path)]),
+                    declaring("work.ls", &["path"], &[("path", w::SubjectKind::Path)]),
+                ],
+            )
+            .await?;
+            for name in ["work.write", "work.ls"] {
+                grant(actor, name).await?;
+            }
+            assert_eq!(actor.activations["ene"].device_id, "laptop");
+            let call = |capability: &str, arguments: Map<String, Value>| {
+                prepare_device(actor, "ene", capability, arguments)
+            };
+            let secret = call(
+                "work.write",
+                Map::from_iter([("path".into(), json!(".env"))]),
+            )?;
+            assert_eq!(secret.subjects(), [Subject::Path(".env".into())]);
+            let deny = w::Rule {
+                operation: "work.*".into(),
+                pattern: "*.env".into(),
+                effect: w::RuleEffect::Deny.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::approval::evaluate(&secret, &standard(), std::slice::from_ref(&deny)),
+                Gate::Deny,
+                "the path the call declares is caught"
+            );
+            let notes = call(
+                "work.write",
+                Map::from_iter([("path".into(), json!("notes.md"))]),
+            )?;
+            assert_eq!(
+                crate::approval::evaluate(&notes, &standard(), std::slice::from_ref(&deny)),
+                Gate::Ask,
+                "another path is not"
+            );
+            // A path the call does not name is nothing to catch, and nothing
+            // to allow either: the pattern sees only what reaches the intent.
+            let browse = call("work.ls", Map::new())?;
+            assert_eq!(browse.subjects(), []);
+            assert_eq!(
+                crate::approval::evaluate(&browse, &standard(), &[deny]),
+                Gate::Ask
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// A capability that declares a command is refused when the call does not name
+/// it: a command approved as a tool call would run anything.
+#[tokio::test]
+async fn a_call_that_does_not_name_its_declared_command_is_refused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            join(
+                actor,
+                vec![declaring(
+                    "work.powershell",
+                    &["command"],
+                    &[("command", w::SubjectKind::Command)],
+                )],
+            )
+            .await?;
+            grant(actor, "work.powershell").await?;
+            for arguments in [Map::new(), Map::from_iter([("command".into(), json!(3))])] {
+                assert!(
+                    prepare_device(actor, "ene", "work.powershell", arguments).is_err(),
+                    "a command the call does not name is refused"
+                );
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// A declaration is refused at hello when a subject names a kind the host does
+/// not know, no argument its schema has, or more subjects than it may approve.
+#[test]
+fn a_capability_declares_subjects_its_schema_has_and_the_host_knows() {
+    let accepted = declaring(
+        "plugin.foo.click",
+        &["path"],
+        &[("path", w::SubjectKind::Path)],
+    );
+    assert!(grants::validate(std::slice::from_ref(&accepted)).is_ok());
+    let unknown = w::Capability {
+        subjects: vec![w::CapabilitySubject {
+            argument: "path".into(),
+            kind: 9.into(),
+            ..Default::default()
+        }],
+        ..accepted.clone()
+    };
+    let many: Vec<(&str, w::SubjectKind)> = vec![("path", w::SubjectKind::Path); 9];
+    for refused in [
+        // A kind no rule could ever match.
+        declaring(
+            "plugin.foo.click",
+            &["path"],
+            &[("path", w::SubjectKind::Unspecified)],
+        ),
+        unknown,
+        // An argument the schema does not have, and one with no name at all.
+        declaring(
+            "plugin.foo.click",
+            &["path"],
+            &[("command", w::SubjectKind::Command)],
+        ),
+        declaring("plugin.foo.click", &["path"], &[("", w::SubjectKind::Path)]),
+        declaring("plugin.foo.click", &["path"], &many),
+    ] {
+        assert!(
+            grants::validate(std::slice::from_ref(&refused)).is_err(),
+            "{refused:?}"
+        );
+    }
+}
+
+/// What a capability declares its arguments act on is part of the declaration a
+/// host keeps, so the same name and schema with another subject reads as
+/// re-declared. A capability that declares none keeps exactly its schema, as a
+/// record a database already holds does.
+#[test]
+fn a_changed_subject_declaration_is_another_declaration() {
+    let path = declaring(
+        "plugin.foo.click",
+        &["path"],
+        &[("path", w::SubjectKind::Path)],
+    );
+    let command = declaring(
+        "plugin.foo.click",
+        &["path"],
+        &[("path", w::SubjectKind::Command)],
+    );
+    let none = declaring("plugin.foo.click", &["path"], &[]);
+    let fingerprint =
+        |capability: &w::Capability| grants::fingerprint(std::slice::from_ref(capability));
+    assert_eq!(fingerprint(&path), fingerprint(&path.clone()));
+    assert_ne!(fingerprint(&path), fingerprint(&command));
+    assert_ne!(fingerprint(&path), fingerprint(&none));
+    assert_eq!(
+        fingerprint(&none),
+        [(none.name.clone(), none.schema_json.clone())],
+        "a declaration that names no subject is kept as its schema alone"
+    );
+}
+
+/// A capability whose subjects changed is another declaration: the allow the
+/// person gave the old one does not carry over, and its switch is theirs again.
+#[tokio::test]
+async fn a_capability_that_declares_another_subject_is_allowed_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            // A plugin tool, so one switch grants every tool of the group.
+            let declared = |kind| w::Capability {
+                group: "plugin.foo".into(),
+                ..declaring("plugin.foo.click", &["path"], &[("path", kind)])
+            };
+            join(actor, vec![declared(w::SubjectKind::Path)]).await?;
+            allow(actor, "plugin.foo.click").await?;
+            grant(actor, "plugin.foo").await?;
+            assert_eq!(asked(actor, "plugin.foo.click").await?, Gate::Allow);
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+            // The same tool now says its argument holds a command.
+            join(actor, vec![declared(w::SubjectKind::Command)]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Ask,
+                "a changed subject asks again"
+            );
+            assert!(
+                !actor.devices["laptop"].offers("plugin.foo.click"),
+                "the grant is the person's to give again"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
 }

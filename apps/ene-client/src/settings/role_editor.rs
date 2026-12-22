@@ -336,7 +336,7 @@ fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
             widgets::labeled_field(
                 field.label.clone(),
                 Picker {
-                    id: "role-setting",
+                    id: "role-setting".into(),
                     selected: saved
                         .get(&field.key)
                         .and_then(serde_json::Value::as_str)
@@ -457,7 +457,7 @@ fn pictures_setting(
             .child(widgets::labeled_field(
                 PICTURES_LABEL,
                 Picker {
-                    id: "role-pictures",
+                    id: "role-pictures".into(),
                     selected: selected.to_owned(),
                     placeholder: "自動",
                     choices: PICTURES
@@ -548,7 +548,7 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
             widgets::labeled_field(
                 "接続先",
                 Picker {
-                    id: "role-connection",
+                    id: "role-connection".into(),
                     selected: settings.connection.id.clone(),
                     placeholder: "接続先を選ぶ",
                     choices,
@@ -693,7 +693,7 @@ fn model_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Any
     block = block.child(widgets::labeled_field(
         "取得済みの候補から選択",
         Picker {
-            id: "role-model",
+            id: "role-model".into(),
             placeholder: "モデルを選択",
             selected,
             choices,
@@ -796,7 +796,6 @@ mod tests {
             },
         ];
         for (kind, adapter, plugin_id, dialogue, synthesis) in [
-            (w::ProviderKind::Search, "", "", false, false),
             (w::ProviderKind::McpStdio, "", "", false, false),
             (w::ProviderKind::Agent, "", "", false, false),
             (w::ProviderKind::Model, "voicevox", "", false, true),

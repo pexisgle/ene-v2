@@ -31,8 +31,7 @@ impl From<&CharacterConfig> for Location {
     }
 }
 
-/// One companion's place on this desktop. Older files also hold a `binding`
-/// the host once set, which is ignored.
+/// One companion's place on this desktop.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Saved {
     local: Location,

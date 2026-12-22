@@ -28,7 +28,7 @@ const ENV_PLACEHOLDER: &str = "環境変数（KEY=VALUE を改行区切り）";
 const HEADERS_PLACEHOLDER: &str = "カスタムヘッダー（Name: Value を改行区切り）";
 const CWD_PLACEHOLDER: &str = "作業ディレクトリ（cwd）";
 
-/// The two MCP transports; model and search connections have one kind each.
+/// The two MCP transports; a model connection has one kind of its own.
 const MCP_KINDS: [(w::ProviderKind, &str); 2] = [
     (w::ProviderKind::McpHttp, "MCP HTTP"),
     (w::ProviderKind::McpStdio, "MCP stdio"),
@@ -199,7 +199,7 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
     widgets::labeled_field(
         "接続方式",
         Picker {
-            id: "provider-kind",
+            id: "provider-kind".into(),
             selected: MCP_KINDS
                 .iter()
                 .find(|(k, _)| current == *k)
@@ -284,7 +284,7 @@ fn api_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEl
     widgets::labeled_field(
         "API",
         Picker {
-            id: "provider-compatible-api",
+            id: "provider-compatible-api".into(),
             placeholder: "API を選択",
             selected: selected.to_owned(),
             choices: COMPATIBLE_APIS
@@ -415,7 +415,7 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
     widgets::labeled_field(
         "サービス",
         Picker {
-            id: "provider-preset",
+            id: "provider-preset".into(),
             placeholder: "サービスを選ぶか、下の欄に直接入力",
             selected,
             choices,

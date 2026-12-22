@@ -146,10 +146,6 @@ async fn check(
             tools: tools.collect(),
             ..Default::default()
         });
-    } else if connection.kind == w::ProviderKind::Search {
-        crate::web_search::probe(models, &connection, cancel)
-            .await
-            .map_err(rpc)?;
     } else if let Some(selection) = request.model.into_option() {
         if selection.connection_id != connection.id {
             return Err(ConnectError::invalid_argument(

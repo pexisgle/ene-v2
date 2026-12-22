@@ -144,13 +144,11 @@ pub(crate) async fn read_avatar_file(path: PathBuf) -> Result<Vec<u8>> {
     read_avatar(&path).await
 }
 
-/// Writes the bundled material from `assets/` and completes the bundled
-/// companions, so a state created by an earlier version keeps up with what
-/// ships without losing anything the person set.
+/// Writes the bundled material from `assets/` and creates a bundled companion
+/// that is missing.
 ///
 /// The material is rewritten on every start, because it belongs to the assets.
-/// A companion is created when it is missing and otherwise only gains what it
-/// has none of: its avatar, name and profile stay as soon as they are set.
+/// A companion is created when it is missing and otherwise left alone.
 /// Whatever the person deleted stays deleted: `delete_record` marks it and
 /// this leaves the mark alone.
 pub(crate) async fn refresh_bundled(actor: &Actor, seeds: Vec<bundled::Seed>) -> Result<()> {
@@ -179,7 +177,7 @@ async fn refresh_material(
     Ok(())
 }
 
-/// Creates the bundled companion, or gives a stored one what it has none of.
+/// Creates the bundled companion when it is missing; a stored one is left alone.
 async fn refresh_companion(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     seed: &w::Companion,
@@ -187,73 +185,30 @@ async fn refresh_companion(
     if crate::configuration::dismissed(tx, "companion", &seed.id).await? {
         return Ok(());
     }
-    match store::get::<w::Companion>(tx, "companion", &seed.id).await? {
-        None => {
-            let mut creating = seed.clone();
-            store::put_setting(tx, &mut creating).await?;
-        }
-        Some(mut stored) => {
-            if fill_from_seed(&mut stored, seed) {
-                store::put_setting(tx, &mut stored).await?;
-            }
-        }
+    if store::get::<w::Companion>(tx, "companion", &seed.id)
+        .await?
+        .is_none()
+    {
+        let mut creating = seed.clone();
+        store::put_setting(tx, &mut creating).await?;
     }
     Ok(())
 }
 
-/// Gives a stored companion the bundled values it has none of; answers whether
-/// anything changed. A value the person set is never overwritten.
-fn fill_from_seed(stored: &mut w::Companion, seed: &w::Companion) -> bool {
-    let mut changed = false;
-    if stored.avatar.is_empty() && !seed.avatar.is_empty() {
-        stored.avatar.clone_from(&seed.avatar);
-        changed = true;
-    }
-    if stored.name.trim().is_empty() && !seed.name.is_empty() {
-        stored.name.clone_from(&seed.name);
-        changed = true;
-    }
-    let profiled = stored
-        .profile
-        .as_option()
-        .is_some_and(|profile| !blank_profile(profile));
-    let bundled = seed
-        .profile
-        .as_option()
-        .filter(|profile| !blank_profile(profile));
-    if !profiled && let Some(profile) = bundled {
-        stored.profile = Some(profile.clone()).into();
-        changed = true;
-    }
-    changed
-}
-
-/// Whether a profile says nothing at all, so the bundled one may fill it.
-fn blank_profile(profile: &w::Profile) -> bool {
-    profile.persona.trim().is_empty()
-        && profile.speech.trim().is_empty()
-        && profile.facets.is_empty()
-        && profile.examples.is_empty()
-        && profile.background.is_empty()
-        && profile.expressions.is_empty()
-}
-
-/// Stores every avatar that is still named by a file path (bundled ones, and
-/// those saved by earlier versions) under its ID, then deletes the stored
-/// models nothing uses any more. `bundled` are the host's own copies, which an
-/// earlier version named relative to the assets folder.
-pub(crate) async fn settle_avatars(actor: &Actor, bundled: &[PathBuf]) -> Result<()> {
+/// Stores every avatar that is still named by a file path under its ID, then
+/// deletes the stored models nothing uses any more.
+pub(crate) async fn settle_avatars(actor: &Actor) -> Result<()> {
     let avatars = actor.state.join("avatars");
     let mut tx = actor.db.begin().await?;
     let mut used = std::collections::HashSet::new();
     for mut character in store::list::<w::Character>(&mut tx, "character").await? {
-        if adopt(&avatars, &mut character.avatar, bundled) {
+        if adopt(&avatars, &mut character.avatar) {
             store::put(&mut tx, "character", &character.id.clone(), &character).await?;
         }
         used.insert(character.avatar);
     }
     for mut companion in store::list::<w::Companion>(&mut tx, "companion").await? {
-        if adopt(&avatars, &mut companion.avatar, bundled) {
+        if adopt(&avatars, &mut companion.avatar) {
             store::put_setting(&mut tx, &mut companion).await?;
         }
         used.insert(companion.avatar);
@@ -272,16 +227,12 @@ pub(crate) async fn settle_avatars(actor: &Actor, bundled: &[PathBuf]) -> Result
 }
 
 /// Turns a path into an ID; answers whether `avatar` changed.
-fn adopt(avatars: &Path, avatar: &mut String, bundled: &[PathBuf]) -> bool {
+fn adopt(avatars: &Path, avatar: &mut String) -> bool {
     if avatar.is_empty() || is_avatar_id(avatar) {
         return false;
     }
-    let path = match avatar.strip_prefix("assets/") {
-        Some(rest) => bundled.iter().find(|path| path.ends_with(rest)).cloned(),
-        None => Some(PathBuf::from(&*avatar)),
-    };
-    *avatar = path
-        .and_then(|path| std::fs::read(path).ok())
+    *avatar = std::fs::read(&*avatar)
+        .ok()
         .filter(|bytes| bytes.len() <= MAX_AVATAR_BYTES)
         .and_then(|bytes| store_avatar(avatars, &bytes).ok())
         .unwrap_or_default();
@@ -509,18 +460,7 @@ mod tests {
             .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
             .await?;
         assert_eq!(avatar, id);
-        // A name an earlier version saved, and files nothing uses.
-        host.call(|actor| {
-            Box::pin(async move {
-                let mut companion = actor.companion("ene").await?;
-                companion.avatar = "assets/characters/ene/ENE.vrm".into();
-                let mut tx = actor.db.begin().await?;
-                store::put_setting(&mut tx, &mut companion).await?;
-                tx.commit().await?;
-                Ok(())
-            })
-        })
-        .await?;
+        // Files nothing uses.
         let avatars = dir.path().join("avatars");
         std::fs::write(avatars.join(format!("{}.vrm", "0".repeat(64))), b"unused")?;
         std::fs::write(avatars.join("left.tmp"), b"partial")?;
@@ -583,44 +523,6 @@ mod tests {
             .profile
             .as_option()
             .map_or_else(String::new, |profile| profile.persona.clone()))
-    }
-
-    #[tokio::test]
-    async fn a_stored_bundled_companion_gains_the_avatar_and_profile_it_lacks() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        // What an earlier version left behind: a companion with neither.
-        host.call(|actor| {
-            Box::pin(async move {
-                let mut companion = actor.companion("ene").await?;
-                companion.avatar.clear();
-                companion.name.clear();
-                companion.profile = Default::default();
-                let mut tx = actor.db.begin().await?;
-                store::put_setting(&mut tx, &mut companion).await?;
-                tx.commit().await?;
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        let (avatar, name, persona) = host
-            .call(|actor| {
-                Box::pin(async move {
-                    let companion = actor.companion("ene").await?;
-                    Ok((companion.avatar, companion.name, persona(actor).await?))
-                })
-            })
-            .await?;
-        assert!(is_avatar_id(&avatar), "{avatar}");
-        assert_eq!((name.as_str(), persona.as_str()), ("エネ", "明るい"));
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
     }
 
     #[tokio::test]
@@ -791,7 +693,7 @@ mod tests {
             (name.as_str(), persona.as_str()),
             ("新しい名前", "新しい人格")
         );
-        // The companion follows the seed only where it is still empty.
+        // The stored companion is left alone.
         assert_eq!(companion, "エネ");
         host.shutdown.cancel();
         running.await?;

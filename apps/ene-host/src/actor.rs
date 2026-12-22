@@ -241,7 +241,7 @@ impl Actor {
         actor.restore(seeds).await?;
         let (initialized, mut ready) = oneshot::channel();
         let running = tokio::spawn(async move {
-            // Register packages and migrate receivers before a schedule or embedding job can run.
+            // Finish starting up before a schedule or embedding job can run.
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => return,
@@ -346,9 +346,8 @@ impl Actor {
     /// Brings the state in line with the bundled characters.
     ///
     /// The bundled material is written from `assets/` on every start, and a
-    /// bundled companion is created when it is missing or completed where it
-    /// is still empty. A record the person deleted is left out, and a value
-    /// they set is never overwritten.
+    /// bundled companion is created when it is missing. A record the person
+    /// deleted is left out.
     async fn seed(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
         self.bundled_ids = seeds
             .iter()
@@ -358,14 +357,9 @@ impl Actor {
     }
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        crate::configuration::providers::split_openai_compatible(&self.db).await?;
-        let bundled: Vec<std::path::PathBuf> = seeds
-            .iter()
-            .map(|seed| seed.character.avatar.clone().into())
-            .collect();
         self.seed(seeds).await?;
         std::fs::create_dir_all(self.state.join("avatars"))?;
-        crate::character::settle_avatars(self, &bundled).await?;
+        crate::character::settle_avatars(self).await?;
         let mut db = self.db.acquire().await?;
         let companions = store::list::<w::Companion>(&mut db, "companion").await?;
         let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;

@@ -39,7 +39,11 @@ pub(super) async fn invoke(
     }
 }
 
-async fn dispatch(host: &Host, context: &WorkContext, action: Action) -> Result<ToolOutput> {
+async fn dispatch(
+    host: &Host,
+    context: &WorkContext,
+    action: PermissionIntent,
+) -> Result<ToolOutput> {
     let response = host.run_device(&context.operation, action).await?;
     Ok(output(response, context.image_input))
 }

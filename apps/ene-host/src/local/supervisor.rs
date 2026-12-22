@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -18,16 +18,35 @@ use crate::error::ApiError;
 
 /// Where a running server listens and the key it requires.
 ///
-/// Every copy holds the server: while one is alive, as in a model a work run
-/// is still answering through, the server is neither stopped for idleness nor
-/// to make room for another.
+/// Every copy may be kept for as long as its holder likes - a cached model, a
+/// work run still waiting on an approval - and keeps nothing alive: a server is
+/// protected only by the [`Lease`] each request in flight holds, so the idle
+/// time to live runs between requests, as it does for llama-swap.
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
     /// `http://127.0.0.1:<port>`; llama.cpp's OpenAI API is under `/v1`.
     pub url: String,
     pub key: Option<String>,
-    lease: Arc<()>,
+    /// The requests in flight, which only the [`Server`] itself keeps alive: a
+    /// copy of an endpoint upgrades nothing and so holds nothing.
+    requests: Weak<()>,
 }
+
+impl Endpoint {
+    /// Holds the server for as long as the lease lives: one request to it, and
+    /// the body that answers it.
+    pub(crate) fn hold(&self) -> Option<Lease> {
+        self.requests.upgrade()
+    }
+
+    /// Whether a request to this server is in flight.
+    fn leased(&self) -> bool {
+        self.requests.strong_count() > 1
+    }
+}
+
+/// One request in flight to a local server: dropping it ends the hold.
+pub(crate) type Lease = Arc<()>;
 
 impl PartialEq for Endpoint {
     fn eq(&self, other: &Self) -> bool {
@@ -72,6 +91,9 @@ struct Server {
     memory_mb: u64,
     child: Box<dyn ChildWrapper>,
     endpoint: Endpoint,
+    /// The one handle the endpoint's leases are counted beside: a copy of the
+    /// endpoint holds the weak one and so keeps nothing alive.
+    _serving: Arc<()>,
     last_used: Instant,
     ready: bool,
     gpu: bool,
@@ -94,9 +116,9 @@ impl Server {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Whether anyone outside the supervisor still holds this server.
+    /// Whether a request to this server is in flight.
     fn leased(&self) -> bool {
-        Arc::strong_count(&self.endpoint.lease) > 1
+        self.endpoint.leased()
     }
 
     /// What the server looks like from outside, whether or not it is alive.
@@ -152,7 +174,7 @@ impl Supervisor {
             } else {
                 servers.remove(&id);
                 if !launch.resident {
-                    evict(&mut servers, &launch);
+                    evict(&mut servers, &launch)?;
                 }
                 let server = spawn(&launch)?;
                 let endpoint = server.endpoint.clone();
@@ -267,8 +289,10 @@ struct Occupant {
 /// until its model fits the budget that placement allows.
 ///
 /// A CPU-placed speech model and a GPU-placed chat model draw on two different
-/// pools, so one never evicts the other.
-fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) {
+/// pools, so one never evicts the other. When the memory does not fit even
+/// after every evictable server has gone, the ones left are resident or in
+/// use, and the launch is refused rather than overcommitting the machine.
+fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) -> Result<()> {
     let budget_mb = if launch.gpu {
         launch.gpu_budget_mb
     } else {
@@ -286,16 +310,30 @@ fn evict(servers: &mut HashMap<String, Server>, launch: &Launch) {
             last_used: server.last_used,
         })
         .collect();
-    for id in evictions(&occupants, budget_mb, launch.memory_mb, launch.gpu) {
+    let stopped =
+        evictions(&occupants, budget_mb, launch.memory_mb, launch.gpu).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the model does not fit the memory budget while other models are in use"
+            )
+        })?;
+    for id in stopped {
         servers.remove(&id);
     }
+    Ok(())
 }
 
 /// The servers to stop, oldest first, so that `needed_mb` fits `budget_mb`
-/// beside the on-demand servers already placed on `gpu`.
-fn evictions(occupants: &[Occupant], budget_mb: u64, needed_mb: u64, gpu: bool) -> Vec<String> {
+/// beside the on-demand servers already placed on `gpu`; `None` when it cannot
+/// be made to fit. Zero is no limit, and a resident or leased server is never
+/// stopped.
+fn evictions(
+    occupants: &[Occupant],
+    budget_mb: u64,
+    needed_mb: u64,
+    gpu: bool,
+) -> Option<Vec<String>> {
     if budget_mb == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let placed = |occupant: &&Occupant| occupant.gpu == gpu;
     let mut used: u64 = occupants
@@ -318,7 +356,7 @@ fn evictions(occupants: &[Occupant], budget_mb: u64, needed_mb: u64, gpu: bool) 
         used = used.saturating_sub(occupant.memory_mb);
         stopped.push(occupant.id.clone());
     }
-    stopped
+    (used + needed_mb <= budget_mb).then_some(stopped)
 }
 
 fn free_port() -> Result<u16> {
@@ -534,6 +572,7 @@ fn spawn(launch: &Launch) -> Result<Server> {
             "the local server could not be started",
         )
     })?;
+    let serving = Arc::new(());
     Ok(Server {
         id: launch.id.clone(),
         engine: launch.engine,
@@ -542,8 +581,9 @@ fn spawn(launch: &Launch) -> Result<Server> {
         endpoint: Endpoint {
             url: format!("http://127.0.0.1:{port}"),
             key,
-            lease: Arc::default(),
+            requests: Arc::downgrade(&serving),
         },
+        _serving: serving,
         last_used: Instant::now(),
         ready: false,
         gpu: launch.gpu,
@@ -771,6 +811,69 @@ mod tests {
         }
     }
 
+    /// What `evictions` stops for a launch that fits.
+    fn stopped(occupants: &[Occupant], budget_mb: u64, needed_mb: u64, gpu: bool) -> Vec<String> {
+        evictions(occupants, budget_mb, needed_mb, gpu).expect("the launch fits")
+    }
+
+    fn endpoint(url: &str, serving: &Arc<()>) -> Endpoint {
+        Endpoint {
+            url: url.into(),
+            key: None,
+            requests: Arc::downgrade(serving),
+        }
+    }
+
+    /// A server is protected only by a request in flight: a copy of its endpoint,
+    /// left in a cached model or a run waiting on an approval, keeps nothing
+    /// alive, however long it is kept.
+    #[test]
+    fn a_copy_of_an_endpoint_keeps_nothing_alive_and_a_lease_does() {
+        let serving = Arc::new(());
+        let endpoint = endpoint("http://127.0.0.1:4100", &serving);
+        let kept = endpoint.clone();
+        assert!(!endpoint.leased(), "a copy is no request in flight");
+        let lease = endpoint.hold().expect("the server is running");
+        assert!(endpoint.leased(), "a held lease is a request in flight");
+        drop(lease);
+        assert!(!endpoint.leased(), "the request ended");
+        drop(kept);
+    }
+
+    #[test]
+    fn a_launch_that_cannot_fit_the_budget_is_refused() {
+        let now = Instant::now();
+        let mut held = occupant(
+            "gemma-4-e4b",
+            6000,
+            true,
+            false,
+            now - Duration::from_secs(600),
+        );
+        held.leased = true;
+        let occupants = [held, occupant("qwen3.5-4b", 3000, true, false, now)];
+        // Stopping the idle server leaves 6000 MB in use, so a 4000 MB model
+        // does not fit an 8000 MB budget beside it.
+        assert!(
+            evictions(&occupants, 8000, 4000, true).is_none(),
+            "the launch must be refused rather than overcommit the machine"
+        );
+        // The same launch fits a second later, once that request is over.
+        let free = [occupant(
+            "gemma-4-e4b",
+            6000,
+            true,
+            false,
+            now - Duration::from_secs(600),
+        )];
+        assert_eq!(stopped(&free, 8000, 4000, true), ["gemma-4-e4b"]);
+        // A resident model is never stopped either, and weighs nothing.
+        let resident = [occupant("qwen3.5-4b", 4000, true, true, now)];
+        assert!(evictions(&resident, 3000, 4000, true).is_none());
+        // Zero is no limit at all.
+        assert_eq!(stopped(&occupants, 0, 4000, true), [] as [&str; 0]);
+    }
+
     #[test]
     fn a_server_still_in_use_is_never_evicted() {
         let now = Instant::now();
@@ -783,7 +886,7 @@ mod tests {
         );
         held.leased = true;
         let idle = occupant("qwen3.5-4b", 4000, true, false, now);
-        assert_eq!(evictions(&[held, idle], 8000, 4000, true), ["qwen3.5-4b"]);
+        assert_eq!(stopped(&[held, idle], 8000, 4000, true), ["qwen3.5-4b"]);
     }
 
     #[test]
@@ -805,24 +908,24 @@ mod tests {
         // A CPU-placed speech model weighs only the CPU pool, where the model
         // the person is talking to does not live.
         assert_eq!(
-            evictions(&occupants, 4000, 500, false),
+            stopped(&occupants, 4000, 500, false),
             ["whisper-small"],
             "the least recently used CPU model goes first"
         );
         assert_eq!(
-            evictions(&occupants, 4000, 1400, false),
+            stopped(&occupants, 4000, 1400, false),
             ["whisper-small", "qwen3-asr-1.7b"],
             "no GPU-placed model is ever weighed"
         );
         // A GPU-placed chat model leaves the CPU pool alone entirely.
-        assert_eq!(evictions(&occupants, 8000, 4000, true), [] as [&str; 0]);
-        assert_eq!(evictions(&occupants, 5000, 4000, true), ["qwen3.5-4b"]);
-        // Resident models are never handed to the eviction, however tight the
-        // budget: only the two on-demand CPU models are weighed at all.
-        assert_eq!(
-            evictions(&occupants, 1, 4000, false),
-            ["whisper-small", "qwen3-asr-1.7b"]
-        );
-        assert_eq!(evictions(&occupants, 0, 4000, false), [] as [&str; 0]);
+        assert_eq!(stopped(&occupants, 8000, 4000, true), [] as [&str; 0]);
+        assert_eq!(stopped(&occupants, 5000, 4000, true), ["qwen3.5-4b"]);
+        // A resident model weighs nothing: the 420 MB one on the CPU pool is not
+        // counted here, or the second model would go as well.
+        assert_eq!(stopped(&occupants, 4000, 1000, false), ["whisper-small"]);
+        // Nothing evictable is left, so a launch that still does not fit is
+        // refused rather than overcommitted.
+        assert!(evictions(&occupants, 1, 4000, false).is_none());
+        assert_eq!(stopped(&occupants, 0, 4000, false), [] as [&str; 0]);
     }
 }

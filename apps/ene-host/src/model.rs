@@ -115,8 +115,6 @@ pub(crate) struct Model {
     pub(crate) endpoint: String,
     /// The prompt-cache routing key of the conversation this model serves.
     cache_key: String,
-    /// Keeps a local server running while this model is in use.
-    _local: Option<crate::local::Endpoint>,
 }
 
 /// How a model is spoken to, decided once when it is resolved. Every role
@@ -195,12 +193,6 @@ fn compatible_config(endpoint: &str, sakura: bool) -> OpenAIConfig {
     } else {
         OpenAIConfig::new(PLACEHOLDER_KEY).with_base_url(endpoint)
     }
-}
-
-/// Whether `endpoint` is OpenAI's own API rather than another server that
-/// speaks its protocol.
-pub(crate) fn openai_api(endpoint: &str) -> bool {
-    url::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.openai.com"))
 }
 
 /// The API an `openai-compatible` connection is reached on. A compatible
@@ -435,7 +427,6 @@ impl Models {
             adapter,
             http,
             endpoint: base,
-            _local: None,
         })
     }
 
@@ -459,12 +450,17 @@ impl Models {
             Engine::Llama | Engine::Speech => format!("{}/v1", running.url),
         };
         let endpoint = url::Url::parse(&base)?;
-        let http = DynHttpClient::new(transport::ConnectionHttp::new(
-            &connection,
-            &endpoint,
-            running.key.as_deref(),
-            self.http.clone(),
-        )?);
+        // Every request this model makes holds the server it reaches: the model
+        // outliving a request keeps nothing running.
+        let http = DynHttpClient::new(
+            transport::ConnectionHttp::new(
+                &connection,
+                &endpoint,
+                running.key.as_deref(),
+                self.http.clone(),
+            )?
+            .serving(Some(running)),
+        );
         // A model the host runs itself reads pictures when its engine holds
         // them: the person may turn that off, but no setting gives an engine
         // what it does not have.
@@ -500,7 +496,6 @@ impl Models {
             input_limit: None,
             http,
             endpoint: base,
-            _local: Some(running),
         })
     }
 

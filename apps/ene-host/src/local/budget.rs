@@ -120,10 +120,7 @@ impl Budget {
 
     /// Everything on-demand models may hold at once. Each placement is held to
     /// its own ceiling, so the servers weigh the two halves separately.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the servers weigh each placement separately")
-    )]
+    #[cfg(test)]
     pub(crate) fn on_demand_mb(&self) -> u64 {
         self.on_demand_cpu_mb + self.on_demand_gpu_mb
     }

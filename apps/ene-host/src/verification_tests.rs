@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use connectrpc::ErrorCode;
-use ene_core::policy::Action;
+use ene_core::policy::PermissionIntent;
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
 
 async fn start(path: &std::path::Path) -> Result<(Host, tokio::task::JoinHandle<()>)> {
@@ -152,7 +152,7 @@ async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
     let mut events = host
         .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
         .await?;
-    let action = Action::new(
+    let action = PermissionIntent::new(
         "fixture",
         "write_note",
         serde_json::from_value(serde_json::json!({"text":"a note"}))?,
@@ -275,19 +275,21 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
         brief: "watch the active window".into(),
         cancel: host.shutdown.child_token(),
     };
-    let authorization = host.authorize(&operation, approved.clone()).await?;
+    // The approval is verified before `dispatch` is reached; what the device
+    // sees is decided by its own check of the capability it still offers.
+    let _authorization = host.authorize(&operation, approved.clone()).await?;
     host.call(move |actor| {
         Box::pin(async move {
             if let Some(changed) = changed {
                 assert!(
-                    crate::device::dispatch(actor, &operation, &changed, &authorization)
+                    crate::device::dispatch(actor, &operation, &changed)
                         .await
                         .is_err()
                 );
             }
             operation.cancel.cancel();
             assert!(
-                crate::device::dispatch(actor, &operation, &approved, &authorization)
+                crate::device::dispatch(actor, &operation, &approved)
                     .await
                     .is_err()
             );
@@ -312,7 +314,7 @@ async fn cancelling_dialogue_removes_its_pending_approval_and_publishes_the_snap
             cancel: cancel.clone(),
             partial_text: String::new(),
         });
-        let action = Action::new("fixture-desktop", "body.motion", Default::default())?
+        let action = PermissionIntent::new("fixture-desktop", "body.motion", Default::default())?
             .on_device("fixture-desktop", generation);
         let mut pending = crate::approval::ask(actor, &Operation {
             companion: "ene".into(),

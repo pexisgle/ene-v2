@@ -1,13 +1,13 @@
 //! Approval cards inside the bubble: risk, arguments and the three answers.
 //!
-//! Approve is the only solid berry action. Deny is a soft pastel refusal, and
-//! `次回から常に承認`, shown only when the host offers a rule, names exactly
-//! what that rule allows. It is a ghost pill below both so a mis-click cannot grant a
-//! standing permission.
+//! Everything the card says comes from the host's `Approval` fields, so a host
+//! that adds an operation needs no client release for its card to read
+//! correctly. Approve is the only solid berry action; `次回から常に承認`, shown
+//! only when the host offers a rule, is a ghost pill below both so a mis-click
+//! cannot grant a standing permission.
 //!
-//! The details of the current card scroll, but its answers never do: a card
-//! whose arguments outgrew the window would otherwise push its buttons out of
-//! reach. The cards waiting behind it are listed by name and take their turn.
+//! The details of the current card scroll, but its answers never do. The cards
+//! waiting behind it are listed by title and take their turn.
 
 use super::*;
 use crate::ui::widgets::{ButtonStyle, pill_button, status_pill};
@@ -19,16 +19,14 @@ enum Risk {
     High,
 }
 
-/// The human name of an operation and the risk it usually carries.
-fn operation_label(operation: &str) -> (&'static str, Risk) {
-    match operation {
-        "work.read" | "work.grep" | "work.find" | "work.ls" => ("フォルダーの読み取り", Risk::Low),
-        "work.write" | "work.edit" => ("ファイルの変更", Risk::Medium),
-        "web_search" => ("Web 検索", Risk::Low),
-        name if name.contains("delete") || name.contains("remove") || name.contains("exec") => {
-            ("危険な操作", Risk::High)
-        }
-        _ => ("外部ツールの実行", Risk::Medium),
+/// The risk the host declared for the call: read-only is low, a command high,
+/// and everything else reads as the middle choice rather than being guessed
+/// from the operation name.
+fn risk_of(card: &w::Approval) -> Risk {
+    match card.risk.as_known() {
+        Some(w::ApprovalRisk::ReadOnly) => Risk::Low,
+        Some(w::ApprovalRisk::Command) => Risk::High,
+        _ => Risk::Medium,
     }
 }
 
@@ -37,8 +35,23 @@ impl Risk {
         match self {
             Self::Low => "読み取り",
             Self::Medium => "変更・送信",
-            Self::High => "高リスク操作",
+            Self::High => "コマンド実行",
         }
+    }
+}
+
+/// The name the host gave, or the raw identifier when it left the name empty.
+fn or_identifier<'a>(name: &'a str, identifier: &'a str) -> &'a str {
+    if name.is_empty() { identifier } else { name }
+}
+
+/// How long "allow for this run" lasts, in the words of the button: the run
+/// the call belongs to, or the conversation turn when the host scoped it
+/// smaller. An unset scope reads as the run.
+fn grant_label(card: &w::Approval) -> &'static str {
+    match card.grant_scope.as_known() {
+        Some(w::GrantScope::Turn) => "この応答の間は許可",
+        _ => "この作業の間は許可",
     }
 }
 
@@ -57,9 +70,6 @@ fn risk_colors(risk: Risk, theme: &Theme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla
 }
 
 /// The pending approvals: the current card, with the ones behind it named.
-///
-/// The choices of the current card are the last thing in the column and never
-/// scroll, so `承認` and `拒否` stay visible however tall its arguments are.
 pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::AnyElement {
     let mut pending = window.snapshot.approvals.iter();
     let Some(current) = pending.next() else {
@@ -67,8 +77,7 @@ pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::Any
     };
     let further = pending.collect::<Vec<_>>();
     let theme = Theme::strawberry_milk();
-    let (_, risk) = operation_label(&current.operation);
-    let (_, _, border) = risk_colors(risk, &theme);
+    let (_, _, border) = risk_colors(risk_of(current), &theme);
     div()
         .flex_1()
         .min_h_0()
@@ -96,15 +105,13 @@ pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::Any
         .into_any_element()
 }
 
-/// What the card is about: the operation, who asked and the arguments.
 fn details(
     window: &Window,
     card: &w::Approval,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> gpui::AnyElement {
-    let (op_title, risk) = operation_label(&card.operation);
-    let (badge_bg, badge_fg, _) = risk_colors(risk, theme);
+    let risk = risk_of(card);
     let expanded = window.expanded_approvals.contains(&card.id);
     let companion = window
         .snapshot
@@ -116,26 +123,19 @@ fn details(
         .flex_shrink_0()
         .v_flex()
         .gap(px(8.))
-        .child(header(
-            op_title,
-            &card.operation,
-            risk.label(),
-            badge_bg,
-            badge_fg,
-            theme,
-        ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(format!("{companion} · 接続先: {}", card.receiver)),
-        )
+        .child(header(card, risk, theme))
+        .child(div().text_xs().text_color(theme.ink_muted).child(format!(
+            "{companion} · 接続先: {}",
+            or_identifier(&card.receiver_label, &card.receiver)
+        )))
+        .when(!card.subjects.is_empty(), |this| {
+            this.child(subjects_block(card, theme))
+        })
         .child(arguments_toggle(card, expanded, theme, cx))
         .when(expanded, |this| this.child(arguments_block(card, theme)))
         .into_any_element()
 }
 
-/// The answers of the current card, pinned below the scrolling details.
 fn choices(
     window: &Window,
     card: &w::Approval,
@@ -156,7 +156,6 @@ fn choices(
         .into_any_element()
 }
 
-/// The cards behind the current one, which take their turn once it is answered.
 fn waiting(cards: &[&w::Approval], theme: &Theme) -> gpui::Div {
     div()
         .flex_shrink_0()
@@ -172,22 +171,15 @@ fn waiting(cards: &[&w::Approval], theme: &Theme) -> gpui::Div {
                 .child(format!("ほかに {} 件の確認待ち", cards.len())),
         )
         .children(cards.iter().map(|card| {
-            let (op_title, _) = operation_label(&card.operation);
             div()
                 .text_xs()
                 .text_color(theme.ink_placeholder)
-                .child(format!("{op_title} · {}", card.operation))
+                .child(or_identifier(&card.title, &card.operation).to_owned())
         }))
 }
 
-fn header(
-    op_title: &'static str,
-    operation: &str,
-    risk_label: &'static str,
-    badge_bg: gpui::Hsla,
-    badge_fg: gpui::Hsla,
-    theme: &Theme,
-) -> gpui::Div {
+fn header(card: &w::Approval, risk: Risk, theme: &Theme) -> gpui::Div {
+    let (badge_bg, badge_fg, _) = risk_colors(risk, theme);
     div()
         .h_flex()
         .justify_between()
@@ -196,19 +188,44 @@ fn header(
             div()
                 .flex_1()
                 .min_w_0()
-                .h_flex()
-                .gap(px(6.))
-                .child(icon(Icon::Shield, 14., badge_fg))
+                .v_flex()
+                .gap(px(2.))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .truncate()
-                        .child(format!("{op_title} · {operation}")),
+                        .h_flex()
+                        .gap(px(6.))
+                        .child(icon(Icon::Shield, 14., badge_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.ink)
+                                .child(or_identifier(&card.title, &card.operation).to_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.ink_placeholder)
+                        .child(card.operation.clone()),
                 ),
         )
-        .child(status_pill(risk_label, None, badge_bg, badge_fg))
+        .child(status_pill(risk.label(), None, badge_bg, badge_fg))
+}
+
+/// What the call acts on, as the tool declared it: one subject per line.
+fn subjects_block(card: &w::Approval, theme: &Theme) -> gpui::Div {
+    div()
+        .v_flex()
+        .gap(px(2.))
+        .children(card.subjects.iter().map(|subject| {
+            div()
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(subject.clone())
+        }))
 }
 
 fn arguments_toggle(
@@ -271,7 +288,7 @@ fn answers(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Div
             row.child(answer_button(
                 card,
                 w::approval_answer::Choice::AllowForRun,
-                "この作業の間は許可",
+                grant_label(card),
                 ButtonStyle::new(Tone::Ghost).icon(Icon::Check),
                 cx,
             ))
@@ -293,7 +310,6 @@ fn answers(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Div
         )
 }
 
-/// The standing permission of the current card.
 fn standing_answer(
     window: &Window,
     card: &w::Approval,
@@ -351,4 +367,74 @@ fn answer(window: &mut Window, id: &str, choice: w::approval_answer::Choice) {
         return;
     }
     window.expanded_approvals.remove(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The risk is the host's declaration, never a guess from the operation name.
+    #[test]
+    fn risk_comes_from_the_host() {
+        let risk = |declared: w::ApprovalRisk| {
+            risk_of(&w::Approval {
+                risk: declared.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(risk(w::ApprovalRisk::ReadOnly), Risk::Low);
+        assert_eq!(risk(w::ApprovalRisk::Change), Risk::Medium);
+        assert_eq!(risk(w::ApprovalRisk::Command), Risk::High);
+        assert_eq!(risk(w::ApprovalRisk::Unspecified), Risk::Medium);
+        // An unset risk and a value this build does not know read as a change.
+        assert_eq!(risk_of(&w::Approval::default()), Risk::Medium);
+        assert_eq!(
+            risk_of(&w::Approval {
+                risk: 99.into(),
+                ..Default::default()
+            }),
+            Risk::Medium
+        );
+    }
+
+    /// An empty title or receiver label falls back to the raw identifier.
+    #[test]
+    fn an_empty_host_label_falls_back_to_the_identifier() {
+        for (name, identifier, expected) in [
+            ("", "work.grep", "work.grep"),
+            (
+                "ファイル内の文字を検索",
+                "work.grep",
+                "ファイル内の文字を検索",
+            ),
+            (
+                "",
+                "9f86d081884c7d659a2feaa0c55ad015",
+                "9f86d081884c7d659a2feaa0c55ad015",
+            ),
+            ("この端末", "9f86d081884c7d659a2feaa0c55ad015", "この端末"),
+        ] {
+            assert_eq!(or_identifier(name, identifier), expected);
+        }
+    }
+
+    /// The run button names the scope the host declared.
+    #[test]
+    fn the_run_button_names_its_scope() {
+        for (scope, expected) in [
+            (w::GrantScope::Run, "この作業の間は許可"),
+            (w::GrantScope::Turn, "この応答の間は許可"),
+            (w::GrantScope::Unspecified, "この作業の間は許可"),
+        ] {
+            assert_eq!(
+                grant_label(&w::Approval {
+                    grant_scope: scope.into(),
+                    ..Default::default()
+                }),
+                expected
+            );
+        }
+        // An unset scope reads as the run.
+        assert_eq!(grant_label(&w::Approval::default()), "この作業の間は許可");
+    }
 }

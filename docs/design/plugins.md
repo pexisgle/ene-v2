@@ -43,8 +43,6 @@
 | `local` | ホストが導入・起動する llama.cpp / whisper.cpp（[ローカル推論ランタイム](local-models.md)）。接続先は固定の `local://ene` |
 | `plugin` | プラグインの子プロセス（接続の `plugin_id` と `provider` で指定） |
 
-`openai-compatible` ができる前は互換サーバーも `openai` でした。ホストは起動時に、`api.openai.com` 以外を指す `openai` の接続を `openai-compatible` へ移し、保存済みの API キーとメモリーのベクトルはそのまま使い続けます。
-
 ```jsonc
 {
   "id": "acme",                // 英小文字・数字・ハイフン。フォルダー名と同じ
@@ -66,11 +64,36 @@
 ```
 
 `kinds` は `llm`・`embedding`・`tts`・`stt` から選びます。各プロバイダーは `api` か `command` のどちらか一方を持ちます。`api` の `openai` は OpenAI のプロトコルを話す独自サーバーを表し、接続の `adapter` は `openai-compatible` になります。
-`command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か PATH 上のコマンドです。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
+`command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か、パスを含まないコマンド名（ホストの実行ファイルの隣、次に PATH から探す）です。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
 子プロセスはプラグインフォルダーで起動し、ホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
 `streaming_tts` は任意で、既定は false です。読み上げのプロバイダーがこれを true にすると、ホストは一文ごとの `synthesize` ではなく、発話全体を一つの `synthesize/open` のセッションで読み上げます（下記）。
 
 `mcp_servers` は有効な間、ホストの作業に stdio の MCP サーバーとして加わります。`agents` は設定画面のプリセットに並び、選ぶとその ACP エージェントを動かす接続（種類 `AGENT`）になります。
+手動で登録した MCP 接続とプラグインの MCP サーバーは、ホストの中で一つの一覧（受け手 `mcp/<接続 ID>` と `plugin/<プラグイン ID>.<サーバー名>`）として扱います。呼び出しの直前には、ツールの一覧を作ったときのサーバー（manifest・設定・有効かどうか）と今のサーバーが同じかを確かめ、変わっていれば呼び出しません。
+
+#### プラグインの設定（`user_config`）
+
+API キーや接続先のように利用者が決める値は、`user_config` に宣言します。設定画面は宣言から入力欄を作り、値を `${user_config.<キー>}` として `mcp_servers` の `env` と `command` に埋め込みます。
+
+```jsonc
+"user_config": {
+  "provider": { "title": "検索サービス", "choices": ["mwmbl", "brave"], "default": "mwmbl", "required": true },
+  "api_key":  { "title": "API キー", "sensitive": true }
+},
+"mcp_servers": { "search": { "command": ["ene-web-search"],
+  "env": { "PROVIDER": "${user_config.provider}", "API_KEY": "${user_config.api_key}" } } }
+```
+
+- キーは英小文字・数字・`_`。`default` は `choices` の一つでなければならず、`sensitive` は `choices` とも `default` とも併用できません。宣言していないキーの参照は manifest の誤りです。
+- `sensitive` の値は OS のキーチェーン（`plugin/<ID>/<キー>`）に保存し、設定画面へは「設定済みかどうか」だけを返します。キーチェーンを読むのは MCP サーバーを起動するときだけです。秘密の値は `env` にだけ埋め込めます（`command` に書くと manifest の誤り。コマンドラインはほかのプロセスから見えるため）。
+- `required` の値が未入力のプラグインは、理由を設定画面に出し、MCP サーバーを起動しません。
+- 値を変えると、そのプラグインへの許可（「常に許可」と「この作業の間は許可」）と確認待ちのカードは取り消され、MCP サーバーは新しい値で起動し直します。
+
+形は MCPB（旧 DXT）の `user_config` に合わせました。比べたほかの方式は、VS Code の `inputs`（起動のたびに入力を求める。秘密を保存しない代わりに常駐サーバーと相性が悪い）、Goose の `env_keys`（キーリングに保存するが選択肢や説明を持てない）、Claude Code の `.mcp.json` の環境変数展開（利用者が自分で環境変数を用意する必要がある）です。MCPB の形は秘密の保存・選択肢・説明を一つの宣言で持て、既存の MCPB 拡張の manifest とも対応が取りやすいため選びました（選択肢 `choices` は ene で足したもの）。
+
+#### 同梱のホストプラグイン
+
+ホストの実行ファイルと同じ場所の `host-plugins/` に置いたものは同梱のホストプラグインです。状態フォルダーの `plugins/` と同じ処理で読み込み、違いは置き場所が読み取り専用であることだけです（同じ ID の取り込みと削除はできない）。同梱のプラグインは利用者が有効にするまで動きません。`command` の先頭がパスを含まない名前のときは、まずホストの実行ファイルの隣を、次に PATH を探します。同梱の例は [Web 検索](../../host-plugins/web-search/) です。
 
 | 種類 | 追加できるもの | 仕組み |
 | --- | --- | --- |
@@ -128,7 +151,7 @@
 | --- | --- | --- |
 | `perception` | `observation`・`interpretation` | 置き換えた `observation`・`interpretation`（個人情報の除去）。`observation` を空にするとその知覚を捨てる |
 | `before_speech` | `companion_id` | `{"speed": 1.2}`（0.5〜2 に丸める） |
-| `before_tool` | `companion_id`・`tool` | `{"deny": "理由"}` で拒否。引数の書き換えはできない |
+| `before_tool` | `companion_id`・`tool`・`receiver`・`arguments`（正規化済み・読み取り専用） | `{"deny": "理由"}` で拒否。`allow` などほかの項目は無視され、承認の前に動くのでルールを緩めることもカードを省くこともできない |
 | `after_tool` | `companion_id`・`tool`・`failed` | なし（観察のみ） |
 | `activated`・`conversation_finished` | `companion_id`、終了時は最後の発話 `text` | `{"say": "本文"}` でキャラクターに話させる |
 

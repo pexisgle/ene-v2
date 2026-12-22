@@ -265,7 +265,7 @@ fn kind_of(modality: Modality) -> ModelKind {
     }
 }
 
-/// The built-in presets, then those of the enabled plugins, then search.
+/// The built-in presets, then those of the enabled plugins.
 pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
     let mut presets: Vec<_> = BUILT_IN
         .iter()
@@ -312,46 +312,10 @@ pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
             });
         }
     }
-    presets.extend(search());
     ProviderList {
         presets,
         ..Default::default()
     }
-}
-
-fn search() -> Vec<ProviderPreset> {
-    [
-        ("Mwmbl", "mwmbl", "https://api.mwmbl.org/api/v2/search/", ""),
-        ("SearXNG", "searxng", "", ""),
-        (
-            "Brave Search",
-            "brave",
-            "https://api.search.brave.com/res/v1/web/search",
-            "https://api.search.brave.com/",
-        ),
-        (
-            "Tavily",
-            "tavily",
-            "https://api.tavily.com/search",
-            "https://app.tavily.com/",
-        ),
-        (
-            "Exa",
-            "exa",
-            "https://api.exa.ai/search",
-            "https://dashboard.exa.ai/",
-        ),
-    ]
-    .into_iter()
-    .map(|(label, adapter, endpoint, signup_url)| ProviderPreset {
-        label: label.into(),
-        kind: ProviderKind::Search.into(),
-        adapter: adapter.into(),
-        endpoint: endpoint.into(),
-        signup_url: signup_url.into(),
-        ..Default::default()
-    })
-    .collect()
 }
 
 #[cfg(test)]
@@ -398,16 +362,6 @@ mod tests {
         assert_eq!(
             embedding_width("sakura", SAKURA, "sakura/qwen3-embedding-4b"),
             2560
-        );
-        let search: Vec<_> = list
-            .presets
-            .iter()
-            .filter(|p| p.kind == ProviderKind::Search)
-            .map(|p| p.label.as_str())
-            .collect();
-        assert_eq!(
-            search,
-            ["Mwmbl", "SearXNG", "Brave Search", "Tavily", "Exa"]
         );
     }
 }
