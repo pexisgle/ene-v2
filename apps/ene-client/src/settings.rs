@@ -14,6 +14,7 @@ mod companions;
 mod connection_row;
 mod connections;
 mod credentials;
+mod declared;
 mod fields;
 mod forms;
 mod local_models;
@@ -54,10 +55,10 @@ use gpui::component::scroll::ScrollableElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Window as GpuiWindow, div, px,
+    SharedString, Styled as _, Subscription, Window as GpuiWindow, div, px,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -75,6 +76,7 @@ pub(super) enum Form {
     Rule,
     Plugin,
     ClientPlugin,
+    PluginSettings,
     Package,
 }
 
@@ -129,12 +131,14 @@ pub(crate) struct Settings {
     /// The open form and the saved row it edits, empty while creating one.
     pub(super) editor: Option<(Form, String)>,
     pub(super) form_error: Option<&'static str>,
-    pub(in crate::settings) fields: Vec<(&'static str, FieldInput)>,
+    pub(in crate::settings) fields: Vec<(SharedString, FieldInput)>,
     /// Watchers that redraw the studio when a form input changes.
     ///
     /// The inputs are entities of their own, so without these the open body
     /// would keep whatever it derived from their values when the form opened.
     _field_watchers: Vec<Subscription>,
+    /// The saved secrets the open plugin form deletes when it is saved, by key.
+    pub(super) plugin_cleared: BTreeSet<String>,
     pub(super) connection: w::Connection,
     pub(super) companion: w::Companion,
     pub(super) role: Role,
@@ -144,8 +148,6 @@ pub(crate) struct Settings {
     pub(super) export_voice: bool,
     pub(super) remote_endpoint: Entity<InputState>,
     pub(super) remote_token: Entity<InputState>,
-    /// The open plugin settings form and the drafts its controls hold.
-    pub(in crate::settings) plugin_forms: plugins_section::SettingForms,
 }
 
 impl Settings {
@@ -155,7 +157,17 @@ impl Settings {
             let new = settings.connections.iter().find(|c| &c.id == id);
             old.zip(new).is_some_and(|(a, b)| a.revision == b.revision)
         });
-        self.plugin_forms.retain(&settings.plugins);
+        // A plugin form compares its fields with the saved settings by position,
+        // so it closes when the answer changes them.
+        if let Some((Form::PluginSettings, id)) = &self.editor {
+            let saved = |plugins: &[w::Plugin]| {
+                let plugin = plugins.iter().find(|plugin| &plugin.id == id);
+                plugin.map(|plugin| plugin.settings.clone())
+            };
+            if saved(&self.data.plugins) != saved(&settings.plugins) {
+                self.close_form();
+            }
+        }
         self.data = settings;
     }
 
@@ -195,6 +207,7 @@ impl Settings {
             form_error: None,
             fields: Vec::new(),
             _field_watchers: Vec::new(),
+            plugin_cleared: BTreeSet::new(),
             connection: w::Connection::default(),
             companion: w::Companion::default(),
             role: Role::Dialogue,
@@ -202,9 +215,8 @@ impl Settings {
             export_profile: true,
             export_avatar: true,
             export_voice: true,
-            remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT, "", false),
-            remote_token: line_input(window, cx, REMOTE_TOKEN, "", true),
-            plugin_forms: plugins_section::SettingForms::default(),
+            remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT.into(), "", false),
+            remote_token: line_input(window, cx, REMOTE_TOKEN.into(), "", true),
         }
     }
 
@@ -227,11 +239,11 @@ impl Settings {
         self.remote_endpoint = line_input(
             window,
             cx,
-            REMOTE_ENDPOINT,
+            REMOTE_ENDPOINT.into(),
             self.remote_current.clone().unwrap_or_default(),
             false,
         );
-        self.remote_token = line_input(window, cx, REMOTE_TOKEN, "", true);
+        self.remote_token = line_input(window, cx, REMOTE_TOKEN.into(), "", true);
     }
 
     pub(crate) fn remote_inputs(&self) -> [Entity<InputState>; 2] {
@@ -294,15 +306,26 @@ impl Settings {
         self.panels.detail = None;
         self.editor = Some((form, target));
         self.form_error = None;
+        self.plugin_cleared.clear();
         self.fields = specs
             .into_iter()
             .map(|spec| {
                 let input = if spec.rows > 1 {
                     FieldInput::Multi(multiline_input(
-                        window, cx, spec.label, spec.value, spec.rows,
+                        window,
+                        cx,
+                        spec.label.clone(),
+                        spec.value,
+                        spec.rows,
                     ))
                 } else {
-                    FieldInput::Line(line_input(window, cx, spec.label, spec.value, spec.masked))
+                    FieldInput::Line(line_input(
+                        window,
+                        cx,
+                        spec.label.clone(),
+                        spec.value,
+                        spec.masked,
+                    ))
                 };
                 (spec.label, input)
             })
@@ -334,12 +357,12 @@ impl Settings {
         self.form_error = None;
         self.fields.clear();
         self._field_watchers.clear();
+        self.plugin_cleared.clear();
     }
 
     pub(crate) fn disconnect(&mut self) {
         self.data = w::Settings::default();
         self.presets.clear();
-        self.plugin_forms.close();
         self.close_form();
         self.expanded_connection = None;
     }

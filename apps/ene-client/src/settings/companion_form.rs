@@ -242,7 +242,7 @@ fn avatar_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme.ink_muted)
-                        .child(*label),
+                        .child(label.clone()),
                 )
                 .child(div().h_flex().gap(px(6.)).child(widgets::action_button(
                     "pick-vrm",
@@ -304,7 +304,7 @@ fn voice_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyEl
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme.ink_muted)
-                        .child(*label),
+                        .child(label.clone()),
                 )
                 .child(widgets::action_button(
                     "character-voice-refresh",
@@ -355,7 +355,10 @@ fn speed_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyEl
     let current = input.text(cx).parse::<f32>().unwrap_or(1.0);
     let down = format!("{:.2}", (current - 0.05).clamp(0.5, 2.0));
     let up = format!("{:.2}", (current + 0.05).clamp(0.5, 2.0));
-    let caption = LABELS.get(index).copied().unwrap_or(label);
+    let caption = LABELS
+        .get(index)
+        .copied()
+        .map_or_else(|| label.clone(), SharedString::from);
     widgets::labeled_field(
         caption,
         div()

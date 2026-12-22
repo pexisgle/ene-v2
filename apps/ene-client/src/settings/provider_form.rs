@@ -145,7 +145,14 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
-        .children(choice_settings(settings, &theme, cx))
+        .children(declared::choice_pickers(
+            settings,
+            &declared_settings(settings, cx),
+            OPTIONS_JSON,
+            "provider-choice",
+            &theme,
+            cx,
+        ))
         .when(
             settings.creating(Form::Provider)
                 && matches!(kind, w::ProviderKind::Model | w::ProviderKind::McpHttp),
@@ -223,30 +230,9 @@ pub(crate) fn local_connection(settings: &Settings) -> &str {
         .unwrap_or_default()
 }
 
-/// The options JSON with `field` set to `value`, or without its key when the
-/// value is the field's default; `None` when the options are not a JSON object.
-fn with_choice(options: &str, field: &w::SettingField, value: &str) -> Option<String> {
-    let mut json = if options.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str::<serde_json::Value>(options).ok()?
-    };
-    let object = json.as_object_mut()?;
-    if value == field.default_value {
-        object.remove(&field.key);
-    } else {
-        object.insert(field.key.clone(), value.into());
-    }
-    Some(if object.is_empty() {
-        String::new()
-    } else {
-        json.to_string()
-    })
-}
-
-/// A picker for each choice the preset serving this connection declares, kept
-/// under its key in the options JSON.
-fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
+/// The settings the preset serving the connection the form names declares,
+/// kept under their keys in the options JSON.
+fn declared_settings(settings: &Settings, cx: &App) -> Vec<w::SettingField> {
     // What the form names now, which a picked service fills in before any save.
     let typed = w::Connection {
         adapter: settings.fields[ADAPTER].1.text(cx),
@@ -254,62 +240,11 @@ fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
         provider: settings.fields[PROVIDER].1.text(cx),
         ..settings.connection.clone()
     };
-    let Some(preset) = settings
+    settings
         .presets
         .iter()
         .find(|preset| super::role_editor::describes(preset, &typed))
-    else {
-        return Vec::new();
-    };
-    let saved: serde_json::Value =
-        serde_json::from_str(&settings.fields[OPTIONS_JSON].1.text(cx)).unwrap_or_default();
-    preset
-        .settings
-        .iter()
-        .filter(|field| field.r#type == w::setting_field::Type::Choice)
-        .map(|field| {
-            let key = field.clone();
-            let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
-                let settings = window.editor();
-                let options = settings.fields[OPTIONS_JSON].1.text(cx);
-                match with_choice(&options, &key, value) {
-                    Some(options) => {
-                        settings.set_field_value(OPTIONS_JSON, options, gpui, cx);
-                        settings.form_error = None;
-                    }
-                    None => {
-                        settings.form_error = Some(
-                            "詳細設定（JSON）を JSON オブジェクトに直してから選んでください。",
-                        );
-                    }
-                }
-                cx.notify();
-            });
-            widgets::labeled_field(
-                field.label.clone(),
-                Picker {
-                    id: format!("provider-choice-{}", field.key).into(),
-                    placeholder: "選ぶ",
-                    selected: saved
-                        .get(&field.key)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&field.default_value)
-                        .to_owned(),
-                    choices: field
-                        .choices
-                        .iter()
-                        .map(|choice| Choice {
-                            value: choice.value.clone(),
-                            label: choice.label.clone(),
-                            detail: (!choice.detail.is_empty()).then(|| choice.detail.clone()),
-                        })
-                        .collect(),
-                    on_select: select,
-                },
-                theme,
-            )
-        })
-        .collect()
+        .map_or_else(Vec::new, |preset| preset.settings.clone())
 }
 
 fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -373,7 +308,7 @@ fn key_field(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                 move |_, cx| cx.open_url(&url),
             ))
         });
-    widgets::labeled_field(*label, row, theme)
+    widgets::labeled_field(label.clone(), row, theme)
 }
 
 fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -573,53 +508,4 @@ fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> A
         )
         .child(widgets::checklist("mcp-tools").children(rows))
         .into_any_element()
-}
-
-#[cfg(test)]
-mod choice_setting_tests {
-    use super::with_choice;
-
-    fn field() -> ene_rpc::SettingField {
-        ene_rpc::SettingField {
-            key: "api".into(),
-            label: "API".into(),
-            r#type: ene_rpc::setting_field::Type::Choice.into(),
-            choices: ["chat", "responses"]
-                .iter()
-                .map(|value| ene_rpc::SettingChoice {
-                    value: (*value).into(),
-                    label: (*value).into(),
-                    ..Default::default()
-                })
-                .collect(),
-            default_value: "chat".into(),
-            ..Default::default()
-        }
-    }
-
-    /// A choice writes its key into the options JSON, keeps the rest, and the
-    /// default leaves nothing behind.
-    #[test]
-    fn the_choice_lives_in_the_options_and_keeps_the_rest() {
-        let field = field();
-        let chosen = with_choice(r#"{"path":"/x"}"#, &field, "responses").expect("object");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&chosen).expect("json"),
-            serde_json::json!({"path": "/x", "api": "responses"})
-        );
-        assert_eq!(
-            with_choice(&chosen, &field, "chat").as_deref(),
-            Some(r#"{"path":"/x"}"#)
-        );
-        assert_eq!(
-            with_choice("", &field, "responses").as_deref(),
-            Some(r#"{"api":"responses"}"#)
-        );
-        assert_eq!(
-            with_choice(r#"{"api":"responses"}"#, &field, "chat").as_deref(),
-            Some("")
-        );
-        assert!(with_choice("[1]", &field, "responses").is_none());
-        assert!(with_choice("{oops", &field, "responses").is_none());
-    }
 }

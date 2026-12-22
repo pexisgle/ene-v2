@@ -15,7 +15,7 @@ use gpui::{
 pub(super) fn line_input(
     window: &mut GpuiWindow,
     cx: &mut Context<Window>,
-    label: &'static str,
+    label: SharedString,
     value: impl Into<SharedString>,
     masked: bool,
 ) -> Entity<InputState> {
@@ -30,7 +30,7 @@ pub(super) fn line_input(
 pub(super) fn multiline_input(
     window: &mut GpuiWindow,
     cx: &mut Context<Window>,
-    label: &'static str,
+    label: SharedString,
     value: impl Into<SharedString>,
     rows: usize,
 ) -> Entity<TextareaState> {
@@ -84,30 +84,30 @@ impl FieldInput {
 
 /// What a form asks for before its inputs exist.
 pub(super) struct FieldSpec {
-    pub(super) label: &'static str,
+    pub(super) label: SharedString,
     pub(super) value: String,
     pub(super) rows: usize,
     pub(super) masked: bool,
 }
 
 impl FieldSpec {
-    pub(super) fn line(label: &'static str, value: String) -> Self {
+    pub(super) fn line(label: impl Into<SharedString>, value: String) -> Self {
         Self {
-            label,
+            label: label.into(),
             value,
             rows: 1,
             masked: false,
         }
     }
 
-    pub(super) fn masked(label: &'static str, value: String) -> Self {
+    pub(super) fn masked(label: impl Into<SharedString>, value: String) -> Self {
         Self {
             masked: true,
             ..Self::line(label, value)
         }
     }
 
-    pub(super) fn multi(label: &'static str, value: String, rows: usize) -> Self {
+    pub(super) fn multi(label: impl Into<SharedString>, value: String, rows: usize) -> Self {
         Self {
             rows,
             ..Self::line(label, value)
@@ -122,7 +122,7 @@ impl FieldSpec {
 /// Without a watcher the input repaints itself and leaves that derivation
 /// showing the value the form opened with.
 pub(super) fn watch(
-    fields: &[(&'static str, FieldInput)],
+    fields: &[(SharedString, FieldInput)],
     cx: &mut Context<Window>,
 ) -> Vec<Subscription> {
     fields

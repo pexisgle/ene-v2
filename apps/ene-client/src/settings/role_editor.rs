@@ -131,61 +131,48 @@ fn watch_context(settings: &mut Settings, window: &mut GpuiWindow, cx: &mut Cont
 /// without it when nothing is typed; `None` when the JSON cannot be read or the
 /// text is not a window a model could have.
 fn with_context(json: &str, text: &str) -> Option<String> {
-    let mut map: serde_json::Map<String, serde_json::Value> = if json.trim().is_empty() {
-        serde_json::Map::new()
-    } else {
-        serde_json::from_str(json).ok()?
-    };
-    match text.trim() {
-        "" => {
-            map.remove("context_window");
-        }
+    let window = match text.trim() {
+        "" => None,
         text => {
             let tokens = text.replace([',', '_'], "").parse().ok()?;
             if !w::CONTEXT_WINDOW_RANGE.contains(&tokens) {
                 return None;
             }
-            map.insert("context_window".into(), tokens.into());
+            Some(tokens)
         }
-    }
-    Some(if map.is_empty() {
-        String::new()
-    } else {
-        serde_json::Value::Object(map).to_string()
-    })
+    };
+    declared::set_key(json, "context_window", window.map(serde_json::Value::from))
 }
 
 /// The settings JSON with `field` set to `value`, or without it when the
 /// value is empty; `None` when the JSON cannot be read.
 fn with_setting(json: &str, field: &w::SettingField, value: &str) -> Option<String> {
-    let mut map: serde_json::Map<String, serde_json::Value> = if json.trim().is_empty() {
-        serde_json::Map::new()
-    } else {
-        serde_json::from_str(json).ok()?
-    };
     let value = value.trim();
-    if value.is_empty() {
-        map.remove(&field.key);
+    let value = if value.is_empty() {
+        None
     } else if field.r#type == w::setting_field::Type::Number {
-        map.insert(field.key.clone(), serde_json::from_str(value).ok()?);
+        Some(serde_json::from_str(value).ok()?)
     } else {
-        map.insert(field.key.clone(), value.into());
-    }
-    Some(if map.is_empty() {
-        String::new()
-    } else {
-        serde_json::Value::Object(map).to_string()
-    })
+        Some(value.into())
+    };
+    declared::set_key(json, &field.key, value)
 }
 
 /// The settings JSON once the model changes: the keys only the old model took
-/// go, and the new model's defaults fill the keys it takes that are unset.
+/// go, and the new model's number and text defaults fill the keys it takes
+/// that are unset. A Choice default is left unset: the host reads a missing
+/// key as the default.
 fn for_model(json: &str, old: &[w::SettingField], new: &[w::SettingField]) -> String {
     let mut json = json.to_owned();
     for field in old.iter().filter(|f| !new.iter().any(|n| n.key == f.key)) {
         json = with_setting(&json, field, "").unwrap_or(json);
     }
-    for field in new.iter().filter(|f| !f.default_value.is_empty()) {
+    // A missing Choice key already is the default for the host, so only a
+    // number or text default is worth writing in.
+    for field in new
+        .iter()
+        .filter(|f| !f.default_value.is_empty() && f.r#type != w::setting_field::Type::Choice)
+    {
         let unset = serde_json::from_str::<serde_json::Value>(&json)
             .ok()
             .is_none_or(|value| value.get(&field.key).is_none());
@@ -238,19 +225,9 @@ fn context_setting(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> 
             .v_flex()
             .gap(px(6.))
             .children(field)
-            .children(note.map(|note| hint(note, theme)))
+            .children(note.map(|note| widgets::muted(note, theme)))
             .into_any_element(),
     )
-}
-
-/// A muted line under a field: what is in effect, in a few words.
-fn hint(text: String, theme: &Theme) -> AnyElement {
-    div()
-        .w_full()
-        .text_xs()
-        .text_color(theme.ink_muted)
-        .child(text)
-        .into_any_element()
 }
 
 /// What the settings say the model's context holds, and where the number came
@@ -304,79 +281,19 @@ fn grouped(tokens: u32) -> String {
     grouped
 }
 
-/// A picker for each choice the chosen model takes, written into its JSON.
-fn choice_settings(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
-    let Some(model) = chosen(settings, cx) else {
-        return Vec::new();
-    };
-    let json = settings
-        .fields
-        .get(SETTINGS)
-        .map_or_else(String::new, |(_, field)| field.text(cx));
-    let saved: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    model
-        .settings
-        .iter()
-        .filter(|field| field.r#type == w::setting_field::Type::Choice)
-        .map(|field| {
-            let key = field.clone();
-            let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
-                let editor = window.editor();
-                let json = editor
-                    .fields
-                    .get(SETTINGS)
-                    .map_or_else(String::new, |(_, field)| field.text(cx));
-                if let Some(json) = with_setting(&json, &key, value) {
-                    editor.set_field_value(SETTINGS, json, gpui, cx);
-                }
-                cx.notify();
-            });
-            widgets::labeled_field(
-                field.label.clone(),
-                Picker {
-                    id: "role-setting".into(),
-                    selected: saved
-                        .get(&field.key)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    placeholder: "選ぶ",
-                    choices: field
-                        .choices
-                        .iter()
-                        .map(|choice| Choice {
-                            value: choice.value.clone(),
-                            label: choice.label.clone(),
-                            detail: None,
-                        })
-                        .collect(),
-                    on_select: select,
-                },
-                theme,
-            )
-        })
-        .collect()
-}
-
 /// The settings JSON with the assignment's picture answer set to `choice`:
 /// `true` or `false` for the answers a person gives, and absent for 自動,
 /// which leaves the host to read the model.
 fn with_pictures(json: &str, choice: &str) -> Option<String> {
-    let mut map: serde_json::Map<String, serde_json::Value> = if json.trim().is_empty() {
-        serde_json::Map::new()
-    } else {
-        serde_json::from_str(json).ok()?
-    };
-    match choice {
-        "渡す" => map.insert("image_input".into(), true.into()),
-        "渡さない" => map.insert("image_input".into(), false.into()),
-        _ => map.remove("image_input"),
-    };
-    Some(if map.is_empty() {
-        String::new()
-    } else {
-        serde_json::Value::Object(map).to_string()
-    })
+    declared::set_key(
+        json,
+        "image_input",
+        match choice {
+            "渡す" => Some(true.into()),
+            "渡さない" => Some(false.into()),
+            _ => None,
+        },
+    )
 }
 
 /// Whether the assignment's settings answer the picture question, when the
@@ -470,7 +387,7 @@ fn pictures_setting(
                 },
                 theme,
             ))
-            .child(hint(pictures_note(settings, cx).to_owned(), theme))
+            .child(widgets::muted(pictures_note(settings, cx), theme))
             .into_any_element(),
     )
 }
@@ -557,7 +474,14 @@ pub(super) fn fields(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         })
         .child(model_picker(settings, &theme, cx))
         .children(install_row(settings, &theme, cx))
-        .children(choice_settings(settings, &theme, cx))
+        .children(declared::choice_pickers(
+            settings,
+            &chosen(settings, cx).map_or_else(Vec::new, |model| model.settings.clone()),
+            SETTINGS,
+            "role-setting",
+            &theme,
+            cx,
+        ))
         .children(context_setting(settings, &theme, cx))
         .children(pictures_setting(settings, &theme, cx))
         .children(settings_json)
@@ -919,7 +843,15 @@ mod tests {
             ..Default::default()
         };
         let old = [field("reasoning_effort", "")];
-        let new = [field("dimensions", "1024")];
+        // A Choice default is left unset: the host reads a missing key as the
+        // default, so writing it in would only add noise.
+        let choice = w::SettingField {
+            key: "api".into(),
+            r#type: w::setting_field::Type::Choice.into(),
+            default_value: "chat".into(),
+            ..Default::default()
+        };
+        let new = [field("dimensions", "1024"), choice];
         let json = for_model(r#"{"reasoning_effort":"low","language":"ja"}"#, &old, &new);
         assert_eq!(
             same_json(&json),
