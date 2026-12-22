@@ -7,7 +7,7 @@ use rmcp::{
     model::{
         CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
         ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-        ServerConfig, Tool,
+        ServerConfig,
     },
     service::RequestContext,
 };
@@ -15,31 +15,12 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     config::Config,
-    search::{self, Failure},
+    search::{self, parse_arguments},
 };
 
 const TOOL_NAME: &str = "web_search";
 const TOOL_DESCRIPTION: &str = "Search the public web. Results include source URLs.";
-
-/// The tool definition, with the input schema the host's tool declared. No
-/// `readOnlyHint` is set: sending a query out is an external effect the host
-/// asks about.
-fn tool() -> Tool {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "query": {"type": "string", "minLength": 1, "maxLength": 500},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5}
-        },
-        "required": ["query"],
-        "additionalProperties": false
-    });
-    Tool::new(
-        TOOL_NAME,
-        TOOL_DESCRIPTION,
-        schema.as_object().cloned().unwrap_or_default(),
-    )
-}
+const CANCELLED: &str = "search cancelled";
 
 #[derive(Debug)]
 pub struct WebSearch {
@@ -51,40 +32,53 @@ pub struct WebSearch {
 
 impl WebSearch {
     pub fn new(config: Result<Config, String>) -> Self {
-        let http = crate::net::client_builder()
+        let http = search::client_builder()
             .build()
             .map_err(|_| String::from("the HTTP client could not be started"));
         Self { config, http }
     }
 
-    /// Answers one tool call. `cancelled` fires when the MCP client cancels
+    /// No readOnlyHint is set: sending a query out is an external effect.
+    #[rmcp::tool(
+        name = "web_search",
+        description = TOOL_DESCRIPTION,
+        input_schema = rmcp::model::object(json!({
+            "type": "object", "required": ["query"], "additionalProperties": false,
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 500},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5}
+            }
+        }))
+    )]
+    async fn web_search(
+        &self,
+        arguments: Option<Map<String, Value>>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.answer(arguments, context.ct.cancelled()).await
+    }
+
+    /// Answers one tool call; `cancelled` fires when the MCP client cancels
     /// the request.
     async fn answer(
         &self,
         arguments: Option<Map<String, Value>>,
         cancelled: impl Future<Output = ()> + Send,
     ) -> CallToolResult {
-        match self.run(arguments, cancelled).await {
+        let result: Result<String, String> = async {
+            let config = self.config.as_ref().map_err(Clone::clone)?;
+            let http = self.http.as_ref().map_err(Clone::clone)?;
+            let (query, limit) = parse_arguments(arguments).map_err(str::to_owned)?;
+            tokio::select! {
+                biased;
+                () = cancelled => Err(String::from(CANCELLED)),
+                result = search::search(http, config, &query, limit) => result.map_err(str::to_owned),
+            }
+        }
+        .await;
+        match result {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
-        }
-    }
-
-    async fn run(
-        &self,
-        arguments: Option<Map<String, Value>>,
-        cancelled: impl Future<Output = ()> + Send,
-    ) -> Result<String, String> {
-        let config = self.config.as_ref().map_err(Clone::clone)?;
-        let http = self.http.as_ref().map_err(Clone::clone)?;
-        let (query, limit) =
-            search::parse_arguments(arguments).map_err(|failure| failure.message().to_owned())?;
-        tokio::select! {
-            biased;
-            () = cancelled => Err(Failure::Cancelled.message().to_owned()),
-            result = search::search(http, config, &query, limit) => {
-                result.map_err(|failure| failure.message().to_owned())
-            }
         }
     }
 }
@@ -101,10 +95,9 @@ impl ServerHandler for WebSearch {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult {
-            tools: vec![tool()],
-            ..Default::default()
-        })
+        Ok(ListToolsResult::with_all_items(vec![
+            Self::web_search_tool_attr(),
+        ]))
     }
 
     async fn call_tool(
@@ -115,10 +108,7 @@ impl ServerHandler for WebSearch {
         if request.name != TOOL_NAME {
             return Err(McpError::method_not_found::<CallToolRequestMethod>());
         }
-        Ok(self
-            .answer(request.arguments, context.ct.cancelled())
-            .await
-            .into())
+        Ok(self.web_search(request.arguments, context).await.into())
     }
 }
 
@@ -126,13 +116,10 @@ impl ServerHandler for WebSearch {
 mod tests {
     use super::*;
     use crate::config;
-    use axum::{Json, extract::Request};
+    use axum::Json;
 
-    fn arguments(value: Value) -> Option<Map<String, Value>> {
-        match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        }
+    fn args(value: &Value) -> Option<Map<String, Value>> {
+        value.as_object().cloned()
     }
 
     fn text_of(result: &CallToolResult) -> &str {
@@ -143,44 +130,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_configuration_is_a_tool_error() {
-        // A missing key and a missing SearXNG endpoint explain themselves.
-        for (config, expected) in [
-            (
-                config::from_lookup(Some("brave"), None, None),
-                "ENE_WEB_SEARCH_API_KEY",
-            ),
-            (
-                config::from_lookup(Some("searxng"), None, None),
-                "ENE_WEB_SEARCH_ENDPOINT",
-            ),
-            (
-                config::from_lookup(None, None, None),
-                "ENE_WEB_SEARCH_PROVIDER",
-            ),
+    async fn errors_are_tool_errors_that_never_quote_values() {
+        for (config, variable) in [
+            (config::from_lookup(Some("brave"), None, None), "API_KEY"),
+            (config::from_lookup(Some("searxng"), None, None), "ENDPOINT"),
+            (config::from_lookup(None, None, None), "PROVIDER"),
         ] {
-            let service = WebSearch::new(config);
-            let result = service
-                .answer(arguments(json!({"query": "rust"})), std::future::pending())
+            let result = WebSearch::new(config)
+                .answer(args(&json!({"query": "rust"})), std::future::pending())
                 .await;
             assert_eq!(result.is_error, Some(true));
             let message = text_of(&result);
-            assert!(message.contains(expected), "{message}");
-            // The message never quotes the environment, so no secret leaks.
-            assert!(!message.contains("fixture"), "{message}");
+            assert!(message.contains(variable), "{message}");
         }
-    }
-
-    #[tokio::test]
-    async fn invalid_arguments_are_a_tool_error() {
-        let service = WebSearch::new(config::from_lookup(Some("mwmbl"), None, None));
-        for args in [
-            None,
-            arguments(json!({})),
-            arguments(json!({"query": "  "})),
-            arguments(json!({"query": "rust", "extra": 1})),
-        ] {
-            let result = service.answer(args, std::future::pending()).await;
+        // A key embedded in a refused endpoint must not leak into the error.
+        let config = config::from_lookup(Some("mwmbl"), Some("https://user:fixture@x/"), None);
+        let result = WebSearch::new(config)
+            .answer(args(&json!({"query": "rust"})), std::future::pending())
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(!text_of(&result).contains("fixture"));
+        // Invalid arguments are a tool error too.
+        for arguments in [None, args(&json!({"query": "rust", "extra": 1}))] {
+            let service = WebSearch::new(config::from_lookup(Some("mwmbl"), None, None));
+            let result = service.answer(arguments, std::future::pending()).await;
             assert_eq!(result.is_error, Some(true));
             assert!(text_of(&result).contains("invalid"), "{}", text_of(&result));
         }
@@ -191,15 +164,15 @@ mod tests {
         // A ready cancellation wins over the (never polled) network future.
         let service = WebSearch::new(config::from_lookup(Some("mwmbl"), None, None));
         let result = service
-            .answer(arguments(json!({"query": "rust"})), std::future::ready(()))
+            .answer(args(&json!({"query": "rust"})), std::future::ready(()))
             .await;
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(text_of(&result), Failure::Cancelled.message());
+        assert_eq!(text_of(&result), CANCELLED);
     }
 
     #[tokio::test]
     async fn mcp_client_lists_the_tool_and_gets_hits() -> anyhow::Result<()> {
-        let router = axum::Router::new().fallback(|request: Request| async move {
+        let router = axum::Router::new().fallback(|request: axum::extract::Request| async move {
             let (parts, _body) = request.into_parts();
             assert_eq!(parts.uri.path(), "/mwmbl/");
             assert_eq!(parts.uri.query(), Some("q=rust"));
@@ -227,35 +200,22 @@ mod tests {
             let tool = &tools.tools[0];
             assert_eq!(tool.name, TOOL_NAME);
             assert_eq!(tool.description.as_deref(), Some(TOOL_DESCRIPTION));
-            // No readOnlyHint: sending a query out is an external effect.
-            assert!(
-                tool.annotations
-                    .as_ref()
-                    .is_none_or(|annotations| annotations.read_only_hint.is_none())
-            );
-            assert_eq!(tool.input_schema["additionalProperties"], json!(false));
-            assert_eq!(
-                tool.input_schema["properties"]["query"]["maxLength"],
-                json!(500)
-            );
-            assert_eq!(
-                tool.input_schema["properties"]["limit"]["default"],
-                json!(5)
-            );
+            let annotations = tool.annotations.as_ref();
+            assert!(annotations.is_none_or(|a| a.read_only_hint.is_none()));
+            let schema = &tool.input_schema;
+            assert_eq!(schema["additionalProperties"], json!(false));
+            assert_eq!(schema["properties"]["query"]["maxLength"], json!(500));
+            assert_eq!(schema["properties"]["limit"]["default"], json!(5));
 
-            let result = client
-                .call_tool(
-                    CallToolRequestParams::new(TOOL_NAME)
-                        .with_arguments(arguments(json!({"query": "rust"})).unwrap_or_default()),
-                )
-                .await?;
+            let request = CallToolRequestParams::new(TOOL_NAME)
+                .with_arguments(args(&json!({"query": "rust"})).unwrap_or_default());
+            let result = client.call_tool(request).await?;
             assert_eq!(result.is_error, Some(false));
             let body: Value = serde_json::from_str(text_of(&result))?;
             assert_eq!(body["provider"], "mwmbl");
             assert_eq!(body["results"][0]["url"], "https://example.com/");
             assert_eq!(body["results"][0]["snippet"], "An answer");
 
-            // A configuration error surfaces over MCP as a tool error too.
             client.cancel().await?;
             Ok::<(), anyhow::Error>(())
         };

@@ -1,9 +1,7 @@
-//! Standalone MCP stdio server that replaces the host's built-in web search
-//! (apps/ene-host/src/web_search.rs). stdout is the MCP channel, so this
-//! binary logs only to stderr.
+//! Standalone MCP stdio server exposing one `web_search` tool. stdout is the
+//! MCP channel, so this binary logs only to stderr.
 
 mod config;
-mod net;
 mod search;
 mod server;
 

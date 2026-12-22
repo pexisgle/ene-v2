@@ -2663,6 +2663,7 @@ version = "0.1.8"
 dependencies = [
  "anyhow",
  "axum",
+ "ene-core",
  "reqwest",
  "rmcp",
  "serde",
