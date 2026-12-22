@@ -45,15 +45,15 @@ async fn dispatch(
     action: PermissionIntent,
 ) -> Result<ToolOutput> {
     let response = host.run_device(&context.operation, action).await?;
-    Ok(output(response, context.image_input))
+    let frame = response.frame.into_option();
+    Ok(output(response.result_json, frame, context.image_input))
 }
 
-/// What the model reads for a device result: its text, with the one picture a
-/// capability may return kept for a model that reads pictures and named in the
-/// text for a model that reads text alone.
-fn output(response: w::OperationResult, image_input: bool) -> ToolOutput {
-    let frame = response.frame.into_option();
-    let mut text = response.result_json;
+/// What the model reads for a result: its text, with the one picture a call may
+/// return kept for a model that reads pictures and named in the text for a
+/// model that reads text alone.
+pub(super) fn output(text: String, frame: Option<w::ScreenFrame>, image_input: bool) -> ToolOutput {
+    let mut text = text;
     let frame = if image_input {
         frame
     } else {
@@ -70,16 +70,6 @@ fn output(response: w::OperationResult, image_input: bool) -> ToolOutput {
 mod tests {
     use super::*;
 
-    fn answered(frame: Option<w::ScreenFrame>) -> w::OperationResult {
-        w::OperationResult {
-            id: "operation".into(),
-            outcome: w::Outcome::Completed.into(),
-            result_json: r#"{"text":"the screen"}"#.into(),
-            frame: frame.into(),
-            ..Default::default()
-        }
-    }
-
     fn picture() -> w::ScreenFrame {
         w::ScreenFrame {
             id: "9b6f3f6e-0000-4000-8000-000000000000".into(),
@@ -94,10 +84,11 @@ mod tests {
     /// text alone is told that one was returned instead of losing it silently.
     #[test]
     fn a_picture_is_kept_for_a_model_that_reads_one_and_named_for_a_model_that_does_not() {
-        let kept = output(answered(Some(picture())), true);
+        let text = || r#"{"text":"the screen"}"#.to_owned();
+        let kept = output(text(), Some(picture()), true);
         assert_eq!(kept.text, r#"{"text":"the screen"}"#);
         assert!(kept.frame.is_some());
-        let named = output(answered(Some(picture())), false);
+        let named = output(text(), Some(picture()), false);
         assert!(named.frame.is_none());
         assert_eq!(
             named.text,
@@ -106,7 +97,7 @@ mod tests {
         // A result without a picture is the text alone, whichever the model
         // reads.
         for image_input in [true, false] {
-            let plain = output(answered(None), image_input);
+            let plain = output(text(), None, image_input);
             assert_eq!(plain.text, r#"{"text":"the screen"}"#);
             assert!(plain.frame.is_none());
         }

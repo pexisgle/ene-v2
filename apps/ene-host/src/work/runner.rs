@@ -178,6 +178,31 @@ async fn invoke(host: Host, context: Arc<WorkContext>, call: ToolCall) -> Result
     {
         return Ok(output);
     }
+    if let Some(tool) = ene_workspace::tools::tool(&call.function.name) {
+        let workspace = host
+            .workspace
+            .as_ref()
+            .context("workspace tools unavailable")?;
+        let output = workspace
+            .invoke(
+                &host,
+                &context.operation,
+                tool.name,
+                call.function.arguments,
+            )
+            .await?;
+        return Ok(super::device_tool::output(
+            output.metadata.to_string(),
+            output.image.map(|image| w::ScreenFrame {
+                id: id(),
+                jpeg: image.jpeg,
+                width: image.width,
+                height: image.height,
+                ..Default::default()
+            }),
+            context.image_input,
+        ));
+    }
     invoke_text(host, context, call).await.map(Into::into)
 }
 
@@ -254,13 +279,6 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
                 })
             })
             .await
-        }
-        name if crate::workspace::Workspace::handles(name) => {
-            host.workspace
-                .as_ref()
-                .context("workspace tools unavailable")?
-                .invoke(&host, &context.operation, name, args)
-                .await
         }
         _ => {
             let tool = context

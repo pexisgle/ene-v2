@@ -28,22 +28,6 @@ pub(crate) fn spawn_with(
     ene_workspace::process::spawn(command)
 }
 
-pub(crate) async fn run_task(executable: &str, args: &[String], root: &Path) -> Result<String> {
-    let mut command = rmcp::transport::which_command(executable)?;
-    command.args(args).current_dir(root);
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = output(command).await?;
-    Ok(serde_json::json!({
-        "exit_code": status.code(),
-        "stdout": crate::model::truncate(&String::from_utf8_lossy(&stdout), 5000),
-        "stderr": crate::model::truncate(&String::from_utf8_lossy(&stderr), 5000),
-    })
-    .to_string())
-}
-
 /// Run a command to completion under the same containment, keeping at most
 /// 16 KiB of each stream.
 pub(crate) async fn output(mut command: tokio::process::Command) -> Result<Output> {
