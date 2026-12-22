@@ -178,7 +178,7 @@ pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
             );
             row.suggested_models.clone_from(&provider.models);
             if kind == adapters::PLUGIN {
-                row.plugin_id.clone_from(&plugin.record.id);
+                row.plugin_id.clone_from(&plugin.manifest.id);
                 row.provider.clone_from(&provider.id);
             }
             presets.push(row);
@@ -190,7 +190,7 @@ pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
             presets.push(ProviderPreset {
                 kind: ProviderKind::Agent.into(),
                 label: agent.name.clone(),
-                plugin_id: plugin.record.id.clone(),
+                plugin_id: plugin.manifest.id.clone(),
                 provider: agent.id.clone(),
                 command,
                 args,
