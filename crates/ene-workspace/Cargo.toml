@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 cap-tempfile.workspace = true
@@ -33,6 +32,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(windows)'.dependencies]
+base64.workspace = true
 windows = { version = "0.101", features = ["Win32_System_Threading"] }
 
 [lints]
