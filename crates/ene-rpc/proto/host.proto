@@ -51,7 +51,6 @@ message Character {
   string name = 2;
   optional Profile profile = 3;
   string avatar = 4;
-  reserved 5, 6;
   repeated Voice voices = 7;
 }
 // How a companion sounds on one speech model. The speaker and `params` mean
@@ -72,17 +71,13 @@ message Companion {
   repeated ModelSelection models = 5;
   bool resident = 6;
   string avatar = 7;
-  reserved 8, 9;
   repeated Voice voices = 11;
-  // Where the avatar stands is each desktop's own choice and stays there.
-  reserved 10;
 }
 message CharacterPackage {
   uint32 version = 1;
   string name = 2;
   optional Profile profile = 3;
   bytes avatar = 4;
-  reserved 5, 6;
   repeated string warnings = 7;
   repeated Voice voices = 8;
 }
@@ -240,9 +235,6 @@ enum ProviderKind {
   PROVIDER_KIND_MCP_STDIO = 2;
   // A model provider: a built-in `adapter`, or `plugin_id`/`provider` of a host plugin.
   PROVIDER_KIND_MODEL = 3;
-  // The built-in web search lived here; it ships as a host plugin instead.
-  reserved 4;
-  reserved "PROVIDER_KIND_SEARCH";
   // An ACP agent the work role runs as its harness.
   PROVIDER_KIND_AGENT = 5;
 }
@@ -577,7 +569,6 @@ message ApprovalAnswer {
 }
 // A host plugin in the host's plugins folder.
 message Plugin {
-  reserved 3;
   string id = 1;
   int64 revision = 2;
   bool enabled = 4;
