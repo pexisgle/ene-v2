@@ -370,6 +370,15 @@ flowchart TB
 - **作業フォルダーのツール（§8-1）**: `read`・`write`・`edit`・`grep`・`find`・`ls`・`shell` は `crates/ene-workspace/src/tools.rs` の 1 つの表にあり、ホストと端末が同じ定義・検証・実行を使います。ホストだけにあった名前付きタスク（`ENE_WORKSPACE_TASKS`）は削除しました。`shell` はどちらでもコマンドの完全一致で承認します。
 - **端末の能力の申告（§9-2 の決定）**: 能力は表示名（`title`）・見出し（`source`）・既定の許可（`default_granted`）・自分から知らせる目かどうか（`sense`）を自分で申告し、ホストの名前の一覧はなくなりました。`eye.watch` は端末が知らせる目 `eye.sense` と、作業モデルが使うホストのツール `watch` に分けました。監視の条件はホストが持つ状態なので、ホストのツールにするほうが `device::dispatch` に例外を作らずに済みます。`watch` もウィンドウ名をモデルへ送り始める操作なので、受け手 `device/<端末 ID>`・操作 `watch` で `guarded` を通り、ルール・`before_tool`・監査が効きます。許可は「利用者が動かしたスイッチ」だけを保存し、既定は申告のたびに計算し直します。
 - **対象と危険度の決め方**: パスの対象は `.` と空の区切りを除いた 1 つの書き方にそろえてから照合するので、`././private/x` のような書き方で拒否ルールを避けられません。コマンドを申告する呼び出しは、供給元が読み取り専用と名乗っても読み取り専用として扱いません。
+- **ACP の許可要求の読み方**: 許可要求の `toolCall` は「変わった項目だけ」を運ぶ更新なので、先に届いた `tool_call` の通知に重ねてから承認します（`harness.rs` の `Progress::whole`）。以前は要求だけを見ていたため、種類（`kind`）を省いたコマンドが普通のツールとして扱われ、「常に許可」がそのツールのすべてのコマンドに効きました。通知もなく種類が分からない呼び出しは、コマンドと同じく引数の完全一致で承認します。比べた方式は次のとおりです。
+
+  | 方式 | 例 | 良い点 | 困る点 |
+  | --- | --- | --- | --- |
+  | 通知に重ねて読む | [Zed](https://github.com/zed-industries/zed/blob/main/crates/acp_thread/src/acp_thread.rs) | ACP の仕様どおり。[Claude 用アダプター](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/src/permissions/presentation.ts)のように種類を省く相手でも分かる | 通知のない呼び出しは「その他」になる |
+  | ツール名の一覧で分類する | [OpenClaw](https://github.com/openclaw/openclaw/blob/main/src/acp/approval-classifier.ts) | 分からないものを自動で許可しない | `bash`・`shell` などの名前の一覧が要り、知らない名前を見落とす |
+  | 要求に毎回すべて入れてもらう | [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/packages/cli/src/acp/acpSession.ts) | 受け手は何も覚えなくてよい | エージェント側の作り方なので、ene からは保証できない |
+
+  1 つ目を選び、足りない部分には 2 つ目の「分からないものは許可を広げない」だけを取り入れました。名前の一覧は作っていません。
 
 ### 10-2. 残っているもの
 

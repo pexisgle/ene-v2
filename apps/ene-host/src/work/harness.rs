@@ -240,6 +240,7 @@ async fn acp(
     let collected = Arc::new(Mutex::new(Progress::default()));
     let target = collected.clone();
     let current_report = collected.clone();
+    let announced = collected.clone();
     let activity = permission.clone();
     let next_instruction = permission.operation.brief.clone();
     Client
@@ -254,7 +255,8 @@ async fn acp(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _| {
-                let result = permission.answer(request.tool_call, &request.options).await;
+                let call = announced.lock().whole(request.tool_call);
+                let result = permission.answer(call, &request.options).await;
                 responder.respond(RequestPermissionResponse::new(result))
             },
             agent_client_protocol::on_receive_request!(),
@@ -271,7 +273,7 @@ async fn acp(
                     .send_request(LoadSessionRequest::new(session.clone(), cwd))
                     .block_task()
                     .await?;
-                // Forget replayed output; keep the tool names the session already reported.
+                // Forget replayed output; keep the tool calls the session already reported.
                 current_report.lock().report.clear();
                 (session, next_instruction)
             } else {
@@ -300,12 +302,12 @@ async fn acp(
         })
 }
 
-/// Streams ACP session updates into the work report and remembers the tool name
-/// each later update belongs to.
+/// Streams ACP session updates into the work report and remembers the tool call
+/// each later update or permission request belongs to.
 #[derive(Default)]
 struct Progress {
     report: String,
-    names: HashMap<String, String>,
+    calls: HashMap<ToolCallId, ToolCall>,
 }
 
 impl Progress {
@@ -318,12 +320,14 @@ impl Progress {
                 self.push(&delta.text);
             }
             SessionUpdate::ToolCall(call) => {
-                self.remember(&call.tool_call_id, call.name.as_deref());
+                self.calls.insert(call.tool_call_id.clone(), call.clone());
                 let name = self.name_of(&call.tool_call_id);
                 self.push(&format!("\n[作業報告] ツール {name}: {}\n", call.title));
             }
             SessionUpdate::ToolCallUpdate(update) => {
-                self.remember(&update.tool_call_id, update.fields.name.as_deref());
+                if let Some(call) = self.calls.get_mut(&update.tool_call_id) {
+                    call.update(update.fields.clone());
+                }
                 let name = self.name_of(&update.tool_call_id);
                 let status = update.fields.status.map_or("更新", |status| match status {
                     ToolCallStatus::Pending => "準備中",
@@ -355,16 +359,21 @@ impl Progress {
         }
     }
 
-    fn remember(&mut self, id: &ToolCallId, name: Option<&str>) {
-        if let Some(name) = name {
-            self.names.insert(id.to_string(), name.to_owned());
-        }
+    /// The call a permission request is about: a request carries only what
+    /// changed since the agent announced the call, so its kind, its name or its
+    /// input may have been said before.
+    fn whole(&self, request: ToolCallUpdate) -> ToolCallUpdate {
+        let Some(mut call) = self.calls.get(&request.tool_call_id).cloned() else {
+            return request;
+        };
+        call.update(request.fields);
+        call.into()
     }
 
     fn name_of(&self, id: &ToolCallId) -> String {
-        self.names
-            .get(&id.to_string())
-            .cloned()
+        self.calls
+            .get(id)
+            .and_then(|call| call.name.clone())
             .unwrap_or_else(|| id.to_string())
     }
 
@@ -423,20 +432,22 @@ fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
 }
 
 /// What an ACP tool call declares it acts on: an execute call names the exact
-/// command it runs, and a call that carries locations names those paths.
+/// command it runs, and a call that carries locations names those paths. A call
+/// whose kind the agent never said may run one, so it is held to the same.
 ///
 /// The command is the call's raw input as compact JSON, so the approval binds
 /// exactly that call; a call whose input the agent did not send falls back to
-/// its title.
+/// its title, then its name.
 fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
     let mut subjects = Vec::new();
-    if call.fields.kind == Some(ToolKind::Execute) {
+    if matches!(call.fields.kind, None | Some(ToolKind::Execute)) {
         let command = call
             .fields
             .raw_input
             .as_ref()
             .and_then(|raw| serde_json::to_string(raw).ok())
-            .or_else(|| call.fields.title.clone());
+            .or_else(|| call.fields.title.clone())
+            .or_else(|| call.fields.name.clone());
         if let Some(command) = command {
             subjects.push(Subject::Command(vec![command]));
         }
@@ -454,6 +465,8 @@ fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+    use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
+    use std::time::Duration;
 
     #[test]
     fn tool_calls_keep_their_name_across_updates_and_plans_are_reported() {
@@ -485,6 +498,35 @@ mod progress_tests {
         );
         progress.report.clear();
         assert_eq!(progress.report, "");
+    }
+
+    /// The agent says what a call is once, when it announces it, and asks about
+    /// it with only what is new.
+    #[test]
+    fn a_permission_request_is_read_with_what_the_call_already_said() {
+        let mut progress = Progress::default();
+        let announced = |id: &'static str, kind| {
+            SessionUpdate::ToolCall(ToolCall::new(id, "Terminal").name("bash").kind(kind))
+        };
+        let request = |id: &'static str| {
+            let fields = ToolCallUpdateFields::new()
+                .title("cargo test")
+                .raw_input(json!({"command": "cargo test"}));
+            ToolCallUpdate::new(id, fields)
+        };
+        progress.apply(&announced("tc-7", ToolKind::Execute));
+        let call = progress.whole(request("tc-7"));
+        assert_eq!(call.fields.name.as_deref(), Some("bash"));
+        assert_eq!(call.fields.title.as_deref(), Some("cargo test"));
+        let command = Subject::Command(vec![r#"{"command":"cargo test"}"#.into()]);
+        assert_eq!(subjects_of(&call), std::slice::from_ref(&command));
+
+        // A call announced as something else is approved as that tool.
+        progress.apply(&announced("tc-8", ToolKind::Fetch));
+        assert_eq!(subjects_of(&progress.whole(request("tc-8"))), []);
+
+        // One the agent never described is held to its exact arguments.
+        assert_eq!(subjects_of(&progress.whole(request("tc-9"))), [command]);
     }
 
     #[test]
@@ -545,6 +587,13 @@ mod progress_tests {
             [Subject::Command(vec!["Run the tests".into()])]
         );
 
+        // With neither, its name still keeps it a command.
+        let fields = ToolCallUpdateFields::new().name("bash");
+        assert_eq!(
+            subjects_of(&ToolCallUpdate::new("tc-10", fields)),
+            [Subject::Command(vec!["bash".into()])]
+        );
+
         // A call that only reads declares the paths it names, never a command.
         let fields = ToolCallUpdateFields::new()
             .kind(ToolKind::Read)
@@ -556,95 +605,141 @@ mod progress_tests {
         );
     }
 
-    /// The agent numbers every call anew, so the number is no part of what a
-    /// standing allow is bound to: the same command runs unasked the next time,
-    /// and any other command still asks.
-    #[tokio::test]
-    async fn always_allowing_a_command_covers_its_next_call() -> Result<()> {
-        use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
-        use std::time::Duration;
+    /// A person at the card of one agent's connection.
+    struct Asked {
+        _state: tempfile::TempDir,
+        running: tokio::task::JoinHandle<()>,
+        permission: HarnessPermission,
+        events: tokio::sync::broadcast::Receiver<w::Event>,
+    }
 
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        let (connection, mut events) = host
-            .call(|actor| {
-                Box::pin(async move {
-                    let connection = w::Connection {
-                        name: "agent".into(),
-                        kind: w::ProviderKind::Agent.into(),
-                        command: "agent".into(),
-                        enabled: true,
-                        ..Default::default()
-                    };
-                    let connection = actor.put_connection(connection).await?;
-                    Ok((connection, actor.events.subscribe()))
+    impl Asked {
+        async fn start() -> Result<Self> {
+            let state = tempfile::tempdir()?;
+            let (host, running) = Actor::start(state.path().to_owned()).await?;
+            let (connection, events) = host
+                .call(|actor| {
+                    Box::pin(async move {
+                        let connection = w::Connection {
+                            name: "agent".into(),
+                            kind: w::ProviderKind::Agent.into(),
+                            command: "agent".into(),
+                            enabled: true,
+                            ..Default::default()
+                        };
+                        let connection = actor.put_connection(connection).await?;
+                        Ok((connection, actor.events.subscribe()))
+                    })
                 })
-            })
-            .await?;
-        let permission = HarnessPermission {
-            host: host.clone(),
-            operation: Operation {
+                .await?;
+            let operation = Operation {
                 companion: "ene".into(),
                 run: String::new(),
                 brief: String::new(),
                 cancel: host.shutdown.child_token(),
-            },
-            connection,
-        };
-        // Each request comes under its own id, as an agent sends it.
-        let request = |id: &'static str, command: &str| {
-            let fields = ToolCallUpdateFields::new()
-                .kind(ToolKind::Execute)
-                .name("bash")
-                .title(command)
-                .raw_input(json!({"command": command}));
-            let (permission, call) = (permission.clone(), ToolCallUpdate::new(id, fields));
-            tokio::spawn(async move {
-                let options = [
-                    PermissionOption::new("yes", "Allow", PermissionOptionKind::AllowOnce),
-                    PermissionOption::new("no", "Reject", PermissionOptionKind::RejectOnce),
-                ];
-                match permission.answer(call, &options).await {
-                    RequestPermissionOutcome::Selected(chosen) => chosen.option_id.to_string(),
-                    _ => "cancelled".to_owned(),
-                }
+            };
+            Ok(Self {
+                _state: state,
+                running,
+                permission: HarnessPermission {
+                    host,
+                    operation,
+                    connection,
+                },
+                events,
             })
-        };
-        let mut answer_card = async |choice: Choice| -> Result<()> {
+        }
+
+        /// What the agent is told when a person answers the card with `choice`.
+        async fn answered(&mut self, call: ToolCallUpdate, choice: Choice) -> Result<bool> {
+            let asked = tokio::spawn(outcome(self.permission.clone(), call));
             let card = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Some(Payload::Approval(card)) = events.recv().await?.payload {
+                    if let Some(Payload::Approval(card)) = self.events.recv().await?.payload {
                         return Ok::<_, anyhow::Error>(card);
                     }
                 }
             })
-            .await??;
+            .await
+            .context("the call ran without a card")??;
             let answer = w::ApprovalAnswer {
                 id: card.id.clone(),
                 choice: choice.into(),
                 ..Default::default()
             };
-            host.call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
+            self.permission
+                .host
+                .call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
                 .await?;
+            Ok(asked.await?)
+        }
+
+        /// What the agent is told when no person is there to answer a card.
+        async fn unasked(&self, call: ToolCallUpdate) -> Result<bool> {
+            let asked = outcome(self.permission.clone(), call);
+            tokio::time::timeout(Duration::from_secs(5), asked)
+                .await
+                .context("the call waits on a card")
+        }
+
+        async fn stop(self) -> Result<()> {
+            self.permission.host.shutdown.cancel();
+            self.running.await?;
             Ok(())
+        }
+    }
+
+    /// Whether the agent is told it may make `call`.
+    async fn outcome(permission: HarnessPermission, call: ToolCallUpdate) -> bool {
+        let options = [
+            PermissionOption::new("yes", "Allow", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("no", "Reject", PermissionOptionKind::RejectOnce),
+        ];
+        match permission.answer(call, &options).await {
+            RequestPermissionOutcome::Selected(chosen) => chosen.option_id.to_string() == "yes",
+            _ => false,
+        }
+    }
+
+    /// A shell call as an agent asks about it, which says no kind of its own.
+    fn shell(id: &'static str, command: &str) -> ToolCallUpdate {
+        let fields = ToolCallUpdateFields::new()
+            .name("bash")
+            .title("Run a command")
+            .raw_input(json!({"command": command}));
+        ToolCallUpdate::new(id, fields)
+    }
+
+    /// The agent numbers every call anew, so the number is no part of what a
+    /// standing allow is bound to: the same command runs unasked the next time,
+    /// and any other command still asks.
+    #[tokio::test]
+    async fn always_allowing_a_command_covers_its_next_call() -> Result<()> {
+        let mut agent = Asked::start().await?;
+        let command = |id, command| {
+            let mut call = shell(id, command);
+            call.fields.kind = Some(ToolKind::Execute);
+            call
         };
+        let first = command("call-1", "cargo test");
+        assert!(agent.answered(first, Choice::AlwaysAllow).await?);
+        assert!(agent.unasked(command("call-2", "cargo test")).await?);
+        let other = command("call-3", "cargo clean");
+        assert!(!agent.answered(other, Choice::Deny).await?);
+        agent.stop().await
+    }
 
-        let first = request("call-1", "cargo test");
-        answer_card(Choice::AlwaysAllow).await?;
-        assert_eq!(first.await?, "yes");
-
-        let again = tokio::time::timeout(Duration::from_secs(5), request("call-2", "cargo test"))
-            .await
-            .context("the same command asked again")??;
-        assert_eq!(again, "yes");
-
-        let other = request("call-3", "cargo clean");
-        answer_card(Choice::Deny).await?;
-        assert_eq!(other.await?, "no", "another command is asked about");
-
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
+    /// An agent may leave the kind out of its request. Allowing that call always
+    /// must not allow every command of the tool.
+    #[tokio::test]
+    async fn a_request_without_a_kind_is_allowed_for_its_exact_arguments() -> Result<()> {
+        let mut agent = Asked::start().await?;
+        let first = shell("call-1", "cargo test");
+        assert!(agent.answered(first, Choice::AlwaysAllow).await?);
+        assert!(agent.unasked(shell("call-2", "cargo test")).await?);
+        let other = shell("call-3", "cargo clean");
+        assert!(!agent.answered(other, Choice::Deny).await?);
+        agent.stop().await
     }
 }
 
