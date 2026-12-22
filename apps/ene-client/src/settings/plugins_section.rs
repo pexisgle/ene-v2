@@ -6,16 +6,7 @@
 use super::*;
 use crate::ui::dropdown::{Choice, Picker};
 use crate::ui::widgets::{ButtonStyle, StatusTone};
-use gpui::component::input::InputEvent;
-use gpui::{AppContext as _, IntoElement, SharedString};
-
-/// Small muted text under a title or a control.
-fn muted(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
-    div()
-        .text_xs()
-        .text_color(theme.ink_muted)
-        .child(text.into())
-}
+use gpui::IntoElement;
 
 pub(super) fn plugins_and_danger(
     settings: &Settings,
@@ -65,7 +56,7 @@ pub(super) fn plugins_and_danger(
                     ))
                 })
                 .when(settings.data.plugins.is_empty(), |this| {
-                    this.child(div().px(px(16.)).py(px(14.)).child(muted(
+                    this.child(div().px(px(16.)).py(px(14.)).child(widgets::muted(
                         "インストール済みのホストプラグインはありません。",
                         theme,
                     )))
@@ -96,7 +87,7 @@ fn host_plugin_row(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let form_open = settings.plugin_forms.is_open(&plugin.id);
+    let form_open = settings.editing(Form::PluginSettings, &plugin.id);
     div()
         .w_full()
         .border_t_1()
@@ -148,10 +139,10 @@ fn host_plugin_summary(plugin: &w::Plugin, theme: &Theme) -> AnyElement {
                 }),
         )
         .when(!plugin.capabilities.is_empty(), |this| {
-            this.child(muted(plugin.capabilities.join(" / "), theme).truncate())
+            this.child(widgets::muted(plugin.capabilities.join(" / "), theme).truncate())
         })
         .when(!plugin.description.is_empty(), |this| {
-            this.child(muted(plugin.description.clone(), theme).truncate())
+            this.child(widgets::muted(plugin.description.clone(), theme).truncate())
         })
         .when(!plugin.problem.is_empty(), |this| {
             this.child(
@@ -177,7 +168,7 @@ fn host_plugin_controls(
         enabled: Some(!enabled),
         ..Default::default()
     };
-    let form_open = settings.plugin_forms.is_open(&id);
+    let form_open = settings.editing(Form::PluginSettings, &id);
     div()
         .flex_none()
         .h_flex()
@@ -211,10 +202,12 @@ fn settings_button(id: String, open: bool, cx: &Context<Window>) -> AnyElement {
         cx,
         move |window, gpui, cx| {
             let settings = window.editor();
-            let Some(plugin) = settings.data.plugins.iter().find(|p| p.id == id).cloned() else {
-                return;
-            };
-            settings.plugin_forms.toggle(&plugin, gpui, cx);
+            if settings.editing(Form::PluginSettings, &id) {
+                settings.close_form();
+            } else if let Some(plugin) = settings.data.plugins.iter().find(|p| p.id == id).cloned()
+            {
+                open_settings_form(settings, &plugin, gpui, cx);
+            }
             cx.notify();
         },
     )
@@ -259,196 +252,34 @@ fn delete_button(id: String, label: String, cx: &Context<Window>) -> AnyElement 
     )
 }
 
-/// The open plugin settings form and the watchers that redraw it.
+/// Opens the shared form for a plugin's declared settings: one field per
+/// setting, in the declaration's order, so `save` reads them back by index.
 ///
-/// Controls are entities of their own: the form creates them when it opens
-/// and drops them when it closes.
-#[derive(Default)]
-pub(super) struct SettingForms {
-    open: Option<OpenForm>,
-    _watchers: Vec<Subscription>,
-}
-
-/// The plugin whose form is open, and one control per declared setting by
-/// key, paired with the declaration it was built from.
-struct OpenForm {
-    plugin: String,
-    controls: BTreeMap<String, (w::PluginSetting, Control)>,
-}
-
-/// One control of the open settings form.
-enum Control {
-    /// A text input, plain or masked; `cleared` marks a saved sensitive value
-    /// the person asked to remove.
-    Input {
-        field: Entity<InputState>,
-        cleared: bool,
-    },
-    /// A picked choice, kept as plain text because the select is controlled.
-    Choice(String),
-}
-
-impl Control {
-    /// The value to send, or None while the control still holds the declared
-    /// value: a sensitive input sends only a newly typed value or an explicit
-    /// clear, an empty plain value removes the saved one.
-    fn value(&self, setting: &w::PluginSetting, cx: &App) -> Option<String> {
-        match self {
-            Self::Choice(picked) => changed_text(picked, setting),
-            Self::Input { field, cleared } => {
-                let input = field.read(cx);
-                if setting.sensitive {
-                    changed_secret(&input.unmask_value(), *cleared)
-                } else {
-                    changed_text(&input.value(), setting)
-                }
-            }
-        }
-    }
-}
-
-/// The changed plain text to send, or None when it still matches the declaration.
-fn changed_text(typed: &str, setting: &w::PluginSetting) -> Option<String> {
-    let typed = typed.trim();
-    (typed != setting.value.trim()).then(|| typed.to_owned())
-}
-
-/// The changed sensitive value to send: typed, cleared, or None when kept.
-fn changed_secret(typed: &str, cleared: bool) -> Option<String> {
-    let typed = typed.trim();
-    if !typed.is_empty() {
-        Some(typed.to_owned())
-    } else if cleared {
-        Some(String::new())
-    } else {
-        None
-    }
-}
-
-impl SettingForms {
-    fn is_open(&self, plugin: &str) -> bool {
-        self.open.as_ref().is_some_and(|form| form.plugin == plugin)
-    }
-
-    fn toggle(&mut self, plugin: &w::Plugin, window: &mut GpuiWindow, cx: &mut Context<Window>) {
-        if self.is_open(&plugin.id) {
-            self.close();
-            return;
-        }
-        self.close();
-        let mut watchers = Vec::new();
-        let mut controls = BTreeMap::new();
-        for setting in &plugin.settings {
-            let control = if !setting.choices.is_empty() {
-                Control::Choice(setting.value.clone())
+/// A choice is held as its field's text, the way the other pickers of the
+/// shared forms hold theirs. A saved sensitive value never comes back from
+/// the host, so its field starts empty and masked, saying 保存済み in place
+/// of the title it cannot show.
+fn open_settings_form(
+    settings: &mut Settings,
+    plugin: &w::Plugin,
+    window: &mut GpuiWindow,
+    cx: &mut Context<Window>,
+) {
+    let specs = plugin.settings.iter().map(|setting| {
+        if !setting.choices.is_empty() {
+            FieldSpec::line(setting.title.clone(), setting.value.clone())
+        } else if setting.sensitive {
+            let label = if setting.configured {
+                "保存済み".to_owned()
             } else {
-                // A sensitive value never comes back from the host, so its
-                // input starts empty and says whether one is saved.
-                let placeholder = if setting.sensitive && setting.configured {
-                    "保存済み".to_owned()
-                } else {
-                    setting.title.clone()
-                };
-                let value = if setting.sensitive {
-                    String::new()
-                } else {
-                    setting.value.clone()
-                };
-                let field = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(placeholder)
-                        .default_value(value)
-                        .masked(setting.sensitive)
-                });
-                watchers.push(cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                }));
-                Control::Input {
-                    field,
-                    cleared: false,
-                }
+                setting.title.clone()
             };
-            controls.insert(setting.key.clone(), (setting.clone(), control));
+            FieldSpec::masked(label, String::new())
+        } else {
+            FieldSpec::line(setting.title.clone(), setting.value.clone())
         }
-        self._watchers = watchers;
-        self.open = Some(OpenForm {
-            plugin: plugin.id.clone(),
-            controls,
-        });
-    }
-
-    pub(super) fn close(&mut self) {
-        self.open = None;
-        self._watchers.clear();
-    }
-
-    /// Closes the open form when the host's answer no longer declares the
-    /// settings it was built from, so a stale control never edits a dead key.
-    pub(super) fn retain(&mut self, plugins: &[w::Plugin]) {
-        let stale = self.open.as_ref().is_some_and(|form| {
-            !plugins
-                .iter()
-                .find(|plugin| plugin.id == form.plugin)
-                .is_some_and(|plugin| {
-                    plugin.settings.len() == form.controls.len()
-                        && plugin
-                            .settings
-                            .iter()
-                            .all(|setting| form.controls.contains_key(&setting.key))
-                })
-        });
-        if stale {
-            self.close();
-        }
-    }
-
-    fn control(&self, key: &str) -> Option<&Control> {
-        self.open.as_ref()?.controls.get(key).map(|(_, c)| c)
-    }
-
-    fn control_mut(&mut self, key: &str) -> Option<&mut Control> {
-        self.open.as_mut()?.controls.get_mut(key).map(|(_, c)| c)
-    }
-
-    fn set_choice(&mut self, key: &str, value: String) {
-        if let Some(Control::Choice(picked)) = self.control_mut(key) {
-            *picked = value;
-        }
-    }
-
-    fn set_cleared(
-        &mut self,
-        key: &str,
-        cleared: bool,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        if let Some(Control::Input {
-            field,
-            cleared: flag,
-        }) = self.control_mut(key)
-        {
-            *flag = cleared;
-            if cleared {
-                field.update(cx, |input, cx| input.set_value("", window, cx));
-            }
-        }
-    }
-
-    fn changed(&self, cx: &App) -> Vec<(String, String)> {
-        self.open.as_ref().map_or_else(Vec::new, |form| {
-            form.controls
-                .values()
-                .filter_map(|(setting, control)| {
-                    control
-                        .value(setting, cx)
-                        .map(|value| (setting.key.clone(), value))
-                })
-                .collect()
-        })
-    }
+    });
+    settings.open(Form::PluginSettings, plugin.id.clone(), specs, window, cx);
 }
 
 fn settings_form(
@@ -457,8 +288,7 @@ fn settings_form(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let changed = settings.plugin_forms.changed(cx);
-    let save_id = plugin.id.clone();
+    let changed = save::plugin_form_changed(settings, cx);
     div()
         .w_full()
         .border_t_1()
@@ -471,7 +301,8 @@ fn settings_form(
             plugin
                 .settings
                 .iter()
-                .map(|setting| setting_field(settings, plugin, setting, theme, cx)),
+                .enumerate()
+                .map(|(index, setting)| setting_field(settings, plugin, index, setting, theme, cx)),
         )
         .child(
             div()
@@ -479,32 +310,24 @@ fn settings_form(
                 .h_flex()
                 .justify_between()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(muted(
+                .child(div().flex_1().min_w_0().child(widgets::muted(
                     "変更した項目だけ保存します。空にした項目は保存済みの値を削除します。",
                     theme,
                 )))
                 .child(widgets::action_button(
-                    format!("plugin-settings-save-{save_id}"),
+                    format!("plugin-settings-save-{}", plugin.id),
                     "保存",
                     ButtonStyle::new(Tone::Primary)
                         .icon(Icon::Check)
-                        .enabled(!changed.is_empty()),
+                        .enabled(changed),
                     cx,
                     move |window, _, cx| {
-                        let settings = window.editor();
-                        let changed = settings.plugin_forms.changed(cx);
-                        if changed.is_empty() {
-                            return;
+                        if let Some(action) =
+                            save::save_form(window.editor(), Form::PluginSettings, cx)
+                        {
+                            window.apply_settings(action, cx);
                         }
-                        settings.plugin_forms.close();
-                        window.apply_settings(
-                            Action::PutPlugin(w::PluginChange {
-                                id: save_id.clone(),
-                                settings: changed.into_iter().collect(),
-                                ..Default::default()
-                            }),
-                            cx,
-                        );
+                        cx.notify();
                     },
                 )),
         )
@@ -514,6 +337,7 @@ fn settings_form(
 fn setting_field(
     settings: &Settings,
     plugin: &w::Plugin,
+    index: usize,
     setting: &w::PluginSetting,
     theme: &Theme,
     cx: &Context<Window>,
@@ -523,25 +347,25 @@ fn setting_field(
     } else {
         setting.title.clone()
     };
-    let control = settings.plugin_forms.control(&setting.key);
-    let cleared = matches!(control, Some(Control::Input { cleared: true, .. }));
-    let control = match control {
-        Some(Control::Choice(value)) => {
-            let key = setting.key.clone();
-            Picker {
-                id: format!("plugin-setting-{}-{}", plugin.id, setting.key).into(),
-                selected: value.clone(),
-                placeholder: "選んでください",
-                choices: setting.choices.iter().cloned().map(Choice::plain).collect(),
-                on_select: widgets::deferred_value(cx, move |window, value: &String, _, cx| {
-                    window.editor().plugin_forms.set_choice(&key, value.clone());
-                    cx.notify();
-                }),
-            }
-            .into_any_element()
+    let cleared = settings.plugin_cleared.contains(&setting.key);
+    let control = match settings.fields.get(index).map(|(_, field)| field) {
+        // A choice is held as its field's text, like the other pickers of the
+        // shared forms.
+        Some(field) if !setting.choices.is_empty() => Picker {
+            id: format!("plugin-setting-{}-{}", plugin.id, setting.key).into(),
+            selected: field.text(cx),
+            placeholder: "選んでください",
+            choices: setting.choices.iter().cloned().map(Choice::plain).collect(),
+            on_select: widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
+                window
+                    .editor()
+                    .set_field_value(index, value.clone(), gpui, cx);
+                cx.notify();
+            }),
         }
-        Some(Control::Input { field, .. }) => {
-            let input = Input::new(field);
+        .into_any_element(),
+        Some(FieldInput::Line(input)) => {
+            let input = Input::new(input);
             let input = if setting.sensitive {
                 input.mask_toggle()
             } else {
@@ -568,7 +392,12 @@ fn setting_field(
                         cx,
                         move |window, gpui, cx| {
                             let settings = window.editor();
-                            settings.plugin_forms.set_cleared(&key, !cleared, gpui, cx);
+                            if cleared {
+                                settings.plugin_cleared.remove(&key);
+                            } else {
+                                settings.plugin_cleared.insert(key.clone());
+                                settings.set_field_value(index, String::new(), gpui, cx);
+                            }
                             cx.notify();
                         },
                     ))
@@ -577,7 +406,7 @@ fn setting_field(
                 input.into_any_element()
             }
         }
-        None => div().into_any_element(),
+        _ => div().into_any_element(),
     };
     div()
         .w_full()
@@ -586,10 +415,10 @@ fn setting_field(
         .gap(px(4.))
         .child(widgets::labeled_field(title, control, theme))
         .when(!setting.description.is_empty(), |this| {
-            this.child(muted(setting.description.clone(), theme))
+            this.child(widgets::muted(setting.description.clone(), theme))
         })
         .when(setting.sensitive, |this| {
-            this.child(muted(
+            this.child(widgets::muted(
                 if !setting.configured {
                     "保存済みの値は表示されません。"
                 } else if cleared {
@@ -628,7 +457,7 @@ fn client_plugins_header(
                         .text_color(theme.ink)
                         .child("端末プラグイン"),
                 )
-                .child(muted(
+                .child(widgets::muted(
                     format!(
                         "{} 件が有効",
                         local.plugin_rows.iter().filter(|p| p.active).count()
@@ -694,7 +523,7 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                                 .truncate()
                                 .child(format!("{}  {}", row.name, row.version)),
                         )
-                        .child(muted(note, theme).truncate())
+                        .child(widgets::muted(note, theme).truncate())
                         .children(to_enable.map(|text| {
                             div()
                                 .text_xs()
@@ -871,59 +700,5 @@ mod tests {
         assert!(text.contains("8.0 / 32.3 MB"), "{text}");
         let other = row(download::Progress::reporting("someone-else", "tool", 1, 2));
         assert_eq!(note(&other), "組み込み");
-    }
-
-    fn setting(key: &str, value: &str) -> w::PluginSetting {
-        w::PluginSetting {
-            key: key.into(),
-            title: key.into(),
-            value: value.into(),
-            ..Default::default()
-        }
-    }
-
-    /// Only a changed value goes out; an empty one removes the saved one.
-    #[test]
-    fn only_changed_values_are_sent() {
-        let endpoint = setting("endpoint", "https://example.com");
-        for (typed, expected) in [
-            ("https://example.com", None),
-            ("  https://example.com ", None),
-            (
-                "https://other.example.com",
-                Some("https://other.example.com"),
-            ),
-            ("", Some("")),
-        ] {
-            assert_eq!(
-                changed_text(typed, &endpoint).as_deref(),
-                expected,
-                "{typed:?}"
-            );
-        }
-
-        let mut region = setting("region", "jp");
-        region.choices = vec!["jp".into(), "us".into()];
-        assert_eq!(changed_text("jp", &region), None);
-        assert_eq!(changed_text("us", &region).as_deref(), Some("us"));
-    }
-
-    /// A secret goes out only when typed or explicitly cleared.
-    #[test]
-    fn a_secret_is_sent_only_when_typed_or_cleared() {
-        for (typed, cleared, expected) in [
-            ("", false, None),
-            ("new-key", false, Some("new-key")),
-            ("new-key", true, Some("new-key")),
-            ("", true, Some("")),
-            ("  ", true, Some("")),
-            ("  ", false, None),
-        ] {
-            assert_eq!(
-                changed_secret(typed, cleared).as_deref(),
-                expected,
-                "typed={typed:?} cleared={cleared}"
-            );
-        }
     }
 }

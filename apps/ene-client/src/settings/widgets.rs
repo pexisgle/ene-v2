@@ -66,6 +66,15 @@ pub(super) fn card(theme: &Theme) -> gpui::Div {
         .v_flex()
 }
 
+/// Small muted text under a title or a control.
+pub(super) fn muted(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(theme.ink_muted)
+        .child(text.into())
+}
+
 /// Chapter title and one-line explanation at the top of a chapter body.
 pub(super) fn chapter_header(
     title: &'static str,

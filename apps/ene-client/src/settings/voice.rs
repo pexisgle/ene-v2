@@ -29,7 +29,7 @@ pub(crate) struct VoiceTest {
 impl VoiceTest {
     pub(super) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
         Self {
-            phrase: line_input(window, cx, PHRASE_PLACEHOLDER, DEFAULT_PHRASE, false),
+            phrase: line_input(window, cx, PHRASE_PLACEHOLDER.into(), DEFAULT_PHRASE, false),
             recording: false,
             restore_auto: false,
         }
@@ -52,7 +52,7 @@ impl VoiceTest {
         } else {
             current
         };
-        self.phrase = line_input(window, cx, PHRASE_PLACEHOLDER, text, false);
+        self.phrase = line_input(window, cx, PHRASE_PLACEHOLDER.into(), text, false);
     }
 
     /// The microphone check and the speech probe of `この端末`.
