@@ -42,6 +42,33 @@ fn picked(field: &w::SettingField, value: &str) -> Option<serde_json::Value> {
     (!value.is_empty() && value != field.default_value).then(|| value.into())
 }
 
+/// The picker of one Choice field, under `id` and showing `selected`, its
+/// choices named and detailed as the field declares them.
+pub(super) fn choice_picker(
+    id: String,
+    field: &w::SettingField,
+    selected: String,
+    cx: &Context<Window>,
+    on_select: impl Fn(&mut Window, &String, &mut GpuiWindow, &mut Context<Window>) + 'static,
+) -> AnyElement {
+    Picker {
+        id: id.into(),
+        selected,
+        placeholder: "選ぶ",
+        choices: field
+            .choices
+            .iter()
+            .map(|choice| Choice {
+                value: choice.value.clone(),
+                label: choice.label.clone(),
+                detail: (!choice.detail.is_empty()).then(|| choice.detail.clone()),
+            })
+            .collect(),
+        on_select: widgets::deferred_value(cx, on_select),
+    }
+    .into_any_element()
+}
+
 /// A picker for each Choice field of `declared`, kept under its key in the
 /// JSON object text of the form field at `index`.
 ///
@@ -66,44 +93,32 @@ pub(super) fn choice_pickers(
         .filter(|field| field.r#type == w::setting_field::Type::Choice)
         .map(|field| {
             let key = field.clone();
-            let select = widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
-                let editor = window.editor();
-                let json = editor
-                    .fields
-                    .get(index)
-                    .map_or_else(String::new, |(_, field)| field.text(cx));
-                match set_key(&json, &key.key, picked(&key, value)) {
-                    Some(json) => {
-                        editor.set_field_value(index, json, gpui, cx);
-                        editor.form_error = None;
+            let picker = choice_picker(
+                format!("{id}-{}", field.key),
+                field,
+                saved
+                    .get(&field.key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&field.default_value)
+                    .to_owned(),
+                cx,
+                move |window, value: &String, gpui, cx| {
+                    let editor = window.editor();
+                    let json = editor
+                        .fields
+                        .get(index)
+                        .map_or_else(String::new, |(_, field)| field.text(cx));
+                    match set_key(&json, &key.key, picked(&key, value)) {
+                        Some(json) => {
+                            editor.set_field_value(index, json, gpui, cx);
+                            editor.form_error = None;
+                        }
+                        None => editor.form_error = Some(JSON_ERROR),
                     }
-                    None => editor.form_error = Some(JSON_ERROR),
-                }
-                cx.notify();
-            });
-            widgets::labeled_field(
-                field.label.clone(),
-                Picker {
-                    id: format!("{id}-{}", field.key).into(),
-                    selected: saved
-                        .get(&field.key)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&field.default_value)
-                        .to_owned(),
-                    placeholder: "選ぶ",
-                    choices: field
-                        .choices
-                        .iter()
-                        .map(|choice| Choice {
-                            value: choice.value.clone(),
-                            label: choice.label.clone(),
-                            detail: (!choice.detail.is_empty()).then(|| choice.detail.clone()),
-                        })
-                        .collect(),
-                    on_select: select,
+                    cx.notify();
                 },
-                theme,
-            )
+            );
+            widgets::labeled_field(field.label.clone(), picker, theme)
         })
         .collect()
 }
@@ -111,6 +126,7 @@ pub(super) fn choice_pickers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn choice(key: &str, default: &str) -> w::SettingField {
         w::SettingField {
@@ -130,43 +146,27 @@ mod tests {
         }
     }
 
-    fn same_json(text: &str) -> serde_json::Value {
-        serde_json::from_str(text).expect("json")
-    }
-
     /// One key of a JSON object text: set as a string or a number, removed,
     /// and refused when the text is not an object.
     #[test]
     fn a_key_is_set_as_a_string_or_number_and_removed() {
-        let json = set_key(r#"{"language":"ja"}"#, "api", Some("responses".into())).expect("json");
-        assert_eq!(
-            same_json(&json),
-            same_json(r#"{"api":"responses","language":"ja"}"#)
-        );
-        let json = set_key(&json, "dimensions", Some(serde_json::json!(768))).expect("json");
-        assert_eq!(
-            same_json(&json),
-            same_json(r#"{"api":"responses","dimensions":768,"language":"ja"}"#)
-        );
-        // A removal keeps the rest, and emptying the object empties the text.
-        let json = set_key(&json, "api", None).expect("json");
-        assert_eq!(
-            same_json(&json),
-            same_json(r#"{"dimensions":768,"language":"ja"}"#)
-        );
-        assert_eq!(
-            set_key(r#"{"api":"responses"}"#, "api", None).as_deref(),
-            Some("")
-        );
-        // Empty text starts an object, and nothing holds nothing.
-        assert_eq!(
-            set_key("", "api", Some("chat".into())).as_deref(),
-            Some(r#"{"api":"chat"}"#)
-        );
-        assert_eq!(set_key("", "api", None).as_deref(), Some(""));
-        // What is not a JSON object cannot be edited.
-        assert!(set_key("not json", "api", None).is_none());
-        assert!(set_key("[1]", "api", Some("chat".into())).is_none());
+        let text = |value: &str| Some(serde_json::Value::from(value));
+        for (json, value, out) in [
+            (r#"{"a":"x"}"#, text("y"), Some(r#"{"a":"x","b":"y"}"#)),
+            (r#"{"a":1}"#, Some(json!(2)), Some(r#"{"a":1,"b":2}"#)),
+            // A removal keeps the rest, and emptying the object empties the text.
+            (r#"{"a":"x","b":"y"}"#, None, Some(r#"{"a":"x"}"#)),
+            (r#"{"b":"y"}"#, None, Some("")),
+            // Empty text starts an object, and nothing holds nothing.
+            ("", text("y"), Some(r#"{"b":"y"}"#)),
+            ("", None, Some("")),
+            // What is not a JSON object cannot be edited.
+            ("not json", None, None),
+            ("[1]", text("y"), None),
+        ] {
+            let got = set_key(json, "b", value.clone());
+            assert_eq!(got.as_deref(), out, "{json} {value:?}");
+        }
     }
 
     /// A pick writes its value, and the default — or an empty value — leaves
@@ -174,23 +174,20 @@ mod tests {
     #[test]
     fn a_picked_default_leaves_no_key_behind() {
         let field = choice("api", "chat");
-        assert_eq!(picked(&field, "responses"), Some("responses".into()));
-        assert_eq!(picked(&field, "chat"), None);
-        assert_eq!(picked(&field, ""), None);
-        assert_eq!(picked(&field, "  chat  "), None);
-
-        let json = set_key(r#"{"path":"/x"}"#, "api", picked(&field, "responses")).expect("json");
-        assert_eq!(
-            same_json(&json),
-            same_json(r#"{"api":"responses","path":"/x"}"#)
-        );
-        assert_eq!(
-            set_key(&json, "api", picked(&field, "chat")).as_deref(),
-            Some(r#"{"path":"/x"}"#)
-        );
-        assert_eq!(
-            set_key(r#"{"api":"responses"}"#, "api", picked(&field, "chat")).as_deref(),
-            Some("")
-        );
+        let pick = |json: &str, value: &str| set_key(json, "api", picked(&field, value));
+        for (json, value, out) in [
+            ("", "responses", Some(r#"{"api":"responses"}"#)),
+            (
+                r#"{"api":"chat"}"#,
+                "responses",
+                Some(r#"{"api":"responses"}"#),
+            ),
+            (r#"{"p":1}"#, "chat", Some(r#"{"p":1}"#)),
+            (r#"{"api":"responses"}"#, "chat", Some("")),
+            (r#"{"api":"responses"}"#, "  chat  ", Some("")),
+            (r#"{"api":"responses"}"#, "", Some("")),
+        ] {
+            assert_eq!(pick(json, value).as_deref(), out, "{value:?}");
+        }
     }
 }

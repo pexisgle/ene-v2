@@ -76,21 +76,16 @@ fn tuning(raw: &str, fallback: f32, low: f32, high: f32) -> f32 {
         .clamp(low, high)
 }
 
-/// The changed plain text to send, or None when it still matches the declaration.
-fn changed_text(typed: &str, setting: &w::PluginSetting) -> Option<String> {
+/// The changed value to send, or None when nothing changed: a secret never
+/// comes back, so it compares against `cleared`, anything else against the
+/// saved value.
+fn changed(typed: &str, saved: &w::PluginSetting, cleared: bool) -> Option<String> {
     let typed = typed.trim();
-    (typed != setting.value.trim()).then(|| typed.to_owned())
-}
-
-/// The changed sensitive value to send: typed, cleared, or None when kept.
-fn changed_secret(typed: &str, cleared: bool) -> Option<String> {
-    let typed = typed.trim();
-    if !typed.is_empty() {
-        Some(typed.to_owned())
-    } else if cleared {
-        Some(String::new())
-    } else {
-        None
+    match saved.field.r#type.as_known() {
+        Some(w::setting_field::Type::Secret) => {
+            (!typed.is_empty() || cleared).then(|| typed.to_owned())
+        }
+        _ => (typed != saved.value.trim()).then(|| typed.to_owned()),
     }
 }
 
@@ -111,18 +106,21 @@ pub(super) fn plugin_changes(settings: &Settings, cx: &App) -> Vec<(String, Stri
         .iter()
         .enumerate()
         .filter_map(|(index, setting)| {
-            let field = &settings.fields.get(index)?.1;
-            // A choice is held as its field's text like any plain value; only
-            // a sensitive input without choices keeps its own rule.
-            let value = if setting.sensitive && setting.choices.is_empty() {
-                let typed = field
+            let input = &settings.fields.get(index)?.1;
+            // A secret is read from its masked input, a choice or any plain
+            // value from its text.
+            let typed = if setting.field.r#type == w::setting_field::Type::Secret {
+                input
                     .secret(cx)
-                    .map_or_else(String::new, super::fields::Secret::into_inner);
-                changed_secret(&typed, settings.plugin_cleared.contains(&setting.key))
+                    .map_or_else(String::new, super::fields::Secret::into_inner)
             } else {
-                changed_text(&field.text(cx), setting)
-            }?;
-            Some((setting.key.clone(), value))
+                input.text(cx)
+            };
+            let cleared = settings.plugin_cleared.contains(&setting.field.key);
+            Some((
+                setting.field.key.clone(),
+                changed(&typed, setting, cleared)?,
+            ))
         })
         .collect()
 }
@@ -326,8 +324,8 @@ pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Actio
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_secret, changed_text, parse_kv_lines};
-    use ene_rpc::PluginSetting;
+    use super::{changed, parse_kv_lines};
+    use ene_rpc as w;
 
     #[test]
     fn maps_keep_empty_values_and_reject_incomplete_lines() {
@@ -338,56 +336,48 @@ mod tests {
         assert!(parse_kv_lines(" = secret", '=').is_err());
     }
 
-    fn setting(key: &str, value: &str) -> PluginSetting {
-        PluginSetting {
-            key: key.into(),
-            title: key.into(),
+    /// The setting a save compares against, of the type the form draws for it.
+    fn setting(kind: w::setting_field::Type, value: &str) -> w::PluginSetting {
+        let field = w::SettingField {
+            r#type: kind.into(),
+            ..Default::default()
+        };
+        w::PluginSetting {
+            field: Some(field).into(),
             value: value.into(),
             ..Default::default()
         }
     }
 
-    /// Only a changed value goes out; an empty one removes the saved one.
     #[test]
-    fn only_changed_values_are_sent() {
-        let endpoint = setting("endpoint", "https://example.com");
-        for (typed, expected) in [
-            ("https://example.com", None),
-            ("  https://example.com ", None),
+    fn only_a_changed_value_is_sent() {
+        use w::setting_field::Type;
+        let endpoint = setting(Type::Text, "https://example.com");
+        let region = setting(Type::Choice, "jp");
+        let key = setting(Type::Secret, "");
+        for (typed, saved, cleared, expected) in [
+            ("https://example.com", &endpoint, false, None),
+            ("  https://example.com ", &endpoint, false, None),
             (
-                "https://other.example.com",
-                Some("https://other.example.com"),
+                "https://other.example",
+                &endpoint,
+                false,
+                Some("https://other.example"),
             ),
-            ("", Some("")),
+            ("", &endpoint, false, Some("")),
+            ("jp", &region, false, None),
+            ("us", &region, false, Some("us")),
+            ("", &key, false, None),
+            ("new-key", &key, false, Some("new-key")),
+            ("new-key", &key, true, Some("new-key")),
+            ("", &key, true, Some("")),
+            ("  ", &key, true, Some("")),
+            ("  ", &key, false, None),
         ] {
             assert_eq!(
-                changed_text(typed, &endpoint).as_deref(),
+                changed(typed, saved, cleared).as_deref(),
                 expected,
-                "{typed:?}"
-            );
-        }
-
-        let mut region = setting("region", "jp");
-        region.choices = vec!["jp".into(), "us".into()];
-        assert_eq!(changed_text("jp", &region), None);
-        assert_eq!(changed_text("us", &region).as_deref(), Some("us"));
-    }
-
-    /// A secret goes out only when typed or explicitly cleared.
-    #[test]
-    fn a_secret_is_sent_only_when_typed_or_cleared() {
-        for (typed, cleared, expected) in [
-            ("", false, None),
-            ("new-key", false, Some("new-key")),
-            ("new-key", true, Some("new-key")),
-            ("", true, Some("")),
-            ("  ", true, Some("")),
-            ("  ", false, None),
-        ] {
-            assert_eq!(
-                changed_secret(typed, cleared).as_deref(),
-                expected,
-                "typed={typed:?} cleared={cleared}"
+                "{typed:?} {cleared}"
             );
         }
     }

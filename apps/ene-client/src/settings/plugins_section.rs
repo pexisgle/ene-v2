@@ -4,7 +4,6 @@
 //! declarations; a bundled plugin can only be switched and configured.
 
 use super::*;
-use crate::ui::dropdown::{Choice, Picker};
 use crate::ui::widgets::{ButtonStyle, StatusTone};
 use gpui::IntoElement;
 
@@ -274,9 +273,9 @@ fn host_plugin_controls(
 /// setting, in the declaration's order, so `save` reads them back by index.
 ///
 /// A choice is held as its field's text, the way the other pickers of the
-/// shared forms hold theirs. A saved sensitive value never comes back from
-/// the host, so its field starts empty and masked, saying 保存済み in place
-/// of the title it cannot show.
+/// shared forms hold theirs. A saved secret never comes back from the host, so
+/// its field starts empty and masked, saying 保存済み in place of the label it
+/// cannot show.
 fn open_settings_form(
     settings: &mut Settings,
     plugin: &w::Plugin,
@@ -284,17 +283,16 @@ fn open_settings_form(
     cx: &mut Context<Window>,
 ) {
     let specs = plugin.settings.iter().map(|setting| {
-        if !setting.choices.is_empty() {
-            FieldSpec::line(setting.title.clone(), setting.value.clone())
-        } else if setting.sensitive {
+        let field = &setting.field;
+        if field.r#type == w::setting_field::Type::Secret {
             let label = if setting.configured {
                 "保存済み".to_owned()
             } else {
-                setting.title.clone()
+                field.label.clone()
             };
             FieldSpec::masked(label, String::new())
         } else {
-            FieldSpec::line(setting.title.clone(), setting.value.clone())
+            FieldSpec::line(field.label.clone(), setting.value.clone())
         }
     });
     settings.open(Form::PluginSettings, plugin.id.clone(), specs, window, cx);
@@ -348,39 +346,39 @@ fn setting_field(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let title = if setting.required {
-        format!("{}（必須）", setting.title)
+    let field = &setting.field;
+    let key = &field.key;
+    let secret = field.r#type == w::setting_field::Type::Secret;
+    let title = if field.required {
+        format!("{}（必須）", field.label)
     } else {
-        setting.title.clone()
+        field.label.clone()
     };
-    let cleared = settings.plugin_cleared.contains(&setting.key);
-    let control = match settings.fields.get(index).map(|(_, field)| field) {
-        // A choice is held as its field's text, like the other pickers of the
-        // shared forms.
-        Some(field) if !setting.choices.is_empty() => Picker {
-            id: format!("plugin-setting-{}-{}", plugin.id, setting.key).into(),
-            selected: field.text(cx),
-            placeholder: "選んでください",
-            choices: setting.choices.iter().cloned().map(Choice::plain).collect(),
-            on_select: widgets::deferred_value(cx, move |window, value: &String, gpui, cx| {
+    let cleared = settings.plugin_cleared.contains(key);
+    let control = match settings.fields.get(index).map(|(_, input)| input) {
+        Some(input) if field.r#type == w::setting_field::Type::Choice => declared::choice_picker(
+            format!("plugin-setting-{}-{key}", plugin.id),
+            field,
+            input.text(cx),
+            cx,
+            move |window, value, gpui, cx| {
                 window
                     .editor()
                     .set_field_value(index, value.clone(), gpui, cx);
                 cx.notify();
-            }),
-        }
-        .into_any_element(),
+            },
+        ),
         // The saved key never comes back: an empty input keeps it, and this
         // button is the explicit clear that removes it.
-        Some(FieldInput::Line(input)) if setting.sensitive && setting.configured => {
-            let key = setting.key.clone();
+        Some(FieldInput::Line(input)) if secret && setting.configured => {
+            let saved = key.clone();
             widgets::row(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(Input::new(input).mask_toggle()),
                 widgets::action_button(
-                    format!("plugin-setting-clear-{}-{}", plugin.id, setting.key),
+                    format!("plugin-setting-clear-{}-{key}", plugin.id),
                     if cleared {
                         "削除を取り消す"
                     } else {
@@ -392,9 +390,9 @@ fn setting_field(
                     move |window, gpui, cx| {
                         let settings = window.editor();
                         if cleared {
-                            settings.plugin_cleared.remove(&key);
+                            settings.plugin_cleared.remove(&saved);
                         } else {
-                            settings.plugin_cleared.insert(key.clone());
+                            settings.plugin_cleared.insert(saved.clone());
                             settings.set_field_value(index, String::new(), gpui, cx);
                         }
                         cx.notify();
@@ -403,7 +401,7 @@ fn setting_field(
             )
             .into_any_element()
         }
-        Some(FieldInput::Line(input)) if setting.sensitive => {
+        Some(FieldInput::Line(input)) if secret => {
             Input::new(input).mask_toggle().into_any_element()
         }
         Some(FieldInput::Line(input)) => Input::new(input).into_any_element(),
@@ -415,10 +413,10 @@ fn setting_field(
         .v_flex()
         .gap(px(4.))
         .child(widgets::labeled_field(title, control, theme))
-        .when(!setting.description.is_empty(), |this| {
-            this.child(widgets::muted(setting.description.clone(), theme))
+        .when(!field.description.is_empty(), |this| {
+            this.child(widgets::muted(field.description.clone(), theme))
         })
-        .when(setting.sensitive, |this| {
+        .when(secret, |this| {
             this.child(widgets::muted(
                 if !setting.configured {
                     "保存済みの値は表示されません。"

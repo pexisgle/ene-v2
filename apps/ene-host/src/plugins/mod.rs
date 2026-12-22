@@ -54,8 +54,7 @@ impl Installed {
         &self.manifest.id
     }
 
-    /// The plugin as the client sees it. The client reads no revision, so none
-    /// is kept.
+    /// The plugin as the client sees it.
     pub(crate) fn wire(&self) -> w::Plugin {
         w::Plugin {
             id: self.manifest.id.clone(),
@@ -69,12 +68,32 @@ impl Installed {
                 .user_config
                 .iter()
                 .map(|(key, setting)| w::PluginSetting {
-                    key: key.clone(),
-                    title: setting.title.clone(),
-                    description: setting.description.clone(),
-                    sensitive: setting.sensitive,
-                    required: setting.required,
-                    choices: setting.choices.clone(),
+                    field: Some(w::SettingField {
+                        key: key.clone(),
+                        label: setting.title.clone(),
+                        r#type: if setting.sensitive {
+                            w::setting_field::Type::Secret
+                        } else if setting.choices.is_empty() {
+                            w::setting_field::Type::Text
+                        } else {
+                            w::setting_field::Type::Choice
+                        }
+                        .into(),
+                        choices: setting
+                            .choices
+                            .iter()
+                            .map(|choice| w::SettingChoice {
+                                value: choice.clone(),
+                                label: choice.clone(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        default_value: setting.default.clone().unwrap_or_default(),
+                        description: setting.description.clone(),
+                        required: setting.required,
+                        ..Default::default()
+                    })
+                    .into(),
                     value: self.shown(key, setting),
                     configured: self.kept.values.contains_key(key),
                     ..Default::default()
@@ -701,7 +720,10 @@ mod tests {
 
     /// A setting of a plugin as the client reads it.
     fn setting(plugin: &w::Plugin, key: &str) -> w::PluginSetting {
-        let found = plugin.settings.iter().find(|setting| setting.key == key);
+        let found = plugin
+            .settings
+            .iter()
+            .find(|setting| setting.field.key == key);
         found.cloned().unwrap_or_default()
     }
 
@@ -760,13 +782,7 @@ mod tests {
     async fn a_record_written_as_a_whole_plugin_reads_as_its_switch() -> Result<()> {
         let actor = TestActor::new().await?;
         folder(&actor.state, "acme", MANIFEST)?;
-        let old = w::Plugin {
-            id: "acme".into(),
-            label: "Acme".into(),
-            enabled: true,
-            revision: 7,
-            ..Default::default()
-        };
+        let old = serde_json::json!({"id": "acme", "revision": 7, "enabled": true});
         let mut db = actor.db.acquire().await?;
         store::put(&mut db, "plugin", "acme", &old).await?;
         assert!(acme(&actor).await?.wire().enabled);
@@ -871,7 +887,8 @@ mod tests {
         let saved = save(&mut actor, &[("api_key", "secret-value")]).await?;
         assert!(saved.problem.is_empty(), "{}", saved.problem);
         let key = setting(&saved, "api_key");
-        assert!(key.sensitive && key.configured && key.value.is_empty());
+        assert!(key.field.r#type == w::setting_field::Type::Secret);
+        assert!(key.configured && key.value.is_empty());
         assert_eq!(actor.settings().await?.rules.len(), 0, "the allow went");
         assert!(actor.approvals.revision > before);
         let files = acme_servers(&actor).await?.pop().context("files")?;

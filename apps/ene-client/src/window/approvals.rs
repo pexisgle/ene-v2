@@ -373,25 +373,21 @@ mod tests {
     /// The risk is the host's declaration, never a guess from the operation name.
     #[test]
     fn risk_comes_from_the_host() {
-        let risk = |declared: w::ApprovalRisk| {
-            risk_of(&w::Approval {
-                risk: declared.into(),
-                ..Default::default()
-            })
+        let card = |risk| w::Approval {
+            risk,
+            ..Default::default()
         };
-        assert_eq!(risk(w::ApprovalRisk::ReadOnly), Risk::Low);
-        assert_eq!(risk(w::ApprovalRisk::Change), Risk::Medium);
-        assert_eq!(risk(w::ApprovalRisk::Command), Risk::High);
-        assert_eq!(risk(w::ApprovalRisk::Unspecified), Risk::Medium);
+        for (declared, expected) in [
+            (w::ApprovalRisk::ReadOnly, Risk::Low),
+            (w::ApprovalRisk::Change, Risk::Medium),
+            (w::ApprovalRisk::Command, Risk::High),
+            (w::ApprovalRisk::Unspecified, Risk::Medium),
+        ] {
+            assert_eq!(risk_of(&card(declared.into())), expected, "{declared:?}");
+        }
         // An unset risk and a value this build does not know read as a change.
         assert_eq!(risk_of(&w::Approval::default()), Risk::Medium);
-        assert_eq!(
-            risk_of(&w::Approval {
-                risk: 99.into(),
-                ..Default::default()
-            }),
-            Risk::Medium
-        );
+        assert_eq!(risk_of(&card(99.into())), Risk::Medium);
     }
 
     /// An empty title or receiver label falls back to the raw identifier.
@@ -415,7 +411,8 @@ mod tests {
         }
     }
 
-    /// The run button names the scope the host declared.
+    /// The run button names the scope the host declared, and an unset scope
+    /// reads as the run.
     #[test]
     fn the_run_button_names_its_scope() {
         for (scope, expected) in [
@@ -423,15 +420,12 @@ mod tests {
             (w::GrantScope::Turn, "この応答の間は許可"),
             (w::GrantScope::Unspecified, "この作業の間は許可"),
         ] {
-            assert_eq!(
-                grant_label(&w::Approval {
-                    grant_scope: scope.into(),
-                    ..Default::default()
-                }),
-                expected
-            );
+            let card = w::Approval {
+                grant_scope: scope.into(),
+                ..Default::default()
+            };
+            assert_eq!(grant_label(&card), expected, "{scope:?}");
         }
-        // An unset scope reads as the run.
         assert_eq!(grant_label(&w::Approval::default()), "この作業の間は許可");
     }
 }
