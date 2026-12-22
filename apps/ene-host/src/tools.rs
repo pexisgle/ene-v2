@@ -354,10 +354,14 @@ pub(crate) fn progress() -> Result<Tool> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| crate::error::invalid("progress text required"))?;
                 let text = crate::model::truncate(text, 2000).to_owned();
-                actor.conversations.report(
-                    caller.companion().to_owned(),
-                    format!("[Work progress] {text}"),
-                );
+                let source = caller.operation();
+                crate::inbox::push(
+                    &mut *actor.db.acquire().await?,
+                    &source.companion,
+                    &source.run,
+                    &ene_core::event::Event::WorkProgress { text },
+                )
+                .await?;
                 Ok("Progress recorded.".into())
             })
         },

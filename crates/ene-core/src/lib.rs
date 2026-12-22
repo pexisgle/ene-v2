@@ -2,6 +2,7 @@
 
 pub mod bundled_character;
 pub mod digest;
+pub mod event;
 pub mod id;
 pub mod mel;
 pub mod mind;

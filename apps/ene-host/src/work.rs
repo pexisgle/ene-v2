@@ -9,12 +9,14 @@ use crate::{
     actor::{Actor, Host, Turn, id, now},
     approval::Operation,
     error::{conflict, denied, invalid, missing},
+    inbox,
     mcp::Mcp,
     model::{Ask, Models, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::{
+    event::{Ending, Event},
     mind::{Prompt, Stopped},
     policy::{PermissionIntent, Risk},
 };
@@ -22,6 +24,9 @@ use ene_rpc::{self as w, model_selection::Role};
 use serde_json::Value;
 use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
 use tokio::time::Instant;
+
+/// What a run the last host did not finish is reported as.
+const CUT_OFF_REPORT: &str = "ホストが再起動したため、完了を確認できません。";
 
 pub(crate) struct Work {
     pub session: w::WorkSession,
@@ -53,6 +58,9 @@ fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&st
 }
 
 impl Actor {
+    /// Reports every run the last host stopped in the middle of, once: the
+    /// outcome it settles on is saved with the report in one write, so a second
+    /// start finds the run settled and says nothing again.
     pub(crate) async fn restore_work(&mut self) -> Result<()> {
         let mut db = self.db.acquire().await?;
         let rows = sqlx::query_as::<_, (String, sqlx::types::Json<w::WorkSession>)>(
@@ -60,18 +68,37 @@ impl Actor {
         )
         .fetch_all(&mut *db)
         .await?;
+        drop(db);
         for (id, body) in rows {
             let mut session = body.0;
-            let mut changed = false;
-            for run in &mut session.runs {
-                if run.outcome == w::Outcome::Running {
-                    run.outcome = w::Outcome::Unknown.into();
-                    run.report = "ホストが再起動したため、完了を確認できません。".into();
-                    changed = true;
+            let cut_off: Vec<String> = session
+                .runs
+                .iter()
+                .filter(|run| run.outcome == w::Outcome::Running)
+                .map(|run| run.id.clone())
+                .collect();
+            if !cut_off.is_empty() {
+                for run in &mut session.runs {
+                    if run.outcome == w::Outcome::Running {
+                        run.outcome = w::Outcome::Unknown.into();
+                        run.report = CUT_OFF_REPORT.into();
+                    }
                 }
-            }
-            if changed {
-                store::put(&mut db, "work", &id, &session).await?;
+                let mut tx = self.db.begin().await?;
+                store::put(&mut tx, "work", &id, &session).await?;
+                for run in cut_off {
+                    inbox::push(
+                        &mut tx,
+                        &session.companion_id,
+                        &run,
+                        &Event::WorkEnded {
+                            ending: Ending::Unknown,
+                            report: CUT_OFF_REPORT.into(),
+                        },
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
             }
             if session
                 .runs
@@ -91,17 +118,11 @@ impl Actor {
     ) -> Result<w::Receipt> {
         let mut tx = self.db.begin().await?;
         // A scheduled request starts its work once, however often its turn
-        // asks.
-        if let Some(turn) = schedule_turn {
-            let started = sqlx::query(
-                "UPDATE schedule_deliveries SET work_started=1 WHERE turn_id=? AND work_started=0",
-            )
-            .bind(turn)
-            .execute(&mut *tx)
-            .await?;
-            if started.rows_affected() == 0 {
-                return Err(conflict("this scheduled request already started its work"));
-            }
+        // asks: the entry that requested it is what says it has not yet.
+        if let Some(turn) = schedule_turn
+            && !inbox::take(&mut tx, turn).await?
+        {
+            return Err(conflict("this scheduled request already started its work"));
         }
         if request.instruction.trim().is_empty() || request.instruction.len() > 12000 {
             return Err(invalid("invalid work instruction"));
@@ -308,16 +329,22 @@ impl Actor {
             }
         }
         let companion = session.companion_id.clone();
-        // The outcome leads the report: a bare failure text such as "check the
-        // external effect" reads as work still under way.
-        let state = match run.outcome.as_known() {
-            Some(w::Outcome::Completed) => "finished",
-            Some(w::Outcome::Unknown) => "ended without knowing whether its last step took effect",
-            _ => "failed and is no longer running",
+        let ending = match run.outcome.as_known() {
+            Some(w::Outcome::Completed) => Ending::Finished,
+            Some(w::Outcome::Unknown) => Ending::Unknown,
+            _ => Ending::Failed,
         };
-        let report = format!("[Work outcome] The work {state}. {}", run.report);
-        let mut db = self.db.acquire().await?;
-        store::put(&mut db, "work", session_id, &session).await?;
+        let event = Event::WorkEnded {
+            ending,
+            report: run.report.clone(),
+        };
+        // The outcome and what it tells the companion are one write: a run is
+        // never saved as over with no one told. A write that fails leaves it
+        // active, so the next tick retries it as before.
+        let mut tx = self.db.begin().await?;
+        store::put(&mut tx, "work", session_id, &session).await?;
+        inbox::push(&mut tx, &companion, run_id, &event).await?;
+        tx.commit().await?;
         work.active = None;
         work.session = session;
         if !work
@@ -328,11 +355,9 @@ impl Actor {
         {
             self.work.remove(session_id);
         }
-        drop(db);
         // The run is over: what a person allowed for it goes with it, and the
         // cards it left are answered no.
         let withdrawn = self.approvals.revoke(&companion, run_id);
-        self.conversations.report(companion, report);
         if withdrawn != 0 {
             self.announce_snapshot().await?;
         }
@@ -393,18 +418,32 @@ impl Actor {
                 && work.last_activity.elapsed() >= Duration::from_secs(120)
             {
                 work.warned = true;
-                notices.push((
-                    work.session.companion_id.clone(),
-                    format!(
-                        "[Work status] Session {} has not reported progress for over 2 minutes.",
-                        work.session.id
-                    ),
-                ));
+                notices.push(work.session.companion_id.clone());
             }
         }
-        for (companion, message) in notices {
-            self.notice(companion, message, "作業が2分以上進んでいません。".into());
+        // The person is told once; the companion reads it in every prompt for as
+        // long as it holds.
+        for companion in notices {
+            self.notice(companion, "作業が2分以上進んでいません。".into());
         }
+    }
+
+    /// The runs of this companion that have stalled, as its next prompt says it.
+    /// This is read from the runs themselves, so it holds until one reports
+    /// progress or ends.
+    pub(crate) fn stalled(&self, companion: &str) -> Vec<String> {
+        self.work
+            .values()
+            .filter(|work| {
+                work.active.is_some() && work.warned && work.session.companion_id == companion
+            })
+            .map(|work| {
+                format!(
+                    "[Work status] Session {} has not reported progress for over 2 minutes.",
+                    work.session.id
+                )
+            })
+            .collect()
     }
 
     /// Marks a work run as active, which clears a pending stall warning.
@@ -587,6 +626,119 @@ mod tests {
             .context("work missing")?;
         assert_eq!(stored.runs.len(), 1);
         assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_report_that_cannot_be_queued_leaves_the_finished_run_active() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![w::Run {
+                        id: "run".into(),
+                        outcome: w::Outcome::Running.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let mut db = actor.db.acquire().await?;
+                store::put(&mut db, "work", &session.id, &session).await?;
+                drop(db);
+                actor.work.insert(
+                    session.id.clone(),
+                    Work {
+                        active: Some(Turn {
+                            id: "run".into(),
+                            cancel: actor.host.shutdown.child_token(),
+                            partial_text: String::new(),
+                        }),
+                        ..Work::new(session)
+                    },
+                );
+                sqlx::raw_sql(
+                    "CREATE TRIGGER fail_inbox BEFORE INSERT ON inbox
+                     BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+                )
+                .execute(&actor.db)
+                .await?;
+                assert!(
+                    actor
+                        .finish_work("session", "run", &Ok("done".into()))
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    actor.work["session"].active.is_some(),
+                    "the run stays active for the next attempt"
+                );
+                let saved: w::WorkSession =
+                    store::get(&mut *actor.db.acquire().await?, "work", "session")
+                        .await?
+                        .context("work missing")?;
+                assert_eq!(
+                    saved.runs[0].outcome,
+                    w::Outcome::Running,
+                    "nothing of the end was saved"
+                );
+                sqlx::raw_sql("DROP TRIGGER fail_inbox")
+                    .execute(&actor.db)
+                    .await?;
+                actor
+                    .finish_work("session", "run", &Ok("done".into()))
+                    .await?;
+                assert!(!actor.work.contains_key("session"), "the run is over");
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM inbox WHERE source='run'")
+                        .fetch_one(&actor.db)
+                        .await?,
+                    1,
+                    "the report the person must hear is kept"
+                );
+                Ok(())
+            })
+        })
+        .await?;
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stall_is_told_to_the_person_once_and_read_until_it_ends() -> Result<()> {
+        let mut actor = crate::testing::TestActor::new().await?;
+        actor.test_run("ene");
+        assert!(actor.stalled("ene").is_empty(), "the run just started");
+        tokio::time::pause();
+        let mut events = actor.events.subscribe();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        actor.tick_work().await;
+        actor.tick_work().await;
+        let mut told = 0;
+        while let Ok(event) = events.try_recv() {
+            told += usize::from(matches!(event.payload, Some(w::event::Payload::Notice(_))));
+        }
+        assert_eq!(told, 1, "the person is told once");
+        assert_eq!(actor.stalled("ene").len(), 1);
+        assert_eq!(actor.stalled("ene").len(), 1, "reading it keeps it");
+        assert!(actor.stalled("other").is_empty());
+        actor.touch_work("run");
+        assert!(actor.stalled("ene").is_empty(), "the run moved again");
+        tokio::time::advance(Duration::from_secs(121)).await;
+        actor.tick_work().await;
+        assert_eq!(actor.stalled("ene").len(), 1);
+        actor
+            .work
+            .get_mut("session")
+            .context("work missing")?
+            .active = None;
+        assert!(
+            actor.stalled("ene").is_empty(),
+            "a run that ended is not stalled"
+        );
         Ok(())
     }
 
