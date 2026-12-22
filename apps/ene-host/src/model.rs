@@ -456,9 +456,8 @@ impl Models {
             Engine::Llama | Engine::Speech => format!("{}/v1", running.url),
         };
         let endpoint = url::Url::parse(&base)?;
-        // Every request this model makes holds the server it reaches, and the
-        // server's idle time runs between them: the model outliving a request
-        // keeps nothing running.
+        // Every request this model makes holds the server it reaches: the model
+        // outliving a request keeps nothing running.
         let http = DynHttpClient::new(
             transport::ConnectionHttp::new(
                 &connection,
