@@ -358,8 +358,6 @@ impl Actor {
     }
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        crate::configuration::providers::split_openai_compatible(&self.db).await?;
-        crate::configuration::forget_unknown_connections(&self.db).await?;
         let bundled: Vec<std::path::PathBuf> = seeds
             .iter()
             .map(|seed| seed.character.avatar.clone().into())

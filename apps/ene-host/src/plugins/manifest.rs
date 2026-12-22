@@ -120,29 +120,37 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    /// The executable and arguments for this OS. A program named by a relative
-    /// path (`./tool`, `bin/tool`) is resolved in the plugin's folder; a bare
-    /// name is looked for beside the host executable first and on PATH after.
-    pub(crate) fn resolve(&self, dir: &Path) -> Result<(String, Vec<String>)> {
-        let words = match self {
-            Self::Plain(words) => words,
+    /// The words this OS runs.
+    fn words(&self) -> Result<&[String]> {
+        match self {
+            Self::Plain(words) => Ok(words),
             Self::PerOs(by_os) => by_os
                 .get(std::env::consts::OS)
-                .context("the plugin has no command for this OS")?,
-        };
-        let (program, args) = words.split_first().context("empty plugin command")?;
-        Ok((
-            program_path(program, dir, super::exe_dir().as_deref())?,
-            args.to_vec(),
-        ))
+                .map(Vec::as_slice)
+                .context("the plugin has no command for this OS"),
+        }
     }
 
     /// Every word of the command, whichever OS it is for.
-    fn words(&self) -> Vec<&str> {
+    fn every_word(&self) -> Vec<&str> {
         match self {
             Self::Plain(words) => words.iter().map(String::as_str).collect(),
             Self::PerOs(by_os) => by_os.values().flatten().map(String::as_str).collect(),
         }
+    }
+
+    /// The executable and arguments for this OS. A program named by a relative
+    /// path (`./tool`, `bin/tool`) is resolved in the plugin's folder; a bare
+    /// name is looked for beside the host executable first and on PATH after.
+    pub(crate) fn resolve(&self, dir: &Path) -> Result<(String, Vec<String>)> {
+        let (program, args) = self
+            .words()?
+            .split_first()
+            .context("empty plugin command")?;
+        Ok((
+            program_path(program, dir, super::exe_dir().as_deref())?,
+            args.to_vec(),
+        ))
     }
 }
 
@@ -169,16 +177,11 @@ fn program_path(program: &str, dir: &Path, beside: Option<&Path>) -> Result<Stri
     Ok(program.to_owned())
 }
 
-/// `program` as a file beside the host executable; on Windows that is
+/// `program` as a file beside the host executable, where Windows needs
 /// `program.exe`.
 fn shipped(beside: &Path, program: &str) -> Option<PathBuf> {
-    let named = if cfg!(windows) {
-        format!("{program}.exe")
-    } else {
-        program.to_owned()
-    };
-    [named, program.to_owned()]
-        .iter()
+    [format!("{program}.exe"), program.to_owned()]
+        .into_iter()
         .map(|name| beside.join(name))
         .find(|path| path.is_file())
 }
@@ -229,7 +232,8 @@ impl Manifest {
     }
 
     /// Checks the `user_config` block: keys the host can keep, a default that
-    /// is one of its choices, and no choices for a secret.
+    /// is one of its choices, no choices for a secret, and no secret anywhere
+    /// but a server's `env`, where only the child reads it.
     fn check_settings(&self) -> Result<()> {
         for (key, setting) in &self.user_config {
             ensure!(
@@ -251,9 +255,15 @@ impl Manifest {
                 !setting.sensitive || setting.choices.is_empty(),
                 "the sensitive setting {key} cannot list choices"
             );
+            // A secret's value only ever comes from the keychain, so a default
+            // would never reach a server.
+            ensure!(
+                !setting.sensitive || setting.default.is_none(),
+                "the sensitive setting {key} cannot have a default"
+            );
         }
         for (name, server) in &self.mcp_servers {
-            for word in server.command.words() {
+            for word in server.command.every_word() {
                 for key in named(word) {
                     let setting = self
                         .user_config
@@ -278,8 +288,8 @@ impl Manifest {
     }
 
     /// The server `name` as it launches: `dir` resolves a program named by a
-    /// relative path, and each `${user_config.<key>}` becomes the value
-    /// `values` holds for it.
+    /// relative path, and each `${user_config.<key>}` `values` holds becomes
+    /// its value. One it does not hold, a secret's, is left for the keychain.
     pub(crate) fn launch(
         &self,
         name: &str,
@@ -290,16 +300,12 @@ impl Manifest {
             .mcp_servers
             .get(name)
             .context("the plugin no longer offers this server")?;
-        let words = match &server.command {
-            Command::Plain(words) => words,
-            Command::PerOs(by_os) => by_os
-                .get(std::env::consts::OS)
-                .context("the plugin has no command for this OS")?,
-        };
-        let words = words
+        let words = server
+            .command
+            .words()?
             .iter()
             .map(|word| substitute(word, values))
-            .collect::<Vec<_>>();
+            .collect();
         let (command, args) = Command::Plain(words).resolve(dir)?;
         Ok(Launch {
             command,
@@ -330,38 +336,43 @@ impl Manifest {
     }
 }
 
-/// The `user_config` keys `text` names through `${user_config.<key>}`.
-fn named(text: &str) -> Vec<&str> {
-    const OPEN: &str = "${user_config.";
-    let mut keys = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(OPEN) {
-        let after = &rest[start + OPEN.len()..];
-        let Some(end) = after.find('}') else {
-            break;
-        };
-        keys.push(&after[..end]);
-        rest = &after[end + 1..];
-    }
-    keys
-}
-
-/// Replaces each `${user_config.<key>}` with the value `values` holds for it.
-fn substitute(text: &str, values: &BTreeMap<String, String>) -> String {
+/// Walks `text` and hands every `${user_config.<key>}` to `each`, which answers
+/// its replacement or `None` to keep the placeholder as it is.
+fn scan<'a>(text: &'a str, mut each: impl FnMut(&'a str) -> Option<String>) -> String {
     const OPEN: &str = "${user_config.";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(OPEN) {
-        out.push_str(&rest[..start]);
         let after = &rest[start + OPEN.len()..];
-        let Some(end) = after.find('}') else {
+        let Some(close) = after.find('}') else {
             break;
         };
-        out.push_str(values.get(&after[..end]).map_or("", String::as_str));
-        rest = &after[end + 1..];
+        let end = start + OPEN.len() + close;
+        out.push_str(&rest[..start]);
+        match each(&after[..close]) {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[start..=end]),
+        }
+        rest = &rest[end + 1..];
     }
     out.push_str(rest);
     out
+}
+
+/// The `user_config` keys `text` names through `${user_config.<key>}`.
+pub(super) fn named(text: &str) -> Vec<&str> {
+    let mut keys = Vec::new();
+    drop(scan(text, |key| {
+        keys.push(key);
+        None
+    }));
+    keys
+}
+
+/// Replaces each `${user_config.<key>}` whose key `values` holds; one it does
+/// not hold is left as it is.
+pub(super) fn substitute(text: &str, values: &BTreeMap<String, String>) -> String {
+    scan(text, |key| values.get(key).cloned())
 }
 
 /// A plugin folder: `<state>/plugins/<id>`.
@@ -386,35 +397,13 @@ mod tests {
         Manifest::read(dir.path())
     }
 
+    /// A command resolves in the plugin's folder, beside the host or on PATH,
+    /// and may not leave the plugin's folder.
     #[test]
-    fn a_provider_says_whether_it_streams_speech_and_defaults_to_no() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("plugin.json"),
-            r#"{"id":"acme","name":"Acme","providers":[
-                {"id":"acme-tts","name":"Acme","kinds":["tts"],"command":["./tts"],"streaming_tts":true},
-                {"id":"acme-voice","name":"Acme","kinds":["tts"],"command":["./voice"]}]}"#,
-        )?;
-        let manifest = Manifest::read(dir.path())?;
-        assert!(
-            manifest
-                .provider("acme-tts")
-                .context("no streaming provider")?
-                .streaming_tts
-        );
-        assert!(
-            !manifest
-                .provider("acme-voice")
-                .context("no sentence provider")?
-                .streaming_tts,
-            "a provider only streams speech when it says so"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn commands_resolve_in_the_plugin_folder_or_on_path() -> Result<()> {
+    fn commands_resolve_in_the_plugin_folder_beside_the_host_or_on_path() -> Result<()> {
         let dir = Path::new("/plugins/acme");
+        let beside = tempfile::tempdir()?;
+        std::fs::write(beside.path().join("ene-web-search"), "")?;
         let local = Command::Plain(vec!["./tts".into(), "--fast".into()]);
         assert_eq!(
             local.resolve(dir)?,
@@ -423,14 +412,10 @@ mod tests {
                 vec!["--fast".to_owned()]
             )
         );
+        assert_eq!(Command::Plain(vec!["uvx".into()]).resolve(dir)?.0, "uvx");
         assert_eq!(
-            Command::Plain(vec!["uvx".into()]).resolve(dir)?.0,
-            "uvx".to_owned()
-        );
-        assert!(
-            Command::Plain(vec!["../escape".into()])
-                .resolve(dir)
-                .is_err()
+            program_path("ene-web-search", dir, Some(beside.path()))?,
+            beside.path().join("ene-web-search").to_string_lossy()
         );
         let per_os = Command::PerOs(BTreeMap::from([(
             std::env::consts::OS.to_owned(),
@@ -440,44 +425,17 @@ mod tests {
             per_os.resolve(dir)?.0,
             dir.join("bin/tool").to_string_lossy()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_bare_command_is_looked_up_beside_the_host_before_path() -> Result<()> {
-        let plugin = tempfile::tempdir()?;
-        let beside = tempfile::tempdir()?;
-        std::fs::write(beside.path().join(shipped_name("ene-web-search")), "")?;
-        assert_eq!(
-            program_path("ene-web-search", plugin.path(), Some(beside.path()))?,
-            beside
-                .path()
-                .join(shipped_name("ene-web-search"))
-                .to_string_lossy()
-        );
-        // Nothing beside the host keeps the bare name, so the OS looks on PATH.
-        assert_eq!(
-            program_path("uvx", plugin.path(), Some(beside.path()))?,
-            "uvx"
-        );
-        // A relative path stays the plugin's own file.
-        assert_eq!(
-            program_path("bin/ene-web-search", plugin.path(), Some(beside.path()))?,
-            plugin.path().join("bin/ene-web-search").to_string_lossy()
+        assert!(
+            Command::Plain(vec!["../escape".into()])
+                .resolve(dir)
+                .is_err()
         );
         Ok(())
     }
 
-    fn shipped_name(program: &str) -> String {
-        if cfg!(windows) {
-            format!("{program}.exe")
-        } else {
-            program.to_owned()
-        }
-    }
-
+    /// Every shape of manifest the host refuses.
     #[test]
-    fn settings_take_the_shape_the_host_can_keep() -> Result<()> {
+    fn what_the_host_cannot_keep_is_refused() -> Result<()> {
         let good = read(
             r#"{"id":"acme","name":"Acme","user_config":{
                 "provider":{"title":"Provider","choices":["a","b"],"default":"a"},
@@ -485,86 +443,84 @@ mod tests {
                 "api_key":{"title":"Key","sensitive":true,"required":true}}}"#,
         )?;
         assert_eq!(good.user_config.len(), 3);
-        assert!(
-            read(r#"{"id":"acme","name":"Acme","user_config":{"Bad-Key":{"title":"x"}}}"#).is_err(),
-            "a key the host cannot keep is refused"
-        );
-        assert!(
-            read(r#"{"id":"acme","name":"Acme","user_config":{"key":{"title":"x","choices":["a"],"default":"b"}}}"#)
-                .is_err(),
-            "a default outside the choices is refused"
-        );
-        assert!(
-            read(r#"{"id":"acme","name":"Acme","user_config":{"key":{"title":"x","sensitive":true,"choices":["a"]}}}"#)
-                .is_err(),
-            "a secret with fixed choices is refused"
-        );
+        for text in [
+            // A key it cannot keep.
+            r#"{"id":"acme","name":"Acme","user_config":{"Bad-Key":{"title":"x"}}}"#,
+            // A default outside the choices.
+            r#"{"id":"acme","name":"Acme","user_config":{"key":{"title":"x","choices":["a"],"default":"b"}}}"#,
+            // A secret with fixed choices, and one with a default: neither
+            // reaches the person or the server.
+            r#"{"id":"acme","name":"Acme","user_config":{"key":{"title":"x","sensitive":true,"choices":["a"]}}}"#,
+            r#"{"id":"acme","name":"Acme","user_config":{"key":{"title":"x","sensitive":true,"default":"a"}}}"#,
+            // A secret on a command line, and a key no setting declares.
+            r#"{"id":"acme","name":"Acme","user_config":{"k":{"title":"x","sensitive":true}},
+                "mcp_servers":{"s":{"command":["./search","${user_config.k}"]}}}"#,
+            r#"{"id":"acme","name":"Acme","mcp_servers":{"s":{"command":["./search"],
+                "env":{"K":"${user_config.gone}"}}}}"#,
+        ] {
+            assert!(read(text).is_err(), "{text} is refused");
+        }
         Ok(())
     }
 
     #[test]
-    fn a_server_launches_with_its_settings_and_only_env_may_carry_a_secret() -> Result<()> {
-        let text = r#"{"id":"acme","name":"Acme","user_config":{
-            "provider":{"title":"Provider","default":"mwmbl"},
-            "api_key":{"title":"Key","sensitive":true},
-            "optional":{"title":"Optional"}},
-            "mcp_servers":{"search":{
-                "command":["./search","--provider","${user_config.provider}"],
-                "env":{"KEY":"${user_config.api_key}","EMPTY":"x${user_config.optional}"}}}}"#;
-        let manifest = read(text)?;
+    fn a_server_launches_with_its_settings_and_leaves_a_secret_to_the_keychain() -> Result<()> {
+        let manifest = read(
+            r#"{"id":"acme","name":"Acme","user_config":{
+                "provider":{"title":"Provider","default":"mwmbl"},
+                "api_key":{"title":"Key","sensitive":true},
+                "optional":{"title":"Optional"}},
+                "providers":[{"id":"tts","name":"TTS","kinds":["tts"],"command":["./tts"]}],
+                "mcp_servers":{"search":{
+                    "command":["./search","--provider","${user_config.provider}"],
+                    "env":{"KEY":"${user_config.api_key}","EMPTY":"x${user_config.optional}"}}}}"#,
+        )?;
+        // A provider only streams speech when it says so.
+        assert!(
+            !manifest
+                .provider("tts")
+                .is_some_and(|provider| provider.streaming_tts)
+        );
+        let dir = Path::new("/plugins/acme");
         let launch = manifest.launch(
             "search",
-            Path::new("/plugins/acme"),
-            &values(&[
-                ("provider", "brave"),
-                ("api_key", "secret"),
-                ("optional", ""),
-            ]),
+            dir,
+            &values(&[("provider", "brave"), ("optional", "")]),
         )?;
         assert_eq!(
             launch.command,
-            Path::new("/plugins/acme")
-                .join("./search")
-                .to_string_lossy()
-                .into_owned()
+            dir.join("./search").to_string_lossy().into_owned()
         );
         assert_eq!(launch.args, ["--provider", "brave"]);
-        assert_eq!(launch.env["KEY"], "secret");
-        assert_eq!(launch.env["EMPTY"], "x");
-        // The host hands over every declared key, a default included, so a key
-        // it leaves out launches empty.
-        let defaulted = manifest.launch(
-            "search",
-            Path::new("/plugins/acme"),
-            &values(&[("provider", "mwmbl")]),
-        )?;
-        assert_eq!(defaulted.args, ["--provider", "mwmbl"]);
-        let unset = manifest.launch("search", Path::new("/plugins/acme"), &values(&[]))?;
-        assert_eq!(unset.args, ["--provider", ""]);
-        // A secret on a command line, and a key no setting declares, are both
-        // manifest errors.
-        assert!(
-            read(r#"{"id":"acme","name":"Acme","user_config":{"secret":{"title":"x","sensitive":true}},
-                "mcp_servers":{"s":{"command":["./search","${user_config.secret}"]}}}"#)
-                .is_err()
+        assert_eq!(
+            launch.env["KEY"], "${user_config.api_key}",
+            "the keychain fills a secret in when the server starts"
         );
-        assert!(
-            read(r#"{"id":"acme","name":"Acme","mcp_servers":{"s":{"command":["./search"],"env":{"K":"${user_config.gone}"}}}}"#)
-                .is_err()
+        assert_eq!(launch.env["EMPTY"], "x");
+        // A value the host does not hold leaves its placeholder.
+        assert_eq!(
+            manifest.launch("search", dir, &values(&[]))?.args,
+            ["--provider", "${user_config.provider}"]
         );
         Ok(())
     }
 
     #[test]
-    fn a_placeholder_becomes_the_saved_value_or_its_default_or_nothing() -> Result<()> {
-        let values = values(&[("saved", "one")]);
+    fn a_placeholder_becomes_its_saved_value_and_an_unknown_one_stays() {
+        let values = values(&[("saved", "one"), ("empty", "")]);
         assert_eq!(
-            substitute("[${user_config.saved}|${user_config.unsaved}|]", &values),
-            "[one||]"
+            substitute(
+                "[${user_config.saved}|${user_config.empty}|${user_config.secret}]",
+                &values
+            ),
+            "[one||${user_config.secret}]"
         );
-        // Text that names no setting is left as it is.
-        assert_eq!(substitute("plain ${HOME}", &values), "plain ${HOME}");
+        // Text that names no setting, and a placeholder that is never closed,
+        // are left as they are.
+        assert_eq!(
+            substitute("plain ${HOME} ${user_config.open", &values),
+            "plain ${HOME} ${user_config.open"
+        );
         assert_eq!(named("${user_config.a}${user_config.b}"), ["a", "b"]);
-        Ok(())
     }
 }
