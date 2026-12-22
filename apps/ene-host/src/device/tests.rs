@@ -413,6 +413,8 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
     other.revision = 0;
     actor.put_companion(other).await?;
     let (_, mut inbox) = connect(actor, "laptop", vec![sense()]).await?;
+    // What a device perceives by itself is no tool.
+    assert!(prepare_device(actor, "ene", "eye.sense", Map::new()).is_err());
     // Both companions had no device, so both came along.
     assert_eq!(actor.activations["other"].device_id, "laptop");
     perception::watch(actor, "ene", &rule("Mail", "focus", true)).await?;
