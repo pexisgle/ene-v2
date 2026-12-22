@@ -503,82 +503,72 @@ pub(super) fn dynamic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestActor;
 
     #[tokio::test]
     async fn a_finished_turn_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let cancel = actor.host.shutdown.child_token();
-                actor.conversations.turns.insert(
-                    "ene".into(),
-                    Turn {
-                        id: "turn".into(),
-                        cancel: cancel.clone(),
-                        partial_text: String::new(),
-                    },
-                );
-                let intent = ene_core::policy::PermissionIntent::new(
-                    "workspace/local",
-                    "work.write",
-                    Default::default(),
-                )?;
-                actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
-                    "ene",
-                    "turn",
-                    actor.approvals.revision,
-                    &intent,
-                ));
-                let (response, answered) = tokio::sync::oneshot::channel();
-                actor.approvals.pending.insert(
-                    "card".into(),
-                    crate::approval::Pending {
-                        card: w::Approval {
-                            id: "card".into(),
-                            companion_id: "ene".into(),
-                            run_id: "turn".into(),
-                            ..Default::default()
-                        },
-                        intent,
-                        response,
-                    },
-                );
-                let dialogue = Dialogue {
-                    companion: "ene".into(),
-                    turn: "turn".into(),
-                    input: "hello".into(),
-                    cancel,
-                    trigger: Trigger::User,
-                    deferred: Default::default(),
-                    guide: Default::default(),
-                };
-                // What a failed turn answers has nothing to withdraw, but its
-                // grants go all the same.
-                finish_dialogue(actor, &dialogue, Vec::new(), Err(anyhow::anyhow!("boom"))).await?;
-                assert!(
-                    !actor.conversations.turns.contains_key("ene"),
-                    "the turn is over"
-                );
-                assert!(
-                    actor.approvals.for_run.is_empty(),
-                    "what it was allowed for goes with it"
-                );
-                assert!(
-                    actor.approvals.pending.is_empty(),
-                    "a card for a finished turn is answered no"
-                );
-                // A withdrawn card falls shut: the wait reads that as a no.
-                assert!(
-                    !answered.await.unwrap_or(false),
-                    "the waiting card is refused"
-                );
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+        let actor = &mut TestActor::new().await?;
+        let cancel = actor.host.shutdown.child_token();
+        actor.conversations.turns.insert(
+            "ene".into(),
+            Turn {
+                id: "turn".into(),
+                cancel: cancel.clone(),
+                partial_text: String::new(),
+            },
+        );
+        let intent = ene_core::policy::PermissionIntent::new(
+            "workspace/local",
+            "work.write",
+            Default::default(),
+        )?;
+        let revision = actor.approvals.revision;
+        actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
+            "ene", "turn", revision, &intent,
+        ));
+        let (response, answered) = tokio::sync::oneshot::channel();
+        actor.approvals.pending.insert(
+            "card".into(),
+            crate::approval::Pending {
+                card: w::Approval {
+                    id: "card".into(),
+                    companion_id: "ene".into(),
+                    run_id: "turn".into(),
+                    ..Default::default()
+                },
+                intent,
+                response,
+            },
+        );
+        let dialogue = Dialogue {
+            companion: "ene".into(),
+            turn: "turn".into(),
+            input: "hello".into(),
+            cancel,
+            trigger: Trigger::User,
+            deferred: Default::default(),
+            guide: Default::default(),
+        };
+        // What a failed turn answers has nothing to withdraw, but its
+        // grants go all the same.
+        finish_dialogue(actor, &dialogue, Vec::new(), Err(anyhow::anyhow!("boom"))).await?;
+        assert!(
+            !actor.conversations.turns.contains_key("ene"),
+            "the turn is over"
+        );
+        assert!(
+            actor.approvals.for_run.is_empty(),
+            "what it was allowed for goes with it"
+        );
+        assert!(
+            actor.approvals.pending.is_empty(),
+            "a card for a finished turn is answered no"
+        );
+        // A withdrawn card falls shut: the wait reads that as a no.
+        assert!(
+            !answered.await.unwrap_or(false),
+            "the waiting card is refused"
+        );
         Ok(())
     }
 

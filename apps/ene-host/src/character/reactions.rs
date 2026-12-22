@@ -118,36 +118,28 @@ async fn apply_character_reactions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestActor;
 
     #[tokio::test]
     async fn character_reactions_cannot_outlive_a_stop_or_device_switch() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let companion = actor.companion("ene").await?;
-                let (stopped, cancel) = admit_character_event(actor, &companion);
-                actor.cancel_turn("ene").await;
-                assert!(cancel.is_cancelled());
-                let (before_switch, _) = admit_character_event(actor, &companion);
-                assert!(!accept_character_completion(actor, &stopped).await?);
-                actor.activations.insert(
-                    ene_core::id::CompanionId::try_from("ene".to_owned())?,
-                    w::Activation {
-                        device_id: "next-device".into(),
-                        generation: 1,
-                        ..Default::default()
-                    },
-                );
-                assert!(!accept_character_completion(actor, &before_switch).await?);
-                let (current, _) = admit_character_event(actor, &companion);
-                assert!(accept_character_completion(actor, &current).await?);
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+        let actor = &mut TestActor::new().await?;
+        let companion = actor.companion("ene").await?;
+        let (stopped, cancel) = admit_character_event(actor, &companion);
+        actor.cancel_turn("ene").await;
+        assert!(cancel.is_cancelled());
+        let (before_switch, _) = admit_character_event(actor, &companion);
+        assert!(!accept_character_completion(actor, &stopped).await?);
+        actor.activations.insert(
+            ene_core::id::CompanionId::try_from("ene".to_owned())?,
+            w::Activation {
+                device_id: "next-device".into(),
+                generation: 1,
+                ..Default::default()
+            },
+        );
+        assert!(!accept_character_completion(actor, &before_switch).await?);
+        let (current, _) = admit_character_event(actor, &companion);
+        assert!(accept_character_completion(actor, &current).await?);
         Ok(())
     }
 }

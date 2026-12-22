@@ -2,10 +2,7 @@ use super::*;
 use axum::{Json, Router, response::IntoResponse as _, routing::post};
 use serde_json::{Value, json};
 
-async fn register_echo_tool(
-    actor: &mut Actor,
-    endpoint: String,
-) -> Result<tokio::sync::broadcast::Receiver<w::Event>> {
+async fn register_echo_tool(actor: &mut Actor, endpoint: String) -> Result<()> {
     seed_models(actor, endpoint, &[Role::Work, Role::Dialogue], None).await?;
     actor
         .put_connection(w::Connection {
@@ -22,14 +19,7 @@ async fn register_echo_tool(
             ..Default::default()
         })
         .await?;
-    actor
-        .put_rule(w::Rule {
-            operation: "echo".into(),
-            effect: w::RuleEffect::Ask.into(),
-            ..Default::default()
-        })
-        .await?;
-    Ok(actor.events.subscribe())
+    Ok(())
 }
 
 #[tokio::test]
@@ -53,16 +43,12 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
         };
         Json(json!({"id":"work","object":"chat.completion","created":1,"model":"fixture","choices":[choice]})).into_response()
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let _fixture = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(listener, router).await
-    }));
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
-    let mut events = host
-        .call(move |actor| Box::pin(register_echo_tool(actor, endpoint)))
+    let (_fixture, base) = serve(router).await?;
+    let endpoint = format!("{base}/v1");
+    let mut host = TestHost::new().await?;
+    host.call(move |actor| Box::pin(register_echo_tool(actor, endpoint)))
         .await?;
+    host.rule(w::RuleEffect::Ask, "echo").await?;
     let receipt = host
         .call(|actor| {
             Box::pin(actor.submit_work(
@@ -77,24 +63,15 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
         .await?;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            if let Some(Payload::Approval(card)) = events.recv().await?.payload {
+            if let Some(Payload::Approval(card)) = host.events.recv().await?.payload {
                 assert_eq!(card.run_id, receipt.id);
-                host.call(move |actor| {
-                    Box::pin(crate::approval::answer(
-                        actor,
-                        w::ApprovalAnswer {
-                            id: card.id,
-                            choice: w::approval_answer::Choice::Allow.into(),
-                            ..Default::default()
-                        },
-                    ))
-                })
-                .await?;
+                host.answer(&card, w::approval_answer::Choice::Allow)
+                    .await?;
                 break;
             }
         }
         loop {
-            if let Some(Payload::Message(message)) = events.recv().await?.payload
+            if let Some(Payload::Message(message)) = host.events.recv().await?.payload
                 && message.role == w::message::Role::Assistant
                 && message.text == "Confirmed ECHO: hello"
             {
@@ -119,7 +96,6 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
             .iter()
             .any(|m| m.role == w::message::Role::Assistant && m.text == "Confirmed ECHO: hello")
     );
-    host.shutdown.cancel();
-    running.await?;
+    host.stop().await?;
     Ok(())
 }

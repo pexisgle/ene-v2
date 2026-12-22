@@ -60,26 +60,6 @@ fn ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Registers the audio fixture device and activates each companion on it.
-/// Returns the generation of the last activation.
-async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
-    crate::device::connect(actor, "test-audio", vec![]).await?;
-    let mut generation = 0;
-    for companion in companions {
-        generation = crate::device::activate(
-            actor,
-            w::ActivationRequest {
-                companion_id: (*companion).into(),
-                device_id: "test-audio".into(),
-                ..Default::default()
-            },
-        )
-        .await?
-        .generation;
-    }
-    Ok(generation)
-}
-
 /// The SSE stream the fixture model answers with: `reply` in deltas of
 /// [`DELTA_CHARS`] characters, `gap` apart, closed by a stop chunk and
 /// `[DONE]`.
@@ -128,11 +108,9 @@ fn bench_router(reply: &str) -> axum::Router {
 
 /// A host that speaks through the real engine and answers through the fixture.
 struct Bench {
-    host: Host,
-    running: tokio::task::JoinHandle<()>,
+    host: TestHost,
     voice: VoiceClient,
     generation: u64,
-    _root: tempfile::TempDir,
     _server: tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
     _fixture: tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
 }
@@ -140,9 +118,8 @@ struct Bench {
 /// Boots a host that speaks through the engine at `engine` and answers through
 /// `dialogue`, activates the audio device and subscribes to what it publishes.
 async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
-    let root = tempfile::tempdir()?;
     let (fixture, base) = serve(dialogue).await?;
-    let (host, running) = start(root.path()).await?;
+    let host = TestHost::new().await?;
     let (generation, engine_id) = host
         .call(move |actor| {
             Box::pin(async move {
@@ -186,7 +163,7 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
             })
         })
         .await?;
-    let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
+    let (rpc, server) = crate::server::test_endpoint(host.host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
     // Asking the engine for its voices proves it answers before a turn starts.
     let voices = w::ProviderServiceClient::new(http.clone(), config.clone())
@@ -204,12 +181,10 @@ async fn boot(engine: String, dialogue: axum::Router) -> Result<Bench> {
     );
     Ok(Bench {
         host,
-        running,
         voice: w::VoiceServiceClient::new(http, config),
         generation,
-        _root: root,
         _server: server,
-        _fixture: tokio_util::task::AbortOnDropHandle::new(fixture),
+        _fixture: fixture,
     })
 }
 
@@ -426,7 +401,6 @@ async fn real_voicevox_reply_bench() -> Result<()> {
         arrivals.last().is_some_and(|arrival| arrival.end),
         "the utterance never ended"
     );
-    bench.host.shutdown.cancel();
-    bench.running.await?;
+    bench.host.stop().await?;
     Ok(())
 }

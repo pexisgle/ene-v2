@@ -1237,9 +1237,11 @@ mod tests {
     use super::*;
 
     /// A voice turn that opens with [`SILENT_PREFIX`] shows the client none of
-    /// it, however the model streams the sequence.
+    /// it, however the model streams the sequence; any other reply is shown
+    /// from its first delta on, and a turn that is not spoken never holds
+    /// anything back.
     #[test]
-    fn a_silent_prefix_on_a_voice_turn_is_never_shown() {
+    fn visible_delta_holds_back_only_a_silent_prefix_on_a_voice_turn() {
         let mut silent = String::new();
         for piece in ["<sile", "nt", "/>"] {
             assert_eq!(
@@ -1253,12 +1255,7 @@ mod tests {
         // buffer only hides what could still become a silent prefix.
         let after = visible_delta(Trigger::Group, false, &mut silent, "はい".into());
         assert_eq!(after.as_deref(), Some("はい"));
-    }
 
-    /// A reply that opens differently is shown from its first delta on, and a
-    /// turn that is not spoken never holds anything back.
-    #[test]
-    fn an_ordinary_reply_is_shown_as_it_streams() {
         let mut spoken = String::new();
         let first = visible_delta(Trigger::Group, false, &mut spoken, "こんにちは".into());
         assert_eq!(first.as_deref(), Some("こんにちは"));

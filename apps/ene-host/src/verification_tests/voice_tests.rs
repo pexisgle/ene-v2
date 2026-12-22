@@ -42,26 +42,6 @@ async fn seed_voice_provider(actor: &mut Actor, endpoint: String) -> Result<()> 
     seed_voice_roles(actor, endpoint, &[Role::Synthesis, Role::Transcription]).await
 }
 
-/// Registers the audio fixture device and activates each companion on it. Returns
-/// the generation of the last activation.
-async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
-    crate::device::connect(actor, "test-audio", vec![]).await?;
-    let mut generation = 0;
-    for companion in companions {
-        generation = crate::device::activate(
-            actor,
-            w::ActivationRequest {
-                companion_id: (*companion).into(),
-                device_id: "test-audio".into(),
-                ..Default::default()
-            },
-        )
-        .await?
-        .generation;
-    }
-    Ok(generation)
-}
-
 async fn mic_capture(host: &Host, generation: u64) -> Result<w::Transcription> {
     crate::voice::transcribe_capture(host, "test-audio", generation, vec![1, 0, 2, 0]).await
 }
@@ -70,16 +50,12 @@ async fn mic_capture(host: &Host, generation: u64) -> Result<w::Transcription> {
 async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device() -> Result<()> {
     use std::time::Duration;
 
-    let router = voice_fixture_router();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let fixture = tokio::spawn(async move { axum::serve(listener, router).await });
-    let root = tempfile::tempdir()?;
-    let (host, actor) = start(root.path()).await?;
+    let (_fixture, base) = serve(voice_fixture_router()).await?;
+    let host = TestHost::new().await?;
     let (generation, mut audio) = host
         .call(move |actor| {
             Box::pin(async move {
-                seed_voice_provider(actor, endpoint).await?;
+                seed_voice_provider(actor, format!("{base}/v1")).await?;
                 let generation = activate_audio_device(actor, &["ene"]).await?;
                 Ok((generation, actor.audio.subscribe()))
             })
@@ -117,9 +93,7 @@ async fn voice_provider_transcribes_input_and_streams_pcm_to_the_active_device()
     assert_eq!(first.output.generation, generation);
     assert!(end.output.end);
     assert_eq!(first.output.utterance_id, end.output.utterance_id);
-    host.shutdown.cancel();
-    actor.await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
@@ -147,8 +121,7 @@ async fn seed_speech_floor(actor: &mut Actor) -> Result<()> {
 async fn the_speech_floor_serializes_companions_and_releases_on_completion() -> Result<()> {
     use std::time::Duration;
 
-    let root = tempfile::tempdir()?;
-    let (host, actor) = start(root.path()).await?;
+    let host = TestHost::new().await?;
     let (_audio, _first) = host
         .call(|actor| {
             Box::pin(async move {
@@ -203,8 +176,7 @@ async fn the_speech_floor_serializes_companions_and_releases_on_completion() -> 
         }
     })
     .await??;
-    host.shutdown.cancel();
-    actor.await?;
+    host.stop().await?;
     Ok(())
 }
 
@@ -221,10 +193,10 @@ impl VoiceDevice {
 }
 
 async fn voicevox_device(
-    root: &std::path::Path,
+    state: tempfile::TempDir,
     endpoint: String,
-) -> Result<(Host, tokio::task::JoinHandle<()>, VoiceDevice)> {
-    let (host, actor) = start(root).await?;
+) -> Result<(TestHost, VoiceDevice)> {
+    let host = TestHost::on(state).await?;
     let (generation, id) = host
         .call(move |actor| {
             Box::pin(async move {
@@ -252,7 +224,7 @@ async fn voicevox_device(
             })
         })
         .await?;
-    let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
+    let (rpc, server) = crate::server::test_endpoint(host.host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
     let voices = w::ProviderServiceClient::new(http.clone(), config.clone())
         .get_model(w::ModelListRequest {
@@ -289,7 +261,6 @@ async fn voicevox_device(
     };
     Ok((
         host,
-        actor,
         VoiceDevice {
             audio: Box::pin(audio),
             _server: server,
@@ -325,7 +296,7 @@ async fn voicevox_speech_reaches_the_device() -> Result<()> {
         axum::serve(listener, routes).await
     }));
     let root = tempfile::tempdir()?;
-    let (host, actor, mut audio) = voicevox_device(root.path(), endpoint).await?;
+    let (host, mut audio) = voicevox_device(root, endpoint).await?;
     let pcm = tokio::time::timeout(Duration::from_secs(15), async {
         let mut pcm = Vec::new();
         loop {
@@ -338,8 +309,7 @@ async fn voicevox_speech_reaches_the_device() -> Result<()> {
     })
     .await??;
     assert_eq!(pcm, [3, 0, 2, 0]);
-    host.shutdown.cancel();
-    actor.await?;
+    host.stop().await?;
     Ok(())
 }
 
@@ -348,7 +318,7 @@ async fn voicevox_speech_reaches_the_device() -> Result<()> {
 async fn installed_voicevox_engine_speaks() -> Result<()> {
     let root = tempfile::tempdir()?;
     let endpoint = std::env::var("ENE_TEST_VOICEVOX_ENDPOINT")?;
-    let (host, actor, mut audio) = voicevox_device(root.path(), endpoint).await?;
+    let (host, mut audio) = voicevox_device(root, endpoint).await?;
     let samples = tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let mut samples = 0;
         loop {
@@ -368,8 +338,7 @@ async fn installed_voicevox_engine_speaks() -> Result<()> {
     })
     .await??;
     assert!(samples > 0, "actual engine produced speech");
-    host.shutdown.cancel();
-    actor.await?;
+    host.stop().await?;
     Ok(())
 }
 
@@ -629,20 +598,19 @@ fn streamed_speech(
 /// A voice-latency fixture: the models, the active device, the audio tap and
 /// the Connect clients the latency tests drive.
 struct Latency {
-    host: Host,
-    running: tokio::task::JoinHandle<()>,
+    host: TestHost,
     audio: tokio::sync::broadcast::Receiver<crate::voice::AudioPacket>,
     voice: VoiceClient,
     generation: u64,
-    _root: tempfile::TempDir,
     _server: tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
+    _fixture: tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
 }
 
-/// Boots the host on the fixture provider and answers everything a latency
-/// test drives: the roles, the active device, the audio tap and the client.
-async fn latency(base: String, roles: &[Role]) -> Result<Latency> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+/// Boots the host on the fixture provider `router` serves and answers everything
+/// a latency test drives: the roles, the active device, the audio tap and the client.
+async fn latency(router: axum::Router, roles: &[Role]) -> Result<Latency> {
+    let (_fixture, base) = serve(router).await?;
+    let host = TestHost::new().await?;
     let roles = roles.to_vec();
     let (audio, generation) = host
         .call(move |actor| {
@@ -653,16 +621,15 @@ async fn latency(base: String, roles: &[Role]) -> Result<Latency> {
             })
         })
         .await?;
-    let (rpc, server) = crate::server::test_endpoint(host.clone()).await?;
+    let (rpc, server) = crate::server::test_endpoint(host.host.clone()).await?;
     let (http, config) = w::connect(&rpc, "test-token")?;
     Ok(Latency {
         host,
-        running,
         audio,
         voice: w::VoiceServiceClient::new(http, config),
         generation,
-        _root: root,
         _server: server,
+        _fixture,
     })
 }
 
@@ -782,8 +749,7 @@ async fn new_audio_cancels_a_slow_pass_so_the_end_never_waits_for_it() -> Result
             }),
         )
     };
-    let (fixture, base) = serve(router).await?;
-    let floor = latency(base, &[Role::Transcription]).await?;
+    let floor = latency(router, &[Role::Transcription]).await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
     send.send(opened(floor.generation)).await?;
@@ -804,9 +770,7 @@ async fn new_audio_cancels_a_slow_pass_so_the_end_never_waits_for_it() -> Result
         "the end waited {answered:?} behind the slow pass"
     );
     assert_eq!(requests.load(Counting::Relaxed), 2);
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -888,8 +852,7 @@ async fn a_stream_closed_without_its_end_is_dropped(
 #[tokio::test]
 async fn a_transcript_made_at_a_pause_is_reused_at_the_end() -> Result<()> {
     let (router, script) = scripted_transcriptions(&["明日の天気を教えて", "センテンス二"]);
-    let (fixture, base) = serve(router).await?;
-    let floor = latency(base, &[Role::Transcription]).await?;
+    let floor = latency(router, &[Role::Transcription]).await?;
     a_pause_is_reused(&floor.voice, floor.generation, &script.requests).await?;
     audio_after_the_pause_forces_a_fresh_transcript(
         &floor.voice,
@@ -900,9 +863,7 @@ async fn a_transcript_made_at_a_pause_is_reused_at_the_end() -> Result<()> {
     a_stream_closed_without_its_end_is_dropped(&floor.voice, floor.generation, &script.requests)
         .await?;
     assert_eq!(script.requests.load(Counting::Relaxed), 3);
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -926,8 +887,7 @@ async fn lookahead_synthesizes_the_next_sentence_while_the_first_is_playing_and_
         SENTENCE_BYTES,
         Duration::ZERO,
     );
-    let (fixture, base) = serve(router).await?;
-    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let mut floor = latency(router, &[Role::Synthesis]).await?;
     let queue = floor
         .host
         .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
@@ -1028,9 +988,7 @@ async fn lookahead_synthesizes_the_next_sentence_while_the_first_is_playing_and_
             "audio kept flowing after the stop marker"
         );
     }
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1121,9 +1079,8 @@ fn benchmark_router(reply: &str) -> (axum::Router, Arc<AtomicUsize>, Arc<SpeechL
 async fn voice_turn_end_to_end_latency_benchmark() -> Result<()> {
     let reply = "なるほど、これは面白い質問ですね。すぐに調べてお答えしますね。";
     let (router, chat, log) = benchmark_router(reply);
-    let (fixture, base) = serve(router).await?;
     let mut floor = latency(
-        base,
+        router,
         &[
             Role::Dialogue,
             Role::Embedding,
@@ -1205,9 +1162,7 @@ async fn voice_turn_end_to_end_latency_benchmark() -> Result<()> {
         "each spoken sentence was synthesized exactly once"
     );
     assert_eq!(chat.load(Counting::Relaxed), 1, "the draft was reused");
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1229,8 +1184,7 @@ async fn journal_rows(host: &Host) -> Result<Vec<(String, String)>> {
 #[tokio::test]
 async fn an_utterance_without_a_pause_is_transcribed_once_at_its_end() -> Result<()> {
     let (router, script) = scripted_transcriptions(&["明日の夕飯、何が食べたいかある？"]);
-    let (fixture, base) = serve(router).await?;
-    let floor = latency(base, &[Role::Transcription]).await?;
+    let floor = latency(router, &[Role::Transcription]).await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
     send.send(opened(floor.generation)).await?;
@@ -1247,9 +1201,7 @@ async fn an_utterance_without_a_pause_is_transcribed_once_at_its_end() -> Result
     let final_transcript = transcribed!(&mut receive, true, UTTERANCE_TIMEOUT);
     assert_eq!(final_transcript.text, "明日の夕飯、何が食べたいかある？");
     assert_eq!(script.requests.load(Counting::Relaxed), 1);
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1273,8 +1225,7 @@ async fn a_non_actionable_transcript_never_starts_a_dialogue_turn() -> Result<()
             }
         }),
     );
-    let (fixture, base) = serve(router).await?;
-    let floor = latency(base, &[Role::Dialogue, Role::Transcription]).await?;
+    let floor = latency(router, &[Role::Dialogue, Role::Transcription]).await?;
     for noise in ["[雑音]", "…"] {
         let stream = floor.voice.input().await?;
         let (mut send, mut receive) = stream.into_split();
@@ -1300,9 +1251,7 @@ async fn a_non_actionable_transcript_never_starts_a_dialogue_turn() -> Result<()
         journal.is_empty(),
         "no message may enter the journal: {journal:?}"
     );
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1364,9 +1313,8 @@ fn silent_backchannel_router() -> (
 #[tokio::test]
 async fn a_single_companion_silent_backchannel_streams_no_text_and_speaks_nothing() -> Result<()> {
     let (router, chat, speech, captured) = silent_backchannel_router();
-    let (fixture, base) = serve(router).await?;
     let mut floor = latency(
-        base,
+        router,
         &[Role::Dialogue, Role::Transcription, Role::Synthesis],
     )
     .await?;
@@ -1430,9 +1378,7 @@ async fn a_single_companion_silent_backchannel_streams_no_text_and_speaks_nothin
         vec![("user".to_owned(), "うん".to_owned())],
         "a silent backchannel appends no assistant message"
     );
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1473,8 +1419,7 @@ async fn a_superseded_reply_stops_speaking() -> Result<()> {
             24_000,
             Duration::ZERO,
         ));
-    let (fixture, base) = serve(router).await?;
-    let mut floor = latency(base, &[Role::Dialogue, Role::Synthesis]).await?;
+    let mut floor = latency(router, &[Role::Dialogue, Role::Synthesis]).await?;
     let mut events = floor
         .host
         .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
@@ -1528,9 +1473,7 @@ async fn a_superseded_reply_stops_speaking() -> Result<()> {
         !shown.contains("三つ目"),
         "the superseded reply kept streaming: {shown}"
     );
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1548,8 +1491,7 @@ async fn the_second_sentence_reaches_the_engine_only_after_the_first_finished_th
     const PIECE_GAP: Duration = Duration::from_millis(200);
     let log = Arc::new(StreamedLog::default());
     let router = streamed_speech(Arc::clone(&log), 3, 8_000, FIRST_BYTE, PIECE_GAP);
-    let (fixture, base) = serve(router).await?;
-    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let mut floor = latency(router, &[Role::Synthesis]).await?;
     let sentences = [
         "これが一文目のセンテンスです。",
         "これが二文目のセンテンスです。",
@@ -1594,9 +1536,7 @@ async fn the_second_sentence_reaches_the_engine_only_after_the_first_finished_th
     // Both sentences play, in the order the reply wrote them.
     let heard = heard_levels(&mut floor.audio).await?;
     assert_eq!(heard, [1_u8, 2]);
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1621,8 +1561,7 @@ async fn the_first_sentence_is_drained_while_its_playback_is_still_going() -> Re
         Duration::ZERO,
         Duration::ZERO,
     );
-    let (fixture, base) = serve(router).await?;
-    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let mut floor = latency(router, &[Role::Synthesis]).await?;
     let sentences = [
         "これが一文目のセンテンスです。",
         "これが二文目のセンテンスです。",
@@ -1658,9 +1597,7 @@ async fn the_first_sentence_is_drained_while_its_playback_is_still_going() -> Re
         asked < playing / 2,
         "sentence 2 was asked for {asked:?} into sentence 1's {playing:?}, so the engine was read at the device's pace"
     );
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -1743,9 +1680,8 @@ async fn voicevox_speech_queue(
 async fn the_sentence_a_closed_queue_ends_on_is_synthesized_as_the_end() -> Result<()> {
     let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let router = recording_voicevox(Arc::clone(&bodies));
-    let (fixture, base) = serve(router).await?;
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
+    let (_fixture, base) = serve(router).await?;
+    let host = TestHost::new().await?;
     let mut audio = host
         .call(|actor| Box::pin(async { Ok(actor.audio.subscribe()) }))
         .await?;
@@ -1773,9 +1709,7 @@ async fn the_sentence_a_closed_queue_ends_on_is_synthesized_as_the_end() -> Resu
         "the sentence the queue ended on was not synthesized as the end: {}",
         bodies[1]
     );
-    host.shutdown.cancel();
-    running.await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
@@ -1793,8 +1727,7 @@ async fn a_reply_that_ends_before_its_last_sentence_is_closed_with_silence() -> 
         24_000,
         Duration::ZERO,
     );
-    let (fixture, base) = serve(router).await?;
-    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let mut floor = latency(router, &[Role::Synthesis]).await?;
     let queue = floor
         .host
         .call(|actor| Box::pin(crate::voice::speech_queue(actor, "ene")))
@@ -1833,9 +1766,7 @@ async fn a_reply_that_ends_before_its_last_sentence_is_closed_with_silence() -> 
         silence >= TAIL,
         "only {silence} bytes of silence closed the utterance, not {TAIL}"
     );
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -2014,12 +1945,9 @@ async fn heard_plugin_speech(
 }
 
 /// Starts a host on the fixture plugin, speaks both sentences, and answers the
-/// audio levels heard and the methods the child recorded.
-async fn speak_through_plugin(
-    root: &std::path::Path,
-    log: &std::path::Path,
-) -> Result<(Vec<u8>, w::AudioOutput, Vec<String>)> {
-    let (host, actor) = start(root).await?;
+/// audio levels heard and how the utterance ended.
+async fn speak_through_plugin(state: tempfile::TempDir) -> Result<(Vec<u8>, w::AudioOutput)> {
+    let host = TestHost::on(state).await?;
     let (mut audio, queue) = host
         .call(|actor| {
             Box::pin(async move {
@@ -2037,66 +1965,58 @@ async fn speak_through_plugin(
     queue.send("これが二文目です。".into()).await?;
     drop(queue);
     let (levels, ended) = heard_plugin_speech(&mut audio).await?;
-    let methods = spoken_methods(log);
-    host.shutdown.cancel();
-    actor.await?;
-    Ok((levels, ended, methods))
+    host.stop().await?;
+    Ok((levels, ended))
 }
 
+/// A plugin voice speaks the whole utterance through one streaming session,
+/// or sentence by sentence when it offers no streaming.
 #[tokio::test]
-async fn a_streaming_plugin_speaks_the_whole_utterance_through_one_session() -> Result<()> {
+async fn a_plugin_speaks_through_one_session_or_sentence_by_sentence() -> Result<()> {
     let Some(python) = plugin_python() else {
         eprintln!("skipped: no Python interpreter for a scripted plugin child");
         return Ok(());
     };
-    let root = tempfile::tempdir()?;
-    let log = write_plugin_voice(root.path(), python, true)?;
-    let (levels, ended, _) = speak_through_plugin(root.path(), &log).await?;
-    assert!(ended.end, "the utterance never reached its end: {ended:?}");
-    assert_eq!(levels, [0x11, 0x22], "the clauses played out of order");
-    let methods = spoken_until(&log, |methods| methods.contains(&"end".to_owned())).await?;
-    assert_eq!(
-        methods.iter().filter(|method| *method == "text").count(),
-        2,
-        "every clause reached the session: {methods:?}"
-    );
-    assert!(
-        !methods.contains(&"sentence".to_owned()),
-        "a streaming provider was synthesized sentence by sentence: {methods:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_plugin_without_streaming_tts_is_synthesized_sentence_by_sentence() -> Result<()> {
-    let Some(python) = plugin_python() else {
-        eprintln!("skipped: no Python interpreter for a scripted plugin child");
-        return Ok(());
-    };
-    let root = tempfile::tempdir()?;
-    let log = write_plugin_voice(root.path(), python, false)?;
-    let (_, ended, _) = speak_through_plugin(root.path(), &log).await?;
-    assert!(ended.end, "the utterance never reached its end: {ended:?}");
-    let methods = spoken_until(&log, |methods| {
-        methods
-            .iter()
-            .filter(|method| *method == "sentence")
-            .count()
-            == 2
-    })
-    .await?;
-    assert!(
-        !methods.contains(&"open".to_owned()),
-        "a provider without streaming_tts opened a session: {methods:?}"
-    );
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|method| *method == "sentence")
-            .count(),
-        2,
-        "each sentence is one call: {methods:?}"
-    );
+    for streaming in [true, false] {
+        let root = tempfile::tempdir()?;
+        let log = write_plugin_voice(root.path(), python, streaming)?;
+        let (levels, ended) = speak_through_plugin(root).await?;
+        assert!(ended.end, "the utterance never reached its end: {ended:?}");
+        if streaming {
+            assert_eq!(levels, [0x11, 0x22], "the clauses played out of order");
+            let methods = spoken_until(&log, |methods| methods.contains(&"end".to_owned())).await?;
+            assert_eq!(
+                methods.iter().filter(|method| *method == "text").count(),
+                2,
+                "every clause reached the session: {methods:?}"
+            );
+            assert!(
+                !methods.contains(&"sentence".to_owned()),
+                "a streaming provider was synthesized sentence by sentence: {methods:?}"
+            );
+        } else {
+            let methods = spoken_until(&log, |methods| {
+                methods
+                    .iter()
+                    .filter(|method| *method == "sentence")
+                    .count()
+                    == 2
+            })
+            .await?;
+            assert!(
+                !methods.contains(&"open".to_owned()),
+                "a provider without streaming_tts opened a session: {methods:?}"
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "sentence")
+                    .count(),
+                2,
+                "each sentence is one call: {methods:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2108,7 +2028,7 @@ async fn a_stopped_streaming_session_cancels_its_open_request() -> Result<()> {
     };
     let root = tempfile::tempdir()?;
     let log = write_plugin_voice(root.path(), python, true)?;
-    let (host, actor) = start(root.path()).await?;
+    let host = TestHost::on(root).await?;
     let (mut audio, queue) = host
         .call(|actor| {
             Box::pin(async move {
@@ -2144,20 +2064,13 @@ async fn a_stopped_streaming_session_cancels_its_open_request() -> Result<()> {
         "the session never opened: {stopped:?}"
     );
     drop(queue);
-    host.shutdown.cancel();
-    actor.await?;
+    host.stop().await?;
     Ok(())
 }
 
 /// A fixture that hears `answers` in order and counts the dialogue requests a
 /// turn makes.
-async fn judged(
-    answers: &[&str],
-) -> Result<(
-    Latency,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-)> {
+async fn judged(answers: &[&str]) -> Result<(Latency, Arc<AtomicUsize>)> {
     let (router, _script) = scripted_transcriptions(answers);
     let chat = Arc::new(AtomicUsize::new(0));
     let router = router.route(
@@ -2176,9 +2089,8 @@ async fn judged(
             }
         }),
     );
-    let (fixture, base) = serve(router).await?;
-    let floor = latency(base, &[Role::Dialogue, Role::Transcription]).await?;
-    Ok((floor, chat, fixture))
+    let floor = latency(router, &[Role::Dialogue, Role::Transcription]).await?;
+    Ok((floor, chat))
 }
 
 /// One short utterance on the test device, answered with its final transcript.
@@ -2200,7 +2112,7 @@ async fn speaking(host: &Host) -> Result<Option<(String, String)>> {
 
 #[tokio::test]
 async fn a_backchannel_lets_the_companion_go_on_and_a_remark_stops_it() -> Result<()> {
-    let (floor, chat, fixture) = judged(&["うん", "ちょっと待って"]).await?;
+    let (floor, chat) = judged(&["うん", "ちょっと待って"]).await?;
     floor
         .host
         .call(|actor| {
@@ -2233,15 +2145,13 @@ async fn a_backchannel_lets_the_companion_go_on_and_a_remark_stops_it() -> Resul
         }
     })
     .await?;
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_backchannel_lets_a_reply_in_preparation_go_on_and_a_remark_replaces_it() -> Result<()> {
-    let (floor, _chat, fixture) = judged(&["うん", "ちょっと待って"]).await?;
+    let (floor, _chat) = judged(&["うん", "ちょっと待って"]).await?;
     let preparing = floor
         .host
         .call(|actor| {
@@ -2268,15 +2178,13 @@ async fn a_backchannel_lets_a_reply_in_preparation_go_on_and_a_remark_replaces_i
     let remark = said(&floor.voice, floor.generation).await?;
     assert_ne!(remark.id, "", "a remark is answered");
     assert!(preparing.is_cancelled(), "a remark replaces the reply");
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn an_utterance_from_a_stale_connection_is_refused() -> Result<()> {
-    let (floor, chat, fixture) = judged(&["ちょっと待って"]).await?;
+    let (floor, chat) = judged(&["ちょっと待って"]).await?;
     let stream = floor.voice.input().await?;
     let (mut send, mut receive) = stream.into_split();
     send.send(opened(floor.generation + 1)).await?;
@@ -2291,9 +2199,7 @@ async fn an_utterance_from_a_stale_connection_is_refused() -> Result<()> {
         answer.map(|m| m.map(|m| m.to_owned_message()))
     );
     assert_eq!(chat.load(Counting::Relaxed), 0);
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }
 
@@ -2308,8 +2214,7 @@ async fn a_voice_that_has_not_started_waits_while_the_speaker_talks() -> Result<
         4_800,
         Duration::ZERO,
     );
-    let (fixture, base) = serve(router).await?;
-    let mut floor = latency(base, &[Role::Synthesis]).await?;
+    let mut floor = latency(router, &[Role::Synthesis]).await?;
     let listening = crate::voice::Listening::start(&floor.host, "test-audio".into()).await?;
     let queue = floor
         .host
@@ -2331,8 +2236,6 @@ async fn a_voice_that_has_not_started_waits_while_the_speaker_talks() -> Result<
     );
     drop(listening);
     audible(&mut floor.audio).await?;
-    floor.host.shutdown.cancel();
-    floor.running.await?;
-    fixture.abort();
+    floor.host.stop().await?;
     Ok(())
 }

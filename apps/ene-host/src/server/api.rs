@@ -714,27 +714,20 @@ async fn receive<T: Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::Actor;
+    use crate::testing::TestHost;
     use ene_rpc::event::Payload;
 
-    async fn test_server() -> Result<(String, impl Future<Output = Result<()>>)> {
-        let (endpoint, _, shutdown) = test_host().await?;
-        Ok((endpoint, shutdown))
-    }
-
-    async fn test_host() -> Result<(String, Host, impl Future<Output = Result<()>>)> {
+    async fn test_host() -> Result<(
+        String,
+        TestHost,
+        tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
+    )> {
         let state = tempfile::tempdir()?;
         // `server::run` creates the avatar directory before the actor starts.
         std::fs::create_dir(state.path().join("avatars"))?;
-        let (host, actor) = Actor::start(state.path().to_owned()).await?;
-        let (endpoint, server) = crate::server::test_endpoint(host.clone()).await?;
-        Ok((endpoint, host.clone(), async move {
-            host.shutdown.cancel();
-            server.await??;
-            actor.await?;
-            drop(state);
-            Ok(())
-        }))
+        let host = TestHost::on(state).await?;
+        let (endpoint, server) = crate::server::test_endpoint(host.host.clone()).await?;
+        Ok((endpoint, host, server))
     }
 
     /// A VRM whose binary chunk makes it larger than the default request body.
@@ -755,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_character_import_accepts_an_avatar_above_the_default_body_size() -> Result<()> {
-        let (endpoint, shutdown) = test_server().await?;
+        let (endpoint, host, _server) = test_host().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let client =
             w::HostServiceClient::new(http, config.with_default_max_message_size(48 * 1024 * 1024));
@@ -808,13 +801,13 @@ mod tests {
             .into_owned();
         assert_eq!(exported.avatar.len(), 0, "the avatar is left out");
         assert_eq!(exported.warnings.len(), 1);
-        shutdown.await?;
+        host.stop().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn a_refused_call_carries_a_reason_the_client_can_read() -> Result<()> {
-        let (endpoint, shutdown) = test_server().await?;
+        let (endpoint, host, _server) = test_host().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let client = w::HostServiceClient::new(http, config);
         let refused = client
@@ -831,13 +824,13 @@ mod tests {
             .await
             .expect_err("no avatar has an empty ID");
         assert_eq!(w::error_reason(&plain), w::ErrorReason::Unspecified);
-        shutdown.await?;
+        host.stop().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn authenticated_h2c_clients_receive_an_initial_snapshot() -> Result<()> {
-        let (endpoint, shutdown) = test_server().await?;
+        let (endpoint, host, _server) = test_host().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let client = w::HostServiceClient::new(http, config);
         let mut stream = client.subscribe(w::Empty::default()).await?;
@@ -855,7 +848,7 @@ mod tests {
             .expect_err("a wrong token must be rejected");
         assert_eq!(error.code, connectrpc::ErrorCode::Unauthenticated);
         drop(stream);
-        shutdown.await?;
+        host.stop().await?;
         Ok(())
     }
 
@@ -935,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn the_host_notices_a_dropped_or_silent_device_and_the_device_notices_the_host()
     -> Result<()> {
-        let (endpoint, host, shutdown) = test_host().await?;
+        let (endpoint, host, _server) = test_host().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let clients = Clients::new(http, config);
         // A closed connection is noticed at once.
@@ -955,7 +948,7 @@ mod tests {
         tokio::time::sleep(crate::device::SILENCE * 2).await;
         linked(&host, "laptop", true).await?;
         // A stopping host ends the stream, which is how the device learns.
-        shutdown.await?;
+        host.stop().await?;
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(5), live).await??,
             "the device must see its stream end"
@@ -965,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn switching_active_device_delivers_audio_stop_to_previous_subscriber() -> Result<()> {
-        let (endpoint, host, shutdown) = test_host().await?;
+        let (endpoint, host, _server) = test_host().await?;
         let (http, config) = w::connect(&endpoint, "test-token")?;
         let clients = Clients::new(http.clone(), config.clone());
         let voice = w::VoiceServiceClient::new(http, config);
@@ -1008,7 +1001,7 @@ mod tests {
         assert_eq!(received.generation, active_a.generation);
         drop(output_a);
         links.iter().for_each(tokio::task::JoinHandle::abort);
-        shutdown.await?;
+        host.stop().await?;
         Ok(())
     }
 }

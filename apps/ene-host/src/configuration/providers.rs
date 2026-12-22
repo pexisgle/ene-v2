@@ -34,51 +34,44 @@ pub(super) async fn retain_credential(
 #[cfg(test)]
 #[tokio::test]
 async fn editing_only_the_url_keeps_the_credential() -> Result<()> {
-    let state = tempfile::tempdir()?;
-    let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let change = |connection: Connection| connection;
-            let destination = "SELECT destination FROM credentials WHERE connection_id='mcp'";
-            let saved = actor
-                .put_connection(change(Connection {
-                    id: "mcp".into(),
-                    name: "mcp".into(),
-                    kind: ene_rpc::ProviderKind::McpHttp.into(),
-                    endpoint: "https://one.example/mcp".into(),
-                    ..Default::default()
-                }))
-                .await?;
-            let mut tx = actor.db.begin().await?;
-            let mut configured = saved;
-            configured.credential_configured = true;
-            store::put_setting(&mut tx, &mut configured).await?;
-            sqlx::query("INSERT INTO credentials VALUES('mcp',?,'slot')")
-                .bind(receiver(&configured)?)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
+    let actor = &mut crate::testing::TestActor::new().await?;
+    let change = |connection: Connection| connection;
+    let destination = "SELECT destination FROM credentials WHERE connection_id='mcp'";
+    let saved = actor
+        .put_connection(change(Connection {
+            id: "mcp".into(),
+            name: "mcp".into(),
+            kind: ene_rpc::ProviderKind::McpHttp.into(),
+            endpoint: "https://one.example/mcp".into(),
+            ..Default::default()
+        }))
+        .await?;
+    let mut configured = saved;
+    {
+        let mut tx = actor.db.begin().await?;
+        configured.credential_configured = true;
+        store::put_setting(&mut tx, &mut configured).await?;
+        sqlx::query("INSERT INTO credentials VALUES('mcp',?,'slot')")
+            .bind(receiver(&configured)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
 
-            configured.endpoint = "https://two.example/mcp".into();
-            let moved = actor.put_connection(change(configured)).await?;
-            assert!(moved.credential_configured);
-            assert_eq!(
-                sqlx::query_scalar::<_, String>(destination)
-                    .fetch_one(&actor.db)
-                    .await?,
-                receiver(&moved)?
-            );
+    configured.endpoint = "https://two.example/mcp".into();
+    let moved = actor.put_connection(change(configured)).await?;
+    assert!(moved.credential_configured);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(destination)
+            .fetch_one(&actor.db)
+            .await?,
+        receiver(&moved)?
+    );
 
-            // Changing how the key is sent is more than a URL edit.
-            let mut header = moved;
-            header.auth_header = "X-Api-Key".into();
-            let header = actor.put_connection(change(header)).await?;
-            assert!(!header.credential_configured);
-            Ok(())
-        })
-    })
-    .await?;
-    host.shutdown.cancel();
-    running.await?;
+    // Changing how the key is sent is more than a URL edit.
+    let mut header = moved;
+    header.auth_header = "X-Api-Key".into();
+    let header = actor.put_connection(change(header)).await?;
+    assert!(!header.credential_configured);
     Ok(())
 }

@@ -175,10 +175,15 @@ mod tests {
     #[tokio::test]
     async fn hooks_read_the_event_and_answer_in_json() -> Result<()> {
         let state = tempfile::tempdir()?;
-        let (host, running) = crate::actor::Actor::start(state.path().to_owned()).await?;
-        let db = host
-            .call(|actor| Box::pin(async { Ok(actor.db.clone()) }))
-            .await?;
+        // The actor is opened, not started: the test reads the database and
+        // the plugin directory directly and never calls into the host.
+        crate::keyring::use_session_store();
+        let (actor, _jobs) = crate::actor::Actor::open(
+            state.path().to_owned(),
+            crate::character::bundled::repository(),
+        )
+        .await?;
+        let db = actor.db.clone();
         let dir = state.path().join("plugins/mask");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
@@ -202,8 +207,6 @@ mod tests {
             ("[redacted]", "reading")
         );
         assert_eq!(before_speech(&db, state.path(), "ene").await, Some(2.0));
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 }

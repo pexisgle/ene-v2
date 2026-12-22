@@ -69,24 +69,6 @@ impl Script {
     }
 }
 
-/// One answer as the event stream a streaming turn reads.
-fn streamed(text: &str) -> String {
-    let event = |delta: Value, finish: Option<&str>| {
-        json!({
-            "id": "fixture",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "fixture",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        })
-    };
-    format!(
-        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-        event(json!({"role": "assistant", "content": text}), None),
-        event(json!({}), Some("stop")),
-    )
-}
-
 fn scripted_chat(script: Arc<Script>) -> Router {
     Router::new().route(
         "/v1/chat/completions",
@@ -96,8 +78,7 @@ fn scripted_chat(script: Arc<Script>) -> Router {
                 script.requests.lock().push(request.to_string());
                 let text = script.text();
                 if request["stream"] == true {
-                    return ([("content-type", "text/event-stream")], streamed(&text))
-                        .into_response();
+                    return ([("content-type", "text/event-stream")], said(&text)).into_response();
                 }
                 Json(json!({
                     "id": "fixture",
@@ -116,52 +97,10 @@ fn scripted_chat(script: Arc<Script>) -> Router {
     )
 }
 
-/// A host answering through the scripted fixture.
-struct Fixture {
-    host: Host,
-    running: tokio::task::JoinHandle<()>,
-    events: tokio::sync::broadcast::Receiver<w::Event>,
-    server: tokio::task::JoinHandle<std::io::Result<()>>,
-    _root: tempfile::TempDir,
-}
-
-impl Fixture {
-    /// The fixture host, with `roles` of the companion pointing at the
-    /// scripted server.
-    async fn start(script: Arc<Script>, roles: &[Role]) -> Result<Self> {
-        let (server, base) = serve(scripted_chat(script)).await?;
-        let root = tempfile::tempdir()?;
-        let (host, running) = start(root.path()).await?;
-        let endpoint = format!("{base}/v1");
-        let roles = roles.to_vec();
-        let events = host
-            .call(move |actor| {
-                Box::pin(async move {
-                    seed_models(actor, endpoint, &roles, None).await?;
-                    Ok::<_, anyhow::Error>(actor.events.subscribe())
-                })
-            })
-            .await?;
-        Ok(Self {
-            host,
-            running,
-            events,
-            server,
-            _root: root,
-        })
-    }
-
-    async fn finish(self) -> Result<()> {
-        stop(&self.host, self.running).await?;
-        self.server.abort();
-        Ok(())
-    }
-}
-
 /// Starts the work `instruction` on a companion whose work model is the
 /// scripted fixture, and answers the session and the run it queued.
 async fn run_work(script: Arc<Script>, instruction: &str) -> Result<(Fixture, String, String)> {
-    let fixture = Fixture::start(script, &[Role::Work]).await?;
+    let fixture = Fixture::start(scripted_chat(script), &[Role::Work]).await?;
     let receipt = fixture
         .host
         .call({
@@ -213,9 +152,6 @@ async fn ended_run(host: &Host, session: &str, run: &str) -> Result<w::Run> {
     .await?
 }
 
-/// A call the work model wrote as words is not the end of the work: the turn
-/// is asked for the call through the tool interface, and the answer it gives
-/// then is the one kept.
 #[tokio::test]
 async fn a_work_call_written_as_text_is_asked_for_again_and_the_later_answer_is_used() -> Result<()>
 {
@@ -244,9 +180,6 @@ async fn a_work_call_written_as_text_is_asked_for_again_and_the_later_answer_is_
     Ok(())
 }
 
-/// A model that writes its call as words twice has nothing left to ask: the
-/// run ends with a failure of its own, and its report says what to change,
-/// without a character of the markup.
 #[tokio::test]
 async fn a_second_call_written_as_text_ends_the_run_with_its_own_report() -> Result<()> {
     let leaked = leaked_call();
@@ -311,12 +244,10 @@ async fn shown_turn(events: &mut tokio::sync::broadcast::Receiver<w::Event>) -> 
     .await?
 }
 
-/// A dialogue reply that writes its call as words is cleared from what the
-/// person sees, and the round that follows is the answer they read and hear.
 #[tokio::test]
 async fn a_dialogue_reply_written_as_text_is_replaced_by_the_answer_that_follows() -> Result<()> {
     let script = Script::new(&[leaked_call(), "新しいタブを開きました。".into()]);
-    let fixture = Fixture::start(script.clone(), &[Role::Dialogue]).await?;
+    let fixture = Fixture::start(scripted_chat(script.clone()), &[Role::Dialogue]).await?;
     fixture
         .host
         .call(|actor| {
@@ -327,7 +258,7 @@ async fn a_dialogue_reply_written_as_text_is_replaced_by_the_answer_that_follows
             }))
         })
         .await?;
-    let mut events = fixture.events.resubscribe();
+    let mut events = fixture.host.events.resubscribe();
     let shown = shown_turn(&mut events).await?;
     assert_eq!(shown.outcome.outcome, w::Outcome::Completed);
     assert_eq!(shown.replied.as_deref(), Some("新しいタブを開きました。"));

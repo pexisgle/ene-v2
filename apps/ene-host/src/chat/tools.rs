@@ -329,7 +329,6 @@ async fn memory_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::Actor;
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall::from_wire(
@@ -368,8 +367,7 @@ mod tests {
     /// it, while listing changes nothing and either companion may.
     #[tokio::test]
     async fn only_the_group_winner_can_save_a_skill() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        let host = crate::testing::TestHost::new().await?;
         let mut tools = Toolset::new();
         tools.push(crate::tools::skill()?);
         let (first, second) = host
@@ -435,8 +433,7 @@ mod tests {
             })
             .await?;
         assert_eq!(owners, ["first"]);
-        host.shutdown.cancel();
-        running.await?;
+        host.stop().await?;
         Ok(())
     }
 

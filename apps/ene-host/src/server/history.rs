@@ -158,27 +158,25 @@ mod tests {
     #[tokio::test]
     async fn erasing_history_keeps_the_host_running_and_tells_every_client() -> Result<()> {
         let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        let mut events = host
-            .call(|actor| {
-                Box::pin(async move {
-                    sqlx::raw_sql(
-                        "INSERT INTO records VALUES('mind','ene',1,'{}');
-                         INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');",
-                    )
-                    .execute(&actor.db)
-                    .await?;
-                    Ok(actor.events.subscribe())
-                })
+        let mut host = crate::testing::TestHost::on(state).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                sqlx::raw_sql(
+                    "INSERT INTO records VALUES('mind','ene',1,'{}');
+                     INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');",
+                )
+                .execute(&actor.db)
+                .await?;
+                Ok::<_, anyhow::Error>(())
             })
-            .await?;
+        })
+        .await?;
         host.call(|actor| Box::pin(erase(actor))).await?;
-        let erased = loop {
-            if let Some(w::event::Payload::HistoryErased(_)) = events.recv().await?.payload {
-                break true;
+        loop {
+            if let Some(w::event::Payload::HistoryErased(_)) = host.events.recv().await?.payload {
+                break;
             }
-        };
-        assert!(erased);
+        }
         let (messages, companions) = host
             .call(|actor| {
                 Box::pin(async move {
@@ -193,10 +191,9 @@ mod tests {
             .await?;
         assert_eq!(messages, 0);
         assert!(companions);
-        assert!(!state.path().join(MARKER).exists());
+        assert!(!host.state().join(MARKER).exists());
         assert!(!host.shutdown.is_cancelled());
-        host.shutdown.cancel();
-        running.await?;
+        host.stop().await?;
         Ok(())
     }
 }
