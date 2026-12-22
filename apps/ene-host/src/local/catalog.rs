@@ -74,6 +74,25 @@ impl Engine {
             Self::Voicevox => "ENE_HOST_VOICEVOX_ENGINE",
         }
     }
+
+    /// Whether the server requires an API key; the others use loopback alone.
+    pub(crate) fn takes_key(self) -> bool {
+        matches!(self, Self::Llama)
+    }
+
+    /// The path that answers whether the server is up.
+    pub(crate) fn health_path(self) -> &'static str {
+        match self {
+            Self::Llama | Self::Speech => "/health",
+            Self::Whisper => "/",
+            Self::Voicevox => "/version",
+        }
+    }
+
+    /// Whether a downloaded build is verified by running it before install.
+    pub(crate) fn verifies_build(self) -> bool {
+        matches!(self, Self::Llama | Self::Speech)
+    }
 }
 
 /// What a model is good for.

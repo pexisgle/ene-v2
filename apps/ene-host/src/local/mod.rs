@@ -876,7 +876,7 @@ async fn prepare_server(staging: &Path, engine: Engine, backend: Backend) -> Res
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))?;
     }
-    if matches!(engine, Engine::Llama | Engine::Speech) {
+    if engine.verifies_build() {
         probe_server(&server, engine, "--version")
             .await
             .ok_or(ApiError(
