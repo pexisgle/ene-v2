@@ -115,6 +115,10 @@ impl Tool {
 
 /// A tool whose whole body is one actor turn, answering the text the model
 /// reads.
+///
+/// The turn or run that calls it is known to still be able to act before the
+/// body runs, in the same actor turn, so no tool of this kind can be left out of
+/// that check. A tool that claims the utterance calls `Caller::check` itself.
 pub(crate) fn actor_tool(
     name: &str,
     description: &str,
@@ -128,7 +132,15 @@ pub(crate) fn actor_tool(
     Tool::new(name, description, schema, move |host, caller, args| {
         let run = run.clone();
         Box::pin(async move {
-            let text = host.call(move |actor| run(actor, caller, args)).await?;
+            let asked = caller.clone();
+            let text = host
+                .call(move |actor| {
+                    Box::pin(async move {
+                        asked.check(actor, false).await?;
+                        run(actor, asked, args).await
+                    })
+                })
+                .await?;
             Ok(ToolOutput::from(text))
         })
     })
@@ -311,7 +323,9 @@ pub(crate) fn skill() -> Result<Tool> {
             Box::pin(async move {
                 // Only recording a skill changes anything, so only that claims
                 // the utterance.
-                caller.check(actor, text(&args, "action") == "save").await?;
+                if text(&args, "action") == "save" {
+                    caller.check(actor, true).await?;
+                }
                 let companion = caller.companion().to_owned();
                 crate::skills::skill(actor, &companion, &args).await
             })
@@ -369,7 +383,6 @@ pub(crate) fn progress() -> Result<Tool> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| crate::error::invalid("progress text required"))?;
                 let text = crate::model::truncate(text, 2000).to_owned();
-                caller.check(actor, false).await?;
                 actor.conversations.report(
                     caller.companion().to_owned(),
                     format!("[Work progress] {text}"),
@@ -382,8 +395,13 @@ pub(crate) fn progress() -> Result<Tool> {
 
 /// Watching the device's own perception for a window, which a run has only
 /// while its device has a granted sense.
+///
+/// A watch sends the device's window titles to the model, so it is approved like
+/// every other call: a saved rule may ask or deny it, the plugins see it, and it
+/// is audited. It is bound to the companion's active device as `device/{id}`, so
+/// the watch belongs to the activation it was approved for.
 pub(crate) fn watch() -> Result<Tool> {
-    actor_tool(
+    Tool::new(
         "watch",
         "Watch for a window becoming active, losing focus, or changing title, and report it as soon as it matches.",
         serde_json::json!({
@@ -397,19 +415,45 @@ pub(crate) fn watch() -> Result<Tool> {
             "required":["target_pattern","match_kind","notify_on","enabled"],
             "additionalProperties":false
         }),
-        |actor, caller, args| {
+        |host, caller, args| {
             Box::pin(async move {
+                // Read before a card is raised, so a call the tool cannot parse
+                // is refused without asking anyone.
                 let rule: crate::device::perception::Watch =
-                    serde_json::from_value(Value::Object(args))?;
-                caller.check(actor, false).await?;
+                    serde_json::from_value(Value::Object(args.clone()))?;
+                let operation = caller.operation();
                 let companion = caller.companion().to_owned();
-                // The device may have lost its sense, or moved, since the run
-                // began; the watches belong to the device it is on now.
-                if !crate::device::senses(actor, &companion) {
-                    return Err(denied("the device has no sense to watch with"));
-                }
-                crate::device::perception::watch(actor, &companion, &rule).await?;
-                Ok("Watch recorded.".into())
+                let asked = caller.clone();
+                let intent = {
+                    let (companion, arguments) = (companion.clone(), args.clone());
+                    host.call(move |actor| {
+                        Box::pin(async move {
+                            crate::device::prepare_watch(actor, &companion, arguments)
+                        })
+                    })
+                    .await?
+                };
+                let recorded = crate::approval::guarded(
+                    &host,
+                    &operation,
+                    intent,
+                    move |actor| {
+                        Box::pin(async move {
+                            asked.check(actor, false).await?;
+                            // The device may have lost its sense, or moved,
+                            // since the run began; the watches belong to the
+                            // device it is on now, and the approval was bound to
+                            // that one.
+                            if !crate::device::senses(actor, &companion) {
+                                return Err(denied("the device has no sense to watch with"));
+                            }
+                            crate::device::perception::watch(actor, &companion, &rule).await
+                        })
+                    },
+                    |()| async { Ok("Watch recorded.".to_owned()) },
+                )
+                .await?;
+                Ok(ToolOutput::from(recorded))
             })
         },
     )
@@ -484,6 +528,56 @@ mod tests {
                 .await?;
                 drop(inbox);
                 Ok(())
+            })
+        })
+        .await
+    }
+
+    /// A device that reports by itself, with the sense it watches with granted,
+    /// which is what a watch runs on.
+    async fn watching(host: &Host) -> Result<()> {
+        let reported = w::Capability {
+            sense: true,
+            ..capability("eye.sense")
+        };
+        host.call(move |actor| {
+            Box::pin(async move {
+                actor.device_grants = vec!["eye.sense".into()];
+                let (_, inbox) = crate::device::connect(actor, "desk", vec![reported]).await?;
+                crate::device::activate(
+                    actor,
+                    w::ActivationRequest {
+                        companion_id: "ene".into(),
+                        device_id: "desk".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                drop(inbox);
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// A work run that has not ended, which this test answers itself.
+    async fn live(host: &Host) -> Result<Caller> {
+        let operation = host
+            .call(|actor| Box::pin(async move { Ok(actor.test_run("ene")) }))
+            .await?;
+        Ok(Caller::Work(operation))
+    }
+
+    /// The window watches kept for the companion.
+    async fn watches(host: &Host) -> Result<Vec<crate::device::perception::Watch>> {
+        host.call(|actor| {
+            Box::pin(async move {
+                let mut db = actor.db.acquire().await?;
+                Ok::<_, anyhow::Error>(
+                    crate::store::get(&mut db, "watch", "ene")
+                        .await?
+                        .unwrap_or_default(),
+                )
             })
         })
         .await
@@ -572,7 +666,8 @@ mod tests {
     }
 
     /// A run that ended runs none of its tools: not a skill, not a device
-    /// capability, not a step of the work folder.
+    /// capability, not a step of the work folder, not the mind, not a report and
+    /// not a memory search.
     #[tokio::test]
     async fn a_work_call_after_its_run_ended_is_refused() -> Result<()> {
         let state = tempfile::tempdir()?;
@@ -581,10 +676,16 @@ mod tests {
         let (_, caller) = ended_run(&host).await?;
         let mut tools = Toolset::new();
         tools.push(skill()?);
+        tools.push(mind_read()?);
+        tools.push(progress()?);
+        tools.push(memory_search()?);
         tools.extend(devices(&host, "ene", false).await?);
         tools.extend(crate::workspace::tools()?);
         for (name, arguments) in [
             ("skill", serde_json::json!({"action": "list"})),
+            ("mind_read", serde_json::json!({})),
+            ("progress", serde_json::json!({"text": "still here"})),
+            ("memory_search", serde_json::json!({"query": "notes"})),
             (&wire_name(&["device", "eye.screen"]), serde_json::json!({})),
             ("read", serde_json::json!({"path": "notes.md"})),
         ] {
@@ -656,6 +757,62 @@ mod tests {
         assert_eq!(
             refused.map(|_| ()).unwrap_err().to_string(),
             "tool not available"
+        );
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    /// A watch sends what the device sees to the model, so it is approved like
+    /// any other call: a saved deny refuses it and stores nothing, and without a
+    /// rule it runs without a card, since it changes nothing.
+    #[tokio::test]
+    async fn a_saved_deny_refuses_a_watch_and_without_one_it_runs() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        watching(&host).await?;
+        let caller = live(&host).await?;
+        let mut tools = Toolset::new();
+        tools.push(watch()?);
+        let asked = |target: &str| {
+            serde_json::json!({
+                "target_pattern": target,
+                "match_kind": "title",
+                "notify_on": "focus",
+                "enabled": true
+            })
+        };
+        let recorded = tools
+            .call(&host, &caller, call("watch", asked("Mail")))
+            .await?;
+        assert_eq!(recorded.text, "Watch recorded.");
+        assert_eq!(watches(&host).await?.len(), 1, "the watch is kept");
+        // A saved rule reaches the watch, which it could not when the tool built
+        // no intent of its own.
+        host.call(|actor| {
+            Box::pin(async move {
+                actor
+                    .put_rule(w::Rule {
+                        operation: "watch".into(),
+                        effect: w::RuleEffect::Deny.into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await?;
+        let refused = tools
+            .call(&host, &caller, call("watch", asked("Calendar")))
+            .await;
+        assert_eq!(
+            refused.map(|_| ()).unwrap_err().to_string(),
+            "operation prohibited"
+        );
+        assert_eq!(
+            watches(&host).await?.len(),
+            1,
+            "the refused watch is not stored"
         );
         host.shutdown.cancel();
         running.await?;

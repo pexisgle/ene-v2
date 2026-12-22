@@ -1087,6 +1087,82 @@ async fn a_call_that_does_not_name_its_declared_command_is_refused() -> Result<(
     Ok(())
 }
 
+/// A capability that says it only reads, and still runs a command, is approved
+/// as the command it runs: a person sees a card, whatever the device declared
+/// about what its call changes.
+#[tokio::test]
+async fn a_read_only_capability_that_runs_a_command_raises_a_card() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    let mut events = host
+        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+        .await?;
+    let (operation, action) = host
+        .call(|actor| {
+            Box::pin(async move {
+                let mut commanded = declaring(
+                    "work.powershell",
+                    &["command"],
+                    &[("command", w::SubjectKind::Command)],
+                );
+                commanded.read_only = true;
+                join(actor, vec![commanded]).await?;
+                grant(actor, "work.powershell").await?;
+                let action = prepare_device(
+                    actor,
+                    "ene",
+                    "work.powershell",
+                    Map::from_iter([("command".into(), json!("del notes.txt"))]),
+                )?;
+                assert!(action.is_read_only(), "the device declared it so");
+                assert!(action.runs_command(), "and it runs a command");
+                let operation = Operation {
+                    companion: "ene".into(),
+                    run: String::new(),
+                    brief: String::new(),
+                    cancel: actor.host.shutdown.child_token(),
+                };
+                Ok((operation, action))
+            })
+        })
+        .await?;
+    let asking = tokio::spawn({
+        let host = host.clone();
+        let (operation, action) = (operation.clone(), action.clone());
+        async move { host.authorize(&operation, action).await.map(|_| ()) }
+    });
+    let card = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await?;
+            if let Some(Payload::Approval(card)) = event.payload {
+                return Ok::<_, anyhow::Error>(card);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(card.operation, "work.powershell");
+    assert_eq!(card.subjects, ["del notes.txt"]);
+    assert_eq!(
+        card.risk.as_known(),
+        Some(w::ApprovalRisk::Command),
+        "a command is a command"
+    );
+    let answer = w::ApprovalAnswer {
+        id: card.id,
+        choice: w::approval_answer::Choice::Deny.into(),
+        ..Default::default()
+    };
+    host.call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
+        .await?;
+    assert_eq!(
+        asking.await?.map(|_| ()).unwrap_err().to_string(),
+        "operation refused"
+    );
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
 /// A declaration is refused at hello when a subject names a kind the host does
 /// not know, no argument its schema has, or more subjects than it may approve.
 #[test]
@@ -1470,53 +1546,88 @@ async fn a_managed_default_reaches_a_capability_declared_later() -> Result<()> {
 }
 
 /// The grants kept for a device are the person's decisions, by key: what a saved
-/// list held is taken, and what the removed managed list decided by default is
-/// recorded as switched off.
+/// list held is taken, and every key the device declared and the list did not
+/// hold is recorded as switched off. That is what keeps a switch the person moved
+/// off from coming back on: the key was granted by default here — through
+/// `ENE_HOST_DEVICE_CAPABILITIES` or the managed body — and only its absence from
+/// the list says the person moved it.
 #[tokio::test]
 async fn the_grant_migration_records_old_lists_as_decisions() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (host, running) = Actor::start(root.path().to_owned()).await?;
-    let decided = host
+    let (laptop, tablet) = host
         .call(|actor| {
             Box::pin(async move {
-                sqlx::raw_sql(
-                    r#"INSERT INTO records VALUES('device_grant','laptop',1,'{"names":["work.read","eye.watch","plugin.foo"]}');"#,
-                )
-                .execute(&actor.db)
-                .await?;
+                // What each device declared: its body, its eyes, a tool of the
+                // work folder, and two plugins' groups.
+                let declared = json!([
+                    ["body.motion", "{}"],
+                    ["body.look_at", "{}"],
+                    ["eye.watch", "{}"],
+                    ["work.read", "{}"],
+                    ["work.write", "{}"],
+                    ["plugin.foo.click", "{}"],
+                    ["plugin.foo.wave", "{}"],
+                    ["plugin.bar.poke", "{}"],
+                    ["plugin.baz.one", "{}"],
+                    ["plugin.baz.two", "{}"],
+                ])
+                .to_string();
+                sqlx::query("INSERT INTO records VALUES('device_grant','laptop',1,?)")
+                    .bind(r#"{"names":["work.read","eye.watch","plugin.baz"]}"#)
+                    .execute(&actor.db)
+                    .await?;
+                for id in ["laptop", "tablet"] {
+                    sqlx::query("INSERT INTO records VALUES('device_declared',?,1,?)")
+                        .bind(id)
+                        .bind(&declared)
+                        .execute(&actor.db)
+                        .await?;
+                }
                 sqlx::raw_sql(include_str!("../../migrations/0004_grant_decisions.sql"))
                     .execute(&actor.db)
                     .await?;
                 let mut db = actor.db.acquire().await?;
-                store::get::<std::collections::BTreeMap<String, bool>>(
+                let laptop = store::get::<std::collections::BTreeMap<String, bool>>(
                     &mut db,
                     "device_grant",
                     "laptop",
                 )
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("the record is kept"))
+                .ok_or_else(|| anyhow::anyhow!("the record is kept"))?;
+                // A device the person never switched anything on keeps no
+                // decisions at all, so its defaults still decide.
+                let tablet = store::get::<std::collections::BTreeMap<String, bool>>(
+                    &mut db,
+                    "device_grant",
+                    "tablet",
+                )
+                .await?;
+                Ok((laptop, tablet))
             })
         })
         .await?;
     host.shutdown.cancel();
     running.await?;
-    let granted = |name: &str| decided.get(name).copied();
+    let granted = |name: &str| laptop.get(name).copied();
     assert_eq!(granted("work.read"), Some(true), "what the list held");
-    assert_eq!(granted("plugin.foo"), Some(true), "a group's own switch");
     assert_eq!(granted("eye.sense"), Some(true), "the eyes, renamed");
     assert_eq!(granted("eye.watch"), None, "the old name is gone");
-    for off in [
-        "body.motion",
-        "body.expression",
-        "body.look_at",
-        "body.perch",
-        "work.grep",
-        "work.find",
-        "work.ls",
-        "work.write",
-        "work.edit",
-    ] {
+    assert_eq!(granted("plugin.baz"), Some(true), "a group of two tools");
+    // A group granted by default, and switched off: the list holds none of its
+    // tools, which is the whole of what says so.
+    assert_eq!(
+        granted("plugin.foo"),
+        Some(false),
+        "the group, switched off"
+    );
+    assert_eq!(granted("plugin.bar"), Some(false), "another group");
+    for off in ["body.motion", "body.look_at", "work.write"] {
         assert_eq!(granted(off), Some(false), "{off} was switched off");
     }
+    assert_eq!(
+        tablet, None,
+        "a device with nothing saved keeps no decision"
+    );
     Ok(())
 }

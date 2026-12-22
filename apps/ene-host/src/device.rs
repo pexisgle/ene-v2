@@ -647,16 +647,47 @@ pub(crate) fn prepare_device(
     } else {
         declared.title.clone()
     };
-    let mut intent =
-        PermissionIntent::new(format!("device/{}", active.device_id), capability, args)?
-            .risk(risk)
-            .title(title)
-            .receiver_label(device.label.clone())
-            .on_device(active.device_id.clone(), active.generation);
+    let mut intent = PermissionIntent::new(receiver(&active.device_id), capability, args)?
+        .risk(risk)
+        .title(title)
+        .receiver_label(device.label.clone())
+        .on_device(active.device_id.clone(), active.generation);
     for subject in declared_subjects(declared, intent.arguments())? {
         intent = intent.subject(subject);
     }
     Ok(intent)
+}
+
+/// The receiver a device's calls are approved under: the device they happen on,
+/// whether the call is one of its capabilities or the host's own watch.
+pub(crate) fn receiver(device: &str) -> String {
+    format!("device/{device}")
+}
+
+/// The call that sets one window watch of the companion's active device, which
+/// is bound and approved exactly as a call of that device's own capabilities: a
+/// watch sends what the device sees to the model, so it is no freer than they
+/// are. The title is presentation only.
+pub(crate) fn prepare_watch(
+    actor: &Actor,
+    companion: &str,
+    args: Map<String, Value>,
+) -> Result<PermissionIntent> {
+    let active = actor
+        .activations
+        .get(companion)
+        .ok_or_else(|| missing("no active device"))?;
+    let device = actor
+        .devices
+        .get(active.device_id.as_str())
+        .ok_or_else(|| missing("the device is not connected"))?;
+    Ok(
+        PermissionIntent::new(receiver(&active.device_id), "watch", args)?
+            .risk(Risk::ReadOnly)
+            .title("ウィンドウの変化を見張る")
+            .receiver_label(device.label.clone())
+            .on_device(active.device_id.clone(), active.generation),
+    )
 }
 
 /// The subjects one call carries, from what its capability declares. A declared
