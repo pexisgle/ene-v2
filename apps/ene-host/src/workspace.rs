@@ -1,61 +1,32 @@
+//! The work folder's tools: the same table the desktop offers, approved here.
+//!
+//! Every call is bound to the exact folder, the arguments, and the path or
+//! command it acts on before a person is asked for it. A call the tool cannot
+//! parse is refused before a card is raised, and an edit is bound to the
+//! version it names by the `revision` argument the approval covers.
+
 use crate::{
     actor::{Actor, Host},
-    approval::Operation,
+    approval::{Operation, Outcome},
     error::denied,
-    model::truncate,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use ene_core::policy::{PermissionIntent, Risk, Subject};
-use ene_workspace::{Browse, Edit, EditArgs, ReadArgs, Search, Workspace as Files, WriteArgs};
+use ene_workspace::{
+    Workspace as Files,
+    tools::{self, Output, Tool},
+};
 use futures_util::future::BoxFuture;
 use rig_core::{completion::ToolDefinition, message::ToolName};
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
-use std::{
-    collections::BTreeMap,
-    io::Read as _,
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use serde_json::{Map, Value};
+use std::{path::Path, sync::Arc};
 
-const TOOLS: &[&str] = &["read", "search", "edit", "write", "shell"];
-/// Most matching lines one workspace search reports.
-const SEARCH_RESULTS: NonZeroUsize = match NonZeroUsize::new(30) {
-    Some(limit) => limit,
-    None => NonZeroUsize::MIN,
-};
+/// The label a person reads for this receiver, which is a folder on the host.
+const RECEIVER_LABEL: &str = "ホストの作業フォルダー";
 
+#[derive(Clone)]
 pub(crate) struct Workspace {
     files: Arc<Files>,
-    tasks: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    Read {
-        path: PathBuf,
-        start_line: Option<usize>,
-        lines: Option<usize>,
-    },
-    Search {
-        query: String,
-        path: Option<PathBuf>,
-    },
-    Edit {
-        path: PathBuf,
-        old: String,
-        new: String,
-    },
-    Write {
-        path: PathBuf,
-        text: String,
-    },
-    Shell {
-        task: String,
-    },
 }
 
 impl Workspace {
@@ -63,351 +34,381 @@ impl Workspace {
         let Some(root) = std::env::var_os("ENE_WORKSPACE") else {
             return Ok(None);
         };
-        let root = Path::new(&root).canonicalize()?;
-        let task_file = std::env::var_os("ENE_WORKSPACE_TASKS");
-        let tasks = if let Some(path) = task_file {
-            let path = Path::new(&path).canonicalize()?;
-            ensure!(
-                !path.starts_with(&root),
-                "workspace task configuration must be outside the work directory"
-            );
-            let mut json = Vec::new();
-            std::fs::File::open(path)?
-                .take(65_537)
-                .read_to_end(&mut json)?;
-            ensure!(
-                json.len() <= 65_536,
-                "workspace task configuration is too large"
-            );
-            serde_json::from_slice(&json)?
-        } else {
-            BTreeMap::new()
-        };
-        Ok(Some(Self::new(&root, tasks)?))
+        Ok(Some(Self::open(Path::new(&root))?))
     }
 
-    fn new(root: &Path, tasks: BTreeMap<String, Vec<String>>) -> Result<Self> {
-        let files = Files::open(root)?;
-        if tasks.len() > 32
-            || tasks.iter().any(|(name, argv)| {
-                name.is_empty()
-                    || name.len() > 80
-                    || argv.is_empty()
-                    || argv[0].trim().is_empty()
-                    || argv.len() > 48
-                    || argv
-                        .iter()
-                        .any(|argument| argument.len() > 1024 || argument.contains('\0'))
-            })
-        {
-            anyhow::bail!("invalid workspace task configuration");
-        }
+    fn open(root: &Path) -> Result<Self> {
         Ok(Self {
-            files: Arc::new(files),
-            tasks,
+            files: Arc::new(Files::open(root)?),
         })
     }
 
-    pub(crate) fn handles(name: &str) -> bool {
-        TOOLS.contains(&name)
-    }
-
+    /// The tools offered to the model, exactly as the desktop offers them.
     pub(crate) fn definitions(&self) -> Result<Vec<ToolDefinition>> {
-        let path =
-            json!({"type":"string","description":"Relative path under the configured workspace"});
-        let text = json!({"type":"string","maxLength":32768});
-        let mut specs = vec![
-            (
-                "read",
-                "Read lines from a UTF-8 file",
-                json!({"path":path,"start_line":{"type":"integer","minimum":1},"lines":{"type":"integer","minimum":1,"maximum":200}}),
-                vec!["path"],
-            ),
-            (
-                "search",
-                "Find a literal string in workspace text files",
-                json!({"query":{"type":"string","minLength":1,"maxLength":512},"path":path}),
-                vec!["query"],
-            ),
-            (
-                "edit",
-                "Replace one exact unique text match in an existing file",
-                json!({"path":path,"old":text,"new":text}),
-                vec!["path", "old", "new"],
-            ),
-            (
-                "write",
-                "Create a UTF-8 file in an existing directory",
-                json!({"path":path,"text":text}),
-                vec!["path", "text"],
-            ),
-        ];
-        if !self.tasks.is_empty() {
-            specs.push((
-                "shell",
-                "Run a user-configured project command and report its exit status and output",
-                json!({"task":{"type":"string","enum":self.tasks.keys().collect::<Vec<_>>()}}),
-                vec!["task"],
-            ));
-        }
-        specs.into_iter().map(|(name, description, properties, required)| {
-            Ok(ToolDefinition::new(ToolName::new(name)?, description,
-                json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})))
-        }).collect()
+        tools::tools()
+            .iter()
+            .map(|tool| {
+                Ok(ToolDefinition::new(
+                    ToolName::new(tool.name)?,
+                    tool.description,
+                    (tool.schema)(),
+                ))
+            })
+            .collect()
     }
 
+    /// Approves one call and runs it. The arguments are validated first, so an
+    /// invalid call never raises a card.
     pub(crate) async fn invoke(
         &self,
         host: &Host,
         operation: &Operation,
         name: &str,
         arguments: Map<String, Value>,
-    ) -> Result<String> {
-        ensure!(
-            !arguments.contains_key("operation"),
-            "invalid workspace arguments"
-        );
-        let mut request = arguments.clone();
-        request.insert("operation".into(), json!(name));
-        let request: Request = serde_json::from_value(Value::Object(request))?;
-        let risk = match &request {
-            Request::Read { .. } | Request::Search { .. } => Risk::ReadOnly,
-            Request::Edit { .. } | Request::Write { .. } | Request::Shell { .. } => Risk::Write,
-        };
-        let mut subjects = subjects(&request);
-        let mut argv = None;
-        let mut arguments = arguments;
-        if let Request::Shell { task } = &request {
-            let recipe = self
-                .tasks
-                .get(task)
-                .context("workspace task not configured")?;
-            arguments.insert("argv".into(), json!(recipe));
-            subjects.push(Subject::Command(recipe.clone()));
-            argv = Some(recipe);
-        }
-        let previous = if let Request::Edit { path, .. } = &request {
-            let path = path.clone();
-            // The approval is bound to the version the companion is editing.
-            let current = blocking(&self.files, move |files| text(files, &path)).await?;
-            let hash = crate::store::fingerprint(&current)?;
-            arguments.insert("previous_sha256".into(), json!(hash));
-            Some(current)
-        } else {
-            None
-        };
-        let tool = format!("work.{name}");
+    ) -> Result<Output> {
+        let tool = tools::tool(name).context("unknown workspace tool")?;
+        tool.validate(&arguments)?;
         let mut intent = PermissionIntent::new(
             format!("workspace/{}", self.files.path().display()),
-            tool.clone(),
-            arguments,
+            format!("work.{}", tool.name),
+            arguments.clone(),
         )?
-        .risk(risk)
-        .title(title_of(&request))
-        .receiver_label("ホストの作業フォルダー");
-        for subject in subjects {
-            intent = intent.subject(subject);
+        .risk(if tool.read_only {
+            Risk::ReadOnly
+        } else {
+            Risk::Write
+        })
+        .title(tool.title)
+        .receiver_label(RECEIVER_LABEL);
+        if let Some(named) = tool.subject_of(&arguments)? {
+            intent = intent.subject(subject(tool, named));
         }
+        let (files, cancel) = (self.files.clone(), operation.cancel.clone());
+        let arguments = Value::Object(arguments);
         crate::approval::guarded(host, operation, intent, nothing, move |()| async move {
-            let cancel = &operation.cancel;
-            if let Some(argv) = argv {
-                let (program, args) = argv.split_first().context("workspace task is empty")?;
-                let task = crate::process::run_task(program, args, self.files.path());
-                return tokio::select! {
-                    () = cancel.cancelled() => Err(denied("work stopped")),
-                    result = tokio::time::timeout(Duration::from_secs(60), task) => result?,
-                };
+            // A cancelled run drops the future, which kills a command and its
+            // whole group or job.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(denied("work stopped")),
+                output = tools::run(&files, tool, arguments) => output,
             }
-            let cancel = cancel.clone();
-            blocking(&self.files, move |files| {
-                ensure!(!cancel.is_cancelled(), "work stopped");
-                dispatch(files, request, previous.as_deref())
-            })
-            .await
         })
         .await
     }
 }
 
-/// A workspace call changes nothing on the actor before it runs: the file
-/// capability is the receiver the approval was verified against.
+/// A call changes nothing on the actor before it runs: the file capability is
+/// the receiver the approval was verified against.
 fn nothing<'a>(_: &'a mut Actor) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
 }
 
-/// The things a request acts on, as this tool declares them: every path it
-/// names, and the command a shell task runs. A rule pattern only ever sees
-/// these, never an argument name.
-fn subjects(request: &Request) -> Vec<Subject> {
-    match request {
-        Request::Read { path, .. } | Request::Edit { path, .. } | Request::Write { path, .. } => {
-            vec![path_of(path)]
-        }
-        Request::Search { path, .. } => path.iter().map(|path| path_of(path)).collect(),
-        Request::Shell { .. } => Vec::new(),
+/// The thing a call acts on, as its tool declares it: a path inside the folder,
+/// or a command that is approved per command.
+fn subject(tool: &Tool, named: String) -> Subject {
+    match tool.subject {
+        tools::Subject::Path => Subject::Path(named),
+        tools::Subject::Command => Subject::Command(vec![named]),
     }
 }
 
-fn path_of(path: &Path) -> Subject {
-    Subject::Path(path.display().to_string())
-}
-
-/// The card's title for one workspace operation, in the words a person reads.
-fn title_of(request: &Request) -> &'static str {
-    match request {
-        Request::Read { .. } => "ファイルを読む",
-        Request::Edit { .. } => "ファイルを編集",
-        Request::Write { .. } => "ファイルを書く",
-        Request::Search { .. } => "ファイルを検索",
-        Request::Shell { .. } => "コマンドを実行",
-    }
-}
-
-/// Runs one blocking workspace operation against the shared capability.
-async fn blocking<T, F>(files: &Arc<Files>, work: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&Files) -> Result<T> + Send + 'static,
-{
-    let files = files.clone();
-    tokio::task::spawn_blocking(move || work(&files)).await?
-}
-
-/// Reads a workspace file as UTF-8 text through the shared capability.
-fn text(files: &Files, path: &Path) -> Result<String> {
-    let bytes = files.load(path)?;
-    String::from_utf8(bytes).context("workspace file is not UTF-8")
-}
-
-fn dispatch(files: &Files, request: Request, previous: Option<&str>) -> Result<String> {
-    match request {
-        Request::Read {
-            path,
-            start_line,
-            lines,
-        } => {
-            let offset = start_line.unwrap_or(1);
-            let limit = lines.unwrap_or(120);
-            ensure!((1..=200).contains(&limit), "invalid line range");
-            let offset = NonZeroUsize::new(offset).context("invalid line range")?;
-            let limit = NonZeroUsize::new(limit).context("invalid line range")?;
-            let output = files.read(&ReadArgs {
-                path: path.clone(),
-                offset,
-                limit,
-            })?;
-            let first = offset.get();
-            let selected = output
-                .text
-                .lines()
-                .enumerate()
-                .map(|(index, line)| format!("{}: {}", first + index, truncate(line, 1000)))
-                .collect::<Vec<_>>();
-            Ok(json!({"path":path,"lines":selected}).to_string())
-        }
-        Request::Search { query, path } => {
-            ensure!(
-                !query.is_empty() && query.len() <= 512,
-                "invalid search query"
-            );
-            let browse = Browse {
-                path: path.unwrap_or_else(|| PathBuf::from(".")),
-                limit: SEARCH_RESULTS,
-            };
-            let regex = regex::Regex::new(&regex::escape(&query))?;
-            let found = files.search(
-                &browse,
-                Search::Grep {
-                    regex: &regex,
-                    glob: None,
-                },
-            )?;
-            Ok(serde_json::to_string(&found)?)
-        }
-        Request::Edit { path, old, new } => {
-            let previous = previous.context("approved file version missing")?;
-            let written = files.edit(&EditArgs {
-                path,
-                edits: vec![Edit {
-                    old_text: old,
-                    new_text: new,
-                }],
-                revision: ene_workspace::revision(previous.as_bytes()),
-            })?;
-            Ok(json!({"edited":written.path}).to_string())
-        }
-        Request::Write { path, text } => {
-            let written = files.write(&WriteArgs {
-                path,
-                content: text,
-                revision: None,
-            })?;
-            Ok(json!({"created":written.path}).to_string())
-        }
-        Request::Shell { .. } => anyhow::bail!("task execution uses the process runner"),
+/// A tool result that returned is a call that ran.
+impl Outcome for Output {
+    fn failed(&self) -> bool {
+        false
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{actor::Actor, approval::answer};
+    use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
+    use serde_json::json;
+    use std::time::Duration;
 
-    fn search(files: &Files, query: &str, path: Option<&str>) -> Result<Value> {
-        let request = Request::Search {
-            query: query.to_owned(),
-            path: path.map(PathBuf::from),
+    type Running = tokio::task::JoinHandle<()>;
+    type Card = tokio::sync::broadcast::Receiver<w::Event>;
+
+    async fn boot() -> Result<(tempfile::TempDir, Host, Running)> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        Ok((state, host, running))
+    }
+
+    async fn stop(host: &Host, running: Running) -> Result<()> {
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
+    }
+
+    /// The work folder this test approves and runs calls against.
+    fn workspace(state: &tempfile::TempDir) -> Result<Workspace> {
+        std::fs::create_dir_all(state.path().join("work"))?;
+        Workspace::open(&state.path().join("work"))
+    }
+
+    /// A call of a run that has not ended, which this test answers itself.
+    fn operation(host: &Host) -> Operation {
+        Operation {
+            companion: "ene".into(),
+            run: String::new(),
+            brief: String::new(),
+            cancel: host.shutdown.child_token(),
+        }
+    }
+
+    fn arguments(value: &Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    async fn events(host: &Host) -> Result<Card> {
+        host.call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+            .await
+    }
+
+    /// Runs one call in the background, so the card it raises can be answered.
+    fn spawn(
+        host: &Host,
+        workspace: &Workspace,
+        name: &str,
+        value: Value,
+    ) -> tokio::task::JoinHandle<Result<Output>> {
+        let (host, workspace, name) = (host.clone(), workspace.clone(), name.to_owned());
+        tokio::spawn(async move {
+            workspace
+                .invoke(&host, &operation(&host), &name, arguments(&value))
+                .await
+        })
+    }
+
+    async fn next_card(events: &mut Card) -> Result<w::Approval> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await?;
+                if let Some(Payload::Approval(card)) = event.payload {
+                    return Ok::<_, anyhow::Error>(*card);
+                }
+            }
+        })
+        .await?
+    }
+
+    /// The cards raised so far, which a read-only or refused call leaves empty.
+    fn cards(events: &mut Card) -> Vec<w::Approval> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event.payload? {
+                Payload::Approval(card) => Some(*card),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn allow(host: &Host, card: &w::Approval, choice: Choice) -> Result<()> {
+        let request = w::ApprovalAnswer {
+            id: card.id.clone(),
+            choice: choice.into(),
+            ..Default::default()
         };
-        Ok(serde_json::from_str(&dispatch(files, request, None)?)?)
-    }
-
-    #[test]
-    fn search_finds_literal_lines_through_the_shared_workspace_scanner() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        std::fs::create_dir(root.join("src"))?;
-        std::fs::write(root.join("src/lib.rs"), "fn a() {}\nlet x = a.b;\naxb\n")?;
-        std::fs::write(root.join(".env"), "a.b secret\n")?;
-        std::fs::write(root.join("blob.bin"), b"a.b\0")?;
-        let files = Files::open(root)?;
-
-        // The query is literal: `.` matches only a dot, and protected or
-        // binary files never contribute a line.
-        let found = search(&files, "a.b", None)?;
-        let entries = found["entries"].as_array().context("entries")?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["path"], "src/lib.rs");
-        assert_eq!(entries[0]["line"], 2);
-        assert_eq!(entries[0]["text"], "let x = a.b;");
-        assert_eq!(found["truncated"], false);
-
-        let scoped = search(&files, "a.b", Some("src"))?;
-        assert_eq!(scoped["entries"], found["entries"]);
-        assert!(search(&files, "a.b", Some("..")).is_err());
-        assert!(search(&files, "", None).is_err());
+        host.call(move |actor| Box::pin(answer(actor, request)))
+            .await?;
         Ok(())
     }
 
-    #[test]
-    fn search_stops_at_the_result_limit() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        std::fs::write(directory.path().join("many.txt"), "needle\n".repeat(40))?;
-        let files = Files::open(directory.path())?;
-        let found = search(&files, "needle", None)?;
-        let entries = found["entries"].as_array().context("entries")?;
-        assert_eq!(entries.len(), SEARCH_RESULTS.get());
-        assert_eq!(found["truncated"], true);
-        Ok(())
+    async fn save(host: &Host, rule: w::Rule) -> Result<()> {
+        host.call(move |actor| Box::pin(async move { actor.put_rule(rule).await.map(|_| ()) }))
+            .await
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn search_refuses_a_start_path_through_a_link() -> Result<()> {
-        let outside = tempfile::tempdir()?;
-        std::fs::write(outside.path().join("secret.txt"), "needle\n")?;
-        let directory = tempfile::tempdir()?;
-        std::os::unix::fs::symlink(outside.path(), directory.path().join("out"))?;
-        let files = Files::open(directory.path())?;
-        assert!(search(&files, "needle", Some("out")).is_err());
-        Ok(())
+    /// A change waits for a person and is bound to the path it names; a
+    /// read-only tool changes nothing, so it runs without a card.
+    #[tokio::test]
+    async fn a_change_is_approved_and_a_read_is_not() -> Result<()> {
+        let (state, host, running) = boot().await?;
+        let workspace = workspace(&state)?;
+        let mut events = events(&host).await?;
+        std::fs::write(state.path().join("work/notes.md"), "before")?;
+
+        let read = workspace
+            .invoke(
+                &host,
+                &operation(&host),
+                "read",
+                arguments(&json!({"path": "notes.md"})),
+            )
+            .await?;
+        assert_eq!(read.metadata["text"], "before");
+        assert!(cards(&mut events).is_empty(), "a read raises no card");
+
+        let write = spawn(
+            &host,
+            &workspace,
+            "write",
+            json!({"path": "created.md", "content": "after"}),
+        );
+        let card = next_card(&mut events).await?;
+        assert_eq!(card.operation, "work.write");
+        assert_eq!(card.title, "ファイルを書く");
+        assert_eq!(card.receiver_label, RECEIVER_LABEL);
+        assert_eq!(card.subjects, ["created.md"]);
+        assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Change));
+        assert!(
+            !state.path().join("work/created.md").exists(),
+            "nothing is written before the answer"
+        );
+        allow(&host, &card, Choice::Allow).await?;
+        write.await??;
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("work/created.md"))?,
+            "after"
+        );
+        stop(&host, running).await
+    }
+
+    /// An edit waits for a person too, and its deletion waits to be approved
+    /// with the revision the card covers.
+    #[tokio::test]
+    async fn an_edit_is_approved_with_the_revision_it_names() -> Result<()> {
+        let (state, host, running) = boot().await?;
+        let workspace = workspace(&state)?;
+        let mut events = events(&host).await?;
+        std::fs::write(state.path().join("work/notes.md"), "one\ntwo\n")?;
+        let read = workspace
+            .invoke(
+                &host,
+                &operation(&host),
+                "read",
+                arguments(&json!({"path": "notes.md"})),
+            )
+            .await?;
+        let revision = read.metadata["revision"].as_str().expect("a revision");
+        let edit = spawn(
+            &host,
+            &workspace,
+            "edit",
+            json!({"path": "notes.md", "revision": revision, "edits": [{"oldText": "two", "newText": "three"}]}),
+        );
+        let card = next_card(&mut events).await?;
+        assert_eq!(card.operation, "work.edit");
+        assert_eq!(card.title, "ファイルを編集");
+        assert_eq!(card.subjects, ["notes.md"]);
+        allow(&host, &card, Choice::Allow).await?;
+        edit.await??;
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("work/notes.md"))?,
+            "one\nthree\n"
+        );
+        stop(&host, running).await
+    }
+
+    /// A rule pattern reads the path the call names, never the tool's name, and
+    /// an argument set the tool cannot parse is refused before a card.
+    #[tokio::test]
+    async fn a_deny_rule_matches_the_path_and_an_invalid_call_never_asks() -> Result<()> {
+        let (state, host, running) = boot().await?;
+        let workspace = workspace(&state)?;
+        let mut events = events(&host).await?;
+        save(
+            &host,
+            w::Rule {
+                operation: "work.*".into(),
+                pattern: "secret*".into(),
+                effect: w::RuleEffect::Deny.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        for (name, call) in [
+            ("write", json!({"path": "secret.txt", "content": "x"})),
+            (
+                "edit",
+                json!({"path": "secret.txt", "revision": "", "edits": []}),
+            ),
+        ] {
+            let refused = workspace
+                .invoke(&host, &operation(&host), name, arguments(&call))
+                .await;
+            assert_eq!(
+                refused.map(|_| ()).unwrap_err().to_string(),
+                "operation prohibited",
+                "{name} on the path the rule names"
+            );
+        }
+        let invalid = workspace
+            .invoke(&host, &operation(&host), "write", Map::new())
+            .await;
+        assert!(
+            invalid.is_err(),
+            "the arguments a card would cover are required"
+        );
+        assert!(
+            cards(&mut events).is_empty(),
+            "neither a denied call nor an invalid one raises a card"
+        );
+        stop(&host, running).await
+    }
+
+    /// A command is approved for its exact command line: the standing rule
+    /// covers that one command and no other, and no run grant applies at all.
+    #[tokio::test]
+    async fn a_command_is_approved_for_its_exact_command_only() -> Result<()> {
+        let (state, host, running) = boot().await?;
+        let workspace = workspace(&state)?;
+        let mut events = events(&host).await?;
+        let shell = if cfg!(windows) { "powershell" } else { "bash" };
+        let first = spawn(&host, &workspace, shell, json!({"command": "echo inside"}));
+        let card = next_card(&mut events).await?;
+        assert_eq!(card.subjects, ["echo inside"]);
+        assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Command));
+        assert!(!card.for_run, "a command is never granted for the run");
+        let rule = card.always.clone().into_option().expect("a standing rule");
+        assert_eq!(
+            rule.arguments_json,
+            json!({"command": "echo inside"}).to_string()
+        );
+        allow(&host, &card, Choice::AlwaysAllow).await?;
+        assert_eq!(first.await??.metadata["exit_code"], 0);
+
+        // The same command is allowed without asking, and no other one is.
+        let repeated = spawn(&host, &workspace, shell, json!({"command": "echo inside"}));
+        assert_eq!(repeated.await??.metadata["exit_code"], 0);
+        assert!(cards(&mut events).is_empty(), "the saved rule covers it");
+        let other = spawn(
+            &host,
+            &workspace,
+            shell,
+            json!({"command": "echo elsewhere"}),
+        );
+        let card = next_card(&mut events).await?;
+        assert_eq!(card.subjects, ["echo elsewhere"]);
+        allow(&host, &card, Choice::Deny).await?;
+        assert!(other.await?.is_err(), "a person refused this command");
+        stop(&host, running).await
+    }
+
+    /// A run that ended before the call never runs it, and never asks.
+    #[tokio::test]
+    async fn a_cancelled_run_does_not_execute() -> Result<()> {
+        let (state, host, running) = boot().await?;
+        let workspace = workspace(&state)?;
+        let mut events = events(&host).await?;
+        let operation = operation(&host);
+        operation.cancel.cancel();
+        let refused = workspace
+            .invoke(
+                &host,
+                &operation,
+                "write",
+                arguments(&json!({"path": "created.md", "content": "after"})),
+            )
+            .await;
+        assert!(refused.is_err(), "a stopped run runs nothing");
+        assert!(
+            !state.path().join("work/created.md").exists(),
+            "it never ran"
+        );
+        assert_eq!(cards(&mut events), []);
+        stop(&host, running).await
     }
 }

@@ -8,6 +8,7 @@
 //! sides of the approval boundary enforce the same rules.
 
 pub mod process;
+pub mod tools;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
@@ -32,7 +33,6 @@ use std::{
 /// Largest file the workspace will read or write.
 pub const FILE_LIMIT: usize = 4 * 1024 * 1024;
 /// Largest image the workspace will decode.
-#[cfg(feature = "image")]
 const IMAGE_LIMIT: usize = 512 * 1024;
 /// Largest single tool result the workspace will return.
 pub const OUTPUT_LIMIT: usize = 24 * 1024;
@@ -111,7 +111,6 @@ fn open_parent(dir: &Dir, path: &Path) -> Result<(Dir, OsString)> {
 }
 
 /// Decode a PNG, JPEG, GIF or WebP image under an allocation ceiling.
-#[cfg(feature = "image")]
 pub fn decode_bounded_image(bytes: &[u8]) -> Result<image::DynamicImage> {
     ensure!(
         bytes.len() <= IMAGE_LIMIT,
@@ -1033,7 +1032,6 @@ mod tests {
         assert!(!is_binary(&"あい".as_bytes()[..4]));
     }
 
-    #[cfg(feature = "image")]
     #[test]
     fn bounded_image_decoding_rejects_other_formats() -> Result<()> {
         let directory = tempfile::tempdir()?;
