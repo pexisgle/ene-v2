@@ -455,7 +455,10 @@ fn scripted_transcriptions(answers: &[&str]) -> (axum::Router, Arc<Transcription
         .route(
             "/v1/audio/transcriptions",
             post(
-                move |State(script): State<Arc<TranscriptionScript>>| async move {
+                // The recording is read to its end: answering before that closes the
+                // connection under a client that is still sending.
+                move |State(script): State<Arc<TranscriptionScript>>,
+                      _recording: axum::body::Bytes| async move {
                     script.requests.fetch_add(1, Counting::Relaxed);
                     let answer = script
                         .answers
