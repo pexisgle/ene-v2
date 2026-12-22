@@ -2,12 +2,14 @@ use super::*;
 use crate::{approval::Operation, device::grants::dialogue_tool};
 use serde_json::Map;
 
-fn available<'a>(actor: &'a Actor, companion: &str) -> &'a [w::Capability] {
+/// The capabilities a call may name on the companion's active device. A sense
+/// is no tool, so it is not among them.
+fn available<'a>(actor: &'a Actor, companion: &str) -> Vec<&'a w::Capability> {
     actor
         .activations
         .get(companion)
         .and_then(|entry| actor.devices.get(entry.device_id.as_str()))
-        .map_or(&[], |device| &device.capabilities)
+        .map_or_default(|device| device.callable().collect())
 }
 
 pub(super) async fn definitions(host: &Host, companion: &str) -> Result<Vec<ToolDefinition>> {
@@ -17,9 +19,9 @@ pub(super) async fn definitions(host: &Host, companion: &str) -> Result<Vec<Tool
 /// The tool definitions of the capabilities `keep` accepts, in the order the
 /// device declared them.
 ///
-/// The filter reads the capability's own name, so a caller narrows what it may
+/// The filter reads the capability's own facts, so a caller narrows what it may
 /// call before any declaration becomes a tool: the quick reply answers with the
-/// device's `body.*` gestures alone.
+/// device's dialogue capabilities alone.
 pub(super) async fn definitions_matching(
     host: &Host,
     companion: &str,
@@ -27,7 +29,13 @@ pub(super) async fn definitions_matching(
 ) -> Result<Vec<ToolDefinition>> {
     let companion = companion.to_owned();
     let capabilities = host
-        .call(move |actor| Box::pin(async move { Ok(available(actor, &companion).to_vec()) }))
+        .call(move |actor| {
+            Box::pin(async move {
+                Ok::<Vec<w::Capability>, anyhow::Error>(
+                    available(actor, &companion).into_iter().cloned().collect(),
+                )
+            })
+        })
         .await?;
     capabilities
         .into_iter()
@@ -68,7 +76,7 @@ pub(super) async fn invoke(
         .call(move |actor| {
             Box::pin(async move {
                 let capability = available(actor, &companion)
-                    .iter()
+                    .into_iter()
                     .find(|cap| dialogue_tool(cap).as_deref() == Some(name.as_str()))
                     .ok_or_else(|| missing("device capability no longer available"))?;
                 let action =

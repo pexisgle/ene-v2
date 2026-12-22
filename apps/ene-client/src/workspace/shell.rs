@@ -45,14 +45,17 @@ pub(super) fn owns(capability: &str) -> bool {
 
 pub(super) fn spec(workspace: &Workspace) -> w::Capability {
     // The call runs whatever the `command` argument says, so that argument is
-    // the subject a rule pattern sees: never the capability's name.
+    // the subject a rule pattern sees: never the capability's name. A command
+    // is approved per command, so it is not one to grant before the person
+    // says so.
     w::Capability {
         subjects: vec![w::CapabilitySubject {
             argument: "command".into(),
             kind: w::SubjectKind::Command.into(),
             ..Default::default()
         }],
-        ..workspace.spec::<ShellArgs>(SHELL, DESCRIPTION)
+        default_granted: false,
+        ..workspace.spec::<ShellArgs>(SHELL, "作業フォルダーでコマンドを実行する", DESCRIPTION)
     }
 }
 

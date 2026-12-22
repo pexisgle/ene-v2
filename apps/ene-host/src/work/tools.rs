@@ -20,7 +20,7 @@ pub(super) fn mind_tools() -> Result<Vec<ToolDefinition>> {
 }
 
 /// One tool per capability the active device granted the companion, named
-/// as in dialogue.
+/// as in dialogue. A sense is no tool, so it is not offered.
 pub(super) async fn add_device_tools(
     host: &Host,
     companion: &str,
@@ -34,7 +34,7 @@ pub(super) async fn add_device_tools(
                     .activations
                     .get(target.as_str())
                     .and_then(|active| actor.devices.get(active.device_id.as_str()))
-                    .map_or_else(Vec::new, |device| device.capabilities.clone()))
+                    .map_or_else(Vec::new, |device| device.callable().cloned().collect()))
             })
         })
         .await?;

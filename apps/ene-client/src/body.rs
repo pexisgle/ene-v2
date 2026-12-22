@@ -15,16 +15,23 @@ const PITCH: RangeInclusive<f64> = -60.0..=60.0;
 const SCHEMA_LIMIT: usize = 8_000;
 /// The most presets one capability may name.
 const PRESET_LIMIT: usize = 128;
+/// The heading the body's capabilities are listed under.
+const SOURCE: &str = "本体";
 
 /// Builds one capability from the JSON schema object it advertises.
-fn capability(name: &str, description: &str, schema: &Value) -> w::Capability {
+fn capability(name: &str, title: &str, description: &str, schema: &Value) -> w::Capability {
     w::Capability {
         name: name.into(),
+        title: title.into(),
+        source: SOURCE.into(),
         description: description.into(),
         schema_json: schema.to_string(),
         read_only: true,
         dialogue: true,
         immediate: true,
+        // The companion's own avatar is the person's to grant, and nothing on
+        // it acts outside this desktop.
+        default_granted: true,
         ..Default::default()
     }
 }
@@ -33,6 +40,7 @@ fn capability(name: &str, description: &str, schema: &Value) -> w::Capability {
 fn look_at_capability() -> w::Capability {
     capability(
         "body.look_at",
+        "アバターの視線を動かす",
         "Direct the avatar's eye gaze: pass both yaw_deg and pitch_deg, or reset: true \
          to return to neutral.",
         // Providers reject combinators at the top of a tool schema, so the
@@ -68,6 +76,7 @@ fn perch_capability(catalog: &Catalog) -> w::Capability {
         .collect();
     capability(
         "body.perch",
+        "アバターの位置と姿勢を変える",
         "Move the avatar to logical screen coordinates (e.g. a window edge) and \
          optionally sit.",
         &json!({
@@ -159,10 +168,11 @@ pub(crate) fn commands(
 
 pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability> {
     let catalog = Catalog::load(assets);
-    let motions = within_limits("body.motion", catalog.names());
+    let motions = within_limits(catalog.names());
     let mut values = vec![
         preset(
             "body.expression",
+            "アバターの表情を変える",
             "Set the facial expression preset on the companion avatar.",
             expressions(status),
         ),
@@ -172,6 +182,7 @@ pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability>
     if !motions.is_empty() {
         values.push(preset(
             "body.motion",
+            "アバターのモーションを再生する",
             "Play a full-body VRM animation preset on the companion avatar.",
             motions,
         ));
@@ -196,9 +207,7 @@ fn expressions(status: &Status) -> Vec<String> {
         .collect();
     // The host's schema is device-wide, so advertise presets used by any avatar.
     // Keep every available legacy preset ahead of custom names within the RPC size limits.
-    let mut schema_size = preset("body.expression", "", supported.clone())
-        .schema_json
-        .len();
+    let mut schema_size = preset_schema(&supported).to_string().len();
     for name in available.into_iter().filter(|name| !LEGACY.contains(name)) {
         if supported.len() == PRESET_LIMIT {
             break;
@@ -216,9 +225,9 @@ fn expressions(status: &Status) -> Vec<String> {
 
 /// Keeps the leading presets that fit the host's preset and schema limits, so
 /// a long catalog drops its tail instead of the whole capability.
-fn within_limits(capability: &str, names: Vec<String>) -> Vec<String> {
+fn within_limits(names: Vec<String>) -> Vec<String> {
     let mut kept = Vec::new();
-    let mut schema_size = preset(capability, "", Vec::new()).schema_json.len();
+    let mut schema_size = preset_schema(&[]).to_string().len();
     for name in names.into_iter().take(PRESET_LIMIT) {
         let size = json!(name).to_string().len() + 1;
         if schema_size + size > SCHEMA_LIMIT {
@@ -230,15 +239,19 @@ fn within_limits(capability: &str, names: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// Builds a capability that takes one named preset.
-fn preset(name: &str, description: &str, presets: Vec<String>) -> w::Capability {
-    let schema = json!({
+/// The schema of a capability that takes one named preset.
+fn preset_schema(presets: &[String]) -> Value {
+    json!({
         "type":"object",
-        "properties":{"name":{"type":"string","enum":presets.clone()}},
+        "properties":{"name":{"type":"string","enum":presets}},
         "required":["name"],
         "additionalProperties":false
-    });
-    let mut capability = capability(name, description, &schema);
+    })
+}
+
+/// Builds a capability that takes one named preset.
+fn preset(name: &str, title: &str, description: &str, presets: Vec<String>) -> w::Capability {
+    let mut capability = capability(name, title, description, &preset_schema(&presets));
     capability.presets = presets;
     capability
 }
@@ -353,10 +366,10 @@ mod tests {
         let names: Vec<_> = (0..300)
             .map(|n| format!("motion_{n:03}_{}", "x".repeat(40)))
             .collect();
-        let kept = within_limits("body.motion", names.clone());
+        let kept = within_limits(names.clone());
         assert!(!kept.is_empty() && kept.len() <= PRESET_LIMIT);
         assert_eq!(kept[..], names[..kept.len()]);
-        assert!(preset("body.motion", "", kept).schema_json.len() <= SCHEMA_LIMIT);
+        assert!(preset_schema(&kept).to_string().len() <= SCHEMA_LIMIT);
     }
 
     #[test]
@@ -380,7 +393,12 @@ mod tests {
         names.extend(["angry".into(), "surprised".into()]);
         let mut status = Status::default();
         status.expressions.insert("companion".into(), names);
-        let capability = preset("body.expression", "", expressions(&status));
+        let capability = preset(
+            "body.expression",
+            "アバターの表情を変える",
+            "",
+            expressions(&status),
+        );
         assert!(capability.presets.len() <= 128);
         assert!(capability.schema_json.len() <= 8_000);
         for name in ["angry", "neutral", "surprised"] {

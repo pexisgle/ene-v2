@@ -32,6 +32,31 @@ pub(super) async fn run_work(
         "Report useful progress or a question to the companion",
         json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
     ));
+    // Watching is what a device that perceives by itself is for, so it is
+    // offered only while the companion's device has a granted sense.
+    let watching = host
+        .call({
+            let companion = operation.companion.clone();
+            move |actor| Box::pin(async move { Ok(crate::device::senses(actor, &companion)) })
+        })
+        .await?;
+    if watching {
+        definitions.push(ToolDefinition::new(
+            ToolName::new("watch")?,
+            "Watch for a window becoming active, losing focus, or changing title, and report it as soon as it matches.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "target_pattern":{"type":"string","description":"A substring or regular expression matched against the window title or app id."},
+                    "match_kind":{"type":"string","enum":["title","app_id"]},
+                    "notify_on":{"type":"string","enum":["focus","blur","title_change"]},
+                    "enabled":{"type":"boolean"}
+                },
+                "required":["target_pattern","match_kind","notify_on","enabled"],
+                "additionalProperties":false
+            }),
+        ));
+    }
     definitions.push(ToolDefinition::new(
         ToolName::new("skill")?, "List reusable skills, read one or record a proven procedure after successful work.",
         json!({"type":"object","properties":{"action":{"enum":["list","get","save"]},"name":{"type":"string"},"overview":{"type":"string"},"instructions":{"type":"string"}},"required":["action"]}),
@@ -204,6 +229,26 @@ async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> R
                         format!("[Work progress] {text}"),
                     );
                     Ok("Progress recorded.".into())
+                })
+            })
+            .await
+        }
+        "watch" => {
+            let rule: crate::device::perception::Watch =
+                serde_json::from_value(Value::Object(args))?;
+            let companion = context.operation.companion.clone();
+            host.call(move |actor| {
+                Box::pin(async move {
+                    if !actor.touch_work(&context.operation.run) {
+                        return Err(denied("work run no longer active"));
+                    }
+                    // The device may have lost its sense, or moved, since the
+                    // run began; the watches belong to the device it is on now.
+                    if !crate::device::senses(actor, &companion) {
+                        return Err(denied("the device has no sense to watch with"));
+                    }
+                    crate::device::perception::watch(actor, &companion, &rule).await?;
+                    Ok("Watch recorded.".into())
                 })
             })
             .await

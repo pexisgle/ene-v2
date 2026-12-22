@@ -21,6 +21,9 @@ pub(crate) struct Workspace {
     binding: String,
 }
 
+/// The heading the folder's tools are listed under.
+pub(super) const SOURCE: &str = "作業フォルダー";
+
 #[derive(Deserialize, JsonSchema)]
 struct Request<T> {
     /// Copy the selected workspace identifier exactly.
@@ -43,18 +46,21 @@ struct FileTool {
 macro_rules! file_tools {
     (@read_only) => { false };
     (@read_only read_only) => { true };
-    ($prefix:literal; $($name:literal $(($read_only:ident))?: $args:ty, $description:literal, $run:expr;)+) => {
+    ($prefix:literal; $($name:literal $(($read_only:ident))?: $args:ty, $title:literal, $description:literal, $run:expr;)+) => {
         pub(crate) const PREFIX: &str = $prefix;
         const FILE_TOOLS: &[FileTool] = &[$(FileTool {
             name: concat!($prefix, $name),
+            // The tools of the folder are the person's to grant, and what they
+            // come to is the folder this desktop opened.
             spec: |workspace| w::Capability {
                 read_only: file_tools!(@read_only $($read_only)?),
+                default_granted: true,
                 subjects: vec![w::CapabilitySubject {
                     argument: "path".into(),
                     kind: w::SubjectKind::Path.into(),
                     ..Default::default()
                 }],
-                ..workspace.spec::<$args>($name, $description)
+                ..workspace.spec::<$args>($name, $title, $description)
             },
             run: |workspace, input| ($run)(workspace, &workspace.arguments::<$args>(input)?),
         }),+];
@@ -63,17 +69,17 @@ macro_rules! file_tools {
 
 file_tools! {
     "work.";
-    "read" (read_only): ene_workspace::ReadArgs, "Read text by line or a PNG, JPEG, GIF or WebP image.",
+    "read" (read_only): ene_workspace::ReadArgs, "ファイルを読む", "Read text by line or a PNG, JPEG, GIF or WebP image.",
         Workspace::read;
-    "write": ene_workspace::WriteArgs, "Create a UTF-8 file in an existing folder, or replace one whose revision was read.",
+    "write": ene_workspace::WriteArgs, "ファイルを作成・上書きする", "Create a UTF-8 file in an existing folder, or replace one whose revision was read.",
         Workspace::write;
-    "edit": ene_workspace::EditArgs, "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.",
+    "edit": ene_workspace::EditArgs, "ファイルの一部を書き換える", "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.",
         Workspace::edit;
-    "grep" (read_only): ene_workspace::GrepArgs, "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
+    "grep" (read_only): ene_workspace::GrepArgs, "ファイル内の文字を検索する", "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
         Workspace::grep;
-    "find" (read_only): ene_workspace::FindArgs, "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
+    "find" (read_only): ene_workspace::FindArgs, "ファイルを名前で探す", "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
         Workspace::find;
-    "ls" (read_only): ene_workspace::Browse, "List a directory. Path defaults to the workspace.",
+    "ls" (read_only): ene_workspace::Browse, "フォルダーの中身を一覧する", "List a directory. Path defaults to the workspace.",
         Workspace::list;
 }
 
@@ -105,12 +111,20 @@ impl Workspace {
         specs
     }
 
-    pub(super) fn spec<T: JsonSchema>(&self, name: &str, description: &str) -> w::Capability {
+    /// The declaration of one tool of the folder, under its own heading.
+    pub(super) fn spec<T: JsonSchema>(
+        &self,
+        name: &str,
+        title: &str,
+        description: &str,
+    ) -> w::Capability {
         let mut schema = crate::network::capability_schema::<Request<T>>();
         schema["properties"]["workspace"]["const"] = json!(self.binding);
         schema["additionalProperties"] = json!(false);
         w::Capability {
             name: format!("{PREFIX}{name}"),
+            title: title.into(),
+            source: SOURCE.into(),
             schema_json: schema.to_string(),
             description: description.into(),
             ..Default::default()

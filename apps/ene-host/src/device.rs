@@ -16,6 +16,7 @@ use ene_core::id::{ClientId, CompanionId};
 use ene_core::policy::{PermissionIntent, Risk, Subject};
 use ene_rpc::{self as w, event::Payload, host_message::Payload as Send};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::{
@@ -36,7 +37,14 @@ pub(crate) const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } els
 pub(crate) struct Device {
     label: String,
     declared: Vec<w::Capability>,
-    granted: Vec<String>,
+    /// What the person decided about the switches of this device, by grant key:
+    /// one entry per switch they moved, either way.
+    decisions: BTreeMap<String, bool>,
+    /// The grant keys that are granted here before the person decides: the list
+    /// this host was started with, and what the managed desktop declares it may
+    /// use. Computed again from every new declaration, so a capability declared
+    /// later still starts out as it was meant to.
+    defaults: Vec<String>,
     /// The declared capabilities the person granted: what companions may use.
     pub capabilities: Vec<w::Capability>,
     link: Option<Link>,
@@ -53,13 +61,30 @@ impl Device {
         self.capabilities = self
             .declared
             .iter()
-            .filter(|capability| {
-                self.granted
-                    .iter()
-                    .any(|name| name == grants::key(capability))
-            })
+            .filter(|capability| self.granted(capability))
             .cloned()
             .collect();
+    }
+
+    /// Whether the person granted a capability here: what they decided about
+    /// the switch it is held under, else the default.
+    fn granted(&self, capability: &w::Capability) -> bool {
+        self.granted_key(grants::key(capability))
+    }
+
+    fn granted_key(&self, grant: &str) -> bool {
+        self.decisions
+            .get(grant)
+            .copied()
+            .unwrap_or_else(|| self.defaults.iter().any(|name| name == grant))
+    }
+
+    /// Every grant key this device holds, decided or defaulted.
+    fn grant_keys(&self) -> impl Iterator<Item = &str> {
+        self.decisions
+            .keys()
+            .chain(self.defaults.iter())
+            .map(String::as_str)
     }
 
     pub(crate) fn connected(&self) -> bool {
@@ -72,6 +97,20 @@ impl Device {
             .any(|entry| entry.name == capability)
     }
 
+    /// The granted capabilities a call may name. A sense is not one of them: it
+    /// is what the device reports by itself, so nothing calls it.
+    pub(crate) fn callable(&self) -> impl Iterator<Item = &w::Capability> {
+        self.capabilities
+            .iter()
+            .filter(|capability| !capability.sense)
+    }
+
+    /// Whether this device perceives something by itself, which a companion
+    /// needs before it has anything to watch.
+    pub(crate) fn senses(&self) -> bool {
+        self.capabilities.iter().any(|capability| capability.sense)
+    }
+
     pub(crate) fn wire(&self, id: &str) -> w::Device {
         w::Device {
             id: id.into(),
@@ -81,10 +120,7 @@ impl Device {
                 .iter()
                 .map(|capability| w::DeviceCapability {
                     capability: Some(capability.clone()).into(),
-                    granted: self
-                        .granted
-                        .iter()
-                        .any(|name| name == grants::key(capability)),
+                    granted: self.granted(capability),
                     ..Default::default()
                 })
                 .collect(),
@@ -284,20 +320,24 @@ pub(crate) async fn hello(
         .approvals
         .for_run
         .retain(|grant| grant.device != id.as_str());
-    // What this device declared before and what it holds, so an edited plugin
-    // can be told from a reconnecting one: in memory while it is known, as the
-    // last start saved it otherwise.
-    let (previous, granted) = match actor.devices.remove(&id) {
-        Some(device) => (grants::fingerprint(&device.declared), device.granted),
+    // What this device declared before and what the person decided, so an
+    // edited plugin can be told from a reconnecting one: in memory while it is
+    // known, as the last start saved it otherwise. The defaults are worked out
+    // again from this declaration, so a capability it declares from now on
+    // starts out as it was meant to.
+    let (previous, decisions) = match actor.devices.remove(&id) {
+        Some(device) => (grants::fingerprint(&device.declared), device.decisions),
         None => (
             grants::declared(actor, &id).await?,
-            grants::saved(actor, &id).await?,
+            grants::decisions(actor, &id).await?,
         ),
     };
+    let defaults = grants::defaults(actor, &id, &hello.capabilities);
     let mut device = Device {
         label: hello.label,
         declared: hello.capabilities,
-        granted,
+        decisions,
+        defaults,
         capabilities: Vec::new(),
         link: Some(Link { number, sender }),
         offline: Instant::now(),
@@ -342,19 +382,12 @@ async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String
         .get(device)
         .map_or_default(|entry| grants::fingerprint(&entry.declared));
     let mut operations = Vec::new();
-    let mut groups = Vec::new();
-    for (name, schema) in previous {
-        let unchanged = declared
-            .iter()
-            .any(|(current, current_schema)| current == name && current_schema == schema);
-        if unchanged {
-            continue;
-        }
-        operations.push(name.clone());
-        if let Some(group) = grants::group(name)
-            && !groups.contains(&group)
-        {
-            groups.push(group);
+    for (name, recognized) in previous {
+        let unchanged = declared.iter().any(|(current, current_recognized)| {
+            current == name && current_recognized == recognized
+        });
+        if !unchanged {
+            operations.push(name.clone());
         }
     }
     if operations.is_empty() {
@@ -368,7 +401,7 @@ async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String
             && !dispatch.started
             && operations.contains(&dispatch.operation.capability)
     });
-    grants::forget(actor, device, &groups).await?;
+    grants::forget(actor, device, &operations).await?;
     crate::approval::revoke_capabilities(actor, device, &operations).await
 }
 
@@ -563,6 +596,16 @@ pub(crate) fn require_device(actor: &Actor, device: &str, generation: u64) -> Re
     active(actor, device, generation).map(|_| ())
 }
 
+/// Whether the companion's active device reports something by itself, which is
+/// what a companion needs before it has anything to watch.
+pub(crate) fn senses(actor: &Actor, companion: &str) -> bool {
+    actor
+        .activations
+        .get(companion)
+        .and_then(|active| actor.devices.get(active.device_id.as_str()))
+        .is_some_and(Device::senses)
+}
+
 pub(crate) fn prepare_device(
     actor: &Actor,
     companion: &str,
@@ -582,6 +625,10 @@ pub(crate) fn prepare_device(
         .iter()
         .find(|entry| entry.name == capability)
         .ok_or_else(|| denied("capability has not been granted"))?;
+    // A sense is what a device reports by itself, so nothing calls it.
+    if declared.sense {
+        return Err(invalid("capability is not a tool"));
+    }
     let schema: Value = serde_json::from_str(&declared.schema_json)?;
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
@@ -593,12 +640,17 @@ pub(crate) fn prepare_device(
     } else {
         Risk::Write
     };
+    // Presentation only: what the capability calls itself, or what it says it
+    // does, and the device as a person named it, never its identifier.
+    let title = if declared.title.is_empty() {
+        declared.description.clone()
+    } else {
+        declared.title.clone()
+    };
     let mut intent =
         PermissionIntent::new(format!("device/{}", active.device_id), capability, args)?
             .risk(risk)
-            // Presentation only: the capability's own words, and the device
-            // as a person named it, never its identifier.
-            .title(declared.description.clone())
+            .title(title)
             .receiver_label(device.label.clone())
             .on_device(active.device_id.clone(), active.generation);
     for subject in declared_subjects(declared, intent.arguments())? {
@@ -676,17 +728,6 @@ pub(crate) async fn dispatch(
     }
     let id = id();
     let (reply, receive) = oneshot::channel();
-    if capability == "eye.watch" {
-        // The host keeps the watches; the device only hears the new list.
-        perception::watch(actor, &operation.companion, action.arguments()).await?;
-        let _closed = reply.send(w::OperationResult {
-            id: id.clone(),
-            outcome: w::Outcome::Completed.into(),
-            result_json: json!({"applied": true}).to_string(),
-            ..Default::default()
-        });
-        return Ok((id, receive));
-    }
     let offered = w::DeviceOperation {
         id: id.clone(),
         capability: capability.to_owned(),
