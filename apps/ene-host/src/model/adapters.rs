@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{error::invalid, local::catalog::Engine, plugins::PluginProvider};
 use anyhow::Result;
+use ene_core::reasoning::Effort;
 use ene_rpc::Connection;
 
 /// How one connection is spoken to, parsed once from its `adapter`.
@@ -86,6 +87,29 @@ impl AdapterKind {
             Self::Plugin => "plugin",
             Self::Raw => "raw",
             Self::Local => crate::local::ADAPTER,
+        }
+    }
+
+    /// The effort levels a model on this adapter offers when its catalog says
+    /// nothing about it. An adapter whose models' reasoning the host cannot
+    /// guess — a plugin's own process, a speech engine — has no table and says
+    /// so: the catalog alone answers for them.
+    pub(crate) fn fallback_levels(self) -> Option<&'static [Effort]> {
+        match self {
+            Self::OpenAi => Some(&[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]),
+            Self::Anthropic => Some(&[
+                Effort::Off,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Max,
+            ]),
+            Self::Gemini => Some(&[Effort::Off, Effort::Low, Effort::Medium, Effort::High]),
+            Self::OpenRouter | Self::Compatible | Self::Sakura | Self::Raw => {
+                Some(&[Effort::Low, Effort::Medium, Effort::High])
+            }
+            Self::Local => Some(&[Effort::Off]),
+            Self::Voicevox | Self::Plugin => None,
         }
     }
 
@@ -245,6 +269,43 @@ mod tests {
         // A string the host knows nothing about names nothing.
         assert_eq!(AdapterKind::parse("openai-dialect"), None);
         assert_eq!(AdapterKind::parse(""), None);
+    }
+
+    /// Every adapter offers the fallback levels it spells out; one with no
+    /// table says so explicitly.
+    #[test]
+    fn each_adapter_offers_its_fallback_levels() {
+        let middle = &[Effort::Low, Effort::Medium, Effort::High];
+        let cases: [(AdapterKind, Option<&[Effort]>); 10] = [
+            (
+                AdapterKind::OpenAi,
+                Some(&[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]),
+            ),
+            (
+                AdapterKind::Anthropic,
+                Some(&[
+                    Effort::Off,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::Max,
+                ]),
+            ),
+            (
+                AdapterKind::Gemini,
+                Some(&[Effort::Off, Effort::Low, Effort::Medium, Effort::High]),
+            ),
+            (AdapterKind::OpenRouter, Some(middle)),
+            (AdapterKind::Compatible, Some(middle)),
+            (AdapterKind::Sakura, Some(middle)),
+            (AdapterKind::Raw, Some(middle)),
+            (AdapterKind::Local, Some(&[Effort::Off])),
+            (AdapterKind::Voicevox, None),
+            (AdapterKind::Plugin, None),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(kind.fallback_levels(), expected, "{}", kind.as_str());
+        }
     }
 
     /// The vendored widths are the ones the host knows, and a model it does not

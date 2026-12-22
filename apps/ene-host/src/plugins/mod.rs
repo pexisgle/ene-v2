@@ -641,7 +641,9 @@ pub(crate) async fn delete_plugin(actor: &mut Actor, request: w::Id) -> Result<w
     let manifest = current.as_ref().map(|plugin| plugin.manifest.clone());
     let folder = manifest::folder(&actor.state, &request.id);
     let id = request.id.clone();
-    let deleted = actor.delete_record("plugin", request).await?;
+    let mut db = actor.db.acquire().await?;
+    store::delete(&mut db, "plugin", &request.id).await?;
+    drop(db);
     restart(actor, &id, manifest.as_ref()).await;
     crate::approval::revoke(actor, &[format!("plugin/{id}")], true).await?;
     let mut db = actor.db.acquire().await?;
@@ -661,7 +663,7 @@ pub(crate) async fn delete_plugin(actor: &mut Actor, request: w::Id) -> Result<w
     if folder.join("plugin.json").is_file() {
         tokio::fs::remove_dir_all(folder).await?;
     }
-    Ok(deleted)
+    Ok(w::Empty::default())
 }
 
 fn unpack(archive: &[u8], staging: &Path) -> Result<Manifest> {

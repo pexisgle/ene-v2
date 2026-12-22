@@ -359,13 +359,10 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
                 .context("the connection is not an MCP server")?;
             check_mcp_receiver(actor, &bound, "list").await?;
             actor
-                .delete_record(
-                    "connection",
-                    w::Id {
-                        id: previous.id.clone(),
-                        ..Default::default()
-                    },
-                )
+                .delete_connection(w::Id {
+                    id: previous.id.clone(),
+                    ..Default::default()
+                })
                 .await?;
             let current = actor.put_connection(request).await?;
             assert!(current.revision > previous.revision);

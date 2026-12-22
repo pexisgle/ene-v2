@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::{
-    mind::Prompt,
+    mind::{Prompt, Stopped},
     policy::{PermissionIntent, Risk},
 };
 use ene_rpc::{self as w, model_selection::Role};
@@ -425,17 +425,17 @@ impl Actor {
 /// What the person reads when a run ends on a failure of its own rather than a
 /// refusal: the cause where the turn names one, so they know what to change.
 fn failure_report(failure: &anyhow::Error) -> &'static str {
-    match failure.to_string().as_str() {
-        crate::model::TOOL_CONTEXT_EXCEEDED | "input exceeds model context" => {
+    match failure.downcast_ref::<Stopped>() {
+        Some(Stopped::ContextExceeded) => {
             "作業の途中経過が作業モデルの扱える長さを超えたため止めました。より長い文脈を扱えるモデルを作業に割り当てると続けられます。"
         }
-        crate::model::TOOL_ROUND_LIMIT => {
+        Some(Stopped::RoundLimit) => {
             "操作の回数が1回の作業の上限に達したため止めました。途中までの操作は反映されている場合があります。"
         }
-        crate::model::TOOL_CALL_AS_TEXT => {
+        Some(Stopped::CallAsText) => {
             "作業モデルが操作の指示を正しい形式で出せなかったため止めました。別のモデルを作業に割り当てると改善する場合があります。"
         }
-        _ => "作業を完了できませんでした。外部操作の結果を確認してください。",
+        None => "作業を完了できませんでした。外部操作の結果を確認してください。",
     }
 }
 
@@ -780,11 +780,11 @@ mod tests {
 
     #[test]
     fn a_run_that_outgrew_its_context_says_so() {
-        let context = anyhow::anyhow!(crate::model::TOOL_CONTEXT_EXCEEDED);
+        let context = anyhow::Error::new(Stopped::ContextExceeded);
         assert!(failure_report(&context).contains("長さを超えた"));
-        let rounds = anyhow::anyhow!(crate::model::TOOL_ROUND_LIMIT);
+        let rounds = anyhow::Error::new(Stopped::RoundLimit);
         assert!(failure_report(&rounds).contains("上限"));
-        let as_text = anyhow::anyhow!(crate::model::TOOL_CALL_AS_TEXT);
+        let as_text = anyhow::Error::new(Stopped::CallAsText);
         assert!(failure_report(&as_text).contains("正しい形式で出せなかった"));
         let other = anyhow::anyhow!("socket closed");
         assert!(failure_report(&other).contains("外部操作の結果を確認"));

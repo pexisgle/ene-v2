@@ -1,4 +1,5 @@
 use super::*;
+use ene_core::mind::Stopped;
 use rig_core::error::ProviderError;
 use std::{borrow::Cow, collections::HashSet};
 
@@ -211,7 +212,7 @@ impl Model {
                     }
                 }
                 StopReason::ToolUse => {
-                    ensure!(left > 0, TOOL_ROUND_LIMIT);
+                    ensure!(left > 0, Stopped::RoundLimit);
                     left -= 1;
                     if let Some(progress) = &progress {
                         let _closed = progress.send(None).await;
@@ -321,7 +322,7 @@ async fn finish(
 /// only the note that asks for the call reaches the model. `rounds` is how many
 /// rounds the turn has left. A turn may be asked once: a reply that comes back
 /// as words again, or one with no round left to call in, ends the turn on
-/// [`TOOL_CALL_AS_TEXT`].
+/// [`Stopped::CallAsText`].
 async fn ask_again(
     request: &mut CompletionRequest,
     progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
@@ -330,7 +331,7 @@ async fn ask_again(
 ) -> Result<()> {
     ensure!(
         !*corrected && rounds > 0 && !request.tools.is_empty(),
-        TOOL_CALL_AS_TEXT
+        Stopped::CallAsText
     );
     *corrected = true;
     if let Some(progress) = progress {
@@ -448,14 +449,6 @@ pub(crate) const DIALOGUE_TOOL_ROUNDS: usize = 8;
 /// of them. A run is bounded by its cancellation and by the context room too,
 /// where older outputs already yield, so this only has to be generous.
 pub(crate) const WORK_TOOL_ROUNDS: usize = 100;
-
-/// The failures a tool turn ends with on its own, which a work report names.
-pub(crate) const TOOL_ROUND_LIMIT: &str = "tool round limit reached";
-pub(crate) const TOOL_CONTEXT_EXCEEDED: &str = "tool outputs exceed context";
-
-/// The failure of a turn whose model would not call its tool: it wrote the
-/// call out as words, twice, or had no round left to do it properly.
-pub(crate) const TOOL_CALL_AS_TEXT: &str = "tool call written as text";
 
 /// What the model reads when its own call came back as words, so the next
 /// round goes through the tool interface or answers plainly.
@@ -659,7 +652,7 @@ fn fit_tool_outputs(history: &mut [Arc<Message>], round: usize, room: usize) -> 
         // Sizes only: the outputs themselves stay out of the log.
         tracing::warn!(total, room, "tool calls exceed the context left for them");
     }
-    ensure!(total <= room, TOOL_CONTEXT_EXCEEDED);
+    ensure!(total <= room, Stopped::ContextExceeded);
     Ok(total)
 }
 
@@ -1284,7 +1277,10 @@ mod rounds {
             .await
             .err()
             .context("the dialogue limit must still hold")?;
-        assert!(error.to_string().contains(TOOL_ROUND_LIMIT), "{error}");
+        assert!(
+            matches!(error.downcast_ref::<Stopped>(), Some(Stopped::RoundLimit)),
+            "{error}"
+        );
         assert_eq!(dialogue.asked(), DIALOGUE_TOOL_ROUNDS + 1);
         server.abort();
         server2.abort();
@@ -1359,7 +1355,10 @@ mod rounds {
             .await
             .err()
             .context("a call written as text with no round left must fail")?;
-        assert!(error.to_string().contains(TOOL_CALL_AS_TEXT), "{error}");
+        assert!(
+            matches!(error.downcast_ref::<Stopped>(), Some(Stopped::CallAsText)),
+            "{error}"
+        );
         server.abort();
         Ok(())
     }

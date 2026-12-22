@@ -315,6 +315,29 @@ pub fn reflection_batches(messages: Vec<Message>, budget: usize) -> Vec<Vec<Mess
     batches
 }
 
+/// The failures a turn ends with on its own, which a work report names.
+#[derive(Debug)]
+pub enum Stopped {
+    /// The prompt or its tool outputs exceed the model's context.
+    ContextExceeded,
+    /// The turn used up its tool rounds.
+    RoundLimit,
+    /// The model wrote its tool call out as words.
+    CallAsText,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ContextExceeded => "input exceeds model context",
+            Self::RoundLimit => "tool round limit reached",
+            Self::CallAsText => "tool call written as text",
+        })
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 impl<'a> Prompt<'a> {
     /// The tokens the prompt spends before any history: its system text, the
     /// summary, the dynamic context, the input and the message framing.
@@ -338,7 +361,7 @@ impl<'a> Prompt<'a> {
 
     pub fn fit(mut self, budget: usize) -> Result<Self> {
         let fixed = self.fixed_tokens();
-        ensure!(fixed <= budget, "input exceeds model context");
+        ensure!(fixed <= budget, Stopped::ContextExceeded);
         let mut total = fixed;
         let mut offset = self.history.len();
         for index in (0..self.history.len()).rev() {

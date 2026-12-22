@@ -142,25 +142,12 @@ impl Actor {
         .await
     }
 
-    #[allow(
-        dead_code,
-        reason = "a grouped utterance with no trace or draft to carry"
-    )]
-    pub(crate) async fn send_group(
-        &mut self,
-        companions: Vec<w::Companion>,
-        text: String,
-    ) -> Result<w::Receipt> {
-        self.send_group_with_trace(companions, text, None, None)
-            .await
-    }
-
-    /// Starts the same grouped utterance, carrying the timings of the spoken
-    /// turn that produced it and, when one is running, its draft.
+    /// Starts a grouped utterance, carrying the timings of the spoken turn
+    /// that produced it and, when one is running, its draft.
     ///
     /// The trace and the draft reach the turn a companion claims, so a draft
     /// never answers for a companion it was not made for.
-    pub(crate) async fn send_group_with_trace(
+    pub(crate) async fn send_group(
         &mut self,
         companions: Vec<w::Companion>,
         text: String,
