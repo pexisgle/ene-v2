@@ -412,7 +412,7 @@ pub(crate) trait Transcriber: Send + Sync {
 
 通信方式の部分だけ実装しました（`refactor/simplify-special-cases`）。
 
-- **Protocol**: `apps/ene-host/src/model/protocol.rs` の列挙 `Protocol` が rig（組み込みのサービスと OpenAI 互換サーバー）・VOICEVOX・プラグインの 3 つを持ち、どのアダプターがどれを使うかは `AdapterKind` の 1 か所で決まります。会話・記憶・読み上げ・聞き取りはアダプターの名前を見ません。
+- **Protocol**: `apps/ene-host/src/model/protocol.rs` の列挙 `Protocol` が rig（組み込みのサービスと OpenAI 互換サーバー）・VOICEVOX・プラグインの 3 つを持ち、どのアダプターがどれを使うかは `apps/ene-host/src/model/adapters.rs` の表（1 サービス 1 行）で決まります。会話・記憶・読み上げ・聞き取りはアダプターの名前を見ません。
 - **設定項目の申告**: `ProviderPreset.settings` と `connection_id` をホストが送るので、設定画面はアダプターの名前（`openai-compatible`・`local`・`plugin`）を知りません。導入の失敗は英文ではなく `ErrorReason` で届きます。
 - **trait にしなかった理由**: [LiveKit Agents](https://docs.livekit.io/agents/models/) は役割ごとの基底クラスとプラグイン、[LiteLLM](https://docs.litellm.ai/docs/contributing/adding_openai_compatible_providers) は互換サービスを設定の行だけで足す形です。ene の方式は 3 つに限られ、外から足すのはプラグインの方式が担うため、閉じた列挙と設定の表にしました。役割ごとの trait も試しましたが、同じ関数の形を何度も書くことになり約 200 行多くなりました。
 

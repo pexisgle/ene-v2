@@ -315,9 +315,7 @@ fn normalized(value: &mut w::Connection) {
         && value.adapter.is_empty()
         && !value.endpoint.is_empty()
     {
-        value.adapter = crate::model::adapters::AdapterKind::Compatible
-            .as_str()
-            .into();
+        value.adapter = crate::model::adapters::COMPATIBLE.name.into();
     }
 }
 
@@ -325,10 +323,11 @@ fn normalized(value: &mut w::Connection) {
 /// connection's endpoint is one its package may reach, so a wrong URL is
 /// reported when it is saved rather than on first use.
 fn check_kind(value: &w::Connection) -> Result<()> {
-    use crate::model::adapters::AdapterKind;
-    match (value.kind.as_known(), AdapterKind::parse(&value.adapter)) {
+    use crate::model::adapters::{Adapter, Spoken};
+    let spoken = Adapter::parse(&value.adapter).map(|adapter| adapter.spoken);
+    match (value.kind.as_known(), spoken) {
         (Some(w::ProviderKind::McpHttp), _) => check_endpoint(&value.endpoint).map(drop),
-        (Some(w::ProviderKind::Model), Some(AdapterKind::Plugin)) => {
+        (Some(w::ProviderKind::Model), Some(Spoken::Plugin)) => {
             if value.plugin_id.is_empty() || value.provider.is_empty() {
                 return Err(crate::error::reject(
                     ene_rpc::ErrorReason::IncompleteConnection,
@@ -339,7 +338,7 @@ fn check_kind(value: &w::Connection) -> Result<()> {
             }
             check_endpoint(&value.endpoint).map(drop)
         }
-        (Some(w::ProviderKind::Model), Some(AdapterKind::Local)) => {
+        (Some(w::ProviderKind::Model), Some(Spoken::Local)) => {
             if value.endpoint == crate::local::ENDPOINT {
                 Ok(())
             } else {
@@ -372,10 +371,7 @@ mod tests {
             ..Default::default()
         };
         normalized(&mut connection);
-        assert_eq!(
-            connection.adapter,
-            crate::model::adapters::AdapterKind::Compatible.as_str()
-        );
+        assert_eq!(connection.adapter, crate::model::adapters::COMPATIBLE.name);
         // A picked service keeps its adapter, and a URL-less connection keeps
         // its empty one, which check_kind then refuses.
         let mut named = w::Connection {
