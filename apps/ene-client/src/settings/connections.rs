@@ -40,12 +40,7 @@ pub(super) fn navigation(settings: &Settings, theme: &Theme, cx: &Context<Window
         .gap(px(14.))
         .px(px(24.))
         .pt(px(20.))
-        .child(
-            div()
-                .text_size(px(22.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .child("接続"),
-        )
+        .child(widgets::title("接続", theme).text_size(px(22.)))
         .child(
             div()
                 .w_full()
@@ -262,12 +257,7 @@ fn empty_state(
         .rounded(px(14.))
         .bg(theme.bg_blush)
         .child(crate::ui::icons::icon(Icon::Plug, 26., theme.accent))
-        .child(
-            div()
-                .text_lg()
-                .font_weight(gpui::FontWeight::BOLD)
-                .child(title),
-        )
+        .child(widgets::title(title, theme).text_lg())
         .child(div().text_sm().text_color(theme.ink_muted).child(hint))
         .children(action)
         .into_any_element()

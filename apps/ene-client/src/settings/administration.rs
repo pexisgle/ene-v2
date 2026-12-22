@@ -98,26 +98,24 @@ fn hardware_card(
         ))
         .child(eyes_row(local, studio.watch_available, theme, cx))
         .child(
-            div()
-                .px(px(16.))
-                .pb(px(12.))
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(if crate::computer::automatic_capture_available() {
+            widgets::muted(
+                if crate::computer::automatic_capture_available() {
                     "オンの間、活動情報をモデルの提供元に送ります。画像対応モデルには画面の画像も送ります。"
                 } else {
                     "オンの間、ウィンドウと活動情報を、設定されたモデルの提供元に送ります。"
-                }),
+                },
+                theme,
+            )
+            .px(px(16.))
+            .pb(px(12.)),
         )
         .child(
-            div()
-                .px(px(16.))
-                .pb(px(12.))
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(
-                    "画面の取得と操作は「プラグイン」の「画面操作」をオンにすると使えます。画面は作業モデルの提供元へ送ります。",
-                ),
+            widgets::muted(
+                "画面の取得と操作は「プラグイン」の「画面操作」をオンにすると使えます。画面は作業モデルの提供元へ送ります。",
+                theme,
+            )
+            .px(px(16.))
+            .pb(px(12.)),
         )
         .child(speaker_row(local, theme, cx))
         .child(pod_row(studio.pod_visible, theme, cx))
@@ -254,56 +252,27 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
             window.apply_settings(Action::AvatarScale(None, percent), cx);
         }
     });
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(14.))
-        .v_flex()
-        .gap(px(10.))
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .child("アバター表示"),
-                )
-                .child(widgets::action_button(
-                    "avatar-center",
-                    "位置を戻す",
-                    ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
-                    cx,
-                    |window, _, _| window.center_avatar(),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink_muted)
-                        .child("表示倍率"),
-                )
-                .child(div().w(px(106.)).child(Picker {
-                    id: "avatar-scale".into(),
-                    selected: format!("{scale}%"),
-                    placeholder: "表示倍率",
-                    choices,
-                    on_select: select,
-                })),
-        )
+    widgets::inset_section(theme)
+        .child(widgets::row(
+            widgets::title("アバター表示", theme),
+            widgets::action_button(
+                "avatar-center",
+                "位置を戻す",
+                ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
+                cx,
+                |window, _, _| window.center_avatar(),
+            ),
+        ))
+        .child(widgets::row(
+            widgets::caption("表示倍率", theme),
+            div().w(px(106.)).child(Picker {
+                id: "avatar-scale".into(),
+                selected: format!("{scale}%"),
+                placeholder: "表示倍率",
+                choices,
+                on_select: select,
+            }),
+        ))
         .into_any_element()
 }
 
@@ -312,31 +281,23 @@ fn workspace_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> A
         || "作業フォルダー: 未設定".to_owned(),
         |path| format!("作業フォルダー: {}", path.display()),
     );
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(14.))
-        .h_flex()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(label),
-        )
-        .child(widgets::action_button(
+    widgets::fenced_row(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme.ink_muted)
+            .child(label),
+        widgets::action_button(
             "workspace",
             "フォルダーを選ぶ",
             ButtonStyle::new(Tone::Ghost).icon(Icon::Folder),
             cx,
             |window, _, cx| window.choose_workspace(cx),
-        ))
-        .into_any_element()
+        ),
+        theme,
+    )
+    .into_any_element()
 }
 
 /// One switch of the capability list: what the person grants, how it reads and
@@ -420,13 +381,8 @@ fn capabilities_block(
                     div()
                         .v_flex()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child("この端末の公開機能"),
-                        )
-                        .child(div().text_xs().text_color(theme.ink_muted).child(summary)),
+                        .child(widgets::title("この端末の公開機能", theme))
+                        .child(widgets::muted(summary, theme)),
                 )
                 .when(!capabilities.is_empty(), |row| {
                     row.child(widgets::disclosure_row(
@@ -452,13 +408,7 @@ fn capabilities_block(
                             .v_flex()
                             .gap(px(2.))
                             .when(index > 0, |this| this.pt(px(8.)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.ink_muted)
-                                    .child((*source).to_owned()),
-                            )
+                            .child(widgets::caption((*source).to_owned(), theme))
                             .children(members.iter().map(|entry| {
                                 let id = device.id.clone();
                                 let (name, granted, title) =

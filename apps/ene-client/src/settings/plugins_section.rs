@@ -22,28 +22,20 @@ pub(super) fn plugins_and_danger(
         .gap(px(4.))
         .child(widgets::section_heading(
             "プラグイン管理",
-            Some(widgets::action_button(
-                "plugin-add",
-                if add_open { "閉じる" } else { "追加" },
+            Some(add_button(
+                FolderForm {
+                    id: "plugin-add",
+                    labels: ("追加", "閉じる"),
+                    form: Form::Plugin,
+                    hint: "マニフェストが入ったフォルダー",
+                },
                 if add_open {
                     ButtonStyle::new(Tone::Soft)
                 } else {
                     ButtonStyle::new(Tone::Primary).icon(Icon::Plus)
                 },
+                add_open,
                 cx,
-                move |window, gpui, cx| {
-                    if window.editor().open_form() == Some(Form::Plugin) {
-                        window.editor().close_form();
-                    } else {
-                        let specs = [FieldSpec::line(
-                            "マニフェストが入ったフォルダー",
-                            String::new(),
-                        )];
-                        let settings = window.editor();
-                        settings.open(Form::Plugin, String::new(), specs, gpui, cx);
-                    }
-                    cx.notify();
-                },
             )),
             theme,
         ))
@@ -56,10 +48,11 @@ pub(super) fn plugins_and_danger(
                     ))
                 })
                 .when(settings.data.plugins.is_empty(), |this| {
-                    this.child(div().px(px(16.)).py(px(14.)).child(widgets::muted(
-                        "インストール済みのホストプラグインはありません。",
-                        theme,
-                    )))
+                    this.child(
+                        widgets::muted("インストール済みのホストプラグインはありません。", theme)
+                            .px(px(16.))
+                            .py(px(14.)),
+                    )
                 })
                 .children(
                     settings
@@ -81,6 +74,47 @@ pub(super) fn plugins_and_danger(
         .into_any_element()
 }
 
+/// The one-field form a plugin's folder is picked in, and the button labels
+/// that open and close it.
+#[derive(Clone, Copy)]
+struct FolderForm {
+    id: &'static str,
+    labels: (&'static str, &'static str),
+    form: Form,
+    hint: &'static str,
+}
+
+/// The add button of a plugin list: opens the folder form, or closes it.
+fn add_button(
+    folder: FolderForm,
+    style: ButtonStyle,
+    open: bool,
+    cx: &Context<Window>,
+) -> AnyElement {
+    let FolderForm {
+        id,
+        labels,
+        form,
+        hint,
+    } = folder;
+    widgets::action_button(
+        id,
+        if open { labels.1 } else { labels.0 },
+        style,
+        cx,
+        move |window, gpui, cx| {
+            if window.editor().open_form() == Some(form) {
+                window.editor().close_form();
+            } else {
+                let specs = [FieldSpec::line(hint, String::new())];
+                let settings = window.editor();
+                settings.open(form, String::new(), specs, gpui, cx);
+            }
+            cx.notify();
+        },
+    )
+}
+
 fn host_plugin_row(
     settings: &Settings,
     plugin: &w::Plugin,
@@ -94,15 +128,12 @@ fn host_plugin_row(
         .border_color(theme.border)
         .v_flex()
         .child(
-            div()
-                .w_full()
-                .px(px(16.))
-                .py(px(12.))
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(host_plugin_summary(plugin, theme))
-                .child(host_plugin_controls(settings, plugin, theme, cx)),
+            widgets::row(
+                host_plugin_summary(plugin, theme),
+                host_plugin_controls(settings, plugin, theme, cx),
+            )
+            .px(px(16.))
+            .py(px(12.)),
         )
         .when(form_open, |this| {
             this.child(settings_form(settings, plugin, theme, cx))
@@ -126,14 +157,7 @@ fn host_plugin_summary(plugin: &w::Plugin, theme: &Theme) -> AnyElement {
                 .h_flex()
                 .items_center()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .truncate()
-                        .child(title),
-                )
+                .child(widgets::title(title, theme).truncate())
                 .when(plugin.bundled, |this| {
                     this.child(StatusTone::Neutral.pill("組み込み", theme))
                 }),
@@ -155,6 +179,8 @@ fn host_plugin_summary(plugin: &w::Plugin, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// The switch, the settings editor and — unless the plugin ships with the
+/// host — the update and delete buttons of one plugin.
 fn host_plugin_controls(
     settings: &Settings,
     plugin: &w::Plugin,
@@ -183,73 +209,65 @@ fn host_plugin_controls(
             }),
         ))
         .when(!plugin.settings.is_empty(), |this| {
-            this.child(settings_button(id.clone(), form_open, cx))
+            let key = id.clone();
+            this.child(widgets::action_button(
+                format!("plugin-settings-{key}"),
+                if form_open { "閉じる" } else { "設定" },
+                ButtonStyle::new(if form_open { Tone::Soft } else { Tone::Ghost })
+                    .icon(Icon::SlidersVertical),
+                cx,
+                move |window, gpui, cx| {
+                    let settings = window.editor();
+                    if settings.editing(Form::PluginSettings, &key) {
+                        settings.close_form();
+                    } else if let Some(plugin) =
+                        settings.data.plugins.iter().find(|p| p.id == key).cloned()
+                    {
+                        open_settings_form(settings, &plugin, gpui, cx);
+                    }
+                    cx.notify();
+                },
+            ))
         })
         .when(!plugin.bundled, |this| {
-            // A bundled plugin ships with the host: it can be switched and
-            // configured, never replaced or deleted.
-            this.child(update_button(id.clone(), cx))
-                .child(delete_button(id, plugin.label.clone(), cx))
+            let update = id.clone();
+            let remove = id.clone();
+            let label = plugin.label.clone();
+            this.child(widgets::action_button(
+                format!("plugin-update-{update}"),
+                "更新",
+                ButtonStyle::new(Tone::Soft),
+                cx,
+                move |window, gpui, cx| {
+                    let specs = [FieldSpec::line(
+                        "新版のマニフェストが入ったフォルダー",
+                        String::new(),
+                    )];
+                    window
+                        .editor()
+                        .open(Form::Plugin, update.clone(), specs, gpui, cx);
+                    cx.notify();
+                },
+            ))
+            .child(widgets::action_button(
+                format!("plugin-remove-{remove}"),
+                "削除",
+                ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
+                cx,
+                move |window, gpui, cx| {
+                    window.confirm_action(
+                        Confirmation::delete("プラグインを削除しますか？", label.clone()),
+                        Action::DeletePlugin(w::Id {
+                            id: remove.clone(),
+                            ..Default::default()
+                        }),
+                        gpui,
+                        cx,
+                    );
+                },
+            ))
         })
         .into_any_element()
-}
-
-fn settings_button(id: String, open: bool, cx: &Context<Window>) -> AnyElement {
-    widgets::action_button(
-        format!("plugin-settings-{id}"),
-        if open { "閉じる" } else { "設定" },
-        ButtonStyle::new(if open { Tone::Soft } else { Tone::Ghost }).icon(Icon::SlidersVertical),
-        cx,
-        move |window, gpui, cx| {
-            let settings = window.editor();
-            if settings.editing(Form::PluginSettings, &id) {
-                settings.close_form();
-            } else if let Some(plugin) = settings.data.plugins.iter().find(|p| p.id == id).cloned()
-            {
-                open_settings_form(settings, &plugin, gpui, cx);
-            }
-            cx.notify();
-        },
-    )
-}
-
-fn update_button(id: String, cx: &Context<Window>) -> AnyElement {
-    widgets::action_button(
-        format!("plugin-update-{id}"),
-        "更新",
-        ButtonStyle::new(Tone::Soft),
-        cx,
-        move |window, gpui, cx| {
-            let specs = [FieldSpec::line(
-                "新版のマニフェストが入ったフォルダー",
-                String::new(),
-            )];
-            window
-                .editor()
-                .open(Form::Plugin, id.clone(), specs, gpui, cx);
-            cx.notify();
-        },
-    )
-}
-
-fn delete_button(id: String, label: String, cx: &Context<Window>) -> AnyElement {
-    widgets::action_button(
-        format!("plugin-remove-{id}"),
-        "削除",
-        ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
-        cx,
-        move |window, gpui, cx| {
-            window.confirm_action(
-                Confirmation::delete("プラグインを削除しますか？", label.clone()),
-                Action::DeletePlugin(w::Id {
-                    id: id.clone(),
-                    ..Default::default()
-                }),
-                gpui,
-                cx,
-            );
-        },
-    )
 }
 
 /// Opens the shared form for a plugin's declared settings: one field per
@@ -288,15 +306,9 @@ fn settings_form(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    let changed = save::plugin_form_changed(settings, cx);
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(12.))
-        .v_flex()
-        .gap(px(10.))
+    let changed = !save::plugin_changes(settings, cx).is_empty();
+    let id = plugin.id.clone();
+    widgets::inset_section(theme)
         .children(
             plugin
                 .settings
@@ -304,33 +316,27 @@ fn settings_form(
                 .enumerate()
                 .map(|(index, setting)| setting_field(settings, plugin, index, setting, theme, cx)),
         )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(widgets::muted(
-                    "変更した項目だけ保存します。空にした項目は保存済みの値を削除します。",
-                    theme,
-                )))
-                .child(widgets::action_button(
-                    format!("plugin-settings-save-{}", plugin.id),
-                    "保存",
-                    ButtonStyle::new(Tone::Primary)
-                        .icon(Icon::Check)
-                        .enabled(changed),
-                    cx,
-                    move |window, _, cx| {
-                        if let Some(action) =
-                            save::save_form(window.editor(), Form::PluginSettings, cx)
-                        {
-                            window.apply_settings(action, cx);
-                        }
-                        cx.notify();
-                    },
-                )),
-        )
+        .child(widgets::row(
+            div().flex_1().min_w_0().child(widgets::muted(
+                "変更した項目だけ保存します。空にした項目は保存済みの値を削除します。",
+                theme,
+            )),
+            widgets::action_button(
+                format!("plugin-settings-save-{id}"),
+                "保存",
+                ButtonStyle::new(Tone::Primary)
+                    .icon(Icon::Check)
+                    .enabled(changed),
+                cx,
+                move |window, _, cx| {
+                    if let Some(action) = save::save_form(window.editor(), Form::PluginSettings, cx)
+                    {
+                        window.apply_settings(action, cx);
+                    }
+                    cx.notify();
+                },
+            ),
+        ))
         .into_any_element()
 }
 
@@ -364,48 +370,43 @@ fn setting_field(
             }),
         }
         .into_any_element(),
-        Some(FieldInput::Line(input)) => {
-            let input = Input::new(input);
-            let input = if setting.sensitive {
-                input.mask_toggle()
-            } else {
-                input
-            };
-            if setting.sensitive && setting.configured {
-                // The saved key never comes back: an empty input keeps it,
-                // this button is the explicit clear that removes it.
-                let key = setting.key.clone();
+        // The saved key never comes back: an empty input keeps it, and this
+        // button is the explicit clear that removes it.
+        Some(FieldInput::Line(input)) if setting.sensitive && setting.configured => {
+            let key = setting.key.clone();
+            widgets::row(
                 div()
-                    .w_full()
-                    .h_flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(input))
-                    .child(widgets::action_button(
-                        format!("plugin-setting-clear-{}-{}", plugin.id, setting.key),
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).mask_toggle()),
+                widgets::action_button(
+                    format!("plugin-setting-clear-{}-{}", plugin.id, setting.key),
+                    if cleared {
+                        "削除を取り消す"
+                    } else {
+                        "保存済みを削除"
+                    },
+                    ButtonStyle::new(if cleared { Tone::Soft } else { Tone::Ghost })
+                        .icon(Icon::Trash),
+                    cx,
+                    move |window, gpui, cx| {
+                        let settings = window.editor();
                         if cleared {
-                            "削除を取り消す"
+                            settings.plugin_cleared.remove(&key);
                         } else {
-                            "保存済みを削除"
-                        },
-                        ButtonStyle::new(if cleared { Tone::Soft } else { Tone::Ghost })
-                            .icon(Icon::Trash),
-                        cx,
-                        move |window, gpui, cx| {
-                            let settings = window.editor();
-                            if cleared {
-                                settings.plugin_cleared.remove(&key);
-                            } else {
-                                settings.plugin_cleared.insert(key.clone());
-                                settings.set_field_value(index, String::new(), gpui, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .into_any_element()
-            } else {
-                input.into_any_element()
-            }
+                            settings.plugin_cleared.insert(key.clone());
+                            settings.set_field_value(index, String::new(), gpui, cx);
+                        }
+                        cx.notify();
+                    },
+                ),
+            )
+            .into_any_element()
         }
+        Some(FieldInput::Line(input)) if setting.sensitive => {
+            Input::new(input).mask_toggle().into_any_element()
+        }
+        Some(FieldInput::Line(input)) => Input::new(input).into_any_element(),
         _ => div().into_any_element(),
     };
     div()
@@ -438,57 +439,31 @@ fn client_plugins_header(
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            div()
-                .v_flex()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .child("端末プラグイン"),
-                )
-                .child(widgets::muted(
-                    format!(
-                        "{} 件が有効",
-                        local.plugin_rows.iter().filter(|p| p.active).count()
-                    ),
-                    theme,
-                )),
-        )
-        .child(widgets::action_button(
-            "client-plugin-add",
-            if add_open {
-                "閉じる"
-            } else {
-                "追加・更新"
+    widgets::fenced_row(
+        div()
+            .v_flex()
+            .child(widgets::title("端末プラグイン", theme))
+            .child(widgets::muted(
+                format!(
+                    "{} 件が有効",
+                    local.plugin_rows.iter().filter(|p| p.active).count()
+                ),
+                theme,
+            )),
+        add_button(
+            FolderForm {
+                id: "client-plugin-add",
+                labels: ("追加・更新", "閉じる"),
+                form: Form::ClientPlugin,
+                hint: "マニフェストが入った端末フォルダー",
             },
             ButtonStyle::new(Tone::Ghost).icon(Icon::Plus),
+            add_open,
             cx,
-            move |window, gpui, cx| {
-                if window.editor().creating(Form::ClientPlugin) {
-                    window.editor().close_form();
-                } else {
-                    let specs = [FieldSpec::line(
-                        "マニフェストが入った端末フォルダー",
-                        String::new(),
-                    )];
-                    let settings = window.editor();
-                    settings.open(Form::ClientPlugin, String::new(), specs, gpui, cx);
-                }
-                cx.notify();
-            },
-        ))
-        .into_any_element()
+        ),
+        theme,
+    )
+    .into_any_element()
 }
 
 fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> Vec<AnyElement> {
@@ -502,35 +477,9 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
             let downloading = row.download.describes(&row.id);
             let note = note(row);
             let to_enable = row.to_enable.clone();
-            div()
-                .w_full()
-                .border_t_1()
-                .border_color(theme.border)
-                .px(px(16.))
-                .py(px(8.))
+            let mut controls = div()
                 .h_flex()
-                .justify_between()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .v_flex()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.ink)
-                                .truncate()
-                                .child(format!("{}  {}", row.name, row.version)),
-                        )
-                        .child(widgets::muted(note, theme).truncate())
-                        .children(to_enable.map(|text| {
-                            div()
-                                .text_xs()
-                                .text_color(theme.ink_placeholder)
-                                .child(text)
-                        })),
-                )
                 .child(crate::ui::widgets::toggle_switch(
                     format!("desktop-plugin-toggle-{id}"),
                     enabled,
@@ -545,47 +494,68 @@ fn client_plugins(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> 
                             cx,
                         );
                     }),
-                ))
-                .when(downloading.is_some(), |this| {
-                    // The row holds the handle the download reports through, so
-                    // stopping it needs no round trip to the connection.
-                    let progress = row.download.clone();
-                    this.child(widgets::action_button(
-                        format!("desktop-plugin-cancel-{}", row.id),
-                        "取り消す",
-                        ButtonStyle::new(Tone::Soft),
-                        cx,
-                        move |window, _, cx| {
-                            if progress.cancel() {
-                                window.say("取得を取り消しています。");
-                            }
-                            cx.notify();
-                        },
-                    ))
-                })
-                .when(row.removable, |this| {
-                    let name = format!("{}  {}", row.name, row.version);
-                    this.child(widgets::action_button(
-                        format!("desktop-plugin-remove-{remove_id}"),
-                        "登録解除",
-                        ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
-                        cx,
-                        move |window, gpui, cx| {
-                            window.confirm_action(
-                                Confirmation::delete(
-                                    "追加した端末プラグインの登録を解除しますか？",
-                                    name.clone(),
-                                ),
-                                Action::ClientPlugin(crate::plugins::Change::Remove(
-                                    remove_id.clone(),
-                                )),
-                                gpui,
-                                cx,
-                            );
-                        },
-                    ))
-                })
-                .into_any_element()
+                ));
+            if downloading.is_some() {
+                // The row holds the handle the download reports through, so
+                // stopping it needs no round trip to the connection.
+                let progress = row.download.clone();
+                controls = controls.child(widgets::action_button(
+                    format!("desktop-plugin-cancel-{}", row.id),
+                    "取り消す",
+                    ButtonStyle::new(Tone::Soft),
+                    cx,
+                    move |window, _, cx| {
+                        if progress.cancel() {
+                            window.say("取得を取り消しています。");
+                        }
+                        cx.notify();
+                    },
+                ));
+            }
+            if row.removable {
+                let name = format!("{}  {}", row.name, row.version);
+                controls = controls.child(widgets::action_button(
+                    format!("desktop-plugin-remove-{remove_id}"),
+                    "登録解除",
+                    ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
+                    cx,
+                    move |window, gpui, cx| {
+                        window.confirm_action(
+                            Confirmation::delete(
+                                "追加した端末プラグインの登録を解除しますか？",
+                                name.clone(),
+                            ),
+                            Action::ClientPlugin(crate::plugins::Change::Remove(remove_id.clone())),
+                            gpui,
+                            cx,
+                        );
+                    },
+                ));
+            }
+            widgets::fenced_row(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .v_flex()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.ink)
+                            .truncate()
+                            .child(format!("{}  {}", row.name, row.version)),
+                    )
+                    .child(widgets::muted(note, theme).truncate())
+                    .children(to_enable.map(|text| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.ink_placeholder)
+                            .child(text)
+                    })),
+                controls,
+                theme,
+            )
+            .py(px(8.))
+            .into_any_element()
         })
         .collect()
 }
@@ -611,42 +581,31 @@ fn note(row: &crate::plugins::Row) -> String {
 }
 
 fn danger_card(theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .w_full()
-        .rounded(px(14.))
-        .bg(theme.danger_soft)
-        .border_1()
-        .border_color(theme.danger)
-        .px(px(16.))
-        .py(px(14.))
-        .h_flex()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            div()
-                .v_flex()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.danger_fg)
-                        .child("データ消去"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.danger_fg)
-                        .child("会話・作業履歴、記憶、スキルを初期化します（接続設定は保持）"),
-                ),
-        )
-        .child(widgets::action_button(
+    widgets::row(
+        div()
+            .v_flex()
+            .child(widgets::title("データ消去", theme).text_color(theme.danger_fg))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.danger_fg)
+                    .child("会話・作業履歴、記憶、スキルを初期化します（接続設定は保持）"),
+            ),
+        widgets::action_button(
             "reset-history",
             "履歴を消去",
             ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
             cx,
             |window, gpui, cx| window.confirm_reset(gpui, cx),
-        ))
-        .into_any_element()
+        ),
+    )
+    .rounded(px(14.))
+    .bg(theme.danger_soft)
+    .border_1()
+    .border_color(theme.danger)
+    .px(px(16.))
+    .py(px(14.))
+    .into_any_element()
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ fn changed_secret(typed: &str, cleared: bool) -> Option<String> {
 /// The settings the open plugin form changed, as the key/value pairs the host
 /// accepts: only what changed, an empty plain value removing the saved one,
 /// and a sensitive value only when typed or explicitly cleared.
-fn plugin_changes(settings: &Settings, cx: &App) -> Vec<(String, String)> {
+pub(super) fn plugin_changes(settings: &Settings, cx: &App) -> Vec<(String, String)> {
     let Some(plugin) = settings
         .data
         .plugins
@@ -127,25 +127,6 @@ fn plugin_changes(settings: &Settings, cx: &App) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the open plugin settings form holds anything to save.
-pub(super) fn plugin_form_changed(settings: &Settings, cx: &App) -> bool {
-    !plugin_changes(settings, cx).is_empty()
-}
-
-/// The mutation the open plugin settings form represents, or None when
-/// nothing changed.
-fn plugin_settings_action(settings: &Settings, cx: &App) -> Option<Action> {
-    let changed = plugin_changes(settings, cx);
-    let id = settings.target().to_owned();
-    (!changed.is_empty()).then(|| {
-        Action::PutPlugin(w::PluginChange {
-            id,
-            settings: changed.into_iter().collect(),
-            ..Default::default()
-        })
-    })
-}
-
 /// Builds the mutations the open form represents, closing it on success.
 pub(super) fn save_form(
     settings: &mut Settings,
@@ -157,7 +138,14 @@ pub(super) fn save_form(
         // A plugin settings form sends only what changed and never fails;
         // saving with no change just closes it.
         Form::PluginSettings => {
-            let action = plugin_settings_action(settings, cx);
+            let changed = plugin_changes(settings, cx);
+            let action = (!changed.is_empty()).then(|| {
+                Action::PutPlugin(w::PluginChange {
+                    id: settings.target().to_owned(),
+                    settings: changed.into_iter().collect(),
+                    ..Default::default()
+                })
+            });
             settings.close_form();
             return action;
         }

@@ -34,11 +34,12 @@ pub(super) fn card(settings: &Settings, connected: bool, cx: &Context<Window>) -
         .when(!connected, |body| body.child(div().text_sm().text_color(theme.ink_muted)
             .child("ホストを起動すると自動で接続します。遠隔ホストを使う場合は、URL とトークンを設定してください。")))
         .child(widgets::card(&theme)
-            .child(div().w_full().h_flex().gap(px(12.)).p(px(16.))
-                .child(div().v_flex().min_w_0().flex_1().gap(px(4.))
+            .child(widgets::row(
+                div().v_flex().min_w_0().flex_1().gap(px(4.))
                     .child(div().text_xs().text_color(theme.ink_muted).child("既定の接続先"))
-                    .child(div().text_sm().truncate().child(settings.remote_current.clone().unwrap_or_else(|| "この端末のホスト（自動検出）".into()))))
-                .child(toggle))
+                    .child(div().text_sm().truncate().child(settings.remote_current.clone().unwrap_or_else(|| "この端末のホスト（自動検出）".into()))),
+                toggle)
+                .p(px(16.)))
             .when(open, |card| card.child(form(settings, cx))))
         .into_any_element()
 }
@@ -77,52 +78,47 @@ fn form(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when_some(invalid, |this, message| {
             this.child(widgets::field_error(message))
         })
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(widgets::action_button(
-                    "dev-remote-clear",
-                    "ローカルに戻す",
-                    ButtonStyle::new(Tone::Ghost)
-                        .icon(Icon::RefreshCw)
-                        .enabled(has_current),
-                    cx,
-                    |window, gpui, cx| {
-                        window.apply_settings(Action::RemoteHost(None), cx);
-                        window
-                            .editor()
-                            .remote_endpoint
-                            .update(cx, |input, cx| input.set_value("", gpui, cx));
-                        window
-                            .editor()
-                            .remote_token
-                            .update(cx, |input, cx| input.set_value("", gpui, cx));
-                        cx.notify();
-                    },
-                ))
-                .child(widgets::action_button(
-                    "dev-remote-save",
-                    "遠隔接続先を保存",
-                    ButtonStyle::new(Tone::Primary)
-                        .icon(Icon::Lock)
-                        .enabled(can_save),
-                    cx,
-                    |window, gpui, cx| {
-                        let settings = window.editor();
-                        let endpoint = settings.remote_endpoint.read(cx).value().to_string();
-                        let token = take_secret(&settings.remote_token, gpui, cx);
-                        window.apply_settings(
-                            Action::RemoteHost(Some(crate::network::HostTarget {
-                                endpoint,
-                                token: token.unwrap_or_default(),
-                            })),
-                            cx,
-                        );
-                    },
-                )),
-        )
+        .child(widgets::row(
+            widgets::action_button(
+                "dev-remote-clear",
+                "ローカルに戻す",
+                ButtonStyle::new(Tone::Ghost)
+                    .icon(Icon::RefreshCw)
+                    .enabled(has_current),
+                cx,
+                |window, gpui, cx| {
+                    window.apply_settings(Action::RemoteHost(None), cx);
+                    window
+                        .editor()
+                        .remote_endpoint
+                        .update(cx, |input, cx| input.set_value("", gpui, cx));
+                    window
+                        .editor()
+                        .remote_token
+                        .update(cx, |input, cx| input.set_value("", gpui, cx));
+                    cx.notify();
+                },
+            ),
+            widgets::action_button(
+                "dev-remote-save",
+                "遠隔接続先を保存",
+                ButtonStyle::new(Tone::Primary)
+                    .icon(Icon::Lock)
+                    .enabled(can_save),
+                cx,
+                |window, gpui, cx| {
+                    let settings = window.editor();
+                    let endpoint = settings.remote_endpoint.read(cx).value().to_string();
+                    let token = take_secret(&settings.remote_token, gpui, cx);
+                    window.apply_settings(
+                        Action::RemoteHost(Some(crate::network::HostTarget {
+                            endpoint,
+                            token: token.unwrap_or_default(),
+                        })),
+                        cx,
+                    );
+                },
+            ),
+        ))
         .into_any_element()
 }
