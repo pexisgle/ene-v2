@@ -20,19 +20,19 @@
 //! back.
 //!
 //! An engine that takes text as it arrives speaks the whole utterance through
-//! one [session](super::session) instead: its clauses reach it as they are
-//! queued, and its audio is played as the utterance's one sentence, so pacing,
-//! resampling and the metrics stay on the path they were on.
+//! one [session](crate::plugins::provider::SpeechStream) instead: its clauses
+//! reach it as they are queued, and its audio is played as the utterance's one
+//! sentence, so pacing, resampling and the metrics stay on the path they were
+//! on.
 
 use super::{
-    AudioPacket, Tuning, WIRE_RATE,
-    session::{self, TtsSession},
-    synthesis,
+    AudioPacket, Tuning, WIRE_RATE, synthesis,
     voicevox::{SynthGate, SynthHints},
 };
 use crate::{
     actor::Host,
-    model::{Model, Models, truncate},
+    model::{Model, Models, protocol::SpeechParams, truncate},
+    plugins::SpeechStream,
 };
 use ene_rpc as w;
 use ene_rpc::pcm::{StreamingResampler, decode, encode, fade_in, fade_out};
@@ -222,13 +222,16 @@ async fn stream_sentences(
     // Whether the sentence the producer dispatched last was the utterance's
     // own end, which decides the silence playback adds after it.
     let last_final = AtomicBool::new(false);
-    let opened = session::open(
-        &engine.model,
-        &utterance.voice,
-        &engine.tuning,
-        &utterance.cancel,
-    )
-    .await;
+    let opened = engine
+        .model
+        .protocol
+        .session(
+            &engine.model,
+            &utterance.voice,
+            &engine.tuning,
+            &utterance.cancel,
+        )
+        .await;
     let (spoken, played) = match opened {
         // An engine that takes text as it arrives speaks the whole utterance
         // through one session, so playback reads its audio as one sentence that
@@ -268,12 +271,12 @@ async fn stream_sentences(
 /// pacing, lip sync, resampling and the metrics all stay on the path they were
 /// on. `true` means at least one clause reached the engine.
 async fn forward(
-    session: TtsSession,
+    session: SpeechStream,
     utterance: &Utterance,
     queue: &mut mpsc::Receiver<String>,
     handoff: mpsc::Sender<Spoken>,
 ) -> bool {
-    let TtsSession { input, audio } = session;
+    let SpeechStream { input, audio } = session;
     // The session's own buffer bounds the plugin, not the device: its audio is
     // moved into playback's pieces as fast as the plugin answers, so the session
     // is never read at the pace of what is playing.
@@ -503,12 +506,12 @@ async fn collect(sentence: Sentence) -> anyhow::Result<()> {
     let stream = synthesis::samples(
         &model,
         truncate(&text, 4096),
-        synthesis::SpeechParams {
+        SpeechParams {
             voice: &utterance.voice,
             tuning: &tuning,
             hints,
-            cache_hit: Some(&utterance.cache_hit),
         },
+        Some(&utterance.cache_hit),
         gate,
         cancel,
     );

@@ -143,66 +143,22 @@ fn speaker_of(model: &crate::model::Model, voice: &str) -> Result<u64> {
     }
 }
 
-/// One sentence as 16-bit mono PCM and its rate. The voice, or else the
-/// model, names the style by its leading number.
-pub(crate) async fn synthesize(
-    model: &crate::model::Model,
-    text: &str,
-    voice: &str,
-    tuning: &super::Tuning,
-) -> Result<(Vec<u8>, u32)> {
-    let cancel = CancellationToken::new();
-    let stream = synthesize_stream(model, text, voice, tuning, SynthHints::default(), &cancel);
-    tokio::pin!(stream);
-    let mut audio = Vec::new();
-    let mut rate = 0;
-    while let Some(part) = stream.next().await {
-        let (pcm, source_rate) = part?;
-        ensure!(
-            audio.len() + pcm.len() <= super::synthesis::MAX_AUDIO,
-            "speech exceeds audio budget"
-        );
-        rate = source_rate;
-        audio.extend(pcm);
-    }
-    ensure!(rate != 0, "the speech engine returned no audio");
-    Ok((audio, rate))
-}
-
 /// One sentence as 16-bit mono PCM and its rate, in the pieces the engine
-/// produces them in.
-pub(crate) fn synthesize_stream<'a>(
-    model: &'a crate::model::Model,
-    text: &'a str,
-    voice: &'a str,
-    tuning: &'a super::Tuning,
-    hints: SynthHints,
-    cancel: &'a CancellationToken,
-) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
-    synthesize_stream_gated(model, text, voice, tuning, hints, None, cancel)
-}
-
-/// The same sentence, held behind `gate` once the engine has answered its audio
-/// query, so a caller can let the query run immediately and start the
-/// synthesis itself later.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a sentence and its hints, plus the gate a held caller adds"
-)]
+/// produces them in, held behind `gate` once the engine has answered its audio
+/// query: a caller lets the query run immediately and starts the synthesis
+/// itself later.
 pub(crate) fn synthesize_stream_gated<'a>(
     model: &'a crate::model::Model,
     text: &'a str,
-    voice: &'a str,
-    tuning: &'a super::Tuning,
-    hints: SynthHints,
+    params: crate::model::protocol::SpeechParams<'a>,
     gate: Option<SynthGate>,
     cancel: &'a CancellationToken,
 ) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
     async_stream::try_stream! {
-        let speaker = speaker_of(model, voice)?;
-        let query = audio_query(model, speaker, text, tuning, hints, cancel).await?;
+        let speaker = speaker_of(model, params.voice)?;
+        let query = audio_query(model, speaker, text, params.tuning, params.hints, cancel).await?;
         if let Some(gate) = gate {
-            await_gate(gate, cancel).await?;
+            crate::model::protocol::await_gate(Some(gate), cancel).await?;
         }
         let body = bytes::Bytes::from(serde_json::to_vec(&query)?);
         let answer = synthesis_response(model, speaker, &body, cancel).await?;
@@ -222,7 +178,7 @@ pub(crate) fn synthesize_stream_gated<'a>(
                 }
             }
             let Some(sample_rate) = rate else { continue };
-            let pcm = take_aligned(&mut buffer);
+            let pcm = super::wav::take_aligned(&mut buffer);
             if !pcm.is_empty() {
                 yield (pcm, sample_rate);
             }
@@ -381,14 +337,6 @@ async fn audio_query(
     Ok(query)
 }
 
-/// Waits for the caller's gate to open, unless the turn is cancelled first.
-async fn await_gate(gate: SynthGate, cancel: &CancellationToken) -> Result<()> {
-    tokio::select! {
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-        () = gate => Ok(()),
-    }
-}
-
 /// Waits for the next piece of the answer, unless the turn is cancelled first.
 async fn next_chunk(
     chunks: &mut rig_core::http_client::BoxedStream,
@@ -403,14 +351,6 @@ async fn next_chunk(
             None => Ok(None),
         },
     }
-}
-
-/// Takes the whole samples out of `buffer`, leaving a trailing odd byte for the
-/// chunk it belongs to.
-fn take_aligned(buffer: &mut Vec<u8>) -> Vec<u8> {
-    let aligned = buffer.len() & !1;
-    let tail = buffer.split_off(aligned);
-    std::mem::replace(buffer, tail)
 }
 
 fn form_urlencoded_query(speaker: u64, text: &str) -> String {
@@ -523,6 +463,28 @@ mod tests {
         StatusCode::NO_CONTENT
     }
 
+    /// One sentence as the engine is asked for it, held behind no gate.
+    fn ungated<'a>(
+        model: &'a crate::model::Model,
+        text: &'a str,
+        voice: &'a str,
+        tuning: &'a super::super::Tuning,
+        hints: SynthHints,
+        cancel: &'a CancellationToken,
+    ) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
+        synthesize_stream_gated(
+            model,
+            text,
+            crate::model::protocol::SpeechParams {
+                voice,
+                tuning,
+                hints,
+            },
+            None,
+            cancel,
+        )
+    }
+
     /// A local engine, with `/streaming_synthesis` only when `streaming`.
     async fn fixture(streaming_supported: bool) -> Result<Fixture> {
         fixture_with(streaming_supported, false).await
@@ -597,7 +559,7 @@ mod tests {
         let model = model(state.path(), &fixture.endpoint).await?;
         let cancel = CancellationToken::new();
         let tuning = super::super::Tuning::default();
-        let mut stream = Box::pin(synthesize_stream(
+        let mut stream = Box::pin(ungated(
             &model,
             "こんにちは",
             "3:ずんだもん（ノーマル）",
@@ -628,8 +590,24 @@ mod tests {
         let fixture = fixture(false).await?;
         let model = model(state.path(), &fixture.endpoint).await?;
         let tuning = super::super::Tuning::default();
+        let cancel = CancellationToken::new();
         for _ in 0..2 {
-            let (audio, rate) = synthesize(&model, "こんにちは", "", &tuning).await?;
+            let stream = ungated(
+                &model,
+                "こんにちは",
+                "",
+                &tuning,
+                SynthHints::default(),
+                &cancel,
+            );
+            tokio::pin!(stream);
+            let mut audio = Vec::new();
+            let mut rate = 0;
+            while let Some(part) = stream.next().await {
+                let (piece, source_rate) = part?;
+                rate = source_rate;
+                audio.extend(piece);
+            }
             assert_eq!(audio, pcm());
             assert_eq!(rate, 24_000);
         }
@@ -651,7 +629,7 @@ mod tests {
         let model = model(state.path(), &fixture.endpoint).await?;
         let tuning = super::super::Tuning::default();
         let cancel = CancellationToken::new();
-        let mut stream = Box::pin(synthesize_stream(
+        let mut stream = Box::pin(ungated(
             &model,
             "こんにちは",
             "",
@@ -692,9 +670,11 @@ mod tests {
         let mut stream = Box::pin(synthesize_stream_gated(
             &model,
             "こんにちは",
-            "",
-            &tuning,
-            SynthHints::default(),
+            crate::model::protocol::SpeechParams {
+                voice: "",
+                tuning: &tuning,
+                hints: SynthHints::default(),
+            },
             Some(gate),
             &cancel,
         ));
@@ -740,7 +720,7 @@ mod tests {
             final_chunk: false,
         };
         for _ in 0..2 {
-            let stream = synthesize_stream(&model, "こんにちは", "", &tuning, hints, &cancel);
+            let stream = ungated(&model, "こんにちは", "", &tuning, hints, &cancel);
             tokio::pin!(stream);
             while let Some(part) = stream.next().await {
                 drop(part?);
@@ -758,7 +738,7 @@ mod tests {
             first_chunk: false,
             final_chunk: true,
         };
-        let stream = synthesize_stream(&model, "こんにちは", "", &tuning, hints, &cancel);
+        let stream = ungated(&model, "こんにちは", "", &tuning, hints, &cancel);
         tokio::pin!(stream);
         while let Some(part) = stream.next().await {
             drop(part?);

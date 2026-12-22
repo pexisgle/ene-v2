@@ -7,7 +7,6 @@ use axum::{
 use connectrpc::ConnectError;
 use http::uri::Authority;
 use subtle::ConstantTimeEq;
-use url::Host;
 
 /// What the middleware compares a request against.
 #[derive(Clone)]
@@ -174,13 +173,7 @@ fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
     {
         return false;
     }
-    let loopback = match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    };
-    if loopback {
+    if ene_core::net::is_loopback(&url) {
         return true;
     }
     let Some(host) = url.host_str() else {

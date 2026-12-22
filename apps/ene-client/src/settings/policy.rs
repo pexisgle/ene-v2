@@ -6,7 +6,7 @@ use crate::ui::widgets::ButtonStyle;
 /// The whole block: the mode, the `work.*` shortcut, the policy and the rules.
 pub(super) fn card(
     settings: &Settings,
-    local: &crate::Local,
+    snapshot: &w::Snapshot,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
@@ -22,7 +22,7 @@ pub(super) fn card(
                 .child(mode_row(&policy, theme, cx))
                 .child(work_shortcut_row(settings, theme, cx))
                 .child(policy_text_row(&policy, theme, cx))
-                .children(rules(settings, local, theme, cx))
+                .children(rules(settings, snapshot, theme, cx))
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
                         theme,
@@ -153,28 +153,18 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
 }
 
 fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(if policy.text.is_empty() {
-                    "自由文ポリシー（自動モードの判定基準）: 未設定".to_owned()
-                } else {
-                    policy.text.clone()
-                }),
-        )
-        .child(widgets::action_button(
+    widgets::fenced_row(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme.ink_muted)
+            .child(if policy.text.is_empty() {
+                "自由文ポリシー（自動モードの判定基準）: 未設定".to_owned()
+            } else {
+                policy.text.clone()
+            }),
+        widgets::action_button(
             "edit-policy",
             "ポリシーを編集",
             ButtonStyle::new(Tone::Ghost).icon(Icon::Shield),
@@ -188,15 +178,21 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
                     cx.notify();
                 }
             },
-        ))
-        .into_any_element()
+        ),
+        theme,
+    )
+    .into_any_element()
 }
 
 /// How a rule reads: `receiver: operation(pattern) arguments`, leaving out
-/// what it does not narrow. The operation is named the way the rest of the
-/// screen names it, so a plugin's tool shows the plugin the person turned on.
-pub(crate) fn rule_label(rule: &w::Rule, plugins: &[crate::plugins::Row]) -> String {
-    let mut label = capability_label(&rule.operation, plugins);
+/// what it does not narrow.
+///
+/// The operation reads as the title of the connected device's capability of
+/// that name, when one declares it: a device says how its own capabilities are
+/// read, and a rule the person saved names one of them. A capability nothing
+/// declares any more keeps its operation.
+pub(crate) fn rule_label(rule: &w::Rule, title: Option<&str>) -> String {
+    let mut label = title.unwrap_or(&rule.operation).to_owned();
     if !rule.pattern.is_empty() {
         label = format!("{label}({})", rule.pattern);
     }
@@ -209,43 +205,50 @@ pub(crate) fn rule_label(rule: &w::Rule, plugins: &[crate::plugins::Row]) -> Str
     label
 }
 
+/// The titles the connected devices declare, by capability name.
+fn titles(snapshot: &w::Snapshot) -> Vec<(&str, &str)> {
+    snapshot
+        .devices
+        .iter()
+        .flat_map(|device| device.capabilities.iter())
+        .filter_map(|entry| entry.capability.as_option())
+        .filter(|capability| !capability.title.is_empty())
+        .map(|capability| (capability.name.as_str(), capability.title.as_str()))
+        .collect()
+}
+
 fn rules(
     settings: &Settings,
-    local: &crate::Local,
+    snapshot: &w::Snapshot,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> Vec<AnyElement> {
+    let titles = titles(snapshot);
     settings
         .data
         .rules
         .iter()
         .map(|rule| {
             let id = rule.id.clone();
-            let label = rule_label(rule, &local.plugin_rows);
-            div()
-                .w_full()
-                .border_t_1()
-                .border_color(theme.border)
-                .px(px(16.))
-                .py(px(11.))
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .h_flex()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(rule_badge(rule, theme))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.ink)
-                                .child(label.clone()),
-                        ),
-                )
-                .child(widgets::action_button(
+            let title = titles
+                .iter()
+                .find(|(name, _)| *name == rule.operation)
+                .map(|(_, title)| *title);
+            let label = rule_label(rule, title);
+            widgets::fenced_row(
+                div()
+                    .h_flex()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(rule_badge(rule, theme))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.ink)
+                            .child(label.clone()),
+                    ),
+                widgets::action_button(
                     format!("rule-{id}"),
                     "解除",
                     ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
@@ -262,8 +265,11 @@ fn rules(
                             cx,
                         );
                     },
-                ))
-                .into_any_element()
+                ),
+                theme,
+            )
+            .py(px(11.))
+            .into_any_element()
         })
         .collect()
 }

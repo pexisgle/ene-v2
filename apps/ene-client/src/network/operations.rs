@@ -202,96 +202,55 @@ impl From<&Network> for Executor {
 
 impl Executor {
     pub(super) async fn execute(&self, command: w::DeviceOperation) -> w::OperationResult {
-        if command.capability.starts_with(crate::workspace::PREFIX) {
-            return self.execute_file(command).await;
+        let result = self.run(&command).await;
+        device_result(command, result)
+    }
+
+    /// Runs one capability where its source serves it: the workspace folder,
+    /// then a plugin, then this desktop's own body. A source answers with what
+    /// the model reads, and the one picture a call may carry.
+    async fn run(&self, command: &w::DeviceOperation) -> Result<(Value, Option<w::ScreenFrame>)> {
+        let args = serde_json::from_str::<Value>(&command.arguments_json)?;
+        if let Some(workspace) = self
+            .workspace
+            .clone()
+            .filter(|workspace| workspace.serves(&command.capability))
+        {
+            return workspace.run(&command.capability, args).await;
         }
         if let Some(plugin) = self
             .plugins
             .iter()
             .find(|plugin| plugin.serves(&command.capability))
         {
-            return self.execute_plugin(plugin, command).await;
-        }
-        let result = async {
-            let args: Value = serde_json::from_str(&command.arguments_json)?;
-            let renderer = self.renderer.as_ref().context("renderer unavailable")?;
-            let commands = body::commands(
-                &command.capability,
-                &command.companion_id,
-                &args,
-                &self.assets,
-            )?;
-            let commands = commands.context("capability unsupported")?;
-            for body in commands {
-                ensure!(
-                    renderer.command(body).await?,
-                    "renderer rejected the request"
-                );
-            }
-            Ok(None)
-        }
-        .await;
-        device_result(command, result)
-    }
-
-    /// Runs a plugin tool; its result is what the plugin returned.
-    async fn execute_plugin(
-        &self,
-        plugin: &crate::plugins::ClientPlugin,
-        command: w::DeviceOperation,
-    ) -> w::OperationResult {
-        let result = async {
-            let args: Value = serde_json::from_str(&command.arguments_json)?;
-            plugin
+            return plugin
                 .run_tool(&command.capability, args, &command.companion_id, &self.stop)
-                .await
+                .await;
         }
-        .await;
-        let value = match &result {
-            Ok((value, _)) => Some(value.to_string()),
-            Err(_) => None,
-        };
-        let mut reply = device_result(command, result.map(|(_, frame)| frame));
-        if let Some(value) = value {
-            reply.result_json = value;
+        let renderer = self.renderer.as_ref().context("renderer unavailable")?;
+        let commands = body::commands(
+            &command.capability,
+            &command.companion_id,
+            &args,
+            &self.assets,
+        )?;
+        let commands = commands.context("capability unsupported")?;
+        for body in commands {
+            ensure!(
+                renderer.command(body).await?,
+                "renderer rejected the request"
+            );
         }
-        reply
-    }
-
-    async fn execute_file(&self, command: w::DeviceOperation) -> w::OperationResult {
-        let result = async {
-            let workspace = self.workspace.clone().context("workspace not configured")?;
-            let args = serde_json::from_str(&command.arguments_json)?;
-            workspace.run(&command.capability, args).await
-        }
-        .await;
-        match result {
-            Ok(output) => {
-                let mut result = device_result(command, Ok(output.frame));
-                result.result_json = output.metadata.to_string();
-                result
-            }
-            Err(error) => device_result(command, Err(error)),
-        }
+        Ok((json!({"applied":true}), None))
     }
 }
 
 pub(super) fn device_result(
     command: w::DeviceOperation,
-    result: Result<Option<w::ScreenFrame>>,
+    result: Result<(Value, Option<w::ScreenFrame>)>,
 ) -> w::OperationResult {
     let (outcome, result_json, frame) = match result {
-        Ok(frame) => (
-            w::Outcome::Completed,
-            frame
-                .as_ref()
-                .map_or_else(
-                    || json!({"applied":true}),
-                    |frame| json!({"frame_id":frame.id,"width":frame.width,"height":frame.height}),
-                )
-                .to_string(),
-            frame,
-        ),
+        Ok((value, frame)) => (w::Outcome::Completed, value.to_string(), frame),
         Err(error) => {
             let uncertain = error.is::<crate::computer::UncertainInput>();
             let outcome = if uncertain {
@@ -364,7 +323,10 @@ mod tests {
         store.detach();
         assert!(gesture.is_cancelled(), "a gesture ends with the connection");
         assert!(!work.is_cancelled(), "work keeps running through a drop");
-        store.finish(device_result(offer("read", "work.read"), Ok(None)));
+        store.finish(device_result(
+            offer("read", "work.read"),
+            Ok((json!({"applied":true}), None)),
+        ));
         let (link, mut later) = mpsc::unbounded_channel();
         assert_eq!(store.attach(link), ["read"]);
         assert_eq!(kinds(&mut later), [("result", "read".to_owned())]);

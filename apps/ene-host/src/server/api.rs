@@ -108,13 +108,13 @@ mod settings;
 
 impl w::HostService for Api {
     unary!(delete_character, w::Id, w::Empty, |actor, req| actor
-        .delete_record("character", req)
+        .delete_character(req)
         .await);
     unary!(put_companion, w::Companion, w::Companion, |actor, req| {
         actor.put_companion(req).await
     });
     unary!(delete_companion, w::Id, w::Empty, |actor, req| actor
-        .delete_record("companion", req)
+        .delete_companion(req)
         .await);
     async fn export_character(
         &self,

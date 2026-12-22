@@ -234,9 +234,9 @@ async fn activate_fixture_device(actor: &mut Actor) -> Result<()> {
                 ..Default::default()
             },
             w::Capability {
-                name: "eye.watch".into(),
+                name: "eye.sense".into(),
                 schema_json: r#"{"type":"object"}"#.into(),
-                read_only: true,
+                sense: true,
                 ..Default::default()
             },
         ],
@@ -302,7 +302,7 @@ async fn spoken_turn_with(
                 crate::voice::latency::TurnTrace::new(),
             ));
             actor
-                .send_group_with_trace(vec![companion], text, Some(trace), draft)
+                .send_group(vec![companion], text, Some(trace), draft)
                 .await?;
             Ok(())
         })
@@ -468,18 +468,18 @@ async fn a_spoken_turn_answers_with_the_quick_reply_and_then_the_head() -> Resul
     // reach the gesture: every other capability is the head's.
     assert_eq!(
         asked[0].tools,
-        ["device_body_motion"],
+        [crate::tools::wire_name(&["device", "body.motion"])],
         "the quick reply was offered more than the device's body capabilities"
     );
     assert!(
         asked[1]
             .tools
             .iter()
-            .any(|tool| tool == "device_body_motion"),
+            .any(|tool| *tool == crate::tools::wire_name(&["device", "body.motion"])),
         "the head lost the device's gesture: {:?}",
         asked[1].tools
     );
-    for head_only in ["work", "schedule", "memory", "skill"] {
+    for head_only in ["work", "schedule", "memory", "memory_search", "skill"] {
         assert!(
             !asked[0].tools.iter().any(|tool| tool == head_only),
             "the quick reply was offered {head_only}"
@@ -744,7 +744,7 @@ async fn a_group_of_companions_never_opens_with_a_quick_reply() -> Result<()> {
                     crate::voice::latency::TurnTrace::new(),
                 ));
                 actor
-                    .send_group_with_trace(
+                    .send_group(
                         vec![first, second],
                         "みんな元気？".into(),
                         Some(trace),

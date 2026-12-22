@@ -22,6 +22,7 @@ mod server;
 mod skills;
 mod state;
 mod store;
+mod tools;
 mod voice;
 mod work;
 mod workspace;

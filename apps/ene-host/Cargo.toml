@@ -33,7 +33,6 @@ keyring-core = "1"
 parking_lot.workspace = true
 private-fs = "0.2.1"
 process-wrap.workspace = true
-regex = "1"
 reqwest.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
@@ -68,6 +67,7 @@ rustix = { version = "1", default-features = false, features = ["fs"] }
 windows-native-keyring-store = "1"
 
 [dev-dependencies]
+regex = "1"
 ignore = "0.4"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

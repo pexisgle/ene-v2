@@ -14,7 +14,7 @@ mod rpc;
 
 pub(crate) use hooks::{before_speech, before_tool, character, mask_perception, observe_tool};
 pub(crate) use manifest::Manifest;
-pub(crate) use provider::{PluginProvider, Processes};
+pub(crate) use provider::{PluginProvider, Processes, SpeechStream};
 
 use crate::{
     actor::{Actor, Host},
@@ -23,16 +23,15 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use ene_rpc as w;
-use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
-/// The record kind a plugin's saved settings are kept under, one
-/// `<plugin>/<key>` row each. A sensitive setting's row holds no value, only
-/// an id that changes on every save: the keychain keeps the secret.
+/// The record kind a plugin's saved settings are kept under, one record per
+/// plugin: its id, and a key to value map. A sensitive setting's value is only
+/// the marker a save wrote, so the keychain keeps the secret.
 const SETTING_KIND: &str = "plugin_setting";
 
 pub(crate) struct Installed {
@@ -41,12 +40,19 @@ pub(crate) struct Installed {
     pub dir: PathBuf,
     /// The `plugin.json` bytes, so an edit to the file is told apart.
     pub bytes: Vec<u8>,
-    pub bundled: bool,
-    /// The rows saved for it, by key. A secret's row is only a marker, so
+    /// The values saved for it, by key. A secret's is only a marker, so
     /// nothing here is a secret.
     pub saved: BTreeMap<String, String>,
     /// What its servers' non-secret placeholders take.
     pub values: BTreeMap<String, String>,
+}
+
+/// What one folder on disk says about a plugin.
+struct OnDisk {
+    manifest: Manifest,
+    dir: PathBuf,
+    bytes: Vec<u8>,
+    bundled: bool,
 }
 
 /// One MCP server the host can offer tools from.
@@ -66,32 +72,20 @@ pub(crate) struct McpServer {
     pub digest: String,
 }
 
-/// One saved setting, under the record id `<plugin>/<key>`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Saved {
-    plugin: String,
-    key: String,
-    value: String,
-}
-
 /// The plugins on disk with their stored switch; a plugin with no record yet
 /// is listed as disabled. Nothing here reads the keychain: a saved secret is
-/// known by its row alone.
+/// known by its saved marker alone.
 pub(crate) async fn installed(db: &SqlitePool, state: &Path) -> Result<Vec<Installed>> {
-    let records = store::list::<w::Plugin>(&mut *db.acquire().await?, "plugin").await?;
-    let saved = saved(db).await?;
-    let mut plugins = discover(state, bundled_root()).await?;
-    for plugin in &mut plugins {
-        let old = records
-            .iter()
-            .find(|record| record.id == plugin.manifest.id);
-        let rows = saved.get(&plugin.manifest.id).cloned().unwrap_or_default();
-        let enabled = old.is_some_and(|old| old.enabled);
-        let (record, values) = describe(&plugin.manifest, plugin.bundled, enabled, &rows);
-        plugin.record = record;
-        plugin.record.revision = old.map_or(0, |old| old.revision);
-        plugin.values = values;
-        plugin.saved = rows;
+    let mut db = db.acquire().await?;
+    let records = store::list::<w::Plugin>(&mut db, "plugin").await?;
+    let mut plugins = Vec::new();
+    for disk in discover(state, bundled_root()).await? {
+        let id = &disk.manifest.id;
+        let old = records.iter().find(|record| record.id == *id);
+        let rows = store::get(&mut db, SETTING_KIND, id)
+            .await?
+            .unwrap_or_default();
+        plugins.push(describe(disk, old, rows));
     }
     Ok(plugins)
 }
@@ -108,64 +102,66 @@ pub(crate) async fn enabled(db: &SqlitePool, state: &Path) -> Result<Vec<Install
 /// leave a required value empty offers nothing until it is filled in.
 pub(crate) async fn mcp_servers(actor: &Actor) -> Result<Vec<McpServer>> {
     let mut servers = Vec::new();
-    {
-        let mut db = actor.db.acquire().await?;
-        for connection in store::list::<w::Connection>(&mut db, "connection").await? {
-            if !matches!(
-                connection.kind.as_known(),
-                Some(w::ProviderKind::McpHttp | w::ProviderKind::McpStdio)
-            ) {
-                continue;
-            }
-            let digest = store::fingerprint(&connection)?;
-            servers.push(McpServer {
-                receiver: format!("mcp/{}", connection.id),
-                label: connection.name.clone(),
-                trusted_read_only: connection.trust_read_only,
-                transport: connection,
-                digest,
-            });
+    let rows = store::list::<w::Connection>(&mut *actor.db.acquire().await?, "connection").await?;
+    for connection in rows {
+        let kind = connection.kind.as_known();
+        if !matches!(
+            kind,
+            Some(w::ProviderKind::McpHttp | w::ProviderKind::McpStdio)
+        ) {
+            continue;
         }
+        let digest = store::fingerprint(&connection)?;
+        servers.push(McpServer {
+            receiver: format!("mcp/{}", connection.id),
+            label: connection.name.clone(),
+            trusted_read_only: connection.trust_read_only,
+            transport: connection,
+            digest,
+        });
     }
     for plugin in enabled(&actor.db, &actor.state).await? {
         if !plugin.record.problem.is_empty() {
             continue;
         }
-        let digest = digest(&plugin)?;
+        let (id, label) = (&plugin.record.id, &plugin.record.label);
+        // A secret enters as the marker a save wrote, so a new secret is a new
+        // digest although the secret itself is never read.
+        let digest = store::fingerprint(&(&plugin.bytes, &plugin.saved, plugin.record.enabled))?;
         let revision = revision(&digest);
         let many = plugin.manifest.mcp_servers.len() > 1;
         for name in plugin.manifest.mcp_servers.keys() {
-            let launch = match plugin.manifest.launch(name, &plugin.dir, &plugin.values) {
-                Ok(launch) => launch,
-                Err(error) => {
-                    tracing::warn!(plugin_id = %plugin.record.id, server = %name, %error, "plugin server does not launch");
-                    continue;
-                }
+            let launched = plugin.manifest.launch(name, &plugin.dir, &plugin.values);
+            if let Err(error) = &launched {
+                tracing::warn!(plugin_id = %id, server = %name, %error, "plugin server does not launch");
+            }
+            let Ok((command, args, env)) = launched else {
+                continue;
             };
-            let receiver = format!("plugin/{}.{name}", plugin.record.id);
+            let receiver = format!("plugin/{id}.{name}");
             servers.push(McpServer {
                 receiver: receiver.clone(),
                 label: if many {
-                    format!("{} / {name}", plugin.record.label)
+                    format!("{label} / {name}")
                 } else {
-                    plugin.record.label.clone()
+                    label.clone()
                 },
                 trusted_read_only: true,
                 transport: w::Connection {
                     id: receiver,
                     revision,
-                    name: plugin.record.label.clone(),
+                    name: label.clone(),
                     kind: w::ProviderKind::McpStdio.into(),
-                    command: launch.command,
-                    args: launch.args,
+                    command,
+                    args,
                     cwd: plugin.dir.to_string_lossy().into_owned(),
-                    env: launch.env.into_iter().collect(),
+                    env: env.into_iter().collect(),
                     enabled: true,
-                    plugin_id: plugin.record.id.clone(),
-                    mcp_tools: Some(w::McpToolScope {
+                    plugin_id: id.clone(),
+                    mcp_tools: w::McpToolScope {
                         all: true,
                         ..Default::default()
-                    })
+                    }
                     .into(),
                     ..Default::default()
                 },
@@ -185,44 +181,30 @@ fn revision(digest: &str) -> i64 {
         .map_or(0, u64::cast_signed)
 }
 
-/// Identifies a plugin's servers: its `plugin.json`, its saved settings and
-/// whether it is on. A secret enters as the row a save wrote, so a new secret
-/// is a new digest without the secret being read.
-fn digest(plugin: &Installed) -> Result<String> {
-    store::fingerprint(&(&plugin.bytes, &plugin.saved, plugin.record.enabled))
-}
-
-async fn saved(db: &SqlitePool) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    let mut values = BTreeMap::<String, BTreeMap<String, String>>::new();
-    let rows = store::list::<Saved>(&mut *db.acquire().await?, SETTING_KIND).await?;
-    for row in rows {
-        values
-            .entry(row.plugin)
-            .or_default()
-            .insert(row.key, row.value);
-    }
-    Ok(values)
-}
-
-/// A plugin's record, what its servers' non-secret placeholders take, and why
-/// they do not start. A secret's value is never here: only whether one is
-/// saved.
-fn describe(
-    manifest: &Manifest,
-    bundled: bool,
-    enabled: bool,
-    saved: &BTreeMap<String, String>,
-) -> (w::Plugin, BTreeMap<String, String>) {
+/// The plugin one folder on disk and the record stored for it make: its
+/// record, what its servers' non-secret placeholders take, and why they do not
+/// start. A secret is known by the marker a save wrote, never by its value.
+fn describe(disk: OnDisk, old: Option<&w::Plugin>, saved: BTreeMap<String, String>) -> Installed {
+    let OnDisk {
+        manifest,
+        dir,
+        bytes,
+        bundled,
+    } = disk;
     let mut values = BTreeMap::new();
     let mut settings = Vec::new();
-    let mut problem = String::new();
+    // A sensitive setting has no default, so it has no value but the one the
+    // keychain keeps, and an unfilled required one here is one no save marked.
+    let problem = manifest
+        .user_config
+        .iter()
+        .find(|(key, setting)| {
+            setting.required && setting.default.is_none() && !saved.contains_key(*key)
+        })
+        .map_or_default(|(_, setting)| format!("必須の設定『{}』が未入力です", setting.title));
     for (key, setting) in &manifest.user_config {
-        let stored = saved.get(key).filter(|_| !setting.sensitive).cloned();
-        let configured = saved.contains_key(key);
-        let value = stored.or_else(|| setting.default.clone());
-        if problem.is_empty() && setting.required && !configured && value.is_none() {
-            problem = format!("必須の設定『{}』が未入力です", setting.title);
-        }
+        let kept = saved.get(key).filter(|_| !setting.sensitive).cloned();
+        let value = kept.or_else(|| setting.default.clone());
         let shown = value.unwrap_or_default();
         settings.push(w::PluginSetting {
             key: key.clone(),
@@ -231,13 +213,9 @@ fn describe(
             sensitive: setting.sensitive,
             required: setting.required,
             choices: setting.choices.clone(),
-            // A secret never travels back to the client.
-            value: if setting.sensitive {
-                String::new()
-            } else {
-                shown.clone()
-            },
-            configured,
+            // A secret's value never travels back to the client.
+            value: shown.clone(),
+            configured: saved.contains_key(key),
             ..Default::default()
         });
         if !setting.sensitive {
@@ -246,7 +224,7 @@ fn describe(
     }
     let record = w::Plugin {
         id: manifest.id.clone(),
-        enabled,
+        enabled: old.is_some_and(|old| old.enabled),
         label: manifest.name.clone(),
         version: manifest.version.clone(),
         description: manifest.description.clone(),
@@ -254,9 +232,17 @@ fn describe(
         settings,
         bundled,
         problem,
+        revision: old.map_or(0, |old| old.revision),
         ..Default::default()
     };
-    (record, values)
+    Installed {
+        record,
+        manifest,
+        dir,
+        bytes,
+        saved,
+        values,
+    }
 }
 
 /// Where one plugin setting is kept in the host's credential store.
@@ -264,31 +250,26 @@ fn account(plugin: &str, key: &str) -> String {
     format!("plugin/{plugin}/{key}")
 }
 
-/// Replaces the `` a plugin's server env still holds with
-/// the secrets the keychain keeps: only a server that starts reads them, and a
-/// secret that is not saved becomes empty.
+/// Replaces the placeholders a plugin's server env still holds with the secrets
+/// the keychain keeps: only a server that starts reads them, and a secret that
+/// is not saved becomes empty.
 pub(crate) async fn fill_secrets(
     state: &Path,
     plugin: &str,
     env: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let accounts: BTreeMap<String, String> = env
+    let accounts: Vec<(String, String)> = env
         .values()
         .flat_map(|value| manifest::named(value))
-        .map(|key| (key.to_owned(), account(plugin, key)))
+        .map(|key| (account(plugin, key), key.to_owned()))
         .collect();
-    if accounts.is_empty() {
-        return Ok(());
-    }
     let state = state.to_owned();
     let secrets = tokio::task::spawn_blocking(move || {
         accounts
             .into_iter()
-            .map(|(key, account)| {
-                (
-                    key,
-                    crate::keyring::get_secret(&state, &account).unwrap_or_default(),
-                )
+            .map(|(account, key)| {
+                let secret = crate::keyring::get_secret(&state, &account).unwrap_or_default();
+                (key, secret)
             })
             .collect::<BTreeMap<_, _>>()
     })
@@ -301,9 +282,6 @@ pub(crate) async fn fill_secrets(
 
 /// Writes the credential store off the actor: a secret is kept, none forgotten.
 async fn store_secrets(state: &Path, secrets: Vec<(String, Option<String>)>) -> Result<()> {
-    if secrets.is_empty() {
-        return Ok(());
-    }
     let state = state.to_owned();
     tokio::task::spawn_blocking(move || {
         for (account, secret) in secrets {
@@ -316,35 +294,31 @@ async fn store_secrets(state: &Path, secrets: Vec<(String, Option<String>)>) -> 
 
 /// The plugins on disk: the folders the person installs, then the host's own.
 /// What the host ships with wins over an installed copy of the same id.
-async fn discover(state: &Path, bundled: Option<PathBuf>) -> Result<Vec<Installed>> {
-    let roots: Vec<(PathBuf, bool)> = std::iter::once((state.join("plugins"), false))
-        .chain(bundled.map(|root| (root, true)))
-        .collect();
+async fn discover(state: &Path, bundled: Option<PathBuf>) -> Result<Vec<OnDisk>> {
+    let roots =
+        std::iter::once((state.join("plugins"), false)).chain(bundled.map(|root| (root, true)));
     tokio::task::spawn_blocking(move || {
-        // Installing refuses an id the host ships, so the sort only settles
-        // which copy of an id that is there already stays.
-        let mut found: Vec<Installed> = roots
-            .into_iter()
+        let mut found: Vec<OnDisk> = roots
             .flat_map(|(root, bundled)| read_root(&root, bundled))
             .collect();
-        found.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id).then(b.bundled.cmp(&a.bundled)));
-        let mut unique: Vec<Installed> = Vec::new();
-        for plugin in found {
-            match unique.last() {
-                Some(kept) if kept.manifest.id == plugin.manifest.id => {
-                    tracing::warn!(dir = %plugin.dir.display(), "a second plugin folder has this id");
-                }
-                _ => unique.push(plugin),
+        // Installing refuses an id the host ships, so the sort only settles
+        // which copy of an id that is there already stays.
+        found.sort_by_key(|disk| (disk.manifest.id.clone(), !disk.bundled));
+        found.dedup_by(|next, kept| {
+            let same = kept.manifest.id == next.manifest.id;
+            if same {
+                tracing::warn!(dir = %next.dir.display(), "a second plugin folder has this id");
             }
-        }
-        unique
+            same
+        });
+        found
     })
     .await
     .context("plugin discovery stopped")
 }
 
 /// Every subfolder of `root` with a `plugin.json` named after its own id.
-fn read_root(root: &Path, bundled: bool) -> Vec<Installed> {
+fn read_root(root: &Path, bundled: bool) -> Vec<OnDisk> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -354,14 +328,11 @@ fn read_root(root: &Path, bundled: bool) -> Vec<Installed> {
         .filter(|dir| dir.join("plugin.json").is_file())
         .filter_map(|dir| match Manifest::read_with_bytes(&dir) {
             Ok((manifest, bytes)) if dir.file_name() == Some(manifest.id.as_ref()) => {
-                Some(Installed {
-                    record: w::Plugin::default(),
+                Some(OnDisk {
                     manifest,
                     dir,
                     bytes,
                     bundled,
-                    saved: BTreeMap::new(),
-                    values: BTreeMap::new(),
                 })
             }
             Ok(_) => {
@@ -379,10 +350,9 @@ fn read_root(root: &Path, bundled: bool) -> Vec<Installed> {
 /// `<dir of the host executable>/host-plugins`, or in a debug build this
 /// repository's own when the executable has no copy.
 fn bundled_root() -> Option<PathBuf> {
-    if let Some(beside) = exe_dir().map(|dir| dir.join("host-plugins"))
-        && beside.is_dir()
-    {
-        return Some(beside);
+    let beside = exe_dir().map(|dir| dir.join("host-plugins"));
+    if beside.as_ref().is_some_and(|dir| dir.is_dir()) {
+        return beside;
     }
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host-plugins");
     (cfg!(debug_assertions) && repository.is_dir()).then_some(repository)
@@ -390,8 +360,7 @@ fn bundled_root() -> Option<PathBuf> {
 
 /// The folder the host executable sits in.
 pub(crate) fn exe_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    exe.parent().map(Path::to_owned)
+    std::env::current_exe().ok()?.parent().map(Path::to_owned)
 }
 
 /// Brings the stored plugin records in line with the folders on disk: a new
@@ -399,14 +368,9 @@ pub(crate) fn exe_dir() -> Option<PathBuf> {
 /// dropped.
 pub(crate) async fn sync(db: &SqlitePool, state: &Path) -> Result<Vec<w::Plugin>> {
     let current = installed(db, state).await?;
-    persist(db, &current).await?;
-    Ok(current.into_iter().map(|plugin| plugin.record).collect())
-}
-
-async fn persist(db: &SqlitePool, plugins: &[Installed]) -> Result<()> {
     let stored = store::list::<w::Plugin>(&mut *db.acquire().await?, "plugin").await?;
     let mut tx = db.begin().await?;
-    for plugin in plugins {
+    for plugin in &current {
         let old = stored.iter().find(|record| record.id == plugin.record.id);
         if old != Some(&plugin.record) {
             let mut fresh = plugin.record.clone();
@@ -415,12 +379,12 @@ async fn persist(db: &SqlitePool, plugins: &[Installed]) -> Result<()> {
     }
     for gone in stored
         .iter()
-        .filter(|record| !plugins.iter().any(|plugin| plugin.record.id == record.id))
+        .filter(|record| !current.iter().any(|plugin| plugin.record.id == record.id))
     {
         store::delete(&mut tx, "plugin", &gone.id).await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(current.into_iter().map(|plugin| plugin.record).collect())
 }
 
 /// The most a plugin's zip may hold, packed and unpacked.
@@ -459,9 +423,8 @@ pub(crate) async fn put_plugin(host: &Host, change: w::PluginChange) -> Result<w
     let state = host
         .call(|actor| Box::pin(async { Ok(actor.state.clone()) }))
         .await?;
-    let staging = state
-        .join("plugins")
-        .join(format!(".incoming-{}", crate::actor::id()));
+    let incoming = crate::actor::id();
+    let staging = state.join("plugins").join(format!(".incoming-{incoming}"));
     let manifest = match tokio::task::spawn_blocking({
         let staging = staging.clone();
         move || unpack(&archive, &staging)
@@ -479,39 +442,35 @@ pub(crate) async fn put_plugin(host: &Host, change: w::PluginChange) -> Result<w
     // What the old contents ran stops and waits disabled before its folder
     // goes; what the host ships with is never replaced.
     let bundled = host
-        .call({
-            let id = id.clone();
-            move |actor| {
-                Box::pin(async move {
-                    let found = installed(&actor.db, &actor.state)
-                        .await?
-                        .into_iter()
-                        .find(|plugin| plugin.record.id == id);
-                    let Some(plugin) = found else {
-                        return Ok(false);
-                    };
-                    if plugin.record.bundled {
-                        return Ok(true);
-                    }
-                    restart(actor, &id, Some(&plugin.manifest)).await;
-                    let mut record = plugin.record;
-                    record.enabled = false;
-                    let mut tx = actor.db.begin().await?;
-                    store::put_setting(&mut tx, &mut record).await?;
-                    tx.commit().await?;
-                    Ok(false)
-                })
-            }
+        .call(move |actor| {
+            Box::pin(async move {
+                let listed = installed(&actor.db, &actor.state).await?;
+                let found = listed.into_iter().find(|plugin| plugin.record.id == id);
+                let Some(plugin) = found else {
+                    return Ok(false);
+                };
+                if plugin.record.bundled {
+                    return Ok(true);
+                }
+                restart(actor, &plugin).await;
+                let mut record = plugin.record;
+                record.enabled = false;
+                let mut tx = actor.db.begin().await?;
+                store::put_setting(&mut tx, &mut record).await?;
+                tx.commit().await?;
+                Ok(false)
+            })
         })
         .await?;
     if bundled {
         let _gone = tokio::fs::remove_dir_all(&staging).await;
         return Err(conflict("a bundled plugin cannot be replaced"));
     }
-    let target = manifest::folder(&state, &id);
+    let target = manifest::folder(&state, &manifest.id);
     tokio::task::spawn_blocking(move || replace(&staging, &target)).await??;
     host.call(move |actor| {
         Box::pin(async move {
+            let id = manifest.id;
             sync(&actor.db, &actor.state).await?;
             crate::approval::revoke(actor, &[format!("plugin/{id}")], false).await?;
             store::get::<w::Plugin>(&mut *actor.db.acquire().await?, "plugin", &id)
@@ -525,47 +484,42 @@ pub(crate) async fn put_plugin(host: &Host, change: w::PluginChange) -> Result<w
 /// Switches an installed plugin, saves the settings it was given, or both.
 async fn change_installed(actor: &mut Actor, change: w::PluginChange) -> Result<w::Plugin> {
     let current = installed(&actor.db, &actor.state).await?;
-    let plugin = current
-        .iter()
-        .find(|plugin| plugin.record.id == change.id)
-        .ok_or_else(|| invalid("no plugin with that id is installed"))?;
+    let found = current.iter().find(|plugin| plugin.record.id == change.id);
+    let plugin = found.ok_or_else(|| invalid("no plugin with that id is installed"))?;
     save_settings(actor, plugin, &change).await?;
-    let id = change.id.clone();
-    let manifest = plugin.manifest.clone();
-    let mut record = plugin.record.clone();
     if let Some(enabled) = change.enabled
-        && record.enabled != enabled
+        && enabled != plugin.record.enabled
     {
+        let mut record = plugin.record.clone();
         record.enabled = enabled;
         let mut tx = actor.db.begin().await?;
         store::put_setting(&mut tx, &mut record).await?;
         tx.commit().await?;
     }
     if !change.settings.is_empty() {
-        crate::approval::revoke(actor, &[format!("plugin/{id}")], false).await?;
+        let receiver = format!("plugin/{}", plugin.record.id);
+        crate::approval::revoke(actor, &[receiver], false).await?;
     }
-    restart(actor, &id, Some(&manifest)).await;
+    restart(actor, plugin).await;
     sync(&actor.db, &actor.state)
         .await?
         .into_iter()
-        .find(|record| record.id == id)
+        .find(|record| record.id == change.id)
         .ok_or_else(|| invalid("the plugin did not save"))
 }
 
-/// Saves the setting values a plugin change carries: a secret to the host's
-/// credential store and a marker row, any other value to its own row, and an
-/// empty value removes both. A key the plugin does not declare, or a value
-/// outside its choices, is refused before anything is written.
+/// Saves the values a plugin change carries: a secret to the host's credential
+/// store and a marker in the plugin's record, any other value in the record
+/// too, and an empty value removes both. A key the plugin does not declare, or
+/// a value outside its choices, is refused before anything is written.
 async fn save_settings(actor: &Actor, plugin: &Installed, change: &w::PluginChange) -> Result<()> {
     let id = plugin.record.id.as_str();
-    let mut rows = Vec::new();
+    let mut saved = plugin.saved.clone();
     let mut secrets = Vec::new();
     for (key, value) in &change.settings {
-        let setting = plugin
-            .manifest
-            .user_config
-            .get(key)
-            .ok_or_else(|| invalid("the plugin does not declare this setting"))?;
+        let Some(setting) = plugin.manifest.user_config.get(key) else {
+            return Err(invalid("the plugin does not declare this setting"));
+        };
         ensure!(
             value.is_empty() || setting.choices.is_empty() || setting.choices.contains(value),
             "the value is not one of the setting's choices"
@@ -573,34 +527,23 @@ async fn save_settings(actor: &Actor, plugin: &Installed, change: &w::PluginChan
         if setting.sensitive {
             secrets.push((account(id, key), (!value.is_empty()).then(|| value.clone())));
         }
-        // A secret's row is a marker with a fresh id, never the value.
-        let marker = (!value.is_empty()).then(|| {
-            if setting.sensitive {
-                crate::actor::id()
-            } else {
-                value.clone()
-            }
-        });
-        rows.push((key.clone(), marker));
-    }
-    // The keychain comes first, so a row never reports a secret it lacks.
-    store_secrets(&actor.state, secrets).await?;
-    let mut db = actor.db.acquire().await?;
-    for (key, value) in rows {
-        let record = format!("{id}/{key}");
-        match value {
-            Some(value) => {
-                let saved = Saved {
-                    plugin: id.to_owned(),
-                    key,
-                    value,
-                };
-                store::put(&mut db, SETTING_KIND, &record, &saved).await?;
-            }
-            None => store::delete(&mut db, SETTING_KIND, &record).await?,
+        if value.is_empty() {
+            saved.remove(key);
+        } else if setting.sensitive {
+            // A secret's value is a fresh marker, never the secret.
+            saved.insert(key.clone(), crate::actor::id());
+        } else {
+            saved.insert(key.clone(), value.clone());
         }
     }
-    Ok(())
+    // The keychain comes first, so a record never marks a secret it lacks.
+    store_secrets(&actor.state, secrets).await?;
+    let mut db = actor.db.acquire().await?;
+    if saved.is_empty() {
+        store::delete(&mut db, SETTING_KIND, id).await
+    } else {
+        store::put(&mut db, SETTING_KIND, id, &saved).await
+    }
 }
 
 /// Switches a plugin the way a test wants it.
@@ -618,42 +561,37 @@ pub(crate) async fn switch(actor: &mut Actor, id: String, enabled: bool) -> Resu
 }
 
 /// Stops what the plugin ran, so a changed plugin starts afresh.
-async fn restart(actor: &Actor, id: &str, manifest: Option<&Manifest>) {
-    actor.models.processes.forget(id).await;
-    let servers: Vec<String> = manifest.map_or_else(Vec::new, |manifest| {
-        manifest.mcp_servers.keys().cloned().collect()
-    });
-    for name in servers {
-        actor.models.mcp.evict(&format!("plugin/{id}.{name}")).await;
+async fn restart(actor: &Actor, plugin: &Installed) {
+    actor.models.processes.forget(&plugin.record.id).await;
+    for name in plugin.manifest.mcp_servers.keys() {
+        actor
+            .models
+            .mcp
+            .evict(&format!("plugin/{}.{name}", plugin.record.id))
+            .await;
     }
 }
 
-/// Removes a plugin's folder, its record, every rule for it and the settings it
-/// saved. What the host ships with stays.
+/// Removes a plugin's folder, its record, the settings it saved, every rule for
+/// it and its secrets. What the host ships with stays.
 pub(crate) async fn delete_plugin(actor: &mut Actor, request: w::Id) -> Result<w::Empty> {
-    let current = installed(&actor.db, &actor.state)
-        .await?
-        .into_iter()
-        .find(|plugin| plugin.record.id == request.id);
+    let id = request.id;
+    let found = installed(&actor.db, &actor.state).await?;
+    let current = found.into_iter().find(|plugin| plugin.record.id == id);
     if current.as_ref().is_some_and(|plugin| plugin.record.bundled) {
         return Err(conflict("a bundled plugin cannot be deleted"));
     }
-    let manifest = current.as_ref().map(|plugin| plugin.manifest.clone());
-    let folder = manifest::folder(&actor.state, &request.id);
-    let id = request.id.clone();
-    let deleted = actor.delete_record("plugin", request).await?;
-    restart(actor, &id, manifest.as_ref()).await;
-    crate::approval::revoke(actor, &[format!("plugin/{id}")], true).await?;
-    let mut db = actor.db.acquire().await?;
-    for saved in store::list::<Saved>(&mut db, SETTING_KIND).await? {
-        if saved.plugin == id {
-            store::delete(&mut db, SETTING_KIND, &format!("{id}/{}", saved.key)).await?;
-        }
+    let folder = manifest::folder(&actor.state, &id);
+    store::delete(&mut *actor.db.acquire().await?, "plugin", &id).await?;
+    match &current {
+        Some(plugin) => restart(actor, plugin).await,
+        None => actor.models.processes.forget(&id).await,
     }
-    drop(db);
-    let secrets = manifest
+    crate::approval::revoke(actor, &[format!("plugin/{id}")], true).await?;
+    store::delete(&mut *actor.db.acquire().await?, SETTING_KIND, &id).await?;
+    let secrets = current
         .iter()
-        .flat_map(|manifest| &manifest.user_config)
+        .flat_map(|plugin| &plugin.manifest.user_config)
         .filter(|(_, setting)| setting.sensitive)
         .map(|(key, _)| (account(&id, key), None))
         .collect();
@@ -661,7 +599,7 @@ pub(crate) async fn delete_plugin(actor: &mut Actor, request: w::Id) -> Result<w
     if folder.join("plugin.json").is_file() {
         tokio::fs::remove_dir_all(folder).await?;
     }
-    Ok(deleted)
+    Ok(w::Empty::default())
 }
 
 fn unpack(archive: &[u8], staging: &Path) -> Result<Manifest> {

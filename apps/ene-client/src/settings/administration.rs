@@ -5,10 +5,7 @@
 //! spell out exactly what leaves the machine.
 
 use super::*;
-use crate::{
-    plugins::Row,
-    ui::widgets::{ButtonStyle, StatusTone},
-};
+use crate::ui::widgets::{ButtonStyle, StatusTone};
 
 pub(super) fn device_chapter(
     settings: &Settings,
@@ -38,7 +35,7 @@ pub(super) fn device_chapter(
             cx,
         ))
         .child(settings.voice.card(voice, studio.local.vad, &theme, cx))
-        .child(policy::card(settings, studio.local, &theme, cx))
+        .child(policy::card(settings, snapshot, &theme, cx))
         .child(plugins_section::plugins_and_danger(
             settings,
             studio.local,
@@ -101,26 +98,24 @@ fn hardware_card(
         ))
         .child(eyes_row(local, studio.watch_available, theme, cx))
         .child(
-            div()
-                .px(px(16.))
-                .pb(px(12.))
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(if crate::computer::automatic_capture_available() {
+            widgets::muted(
+                if crate::computer::automatic_capture_available() {
                     "オンの間、活動情報をモデルの提供元に送ります。画像対応モデルには画面の画像も送ります。"
                 } else {
                     "オンの間、ウィンドウと活動情報を、設定されたモデルの提供元に送ります。"
-                }),
+                },
+                theme,
+            )
+            .px(px(16.))
+            .pb(px(12.)),
         )
         .child(
-            div()
-                .px(px(16.))
-                .pb(px(12.))
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(
-                    "画面の取得と操作は「プラグイン」の「画面操作」をオンにすると使えます。画面は作業モデルの提供元へ送ります。",
-                ),
+            widgets::muted(
+                "画面の取得と操作は「プラグイン」の「画面操作」をオンにすると使えます。画面は作業モデルの提供元へ送ります。",
+                theme,
+            )
+            .px(px(16.))
+            .pb(px(12.)),
         )
         .child(speaker_row(local, theme, cx))
         .child(pod_row(studio.pod_visible, theme, cx))
@@ -257,56 +252,27 @@ fn avatar_block(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> An
             window.apply_settings(Action::AvatarScale(None, percent), cx);
         }
     });
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(14.))
-        .v_flex()
-        .gap(px(10.))
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .child("アバター表示"),
-                )
-                .child(widgets::action_button(
-                    "avatar-center",
-                    "位置を戻す",
-                    ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
-                    cx,
-                    |window, _, _| window.center_avatar(),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink_muted)
-                        .child("表示倍率"),
-                )
-                .child(div().w(px(106.)).child(Picker {
-                    id: "avatar-scale".into(),
-                    selected: format!("{scale}%"),
-                    placeholder: "表示倍率",
-                    choices,
-                    on_select: select,
-                })),
-        )
+    widgets::inset_section(theme)
+        .child(widgets::row(
+            widgets::title("アバター表示", theme),
+            widgets::action_button(
+                "avatar-center",
+                "位置を戻す",
+                ButtonStyle::new(Tone::Ghost).icon(Icon::Crosshair),
+                cx,
+                |window, _, _| window.center_avatar(),
+            ),
+        ))
+        .child(widgets::row(
+            widgets::caption("表示倍率", theme),
+            div().w(px(106.)).child(Picker {
+                id: "avatar-scale".into(),
+                selected: format!("{scale}%"),
+                placeholder: "表示倍率",
+                choices,
+                on_select: select,
+            }),
+        ))
         .into_any_element()
 }
 
@@ -315,31 +281,78 @@ fn workspace_row(local: &crate::Local, theme: &Theme, cx: &Context<Window>) -> A
         || "作業フォルダー: 未設定".to_owned(),
         |path| format!("作業フォルダー: {}", path.display()),
     );
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(14.))
-        .h_flex()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(label),
-        )
-        .child(widgets::action_button(
+    widgets::fenced_row(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme.ink_muted)
+            .child(label),
+        widgets::action_button(
             "workspace",
             "フォルダーを選ぶ",
             ButtonStyle::new(Tone::Ghost).icon(Icon::Folder),
             cx,
             |window, _, cx| window.choose_workspace(cx),
-        ))
-        .into_any_element()
+        ),
+        theme,
+    )
+    .into_any_element()
+}
+
+/// One switch of the capability list: what the person grants, how it reads and
+/// where it comes from.
+struct Entry<'a> {
+    /// The grant the switch gives: the group a capability belongs to, or its
+    /// name alone.
+    name: &'a str,
+    granted: bool,
+    title: &'a str,
+    source: &'a str,
+}
+
+/// The switches a device's declaration makes: one per grant, with what the
+/// person reads for it and where it comes from.
+///
+/// A capability belonging to a group is granted with the group, so one switch
+/// stands for its whole group and reads as the group's source rather than as
+/// one of its tools.
+fn entries(capabilities: &[w::DeviceCapability]) -> Vec<Entry<'_>> {
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    for entry in capabilities {
+        let Some(capability) = entry.capability.as_option() else {
+            continue;
+        };
+        let grouped = !capability.group.is_empty();
+        let name = if grouped {
+            capability.group.as_str()
+        } else {
+            capability.name.as_str()
+        };
+        if entries.iter().any(|seen| seen.name == name) {
+            continue;
+        }
+        // A group's switch reads as where its tools come from: the first tool's
+        // own title would hide every other tool it grants.
+        let title = if grouped {
+            if capability.source.is_empty() {
+                name
+            } else {
+                capability.source.as_str()
+            }
+        } else if capability.title.is_empty() {
+            capability.name.as_str()
+        } else {
+            capability.title.as_str()
+        };
+        entries.push(Entry {
+            name,
+            granted: entry.granted,
+            title,
+            source: capability.source.as_str(),
+        });
+    }
+    entries
 }
 
 fn capabilities_block(
@@ -351,22 +364,8 @@ fn capabilities_block(
 ) -> AnyElement {
     // The device this desktop is registered as, when the snapshot knows it.
     let device = snapshot.devices.iter().find(|device| device.id == local.id);
-    // One switch per group: a plugin's tools are granted together.
-    let mut capabilities: Vec<(String, bool)> = Vec::new();
-    for entry in device.map_or(&[][..], |device| device.capabilities.as_slice()) {
-        let capability = entry.capability.as_option();
-        let key = capability.map_or("", |capability| {
-            if capability.group.is_empty() {
-                &capability.name
-            } else {
-                &capability.group
-            }
-        });
-        if !capabilities.iter().any(|(seen, _)| seen == key) {
-            capabilities.push((key.to_owned(), entry.granted));
-        }
-    }
-    let granted = capabilities.iter().filter(|(_, granted)| *granted).count();
+    let capabilities = entries(device.map_or(&[][..], |device| device.capabilities.as_slice()));
+    let granted = capabilities.iter().filter(|entry| entry.granted).count();
     let summary = if capabilities.is_empty() {
         "登録なし".to_owned()
     } else {
@@ -382,13 +381,8 @@ fn capabilities_block(
                     div()
                         .v_flex()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child("この端末の公開機能"),
-                        )
-                        .child(div().text_xs().text_color(theme.ink_muted).child(summary)),
+                        .child(widgets::title("この端末の公開機能", theme))
+                        .child(widgets::muted(summary, theme)),
                 )
                 .when(!capabilities.is_empty(), |row| {
                     row.child(widgets::disclosure_row(
@@ -406,7 +400,7 @@ fn capabilities_block(
         .when_some(
             device.filter(|_| open && !capabilities.is_empty()),
             |body, device| {
-                let groups = group_capabilities(&capabilities, &local.plugin_rows);
+                let groups = by_source(&capabilities);
                 body.child(widgets::checklist("capability-list").children(
                     groups.iter().enumerate().map(|(index, (source, members))| {
                         div()
@@ -414,20 +408,14 @@ fn capabilities_block(
                             .v_flex()
                             .gap(px(2.))
                             .when(index > 0, |this| this.pt(px(8.)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.ink_muted)
-                                    .child(source.clone()),
-                            )
-                            .children(members.iter().map(|(name, granted)| {
+                            .child(widgets::caption((*source).to_owned(), theme))
+                            .children(members.iter().map(|entry| {
                                 let id = device.id.clone();
-                                let name = name.clone();
-                                let granted = *granted;
+                                let (name, granted, title) =
+                                    (entry.name.to_owned(), entry.granted, entry.title.to_owned());
                                 widgets::checkbox(
                                     format!("capability-{name}"),
-                                    capability_label(&name, &local.plugin_rows),
+                                    title,
                                     granted,
                                     widgets::deferred(cx, move |window, _, cx| {
                                         window.apply_settings(
@@ -449,179 +437,117 @@ fn capabilities_block(
         .into_any_element()
 }
 
-/// The display name of a plugin id, or the id itself when this desktop does
-/// not list the plugin.
-fn plugin_name<'a>(id: &'a str, plugins: &'a [Row]) -> &'a str {
-    plugins
-        .iter()
-        .find(|plugin| plugin.id == id)
-        .map_or(id, |plugin| plugin.name.as_str())
-}
-
-/// The source a capability name is listed under: its first dot-separated
-/// segment, and for a `plugin.<id>.…` name the plugin the id belongs to.
-fn capability_source(name: &str, plugins: &[Row]) -> String {
-    let mut segments = name.split('.');
-    let first = segments.next().unwrap_or(name);
-    if first != "plugin" {
-        return first.to_owned();
-    }
-    match segments.next().filter(|id| !id.is_empty()) {
-        Some(id) => plugin_name(id, plugins).to_owned(),
-        None => first.to_owned(),
-    }
-}
-
-/// The capabilities grouped under their source. Members keep their input
-/// order inside a group, and the groups keep the order their first member
+/// The capabilities grouped under where they come from. Members keep their
+/// input order inside a group, and the groups keep the order their first member
 /// appeared, so the list reads the same as the flat one did.
-fn group_capabilities(
-    capabilities: &[(String, bool)],
-    plugins: &[Row],
-) -> Vec<(String, Vec<(String, bool)>)> {
-    let mut groups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
-    for (name, granted) in capabilities {
-        let source = capability_source(name, plugins);
-        match groups.iter_mut().find(|(seen, _)| *seen == source) {
-            Some((_, members)) => members.push((name.clone(), *granted)),
-            None => groups.push((source, vec![(name.clone(), *granted)])),
+fn by_source<'a>(capabilities: &'a [Entry<'a>]) -> Vec<(&'a str, Vec<&'a Entry<'a>>)> {
+    let mut groups: Vec<(&str, Vec<&Entry>)> = Vec::new();
+    for entry in capabilities {
+        match groups.iter_mut().find(|(seen, _)| *seen == entry.source) {
+            Some((_, members)) => members.push(entry),
+            None => groups.push((entry.source, vec![entry])),
         }
     }
     groups
 }
 
-pub(crate) fn capability_label(name: &str, plugins: &[Row]) -> String {
-    let label = match name {
-        "work.read" => "ファイルを読む",
-        "work.write" => "ファイルを作成・上書きする",
-        "work.edit" => "ファイルの一部を書き換える",
-        "work.grep" => "ファイル内の文字を検索する",
-        "work.find" => "ファイルを名前で探す",
-        "work.ls" => "フォルダーの中身を一覧する",
-        "work.bash" | "work.powershell" => "作業フォルダーでコマンドを実行する",
-        "body.look_at" => "アバターの視線を動かす",
-        "body.expression" => "アバターの表情を変える",
-        "body.perch" => "アバターの位置と姿勢を変える",
-        "body.motion" => "アバターのモーションを再生する",
-        _ => match plugin_tool(name, plugins) {
-            Some(label) => return format!("{label}（{name}）"),
-            None => return name.to_owned(),
-        },
-    };
-    format!("{label}（{name}）")
-}
-
-/// A plugin's tool as the person knows it: the plugin by the name its manifest
-/// gives, then the tool it offers. A plugin alone is the group one switch grants.
-fn plugin_tool(name: &str, plugins: &[Row]) -> Option<String> {
-    let rest = name
-        .strip_prefix("plugin.")
-        .filter(|rest| !rest.is_empty())?;
-    let (id, tool) = rest.split_once('.').unwrap_or((rest, ""));
-    let plugin = plugin_name(id, plugins);
-    Some(match tool {
-        "" => plugin.to_owned(),
-        tool => format!("{plugin}：{tool}"),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::download;
 
-    fn plugin(id: &str, name: &str) -> Row {
-        Row {
-            id: id.into(),
-            name: name.into(),
-            version: "1.0.0".into(),
-            bundled: true,
-            enabled: true,
-            active: true,
-            removable: false,
-            status: None,
-            to_enable: None,
-            download: download::Progress::default(),
+    fn entry<'a>(name: &'a str, granted: bool, title: &'a str, source: &'a str) -> Entry<'a> {
+        Entry {
+            name,
+            granted,
+            title,
+            source,
         }
     }
 
-    /// A capability reads as what it does, a plugin's tool as its manifest
-    /// names it, and a name nothing describes keeps itself.
-    #[test]
-    fn capability_labels_read_as_what_they_do() {
-        let plugins = [plugin("computer-use", "画面操作")];
-        for (name, expected) in [
-            ("work.grep", "ファイル内の文字を検索する（work.grep）"),
-            ("eye.watch", "eye.watch"),
-            (
-                "plugin.computer-use.click",
-                "画面操作：click（plugin.computer-use.click）",
-            ),
-            (
-                "plugin.computer-use.click.now",
-                "画面操作：click.now（plugin.computer-use.click.now）",
-            ),
-            ("plugin.computer-use", "画面操作（plugin.computer-use）"),
-            (
-                "plugin.elsewhere.click",
-                "elsewhere：click（plugin.elsewhere.click）",
-            ),
-        ] {
-            assert_eq!(capability_label(name, &plugins), expected, "{name}");
-        }
-    }
-
-    /// The source of a name is its first dot-separated segment; a plugin name
-    /// belongs to the plugin its id names, by display name when listed.
-    #[test]
-    fn a_capability_belongs_to_its_first_segment() {
-        let plugins = [plugin("computer-use", "画面操作")];
-        for (name, expected) in [
-            ("work.grep", "work"),
-            ("body.look_at", "body"),
-            ("web_search", "web_search"),
-            ("plugin.computer-use.click", "画面操作"),
-            ("plugin.computer-use", "画面操作"),
-            ("plugin.elsewhere.click", "elsewhere"),
-            ("plugin", "plugin"),
-        ] {
-            assert_eq!(capability_source(name, &plugins), expected, "{name}");
-        }
-    }
-
-    /// The list groups by source, keeping each group's members in input order
-    /// and the groups in the order their first member appeared.
+    /// The list groups by where a capability says it comes from, keeping each
+    /// group's members in input order and the groups in the order their first
+    /// member appeared.
     #[test]
     fn capabilities_are_grouped_by_their_source() {
-        let plugins = [plugin("computer-use", "画面操作")];
         let capabilities = [
-            ("body.look_at".to_owned(), true),
-            ("work.grep".to_owned(), false),
-            ("plugin.computer-use".to_owned(), true),
-            ("work.ls".to_owned(), true),
-            ("plugin.computer-use.click".to_owned(), false),
+            entry("body.look_at", true, "アバターの視線を動かす", "本体"),
+            entry(
+                "work.grep",
+                false,
+                "ファイル内の文字を検索する",
+                "作業フォルダー",
+            ),
+            entry("plugin.computer-use", true, "画面操作", "画面操作"),
+            entry(
+                "work.ls",
+                true,
+                "フォルダーの中身を一覧する",
+                "作業フォルダー",
+            ),
+            entry("plugin.computer-use.click", false, "click", "画面操作"),
         ];
+        let groups = by_source(&capabilities);
+        let named: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|(source, members)| {
+                (
+                    *source,
+                    members.iter().map(|entry| entry.name).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
         assert_eq!(
-            group_capabilities(&capabilities, &plugins),
-            vec![
-                ("body".to_owned(), vec![("body.look_at".to_owned(), true)]),
+            named,
+            [
+                ("本体", vec!["body.look_at"]),
+                ("作業フォルダー", vec!["work.grep", "work.ls"]),
                 (
-                    "work".to_owned(),
-                    vec![
-                        ("work.grep".to_owned(), false),
-                        ("work.ls".to_owned(), true),
-                    ]
-                ),
-                (
-                    "画面操作".to_owned(),
-                    vec![
-                        ("plugin.computer-use".to_owned(), true),
-                        ("plugin.computer-use.click".to_owned(), false),
-                    ]
+                    "画面操作",
+                    vec!["plugin.computer-use", "plugin.computer-use.click"]
                 ),
             ]
         );
-        // No names, no groups.
-        assert_eq!(group_capabilities(&[], &plugins), Vec::new());
+        // No capabilities, no groups.
+        assert!(by_source(&[]).is_empty());
     }
+}
+
+/// A grouped capability's switch grants every tool of its group, so it reads as
+/// where the tools come from instead of as the first tool it happened to list,
+/// and a capability granted on its own reads as its own title.
+#[test]
+fn a_grouped_capability_reads_as_where_it_comes_from() {
+    let tool = |name: &str, group: &str, title: &str, source: &str| w::DeviceCapability {
+        capability: Some(w::Capability {
+            name: name.into(),
+            group: group.into(),
+            title: title.into(),
+            source: source.into(),
+            ..Default::default()
+        })
+        .into(),
+        granted: true,
+        ..Default::default()
+    };
+    let declared = [
+        tool("body.look_at", "", "アバターの視線を動かす", "本体"),
+        tool("plugin.foo.click", "plugin.foo", "click", "画面操作"),
+        tool("plugin.foo.type", "plugin.foo", "type", "画面操作"),
+        // A device that names no source leaves the group's own key.
+        tool("plugin.bar.wave", "plugin.bar", "wave", ""),
+    ];
+    let entries = entries(&declared);
+    let listed: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|entry| (entry.name, entry.title, entry.source))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("body.look_at", "アバターの視線を動かす", "本体"),
+            ("plugin.foo", "画面操作", "画面操作"),
+            ("plugin.bar", "plugin.bar", ""),
+        ],
+        "one switch per grant, read as where the group comes from"
+    );
 }

@@ -1,19 +1,21 @@
+pub(crate) mod adapters;
 pub(crate) mod catalog;
 mod context;
 mod endpoints;
 pub(crate) mod presets;
+pub(crate) mod protocol;
 mod response;
 mod transport;
 pub(crate) use endpoints::{check_endpoint, receiver};
+pub(crate) use protocol::{Protocol, route};
 
 pub(crate) use response::{
-    Ask, DIALOGUE_TOOL_ROUNDS, TOOL_CALL_AS_TEXT, TOOL_CONTEXT_EXCEEDED, TOOL_ROUND_LIMIT,
-    ToolOutput, TurnUsage, WORK_TOOL_ROUNDS, leaks_tool_call_markup, provider_error, truncate,
+    Ask, DIALOGUE_TOOL_ROUNDS, ToolOutput, TurnUsage, WORK_TOOL_ROUNDS, leaks_tool_call_markup,
+    provider_error, truncate,
 };
 
 use crate::{
-    error::{ApiError, invalid, status_error},
-    plugins::PluginProvider,
+    error::{ApiError, invalid},
     store,
 };
 use anyhow::{Context, Result, ensure};
@@ -24,28 +26,17 @@ use ene_rpc::{
 };
 use futures_util::StreamExt as _;
 use rig_core::{
-    catalog::Catalog,
     completion::{
         AssistantContent, AssistantMessage, CacheRetention, CompletionRequest, CompletionResponse,
         GenerationOptions, Message, OnUnsupported, Reasoning, ToolDefinition,
     },
-    error::ProviderError,
     http_client::DynHttpClient,
     message::{
         DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolFunction, ToolName,
         ToolResultContent, UserContent,
     },
-    providers::{
-        openai::{OpenAI, OpenAIConfig},
-        registry::{ProviderConfig, ProviderId},
-    },
 };
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn bounded_body(
@@ -106,7 +97,8 @@ pub(crate) struct Models {
 pub(crate) struct Model {
     pub selection: ModelSelection,
     pub connection: Connection,
-    pub(crate) adapter: Adapter,
+    /// The way this model is spoken to, decided once when it was resolved.
+    pub(crate) protocol: Arc<Protocol>,
     pub(crate) metadata: catalog::ModelMetadata,
     /// How this assignment uses the model, read once from its `params_json`.
     pub(crate) params: ene_rpc::ModelParams,
@@ -117,37 +109,21 @@ pub(crate) struct Model {
     cache_key: String,
 }
 
-/// How a model is spoken to, decided once when it is resolved. Every role
-/// (completion, embedding, speech, transcription) dispatches on this one value,
-/// so the code that uses a model never asks which provider serves it.
-#[derive(Clone)]
-pub(crate) enum Adapter {
-    /// A server that speaks OpenAI's protocol.
-    Compatible(Box<OpenAI>),
-    /// A provider Rig knows natively (OpenAI, Anthropic, Gemini, OpenRouter).
-    Native(Box<Native>),
-    /// A VOICEVOX-compatible speech engine.
-    Voicevox,
-    /// A plugin's own JSON-RPC process.
-    Plugin(Box<PluginProvider>),
-    /// An OpenAI-compatible server whose transcription takes a raw WAV body.
-    Raw(Box<OpenAI>),
-    /// One of the host's own engines, reached over OpenAI's protocol.
-    Local(crate::local::catalog::Engine, Box<OpenAI>),
-}
-
-#[derive(Clone)]
-pub(crate) struct Native {
-    provider: ProviderId,
-    config: ProviderConfig,
+/// What resolving a model settles before it exists.
+///
+/// The host reaches a server for these, and so does its own runtime, which
+/// starts one first: both roads meet in [`Models::assemble`].
+struct Parts {
+    protocol: Arc<Protocol>,
+    http: DynHttpClient,
+    endpoint: String,
+    metadata: catalog::ModelMetadata,
+    window: context::Resolved,
+    input_limit: Option<u32>,
 }
 
 /// The connection and the revision a credential was resolved at.
 type CredentialKey = (String, i64);
-
-/// Rig needs a key to build a request; the connection's HTTP client replaces
-/// it with the real credential.
-const PLACEHOLDER_KEY: &str = "placeholder";
 
 /// The name a role gives a prompt-cache key, such as `"dialogue"`.
 fn role_name(selection: &ModelSelection) -> String {
@@ -174,68 +150,14 @@ fn reasoning(effort: Option<ReasoningEffort>) -> Option<Reasoning> {
     })
 }
 
-fn compatible_config(endpoint: &str, sakura: bool) -> OpenAIConfig {
-    if sakura {
-        use rig_core::providers::openai::wire::{Dialect, DimensionsField, Quirks, Route};
-        let mut quirks = Quirks::openai();
-        quirks.completion_route = Route::Chat;
-        quirks.embedding.requires_usage = false;
-        quirks.embedding.dimensions = DimensionsField::Ignored;
-        let dialect = Dialect::gateway(
-            "sakura",
-            "https://api.ai.sakura.ad.jp/v1",
-            "SAKURA_AI_API_KEY",
-        )
-        .with_quirks(quirks);
-        OpenAIConfig::with_key(&dialect, PLACEHOLDER_KEY)
-            .with_base_url(endpoint)
-            .with_route(Route::Chat)
-    } else {
-        OpenAIConfig::new(PLACEHOLDER_KEY).with_base_url(endpoint)
-    }
-}
-
-/// The API an `openai-compatible` connection is reached on. A compatible
-/// server says nothing about which APIs it serves, so the connection names it
-/// in its options as `"api"`; Chat Completions, the one every such server
-/// serves, when it names none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CompatibleApi {
-    Chat,
-    Responses,
-}
-
-impl CompatibleApi {
-    /// The API `connection` names; Chat Completions for Sakura and Raw, which
-    /// fix their own.
-    pub(crate) fn of(connection: &Connection) -> Result<Self> {
-        let options = connection.options_json.trim();
-        if connection.adapter != "openai-compatible" || options.is_empty() {
-            return Ok(Self::Chat);
-        }
-        let options: serde_json::Value = serde_json::from_str(options)
-            .map_err(|_| crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject))?;
-        match options.get("api") {
-            None => Ok(Self::Chat),
-            Some(serde_json::Value::String(api)) if api == "chat" => Ok(Self::Chat),
-            Some(serde_json::Value::String(api)) if api == "responses" => Ok(Self::Responses),
-            Some(_) => Err(invalid(
-                r#"provider option "api" must be "chat" or "responses""#,
-            )),
-        }
-    }
-}
-
-/// The Rig catalog id of a native adapter. OpenAI's own API is one, so Rig
-/// picks each model's API from its catalog (GPT-6 calls tools only through
-/// Responses); a server that only speaks its protocol is `openai-compatible`.
-fn rig_id(adapter: &str) -> Option<&'static str> {
-    match adapter {
-        "openai" => Some("openai"),
-        "anthropic" => Some("anthropic"),
-        "gemini" => Some("gcp.gemini"),
-        "openrouter" => Some("openrouter"),
-        _ => None,
+/// A voice setting a person types a value into.
+pub(crate) fn text_setting(key: &str, label: &str, default: &str) -> ene_rpc::SettingField {
+    ene_rpc::SettingField {
+        key: key.into(),
+        label: label.into(),
+        r#type: ene_rpc::setting_field::Type::Text.into(),
+        default_value: default.into(),
+        ..Default::default()
     }
 }
 
@@ -337,20 +259,15 @@ impl Models {
         if !connection.enabled {
             return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
         }
-        if connection.adapter == crate::local::ADAPTER {
+        let kind = adapters::AdapterKind::parse(&connection.adapter)
+            .ok_or_else(|| invalid("unknown provider adapter"))?;
+        // The host's own runtime starts a server for its model, which is a
+        // different wait from reaching one already running.
+        if kind == adapters::AdapterKind::Local {
             return self.local_model(selection, connection).await;
         }
-        let plugin = connection.adapter == "plugin";
-        let synthesis = selection.role.as_known() == Some(ModelRole::Synthesis);
-        let mut endpoint = if plugin && connection.endpoint.is_empty() {
-            url::Url::parse("http://localhost/")?
-        } else {
-            check_endpoint(&connection.endpoint)?
-        };
-        // Sakura serves a VOICEVOX-compatible speech API under /tts/v1.
-        if connection.adapter == "sakura" && synthesis {
-            endpoint.set_path("/tts/v1");
-        }
+        let speech = selection.role.as_known() == Some(ModelRole::Synthesis);
+        let endpoint = kind.base(&connection, speech)?;
         let credential = self.credential(&connection).await?;
         let http = DynHttpClient::new(transport::ConnectionHttp::new(
             &connection,
@@ -359,41 +276,24 @@ impl Models {
             self.http.clone(),
         )?);
         let base = endpoint.as_str().trim_end_matches('/').to_owned();
-        let adapter = match connection.adapter.as_str() {
-            "plugin" => Adapter::Plugin(Box::new(PluginProvider::bind(self, &connection).await?)),
-            "voicevox" => Adapter::Voicevox,
-            "sakura" if synthesis => Adapter::Voicevox,
-            "openai-compatible" | "sakura" => Adapter::Compatible(Box::new(
-                compatible_config(&base, connection.adapter == "sakura").connect(http.clone()),
-            )),
-            "raw" => Adapter::Raw(Box::new(
-                compatible_config(&base, false).connect(http.clone()),
-            )),
-            other => {
-                let provider = rig_id(other)
-                    .and_then(ProviderId::catalog)
-                    .ok_or_else(|| invalid("unknown provider adapter"))?;
-                let config = provider
-                    .config(PLACEHOLDER_KEY)
-                    .ok_or_else(|| invalid("unknown provider adapter"))?
-                    .with_base_url(&base);
-                Adapter::Native(Box::new(Native { provider, config }))
-            }
-        };
+        let protocol = Arc::new(
+            kind.protocol(self, &connection, &base, speech, None)
+                .await?,
+        );
         let params = ene_rpc::ModelParams::of(&selection);
         let known = self.catalog.index();
         let mut metadata =
             self.catalog
                 .metadata(&connection, &selection.model, params.image_input, &known);
         metadata.embedding_dimensions =
-            presets::embedding_width(&connection.adapter, &connection.endpoint, &selection.model);
+            kind.embedding_width(&connection.endpoint, &selection.model);
         // Only a language model reads a context, so no other role is worth a
         // request to its server.
         let language = selection
             .role
             .as_known()
             .and_then(ModelRole::kind)
-            .is_some_and(|kind| kind == ene_rpc::ModelKind::Language);
+            .is_some_and(|role| role == ene_rpc::ModelKind::Language);
         let window = self
             .window(
                 &connection,
@@ -403,31 +303,24 @@ impl Models {
                 &known,
             )
             .await;
-        metadata.context_window = window.tokens;
-        metadata.context_source = window.source;
-        tracing::debug!(
-            model = %selection.model,
-            window = window.tokens,
-            source = window.source.name(),
-            "model context window"
-        );
         // A catalog row may cap input below the window the model was sized
         // with; the smaller of the two is what a request may carry.
         let input_limit = self
             .catalog
             .context(&connection, &selection.model)
             .map_or(window.tokens, |limit| limit.min(window.tokens));
-        Ok(Model {
-            cache_key: role_name(&selection),
-            params,
+        Ok(self.assemble(
             selection,
             connection,
-            metadata,
-            input_limit: Some(input_limit),
-            adapter,
-            http,
-            endpoint: base,
-        })
+            Parts {
+                protocol,
+                http,
+                endpoint: base,
+                metadata,
+                window,
+                input_limit: Some(input_limit),
+            },
+        ))
     }
 
     /// A model on the host's local runtime: its server is started on first use
@@ -437,7 +330,6 @@ impl Models {
         selection: ModelSelection,
         connection: Connection,
     ) -> Result<Model> {
-        let mut metadata = catalog::ModelMetadata::default();
         let spec = crate::local::catalog::spec(&selection.model)
             .ok_or_else(|| invalid("unknown local model"))?;
         let running = self
@@ -461,16 +353,48 @@ impl Models {
             )?
             .serving(Some(running)),
         );
+        let protocol = Arc::new(
+            adapters::AdapterKind::Local
+                .protocol(self, &connection, &base, false, Some(spec.engine))
+                .await?,
+        );
         // A model the host runs itself reads pictures when its engine holds
         // them: the person may turn that off, but no setting gives an engine
         // what it does not have.
         let params = ene_rpc::ModelParams::of(&selection);
-        metadata.image_input =
-            spec.serves(crate::local::catalog::Use::Vision) && params.image_input != Some(false);
-        metadata.embedding_dimensions = spec.dimensions;
+        let metadata = catalog::ModelMetadata {
+            image_input: spec.serves(crate::local::catalog::Use::Vision)
+                && params.image_input != Some(false),
+            embedding_dimensions: spec.dimensions,
+            ..Default::default()
+        };
         // The host starts the engine with the context its catalog gives the
         // model; a number the person typed overrules what the prompt may use.
         let window = context::defined(params.context_window, spec.context);
+        Ok(self.assemble(
+            selection,
+            connection,
+            Parts {
+                protocol,
+                http,
+                endpoint: base,
+                metadata,
+                window,
+                input_limit: None,
+            },
+        ))
+    }
+
+    /// The model both roads to one end with, whatever started it.
+    fn assemble(&self, selection: ModelSelection, connection: Connection, parts: Parts) -> Model {
+        let Parts {
+            protocol,
+            http,
+            endpoint,
+            mut metadata,
+            window,
+            input_limit,
+        } = parts;
         metadata.context_window = window.tokens;
         metadata.context_source = window.source;
         tracing::debug!(
@@ -479,24 +403,17 @@ impl Models {
             source = window.source.name(),
             "model context window"
         );
-        Ok(Model {
+        Model {
             cache_key: role_name(&selection),
-            params,
+            params: ene_rpc::ModelParams::of(&selection),
             selection,
             connection,
-            adapter: if spec.engine == Engine::Voicevox {
-                Adapter::Voicevox
-            } else {
-                Adapter::Local(
-                    spec.engine,
-                    Box::new(compatible_config(&base, false).connect(http.clone())),
-                )
-            },
             metadata,
-            input_limit: None,
+            input_limit,
+            protocol,
             http,
-            endpoint: base,
-        })
+            endpoint,
+        }
     }
 
     /// The models `connection` offers for `role`, each with the settings it
@@ -508,7 +425,8 @@ impl Models {
         connection: Connection,
     ) -> Result<Vec<ene_rpc::ModelInfo>> {
         let role = role.filter(|role| *role != ModelRole::Unspecified);
-        if connection.adapter == crate::local::ADAPTER {
+        let kind = adapters::AdapterKind::parse(&connection.adapter);
+        if kind == Some(adapters::AdapterKind::Local) {
             return Ok(match role {
                 Some(role) => self.local.models(role).await,
                 None => Vec::new(),
@@ -520,7 +438,6 @@ impl Models {
             ..Default::default()
         };
         let model = self.model(selection, connection.clone()).await?;
-        self.verify_openrouter_key(&model).await?;
         let ids = model.models().await?;
         // A language model is listed with the context window the host would
         // use for it, which the settings show beside the number a person may
@@ -541,7 +458,7 @@ impl Models {
         let mut listed = Vec::with_capacity(ids.len());
         for id in ids {
             let metadata = self.catalog.metadata(&connection, &id, None, &known);
-            let width = presets::embedding_width(&connection.adapter, &connection.endpoint, &id);
+            let width = kind.map_or(0, |kind| kind.embedding_width(&connection.endpoint, &id));
             let window = match language {
                 true => Some(self.window(&connection, &id, &params, sizing, &known).await),
                 false => None,
@@ -600,29 +517,14 @@ impl Models {
         };
         context::resolve(params.context_window, endpoint, catalog)
     }
-
-    pub(crate) async fn verify_openrouter_key(&self, model: &Model) -> Result<()> {
-        use rig_core::http_client::HttpClientExt as _;
-        if model.connection.adapter != "openrouter" {
-            return Ok(());
-        }
-        let request = http::Request::get(format!("{}/key", model.endpoint));
-        let response = tokio::time::timeout(
-            Duration::from_secs(10),
-            model.http.send(request.body(bytes::Bytes::new())?),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or(status_error(None))?;
-        match response.status() {
-            status if status.is_success() => Ok(()),
-            status => Err(status_error(Some(status)).into()),
-        }
-    }
 }
 
 impl Model {
+    /// The name a trace reports this model's protocol by.
+    pub(crate) fn protocol(&self) -> &'static str {
+        self.protocol.name()
+    }
+
     /// Routes this model's prompt cache to `companion`'s conversation, so one
     /// companion's prefix is never looked up under another's.
     pub(crate) fn cached_for(mut self, companion: &str) -> Self {
@@ -639,60 +541,6 @@ impl Model {
         match reasoning(Some(self.params.effort())) {
             Some(reasoning) => options.reasoning(reasoning),
             None => options,
-        }
-    }
-
-    /// The name a trace reports this model's protocol by.
-    pub(crate) fn protocol(&self) -> &'static str {
-        match &self.adapter {
-            Adapter::Plugin(_) => "plugin",
-            Adapter::Voicevox => "voicevox",
-            Adapter::Local(..) => "local",
-            Adapter::Native(native) if matches!(native.config, ProviderConfig::Gemini(_)) => {
-                "gemini"
-            }
-            _ => "openai",
-        }
-    }
-
-    pub(crate) fn openai(&self) -> Result<OpenAI> {
-        match &self.adapter {
-            Adapter::Compatible(client) | Adapter::Raw(client) | Adapter::Local(_, client) => {
-                Ok(client.as_ref().clone())
-            }
-            Adapter::Native(native) => match &native.config {
-                ProviderConfig::OpenAi(config) => Ok(config.clone().connect(self.http.clone())),
-                _ => Err(invalid("role requires an OpenAI-compatible provider")),
-            },
-            _ => Err(invalid("role requires an OpenAI-compatible provider")),
-        }
-    }
-
-    pub(crate) fn gemini(&self) -> Option<rig_core::providers::gemini::Gemini> {
-        let Adapter::Native(native) = &self.adapter else {
-            return None;
-        };
-        if let ProviderConfig::Gemini(config) = &native.config {
-            return Some(config.clone().connect(self.http.clone()));
-        }
-        None
-    }
-
-    fn completion(&self) -> Result<rig_core::DynModel<rig_core::operation::Completion>> {
-        let model = &self.selection.model;
-        match &self.adapter {
-            Adapter::Native(native) => {
-                let http = self.http.clone();
-                let facts = Catalog::builtin().facts(native.provider, model);
-                Ok(native.config.completion_model(model, http, facts))
-            }
-            _ => {
-                let client = self.openai()?;
-                Ok(match CompatibleApi::of(&self.connection)? {
-                    CompatibleApi::Chat => client.chat(model).erase(),
-                    CompatibleApi::Responses => client.responses(model).erase(),
-                })
-            }
         }
     }
 
@@ -740,50 +588,18 @@ impl Model {
         Ok(output)
     }
 
-    /// The voices this model speaks in; none when it names no list, so any
-    /// voice may be typed.
     /// The speakers this speech model offers and the settings a voice may
-    /// carry. Only VOICEVOX lists its speakers; any other engine takes the
-    /// speaker's name as it is typed. Every engine also takes how a spoken
-    /// reply is written, which its voice may change.
+    /// carry, with the two every engine takes: how a spoken reply is written,
+    /// and what the display leaves out of it.
     pub(crate) async fn voices(&self) -> Result<ene_rpc::VoiceCatalog> {
-        let text = |key: &str, label: &str, default: &str| ene_rpc::SettingField {
-            key: key.into(),
-            label: label.into(),
-            r#type: ene_rpc::setting_field::Type::Text.into(),
-            default_value: default.into(),
-            ..Default::default()
-        };
-        let mut catalog = match self.adapter {
-            Adapter::Voicevox => ene_rpc::VoiceCatalog {
-                voices: crate::voice::voicevox::voices(self).await?,
-                speed: true,
-                settings: crate::voice::voicevox::settings(),
-                ..Default::default()
-            },
-            Adapter::Plugin(_) => ene_rpc::VoiceCatalog {
-                custom_voice: true,
-                speed: true,
-                ..Default::default()
-            },
-            _ if self.gemini().is_some() => ene_rpc::VoiceCatalog {
-                custom_voice: true,
-                ..Default::default()
-            },
-            _ => ene_rpc::VoiceCatalog {
-                custom_voice: true,
-                speed: true,
-                settings: vec![text("instructions", "話し方の指示", "")],
-                ..Default::default()
-            },
-        };
+        let mut catalog = self.protocol.voices(self).await?;
         catalog.settings.extend([
-            text(
+            text_setting(
                 "speech_guide",
                 "発言の書き方の指示（対話モデルに渡す）",
                 ene_core::speech_guide::PLAIN_TEXT,
             ),
-            text(
+            text_setting(
                 "speech_markup",
                 "表示から除く書き方（angle・square・emoji をカンマ区切り）",
                 "",
@@ -793,24 +609,7 @@ impl Model {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
-        match &self.adapter {
-            Adapter::Plugin(plugin) => return plugin.models().await,
-            // An engine is its one model; its speakers are voices.
-            Adapter::Voicevox => return Ok(vec!["voicevox".into()]),
-            _ => {}
-        }
-        let list = if let Adapter::Native(native) = &self.adapter {
-            let http = self.http.clone();
-            match native.config.clone() {
-                ProviderConfig::OpenAi(config) => config.connect(http).list_models().await,
-                ProviderConfig::Anthropic(config) => config.connect(http).list_models().await,
-                ProviderConfig::Gemini(config) => config.connect(http).list_models().await,
-            }
-        } else {
-            self.openai()?.list_models().await
-        }
-        .map_err(provider_error)?;
-        Ok(list.data.into_iter().map(|model| model.id).collect())
+        self.protocol.models(self).await
     }
 
     /// Embeds stored text: memories, documents and probes.
@@ -834,51 +633,19 @@ impl Model {
 
     async fn embed_as(
         &self,
-        mut inputs: Vec<String>,
+        inputs: Vec<String>,
         query: bool,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<f64>>> {
-        if let Adapter::Local(..) = self.adapter
-            && let Some(spec) = crate::local::catalog::spec(&self.selection.model)
-        {
-            let prefix = if query {
-                spec.query_prefix
-            } else {
-                spec.document_prefix
-            };
-            if !prefix.is_empty() {
-                for input in &mut inputs {
-                    input.insert_str(0, prefix);
-                }
-            }
-        }
         // The operator may pin the width a model should answer with; zero means
         // the provider decides, and recall reads the width from the answer.
         let dimensions = usize::try_from(self.params.dimensions()).unwrap_or(0);
         let pinned = (dimensions > 0).then_some(dimensions);
         let count = inputs.len();
-        let vectors: Vec<Vec<f64>> = if let Adapter::Plugin(plugin) = &self.adapter {
-            plugin
-                .embed(&self.selection.model, inputs, dimensions, cancel)
-                .await?
-        } else {
-            let adapter = if let Some(gemini) = self.gemini() {
-                gemini.embedding(&self.selection.model, pinned).erase()
-            } else {
-                self.openai()?
-                    .embedding(&self.selection.model, pinned)
-                    .erase()
-            };
-            let vectors = tokio::select! {
-                () = cancel.cancelled() => anyhow::bail!("embedding cancelled"),
-                reply = adapter.call(inputs) => reply.map_err(provider_error)?,
-            };
-            vectors
-                .embeddings
-                .into_iter()
-                .map(|vector| vector.vec)
-                .collect()
-        };
+        let vectors = self
+            .protocol
+            .embed(self, inputs, query, pinned, cancel)
+            .await?;
         response::validate_embeddings(&vectors, count, pinned)?;
         Ok(vectors)
     }
@@ -1071,11 +838,11 @@ mod windows {
 
 #[cfg(test)]
 #[tokio::test]
-async fn openai_is_rigs_native_provider_and_compatible_servers_name_their_api() -> Result<()> {
+async fn each_adapter_is_spoken_to_by_the_protocol_its_kind_names() -> Result<()> {
     let state = tempfile::tempdir()?;
     let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
     let models = Models::new(db, state.path().to_owned())?;
-    let model = |adapter: &str, endpoint: &str, options: &str| {
+    let model = |adapter: &str, endpoint: &str| {
         models.model(
             ModelSelection {
                 role: ModelRole::Dialogue.into(),
@@ -1086,49 +853,59 @@ async fn openai_is_rigs_native_provider_and_compatible_servers_name_their_api() 
                 kind: ProviderKind::Model.into(),
                 adapter: adapter.into(),
                 endpoint: endpoint.into(),
-                options_json: options.into(),
                 enabled: true,
                 ..Default::default()
             },
         )
     };
     // OpenAI keeps its native provider wherever its URL points, such as a
-    // proxy that mirrors it.
+    // proxy that mirrors it, and one Rig cannot speak natively is reached on
+    // OpenAI's own protocol.
     for endpoint in [
         "https://api.openai.com/v1",
         "https://openai-proxy.example/v1",
     ] {
-        let official = model("openai", endpoint, "").await?;
-        assert!(
-            matches!(
-                &official.adapter,
-                Adapter::Native(native) if matches!(native.config, ProviderConfig::OpenAi(_))
-            ),
-            "{endpoint}"
-        );
+        let official = model("openai", endpoint).await?;
+        assert_eq!(official.protocol.name(), "openai", "{endpoint}");
     }
-    let local = "http://127.0.0.1:18765/v1";
-    let compatible = model("openai-compatible", local, "").await?;
-    assert!(matches!(compatible.adapter, Adapter::Compatible(_)));
-    for (options, api) in [
-        ("", CompatibleApi::Chat),
-        (r#"{"api":"chat"}"#, CompatibleApi::Chat),
-        (r#"{"api":"responses"}"#, CompatibleApi::Responses),
+    for (adapter, endpoint, protocol) in [
+        ("openai-compatible", "http://127.0.0.1:18765/v1", "openai"),
+        (
+            "gemini",
+            "https://generativelanguage.googleapis.com",
+            "gemini",
+        ),
+        ("anthropic", "https://api.anthropic.com", "openai"),
     ] {
-        let connection = model("openai-compatible", local, options).await?.connection;
-        assert_eq!(CompatibleApi::of(&connection)?, api, "{options}");
+        let resolved = model(adapter, endpoint).await?;
+        assert_eq!(resolved.protocol.name(), protocol, "{adapter}");
     }
-    let unknown = model("openai-compatible", local, r#"{"api":"soap"}"#).await?;
-    assert!(CompatibleApi::of(&unknown.connection).is_err());
-    // Sakura fixes its own API, whatever the options say.
-    let sakura = model(
-        "sakura",
-        "https://api.ai.sakura.ad.jp/v1",
-        r#"{"api":"responses"}"#,
-    )
-    .await?
-    .connection;
-    assert_eq!(CompatibleApi::of(&sakura)?, CompatibleApi::Chat);
+    // An adapter the host knows nothing about is refused where it always was,
+    // and so is a compatible server whose options name an API it cannot be
+    // asked for.
+    let unknown = model("openai-dialect", "https://harbor.example/v1").await;
+    assert_eq!(
+        unknown.err().map(|error| error.to_string()),
+        Some("unknown provider adapter".to_owned())
+    );
+    let broken = models
+        .model(
+            ModelSelection {
+                role: ModelRole::Dialogue.into(),
+                model: "gpt-6-luna".into(),
+                ..Default::default()
+            },
+            Connection {
+                kind: ProviderKind::Model.into(),
+                adapter: "openai-compatible".into(),
+                endpoint: "http://127.0.0.1:18765/v1".into(),
+                options_json: r#"{"api":"soap"}"#.into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(broken.is_err());
     Ok(())
 }
 

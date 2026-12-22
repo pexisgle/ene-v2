@@ -149,7 +149,7 @@ pub(crate) async fn read_avatar_file(path: PathBuf) -> Result<Vec<u8>> {
 ///
 /// The material is rewritten on every start, because it belongs to the assets.
 /// A companion is created when it is missing and otherwise left alone.
-/// Whatever the person deleted stays deleted: `delete_record` marks it and
+/// Whatever the person deleted stays deleted: deleting it marks it and
 /// this leaves the mark alone.
 pub(crate) async fn refresh_bundled(actor: &Actor, seeds: Vec<bundled::Seed>) -> Result<()> {
     if seeds.is_empty() {
@@ -430,7 +430,7 @@ mod tests {
                     id: "ene".into(),
                     ..Default::default()
                 };
-                actor.delete_record("character", material).await?;
+                actor.delete_character(material).await?;
                 assert_eq!(actor.companion("ene").await?, companion);
                 let mut renamed = companion.clone();
                 renamed.name = "新しい名前".into();
@@ -612,22 +612,16 @@ mod tests {
         host.call(|actor| {
             Box::pin(async move {
                 actor
-                    .delete_record(
-                        "companion",
-                        w::Id {
-                            id: "ene".into(),
-                            ..Default::default()
-                        },
-                    )
+                    .delete_companion(w::Id {
+                        id: "ene".into(),
+                        ..Default::default()
+                    })
                     .await?;
                 actor
-                    .delete_record(
-                        "character",
-                        w::Id {
-                            id: "ene".into(),
-                            ..Default::default()
-                        },
-                    )
+                    .delete_character(w::Id {
+                        id: "ene".into(),
+                        ..Default::default()
+                    })
                     .await?;
                 Ok(())
             })

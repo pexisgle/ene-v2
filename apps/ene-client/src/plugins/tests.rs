@@ -1912,3 +1912,54 @@ fn the_computer_use_plugin_pins_what_this_desktop_runs() -> Result<()> {
     }
     Ok(())
 }
+
+/// A title or source the host would refuse is cut here instead, at a character
+/// boundary, so one long plugin name never keeps this desktop from connecting.
+#[test]
+fn a_label_is_cut_to_what_the_host_accepts() {
+    assert_eq!(label("画面操作"), "画面操作");
+    let long = "画".repeat(60);
+    let cut = label(&long);
+    assert_eq!(
+        cut.len(),
+        MAX_LABEL - MAX_LABEL % 3,
+        "three bytes a character"
+    );
+    assert!(long.starts_with(&cut));
+    assert_eq!(label(&"x".repeat(MAX_LABEL)).len(), MAX_LABEL);
+}
+
+/// A plugin whose manifest names it longer than the host accepts still declares
+/// its tools: the heading is cut to what the declaration may carry.
+#[tokio::test]
+async fn a_long_plugin_name_still_declares_its_tools() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "画".repeat(60);
+    std::fs::write(
+        dir.path().join("plugin.json"),
+        json!({"id": "party", "name": name, "version": "1.0.0"}).to_string(),
+    )?;
+    std::fs::write(
+        dir.path().join("main.js"),
+        r#"
+        export function start(ene) {
+            ene.tools.register({ name: "wave", run: () => "waved" });
+        }
+        "#,
+    )?;
+    let (effects, _shown) = mpsc::unbounded_channel();
+    let plugin = ClientPlugin::start(
+        dir.path().to_owned(),
+        Context::new(dir.path().join("data"), effects),
+    )
+    .await?;
+    let capability = plugin
+        .capabilities()
+        .into_iter()
+        .next()
+        .context("the plugin's tool")?;
+    assert_eq!(capability.name, "plugin.party.wave");
+    assert_eq!(capability.title, "wave", "its own title is its name");
+    assert_eq!(capability.source.len(), MAX_LABEL - MAX_LABEL % 3);
+    Ok(())
+}

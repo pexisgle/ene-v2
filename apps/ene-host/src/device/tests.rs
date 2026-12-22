@@ -42,18 +42,20 @@ async fn allow(actor: &mut Actor, capability: &str) -> Result<()> {
     let action = PermissionIntent::new("device/laptop", capability, Map::new())?;
     let shown = crate::approval::always_rule(&action)?;
     let (response, _answered) = oneshot::channel();
+    let card = w::Approval {
+        id: "card".into(),
+        companion_id: "ene".into(),
+        receiver: action.receiver().to_owned(),
+        operation: action.operation().to_owned(),
+        device_id: "laptop".into(),
+        always: Some(shown).into(),
+        ..Default::default()
+    };
     actor.approvals.pending.insert(
         "card".into(),
         crate::approval::Pending {
-            card: w::Approval {
-                id: "card".into(),
-                companion_id: "ene".into(),
-                receiver: action.receiver().to_owned(),
-                operation: action.operation().to_owned(),
-                device_id: "laptop".into(),
-                always: Some(shown).into(),
-                ..Default::default()
-            },
+            card,
+            intent: action,
             response,
         },
     );
@@ -101,6 +103,26 @@ fn capability(name: &str) -> w::Capability {
         immediate: name.starts_with("body."),
         ..Default::default()
     }
+}
+
+/// What a device that perceives by itself declares: a sense, which is granted
+/// like any other capability but is no tool.
+fn sense() -> w::Capability {
+    w::Capability {
+        sense: true,
+        ..capability("eye.sense")
+    }
+}
+
+/// One window watch, as the `watch` work tool sets it.
+fn rule(target: &str, notify_on: &str) -> perception::Watch {
+    serde_json::from_value(json!({
+        "target_pattern": target,
+        "match_kind": "title",
+        "notify_on": notify_on,
+        "enabled": true,
+    }))
+    .expect("a watch rule")
 }
 
 /// What reached the device, past watch lists and pings.
@@ -183,25 +205,17 @@ impl Fixture {
         })
     }
 
-    /// Approves `capability` with `path` and offers it to the device; the
-    /// approval binds the exact arguments, so `offered` may differ from it.
+    /// Approves `capability` with `path` and offers that call to the device.
+    /// `unbound` offers a call of the same capability that carries none of what
+    /// the device declares for it, which is never the approved one.
     async fn offer_with(
         &self,
         capability: &str,
         path: &str,
-        offered: &str,
+        unbound: bool,
     ) -> Result<(String, Answer)> {
-        let (capability, path, offered) =
-            (capability.to_owned(), path.to_owned(), offered.to_owned());
-        let prepare = move |actor: &Actor, path: &str| {
-            prepare_device(
-                actor,
-                "ene",
-                &capability,
-                Map::from_iter([("path".into(), json!(path))]),
-            )
-        };
-        let (operation, approved, action) = self
+        let (capability, path) = (capability.to_owned(), path.to_owned());
+        let (operation, approved) = self
             .host
             .call(move |actor| {
                 Box::pin(async move {
@@ -223,25 +237,40 @@ impl Fixture {
                         brief: String::new(),
                         cancel: actor.host.shutdown.child_token(),
                     };
-                    Ok((operation, prepare(actor, &path)?, prepare(actor, &offered)?))
+                    let approved = prepare_device(
+                        actor,
+                        "ene",
+                        &capability,
+                        Map::from_iter([("path".into(), json!(path))]),
+                    )?;
+                    Ok((operation, approved))
                 })
             })
             .await?;
+        let intent = if unbound {
+            PermissionIntent::new(
+                approved.receiver().to_owned(),
+                approved.operation().to_owned(),
+                approved.arguments().clone(),
+            )?
+        } else {
+            approved.clone()
+        };
         let approved = self.host.authorize(&operation, approved).await?;
         // What `guarded` does for a real call: verify the approval and offer
         // the call in one turn, so nothing can change in between.
         self.host
             .call(move |actor| {
                 Box::pin(async move {
-                    approved.verify(actor, &operation, &action)?;
-                    dispatch(actor, &operation, &action).await
+                    approved.verify(actor)?;
+                    dispatch(actor, &operation, &intent).await
                 })
             })
             .await
     }
 
     async fn offer(&self, capability: &str) -> Result<(String, Answer)> {
-        self.offer_with(capability, "notes.txt", "notes.txt").await
+        self.offer_with(capability, "notes.txt", false).await
     }
 
     async fn stop(self) -> Result<()> {
@@ -254,12 +283,13 @@ impl Fixture {
 #[tokio::test]
 async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects() -> Result<()> {
     let mut fixture = Fixture::new().await?;
-    // Nothing but the exact approved call reaches the device.
+    // Nothing but the call the device declares reaches it.
     assert!(
         fixture
-            .offer_with("work.read", "notes.txt", "other.txt")
+            .offer_with("work.read", "notes.txt", true)
             .await
-            .is_err()
+            .is_err(),
+        "the call another declaration would offer is refused"
     );
     assert_eq!(sent(&mut fixture.inbox).len(), 0);
     let (id, answer) = fixture.offer("work.read").await?;
@@ -465,20 +495,12 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
             other.id = "other".into();
             other.revision = 0;
             actor.put_companion(other).await?;
-            let (_, mut inbox) = connect(actor, "laptop", vec![capability("eye.watch")]).await?;
+            let (_, mut inbox) = connect(actor, "laptop", vec![sense()]).await?;
             // Both companions had no device, so both came along.
             assert_eq!(actor.activations["other"].device_id, "laptop");
-            let rule = |target: &str| match json!({
-                "target_pattern": target,
-                "match_kind": "contains",
-                "notify_on": "appear",
-            }) {
-                Value::Object(rule) => rule,
-                _ => Map::new(),
-            };
-            perception::watch(actor, "ene", &rule("Mail")).await?;
-            perception::watch(actor, "other", &rule("Calendar")).await?;
-            perception::watch(actor, "other", &rule("Calendar")).await?;
+            perception::watch(actor, "ene", &rule("Mail", "focus")).await?;
+            perception::watch(actor, "other", &rule("Calendar", "focus")).await?;
+            perception::watch(actor, "other", &rule("Calendar", "focus")).await?;
             let mut latest = None;
             while let Ok(message) = inbox.try_recv() {
                 if let Some(Send::Watch(rules)) = message.payload {
@@ -489,7 +511,7 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
             assert_eq!(rules.len(), 2);
             let mail = rules
                 .iter()
-                .find(|rule| rule.arguments_json.contains("Mail"))
+                .find(|rule| rule.target_pattern == "Mail")
                 .context("mail watch")?
                 .id
                 .clone();
@@ -499,9 +521,14 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
             assert_eq!(perception::judges(actor, "laptop", &[]).await?, ["ene"]);
             actor.talked.insert("other".into(), Instant::now());
             assert_eq!(perception::judges(actor, "laptop", &[]).await?, ["other"]);
-            let mut disabled = rule("Calendar");
-            disabled.insert("enabled".into(), json!(false));
-            perception::watch(actor, "other", &disabled).await?;
+            let cleared = serde_json::from_value(json!({
+                "target_pattern": "Calendar",
+                "match_kind": "title",
+                "notify_on": "focus",
+                "enabled": false,
+            }))
+            .expect("a watch rule");
+            perception::watch(actor, "other", &cleared).await?;
             let mut latest = None;
             while let Ok(message) = inbox.try_recv() {
                 if let Some(Send::Watch(rules)) = message.payload {
@@ -782,7 +809,7 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
     // is not read-only and only a work run may make it.
     let plain = declared(w::Capability::default());
     assert!(!helpers::read_only(&plain));
-    assert!(grants::dialogue_tool(&plain).is_none());
+    assert!(!plain.dialogue);
     // The declared properties alone decide: nothing about the name does.
     let readable = w::Capability {
         name: "acme.guarded".into(),
@@ -792,8 +819,8 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
     };
     assert!(helpers::read_only(&readable));
     assert_eq!(
-        grants::dialogue_tool(&readable).as_deref(),
-        Some("device_acme_guarded")
+        crate::tools::wire_name(&["device", &readable.name]),
+        crate::tools::wire_name(&["device", "acme.guarded"])
     );
     // A plugin tool is offered in dialogue and needs approval unless it says it
     // changes nothing, whatever its server declared.
@@ -804,7 +831,7 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
         ..w::Capability::default()
     };
     assert!(!helpers::read_only(&plugin) && plugin.immediate);
-    assert!(grants::dialogue_tool(&plugin).is_some());
+    assert!(plugin.dialogue);
 }
 
 /// A device call carries the capability's own words as its title and the
@@ -1070,6 +1097,82 @@ async fn a_call_that_does_not_name_its_declared_command_is_refused() -> Result<(
     Ok(())
 }
 
+/// A capability that says it only reads, and still runs a command, is approved
+/// as the command it runs: a person sees a card, whatever the device declared
+/// about what its call changes.
+#[tokio::test]
+async fn a_read_only_capability_that_runs_a_command_raises_a_card() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    let mut events = host
+        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
+        .await?;
+    let (operation, action) = host
+        .call(|actor| {
+            Box::pin(async move {
+                let mut commanded = declaring(
+                    "work.powershell",
+                    &["command"],
+                    &[("command", w::SubjectKind::Command)],
+                );
+                commanded.read_only = true;
+                join(actor, vec![commanded]).await?;
+                grant(actor, "work.powershell").await?;
+                let action = prepare_device(
+                    actor,
+                    "ene",
+                    "work.powershell",
+                    Map::from_iter([("command".into(), json!("del notes.txt"))]),
+                )?;
+                assert!(action.is_read_only(), "the device declared it so");
+                assert!(action.runs_command(), "and it runs a command");
+                let operation = Operation {
+                    companion: "ene".into(),
+                    run: String::new(),
+                    brief: String::new(),
+                    cancel: actor.host.shutdown.child_token(),
+                };
+                Ok((operation, action))
+            })
+        })
+        .await?;
+    let asking = tokio::spawn({
+        let host = host.clone();
+        let (operation, action) = (operation.clone(), action.clone());
+        async move { host.authorize(&operation, action).await.map(|_| ()) }
+    });
+    let card = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await?;
+            if let Some(Payload::Approval(card)) = event.payload {
+                return Ok::<_, anyhow::Error>(card);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(card.operation, "work.powershell");
+    assert_eq!(card.subjects, ["del notes.txt"]);
+    assert_eq!(
+        card.risk.as_known(),
+        Some(w::ApprovalRisk::Command),
+        "a command is a command"
+    );
+    let answer = w::ApprovalAnswer {
+        id: card.id,
+        choice: w::approval_answer::Choice::Deny.into(),
+        ..Default::default()
+    };
+    host.call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
+        .await?;
+    assert_eq!(
+        asking.await?.map(|_| ()).unwrap_err().to_string(),
+        "operation refused"
+    );
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
 /// A declaration is refused at hello when a subject names a kind the host does
 /// not know, no argument its schema has, or more subjects than it may approve.
 #[test]
@@ -1113,10 +1216,9 @@ fn a_capability_declares_subjects_its_schema_has_and_the_host_knows() {
     }
 }
 
-/// What a capability declares its arguments act on is part of the declaration a
-/// host keeps, so the same name and schema with another subject reads as
-/// re-declared. A capability that declares none keeps exactly its schema, as a
-/// record a database already holds does.
+/// What a capability declares its arguments act on, what a call may change and
+/// the group it is granted with are part of the declaration a host keeps, so
+/// the same name and schema with any of them changed reads as re-declared.
 #[test]
 fn a_changed_subject_declaration_is_another_declaration() {
     let path = declaring(
@@ -1130,15 +1232,56 @@ fn a_changed_subject_declaration_is_another_declaration() {
         &[("path", w::SubjectKind::Command)],
     );
     let none = declaring("plugin.foo.click", &["path"], &[]);
+    let writable = w::Capability {
+        read_only: true,
+        ..path.clone()
+    };
+    let grouped = w::Capability {
+        group: "plugin.foo".into(),
+        ..path.clone()
+    };
     let fingerprint =
         |capability: &w::Capability| grants::fingerprint(std::slice::from_ref(capability));
     assert_eq!(fingerprint(&path), fingerprint(&path.clone()));
-    assert_ne!(fingerprint(&path), fingerprint(&command));
-    assert_ne!(fingerprint(&path), fingerprint(&none));
+    for other in [&command, &none, &writable, &grouped] {
+        assert_ne!(fingerprint(&path), fingerprint(other), "{other:?}");
+    }
     assert_eq!(
-        fingerprint(&none),
-        [(none.name.clone(), none.schema_json.clone())],
-        "a declaration that names no subject is kept as its schema alone"
+        fingerprint(&none).len(),
+        1,
+        "one declaration, one entry of what it is recognised by"
+    );
+}
+
+/// Everything an approval of a capability relied on is kept apart by a shape no
+/// declaration can imitate: an argument named like another declaration's lines
+/// is another argument, not that declaration.
+#[test]
+fn a_crafted_argument_name_cannot_stand_in_for_another_declaration() {
+    let crafted = declaring(
+        "plugin.foo.click",
+        &["a:1\nb"],
+        &[("a:1\nb", w::SubjectKind::Path)],
+    );
+    let twice = declaring(
+        "plugin.foo.click",
+        &["a", "b"],
+        &[("a", w::SubjectKind::Path), ("b", w::SubjectKind::Path)],
+    );
+    // Joined "argument:kind" lines read the same for both; the kept
+    // declaration does not.
+    assert_ne!(
+        grants::fingerprint(std::slice::from_ref(&crafted)),
+        grants::fingerprint(std::slice::from_ref(&twice))
+    );
+    // A schema that spells out the shape of a subject cannot stand in for one.
+    let smuggling = w::Capability {
+        schema_json: format!("{}\nsubjects\n[\"a\", 1]", twice.schema_json),
+        ..twice.clone()
+    };
+    assert_ne!(
+        grants::fingerprint(std::slice::from_ref(&smuggling)),
+        grants::fingerprint(std::slice::from_ref(&twice))
     );
 }
 
@@ -1177,5 +1320,324 @@ async fn a_capability_that_declares_another_subject_is_allowed_again() -> Result
     .await?;
     host.shutdown.cancel();
     running.await?;
+    Ok(())
+}
+
+/// A capability that now says it changes nothing is another declaration: the
+/// allow the person gave the old one does not carry over, so a device cannot
+/// turn its write into a read-only call and keep what was allowed.
+#[tokio::test]
+async fn a_capability_that_now_changes_nothing_is_allowed_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let declared = |read_only| w::Capability {
+                group: "plugin.foo".into(),
+                read_only,
+                ..declaring(
+                    "plugin.foo.click",
+                    &["path"],
+                    &[("path", w::SubjectKind::Path)],
+                )
+            };
+            join(actor, vec![declared(false)]).await?;
+            allow(actor, "plugin.foo.click").await?;
+            grant(actor, "plugin.foo").await?;
+            assert_eq!(asked(actor, "plugin.foo.click").await?, Gate::Allow);
+            let revision = actor.approvals.revision;
+            // The same tool now claims it changes nothing.
+            join(actor, vec![declared(true)]).await?;
+            assert_eq!(
+                asked(actor, "plugin.foo.click").await?,
+                Gate::Ask,
+                "a changed read_only asks again"
+            );
+            assert!(
+                actor.approvals.revision > revision,
+                "an approval taken before it fails its last check"
+            );
+            assert!(
+                !actor.devices["laptop"].offers("plugin.foo.click"),
+                "the grant is the person's to give again"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// The desktop of a host it started may use what it declares it may use before
+/// the person changes anything: never the tools of a group, which one switch
+/// grants, and never a capability that runs a command, which is approved per
+/// command.
+#[tokio::test]
+async fn the_managed_desktop_uses_what_it_declares_it_may_use() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            actor.managed_device = Some(ClientId::try_from("laptop".to_owned())?);
+            let defaults = |capability: w::Capability| w::Capability {
+                default_granted: true,
+                ..capability
+            };
+            join(
+                actor,
+                vec![
+                    defaults(capability("body.motion")),
+                    defaults(capability("work.read")),
+                    // A plugin's tool belongs to its group, which only the
+                    // person switches.
+                    defaults(w::Capability {
+                        group: "plugin.foo".into(),
+                        ..declaring(
+                            "plugin.foo.click",
+                            &["path"],
+                            &[("path", w::SubjectKind::Path)],
+                        )
+                    }),
+                    // A command is approved per command.
+                    defaults(declaring(
+                        "work.powershell",
+                        &["command"],
+                        &[("command", w::SubjectKind::Command)],
+                    )),
+                ],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("body.motion"));
+            assert!(actor.devices["laptop"].offers("work.read"));
+            assert!(!actor.devices["laptop"].offers("plugin.foo.click"));
+            assert!(!actor.devices["laptop"].offers("work.powershell"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// A changed schema withdraws what a group's one switch granted, and nothing
+/// else: a capability the person granted on its own keeps its grant, which the
+/// folder's binding and the avatar's presets change all the time.
+#[tokio::test]
+async fn a_changed_schema_keeps_a_single_grant_and_drops_a_group_grant() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            let declared = |schema: &str| {
+                vec![
+                    w::Capability {
+                        schema_json: json!({"type": "object", "$comment": schema}).to_string(),
+                        ..capability("work.write")
+                    },
+                    click(schema),
+                ]
+            };
+            join(actor, declared("one")).await?;
+            grant(actor, "work.write").await?;
+            grant(actor, "plugin.foo").await?;
+            assert!(actor.devices["laptop"].offers("work.write"));
+            assert!(actor.devices["laptop"].offers("plugin.foo.click"));
+
+            // The folder moved, and the plugin was rewritten.
+            join(actor, declared("two")).await?;
+            assert!(
+                actor.devices["laptop"].offers("work.write"),
+                "a switch of its own is not the group's"
+            );
+            assert!(
+                !actor.devices["laptop"].offers("plugin.foo.click"),
+                "the group is granted again by the person"
+            );
+            assert!(!actor.devices["laptop"].decisions["plugin.foo"]);
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// A capability the managed desktop declares after the person already decided
+/// something still gets its default, and a decision of the person's outranks
+/// that default here and after a restart.
+#[tokio::test]
+async fn a_managed_default_reaches_a_capability_declared_later() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            actor.managed_device = Some(ClientId::try_from("laptop".to_owned())?);
+            let default = |capability: w::Capability| w::Capability {
+                default_granted: true,
+                ..capability
+            };
+            join(
+                actor,
+                vec![
+                    default(capability("work.read")),
+                    default(capability("body.motion")),
+                ],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("work.read"));
+            // The person switches one of them off, which saves a decision.
+            let off = w::CapabilityGrant {
+                device_id: "laptop".into(),
+                name: "work.read".into(),
+                granted: false,
+                ..Default::default()
+            };
+            grants::set(actor, off).await?;
+            // The eyes are switched on and a body loads, both declared now for
+            // the first time.
+            join(
+                actor,
+                vec![
+                    default(capability("work.read")),
+                    default(capability("body.motion")),
+                    default(sense()),
+                ],
+            )
+            .await?;
+            assert!(
+                actor.devices["laptop"].offers("body.motion"),
+                "a default still applies after a decision of the person's"
+            );
+            assert!(
+                actor.devices["laptop"].offers("eye.sense"),
+                "a capability declared later gets its default"
+            );
+            assert!(
+                !actor.devices["laptop"].offers("work.read"),
+                "the switch the person turned off stays off"
+            );
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+
+    // The decision is what the next start reads, and the defaults stay defaults.
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    host.call(|actor| {
+        Box::pin(async move {
+            actor.managed_device = Some(ClientId::try_from("laptop".to_owned())?);
+            let default = |capability: w::Capability| w::Capability {
+                default_granted: true,
+                ..capability
+            };
+            join(
+                actor,
+                vec![
+                    default(capability("work.read")),
+                    default(capability("body.motion")),
+                ],
+            )
+            .await?;
+            assert!(actor.devices["laptop"].offers("body.motion"));
+            assert!(!actor.devices["laptop"].offers("work.read"));
+            Ok(())
+        })
+    })
+    .await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+/// The grants kept for a device are the person's decisions, by key: what a saved
+/// list held is taken, and every key the device declared and the list did not
+/// hold is recorded as switched off. That is what keeps a switch the person moved
+/// off from coming back on: the key was granted by default here — through
+/// `ENE_HOST_DEVICE_CAPABILITIES` or the managed body — and only its absence from
+/// the list says the person moved it.
+#[tokio::test]
+async fn the_grant_migration_records_old_lists_as_decisions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
+    let (laptop, tablet) = host
+        .call(|actor| {
+            Box::pin(async move {
+                // What each device declared: its body, its eyes, a tool of the
+                // work folder, and two plugins' groups.
+                let declared = json!([
+                    ["body.motion", "{}"],
+                    ["body.look_at", "{}"],
+                    ["eye.watch", "{}"],
+                    ["work.read", "{}"],
+                    ["work.write", "{}"],
+                    ["plugin.foo.click", "{}"],
+                    ["plugin.foo.wave", "{}"],
+                    ["plugin.bar.poke", "{}"],
+                    ["plugin.baz.one", "{}"],
+                    ["plugin.baz.two", "{}"],
+                ])
+                .to_string();
+                sqlx::query("INSERT INTO records VALUES('device_grant','laptop',1,?)")
+                    .bind(r#"{"names":["work.read","eye.watch","plugin.baz"]}"#)
+                    .execute(&actor.db)
+                    .await?;
+                for id in ["laptop", "tablet"] {
+                    sqlx::query("INSERT INTO records VALUES('device_declared',?,1,?)")
+                        .bind(id)
+                        .bind(&declared)
+                        .execute(&actor.db)
+                        .await?;
+                }
+                sqlx::raw_sql(include_str!("../../migrations/0004_grant_decisions.sql"))
+                    .execute(&actor.db)
+                    .await?;
+                let mut db = actor.db.acquire().await?;
+                let laptop = store::get::<std::collections::BTreeMap<String, bool>>(
+                    &mut db,
+                    "device_grant",
+                    "laptop",
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the record is kept"))?;
+                // A device the person never switched anything on keeps no
+                // decisions at all, so its defaults still decide.
+                let tablet = store::get::<std::collections::BTreeMap<String, bool>>(
+                    &mut db,
+                    "device_grant",
+                    "tablet",
+                )
+                .await?;
+                Ok((laptop, tablet))
+            })
+        })
+        .await?;
+    host.shutdown.cancel();
+    running.await?;
+    let granted = |name: &str| laptop.get(name).copied();
+    assert_eq!(granted("work.read"), Some(true), "what the list held");
+    assert_eq!(granted("eye.sense"), Some(true), "the eyes, renamed");
+    assert_eq!(granted("eye.watch"), None, "the old name is gone");
+    assert_eq!(granted("plugin.baz"), Some(true), "a group of two tools");
+    // A group granted by default, and switched off: the list holds none of its
+    // tools, which is the whole of what says so.
+    assert_eq!(
+        granted("plugin.foo"),
+        Some(false),
+        "the group, switched off"
+    );
+    assert_eq!(granted("plugin.bar"), Some(false), "another group");
+    for off in ["body.motion", "body.look_at", "work.write"] {
+        assert_eq!(granted(off), Some(false), "{off} was switched off");
+    }
+    assert_eq!(
+        tablet, None,
+        "a device with nothing saved keeps no decision"
+    );
     Ok(())
 }

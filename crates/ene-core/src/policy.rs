@@ -201,10 +201,28 @@ impl PermissionIntent {
     }
 }
 
-/// A declared path with `\` folded to `/` and a leading `./` stripped.
+/// A declared path as the workspace opens it, so no rule is escaped by its
+/// spelling: `\` is folded to `/`, and every `.` or empty segment is dropped, so
+/// `././private/x`, `private/./x` and `private//x` are one text. A leading `/`,
+/// and the `//` of a UNC path, stays, so an absolute path is never read as a
+/// relative one. `..` stays as written: an allow already refuses it.
 fn normalized_path(path: &str) -> String {
     let path = path.replace('\\', "/");
-    path.strip_prefix("./").unwrap_or(&path).to_owned()
+    let (root, rest) = match path.strip_prefix("//") {
+        Some(rest) => ("//", rest),
+        None => match path.strip_prefix('/') {
+            Some(rest) => ("/", rest),
+            None => ("", path.as_str()),
+        },
+    };
+    let kept: Vec<&str> = rest
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let mut normalized = String::with_capacity(path.len());
+    normalized.push_str(root);
+    normalized.push_str(&kept.join("/"));
+    normalized
 }
 
 /// A saved rule: `receiver: operation(pattern)` with an effect, bound to exactly
@@ -263,10 +281,15 @@ impl Rule {
             return true;
         }
         let subjects: Vec<String> = intent.subjects.iter().map(Subject::text).collect();
-        let Ok(glob) = GlobBuilder::new(&self.pattern).build() else {
+        // An allow stays case-sensitive and reads its subjects as declared,
+        // since it is the person's own statement of what may run unattended. An
+        // ask or a deny reads both the pattern and the subject with Windows
+        // separators folded, and matches as the file systems of Windows and
+        // macOS read a name, where case never separates two files: a deny meant
+        // to catch `del C:\*` catches `del C:/tmp/x` too.
+        let Some(glob) = matcher(&self.pattern, self.effect != RuleEffect::Allow) else {
             return self.effect != RuleEffect::Allow;
         };
-        let glob = glob.compile_matcher();
         match self.effect {
             RuleEffect::Allow => {
                 !subjects.is_empty()
@@ -274,16 +297,32 @@ impl Rule {
                         !subject.split('/').any(|part| part == "..") && glob.is_match(subject)
                     })
             }
-            RuleEffect::Ask | RuleEffect::Deny => {
-                subjects.iter().any(|subject| glob.is_match(subject))
-            }
+            RuleEffect::Ask | RuleEffect::Deny => subjects
+                .iter()
+                .any(|subject| glob.is_match(slashed(subject))),
         }
     }
 }
 
 /// Whether a rule pattern is well formed.
 pub fn valid_pattern(pattern: &str) -> bool {
-    pattern.is_empty() || GlobBuilder::new(pattern).build().is_ok()
+    pattern.is_empty() || matcher(pattern, false).is_some()
+}
+
+/// A pattern or a subject with `\` folded to `/`, the way a declared path is
+/// written: a rule typed with Windows separators would otherwise be an escape
+/// and match nothing, and a command that names one would never be caught.
+fn slashed(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
+/// The glob a rule pattern names, matched case-sensitively or not.
+fn matcher(pattern: &str, case_insensitive: bool) -> Option<globset::GlobMatcher> {
+    GlobBuilder::new(&slashed(pattern))
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()
+        .map(|glob| glob.compile_matcher())
 }
 
 fn operation_matches(pattern: &str, operation: &str) -> bool {
@@ -317,7 +356,10 @@ pub fn evaluate(intent: &PermissionIntent, rules: &[Rule], mode: Mode) -> Gate {
         Some(RuleEffect::Deny) => Gate::Deny,
         Some(RuleEffect::Ask) => Gate::Ask,
         Some(RuleEffect::Allow) => Gate::Allow,
-        None if intent.is_read_only() || mode == Mode::Full => Gate::Allow,
+        None if mode == Mode::Full => Gate::Allow,
+        // A call that runs a command is never read-only, whatever the tool that
+        // offers it declares: a command is approved per command, on a card.
+        None if intent.is_read_only() && !intent.runs_command() => Gate::Allow,
         None if mode == Mode::Auto => Gate::Assess,
         None => Gate::Ask,
     }
@@ -338,20 +380,15 @@ pub struct RunGrant {
 impl RunGrant {
     /// The grant an "allow for this run" records: one call of one run.
     #[must_use]
-    pub fn of(
-        companion: &str,
-        run: &str,
-        revision: u64,
-        receiver: &str,
-        operation: &str,
-        device: &str,
-    ) -> Self {
+    pub fn of(companion: &str, run: &str, revision: u64, intent: &PermissionIntent) -> Self {
         Self {
             companion: companion.to_owned(),
             run: run.to_owned(),
-            receiver: receiver.to_owned(),
-            operation: operation.to_owned(),
-            device: device.to_owned(),
+            receiver: intent.receiver().to_owned(),
+            operation: intent.operation().to_owned(),
+            device: intent
+                .device()
+                .map_or_else(String::new, |(device, _)| device.clone()),
             revision,
         }
     }
@@ -588,6 +625,95 @@ mod tests {
         Ok(())
     }
 
+    /// A call that runs a command is never read-only, whatever the tool offering
+    /// it declares: a command is approved per command, so it raises a card.
+    #[test]
+    fn a_read_only_call_that_runs_a_command_still_asks() -> Result<()> {
+        let running = intent("work.run", json!({"command": "rm -rf build"}))?
+            .risk(Risk::ReadOnly)
+            .subject(Subject::Command(vec![
+                "rm".into(),
+                "-rf".into(),
+                "build".into(),
+            ]));
+        assert!(running.is_read_only(), "the tool declared it so");
+        assert!(running.runs_command(), "but it runs a command");
+        assert_eq!(gate(&running, &[]), Gate::Ask);
+        assert_eq!(evaluate(&running, &[], Mode::Auto), Gate::Assess);
+        // A read-only call that runs nothing keeps the shortcut.
+        let reading = intent("work.read", json!({"path": "notes.md"}))?
+            .risk(Risk::ReadOnly)
+            .subject(Subject::Path("notes.md".into()));
+        assert_eq!(gate(&reading, &[]), Gate::Allow);
+        Ok(())
+    }
+
+    /// A declared path is one text however it is spelled, so `./`, a `.` segment
+    /// or a doubled separator cannot spell its way past a rule: what a person
+    /// denies, asks about or allows is what the workspace opens.
+    #[test]
+    fn a_declared_path_is_one_text_however_it_is_spelled() -> Result<()> {
+        let spellings = [
+            "private/notes.md",
+            "./private/notes.md",
+            "././private/notes.md",
+            "private/./notes.md",
+            "private//notes.md",
+            "./private//./notes.md",
+            r"private\notes.md",
+            r".\private\notes.md",
+        ];
+        for spelling in spellings {
+            let call = intent("work.read", json!({"path": spelling}))?
+                .subject(Subject::Path(spelling.into()));
+            assert_eq!(
+                call.subjects(),
+                [Subject::Path("private/notes.md".into())],
+                "{spelling}"
+            );
+            for (effect, expected) in [
+                (RuleEffect::Deny, Gate::Deny),
+                (RuleEffect::Ask, Gate::Ask),
+                (RuleEffect::Allow, Gate::Allow),
+            ] {
+                let cover = [rule("work.read", "private/*", effect)];
+                assert_eq!(gate(&call, &cover), expected, "{spelling} {effect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The root of an absolute, drive or UNC path is what keeps it that: folding
+    /// a separator or dropping a `.` segment never turns one into a path inside
+    /// the workspace.
+    #[test]
+    fn an_absolute_drive_or_unc_path_keeps_its_root() -> Result<()> {
+        for (spelled, normalized) in [
+            ("/./etc/hosts", "/etc/hosts"),
+            ("//etc/hosts", "//etc/hosts"),
+            ("././etc/hosts", "etc/hosts"),
+            ("etc//hosts", "etc/hosts"),
+            (r"\\server\share\.\x", "//server/share/x"),
+            (r"C:\tmp\.\x.txt", "C:/tmp/x.txt"),
+            ("C://tmp//x.txt", "C:/tmp/x.txt"),
+            ("src/../.env", "src/../.env"),
+            (".", ""),
+        ] {
+            assert_eq!(normalized_path(spelled), normalized, "{spelled}");
+        }
+        // An absolute path is still caught by a rule about absolute paths.
+        let outside = intent("work.read", json!({"path": "/./etc/hosts"}))?
+            .subject(Subject::Path("/./etc/hosts".into()));
+        assert_eq!(
+            outside.subjects(),
+            [Subject::Path("/etc/hosts".into())],
+            "still absolute"
+        );
+        let denied = [rule("work.*", "/etc/*", RuleEffect::Deny)];
+        assert_eq!(gate(&outside, &denied), Gate::Deny);
+        Ok(())
+    }
+
     #[test]
     fn saved_rules_drop_an_allow_whose_arguments_do_not_parse() -> Result<()> {
         let saved = |arguments_json: &str, effect| {
@@ -629,7 +755,7 @@ mod tests {
         ] {
             assert_eq!(run_grant_applies(call, rules, run), applies, "{call:?}");
         }
-        let grant = RunGrant::of("ene", "run", 7, "mcp/server-a", "click", "");
+        let grant = RunGrant::of("ene", "run", 7, &click);
         let built = (grant.companion.as_str(), grant.run.as_str(), grant.revision);
         assert_eq!(built, ("ene", "run", 7));
         assert_eq!(grant.receiver, "mcp/server-a");
@@ -639,13 +765,16 @@ mod tests {
         );
         // Another run, call, receiver, device, companion or revision is another
         // grant, and only an exact one covers.
+        let typed = PermissionIntent::new("mcp/server-a", "type", Map::new())?;
+        let elsewhere = PermissionIntent::new("mcp/other", "click", Map::new())?;
+        let on_laptop = click.clone().on_device("laptop", 1);
         for other in [
-            RunGrant::of("ene", "other", 7, "mcp/server-a", "click", ""),
-            RunGrant::of("ene", "run", 7, "mcp/server-a", "type", ""),
-            RunGrant::of("ene", "run", 7, "mcp/other", "click", ""),
-            RunGrant::of("ene", "run", 7, "mcp/server-a", "click", "laptop"),
-            RunGrant::of("other", "run", 7, "mcp/server-a", "click", ""),
-            RunGrant::of("ene", "run", 6, "mcp/server-a", "click", ""),
+            RunGrant::of("ene", "other", 7, &click),
+            RunGrant::of("ene", "run", 7, &typed),
+            RunGrant::of("ene", "run", 7, &elsewhere),
+            RunGrant::of("ene", "run", 7, &on_laptop),
+            RunGrant::of("other", "run", 7, &click),
+            RunGrant::of("ene", "run", 6, &click),
         ] {
             assert_ne!(grant, other, "another call of the run");
         }
@@ -681,9 +810,7 @@ mod tests {
             let bare = evaluate(&plain, &deny, mode);
             assert_eq!(bare, evaluate(&dressed, &deny, mode), "{mode:?}");
         }
-        let grant = |call: &PermissionIntent| {
-            RunGrant::of("ene", "run", 7, call.receiver(), call.operation(), "")
-        };
+        let grant = |call: &PermissionIntent| RunGrant::of("ene", "run", 7, call);
         assert_eq!(grant(&plain), grant(&dressed));
         // The policy model never sees display text.
         let plain_payload = assessment::payload(&plain, "request", "policy")?;
@@ -711,5 +838,66 @@ mod tests {
         for text in ["いいよ、ついでにメールも", "approve card-1 please", "ok"] {
             assert_eq!(dialogue_answer(text), None, "{text}");
         }
+    }
+
+    /// A pattern is read the way a declared path is written: a rule typed with
+    /// Windows separators matches the `/` a subject normalises to, instead of
+    /// reading as an escape and matching nothing.
+    #[test]
+    fn a_pattern_typed_with_windows_separators_matches_the_declared_path() -> Result<()> {
+        let secret = intent("work.read", json!({"path": "secrets/key.txt"}))?
+            .subject(Subject::Path(r"secrets\key.txt".into()));
+        assert!(valid_pattern(r"secrets\*.txt"), "a rule the editor accepts");
+        for (pattern, reached) in [
+            // Read as an escape, `\*` would be a literal star and match nothing.
+            (r"secrets\*", Gate::Deny),
+            (r"secrets\*.txt", Gate::Deny),
+            (r"other\*.txt", Gate::Ask),
+        ] {
+            let rules = [rule("work.*", pattern, RuleEffect::Deny)];
+            assert_eq!(gate(&secret, &rules), reached, "{pattern}");
+        }
+        // Both spellings of the same pattern cover the same call.
+        let windows = [rule("work.*", r"secrets\*.txt", RuleEffect::Ask)];
+        let slashes = [rule("work.*", "secrets/*.txt", RuleEffect::Ask)];
+        assert_eq!(gate(&secret, &windows), gate(&secret, &slashes));
+        Ok(())
+    }
+
+    /// A deny or an ask matches as the file systems of Windows and macOS read a
+    /// name, where case never separates two files; an allow is the person's own
+    /// statement and stays exact.
+    #[test]
+    fn an_ask_or_deny_matches_case_insensitively_and_an_allow_does_not() -> Result<()> {
+        let upper = intent("work.read", json!({"path": "Secrets/KEY.txt"}))?
+            .subject(Subject::Path("Secrets/KEY.txt".into()));
+        for (effect, expected) in [(RuleEffect::Ask, Gate::Ask), (RuleEffect::Deny, Gate::Deny)] {
+            let caught = [rule("work.*", "secrets/*.txt", effect)];
+            assert_eq!(gate(&upper, &caught), expected, "{effect:?}");
+        }
+        let allow = [rule("work.*", "secrets/*.txt", RuleEffect::Allow)];
+        assert_eq!(gate(&upper, &allow), Gate::Ask, "an allow stays exact");
+        let exact = [rule("work.*", "Secrets/KEY.txt", RuleEffect::Allow)];
+        assert_eq!(gate(&upper, &exact), Gate::Allow);
+        Ok(())
+    }
+
+    /// A command names its paths the way the shell that runs it does, so an ask
+    /// or a deny folds a command's separators too: a pattern a person typed with
+    /// Windows separators catches the command it names.
+    #[test]
+    fn an_ask_or_deny_catches_a_command_typed_with_windows_separators() -> Result<()> {
+        let command = intent("work.powershell", json!({"command": r"del C:\tmp\x.txt"}))?
+            .subject(Subject::Command(vec!["del".into(), r"C:\tmp\x.txt".into()]));
+        for (effect, expected) in [(RuleEffect::Ask, Gate::Ask), (RuleEffect::Deny, Gate::Deny)] {
+            let caught = [rule("work.*", r"del C:\*", effect)];
+            assert_eq!(gate(&command, &caught), expected, "{effect:?}");
+        }
+        // The same rule typed with `/` catches it too: both spellings are one.
+        let slashed = [rule("work.*", "del C:/*", RuleEffect::Deny)];
+        assert_eq!(gate(&command, &slashed), Gate::Deny);
+        let elsewhere = [rule("work.*", r"del D:\*", RuleEffect::Deny)];
+        assert_eq!(gate(&command, &elsewhere), Gate::Ask, "another drive");
+        Ok(())
     }
 }

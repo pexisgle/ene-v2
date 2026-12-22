@@ -1,5 +1,5 @@
-//! Foreground-window observation: the `eye.watch` rules, the periodic sample
-//! and the avatar touches the renderer reports.
+//! Foreground-window observation: the window watches the host keeps, the
+//! periodic sample and the avatar touches the renderer reports.
 
 use super::*;
 use std::sync::Arc;
@@ -15,25 +15,14 @@ const IDLE_THRESHOLD: u64 = 120;
 /// Interactions of one companion closer together than this are one report.
 const TOUCH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The `eye.watch` rule exactly as the host dispatches it.
-#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Rule {
-    /// A substring or regular expression matched against the window title or app id.
-    target_pattern: String,
-    match_kind: MatchKind,
-    notify_on: NotifyOn,
-    enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+/// Which part of a window a rule's pattern is read against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatchKind {
     Title,
     AppId,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NotifyOn {
     Focus,
@@ -76,17 +65,25 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    /// Parses the rule the host dispatched; a disabled rule clears the watch.
-    pub(crate) fn parse(args: Value) -> Result<Option<Self>> {
-        let rule: Rule = serde_json::from_value(args)?;
-        if !rule.enabled {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            match_kind: rule.match_kind,
-            notify_on: rule.notify_on,
+    /// Reads one watch the host keeps. The host sends the watches a companion
+    /// keeps, so a rule it clears never reaches this device.
+    pub(crate) fn parse(rule: &w::WatchRule) -> Option<Self> {
+        let match_kind = match rule.match_kind.as_known()? {
+            w::WatchMatch::Title => MatchKind::Title,
+            w::WatchMatch::AppId => MatchKind::AppId,
+            w::WatchMatch::Unspecified => return None,
+        };
+        let notify_on = match rule.notify_on.as_known()? {
+            w::WatchTrigger::Focus => NotifyOn::Focus,
+            w::WatchTrigger::Blur => NotifyOn::Blur,
+            w::WatchTrigger::TitleChange => NotifyOn::TitleChange,
+            w::WatchTrigger::Unspecified => return None,
+        };
+        Some(Self {
+            match_kind,
+            notify_on,
             target: Target::new(&rule.target_pattern),
-        }))
+        })
     }
 
     /// Whether the observed window matches this rule's target.
@@ -133,10 +130,7 @@ impl Watches {
             rules
                 .rules
                 .iter()
-                .filter_map(|rule| {
-                    let args = serde_json::from_str(&rule.arguments_json).ok()?;
-                    Some((rule.id.clone(), Watch::parse(args).ok()??))
-                })
+                .filter_map(|rule| Some((rule.id.clone(), Watch::parse(rule)?)))
                 .collect(),
         )
     }
@@ -166,7 +160,7 @@ impl Watches {
 /// The rules the host registered; empty means nothing is watched.
 pub(crate) type WatchState = Arc<parking_lot::Mutex<Watches>>;
 
-/// Whether this desktop can provide the foreground window required by `eye.watch`.
+/// Whether this desktop can provide the foreground window the sense reports.
 pub(crate) fn supported() -> bool {
     #[cfg(windows)]
     {
@@ -184,15 +178,15 @@ pub(crate) fn supported() -> bool {
     }
 }
 
-/// The `eye.watch` declaration this client publishes when the eyes are on.
-pub(crate) fn watch_capability() -> w::Capability {
+/// The sense this desktop declares while the eyes are on: it reports the
+/// foreground window by itself, and nothing calls it.
+pub(crate) fn sense_capability() -> w::Capability {
     w::Capability {
-        name: "eye.watch".into(),
-        description: "Watch for a window becoming active, losing focus, or changing title, and \
-                      report it as soon as it matches."
-            .into(),
-        schema_json: capability_schema::<Rule>().to_string(),
-        read_only: true,
+        name: "eye.sense".into(),
+        title: "画面を見る".into(),
+        source: "本体".into(),
+        sense: true,
+        schema_json: json!({"type": "object"}).to_string(),
         ..Default::default()
     }
 }
@@ -219,7 +213,7 @@ fn observation_text(sample: &Sample, trigger: Option<NotifyOn>) -> String {
 }
 
 /// The channels the observer reacts to: who is watching, the desktop toggle,
-/// the loaded plugins and the `eye.watch` rule the host registered.
+/// the loaded plugins and the window watches the host keeps.
 pub(super) struct Sources {
     pub(super) active: watch::Receiver<Vec<w::Activation>>,
     pub(super) enabled: watch::Receiver<bool>,
@@ -574,15 +568,15 @@ mod tests {
         }
     }
 
-    fn rule(notify_on: &str) -> Watch {
-        Watch::parse(json!({
-            "target_pattern": "ene",
-            "match_kind": "title",
-            "notify_on": notify_on,
-            "enabled": true,
-        }))
-        .expect("a parsed watch rule")
-        .expect("an enabled rule")
+    /// One watch as the host sends it: what it keeps is what this device reads.
+    fn rule(target: &str, notify_on: w::WatchTrigger) -> Watch {
+        Watch::parse(&w::WatchRule {
+            target_pattern: target.into(),
+            match_kind: w::WatchMatch::Title.into(),
+            notify_on: notify_on.into(),
+            ..Default::default()
+        })
+        .expect("a watch this device reads")
     }
 
     #[cfg(target_os = "linux")]
@@ -631,7 +625,7 @@ mod tests {
 
     #[test]
     fn a_watch_rule_fires_only_on_the_watched_transition() {
-        let focus = rule("focus");
+        let focus = rule("ene", w::WatchTrigger::Focus);
         assert_eq!(
             focus.fires(None, &window("ene — main")),
             Some(NotifyOn::Focus)
@@ -644,13 +638,13 @@ mod tests {
             focus.fires(Some(&window("other")), &window("ene")),
             Some(NotifyOn::Focus)
         );
-        let blur = rule("blur");
+        let blur = rule("ene", w::WatchTrigger::Blur);
         assert_eq!(
             blur.fires(Some(&window("ene")), &window("other")),
             Some(NotifyOn::Blur)
         );
         assert_eq!(blur.fires(Some(&window("other")), &window("ene")), None);
-        let title = rule("title_change");
+        let title = rule("ene", w::WatchTrigger::TitleChange);
         assert_eq!(
             title.fires(Some(&window("ene — a")), &window("ene — b")),
             Some(NotifyOn::TitleChange)
@@ -663,26 +657,12 @@ mod tests {
 
     #[test]
     fn a_pattern_that_is_not_regex_is_matched_as_a_substring() {
-        let substring = Watch::parse(json!({
-            "target_pattern": "(unclosed",
-            "match_kind": "title",
-            "notify_on": "focus",
-            "enabled": true,
-        }))
-        .expect("a parsed rule")
-        .expect("an enabled rule");
+        let substring = rule("(unclosed", w::WatchTrigger::Focus);
         assert_eq!(
             substring.fires(None, &window("Code — (UNCLOSED group")),
             Some(NotifyOn::Focus)
         );
-        let anchored = Watch::parse(json!({
-            "target_pattern": "^ene\\b",
-            "match_kind": "title",
-            "notify_on": "focus",
-            "enabled": true,
-        }))
-        .expect("a parsed rule")
-        .expect("an enabled rule");
+        let anchored = rule(r"^ene\b", w::WatchTrigger::Focus);
         assert_eq!(
             anchored.fires(None, &window("ENE — main")),
             Some(NotifyOn::Focus)
@@ -690,33 +670,36 @@ mod tests {
         assert_eq!(anchored.fires(None, &window("the ene app")), None);
     }
 
+    /// The host sends the watches a companion keeps, so a rule this device
+    /// cannot read is one it leaves out: nothing of it is guessed.
     #[test]
-    fn a_disabled_watch_rule_clears_the_rule() {
-        let cleared = Watch::parse(json!({
-            "target_pattern": "ene",
-            "match_kind": "title",
-            "notify_on": "focus",
-            "enabled": false,
-        }))
-        .expect("a parsed rule");
-        assert!(cleared.is_none());
+    fn a_watch_this_device_cannot_read_is_left_out() {
+        let unknown = w::WatchRule {
+            target_pattern: "ene".into(),
+            match_kind: 9.into(),
+            notify_on: w::WatchTrigger::Focus.into(),
+            ..Default::default()
+        };
+        assert!(Watch::parse(&unknown).is_none());
+        let unfired = w::WatchRule {
+            notify_on: w::WatchTrigger::Unspecified.into(),
+            ..unknown
+        };
+        assert!(Watch::parse(&unfired).is_none());
     }
 
     #[test]
-    fn the_watch_declaration_is_an_object_schema() {
-        let capability = watch_capability();
-        assert_eq!(capability.name, "eye.watch");
+    fn the_sense_is_declared_as_something_nothing_calls() {
+        let capability = sense_capability();
+        assert!(capability.sense && !capability.dialogue && !capability.immediate);
+        assert_eq!(capability.title, "画面を見る");
         let schema: Value = serde_json::from_str(&capability.schema_json).expect("schema JSON");
-        assert_eq!(schema["type"], json!("object"));
-        let validator = jsonschema::validator_for(&schema).expect("valid watch schema");
-        let sample =
-            json!({"target_pattern":"ene","match_kind":"title","notify_on":"focus","enabled":true});
-        assert!(validator.is_valid(&sample));
-        for field in ["target_pattern", "match_kind", "notify_on", "enabled"] {
-            let mut missing = sample.clone();
-            missing.as_object_mut().unwrap().remove(field);
-            assert!(!validator.is_valid(&missing));
-        }
+        assert_eq!(schema, json!({"type": "object"}));
+        assert!(
+            jsonschema::validator_for(&schema)
+                .expect("valid sense schema")
+                .is_valid(&json!({}))
+        );
     }
 
     #[tokio::test]
@@ -775,13 +758,9 @@ mod tests {
     fn every_rule_a_window_fires_is_reported() {
         let rule = |id: &str, target: &str| w::WatchRule {
             id: id.into(),
-            arguments_json: json!({
-                "target_pattern": target,
-                "match_kind": "title",
-                "notify_on": "focus",
-                "enabled": true,
-            })
-            .to_string(),
+            target_pattern: target.into(),
+            match_kind: w::WatchMatch::Title.into(),
+            notify_on: w::WatchTrigger::Focus.into(),
             ..Default::default()
         };
         let watches = Watches::parse(&w::WatchRules {

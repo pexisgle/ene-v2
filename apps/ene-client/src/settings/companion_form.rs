@@ -232,38 +232,28 @@ fn avatar_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyE
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .child(
-            div()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink_muted)
-                        .child(*label),
-                )
-                .child(div().h_flex().gap(px(6.)).child(widgets::action_button(
-                    "pick-vrm",
-                    "ファイルを選ぶ",
-                    ButtonStyle::new(Tone::Soft),
-                    cx,
-                    move |window, gpui, cx| {
-                        window.pick_path_for_field(
-                            index,
-                            gpui::PathPromptOptions {
-                                files: true,
-                                directories: false,
-                                multiple: false,
-                                prompt: Some("VRM ファイルを選ぶ".into()),
-                            },
-                            gpui,
-                            cx,
-                        );
-                    },
-                ))),
-        )
+        .child(widgets::row(
+            widgets::caption(label.clone(), &theme),
+            widgets::action_button(
+                "pick-vrm",
+                "ファイルを選ぶ",
+                ButtonStyle::new(Tone::Soft),
+                cx,
+                move |window, gpui, cx| {
+                    window.pick_path_for_field(
+                        index,
+                        gpui::PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("VRM ファイルを選ぶ".into()),
+                        },
+                        gpui,
+                        cx,
+                    );
+                },
+            ),
+        ))
         .child(input.render())
         .into_any_element()
 }
@@ -294,26 +284,16 @@ fn voice_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyEl
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .child(
-            div()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink_muted)
-                        .child(*label),
-                )
-                .child(widgets::action_button(
-                    "character-voice-refresh",
-                    "話者一覧を取得",
-                    ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
-                    cx,
-                    |window, _, cx| window.request_speakers(cx),
-                )),
-        )
+        .child(widgets::row(
+            widgets::caption(label.clone(), &theme),
+            widgets::action_button(
+                "character-voice-refresh",
+                "話者一覧を取得",
+                ButtonStyle::new(Tone::Ghost).icon(Icon::RefreshCw),
+                cx,
+                |window, _, cx| window.request_speakers(cx),
+            ),
+        ))
         .when(!empty, |this| this.child(picker))
         .when(empty, |this| this.child(input.render()))
         .into_any_element()
@@ -355,7 +335,10 @@ fn speed_field(settings: &Settings, index: usize, cx: &Context<Window>) -> AnyEl
     let current = input.text(cx).parse::<f32>().unwrap_or(1.0);
     let down = format!("{:.2}", (current - 0.05).clamp(0.5, 2.0));
     let up = format!("{:.2}", (current + 0.05).clamp(0.5, 2.0));
-    let caption = LABELS.get(index).copied().unwrap_or(label);
+    let caption = LABELS
+        .get(index)
+        .copied()
+        .map_or_else(|| label.clone(), SharedString::from);
     widgets::labeled_field(
         caption,
         div()

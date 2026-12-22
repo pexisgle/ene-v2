@@ -1,8 +1,6 @@
-mod device_tool;
 pub(crate) mod harness;
 mod runner;
 mod status;
-mod tools;
 
 use runner::run_work;
 use status::halt_session;
@@ -12,25 +10,17 @@ use crate::{
     approval::Operation,
     error::{conflict, denied, invalid, missing},
     mcp::Mcp,
-    model::{Ask, Models, ToolOutput, truncate},
+    model::{Ask, Models, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::{
-    mind::Prompt,
+    mind::{Prompt, Stopped},
     policy::{PermissionIntent, Risk},
 };
 use ene_rpc::{self as w, model_selection::Role};
-use rig_core::{
-    completion::ToolDefinition,
-    message::{ToolCall, ToolName},
-};
-use serde_json::{Map, Value, json};
-use std::{
-    collections::{BTreeMap, hash_map::Entry},
-    sync::Arc,
-    time::Duration,
-};
+use serde_json::Value;
+use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub(crate) struct Work {
@@ -38,23 +28,6 @@ pub(crate) struct Work {
     pub active: Option<Turn>,
     last_activity: Instant,
     warned: bool,
-}
-
-/// One external tool this run offers.
-struct Tool {
-    peer: Arc<Mcp>,
-    /// The server the tool came from, as it was when the list was built. A
-    /// call is approved for this receiver, and its digest is checked again
-    /// before the call reaches the server.
-    server: crate::plugins::McpServer,
-    spec: rmcp::model::Tool,
-    read_only: bool,
-}
-
-struct WorkContext {
-    image_input: bool,
-    operation: Operation,
-    tools: BTreeMap<String, Tool>,
 }
 
 impl Work {
@@ -447,22 +420,51 @@ impl Actor {
         work.warned = false;
         true
     }
+
+    /// One run of `companion` that has not ended, as a test of the tools that
+    /// act within a run sees it.
+    #[cfg(test)]
+    pub(crate) fn test_run(&mut self, companion: &str) -> Operation {
+        let cancel = self.host.shutdown.child_token();
+        let session = w::WorkSession {
+            id: "session".into(),
+            companion_id: companion.into(),
+            ..Default::default()
+        };
+        self.work.insert(
+            session.id.clone(),
+            Work {
+                active: Some(Turn {
+                    id: "run".into(),
+                    cancel: cancel.clone(),
+                    partial_text: String::new(),
+                }),
+                ..Work::new(session)
+            },
+        );
+        Operation {
+            companion: companion.into(),
+            run: "run".into(),
+            brief: String::new(),
+            cancel,
+        }
+    }
 }
 
 /// What the person reads when a run ends on a failure of its own rather than a
 /// refusal: the cause where the turn names one, so they know what to change.
 fn failure_report(failure: &anyhow::Error) -> &'static str {
-    match failure.to_string().as_str() {
-        crate::model::TOOL_CONTEXT_EXCEEDED | "input exceeds model context" => {
+    match failure.downcast_ref::<Stopped>() {
+        Some(Stopped::ContextExceeded) => {
             "作業の途中経過が作業モデルの扱える長さを超えたため止めました。より長い文脈を扱えるモデルを作業に割り当てると続けられます。"
         }
-        crate::model::TOOL_ROUND_LIMIT => {
+        Some(Stopped::RoundLimit) => {
             "操作の回数が1回の作業の上限に達したため止めました。途中までの操作は反映されている場合があります。"
         }
-        crate::model::TOOL_CALL_AS_TEXT => {
+        Some(Stopped::CallAsText) => {
             "作業モデルが操作の指示を正しい形式で出せなかったため止めました。別のモデルを作業に割り当てると改善する場合があります。"
         }
-        _ => "作業を完了できませんでした。外部操作の結果を確認してください。",
+        None => "作業を完了できませんでした。外部操作の結果を確認してください。",
     }
 }
 
@@ -473,11 +475,15 @@ mod tests {
 
     #[test]
     fn the_work_agent_reaches_memories_and_mind_read_only() -> Result<()> {
-        let names: Vec<String> = tools::mind_tools()?
+        let mut tools = crate::tools::Toolset::new();
+        tools.push(crate::tools::memory_search()?);
+        tools.push(crate::tools::mind_read()?);
+        let names: Vec<String> = tools
+            .definitions()
             .into_iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        assert!(names.contains(&"mind_recall".to_owned()));
+        assert!(names.contains(&"memory_search".to_owned()));
         assert!(names.contains(&"mind_read".to_owned()));
         Ok(())
     }
@@ -628,14 +634,14 @@ mod tests {
                 ..Work::new(session.clone())
             },
         );
-        actor.approvals.for_run.push(ene_core::policy::RunGrant {
-            companion: "ene".into(),
-            run: "run".into(),
-            receiver: "workspace/local".into(),
-            operation: "work.write".into(),
-            device: String::new(),
-            revision: actor.approvals.revision,
-        });
+        let intent = PermissionIntent::new("workspace/local", "work.write", Default::default())
+            .expect("an intent");
+        actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
+            "ene",
+            "run",
+            actor.approvals.revision,
+            &intent,
+        ));
         let (response, _answered) = tokio::sync::oneshot::channel();
         actor.approvals.pending.insert(
             "card".into(),
@@ -646,6 +652,7 @@ mod tests {
                     run_id: "run".into(),
                     ..Default::default()
                 },
+                intent,
                 response,
             },
         );
@@ -803,11 +810,11 @@ mod tests {
 
     #[test]
     fn a_run_that_outgrew_its_context_says_so() {
-        let context = anyhow::anyhow!(crate::model::TOOL_CONTEXT_EXCEEDED);
+        let context = anyhow::Error::new(Stopped::ContextExceeded);
         assert!(failure_report(&context).contains("長さを超えた"));
-        let rounds = anyhow::anyhow!(crate::model::TOOL_ROUND_LIMIT);
+        let rounds = anyhow::Error::new(Stopped::RoundLimit);
         assert!(failure_report(&rounds).contains("上限"));
-        let as_text = anyhow::anyhow!(crate::model::TOOL_CALL_AS_TEXT);
+        let as_text = anyhow::Error::new(Stopped::CallAsText);
         assert!(failure_report(&as_text).contains("正しい形式で出せなかった"));
         let other = anyhow::anyhow!("socket closed");
         assert!(failure_report(&other).contains("外部操作の結果を確認"));

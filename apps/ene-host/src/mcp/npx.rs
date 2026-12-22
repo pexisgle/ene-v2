@@ -210,14 +210,16 @@ fn find_file_in_dirs(dirs: &[PathBuf], file_name: &str) -> Option<PathBuf> {
 async fn run_node_probe(node_exe: &Path, args: &[&OsStr]) -> Option<PathBuf> {
     let mut command = tokio::process::Command::new(node_exe);
     command.args(args);
-    let output = tokio::time::timeout(PROBE_TIMEOUT, crate::process::output(command))
+    ene_workspace::process::isolate_environment(&mut command);
+    let probe = ene_workspace::process::output_bounded(command, 16_384);
+    let output = tokio::time::timeout(PROBE_TIMEOUT, probe)
         .await
         .ok()?
         .ok()?;
-    if !output.status.success() {
+    if output.truncated || !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output.stdout_text();
     let line = stdout.lines().find(|line| !line.trim().is_empty())?.trim();
     Some(PathBuf::from(line))
 }

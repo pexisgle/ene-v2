@@ -66,7 +66,7 @@ pub(super) fn plain_field(settings: &Settings, index: usize) -> AnyElement {
     let Some((label, input)) = settings.fields.get(index) else {
         return div().into_any_element();
     };
-    widgets::labeled_field(*label, input.render(), &theme)
+    widgets::labeled_field(label.clone(), input.render(), &theme)
 }
 
 /// Whatever the form kind needs besides its plain fields.
@@ -156,21 +156,11 @@ fn export_scope(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink_muted)
-                .child("含める要素（ライセンスに注意）"),
-        )
+        .child(widgets::caption("含める要素（ライセンスに注意）", &theme))
         .children(items.map(|(label, on, id)| {
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(div().text_xs().text_color(theme.ink).child(label))
-                .child(crate::ui::widgets::toggle_switch(
+            widgets::row(
+                div().text_xs().text_color(theme.ink).child(label),
+                crate::ui::widgets::toggle_switch(
                     id,
                     on,
                     true,
@@ -184,14 +174,13 @@ fn export_scope(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                         }
                         cx.notify();
                     }),
-                ))
+                ),
+            )
         }))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("アバターと声は配布元のライセンスに従ってください。"),
-        )
+        .child(widgets::muted(
+            "アバターと声は配布元のライセンスに従ってください。",
+            &theme,
+        ))
         .into_any_element()
 }
 

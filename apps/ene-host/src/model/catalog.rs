@@ -126,8 +126,9 @@ impl ModelCatalog {
 
     /// The reasoning effort levels `model` accepts on `connection`.
     ///
-    /// A model the catalog does not list is answered from its provider's table,
-    /// so a selection is never refused for a model the host cannot look up.
+    /// A model the catalog does not list is answered from its adapter's
+    /// fallback levels, so a selection is never refused for a model the host
+    /// cannot look up.
     pub(crate) fn reasoning_levels(
         &self,
         connection: &Connection,
@@ -149,7 +150,9 @@ impl ModelCatalog {
             }
             Some(levels)
         });
-        ene_core::reasoning::levels(&connection.adapter, supported, listed.as_deref())
+        let fallback = super::adapters::AdapterKind::parse(&connection.adapter)
+            .and_then(super::adapters::AdapterKind::fallback_levels);
+        ene_core::reasoning::levels(fallback, supported, listed.as_deref())
             .into_iter()
             .map(effort_rpc)
             .collect()
@@ -261,12 +264,13 @@ fn bare(id: &str) -> String {
 }
 
 pub(super) fn vendor(connection: &Connection) -> Option<&'static str> {
+    use super::adapters::AdapterKind;
     let host = url::Url::parse(&connection.endpoint).ok()?;
-    match (connection.adapter.as_str(), host.host_str()?) {
-        ("openrouter", "openrouter.ai") => Some("openrouter"),
-        ("anthropic", "api.anthropic.com") => Some("anthropic"),
-        ("gemini", "generativelanguage.googleapis.com") => Some("google"),
-        ("openai", _) | (_, "api.openai.com") => Some("openai"),
+    match (AdapterKind::parse(&connection.adapter), host.host_str()?) {
+        (Some(AdapterKind::OpenRouter), "openrouter.ai") => Some("openrouter"),
+        (Some(AdapterKind::Anthropic), "api.anthropic.com") => Some("anthropic"),
+        (Some(AdapterKind::Gemini), "generativelanguage.googleapis.com") => Some("google"),
+        (Some(AdapterKind::OpenAi), _) | (_, "api.openai.com") => Some("openai"),
         (_, "api.ai.sakura.ad.jp") => Some("sakura"),
         _ => None,
     }

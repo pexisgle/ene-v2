@@ -6,7 +6,6 @@
 
 pub(crate) mod latency;
 pub(crate) mod options;
-mod session;
 mod speech;
 mod synthesis;
 mod transcription;
@@ -115,16 +114,6 @@ pub(crate) struct PreparedSpeech {
     pub(crate) voice: String,
 }
 
-/// Loads what the first sentence would otherwise wait for: a VOICEVOX style.
-/// A style that will not load costs one round-trip later, never the turn.
-async fn warm(models: &Models, model: &Model, voice: &str) {
-    if let crate::model::Adapter::Voicevox = model.adapter
-        && let Err(error) = models.voicevox.warm_speaker(model, voice).await
-    {
-        tracing::debug!(%error, "the speech engine did not load its style");
-    }
-}
-
 /// What a companion's reply needs to speak, resolved before its engine is.
 ///
 /// A turn resolves it on the actor, before it is spawned, and hands it to the
@@ -191,7 +180,7 @@ pub(crate) async fn prepare_speech(
     let hook = crate::plugins::before_speech(db, &models.state, &companion);
     let (speed, ()) = tokio::select! {
         () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
-        resolved = futures_util::future::join(hook, warm(models, &model, &voice)) => resolved,
+        resolved = futures_util::future::join(hook, model.protocol.warm(&model, &voice)) => resolved,
     };
     let tuning = match speed {
         Some(speed) => tuning.with_speed(speed),
@@ -284,7 +273,7 @@ fn start_warmup(models: &Models, warmup: Warmup) {
         let models = models.clone();
         drop(tokio::spawn(async move {
             match models.model(selection, connection).await {
-                Ok(model) => warm(&models, &model, &voice).await,
+                Ok(model) => model.protocol.warm(&model, &voice).await,
                 Err(error) => tracing::debug!(%error, "a model was not warmed"),
             }
         }));
@@ -558,9 +547,7 @@ pub(crate) async fn submit_voice_transcript(
                         .get(companion.id.as_str())
                         .is_some_and(|active| active.device_id == device)
                 });
-                actor
-                    .send_group_with_trace(companions, text, trace, draft)
-                    .await
+                actor.send_group(companions, text, trace, draft).await
             })
         })
         .await?;

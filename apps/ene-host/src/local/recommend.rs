@@ -114,20 +114,18 @@ pub(crate) fn engine_backend(engine: Engine, hardware: &Hardware, backend: Backe
 
 /// What is left of each budget while models are placed.
 #[derive(Clone, Copy)]
-struct Pools {
+struct Pools<'a> {
     resident_cpu: u64,
     resident_gpu: u64,
     on_demand_cpu: u64,
     on_demand_gpu: u64,
     unified: bool,
-    /// whisper.cpp has a GPU build here.
-    whisper_gpu: bool,
-    /// speech.cpp has a GPU build here.
-    speech_gpu: bool,
+    hardware: &'a Hardware,
+    backend: Backend,
 }
 
-impl Pools {
-    fn of(hardware: &Hardware, backend: Backend, budget: &Budget) -> Self {
+impl<'a> Pools<'a> {
+    fn of(hardware: &'a Hardware, backend: Backend, budget: &Budget) -> Self {
         let gpu = |mb| if backend == Backend::Cpu { 0 } else { mb };
         Self {
             resident_cpu: budget.resident_cpu_mb,
@@ -135,25 +133,25 @@ impl Pools {
             on_demand_cpu: budget.on_demand_cpu_mb,
             on_demand_gpu: gpu(budget.on_demand_gpu_mb),
             unified: hardware.shared_memory(),
-            whisper_gpu: engine_backend(Engine::Whisper, hardware, backend) != Backend::Cpu,
-            speech_gpu: engine_backend(Engine::Speech, hardware, backend) != Backend::Cpu,
+            hardware,
+            backend,
         }
+    }
+
+    /// Whether `engine` has a GPU build here under the plan's backend.
+    fn gpu_build(&self, engine: Engine) -> bool {
+        engine_backend(engine, self.hardware, self.backend) != Backend::Cpu
     }
 
     /// Takes room for `spec` in the resident or on-demand budget, on the
     /// accelerator when it fits there.
     fn place(&mut self, spec: &Spec, resident: bool) -> Option<bool> {
         let unified = self.unified;
+        let gpu_build = self.gpu_build(spec.engine);
         let (cpu, gpu) = if resident {
             (&mut self.resident_cpu, &mut self.resident_gpu)
         } else {
             (&mut self.on_demand_cpu, &mut self.on_demand_gpu)
-        };
-        let gpu_build = match spec.engine {
-            Engine::Llama => true,
-            Engine::Whisper => self.whisper_gpu,
-            Engine::Speech => self.speech_gpu,
-            Engine::Voicevox => false,
         };
         if gpu_build && spec.memory_mb <= *gpu {
             *gpu -= spec.memory_mb;
@@ -482,7 +480,7 @@ mod tests {
             let hardware = machine(os, 16, Some(8), nvidia);
             let backend = backends(&hardware)[0];
             let budget = Budget::of(&hardware, Level::Light);
-            Pools::of(&hardware, backend, &budget).whisper_gpu
+            Pools::of(&hardware, backend, &budget).gpu_build(Engine::Whisper)
         };
         assert!(whisper_gpu("windows", true));
         // whisper.cpp publishes no CUDA build for Linux and no Vulkan build.
@@ -559,7 +557,7 @@ mod tests {
             let hardware = machine(os, 16, Some(8), nvidia);
             let backend = backends(&hardware)[0];
             let budget = Budget::of(&hardware, Level::Light);
-            Pools::of(&hardware, backend, &budget).speech_gpu
+            Pools::of(&hardware, backend, &budget).gpu_build(Engine::Speech)
         };
         assert!(speech_gpu("windows", true));
         assert!(speech_gpu("linux", false));
@@ -567,7 +565,7 @@ mod tests {
         // A machine without a GPU has no build to take.
         let hardware = machine("linux", 16, None, false);
         let budget = Budget::of(&hardware, Level::Light);
-        assert!(!Pools::of(&hardware, Backend::Cpu, &budget).speech_gpu);
+        assert!(!Pools::of(&hardware, Backend::Cpu, &budget).gpu_build(Engine::Speech));
     }
 
     #[test]

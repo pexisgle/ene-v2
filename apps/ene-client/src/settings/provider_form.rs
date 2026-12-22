@@ -145,12 +145,14 @@ pub(super) fn render(settings: &Settings, cx: &Context<Window>) -> AnyElement {
         .when(!stdio, |body| {
             body.child(forms::plain_field(settings, ENDPOINT))
         })
-        // A URL with no service picked is saved as a compatible server too.
-        .when(
-            kind == w::ProviderKind::Model
-                && matches!(adapter(settings, cx).as_str(), "" | COMPATIBLE),
-            |body| body.child(api_picker(settings, &theme, cx)),
-        )
+        .children(declared::choice_pickers(
+            settings,
+            &declared_settings(settings, cx),
+            OPTIONS_JSON,
+            "provider-choice",
+            &theme,
+            cx,
+        ))
         .when(
             settings.creating(Form::Provider)
                 && matches!(kind, w::ProviderKind::Model | w::ProviderKind::McpHttp),
@@ -216,115 +218,69 @@ fn kind_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyE
     )
 }
 
-/// The adapter of a server that only speaks OpenAI's protocol.
-pub(super) const COMPATIBLE: &str = "openai-compatible";
-
-/// The completion APIs an OpenAI-compatible server may serve: the `api` value
-/// its options carry, the label and what the choice means.
-const COMPATIBLE_APIS: [(&str, &str, &str); 2] = [
-    ("chat", "Chat Completions", "互換サーバーのほとんどが対応"),
-    (
-        "responses",
-        "Responses",
-        "OpenAI の新しい API。対応するサーバーのみ",
-    ),
-];
-
-/// The `api` an options JSON names; `chat` when it names none or is not JSON.
-fn compatible_api(options: &str) -> &'static str {
-    let named = serde_json::from_str::<serde_json::Value>(options)
-        .ok()
-        .and_then(|options| options.get("api")?.as_str().map(str::to_owned));
-    COMPATIBLE_APIS
+/// The connection the host keeps for its own runtime: the preset that names
+/// one, since no other connection is made for it.
+pub(crate) fn local_connection(settings: &Settings) -> &str {
+    settings
+        .presets
         .iter()
-        .find(|(api, ..)| Some(*api) == named.as_deref())
-        .map_or("chat", |(api, ..)| api)
+        .find_map(|preset| {
+            (!preset.connection_id.is_empty()).then_some(preset.connection_id.as_str())
+        })
+        .unwrap_or_default()
 }
 
-/// `options` naming `api`, keeping every other option; `None` when `options`
-/// is not a JSON object. Chat Completions is the default, so choosing it
-/// leaves no `api` behind.
-fn with_compatible_api(options: &str, api: &str) -> Option<String> {
-    let mut value = if options.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str::<serde_json::Value>(options).ok()?
+/// The settings the preset serving the connection the form names declares,
+/// kept under their keys in the options JSON.
+fn declared_settings(settings: &Settings, cx: &App) -> Vec<w::SettingField> {
+    // What the form names now, which a picked service fills in before any save.
+    let typed = w::Connection {
+        adapter: settings.fields[ADAPTER].1.text(cx),
+        plugin_id: settings.fields[PLUGIN_ID].1.text(cx),
+        provider: settings.fields[PROVIDER].1.text(cx),
+        ..settings.connection.clone()
     };
-    let object = value.as_object_mut()?;
-    if api == "chat" {
-        object.remove("api");
-    } else {
-        object.insert("api".into(), api.into());
-    }
-    Some(if object.is_empty() {
-        String::new()
-    } else {
-        value.to_string()
-    })
+    settings
+        .presets
+        .iter()
+        .find(|preset| super::role_editor::describes(preset, &typed))
+        .map_or_else(Vec::new, |preset| preset.settings.clone())
 }
 
-/// The API picker of an OpenAI-compatible server, kept in the options JSON.
-fn api_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let selected = compatible_api(&settings.fields[OPTIONS_JSON].1.text(cx));
-    let select = widgets::deferred_value(cx, |window, api: &String, gpui, cx| {
-        let settings = window.editor();
-        let options = settings.fields[OPTIONS_JSON].1.text(cx);
-        match with_compatible_api(&options, api) {
-            Some(options) => {
-                settings.set_field_value(OPTIONS_JSON, options, gpui, cx);
-                settings.form_error = None;
-            }
-            None => {
-                settings.form_error =
-                    Some("詳細設定（JSON）を JSON オブジェクトに直してから API を選んでください。");
-            }
-        }
-        cx.notify();
-    });
-    widgets::labeled_field(
-        "API",
-        Picker {
-            id: "provider-compatible-api".into(),
-            placeholder: "API を選択",
-            selected: selected.to_owned(),
-            choices: COMPATIBLE_APIS
-                .iter()
-                .map(|(api, label, detail)| Choice {
-                    value: (*api).to_owned(),
-                    label: (*label).to_owned(),
-                    detail: Some((*detail).to_owned()),
-                })
-                .collect(),
-            on_select: select,
-        },
-        theme,
+/// One muted caption with the switch that flips the value beside it.
+fn toggle_row(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    theme: &Theme,
+    cx: &Context<Window>,
+    flip: impl Fn(&mut Settings) + 'static,
+) -> AnyElement {
+    widgets::row(
+        div().text_xs().text_color(theme.ink_muted).child(label),
+        crate::ui::widgets::toggle_switch(
+            id,
+            on,
+            true,
+            theme,
+            widgets::deferred(cx, move |window, _, cx| {
+                flip(window.editor());
+                cx.notify();
+            }),
+        ),
     )
+    .into_any_element()
 }
 
 fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .w_full()
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("この接続を有効にする"),
-        )
-        .child(crate::ui::widgets::toggle_switch(
-            "provider-enabled",
-            settings.connection.enabled,
-            true,
-            theme,
-            widgets::deferred(cx, |window, _, cx| {
-                let enabled = window.editor().connection.enabled;
-                window.editor().connection.enabled = !enabled;
-                cx.notify();
-            }),
-        ))
-        .into_any_element()
+    toggle_row(
+        "provider-enabled",
+        "この接続を有効にする",
+        settings.connection.enabled,
+        theme,
+        cx,
+        |settings| settings.connection.enabled = !settings.connection.enabled,
+    )
 }
 
 /// The preset the form's name and adapter still describe.
@@ -362,7 +318,7 @@ fn key_field(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
                 move |_, cx| cx.open_url(&url),
             ))
         });
-    widgets::labeled_field(*label, row, theme)
+    widgets::labeled_field(label.clone(), row, theme)
 }
 
 fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
@@ -371,7 +327,7 @@ fn preset_picker(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> An
         .iter()
         .filter(|preset| !preset.roles.is_empty() || preset.kind == w::ProviderKind::Agent)
         // The local runtime's connection is made by its own setup page.
-        .filter(|preset| preset.adapter != "local")
+        .filter(|preset| preset.connection_id.is_empty())
         .map(|preset| {
             let purpose = if preset.kind == w::ProviderKind::Agent {
                 Some("作業エージェント".to_owned())
@@ -433,82 +389,49 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
         .w_full()
         .v_flex()
         .gap(px(8.))
-        .child(
+        .child(toggle_row(
+            "mcp-scope",
+            "すべての MCP ツールを公開する",
+            settings.connection.mcp_tools.all,
+            theme,
+            cx,
+            |settings| {
+                let scope = settings.connection.mcp_tools.get_or_insert_default();
+                scope.all = !scope.all;
+            },
+        ))
+        .child(toggle_row(
+            "mcp-trust-read-only",
+            "サーバーが「読み取り専用」と示すツールは確認せずに使う",
+            settings.connection.trust_read_only,
+            theme,
+            cx,
+            |settings| {
+                let connection = &mut settings.connection;
+                connection.trust_read_only = !connection.trust_read_only;
+            },
+        ))
+        .child(widgets::row(
+            widgets::action_button(
+                "mcp-fetch-tools",
+                "MCP ツールを取得",
+                ButtonStyle::new(Tone::Ghost)
+                    .icon(Icon::RefreshCw)
+                    .enabled(has_connection),
+                cx,
+                move |window, _, cx| {
+                    window.apply_settings(Action::McpTools(id.clone()), cx);
+                },
+            ),
             div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child("すべての MCP ツールを公開する"),
-                )
-                .child(crate::ui::widgets::toggle_switch(
-                    "mcp-scope",
-                    settings.connection.mcp_tools.all,
-                    true,
-                    theme,
-                    widgets::deferred(cx, |window, _, cx| {
-                        let scope = window.editor().connection.mcp_tools.get_or_insert_default();
-                        scope.all = !scope.all;
-                        cx.notify();
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child("サーバーが「読み取り専用」と示すツールは確認せずに使う"),
-                )
-                .child(crate::ui::widgets::toggle_switch(
-                    "mcp-trust-read-only",
-                    settings.connection.trust_read_only,
-                    true,
-                    theme,
-                    widgets::deferred(cx, |window, _, cx| {
-                        let connection = &mut window.editor().connection;
-                        connection.trust_read_only = !connection.trust_read_only;
-                        cx.notify();
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(widgets::action_button(
-                    "mcp-fetch-tools",
-                    "MCP ツールを取得",
-                    ButtonStyle::new(Tone::Ghost)
-                        .icon(Icon::RefreshCw)
-                        .enabled(has_connection),
-                    cx,
-                    move |window, _, cx| {
-                        window.apply_settings(Action::McpTools(id.clone()), cx);
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child(if has_connection {
-                            "保存済みの接続から一覧を取得します。"
-                        } else {
-                            "先に接続を保存すると取得できます。"
-                        }),
-                ),
-        )
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(if has_connection {
+                    "保存済みの接続から一覧を取得します。"
+                } else {
+                    "先に接続を保存すると取得できます。"
+                }),
+        ))
         .when(!settings.connection.mcp_tools.all, |this| {
             this.child(forms::plain_field(settings, TOOLS))
         })
@@ -550,44 +473,13 @@ fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> A
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink_muted)
-                .child(format!(
-                    "公開する MCP ツール（候補 {} 件）",
-                    settings.mcp_tools.len()
-                )),
-        )
+        .child(widgets::caption(
+            format!(
+                "公開する MCP ツール（候補 {} 件）",
+                settings.mcp_tools.len()
+            ),
+            theme,
+        ))
         .child(widgets::checklist("mcp-tools").children(rows))
         .into_any_element()
-}
-
-#[cfg(test)]
-mod compatible_api_tests {
-    use super::{compatible_api, with_compatible_api};
-
-    #[test]
-    fn the_api_choice_lives_in_the_options_and_keeps_the_rest() {
-        assert_eq!(compatible_api(""), "chat");
-        assert_eq!(compatible_api("not json"), "chat");
-        assert_eq!(compatible_api(r#"{"api":"responses"}"#), "responses");
-        assert_eq!(compatible_api(r#"{"api":"soap"}"#), "chat");
-
-        let chosen = with_compatible_api(r#"{"path":"/x"}"#, "responses").expect("object");
-        assert_eq!(compatible_api(&chosen), "responses");
-        assert!(chosen.contains(r#""path":"/x""#), "{chosen}");
-        // Chat Completions is the default, so it leaves nothing behind.
-        assert_eq!(
-            with_compatible_api(r#"{"api":"responses"}"#, "chat").as_deref(),
-            Some("")
-        );
-        assert_eq!(
-            with_compatible_api("", "responses").as_deref(),
-            Some(r#"{"api":"responses"}"#)
-        );
-        assert!(with_compatible_api("[1]", "responses").is_none());
-        assert!(with_compatible_api("{oops", "responses").is_none());
-    }
 }

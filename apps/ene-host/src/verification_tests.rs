@@ -224,8 +224,8 @@ async fn a_recreated_rule_takes_a_new_revision_and_a_stale_write_is_refused() ->
                 id: old.id.clone(),
                 ..Default::default()
             };
-            actor.delete_record("rule", delete.clone()).await?;
-            actor.delete_record("rule", delete).await?;
+            actor.delete_rule(delete.clone()).await?;
+            actor.delete_rule(delete).await?;
             let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
             assert_eq!(old.id, replacement.id);
             assert_ne!(old.revision, replacement.revision);
@@ -261,10 +261,10 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
             Box::pin(async {
                 seed_dialogue_activation(actor).await?;
                 let approved =
-                    crate::device::prepare_device(actor, "ene", "eye.watch", Default::default())?;
+                    crate::device::prepare_device(actor, "ene", "body.motion", Default::default())?;
                 let mut arguments = serde_json::Map::new();
                 arguments.insert("window".into(), serde_json::json!("other"));
-                let changed = crate::device::prepare_device(actor, "ene", "eye.watch", arguments);
+                let changed = crate::device::prepare_device(actor, "ene", "body.motion", arguments);
                 Ok((approved, changed.ok()))
             })
         })
@@ -417,15 +417,16 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
         actor,
         "fixture-desktop",
         vec![
+            // What it perceives by itself, which is what a report needs.
             w::Capability {
-                name: "eye.watch".into(),
+                name: "eye.sense".into(),
                 schema_json: r#"{"type":"object"}"#.into(),
-                read_only: true,
+                sense: true,
                 ..Default::default()
             },
             w::Capability {
                 name: "body.motion".into(),
-                schema_json: r#"{"type":"object"}"#.into(),
+                schema_json: r#"{"type":"object","additionalProperties":false}"#.into(),
                 read_only: true,
                 dialogue: true,
                 ..Default::default()
@@ -1654,7 +1655,7 @@ async fn deleting_a_companion_removes_only_what_it_owned() -> Result<()> {
                 }
                 actor.conversations.reflecting.insert("mika".into(), 1);
                 actor
-                    .delete_record("companion", w::Id { id: "mika".into(), ..Default::default() })
+                    .delete_companion(w::Id { id: "mika".into(), ..Default::default() })
                     .await?;
                 assert!(!actor.conversations.reflecting.contains_key("mika"));
                 let mut counts = Vec::new();

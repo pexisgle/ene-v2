@@ -76,6 +76,57 @@ fn tuning(raw: &str, fallback: f32, low: f32, high: f32) -> f32 {
         .clamp(low, high)
 }
 
+/// The changed plain text to send, or None when it still matches the declaration.
+fn changed_text(typed: &str, setting: &w::PluginSetting) -> Option<String> {
+    let typed = typed.trim();
+    (typed != setting.value.trim()).then(|| typed.to_owned())
+}
+
+/// The changed sensitive value to send: typed, cleared, or None when kept.
+fn changed_secret(typed: &str, cleared: bool) -> Option<String> {
+    let typed = typed.trim();
+    if !typed.is_empty() {
+        Some(typed.to_owned())
+    } else if cleared {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+/// The settings the open plugin form changed, as the key/value pairs the host
+/// accepts: only what changed, an empty plain value removing the saved one,
+/// and a sensitive value only when typed or explicitly cleared.
+pub(super) fn plugin_changes(settings: &Settings, cx: &App) -> Vec<(String, String)> {
+    let Some(plugin) = settings
+        .data
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == settings.target())
+    else {
+        return Vec::new();
+    };
+    plugin
+        .settings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, setting)| {
+            let field = &settings.fields.get(index)?.1;
+            // A choice is held as its field's text like any plain value; only
+            // a sensitive input without choices keeps its own rule.
+            let value = if setting.sensitive && setting.choices.is_empty() {
+                let typed = field
+                    .secret(cx)
+                    .map_or_else(String::new, super::fields::Secret::into_inner);
+                changed_secret(&typed, settings.plugin_cleared.contains(&setting.key))
+            } else {
+                changed_text(&field.text(cx), setting)
+            }?;
+            Some((setting.key.clone(), value))
+        })
+        .collect()
+}
+
 /// Builds the mutations the open form represents, closing it on success.
 pub(super) fn save_form(
     settings: &mut Settings,
@@ -84,6 +135,20 @@ pub(super) fn save_form(
 ) -> Option<Action> {
     let drafts = Drafts { settings, cx };
     let action = match form {
+        // A plugin settings form sends only what changed and never fails;
+        // saving with no change just closes it.
+        Form::PluginSettings => {
+            let changed = plugin_changes(settings, cx);
+            let action = (!changed.is_empty()).then(|| {
+                Action::PutPlugin(w::PluginChange {
+                    id: settings.target().to_owned(),
+                    settings: changed.into_iter().collect(),
+                    ..Default::default()
+                })
+            });
+            settings.close_form();
+            return action;
+        }
         Form::Credential => credential_action(&drafts).ok_or("API キーを入力してください。"),
         Form::Provider => provider_action(&drafts),
         Form::Companion | Form::Role => companion_action(&drafts, form),
@@ -125,13 +190,12 @@ fn provider_action(drafts: &Drafts<'_>) -> Result<Action, &'static str> {
     connection.provider = drafts.text(PROVIDER);
     connection.credential_env = Some(drafts.text(CREDENTIAL_ENV)).filter(|name| !name.is_empty());
     connection.adapter = drafts.text(ADAPTER);
-    if connection.kind == w::ProviderKind::Model && connection.adapter.is_empty() {
-        // A name and URL with no service picked describe an OpenAI-compatible
-        // server, as the service picker's hint invites.
-        if connection.endpoint.is_empty() {
-            return Err("サービスを選ぶか、接続先の URL を入力してください。");
-        }
-        super::provider_form::COMPATIBLE.clone_into(&mut connection.adapter);
+    if connection.kind == w::ProviderKind::Model
+        && connection.adapter.is_empty()
+        && connection.endpoint.is_empty()
+    {
+        // A model server with no URL to reach either says nothing.
+        return Err("サービスを選ぶか、接続先の URL を入力してください。");
     }
     connection.options_json = drafts.text(OPTIONS_JSON);
     connection.cwd = drafts.text(CWD);
@@ -262,7 +326,9 @@ pub(super) fn resident_action(companion: &w::Companion, resident: bool) -> Actio
 
 #[cfg(test)]
 mod tests {
-    use super::parse_kv_lines;
+    use super::{changed_secret, changed_text, parse_kv_lines};
+    use ene_rpc::PluginSetting;
+
     #[test]
     fn maps_keep_empty_values_and_reject_incomplete_lines() {
         let vars = parse_kv_lines(" A = x=y \n\n B= ", '=').unwrap();
@@ -270,5 +336,59 @@ mod tests {
         assert_eq!(vars["B"], "");
         assert!(parse_kv_lines("Valid: yes\nmissing separator", ':').is_err());
         assert!(parse_kv_lines(" = secret", '=').is_err());
+    }
+
+    fn setting(key: &str, value: &str) -> PluginSetting {
+        PluginSetting {
+            key: key.into(),
+            title: key.into(),
+            value: value.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Only a changed value goes out; an empty one removes the saved one.
+    #[test]
+    fn only_changed_values_are_sent() {
+        let endpoint = setting("endpoint", "https://example.com");
+        for (typed, expected) in [
+            ("https://example.com", None),
+            ("  https://example.com ", None),
+            (
+                "https://other.example.com",
+                Some("https://other.example.com"),
+            ),
+            ("", Some("")),
+        ] {
+            assert_eq!(
+                changed_text(typed, &endpoint).as_deref(),
+                expected,
+                "{typed:?}"
+            );
+        }
+
+        let mut region = setting("region", "jp");
+        region.choices = vec!["jp".into(), "us".into()];
+        assert_eq!(changed_text("jp", &region), None);
+        assert_eq!(changed_text("us", &region).as_deref(), Some("us"));
+    }
+
+    /// A secret goes out only when typed or explicitly cleared.
+    #[test]
+    fn a_secret_is_sent_only_when_typed_or_cleared() {
+        for (typed, cleared, expected) in [
+            ("", false, None),
+            ("new-key", false, Some("new-key")),
+            ("new-key", true, Some("new-key")),
+            ("", true, Some("")),
+            ("  ", true, Some("")),
+            ("  ", false, None),
+        ] {
+            assert_eq!(
+                changed_secret(typed, cleared).as_deref(),
+                expected,
+                "typed={typed:?} cleared={cleared}"
+            );
+        }
     }
 }

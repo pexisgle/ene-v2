@@ -1,5 +1,7 @@
 use super::*;
-use std::{borrow::Cow, time::Instant};
+use ene_core::mind::Stopped;
+use rig_core::error::ProviderError;
+use std::{borrow::Cow, collections::HashSet};
 
 fn initial_request(
     prompt: &Prompt<'_>,
@@ -210,7 +212,7 @@ impl Model {
                     }
                 }
                 StopReason::ToolUse => {
-                    ensure!(left > 0, TOOL_ROUND_LIMIT);
+                    ensure!(left > 0, Stopped::RoundLimit);
                     left -= 1;
                     if let Some(progress) = &progress {
                         let _closed = progress.send(None).await;
@@ -234,11 +236,11 @@ impl Model {
                         // A long output keeps both of its ends, so what a tool
                         // writes last (the rows after a long value, an exit
                         // code) still reaches the model.
-                        let text = shortened_output(&output.text);
-                        let text = text.as_ref();
+                        let (text, frame) = result_content(output, self.metadata.image_input);
+                        let text = text.as_str();
                         tool_context += text.len() + 128;
                         let mut content = vec![ToolResultContent::text(text)];
-                        if let Some(frame) = output.frame {
+                        if let Some(frame) = frame {
                             use base64::Engine as _;
                             if let Some(index) = image_message.replace(request.chat_history.len())
                                 && let Message::User { content } =
@@ -288,33 +290,7 @@ impl Model {
         request: &CompletionRequest,
         progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
     ) -> Result<CompletionResponse> {
-        if let super::Adapter::Plugin(plugin) = &self.adapter {
-            return Box::pin(plugin.generate(&self.selection.model, request, progress)).await;
-        }
-        let adapter = self.completion()?;
-        let Some(progress) = progress else {
-            return adapter.call(request.clone()).await.map_err(provider_error);
-        };
-        let mut stream = adapter.stream(request.clone()).map_err(provider_error)?;
-        let mut text = String::new();
-        let mut last_flush = Instant::now();
-        while let Some(item) = stream.next().await {
-            if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
-                text: delta,
-                ..
-            }) = item.map_err(provider_error)?
-            {
-                text.push_str(&delta);
-                if flush_due(&text, &delta, last_flush.elapsed()) {
-                    let _closed = progress.send(Some(std::mem::take(&mut text))).await;
-                    last_flush = Instant::now();
-                }
-            }
-        }
-        if !text.is_empty() {
-            let _closed = progress.send(Some(text)).await;
-        }
-        stream.finish().await.map_err(provider_error)
+        self.protocol.reply(self, request, progress).await
     }
 }
 
@@ -346,7 +322,7 @@ async fn finish(
 /// only the note that asks for the call reaches the model. `rounds` is how many
 /// rounds the turn has left. A turn may be asked once: a reply that comes back
 /// as words again, or one with no round left to call in, ends the turn on
-/// [`TOOL_CALL_AS_TEXT`].
+/// [`Stopped::CallAsText`].
 async fn ask_again(
     request: &mut CompletionRequest,
     progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
@@ -355,7 +331,7 @@ async fn ask_again(
 ) -> Result<()> {
     ensure!(
         !*corrected && rounds > 0 && !request.tools.is_empty(),
-        TOOL_CALL_AS_TEXT
+        Stopped::CallAsText
     );
     *corrected = true;
     if let Some(progress) = progress {
@@ -384,7 +360,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 /// A boundary or a few characters flush immediately, and anything that waited
 /// longer than `FLUSH_INTERVAL` leaves without one: the first clause is worth
 /// more than a tidy sentence.
-fn flush_due(text: &str, delta: &str, waited: Duration) -> bool {
+pub(crate) fn flush_due(text: &str, delta: &str, waited: Duration) -> bool {
     delta.contains(CLAUSE_BREAKS) || text.chars().count() >= FLUSH_CHARS || waited >= FLUSH_INTERVAL
 }
 
@@ -411,6 +387,30 @@ impl From<String> for ToolOutput {
     fn from(text: String) -> Self {
         Self { text, frame: None }
     }
+}
+
+/// What a tool result tells the model when the call returned a picture the model
+/// is not given, so that nothing is dropped in silence.
+const PICTURE_DROPPED: &str = "(a picture was returned but this model is not given pictures)";
+
+/// What the model reads for a tool result: its text, with the one picture a call
+/// may return kept for a model that reads pictures and named in the text for a
+/// model that reads text alone.
+///
+/// Every tool returns its picture, whichever caller it belongs to; whether the
+/// model is given it belongs here, with the loop that knows what the model reads.
+fn result_content(output: ToolOutput, image_input: bool) -> (String, Option<ene_rpc::ScreenFrame>) {
+    let mut text = shortened_output(&output.text).into_owned();
+    let frame = match output.frame {
+        Some(frame) if image_input => Some(frame),
+        Some(_) => {
+            text.push('\n');
+            text.push_str(PICTURE_DROPPED);
+            None
+        }
+        None => None,
+    };
+    (text, frame)
 }
 
 /// What the model reads when a tool call fails. A host refusal carries fixed
@@ -449,14 +449,6 @@ pub(crate) const DIALOGUE_TOOL_ROUNDS: usize = 8;
 /// of them. A run is bounded by its cancellation and by the context room too,
 /// where older outputs already yield, so this only has to be generous.
 pub(crate) const WORK_TOOL_ROUNDS: usize = 100;
-
-/// The failures a tool turn ends with on its own, which a work report names.
-pub(crate) const TOOL_ROUND_LIMIT: &str = "tool round limit reached";
-pub(crate) const TOOL_CONTEXT_EXCEEDED: &str = "tool outputs exceed context";
-
-/// The failure of a turn whose model would not call its tool: it wrote the
-/// call out as words, twice, or had no round left to do it properly.
-pub(crate) const TOOL_CALL_AS_TEXT: &str = "tool call written as text";
 
 /// What the model reads when its own call came back as words, so the next
 /// round goes through the tool interface or answers plainly.
@@ -660,7 +652,7 @@ fn fit_tool_outputs(history: &mut [Arc<Message>], round: usize, room: usize) -> 
         // Sizes only: the outputs themselves stay out of the log.
         tracing::warn!(total, room, "tool calls exceed the context left for them");
     }
-    ensure!(total <= room, TOOL_CONTEXT_EXCEEDED);
+    ensure!(total <= room, Stopped::ContextExceeded);
     Ok(total)
 }
 
@@ -823,7 +815,7 @@ mod tests {
     fn leaked_call() -> String {
         written(concat!(
             "<||DSML|| calls>\n",
-            "<||DSML|| invoke name=\"device_plugin_computer_use_get_window_state\">\n",
+            "<||DSML|| invoke name=\"device__plugin_computer-use_get_window_state\">\n",
             "<||DSML|| parameter name=\"pid\" string=\"false\">28444</||DSML|| parameter>\n",
             "</||DSML|| invoke>\n",
             "</||DSML|| calls>",
@@ -874,12 +866,12 @@ mod tests {
         // A call rendered as a plain tag is the reply from its first word
         // whether or not the name is spelled in another case.
         for text in [
-            "<tool_calls>\n{\"name\": \"device_work_ls\"}\n</tool_calls>",
+            "<tool_calls>\n{\"name\": \"device__work_ls\"}\n</tool_calls>",
             "  \n\t<tool_calls>\n</tool_calls>",
             "<tool_call>",
             "<TOOL_CALLS>",
-            "<tool name=\"device_work_ls\">\n{\"path\": \".\"}\n</tool>",
-            "\n<ToOl NaMe=\"device_work_ls\">",
+            "<tool name=\"device__work_ls\">\n{\"path\": \".\"}\n</tool>",
+            "\n<ToOl NaMe=\"device__work_ls\">",
         ] {
             assert!(leaks_tool_call_markup(text), "{text} is a leaked call");
         }
@@ -913,7 +905,7 @@ mod tests {
     /// One tool definition whose JSON runs to about `bytes` bytes.
     fn tool_of_about(bytes: usize) -> Result<ToolDefinition> {
         Ok(ToolDefinition::new(
-            ToolName::new("external_1")?,
+            ToolName::new("mcp__files_read")?,
             "a".repeat(bytes),
             serde_json::json!({}),
         ))
@@ -1285,7 +1277,10 @@ mod rounds {
             .await
             .err()
             .context("the dialogue limit must still hold")?;
-        assert!(error.to_string().contains(TOOL_ROUND_LIMIT), "{error}");
+        assert!(
+            matches!(error.downcast_ref::<Stopped>(), Some(Stopped::RoundLimit)),
+            "{error}"
+        );
         assert_eq!(dialogue.asked(), DIALOGUE_TOOL_ROUNDS + 1);
         server.abort();
         server2.abort();
@@ -1360,8 +1355,57 @@ mod rounds {
             .await
             .err()
             .context("a call written as text with no round left must fail")?;
-        assert!(error.to_string().contains(TOOL_CALL_AS_TEXT), "{error}");
+        assert!(
+            matches!(error.downcast_ref::<Stopped>(), Some(Stopped::CallAsText)),
+            "{error}"
+        );
         server.abort();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    fn picture() -> ene_rpc::ScreenFrame {
+        ene_rpc::ScreenFrame {
+            id: "9b6f3f6e-0000-4000-8000-000000000000".into(),
+            jpeg: vec![1, 2, 3],
+            width: 4,
+            height: 4,
+            ..Default::default()
+        }
+    }
+
+    /// A picture a call returned reaches a model that reads pictures, whichever
+    /// caller made the call, and a model that reads text alone is told that one
+    /// was returned instead of losing it in silence.
+    #[test]
+    fn a_picture_is_kept_for_a_model_that_reads_one_and_named_for_a_model_that_does_not() {
+        let text = || ToolOutput {
+            text: r#"{"text":"the screen"}"#.into(),
+            frame: Some(picture()),
+        };
+        let (kept, frame) = result_content(text(), true);
+        assert_eq!(kept, r#"{"text":"the screen"}"#);
+        assert!(frame.is_some());
+        let (named, frame) = result_content(text(), false);
+        assert!(frame.is_none());
+        assert_eq!(
+            named,
+            format!("{}\n{PICTURE_DROPPED}", r#"{"text":"the screen"}"#)
+        );
+        // A result without a picture is the text alone, whichever the model
+        // reads.
+        for image_input in [true, false] {
+            let plain = ToolOutput {
+                text: r#"{"text":"the screen"}"#.into(),
+                frame: None,
+            };
+            let (text, frame) = result_content(plain, image_input);
+            assert_eq!(text, r#"{"text":"the screen"}"#);
+            assert!(frame.is_none());
+        }
     }
 }

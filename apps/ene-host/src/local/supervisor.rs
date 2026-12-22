@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
+use ene_rpc::ErrorReason;
 
 /// Where a running server listens and the key it requires.
 ///
@@ -207,27 +208,19 @@ impl Supervisor {
                     {
                         servers.remove(&launch.id);
                     }
-                    bail!(ApiError(
-                        ErrorCode::Unavailable,
-                        "local server failed to start; the model may not fit in memory"
-                    ));
+                    bail!(crate::error::reject(ErrorReason::ServerStartFailed));
                 }
             }
             tokio::select! {
-                () = cancel.cancelled() => bail!(ApiError(ErrorCode::Canceled, "local server start cancelled")),
+                () = cancel.cancelled() => bail!(crate::error::reject(ErrorReason::Cancelled)),
                 () = tokio::time::sleep(START_POLL) => {}
             }
         }
     }
 
     async fn healthy(&self, engine: Engine, endpoint: &Endpoint) -> bool {
-        let path = match engine {
-            Engine::Llama | Engine::Speech => "/health",
-            Engine::Whisper => "/",
-            Engine::Voicevox => "/version",
-        };
         self.http
-            .get(format!("{}{path}", endpoint.url))
+            .get(format!("{}{}", endpoint.url, engine.health_path()))
             .timeout(Duration::from_secs(2))
             .send()
             .await
@@ -374,52 +367,39 @@ const IMAGE_MAX_TOKENS: u32 = 280;
 pub(super) fn arguments(launch: &Launch, port: u16, key: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = launch.subcommand.iter().map(|s| (*s).to_owned()).collect();
     let mut files = launch.files.iter();
-    // VOICEVOX takes no key, so it listens on loopback alone.
-    if launch.engine == Engine::Voicevox {
-        args.extend([
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-        ]);
-        return args;
-    }
-    // speech.cpp takes its model as a positional argument after `serve`,
-    // spells its thread count in full and takes no key.
-    if launch.engine == Engine::Speech {
-        args.extend(
-            files
-                .next()
-                .map(|weights| weights.to_string_lossy().into_owned()),
-        );
-        args.extend([
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-            "--threads".into(),
-            launch.threads.max(1).to_string(),
-            "--device".into(),
-            if launch.gpu { "auto" } else { "cpu" }.into(),
-        ]);
-        return args;
-    }
-    if let Some(weights) = files.next() {
-        args.extend(["-m".into(), weights.to_string_lossy().into_owned()]);
-    }
-    args.extend([
-        "--host".into(),
-        "127.0.0.1".into(),
-        "--port".into(),
-        port.to_string(),
-        "-t".into(),
-        launch.threads.max(1).to_string(),
-    ]);
+    // Every server binds the loopback address on its own port.
+    let listen = |args: &mut Vec<String>| {
+        args.extend(["--host", "127.0.0.1", "--port"].map(String::from));
+        args.push(port.to_string());
+    };
+    // llama-server and whisper-server share weights, address and thread count.
+    let ggml = |args: &mut Vec<String>, weights: Option<&PathBuf>| {
+        if let Some(weights) = weights {
+            args.extend(["-m".into(), weights.to_string_lossy().into_owned()]);
+        }
+        listen(args);
+        args.extend(["-t".into(), launch.threads.max(1).to_string()]);
+    };
     match launch.engine {
-        Engine::Llama => llama_arguments(launch, files.next(), key, &mut args),
-        Engine::Whisper => whisper_arguments(launch, &mut args),
-        // Reached only through the branches above.
-        Engine::Speech | Engine::Voicevox => {}
+        Engine::Llama => {
+            ggml(&mut args, files.next());
+            llama_arguments(launch, files.next(), key, &mut args);
+        }
+        Engine::Whisper => {
+            ggml(&mut args, files.next());
+            whisper_arguments(launch, &mut args);
+        }
+        // speech.cpp takes its model positionally after `serve` and takes no key.
+        Engine::Speech => {
+            args.extend(files.next().map(|w| w.to_string_lossy().into_owned()));
+            listen(&mut args);
+            args.push("--threads".into());
+            args.push(launch.threads.max(1).to_string());
+            args.push("--device".into());
+            args.push(if launch.gpu { "auto" } else { "cpu" }.into());
+        }
+        // VOICEVOX takes no key, so it listens on loopback alone.
+        Engine::Voicevox => listen(&mut args),
     }
     args
 }
@@ -540,7 +520,9 @@ fn llama_arguments(
 
 fn spawn(launch: &Launch) -> Result<Server> {
     let port = free_port()?;
-    let key = (launch.engine == Engine::Llama)
+    let key = launch
+        .engine
+        .takes_key()
         .then(|| {
             let mut bytes = [0_u8; 24];
             getrandom::fill(&mut bytes).map(|()| hex::encode(bytes))

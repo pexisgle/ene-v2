@@ -13,7 +13,7 @@ pub(crate) mod providers;
 mod storage;
 
 pub(crate) use storage::{
-    dismiss, dismissal, dismissed, identifier, rule_id, save, save_setting, staged, undismiss,
+    dismissal, dismissed, identifier, rule_id, save, save_setting, staged, undismiss,
 };
 
 pub(crate) async fn policy_rules(
@@ -76,9 +76,13 @@ impl Actor {
             validate_params(&self.models.catalog, &connection, model)?;
         }
         drop(db);
-        let saved = save_setting(&self.db, value).await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        store::put_setting(&mut tx, &mut value).await?;
+        // A bundled companion saved again with its own id is the person's own.
+        undismiss(&mut tx, "companion", &value.id).await?;
+        tx.commit().await?;
         self.announce_snapshot().await?;
-        Ok(saved)
+        Ok(value)
     }
 
     pub(crate) async fn put_connection(&mut self, request: w::Connection) -> Result<w::Connection> {
@@ -90,6 +94,7 @@ impl Actor {
         if value.name.trim().is_empty() {
             return Err(crate::error::reject(ene_rpc::ErrorReason::NameRequired));
         }
+        normalized(&mut value);
         check_kind(&value)?;
         let mut db = self.db.acquire().await?;
         crate::mcp::validate_scope(&value).map_err(|_| invalid("invalid MCP tool scope"))?;
@@ -101,7 +106,7 @@ impl Actor {
         {
             return Err(crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject));
         }
-        crate::model::CompatibleApi::of(&value)?;
+        crate::model::route(&value)?;
         let stored = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
         let moved = stored.is_some_and(|stored| destination(&stored) != destination(&value));
         if moved {
@@ -174,45 +179,57 @@ impl Actor {
         save_setting(&self.db, value).await
     }
 
-    pub(crate) async fn delete_record(
-        &mut self,
-        kind: &'static str,
-        request: w::Id,
-    ) -> Result<w::Empty> {
+    /// Deletes a companion: refused while it is talking or working, then its
+    /// record and everything it alone owns, and what it was doing. A bundled
+    /// companion stays deleted.
+    pub(crate) async fn delete_companion(&mut self, request: w::Id) -> Result<w::Empty> {
+        if self.conversations.turns.contains_key(&request.id) {
+            return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionTalking));
+        }
+        if self
+            .work
+            .values()
+            .any(|work| work.session.companion_id == request.id)
+        {
+            return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionWorking));
+        }
         let mut tx = self.db.begin().await?;
-        storage::validate_delete(self, &mut tx, kind, &request.id).await?;
-        store::delete(&mut tx, kind, &request.id).await?;
-        // A bundled record the person deleted stays deleted on later starts.
-        if self.bundled_ids.contains(&dismissal(kind, &request.id)) {
-            dismiss(&mut tx, kind, &request.id).await?;
-        }
-        if kind == "companion" {
-            storage::forget_companion(&mut tx, &request.id).await?;
-        }
-        let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
-        let response = w::Empty::default();
+        storage::delete_bundled(&mut tx, &self.bundled_ids, "companion", &request.id).await?;
+        storage::forget_companion(&mut tx, &request.id).await?;
         tx.commit().await?;
-        match kind {
-            "connection" => {
-                self.models.forget_credential(&request.id);
-                self.models.mcp.evict(&request.id).await;
-                crate::approval::revoke(self, &receivers(&request.id), true).await?;
-            }
-            "character" => self.announce_snapshot().await?,
-            "companion" => {
-                crate::voice::stop_speech(self, &request.id);
-                crate::character::reactions::cancel_character_event(self, &request.id);
-                self.activations.remove(request.id.as_str());
-                // A reflection still on its way finds its companion gone.
-                self.conversations.reflecting.remove(&request.id);
-                self.conversations.unanswered.remove(&request.id);
-                self.talked.remove(&request.id);
-                self.work
-                    .retain(|_, work| work.session.companion_id != request.id);
-                self.announce_snapshot().await?;
-            }
-            _ => {}
-        }
+        crate::voice::stop_speech(self, &request.id);
+        crate::character::reactions::cancel_character_event(self, &request.id);
+        self.activations.remove(request.id.as_str());
+        // A reflection still on its way finds its companion gone.
+        self.conversations.reflecting.remove(&request.id);
+        self.conversations.unanswered.remove(&request.id);
+        self.talked.remove(&request.id);
+        self.work
+            .retain(|_, work| work.session.companion_id != request.id);
+        self.announce_snapshot().await?;
+        Ok(w::Empty::default())
+    }
+
+    /// Deletes a connection: its record, its probe history and its credential,
+    /// then forgets the credential, evicts its MCP tools, revokes the
+    /// approvals its receivers held and cleans out its keychain slot.
+    pub(crate) async fn delete_connection(&mut self, request: w::Id) -> Result<w::Empty> {
+        let mut tx = self.db.begin().await?;
+        store::delete(&mut tx, "connection", &request.id).await?;
+        sqlx::query("DELETE FROM records WHERE kind='probe' AND id=?")
+            .bind(&request.id)
+            .execute(&mut *tx)
+            .await?;
+        let retired = sqlx::query_scalar::<_, String>(
+            "DELETE FROM credentials WHERE connection_id=? RETURNING slot",
+        )
+        .bind(&request.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.models.forget_credential(&request.id);
+        self.models.mcp.evict(&request.id).await;
+        crate::approval::revoke(self, &receivers(&request.id), true).await?;
         if let Some(slot) = retired {
             let models = self.models.clone();
             self.jobs.spawn(async move {
@@ -221,7 +238,24 @@ impl Actor {
                 }
             });
         }
-        Ok(response)
+        Ok(w::Empty::default())
+    }
+
+    /// Deletes a character: its record, which a bundled one stays deleted
+    /// under, then announces the new settings.
+    pub(crate) async fn delete_character(&mut self, request: w::Id) -> Result<w::Empty> {
+        let mut tx = self.db.begin().await?;
+        storage::delete_bundled(&mut tx, &self.bundled_ids, "character", &request.id).await?;
+        tx.commit().await?;
+        self.announce_snapshot().await?;
+        Ok(w::Empty::default())
+    }
+
+    /// Deletes a rule: its record.
+    pub(crate) async fn delete_rule(&mut self, request: w::Id) -> Result<w::Empty> {
+        let mut db = self.db.acquire().await?;
+        store::delete(&mut db, "rule", &request.id).await?;
+        Ok(w::Empty::default())
     }
 }
 
@@ -274,13 +308,27 @@ pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
     Ok(())
 }
 
+/// A model connection with an endpoint and no service picked names no adapter:
+/// the client sends it empty and the host stores it as the compatible one.
+fn normalized(value: &mut w::Connection) {
+    if value.kind.as_known() == Some(w::ProviderKind::Model)
+        && value.adapter.is_empty()
+        && !value.endpoint.is_empty()
+    {
+        value.adapter = crate::model::adapters::AdapterKind::Compatible
+            .as_str()
+            .into();
+    }
+}
+
 /// Checks the fields a connection's kind needs, including that a plugin
 /// connection's endpoint is one its package may reach, so a wrong URL is
 /// reported when it is saved rather than on first use.
 fn check_kind(value: &w::Connection) -> Result<()> {
-    match value.kind.as_known() {
-        Some(w::ProviderKind::McpHttp) => check_endpoint(&value.endpoint).map(drop),
-        Some(w::ProviderKind::Model) if value.adapter == "plugin" => {
+    use crate::model::adapters::AdapterKind;
+    match (value.kind.as_known(), AdapterKind::parse(&value.adapter)) {
+        (Some(w::ProviderKind::McpHttp), _) => check_endpoint(&value.endpoint).map(drop),
+        (Some(w::ProviderKind::Model), Some(AdapterKind::Plugin)) => {
             if value.plugin_id.is_empty() || value.provider.is_empty() {
                 return Err(crate::error::reject(
                     ene_rpc::ErrorReason::IncompleteConnection,
@@ -291,17 +339,15 @@ fn check_kind(value: &w::Connection) -> Result<()> {
             }
             check_endpoint(&value.endpoint).map(drop)
         }
-        Some(w::ProviderKind::Model) if value.adapter == crate::local::ADAPTER => {
+        (Some(w::ProviderKind::Model), Some(AdapterKind::Local)) => {
             if value.endpoint == crate::local::ENDPOINT {
                 Ok(())
             } else {
                 Err(invalid("a local connection keeps its managed endpoint"))
             }
         }
-        Some(w::ProviderKind::Model) if crate::model::presets::is_adapter(&value.adapter) => {
-            check_endpoint(&value.endpoint).map(drop)
-        }
-        Some(w::ProviderKind::McpStdio | w::ProviderKind::Agent)
+        (Some(w::ProviderKind::Model), Some(_)) => check_endpoint(&value.endpoint).map(drop),
+        (Some(w::ProviderKind::McpStdio | w::ProviderKind::Agent), _)
             if !value.command.trim().is_empty() =>
         {
             Ok(())
@@ -309,5 +355,41 @@ fn check_kind(value: &w::Connection) -> Result<()> {
         _ => Err(crate::error::reject(
             ene_rpc::ErrorReason::IncompleteConnection,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client sends an empty adapter for a Model connection that has an
+    /// endpoint and no service picked: the host stores the compatible one.
+    #[test]
+    fn a_model_url_with_no_service_is_saved_as_a_compatible_server() {
+        let mut connection = w::Connection {
+            kind: w::ProviderKind::Model.into(),
+            endpoint: "https://harbor.example/v1".into(),
+            ..Default::default()
+        };
+        normalized(&mut connection);
+        assert_eq!(
+            connection.adapter,
+            crate::model::adapters::AdapterKind::Compatible.as_str()
+        );
+        // A picked service keeps its adapter, and a URL-less connection keeps
+        // its empty one, which check_kind then refuses.
+        let mut named = w::Connection {
+            adapter: "openai".into(),
+            ..connection
+        };
+        normalized(&mut named);
+        assert_eq!(named.adapter, "openai");
+        let mut empty = w::Connection {
+            kind: w::ProviderKind::Model.into(),
+            endpoint: String::new(),
+            ..Default::default()
+        };
+        normalized(&mut empty);
+        assert_eq!(empty.adapter, "");
     }
 }

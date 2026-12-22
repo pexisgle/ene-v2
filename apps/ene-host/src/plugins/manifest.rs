@@ -43,7 +43,6 @@ pub(crate) struct Setting {
     /// Whether the plugin's servers need a value to start.
     #[serde(default)]
     pub required: bool,
-    #[serde(default)]
     pub default: Option<String>,
     /// The values to pick from; free text when empty.
     #[serde(default)]
@@ -68,9 +67,7 @@ pub(crate) struct Provider {
     pub name: String,
     pub kinds: Vec<Modality>,
     /// A built-in adapter (`openai`, `anthropic`, `gemini`, `voicevox`).
-    #[serde(default)]
     pub api: Option<String>,
-    #[serde(default)]
     pub command: Option<Command>,
     #[serde(default)]
     pub endpoint: String,
@@ -143,15 +140,20 @@ impl Command {
     /// path (`./tool`, `bin/tool`) is resolved in the plugin's folder; a bare
     /// name is looked for beside the host executable first and on PATH after.
     pub(crate) fn resolve(&self, dir: &Path) -> Result<(String, Vec<String>)> {
-        let (program, args) = self
-            .words()?
-            .split_first()
-            .context("empty plugin command")?;
+        let words = self.words()?;
+        let (program, args) = words.split_first().context("empty plugin command")?;
         Ok((
             program_path(program, dir, super::exe_dir().as_deref())?,
             args.to_vec(),
         ))
     }
+}
+
+/// Whether `text` is a name the host can keep: at most 64 bytes of lowercase
+/// letters, digits and `extra`.
+fn slug(text: &str, extra: u8) -> bool {
+    let kept = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == extra;
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(kept)
 }
 
 /// Where a command's program is: a program named by a relative path lives in
@@ -160,12 +162,10 @@ impl Command {
 /// `ene-host.exe` - and PATH's otherwise.
 fn program_path(program: &str, dir: &Path, beside: Option<&Path>) -> Result<String> {
     let relative = Path::new(program);
-    ensure!(
-        !relative
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir)),
-        "plugin command leaves the plugin folder"
-    );
+    let leaves = relative
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    ensure!(!leaves, "plugin command leaves the plugin folder");
     if relative.components().count() > 1 && relative.is_relative() {
         return Ok(dir.join(relative).to_string_lossy().into_owned());
     }
@@ -180,18 +180,9 @@ fn program_path(program: &str, dir: &Path, beside: Option<&Path>) -> Result<Stri
 /// `program` as a file beside the host executable, where Windows needs
 /// `program.exe`.
 fn shipped(beside: &Path, program: &str) -> Option<PathBuf> {
-    [format!("{program}.exe"), program.to_owned()]
-        .into_iter()
-        .map(|name| beside.join(name))
-        .find(|path| path.is_file())
-}
-
-/// A server with its settings filled in, ready to launch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Launch {
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
+    let exe = beside.join(format!("{program}.exe"));
+    let plain = beside.join(program);
+    [exe, plain].into_iter().find(|path| path.is_file())
 }
 
 impl Manifest {
@@ -205,43 +196,31 @@ impl Manifest {
         let bytes = std::fs::read(dir.join("plugin.json"))?;
         let manifest: Self = serde_json::from_slice(&bytes)?;
         ensure!(
-            !manifest.id.is_empty()
-                && manifest.id.len() <= 64
-                && manifest
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            slug(&manifest.id, b'-'),
             "plugin ids use lowercase letters, digits and hyphens"
         );
         manifest.check_settings()?;
         for provider in &manifest.providers {
             ensure!(
-                provider.api.is_some() != provider.command.is_some(),
-                "provider {} needs either api or command",
+                provider.api.is_some() != provider.command.is_some()
+                    && provider
+                        .api
+                        .as_deref()
+                        .is_none_or(|api| crate::model::adapters::adapter_of(api).is_some()),
+                "provider {} needs either a known api or a command",
                 provider.id
             );
-            if let Some(api) = &provider.api {
-                ensure!(
-                    crate::model::presets::adapter_of(api).is_some(),
-                    "provider {} names an unknown api",
-                    provider.id
-                );
-            }
         }
         Ok((manifest, bytes))
     }
 
     /// Checks the `user_config` block: keys the host can keep, a default that
-    /// is one of its choices, no choices for a secret, and no secret anywhere
-    /// but a server's `env`, where only the child reads it.
+    /// is one of its choices, neither choices nor a default for a secret, and
+    /// no secret anywhere but a server's `env`, where only the child reads it.
     fn check_settings(&self) -> Result<()> {
         for (key, setting) in &self.user_config {
             ensure!(
-                !key.is_empty()
-                    && key.len() <= 64
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                slug(key, b'_'),
                 "setting keys use lowercase letters, digits and underscores"
             );
             ensure!(
@@ -251,71 +230,53 @@ impl Manifest {
                     .all(|default| setting.choices.is_empty() || setting.choices.contains(default)),
                 "the default of setting {key} is not one of its choices"
             );
+            // A secret's value only ever comes from the keychain, so neither
+            // fixed choices nor a default could reach a server.
             ensure!(
-                !setting.sensitive || setting.choices.is_empty(),
-                "the sensitive setting {key} cannot list choices"
-            );
-            // A secret's value only ever comes from the keychain, so a default
-            // would never reach a server.
-            ensure!(
-                !setting.sensitive || setting.default.is_none(),
-                "the sensitive setting {key} cannot have a default"
+                !setting.sensitive || (setting.choices.is_empty() && setting.default.is_none()),
+                "the sensitive setting {key} cannot list choices or have a default"
             );
         }
         for (name, server) in &self.mcp_servers {
-            for word in server.command.every_word() {
-                for key in named(word) {
-                    let setting = self
-                        .user_config
-                        .get(key)
-                        .context(format!("server {name} names the undeclared setting {key}"))?;
-                    ensure!(
-                        !setting.sensitive,
-                        "server {name} puts the secret {key} on its command line"
-                    );
-                }
-            }
-            for (variable, value) in &server.env {
-                for key in named(value) {
-                    ensure!(
-                        self.user_config.contains_key(key),
-                        "server {name} names the undeclared setting {key} in {variable}"
-                    );
-                }
+            let words = server.command.every_word().into_iter().flat_map(named);
+            let env = server.env.values().flat_map(|value| named(value));
+            for (key, may_be_secret) in words
+                .map(|key| (key, false))
+                .chain(env.map(|key| (key, true)))
+            {
+                let setting = self
+                    .user_config
+                    .get(key)
+                    .context(format!("server {name} names the undeclared setting {key}"))?;
+                ensure!(
+                    may_be_secret || !setting.sensitive,
+                    "server {name} puts the secret {key} on its command line"
+                );
             }
         }
         Ok(())
     }
 
-    /// The server `name` as it launches: `dir` resolves a program named by a
-    /// relative path, and each `${user_config.<key>}` `values` holds becomes
-    /// its value. One it does not hold, a secret's, is left for the keychain.
+    /// The server `name` as it launches, as executable, arguments and env:
+    /// `dir` resolves a program named by a relative path, and each
+    /// `${user_config.<key>}` `values` holds becomes its value. One it does not
+    /// hold, a secret's, is left for the keychain.
     pub(crate) fn launch(
         &self,
         name: &str,
         dir: &Path,
         values: &BTreeMap<String, String>,
-    ) -> Result<Launch> {
-        let server = self
-            .mcp_servers
-            .get(name)
-            .context("the plugin no longer offers this server")?;
+    ) -> Result<(String, Vec<String>, BTreeMap<String, String>)> {
+        let server = self.mcp_servers.get(name).context("no such server")?;
         let words = server
             .command
             .words()?
             .iter()
-            .map(|word| substitute(word, values))
-            .collect();
-        let (command, args) = Command::Plain(words).resolve(dir)?;
-        Ok(Launch {
-            command,
-            args,
-            env: server
-                .env
-                .iter()
-                .map(|(variable, value)| (variable.clone(), substitute(value, values)))
-                .collect(),
-        })
+            .map(|word| substitute(word, values));
+        let (command, args) = Command::Plain(words.collect()).resolve(dir)?;
+        let env = server.env.iter();
+        let env = env.map(|(variable, value)| (variable.clone(), substitute(value, values)));
+        Ok((command, args, env.collect()))
     }
 
     pub(crate) fn capabilities(&self) -> Vec<String> {
@@ -326,7 +287,7 @@ impl Manifest {
             ("hook", !self.hooks.is_empty()),
         ]
         .into_iter()
-        .filter(|(_, present)| *present)
+        .filter(|&(_, present)| present)
         .map(|(name, _)| name.to_owned())
         .collect()
     }
@@ -336,43 +297,36 @@ impl Manifest {
     }
 }
 
-/// Walks `text` and hands every `${user_config.<key>}` to `each`, which answers
-/// its replacement or `None` to keep the placeholder as it is.
-fn scan<'a>(text: &'a str, mut each: impl FnMut(&'a str) -> Option<String>) -> String {
-    const OPEN: &str = "${user_config.";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(OPEN) {
-        let after = &rest[start + OPEN.len()..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let end = start + OPEN.len() + close;
-        out.push_str(&rest[..start]);
-        match each(&after[..close]) {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(&rest[start..=end]),
-        }
-        rest = &rest[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
+/// What every `${user_config.<key>}` placeholder in a manifest starts with.
+const OPEN: &str = "${user_config.";
 
 /// The `user_config` keys `text` names through `${user_config.<key>}`.
 pub(super) fn named(text: &str) -> Vec<&str> {
-    let mut keys = Vec::new();
-    drop(scan(text, |key| {
-        keys.push(key);
-        None
-    }));
-    keys
+    text.split(OPEN)
+        .skip(1)
+        .map_while(|rest| rest.split_once('}'))
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Replaces each `${user_config.<key>}` whose key `values` holds; one it does
-/// not hold is left as it is.
+/// not hold, and one that is never closed, stay as they are.
 pub(super) fn substitute(text: &str, values: &BTreeMap<String, String>) -> String {
-    scan(text, |key| values.get(key).cloned())
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(OPEN) {
+        let Some((key, tail)) = after.split_once('}') else {
+            break;
+        };
+        let value = values
+            .get(key)
+            .map_or_else(|| format!("{OPEN}{key}}}"), String::clone);
+        out.push_str(before);
+        out.push_str(&value);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A plugin folder: `<state>/plugins/<id>`.
@@ -482,24 +436,21 @@ mod tests {
                 .is_some_and(|provider| provider.streaming_tts)
         );
         let dir = Path::new("/plugins/acme");
-        let launch = manifest.launch(
+        let (command, args, env) = manifest.launch(
             "search",
             dir,
             &values(&[("provider", "brave"), ("optional", "")]),
         )?;
+        assert_eq!(command, dir.join("./search").to_string_lossy().into_owned());
+        assert_eq!(args, ["--provider", "brave"]);
         assert_eq!(
-            launch.command,
-            dir.join("./search").to_string_lossy().into_owned()
-        );
-        assert_eq!(launch.args, ["--provider", "brave"]);
-        assert_eq!(
-            launch.env["KEY"], "${user_config.api_key}",
+            env["KEY"], "${user_config.api_key}",
             "the keychain fills a secret in when the server starts"
         );
-        assert_eq!(launch.env["EMPTY"], "x");
+        assert_eq!(env["EMPTY"], "x");
         // A value the host does not hold leaves its placeholder.
         assert_eq!(
-            manifest.launch("search", dir, &values(&[]))?.args,
+            manifest.launch("search", dir, &values(&[]))?.1,
             ["--provider", "${user_config.provider}"]
         );
         Ok(())

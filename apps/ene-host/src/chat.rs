@@ -1,4 +1,3 @@
-mod capabilities;
 mod dialogue;
 mod reflection;
 mod tools;
@@ -9,21 +8,19 @@ pub(crate) use turn::{Draft, start_draft};
 use crate::voice::latency::TurnTrace;
 use std::sync::Arc;
 
+pub(crate) use tools::check_tool;
 use tools::{dialogue_tools, execute_tool};
 
 use crate::{
     actor::{Actor, Host, Turn, id, now},
-    error::{invalid, missing},
+    error::invalid,
     memory::{ReflectionProgress, reflection_memories},
     model::{Ask, truncate},
 };
 use anyhow::Result;
 use ene_core::mind::{Action, Message, Prompt, Record, Role};
 use ene_rpc::{self as w, event::Payload, model_selection};
-use rig_core::{
-    completion::ToolDefinition,
-    message::{ToolCall, ToolName},
-};
+use rig_core::message::ToolCall;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -44,7 +41,7 @@ pub(crate) struct Dialogue {
 impl Dialogue {
     /// The person's own words, when the turn answers them: a host event is no
     /// dialogue of theirs.
-    pub(super) fn direct(&self) -> Option<&str> {
+    pub(crate) fn direct(&self) -> Option<&str> {
         matches!(self.trigger, Trigger::User | Trigger::Group).then_some(&self.input)
     }
 }
@@ -145,25 +142,12 @@ impl Actor {
         .await
     }
 
-    #[allow(
-        dead_code,
-        reason = "a grouped utterance with no trace or draft to carry"
-    )]
-    pub(crate) async fn send_group(
-        &mut self,
-        companions: Vec<w::Companion>,
-        text: String,
-    ) -> Result<w::Receipt> {
-        self.send_group_with_trace(companions, text, None, None)
-            .await
-    }
-
-    /// Starts the same grouped utterance, carrying the timings of the spoken
-    /// turn that produced it and, when one is running, its draft.
+    /// Starts a grouped utterance, carrying the timings of the spoken turn
+    /// that produced it and, when one is running, its draft.
     ///
     /// The trace and the draft reach the turn a companion claims, so a draft
     /// never answers for a companion it was not made for.
-    pub(crate) async fn send_group_with_trace(
+    pub(crate) async fn send_group(
         &mut self,
         companions: Vec<w::Companion>,
         text: String,

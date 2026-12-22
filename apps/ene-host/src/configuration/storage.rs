@@ -1,4 +1,4 @@
-use super::{Actor, Result, invalid, store, w};
+use super::{Result, invalid, store, w};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -91,38 +91,22 @@ pub(crate) async fn save<T: Serialize + Sync>(
 pub(crate) async fn save_setting<T: store::Setting>(db: &SqlitePool, mut value: T) -> Result<T> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     store::put_setting(&mut tx, &mut value).await?;
-    // A bundled companion saved again with its own id is the person's own.
-    if T::KIND == "companion" {
-        undismiss(&mut tx, T::KIND, value.id()).await?;
-    }
     tx.commit().await?;
     Ok(value)
 }
 
-pub(super) async fn validate_delete(
-    actor: &Actor,
+/// Deletes a character's or a companion's record inside the caller's
+/// transaction and remembers a bundled one as dismissed, so the next start
+/// leaves it out instead of creating it again.
+pub(super) async fn delete_bundled(
     db: &mut sqlx::SqliteConnection,
+    bundled: &std::collections::HashSet<String>,
     kind: &str,
     id: &str,
 ) -> Result<()> {
-    if kind == "companion" && actor.conversations.turns.contains_key(id) {
-        return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionTalking));
-    }
-    if kind == "companion"
-        && actor
-            .work
-            .values()
-            .any(|work| work.session.companion_id == id)
-    {
-        return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionWorking));
-    }
-    if kind == "plugin" {
-        sqlx::query("INSERT INTO records(kind,id,revision,body) VALUES('removed_bundle',?,1,'true') ON CONFLICT(kind,id) DO NOTHING")
-                .bind(id).execute(&mut *db).await?;
-        sqlx::query("DELETE FROM records WHERE kind='user_plugin_release' AND id=?")
-            .bind(id)
-            .execute(&mut *db)
-            .await?;
+    store::delete(db, kind, id).await?;
+    if bundled.contains(&dismissal(kind, id)) {
+        dismiss(db, kind, id).await?;
     }
     Ok(())
 }
@@ -152,26 +136,6 @@ pub(super) async fn forget_companion(
         sqlx::query(statement).bind(id).execute(&mut **tx).await?;
     }
     Ok(())
-}
-
-pub(super) async fn retire_connection(
-    db: &mut sqlx::SqliteConnection,
-    kind: &str,
-    id: &str,
-) -> Result<Option<String>> {
-    if kind != "connection" {
-        return Ok(None);
-    }
-    sqlx::query("DELETE FROM records WHERE kind='probe' AND id=?")
-        .bind(id)
-        .execute(&mut *db)
-        .await?;
-    Ok(sqlx::query_scalar::<_, String>(
-        "DELETE FROM credentials WHERE connection_id=? RETURNING slot",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await?)
 }
 
 #[cfg(test)]

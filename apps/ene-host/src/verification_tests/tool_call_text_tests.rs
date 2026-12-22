@@ -33,7 +33,7 @@ const BAR: char = '\u{FF5C}';
 fn leaked_call() -> String {
     written(concat!(
         "<||DSML|| calls>\n",
-        "<||DSML|| invoke name=\"device_plugin_computer_use_get_window_state\">\n",
+        "<||DSML|| invoke name=\"device__plugin_computer-use_get_window_state\">\n",
         "<||DSML|| parameter name=\"pid\" string=\"false\">28444</||DSML|| parameter>\n",
         "</||DSML|| invoke>\n",
         "</||DSML|| calls>",

@@ -49,13 +49,17 @@ pub(super) async fn run(
         if install.status != w::install_state::Status::Running {
             // A finished download assigned the model to its companion.
             reload(clients, updates).await?;
-            let notice = if install.error.is_empty() {
-                "モデルの準備ができました。".to_owned()
-            } else {
-                format!(
+            let notice = match install
+                .reason
+                .as_known()
+                .filter(|reason| *reason != w::ErrorReason::Unspecified)
+            {
+                // A finished download assigned the model to its companion.
+                None => "モデルの準備ができました。".to_owned(),
+                Some(reason) => format!(
                     "モデルの準備に失敗しました: {}",
-                    crate::settings::explain(&install.error)
-                )
+                    crate::network::explain(reason)
+                ),
             };
             updates.send(Update::Notice(notice)).await?;
             return Ok(());

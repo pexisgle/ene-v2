@@ -1,6 +1,7 @@
 use super::*;
 use crate::plugins::McpServer;
-use tools::{add_device_tools, mind_tools};
+use crate::tools::{Caller, Tool, Toolset};
+use std::collections::HashSet;
 
 pub(super) async fn run_work(
     host: &Host,
@@ -21,28 +22,22 @@ pub(super) async fn run_work(
     let servers = host
         .call(|actor| Box::pin(crate::plugins::mcp_servers(actor)))
         .await?;
-    let mut definitions = match &host.workspace {
-        Some(workspace) => workspace.definitions()?,
-        None => Vec::new(),
-    };
-    let tools = mcp_tools(servers, models, &host.shutdown, operation, &mut definitions).await?;
-    add_device_tools(host, &operation.companion, &mut definitions).await?;
-    definitions.push(ToolDefinition::new(
-        ToolName::new("progress")?,
-        "Report useful progress or a question to the companion",
-        json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
-    ));
-    definitions.push(ToolDefinition::new(
-        ToolName::new("skill")?, "List reusable skills, read one or record a proven procedure after successful work.",
-        json!({"type":"object","properties":{"action":{"enum":["list","get","save"]},"name":{"type":"string"},"overview":{"type":"string"},"instructions":{"type":"string"}},"required":["action"]}),
-    ));
-    definitions.extend(mind_tools()?);
-    let context = WorkContext {
-        operation: operation.clone(),
-        tools,
-        image_input: model.metadata.image_input,
-    };
-    let shared = Arc::new(context);
+    let mut tools = Toolset::new();
+    if host.workspace.is_some() {
+        tools.extend(crate::workspace::tools()?);
+    }
+    tools.extend(mcp_tools(servers, models, &host.shutdown, operation).await?);
+    tools.extend(crate::tools::devices(host, &operation.companion, false).await?);
+    tools.push(crate::tools::progress()?);
+    // Watching is what a device that perceives by itself is for, so it is
+    // offered only while the companion's device has a granted sense.
+    if senses(host, &operation.companion).await? {
+        tools.push(crate::tools::watch()?);
+    }
+    tools.push(crate::tools::skill()?);
+    tools.push(crate::tools::memory_search()?);
+    tools.push(crate::tools::mind_read()?);
+    let caller = Caller::Work(operation.clone());
     let system = format!(
         "{}\n{}",
         ene_core::persona::SPOKEN_RESPONSE,
@@ -58,15 +53,22 @@ pub(super) async fn run_work(
                     dynamic: history,
                     input: &operation.brief,
                 },
-                tools: definitions,
+                tools: tools.definitions(),
                 rounds: crate::model::WORK_TOOL_ROUNDS,
             },
             &operation.cancel,
             None,
-            |call| invoke(host.clone(), shared.clone(), call),
+            |call| tools.call(host, &caller, call),
         )
         .await;
     reply.map(|reply| reply.text)
+}
+
+/// Whether the companion's active device perceives something by itself.
+async fn senses(host: &Host, companion: &str) -> Result<bool> {
+    let companion = companion.to_owned();
+    host.call(move |actor| Box::pin(async move { Ok(crate::device::senses(actor, &companion)) }))
+        .await
 }
 
 /// Whether a server offers MCP tools this work run should expose.
@@ -77,10 +79,6 @@ fn offers_mcp_tools(server: &McpServer) -> bool {
             .mcp_tools
             .as_option()
             .is_some_and(|scope| scope.all || !scope.names.is_empty())
-        && matches!(
-            connection.kind.as_known(),
-            Some(w::ProviderKind::McpHttp | w::ProviderKind::McpStdio)
-        )
 }
 
 /// The connection's tools, reconnecting once when the cached session turns out
@@ -112,14 +110,16 @@ async fn reachable_tools(
     Ok(None)
 }
 
+/// The MCP tools this run may call, each named once: a server a person named
+/// like another is told apart by its receiver instead of its label.
 async fn mcp_tools(
     servers: Vec<McpServer>,
     models: &Models,
     lifetime: &tokio_util::sync::CancellationToken,
     operation: &Operation,
-    definitions: &mut Vec<ToolDefinition>,
-) -> Result<BTreeMap<String, Tool>> {
-    let mut tools = BTreeMap::new();
+) -> Result<Vec<Tool>> {
+    let mut tools = Vec::new();
+    let mut taken = HashSet::new();
     for server in servers.into_iter().filter(offers_mcp_tools).take(12) {
         let Some((peer, listed)) =
             reachable_tools(models, &server.transport, lifetime, &operation.cancel).await?
@@ -132,33 +132,116 @@ async fn mcp_tools(
             .filter(|spec| crate::mcp::permits(&peer.connection, &spec.name))
             .take(24)
         {
-            let name = format!("external_{}", tools.len() + 1);
+            let named = crate::tools::wire_name(&["mcp", &server.label, &spec.name]);
+            let name = if taken.contains(&named) {
+                crate::tools::wire_name(&["mcp", &server.receiver, &spec.name])
+            } else {
+                named
+            };
             let schema = Value::Object((*spec.input_schema).clone());
             if serde_json::to_vec(&schema)?.len() > 12_000 {
                 continue;
             }
             let read_only = read_only(server.trusted_read_only, &spec);
-            definitions.push(ToolDefinition::new(
-                ToolName::new(&name)?,
-                format!(
-                    "{}: {}",
-                    truncate(&spec.name, 100),
-                    truncate(spec.description.as_deref().unwrap_or(""), 600)
-                ),
+            let description = format!(
+                "{}: {}",
+                truncate(&spec.name, 100),
+                truncate(spec.description.as_deref().unwrap_or(""), 600)
+            );
+            taken.insert(name.clone());
+            tools.push(mcp_tool(
+                &name,
+                &description,
                 schema,
-            ));
-            tools.insert(
-                name,
-                Tool {
+                Arc::new(Remote {
                     peer: peer.clone(),
                     server: server.clone(),
                     spec,
                     read_only,
-                },
-            );
+                }),
+            )?);
         }
     }
     Ok(tools)
+}
+
+/// The MCP tool a run may call, as the list was built: the server it came from,
+/// the peer it reaches, and what it declared.
+struct Remote {
+    peer: Arc<Mcp>,
+    server: McpServer,
+    spec: rmcp::model::Tool,
+    read_only: bool,
+}
+
+/// One MCP tool: approved and bound to the server it came from as the list was
+/// built, with the arguments it was sent validated first.
+fn mcp_tool(name: &str, description: &str, schema: Value, remote: Arc<Remote>) -> Result<Tool> {
+    Tool::new(name, description, schema, move |host, caller, args| {
+        let remote = remote.clone();
+        Box::pin(async move {
+            let (peer, server, spec) = (&remote.peer, &remote.server, &remote.spec);
+            let operation = caller.operation();
+            let cancel = operation.cancel.clone();
+            ensure!(
+                jsonschema::is_valid(
+                    &Value::Object((*spec.input_schema).clone()),
+                    &Value::Object(args.clone())
+                ),
+                "tool arguments do not match the schema"
+            );
+            // An MCP tool is approved per tool, and it declares no subject of
+            // its own.
+            let action =
+                PermissionIntent::new(server.receiver.clone(), spec.name.to_string(), args)?
+                    .risk(if remote.read_only {
+                        Risk::ReadOnly
+                    } else {
+                        Risk::Write
+                    })
+                    .title(
+                        spec.title
+                            .clone()
+                            .or_else(|| spec.annotations.as_ref()?.title.clone())
+                            .unwrap_or_else(|| spec.name.to_string()),
+                    )
+                    .receiver_label(server.label.clone());
+            let binding = remote.clone();
+            let arguments = action.arguments().clone();
+            let text = crate::approval::guarded(
+                &host,
+                &operation,
+                action,
+                move |actor, _| {
+                    Box::pin(async move {
+                        check_mcp_receiver(actor, &binding.server, &binding.spec.name).await
+                    })
+                },
+                move |()| async move {
+                    let params = rmcp::model::CallToolRequestParams::new(spec.name.clone())
+                        .with_arguments(arguments);
+                    let call = tokio::time::timeout(
+                        Duration::from_secs(90),
+                        peer.service.call_tool(params),
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => anyhow::bail!("work cancelled"),
+                        result = call => result,
+                    };
+                    let Ok(Ok(result)) = result else {
+                        anyhow::bail!(
+                            "external operation did not finish; check its result before retrying"
+                        );
+                    };
+                    ensure!(result.is_error != Some(true), "external operation failed");
+                    Ok(serde_json::to_string(&result)?)
+                },
+            )
+            .await?;
+            Ok(text.into())
+        })
+    })
 }
 
 /// A server's own read-only hint counts only where the person trusts it, or
@@ -170,169 +253,6 @@ fn read_only(trusted: bool, spec: &rmcp::model::Tool) -> bool {
             .as_ref()
             .and_then(|annotations| annotations.read_only_hint)
             .unwrap_or(false)
-}
-
-async fn invoke(host: Host, context: Arc<WorkContext>, call: ToolCall) -> Result<ToolOutput> {
-    if call.function.name.starts_with("device_")
-        && let Some(output) = super::device_tool::invoke(&host, &context, &call).await?
-    {
-        return Ok(output);
-    }
-    invoke_text(host, context, call).await.map(Into::into)
-}
-
-async fn invoke_text(host: Host, context: Arc<WorkContext>, call: ToolCall) -> Result<String> {
-    let args = call.function.arguments;
-    if context.operation.cancel.is_cancelled() {
-        return Err(denied("work cancelled"));
-    }
-    let name = call.function.name.as_str();
-    match name {
-        "progress" => {
-            let text = args
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("progress text required"))?;
-            let text = truncate(text, 2000).to_owned();
-            host.call(move |actor| {
-                Box::pin(async move {
-                    if !actor.touch_work(&context.operation.run) {
-                        return Err(denied("work run no longer active"));
-                    }
-                    actor.conversations.report(
-                        context.operation.companion.clone(),
-                        format!("[Work progress] {text}"),
-                    );
-                    Ok("Progress recorded.".into())
-                })
-            })
-            .await
-        }
-        "mind_recall" => {
-            let companion = context.operation.companion.clone();
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|limit| u32::try_from(limit).ok())
-                .unwrap_or(10);
-            let memories = host
-                .search_memories(
-                    w::MemoryQuery {
-                        companion_id: companion,
-                        query,
-                        limit,
-                        ..Default::default()
-                    },
-                    &context.operation.cancel,
-                )
-                .await?;
-            Ok(serde_json::to_string(&memories)?)
-        }
-        "mind_read" => {
-            let companion = context.operation.companion.clone();
-            host.call(move |actor| {
-                Box::pin(async move {
-                    Ok(serde_json::to_string(
-                        &crate::memory::mind(actor, &companion).await?,
-                    )?)
-                })
-            })
-            .await
-        }
-        "skill" => {
-            host.call(move |actor| {
-                Box::pin(async move {
-                    if !actor.touch_work(&context.operation.run) {
-                        return Err(denied("work run no longer active"));
-                    }
-                    crate::skills::skill(actor, &context.operation.companion, &args).await
-                })
-            })
-            .await
-        }
-        name if crate::workspace::Workspace::handles(name) => {
-            host.workspace
-                .as_ref()
-                .context("workspace tools unavailable")?
-                .invoke(&host, &context.operation, name, args)
-                .await
-        }
-        _ => {
-            let tool = context
-                .tools
-                .get(name)
-                .ok_or_else(|| missing("tool not available"))?;
-            call_external(&host, &context, tool, args).await
-        }
-    }
-}
-
-async fn call_external(
-    host: &Host,
-    context: &WorkContext,
-    tool: &Tool,
-    args: Map<String, Value>,
-) -> Result<String> {
-    let operation = &context.operation;
-    ensure!(
-        jsonschema::is_valid(
-            &Value::Object((*tool.spec.input_schema).clone()),
-            &Value::Object(args.clone())
-        ),
-        "tool arguments do not match the schema"
-    );
-    // An MCP tool is approved per tool, and it declares no subject of its own.
-    let action = PermissionIntent::new(
-        tool.server.receiver.clone(),
-        tool.spec.name.to_string(),
-        args,
-    )?
-    .risk(if tool.read_only {
-        Risk::ReadOnly
-    } else {
-        Risk::Write
-    })
-    .title(
-        tool.spec
-            .title
-            .clone()
-            .or_else(|| tool.spec.annotations.as_ref()?.title.clone())
-            .unwrap_or_else(|| tool.spec.name.to_string()),
-    )
-    .receiver_label(tool.server.label.clone());
-    let expected = tool.server.clone();
-    let name = tool.spec.name.clone();
-    let arguments = action.arguments().clone();
-    crate::approval::guarded(
-        host,
-        operation,
-        action,
-        move |actor| Box::pin(async move { check_mcp_receiver(actor, &expected, &name).await }),
-        move |()| async move {
-            let params = rmcp::model::CallToolRequestParams::new(tool.spec.name.clone())
-                .with_arguments(arguments);
-            let call =
-                tokio::time::timeout(Duration::from_secs(90), tool.peer.service.call_tool(params));
-            let result = tokio::select! {
-                biased;
-                () = operation.cancel.cancelled() => anyhow::bail!("work cancelled"),
-                result = call => result,
-            };
-            let Ok(Ok(result)) = result else {
-                anyhow::bail!(
-                    "external operation did not finish; check its result before retrying"
-                );
-            };
-            ensure!(result.is_error != Some(true), "external operation failed");
-            Ok(serde_json::to_string(&result)?)
-        },
-    )
-    .await
 }
 
 /// Whether the server found now by `expected.receiver` is still the one the
@@ -433,13 +353,10 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
                 .context("the connection is not an MCP server")?;
             check_mcp_receiver(actor, &bound, "list").await?;
             actor
-                .delete_record(
-                    "connection",
-                    w::Id {
-                        id: previous.id.clone(),
-                        ..Default::default()
-                    },
-                )
+                .delete_connection(w::Id {
+                    id: previous.id.clone(),
+                    ..Default::default()
+                })
                 .await?;
             let current = actor.put_connection(request).await?;
             assert!(current.revision > previous.revision);

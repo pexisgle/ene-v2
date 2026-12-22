@@ -66,9 +66,60 @@ pub(super) fn card(theme: &Theme) -> gpui::Div {
         .v_flex()
 }
 
+/// Small muted text under a title or a control.
+pub(super) fn muted(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(theme.ink_muted)
+        .child(text.into())
+}
+
+/// The small bold caption over a control.
+pub(super) fn caption(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(theme.ink_muted)
+        .child(text.into())
+}
+
+/// The bold title of a card, a row or a section.
+pub(super) fn title(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    div()
+        .text_sm()
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(theme.ink)
+        .child(text.into())
+}
+
+/// A row with a label on the left and one control on the right.
+pub(super) fn row(left: impl IntoElement, right: impl IntoElement) -> gpui::Div {
+    div()
+        .w_full()
+        .h_flex()
+        .justify_between()
+        .gap(px(10.))
+        .child(left)
+        .child(right)
+}
+
+/// [`row`] fenced off from the row above by a hairline.
+pub(super) fn fenced_row(
+    left: impl IntoElement,
+    right: impl IntoElement,
+    theme: &Theme,
+) -> gpui::Div {
+    row(left, right)
+        .border_t_1()
+        .border_color(theme.border)
+        .px(px(16.))
+        .py(px(12.))
+}
+
 /// Chapter title and one-line explanation at the top of a chapter body.
 pub(super) fn chapter_header(
-    title: &'static str,
+    heading: &'static str,
     subtitle: &'static str,
     theme: &Theme,
 ) -> gpui::Div {
@@ -76,19 +127,13 @@ pub(super) fn chapter_header(
         .w_full()
         .v_flex()
         .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(22.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .child(title),
-        )
+        .child(title(heading, theme).text_size(px(22.)))
         .child(div().text_xs().text_color(theme.ink_muted).child(subtitle))
 }
 
 /// Section heading above a card, optionally with trailing controls.
 pub(super) fn section_heading(
-    title: &'static str,
+    heading: &'static str,
     trailing: Option<AnyElement>,
     theme: &Theme,
 ) -> gpui::Div {
@@ -97,13 +142,7 @@ pub(super) fn section_heading(
         .h_flex()
         .justify_between()
         .gap(px(10.))
-        .child(
-            div()
-                .text_size(px(16.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .child(title),
-        )
+        .child(title(heading, theme).text_size(px(16.)))
         .when_some(trailing, gpui::ParentElement::child)
 }
 
@@ -118,13 +157,7 @@ pub(crate) fn labeled_field(
         .min_w_0()
         .v_flex()
         .gap(px(4.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink_muted)
-                .child(label.into()),
-        )
+        .child(caption(label, theme))
         .child(field)
         .into_any_element()
 }
@@ -132,36 +165,25 @@ pub(crate) fn labeled_field(
 /// A settings row: title, optional status pill and one trailing control.
 pub(super) fn row_frame(
     top_border: bool,
-    title: &'static str,
+    heading: &'static str,
     status: Option<AnyElement>,
     control: AnyElement,
     theme: &Theme,
 ) -> AnyElement {
-    div()
-        .w_full()
-        .when(top_border, |this| {
-            this.border_t_1().border_color(theme.border)
-        })
-        .px(px(16.))
-        .py(px(14.))
-        .h_flex()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .h_flex()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .child(title),
-                )
-                .when_some(status, gpui::ParentElement::child),
-        )
-        .child(control)
-        .into_any_element()
+    row(
+        div()
+            .h_flex()
+            .gap(px(10.))
+            .child(title(heading, theme))
+            .when_some(status, gpui::ParentElement::child),
+        control,
+    )
+    .when(top_border, |this| {
+        this.border_t_1().border_color(theme.border)
+    })
+    .px(px(16.))
+    .py(px(14.))
+    .into_any_element()
 }
 
 /// The inset strip that opens under a card header without adding a second

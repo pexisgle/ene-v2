@@ -410,9 +410,14 @@ pub(crate) trait Transcriber: Send + Sync {
 
 ## 11. 現行実装との差分と既知の問題（2026-12-22 時点）
 
-この設計はまだ実装されていません。§1 の課題（`Adapter` の分岐の散在、`"ene-local"` と `ProviderKind::Search` への参照など、21 箇所）は main に残っています。
+通信方式の部分だけ実装しました（`refactor/simplify-special-cases`）。
+
+- **Protocol**: `apps/ene-host/src/model/protocol.rs` の列挙 `Protocol` が rig（組み込みのサービスと OpenAI 互換サーバー）・VOICEVOX・プラグインの 3 つを持ち、どのアダプターがどれを使うかは `AdapterKind` の 1 か所で決まります。会話・記憶・読み上げ・聞き取りはアダプターの名前を見ません。
+- **設定項目の申告**: `ProviderPreset.settings` と `connection_id` をホストが送るので、設定画面はアダプターの名前（`openai-compatible`・`local`・`plugin`）を知りません。導入の失敗は英文ではなく `ErrorReason` で届きます。
+- **trait にしなかった理由**: [LiveKit Agents](https://docs.livekit.io/agents/models/) は役割ごとの基底クラスとプラグイン、[LiteLLM](https://docs.litellm.ai/docs/contributing/adding_openai_compatible_providers) は互換サービスを設定の行だけで足す形です。ene の方式は 3 つに限られ、外から足すのはプラグインの方式が担うため、閉じた列挙と設定の表にしました。役割ごとの trait も試しましたが、同じ関数の形を何度も書くことになり約 200 行多くなりました。
+
+残っているのは、`Provider` と `Connection` の分離、`ProviderTypeId`、ローカル推論の役割ごとの分解です。
 
 PR スタックの検証と Windows 実機確認で、この設計に関わる次の問題が見つかっています。詳細と段階計画は [抽象化設計の実装着手計画](implementation-plan.md) を参照してください。
 
-- **リース中のローカルサーバーが無期限に残り、予算を超えて起動できる**（A1）: `apps/ene-host/src/local/supervisor.rs` のリースに期限がなく、予算超過の起動も断らない。ローカル推論を役割ごとのプロバイダへ分解するとき（§1「ローカル推論の特殊扱い」）に、リースの期限と起動時の予算判定を入れる。
 - **デバッグ版の音声モデルが読み込めない**（B3）: クライアント起動時に「the ONNX runtime could not start」となり、音声検出が使えなかった。`SpeechStream` / `Transcriber`（§6-3・§6-4）へ移すときに、ランタイムの探索と失敗時の表示を見直す。

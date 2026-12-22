@@ -13,7 +13,6 @@ base64.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 regex = "1"
-schemars.workspace = true
 clap.workspace = true
 connectrpc.workspace = true
 cpal = "0.18"
@@ -26,7 +25,7 @@ ene-core.workspace = true
 ene-vrm-wgpu.workspace = true
 ene-platform-os.workspace = true
 ene-rpc = { workspace = true, features = ["client-tls"] }
-ene-workspace = { workspace = true, features = ["image"] }
+ene-workspace.workspace = true
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
 reqwest.workspace = true
 rmcp.workspace = true

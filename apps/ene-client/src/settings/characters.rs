@@ -19,14 +19,7 @@ pub(super) fn row(character: &w::Character, theme: &Theme, cx: &Context<Window>)
         .min_w_0()
         .v_flex()
         .gap(px(2.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink)
-                .truncate()
-                .child(character.name.clone()),
-        )
+        .child(widgets::title(character.name.clone(), theme).truncate())
         .child(
             div()
                 .text_xs()
@@ -34,18 +27,16 @@ pub(super) fn row(character: &w::Character, theme: &Theme, cx: &Context<Window>)
                 .truncate()
                 .child(parts),
         );
-    let row = div()
-        .w_full()
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .gap(px(12.))
-        .child(identity)
-        .child(action_menu::menu(
+    let row = widgets::row(
+        identity,
+        action_menu::menu(
             format!("character-actions-{}", character.id),
             format!("{}の操作", character.name),
             vec![delete_button(character, cx)],
-        ));
+        ),
+    )
+    .px(px(16.))
+    .py(px(12.));
     widgets::card(theme).child(row).into_any_element()
 }
 

@@ -151,15 +151,12 @@ fn companion_row(
 ) -> AnyElement {
     let id = companion.id.clone();
     let resident = is_resident(snapshot, companion);
-    let row = div()
-        .w_full()
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .justify_between()
-        .gap(px(12.))
-        .child(identity(companion, active, theme))
-        .child(controls(settings, companion, resident, theme, cx));
+    let row = widgets::row(
+        identity(companion, active, theme),
+        controls(settings, companion, resident, theme, cx),
+    )
+    .px(px(16.))
+    .py(px(12.));
     let editor = settings
         .editing(Form::Companion, &id)
         .then(|| companion_form::render(settings, snapshot, cx));
@@ -189,14 +186,7 @@ fn identity(companion: &w::Companion, active: &str, theme: &Theme) -> AnyElement
             div()
                 .h_flex()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.ink)
-                        .truncate()
-                        .child(companion.name.clone()),
-                )
+                .child(widgets::title(companion.name.clone(), theme).truncate())
                 .when(is_current, |line| {
                     line.child(StatusTone::Ok.pill("対話中", theme))
                 }),

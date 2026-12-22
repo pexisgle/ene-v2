@@ -59,6 +59,14 @@ pub(crate) struct WavHeader {
     pub data_offset: usize,
 }
 
+/// Takes the whole samples out of `buffer`, leaving a trailing odd byte for the
+/// chunk it belongs to.
+pub(crate) fn take_aligned(buffer: &mut Vec<u8>) -> Vec<u8> {
+    let aligned = buffer.len() & !1;
+    let tail = buffer.split_off(aligned);
+    std::mem::replace(buffer, tail)
+}
+
 /// Parses a 16-bit mono PCM WAV header from a partial stream buffer.
 /// Returns `Ok(None)` when more bytes are needed, `Ok(Some(header))` once the
 /// `data` chunk starts, or `Err` on an unsupported/invalid WAV format.

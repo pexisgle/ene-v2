@@ -54,40 +54,8 @@ impl Processes {
         if pid == me || self.0.lock().is_ok_and(|pids| pids.contains(&pid)) {
             return true;
         }
-        descendant(pid, me)
+        ene_platform_os::process::descendant(pid, me)
     }
-}
-
-/// Whether `pid` runs under `ancestor`, by walking Linux's parent links. Other
-/// systems cannot tell, so only the processes this desktop started are known.
-#[cfg(target_os = "linux")]
-fn descendant(pid: u32, ancestor: u32) -> bool {
-    let mut current = pid;
-    for _ in 0..32 {
-        let Some(parent) = parent_of(current) else {
-            return false;
-        };
-        if parent == ancestor {
-            return true;
-        }
-        if parent == 0 || parent == current {
-            return false;
-        }
-        current = parent;
-    }
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn parent_of(pid: u32) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status.lines().find(|line| line.starts_with("PPid:"))?;
-    line["PPid:".len()..].trim().parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn descendant(_pid: u32, _ancestor: u32) -> bool {
-    false
 }
 
 /// Stops a script call's own work when the call ends, however it ends: `play`
@@ -632,12 +600,33 @@ fn private_data(data: &std::path::Path, id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The longest title or source a declaration may carry, which is what the host
+/// accepts for a name.
+const MAX_LABEL: usize = 100;
+
+/// `text` cut to [`MAX_LABEL`] bytes at a character boundary. The host refuses a
+/// whole declaration whose title or source is longer, so one long plugin name or
+/// MCP title is cut here rather than costing this desktop its connection.
+fn label(text: &str) -> String {
+    if text.len() <= MAX_LABEL {
+        return text.to_owned();
+    }
+    let mut end = MAX_LABEL;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 /// A running plugin. Its thread stops when the last clone is dropped.
 #[derive(Clone)]
 pub(crate) struct ClientPlugin(Arc<Inner>);
 
 struct Inner {
     id: String,
+    /// What the plugin calls itself, which is the heading its tools are listed
+    /// under.
+    name: String,
     revision: String,
     dir: PathBuf,
     tools: Vec<js::Tool>,
@@ -715,6 +704,7 @@ impl ClientPlugin {
         );
         Ok(Self(Arc::new(Inner {
             id: manifest.id,
+            name: manifest.name,
             revision,
             dir,
             mcp,
@@ -745,7 +735,7 @@ impl ClientPlugin {
             return Vec::new();
         }
         let own = self.0.tools.iter().map(|tool| {
-            let capability = self.capability(&tool.name, tool.parameters.clone());
+            let capability = self.capability(&tool.name, None, tool.parameters.clone());
             Capability {
                 description: tool.description.clone(),
                 read_only: !tool.confirm,
@@ -757,8 +747,12 @@ impl ClientPlugin {
         // listed its tools again.
         let served = self.0.mcp.iter().filter_map(|tool| {
             let spec = tool.spec()?;
+            let title = spec
+                .title
+                .clone()
+                .or_else(|| spec.annotations.as_ref()?.title.clone());
             let schema = Value::Object((*spec.input_schema).clone());
-            let capability = self.capability(tool.name(), schema);
+            let capability = self.capability(tool.name(), title, schema);
             Some(Capability {
                 description: spec.description.as_deref().unwrap_or_default().to_owned(),
                 read_only: tool.read_only(),
@@ -768,12 +762,21 @@ impl ClientPlugin {
         own.chain(served).collect()
     }
 
-    fn capability(&self, tool: &str, mut schema: Value) -> Capability {
+    /// One tool's declaration: what it is called, how a person reads it and
+    /// where it comes from. A plugin's tools are the person's to grant, so none
+    /// of them is granted before they say so.
+    fn capability(&self, tool: &str, title: Option<String>, mut schema: Value) -> Capability {
         if let Some(object) = schema.as_object_mut() {
             object.insert("$comment".into(), json!(self.0.revision));
         }
         Capability {
             name: self.capability_name(tool),
+            title: label(
+                &title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| tool.to_owned()),
+            ),
+            source: label(&self.0.name),
             schema_json: schema.to_string(),
             group: format!("plugin.{}", self.0.id),
             immediate: true,

@@ -8,11 +8,8 @@ pub(crate) use ene_platform_os::computer::{UncertainInput, automatic_capture_ava
 use anyhow::{Result, ensure};
 use ene_platform_os::computer::{self as native, Desktop};
 use ene_rpc as w;
-use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder};
+use image::RgbImage;
 use std::time::Duration;
-
-const EDGE: u32 = 1280;
-const MAX_JPEG: usize = 512 * 1024;
 
 /// Captures only on platforms that can observe without opening a share dialog.
 pub(crate) async fn observe_frame() -> Option<w::ScreenFrame> {
@@ -36,50 +33,14 @@ fn capture() -> Result<w::ScreenFrame> {
 }
 
 pub(crate) fn encode(pixels: RgbImage) -> Result<w::ScreenFrame> {
-    let (pixels, (width, height)) = resize(pixels);
-    let mut jpeg = Vec::new();
-    for quality in [75, 55, 35] {
-        jpeg.clear();
-        JpegEncoder::new_with_quality(&mut jpeg, quality).encode(
-            pixels.as_raw(),
-            width,
-            height,
-            ExtendedColorType::Rgb8,
-        )?;
-        if jpeg.len() <= MAX_JPEG {
-            break;
-        }
-    }
-    ensure!(
-        jpeg.len() <= MAX_JPEG,
-        "screen capture exceeds the supported size"
-    );
+    let image = ene_workspace::tools::encode_image(pixels)?;
     Ok(w::ScreenFrame {
         id: crate::network::id(),
-        width,
-        height,
-        jpeg,
+        width: image.width,
+        height: image.height,
+        jpeg: image.jpeg,
         ..Default::default()
     })
-}
-
-fn resize(pixels: RgbImage) -> (RgbImage, (u32, u32)) {
-    let size = pixels.dimensions();
-    let edge = size.0.max(size.1);
-    if edge <= EDGE {
-        return (pixels, size);
-    }
-    let scale = |v| (u64::from(v) * u64::from(EDGE) / u64::from(edge)).max(1) as u32;
-    let size = (scale(size.0), scale(size.1));
-    (
-        image::imageops::resize(
-            &pixels,
-            size.0,
-            size.1,
-            image::imageops::FilterType::Triangle,
-        ),
-        size,
-    )
 }
 
 /// Reads the desktop, waiting a moment while another application comes to the
@@ -130,7 +91,7 @@ mod tests {
         assert_eq!((frame.width, frame.height), (1280, 720));
         assert!(frame.jpeg.starts_with(&[0xff, 0xd8]));
         let wide = encode(RgbImage::new(2560, 1440))?;
-        assert_eq!(wide.width.max(wide.height), EDGE);
+        assert_eq!(wide.width.max(wide.height), 1280);
         Ok(())
     }
 }

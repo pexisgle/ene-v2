@@ -78,7 +78,8 @@ pub fn from_lookup(
             .ok_or_else(|| format!("ENE_WEB_SEARCH_ENDPOINT is required for the {name} provider"))?
             .to_owned(),
     };
-    let endpoint = check_endpoint(&endpoint).ok_or_else(|| String::from(BAD_ENDPOINT))?;
+    let endpoint =
+        ene_core::net::service_url(&endpoint).ok_or_else(|| String::from(BAD_ENDPOINT))?;
     let api_key = api_key.filter(|key| !key.is_empty()).map(str::to_owned);
     if key_required && api_key.is_none() {
         return Err(format!(
@@ -90,24 +91,6 @@ pub fn from_lookup(
         endpoint,
         api_key,
     })
-}
-
-/// https is required except for loopback hosts, and a query or fragment is
-/// refused, on top of the shared safe-URL check.
-fn check_endpoint(endpoint: &str) -> Option<url::Url> {
-    let url = url::Url::parse(endpoint)
-        .ok()
-        .filter(ene_core::net::safe_http_url)?;
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        None => false,
-    };
-    if !(url.scheme() == "https" || loopback) || url.query().is_some() || url.fragment().is_some() {
-        return None;
-    }
-    Some(url)
 }
 
 #[cfg(test)]
