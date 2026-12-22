@@ -150,8 +150,8 @@ impl HarnessPermission {
         )
     }
 
-    /// Whether the connection is still the one the approval was bound to, which
-    /// the committing turn checks: a disabled or changed one is another receiver.
+    /// Whether the connection is still the one the approval was bound to: a
+    /// disabled or changed one is another receiver.
     async fn unchanged(&self, actor: &mut Actor) -> Result<()> {
         let current = actor.connection(&self.connection.id).await?;
         if current != self.connection || !current.enabled {
@@ -160,9 +160,6 @@ impl HarnessPermission {
         Ok(())
     }
 
-    /// The intent of one ACP tool call: an execute call is bound to the exact
-    /// command it runs, and a call that names locations is bound to them. The
-    /// card shows the call's own title when the agent gave one.
     fn call_intent(&self, name: &str, call: &ToolCallUpdate) -> Result<PermissionIntent> {
         let mut intent = self.action(name, arguments_of(call))?;
         if let Some(title) = &call.fields.title {
@@ -385,14 +382,9 @@ impl Progress {
     }
 }
 
-/// Canonical approval arguments for one ACP tool call.
-///
-/// ACP agents only sometimes send `raw_input`, so the approval boundary hashes
-/// every field the client can see instead of refusing a call that carries no
-/// structured input of its own.
-///
-/// The call id is left out: the agent numbers every call anew, so a standing
-/// allow bound to it would never match again.
+/// What an approval of an ACP tool call is bound to: every field the agent sent,
+/// since only some send `raw_input`, but not the call id, which is new each time
+/// and would keep a standing allow from ever matching.
 fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     let mut object = Map::new();
     if let Some(title) = &call.fields.title {
@@ -431,13 +423,9 @@ fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     object
 }
 
-/// What an ACP tool call declares it acts on: an execute call names the exact
-/// command it runs, and a call that carries locations names those paths. A call
-/// whose kind the agent never said may run one, so it is held to the same.
-///
-/// The command is the call's raw input as compact JSON, so the approval binds
-/// exactly that call; a call whose input the agent did not send falls back to
-/// its title, then its name.
+/// What an ACP tool call acts on: the paths it names, and the command it runs as
+/// its raw input, else its title or name. A call whose kind the agent never said
+/// may run one, so it is held to the same.
 fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
     let mut subjects = Vec::new();
     if matches!(call.fields.kind, None | Some(ToolKind::Execute)) {

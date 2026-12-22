@@ -8,20 +8,15 @@ use ene_core::id::ClientId;
 use ene_rpc as w;
 use std::collections::{BTreeMap, HashSet};
 
-/// What a device declared when it last said hello: each capability's name and
-/// schema. Kept apart from its grants, which a person may never have touched, so
-/// the defaults stay defaults.
+/// What a device declared when it last said hello, as [`fingerprint`] keeps it.
 const DECLARED: &str = "device_declared";
 
-/// What the person decided about a device's capabilities, by grant key: one
-/// entry per switch they moved, either way. A key nothing decided keeps the
-/// default, so a capability declared after the person changed something is
-/// still granted as it was meant to be.
+/// The switches a person moved on a device, by grant key. A key they never moved
+/// keeps its default, also when it is declared later.
 const DECIDED: &str = "device_grant";
 
 /// A declaration as it is kept: each capability's name, and what it is
-/// recognised by. A record a database already holds is a pair of strings, so
-/// everything an approval relied on is folded into the second one.
+/// recognised by.
 pub(super) fn fingerprint(declared: &[w::Capability]) -> Vec<(String, String)> {
     declared
         .iter()
@@ -29,13 +24,9 @@ pub(super) fn fingerprint(declared: &[w::Capability]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Everything an approval of one capability relied on: its schema, the subjects
-/// it declares in the order it declares them, what a call may change and the
-/// group the person grants it with.
-///
-/// Serialized as one JSON array rather than joined lines, so no argument name,
-/// schema or group can run into another field and pass an edited capability off
-/// as the one that was approved. What a person reads is not part of it.
+/// Everything an approval of one capability relied on. One JSON array rather than
+/// joined text, so no field can run into another and pass an edited capability
+/// off as the approved one.
 fn recognized_by(capability: &w::Capability) -> String {
     let subjects: Vec<(&str, i32)> = capability
         .subjects
@@ -51,8 +42,6 @@ fn recognized_by(capability: &w::Capability) -> String {
     .to_string()
 }
 
-/// What the person decided about a device's capabilities, or nothing when they
-/// never touched its switches.
 pub(super) async fn decisions(actor: &Actor, id: &ClientId) -> Result<BTreeMap<String, bool>> {
     let mut db = actor.db.acquire().await?;
     Ok(store::get(&mut db, DECIDED, id.as_str())
@@ -60,9 +49,8 @@ pub(super) async fn decisions(actor: &Actor, id: &ClientId) -> Result<BTreeMap<S
         .unwrap_or_default())
 }
 
-/// The grant keys a device's capabilities have before the person changes
-/// anything: the list this host was started with, and — for the desktop of a
-/// host it started — whatever that desktop declares it may use.
+/// The grant keys a device has before the person changes anything: the list this
+/// host was started with, and what the desktop that started it declares.
 pub(super) fn defaults(actor: &Actor, id: &ClientId, declared: &[w::Capability]) -> Vec<String> {
     let mut names = actor.device_grants.clone();
     if actor.managed_device.as_ref() == Some(id) {
@@ -76,11 +64,8 @@ pub(super) fn defaults(actor: &Actor, id: &ClientId, declared: &[w::Capability])
     names
 }
 
-/// Whether a desktop may declare a capability as one to use before the person
-/// changes anything. A grant covers what it takes to be usable: a capability
-/// belonging to a group is granted with the group, which only the person
-/// switches, and one that runs a command is approved per command, which such a
-/// grant would skip.
+/// Whether a desktop may grant itself a capability: never one of a group, whose
+/// switch covers more than the capability, and never one that runs a command.
 fn manageable(capability: &w::Capability) -> bool {
     capability.default_granted
         && capability.group.is_empty()
@@ -90,8 +75,6 @@ fn manageable(capability: &w::Capability) -> bool {
             .any(|subject| subject.kind.as_known() == Some(w::SubjectKind::Command))
 }
 
-/// What a device declared the last time it said hello, or nothing if this is
-/// the first it is heard of.
 pub(super) async fn declared(actor: &Actor, id: &ClientId) -> Result<Vec<(String, String)>> {
     let mut db = actor.db.acquire().await?;
     Ok(store::get(&mut db, DECLARED, id.as_str())
@@ -117,14 +100,8 @@ async fn save(actor: &mut Actor, id: &str, decided: &BTreeMap<String, bool>) -> 
     Ok(())
 }
 
-/// The most capabilities one device may declare.
-///
-/// A desktop declares its body, its eyes, the tools of the work folder and the
-/// tools of every plugin it runs at once: the bundled screen plugin alone adds
-/// fourteen, on top of the five plugins' worth of body and folder tools. Past
-/// the limit the whole declaration is refused, which would cost the device its
-/// body and its folder over one plugin, so the headroom has to cover the tools
-/// a person may install.
+/// The most capabilities one device may declare. Past it the whole declaration is
+/// refused, body and folder included, so it leaves room for installed plugins.
 const MAX_CAPABILITIES: usize = 128;
 /// The longest name, group, title or source a capability may have.
 const MAX_NAME: usize = 100;
@@ -164,11 +141,8 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
     Ok(())
 }
 
-/// Whether every subject a capability declares names an argument of its own
-/// schema and a kind the host knows. An approval rule only ever sees what is
-/// declared here, so an argument the schema does not have would approve
-/// something the call cannot carry, and a kind the host cannot read is one no
-/// rule could match.
+/// Whether every subject names an argument of the capability's schema and a kind
+/// the host knows: a rule sees nothing else of the call.
 fn declares_subjects(capability: &w::Capability, schema: &serde_json::Value) -> bool {
     let properties = schema
         .get("properties")
@@ -184,9 +158,8 @@ fn declares_subjects(capability: &w::Capability, schema: &serde_json::Value) -> 
         })
 }
 
-/// Whether the capability belongs to the group it asks to be granted with. One
-/// switch grants a whole group, so a name outside it would be granted by a
-/// switch that reads as covering something else.
+/// Whether the capability is named after the group it is granted with, so no
+/// switch grants something it does not read as covering.
 fn named_in_group(capability: &w::Capability) -> bool {
     capability.group.is_empty()
         || capability
@@ -194,9 +167,8 @@ fn named_in_group(capability: &w::Capability) -> bool {
             .starts_with(&format!("{}.", capability.group))
 }
 
-/// Validates a device's declaration, saying in the log why it was refused: the
-/// client only sees a refused connection, so the reason has to be written down
-/// somewhere a person can find it.
+/// Validates a declaration and logs a refusal: the client only sees a closed
+/// connection.
 pub(super) fn accept(device: &str, capabilities: &[w::Capability]) -> Result<()> {
     if let Err(error) = validate(capabilities) {
         tracing::warn!(
@@ -243,7 +215,7 @@ pub(crate) async fn set(actor: &mut Actor, request: w::CapabilityGrant) -> Resul
     Ok(wire)
 }
 
-/// What a grant names for a capability: its group, or the name alone.
+/// The switch a capability is granted with: its group's, or its own.
 pub(crate) fn key(capability: &w::Capability) -> &str {
     if capability.group.is_empty() {
         &capability.name
@@ -252,13 +224,8 @@ pub(crate) fn key(capability: &w::Capability) -> &str {
     }
 }
 
-/// Forgets the group grants a changed declaration covers, in memory and on
-/// disk, so the person grants the group again.
-///
-/// One switch grants every tool of a group, so a changed tool is that switch's:
-/// the group's grant goes, and is recorded as a decision so it cannot fall back
-/// to a default. A capability granted on its own keeps its grant whatever
-/// became of its schema, since its own switch is exactly what the person moved.
+/// Switches off the groups whose tools changed, so the person grants them again.
+/// A capability with a switch of its own keeps it: that is what they decided on.
 pub(super) async fn forget(actor: &mut Actor, device: &str, changed: &[String]) -> Result<()> {
     let Some(entry) = actor.devices.get_mut(device) else {
         return Ok(());
@@ -267,7 +234,7 @@ pub(super) async fn forget(actor: &mut Actor, device: &str, changed: &[String]) 
     for grant in entry.grant_keys() {
         let covered = changed
             .iter()
-            .any(|name| name != grant && covers(name, grant));
+            .any(|name| name != grant && ene_core::policy::receiver_covered(grant, name));
         if covered && entry.granted_key(grant) && !groups.iter().any(|seen| seen == grant) {
             groups.push(grant.to_owned());
         }
@@ -281,12 +248,6 @@ pub(super) async fn forget(actor: &mut Actor, device: &str, changed: &[String]) 
     entry.refresh();
     let decided = entry.decisions.clone();
     save(actor, device, &decided).await
-}
-
-/// Whether a changed capability `name` is held by `grant`: the grant itself, or
-/// one it covers by a dotted prefix.
-fn covers(name: &str, grant: &str) -> bool {
-    ene_core::policy::receiver_covered(grant, name)
 }
 
 #[cfg(test)]

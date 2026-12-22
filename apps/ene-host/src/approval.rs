@@ -23,7 +23,6 @@ const ASSESSMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Pending {
     pub card: w::Approval,
-    /// The call the card shows, so an answer grants exactly that one.
     pub(crate) intent: PermissionIntent,
     pub(crate) response: oneshot::Sender<bool>,
 }
@@ -114,32 +113,28 @@ impl Host {
     }
 }
 
-/// Whether a finished guarded call did what it said, as its hooks are told.
+/// Whether a call that returned did what it said, as its hooks are told: only a
+/// device can return a call it failed.
 pub(crate) trait Outcome {
-    /// A report or a permission answer: only a failed device operation failed.
     fn failed(&self) -> bool {
         false
     }
 }
 
-/// A report: a call that returned is a call that ran.
 impl Outcome for String {}
 
-/// A permission answer: allowed only where the call settled.
 impl Outcome for () {}
 
-/// A device result: anything short of a completed operation failed.
 impl Outcome for w::OperationResult {
     fn failed(&self) -> bool {
         self.outcome != w::Outcome::Completed
     }
 }
 
-/// The one path a guarded tool call takes: a hook is asked first and may only
-/// refuse, the approval decides the rest, one actor turn verifies the approval
-/// and commits what the call needs so nothing it was bound to can change in
-/// between, and the call itself runs off the actor. However it ends, the hooks
-/// that watch it are told.
+/// The one path a guarded tool call takes. A hook is asked first and may only
+/// refuse, then the approval decides; one actor turn verifies it and commits what
+/// the call needs, so nothing it was bound to changes in between; the call runs
+/// off the actor, and the hooks are told how it ended.
 pub(crate) async fn guarded<P, T, C, F, Fut>(
     host: &Host,
     operation: &Operation,
@@ -162,8 +157,6 @@ where
         }
         crate::plugins::before_tool(host, operation, &intent).await?;
         let authorization = host.authorize(operation, intent.clone()).await?;
-        // The commit runs the call the authorization owns, so the approval and
-        // what is committed cannot be two different calls.
         let prepared = host
             .call(move |actor| {
                 Box::pin(async move {
@@ -410,8 +403,8 @@ fn card_risk(action: &PermissionIntent) -> w::ApprovalRisk {
     }
 }
 
-/// Whether the call belongs to a dialogue turn rather than a work run: a
-/// dialogue capability of its device, in the companion's live conversation turn.
+/// Whether the call is a dialogue capability's, in the companion's live turn,
+/// rather than a work run's.
 fn in_dialogue_turn(actor: &Actor, operation: &Operation, action: &PermissionIntent) -> bool {
     let (companion, run) = (operation.companion.as_str(), operation.run.as_str());
     action.device().is_some_and(|(device, _)| {
@@ -522,8 +515,7 @@ pub(crate) async fn revoke(actor: &mut Actor, prefixes: &[String], all: bool) ->
 }
 
 /// Withdraws what was allowed on `device` for the capabilities it no longer
-/// declares as it did: the calls they name are a different receiver now, so their
-/// cards are refused and their standing allows go.
+/// declares as it did.
 pub(crate) async fn revoke_capabilities(
     actor: &mut Actor,
     device: &str,
@@ -545,9 +537,8 @@ pub(crate) async fn revoke_capabilities(
     .await
 }
 
-/// Withdraws every card `refuse` names and every saved rule `delete` names, in
-/// one transaction, after bumping the revision so an approval given before this
-/// fails its last check. `announce` publishes the new snapshot.
+/// Refuses and deletes the named cards and rules. The new revision makes an
+/// approval given before this fail its last check.
 async fn withdraw(
     actor: &mut Actor,
     refuse: impl Fn(&w::Approval) -> bool,

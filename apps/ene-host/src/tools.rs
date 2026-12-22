@@ -50,8 +50,7 @@ impl Caller {
         }
     }
 
-    /// Whether this caller may still act: a turn that was superseded or lost its
-    /// group cannot, and neither can a run that has ended.
+    /// Refuses a turn that was superseded or lost its group, and a run that ended.
     pub(crate) async fn check(&self, actor: &mut Actor, claim: bool) -> Result<()> {
         match self {
             Self::Dialogue(dialogue) => crate::chat::check_tool(actor, dialogue, claim).await,
@@ -76,13 +75,7 @@ impl Caller {
     }
 }
 
-/// What one tool runs with, given the host, the caller and the arguments.
 type Run = dyn Fn(Host, Caller, Map<String, Value>) -> BoxFuture<'static, Result<ToolOutput>>
-    + Send
-    + Sync;
-
-/// What a tool's body does in one actor turn: the text the model reads.
-type Body = dyn for<'a> Fn(&'a mut Actor, Caller, Map<String, Value>) -> BoxFuture<'a, Result<String>>
     + Send
     + Sync;
 
@@ -113,31 +106,25 @@ impl Tool {
     }
 }
 
-/// A tool whose whole body is one actor turn, answering the text the model
-/// reads.
-///
-/// The turn or run that calls it is known to still be able to act before the
-/// body runs, in the same actor turn, so no tool of this kind can be left out of
-/// that check. A tool that claims the utterance calls `Caller::check` itself.
+/// A tool whose whole body is one actor turn, checked in that same turn to belong
+/// to a caller that may still act. One that claims the utterance checks again.
 pub(crate) fn actor_tool(
     name: &str,
     description: &str,
     schema: Value,
     run: impl for<'a> Fn(&'a mut Actor, Caller, Map<String, Value>) -> BoxFuture<'a, Result<String>>
+    + Copy
     + Send
     + Sync
     + 'static,
 ) -> Result<Tool> {
-    let run: Arc<Body> = Arc::new(run);
     Tool::new(name, description, schema, move |host, caller, args| {
-        let run = run.clone();
         Box::pin(async move {
-            let asked = caller.clone();
             let text = host
                 .call(move |actor| {
                     Box::pin(async move {
-                        asked.check(actor, false).await?;
-                        run(actor, asked, args).await
+                        caller.check(actor, false).await?;
+                        run(actor, caller, args).await
                     })
                 })
                 .await?;
@@ -154,9 +141,8 @@ impl Toolset {
         Self(Vec::new())
     }
 
-    /// Adds a tool. A name already taken is refused rather than silently
-    /// replaced: the model calls a tool by its name, and an approval is bound to
-    /// what that name ran.
+    /// Adds a tool, refusing a name already taken: what a name runs must not
+    /// change under the model that calls it.
     pub(crate) fn push(&mut self, tool: Tool) {
         if self.0.iter().any(|seen| seen.name() == tool.name()) {
             tracing::warn!(
@@ -178,8 +164,6 @@ impl Toolset {
         self.0.iter().map(|tool| tool.definition.clone()).collect()
     }
 
-    /// Runs the call the model made. A name no tool of this set has runs
-    /// nothing.
     pub(crate) async fn call(
         &self,
         host: &Host,
@@ -195,12 +179,9 @@ impl Toolset {
     }
 }
 
-/// The one spelling of a tool's name on the wire: the parts joined by `__`,
-/// with every character outside `[A-Za-z0-9_-]` replaced by `_`.
-///
-/// A name that sanitising changed, or one longer than a provider accepts, is cut
-/// and ends in `_` and the first eight hex digits of the SHA-256 of the original
-/// parts, so two names never collapse into one.
+/// A tool's name as providers accept it: the parts joined by `__`, other
+/// characters replaced by `_`. A name this changed or cut ends in a digest of the
+/// original, so two names never collapse into one.
 pub(crate) fn wire_name(parts: &[&str]) -> String {
     let joined = parts.join("__");
     let sanitised: String = joined
@@ -226,12 +207,8 @@ fn text<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// One tool per capability the companion's active device offers: the ones a
-/// dialogue may call when `dialogue_only` is set, and every callable capability
-/// of a work run otherwise.
-///
-/// The tool holds the capability's name and resolves it again when it is called,
-/// so a device that changed underneath is answered as it is now.
+/// One tool per capability the companion's active device offers. A tool keeps
+/// only the name and resolves it when called, so a changed device is met as it is.
 pub(crate) async fn devices(
     host: &Host,
     companion: &str,
@@ -301,8 +278,6 @@ fn device_tool(capability: &w::Capability) -> Result<Tool> {
     )
 }
 
-/// Listing, reading and recording a proven procedure, which both the dialogue
-/// and a work run may do.
 pub(crate) fn skill() -> Result<Tool> {
     actor_tool(
         "skill",
@@ -332,7 +307,6 @@ pub(crate) fn skill() -> Result<Tool> {
     )
 }
 
-/// The one way to search memories, for the turn that speaks and for a run.
 pub(crate) fn memory_search() -> Result<Tool> {
     Tool::new(
         "memory_search",
@@ -368,7 +342,6 @@ pub(crate) fn memory_search() -> Result<Tool> {
     )
 }
 
-/// Reporting progress on a work run.
 pub(crate) fn progress() -> Result<Tool> {
     actor_tool(
         "progress",
@@ -391,13 +364,8 @@ pub(crate) fn progress() -> Result<Tool> {
     )
 }
 
-/// Watching the device's own perception for a window, which a run has only
-/// while its device has a granted sense.
-///
-/// A watch sends the device's window titles to the model, so it is approved like
-/// every other call: a saved rule may ask or deny it, the plugins see it, and it
-/// is audited. It is bound to the companion's active device as `device/{id}`, so
-/// the watch belongs to the activation it was approved for.
+/// Watching the device's windows. A watch sends their titles to the model, so it
+/// is approved like every other call on the device it is bound to.
 pub(crate) fn watch() -> Result<Tool> {
     Tool::new(
         "watch",
@@ -433,10 +401,7 @@ pub(crate) fn watch() -> Result<Tool> {
                     move |actor, _| {
                         Box::pin(async move {
                             caller.check(actor, false).await?;
-                            // The device may have lost its sense, or moved,
-                            // since the run began; the watches belong to the
-                            // device it is on now, and the approval was bound to
-                            // that one.
+                            // The device may have lost its sense since the run began.
                             if !crate::device::senses(actor, caller.companion()) {
                                 return Err(denied("the device has no sense to watch with"));
                             }
@@ -452,7 +417,6 @@ pub(crate) fn watch() -> Result<Tool> {
     )
 }
 
-/// Reading the companion's mind, which a run may do and never writes.
 pub(crate) fn mind_read() -> Result<Tool> {
     actor_tool(
         "mind_read",
