@@ -144,7 +144,10 @@ impl Rig {
             self.config
                 .completion_model(&model.selection.model, model.http.clone(), facts);
         let Some(progress) = progress else {
-            return completion.call(request.clone()).await.map_err(provider_error);
+            return completion
+                .call(request.clone())
+                .await
+                .map_err(provider_error);
         };
         let mut stream = completion.stream(request.clone()).map_err(provider_error)?;
         let mut text = String::new();

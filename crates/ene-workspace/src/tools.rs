@@ -33,7 +33,11 @@ pub enum Subject {
 impl Subject {
     /// The call argument this subject is read from.
     pub fn argument(self) -> &'static str {
-        if self == Self::Path { "path" } else { "command" }
+        if self == Self::Path {
+            "path"
+        } else {
+            "command"
+        }
     }
 }
 
@@ -180,12 +184,20 @@ pub fn encode_image(mut pixels: image::RgbImage) -> Result<Image> {
     for quality in [75, 55, 35] {
         jpeg.clear();
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
-        encoder.encode(pixels.as_raw(), width, height, image::ExtendedColorType::Rgb8)?;
+        encoder.encode(
+            pixels.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgb8,
+        )?;
         if jpeg.len() <= JPEG_LIMIT {
             break;
         }
     }
-    ensure!(jpeg.len() <= JPEG_LIMIT, "picture exceeds the supported size");
+    ensure!(
+        jpeg.len() <= JPEG_LIMIT,
+        "picture exceeds the supported size"
+    );
     Ok(Image {
         jpeg,
         width,

@@ -94,10 +94,13 @@ pub(super) async fn hear(
         // echo it back.
         Hearing::Llama => (
             "/audio/transcriptions",
-            [("model", model.selection.model.as_str()), ("response_format", "json")]
-                .into_iter()
-                .chain(language.map(|language| ("language", language)))
-                .collect(),
+            [
+                ("model", model.selection.model.as_str()),
+                ("response_format", "json"),
+            ]
+            .into_iter()
+            .chain(language.map(|language| ("language", language)))
+            .collect(),
         ),
         // whisper.cpp: its own route, which always names a language.
         Hearing::Whisper => (
@@ -110,7 +113,10 @@ pub(super) async fn hear(
         ),
         // speech.cpp: the transcription route and its hint words, which is what
         // the OpenAI route leaves to Rig.
-        _ => ("/audio/transcriptions", speech_fields(language, &model.params.keywords)),
+        Hearing::Speech | Hearing::OpenAi => (
+            "/audio/transcriptions",
+            speech_fields(language, &model.params.keywords),
+        ),
     };
     // The answer is read past the wrapper Qwen3-ASR may put around it, which no
     // other engine writes.
