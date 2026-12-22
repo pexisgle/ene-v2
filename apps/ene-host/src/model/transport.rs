@@ -1,5 +1,6 @@
 //! The HTTP client of one model connection: it sends only to the connection's
 //! own origin and attaches the stored credential the way its API expects.
+use super::adapters::AdapterKind;
 use crate::local::{Endpoint, Lease};
 use futures_util::StreamExt;
 use http::{HeaderName, HeaderValue, Request, Response};
@@ -20,9 +21,9 @@ pub(crate) struct ConnectionHttp {
 
 /// The header an adapter's credential travels in.
 fn credential_header(adapter: &str, credential: &str) -> anyhow::Result<(HeaderName, HeaderValue)> {
-    let (name, value) = match adapter {
-        "anthropic" => ("x-api-key", credential.to_owned()),
-        "gemini" => ("x-goog-api-key", credential.to_owned()),
+    let (name, value) = match AdapterKind::parse(adapter) {
+        Some(AdapterKind::Anthropic) => ("x-api-key", credential.to_owned()),
+        Some(AdapterKind::Gemini) => ("x-goog-api-key", credential.to_owned()),
         _ => ("authorization", format!("Bearer {credential}")),
     };
     let mut value = HeaderValue::from_str(&value)?;

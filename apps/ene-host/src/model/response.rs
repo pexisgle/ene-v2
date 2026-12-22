@@ -1,5 +1,6 @@
 use super::*;
-use std::{borrow::Cow, time::Instant};
+use rig_core::error::ProviderError;
+use std::{borrow::Cow, collections::HashSet};
 
 fn initial_request(
     prompt: &Prompt<'_>,
@@ -288,33 +289,7 @@ impl Model {
         request: &CompletionRequest,
         progress: Option<&tokio::sync::mpsc::Sender<Option<String>>>,
     ) -> Result<CompletionResponse> {
-        if let super::Adapter::Plugin(plugin) = &self.adapter {
-            return Box::pin(plugin.generate(&self.selection.model, request, progress)).await;
-        }
-        let adapter = self.completion()?;
-        let Some(progress) = progress else {
-            return adapter.call(request.clone()).await.map_err(provider_error);
-        };
-        let mut stream = adapter.stream(request.clone()).map_err(provider_error)?;
-        let mut text = String::new();
-        let mut last_flush = Instant::now();
-        while let Some(item) = stream.next().await {
-            if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
-                text: delta,
-                ..
-            }) = item.map_err(provider_error)?
-            {
-                text.push_str(&delta);
-                if flush_due(&text, &delta, last_flush.elapsed()) {
-                    let _closed = progress.send(Some(std::mem::take(&mut text))).await;
-                    last_flush = Instant::now();
-                }
-            }
-        }
-        if !text.is_empty() {
-            let _closed = progress.send(Some(text)).await;
-        }
-        stream.finish().await.map_err(provider_error)
+        self.protocol.reply(self, request, progress).await
     }
 }
 
@@ -384,7 +359,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 /// A boundary or a few characters flush immediately, and anything that waited
 /// longer than `FLUSH_INTERVAL` leaves without one: the first clause is worth
 /// more than a tidy sentence.
-fn flush_due(text: &str, delta: &str, waited: Duration) -> bool {
+pub(crate) fn flush_due(text: &str, delta: &str, waited: Duration) -> bool {
     delta.contains(CLAUSE_BREAKS) || text.chars().count() >= FLUSH_CHARS || waited >= FLUSH_INTERVAL
 }
 

@@ -1,17 +1,17 @@
 //! Synthesis: one call per sentence, normalized to the wire rate.
 //!
-//! An OpenAI-compatible engine answers as it synthesizes, so a sentence starts
-//! playing before the engine has finished it. A short spoken phrase - an
-//! acknowledgement, a greeting - is answered from a process-local cache
-//! instead, which costs no round-trip at all.
+//! An engine that answers as it synthesizes starts a sentence playing before it
+//! has finished it. A short spoken phrase - an acknowledgement, a greeting - is
+//! answered from a process-local cache instead, which costs no round-trip at
+//! all. Which engine answers, and how it frames its audio, is the model's
+//! protocol's business; what every sentence is held to - the phrase cache, the
+//! audio budget, the wait behind the sentence that is still playing - is here.
 
 use super::Tuning;
-use crate::model::{Adapter, Model};
-use anyhow::{Context as _, Result, ensure};
+use crate::model::{Model, protocol::SpeechParams};
+use anyhow::{Result, ensure};
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
-use rig_core::audio_generation::AudioGenerationRequestBuilder;
-use serde_json::json;
 use std::{
     collections::HashMap,
     sync::{
@@ -20,9 +20,6 @@ use std::{
     },
 };
 use tokio_util::sync::CancellationToken;
-
-/// The boxed PCM stream an engine answers one sentence with.
-type SampleStream<'a> = std::pin::Pin<Box<dyn Stream<Item = Result<(Vec<u8>, u32)>> + Send + 'a>>;
 
 /// Asks the configured engine for one sentence of speech.
 ///
@@ -35,14 +32,6 @@ pub(crate) async fn synthesize(
     tuning: &Tuning,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u32)> {
-    // A VOICEVOX engine answers one sentence in a single piece already, so its
-    // own buffered call is the whole sentence this asks for.
-    if let Adapter::Voicevox = model.adapter {
-        return tokio::select! {
-            () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-            clip = super::voicevox::synthesize(model, text, &voice, tuning) => clip,
-        };
-    }
     let stream = samples(
         model,
         text,
@@ -50,8 +39,8 @@ pub(crate) async fn synthesize(
             voice: &voice,
             tuning,
             hints: super::voicevox::SynthHints::default(),
-            cache_hit: None,
         },
+        None,
         None,
         cancel,
     );
@@ -61,51 +50,29 @@ pub(crate) async fn synthesize(
     while let Some(part) = stream.next().await {
         let (pcm, source_rate) = part?;
         rate = source_rate;
-        ensure!(
-            clip.len() + pcm.len() <= MAX_AUDIO,
-            "speech exceeds audio budget"
-        );
         clip.extend(pcm);
     }
     ensure!(rate != 0, "provider returned no audio");
     Ok((clip, rate))
 }
 
-/// The engine-bound parameters one sentence is synthesized with.
+/// PCM an engine yields before the rest of this sentence has been synthesized.
 ///
-/// `hints` tells an engine which pieces of a longer utterance this sentence is,
-/// and `cache_hit` is raised when the audio came from the phrase cache instead
-/// of the engine.
-#[derive(Clone, Copy)]
-pub(super) struct SpeechParams<'a> {
-    pub(super) voice: &'a str,
-    pub(super) tuning: &'a Tuning,
-    pub(super) hints: super::voicevox::SynthHints,
-    pub(super) cache_hit: Option<&'a AtomicBool>,
-}
-
-/// PCM yielded by the provider before the rest of this sentence has been synthesized.
-///
-/// `gate` is the wait a caller holds the sentence's synthesis behind: everything
+/// `gate` is the wait a caller holds `sentence`'s synthesis behind: everything
 /// an engine prepares before it synthesizes - a VOICEVOX audio query, the
 /// request itself - runs at once, and only the synthesis waits. An engine that
-/// answers from the phrase cache waits for nothing at all.
+/// answers from the phrase cache waits for nothing at all. `cache_hit` is
+/// raised when the audio came from the phrase cache instead of the engine.
 pub(super) fn samples<'a>(
     model: &'a Model,
-    text: &'a str,
+    sentence: &'a str,
     params: SpeechParams<'a>,
+    cache_hit: Option<&'a AtomicBool>,
     gate: Option<super::voicevox::SynthGate>,
     cancel: &'a CancellationToken,
 ) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
-    let SpeechParams {
-        voice,
-        tuning,
-        hints,
-        cache_hit,
-    } = params;
     async_stream::try_stream! {
-        let mut gate = gate;
-        let key = phrase_key(model, text, voice, tuning, hints);
+        let key = phrase_key(model, sentence, params);
         let remembered = match &key {
             Some(key) => cached_phrase(key),
             None => None,
@@ -115,47 +82,11 @@ pub(super) fn samples<'a>(
                 flag.store(true, Ordering::Relaxed);
             }
             yield (pcm, rate);
-        } else if let Adapter::Plugin(plugin) = &model.adapter {
-            // A plugin answers a sentence in full, with nothing to stream.
-            await_gate(gate.take(), cancel).await?;
-            let clip = tokio::select! {
-                () = cancel.cancelled() => None,
-                clip = plugin.synthesize(&model.selection.model, voice, text, tuning, cancel) => Some(clip),
-            };
-            match clip {
-                Some(clip) => yield clip?,
-                None => Err(crate::error::denied("speech cancelled"))?,
-            }
-        } else if model.gemini().is_some() {
-            await_gate(gate.take(), cancel).await?;
-            let clip = tokio::select! {
-                () = cancel.cancelled() => None,
-                clip = gemini_speech(model, text, voice, cancel) => Some(clip),
-            };
-            match clip {
-                Some(clip) => yield clip?,
-                None => Err(crate::error::denied("speech cancelled"))?,
-            }
         } else {
-            // VOICEVOX and an OpenAI-compatible server answer in pieces.
-            let mut parts: SampleStream<'a> = if let Adapter::Voicevox = model.adapter {
-                // The engine holds its own request behind the gate, so its
-                // audio query runs while the previous sentence still plays.
-                Box::pin(super::voicevox::synthesize_stream_gated(
-                    model,
-                    text,
-                    voice,
-                    tuning,
-                    hints,
-                    gate.take(),
-                    cancel,
-                ))
-            } else {
-                await_gate(gate.take(), cancel).await?;
-                Box::pin(openai_speech_stream(model, text, voice, tuning, cancel))
-            };
+            let mut parts = model.protocol.samples(model, sentence, params, gate, cancel);
             let mut collector = Collector::new(key);
             let mut rate = 0;
+            let mut total = 0;
             loop {
                 let part = tokio::select! {
                     biased;
@@ -169,6 +100,12 @@ pub(super) fn samples<'a>(
                     break;
                 };
                 let (pcm, source_rate) = part?;
+                total += pcm.len();
+                // The macro cannot rewrite a check inside a nested macro, so
+                // the audio budget is a plain comparison here.
+                if total > MAX_AUDIO {
+                    Err(anyhow::anyhow!("speech exceeds audio budget"))?;
+                }
                 rate = source_rate;
                 collector.push(&pcm);
                 yield (pcm, source_rate);
@@ -179,250 +116,6 @@ pub(super) fn samples<'a>(
 }
 
 pub(crate) const MAX_AUDIO: usize = 12 * 1024 * 1024;
-
-/// Waits for the caller's gate to open, unless the turn is cancelled first.
-///
-/// The gate is what a sentence's synthesis waits behind while the sentence the
-/// listener hears is still playing; an engine that has nothing to prepare waits
-/// for it right before its own request.
-async fn await_gate(
-    gate: Option<super::voicevox::SynthGate>,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let Some(gate) = gate else {
-        return Ok(());
-    };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-        () = gate => Ok(()),
-    }
-}
-
-/// Gemini's buffered speech, decoded off the async runtime.
-async fn gemini_speech(
-    model: &Model,
-    text: &str,
-    voice: &str,
-    cancel: &CancellationToken,
-) -> Result<(Vec<u8>, u32)> {
-    let Some(provider) = model.gemini() else {
-        return Err(crate::error::invalid("role requires a Gemini provider"));
-    };
-    let voice = if voice.trim().is_empty() {
-        "Kore"
-    } else {
-        voice.trim()
-    };
-    let request = AudioGenerationRequestBuilder::new(text, voice).build();
-    let generation = provider
-        .audio_generation(&model.selection.model)
-        .call(request);
-    let response = tokio::select! {
-        () = cancel.cancelled() => return Err(crate::error::denied("speech cancelled")),
-        result = generation => result.map_err(crate::model::provider_error)?,
-    };
-    decode_wav_async(response.audio).await
-}
-
-/// Decodes engine WAV audio off the async runtime; a long clip would otherwise
-/// stall every other speech and transcription task on the worker.
-async fn decode_wav_async(data: Vec<u8>) -> Result<(Vec<u8>, u32)> {
-    tokio::task::spawn_blocking(move || super::wav::decode_wav(&data))
-        .await
-        .context("audio decoding task failed")?
-}
-
-/// OpenAI-compatible speech, streamed as the server produces it.
-///
-/// A server that answers a WAV is read past its header and streamed as the
-/// samples that follow it; a server that answers raw PCM is streamed as it is.
-fn openai_speech_stream<'a>(
-    model: &'a Model,
-    text: &'a str,
-    voice: &'a str,
-    tuning: &'a Tuning,
-    cancel: &'a CancellationToken,
-) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
-    async_stream::try_stream! {
-        let request = speech_request(model, text, voice, tuning)?;
-        let response = speech_response(model, request, cancel).await?;
-        let mut body = response.into_body();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut rate = None;
-        let mut total = 0;
-        while let Some(chunk) = next_chunk(&mut body, cancel).await? {
-            buffer.extend_from_slice(&chunk);
-            if rate.is_none() {
-                match framing(&buffer)? {
-                    // The first bytes are still arriving.
-                    Framing::Undecided => continue,
-                    Framing::Pcm => rate = Some(super::WIRE_RATE),
-                    Framing::Wav(header) => {
-                        buffer.drain(..header.data_offset);
-                        rate = Some(header.sample_rate);
-                    }
-                }
-            }
-            let Some(sample_rate) = rate else { continue };
-            // A trailing odd byte stays behind for the chunk it belongs to, so
-            // a 16-bit sample is never split across two pieces.
-            let pcm = take_aligned(&mut buffer);
-            if pcm.is_empty() {
-                continue;
-            }
-            total += pcm.len();
-            // The stream macro cannot rewrite a check inside a nested macro,
-            // so the budget is a plain comparison here.
-            if total > MAX_AUDIO {
-                Err(anyhow::anyhow!("speech exceeds audio budget"))?;
-            }
-            yield (pcm, sample_rate);
-        }
-        // An answer shorter than the tag that decides its framing is PCM too.
-        if rate.is_none() && !buffer.starts_with(b"RIFF") {
-            rate = Some(super::WIRE_RATE);
-        }
-        if let Some(sample_rate) = rate {
-            let pcm = take_aligned(&mut buffer);
-            if !pcm.is_empty() {
-                total += pcm.len();
-                if total > MAX_AUDIO {
-                    Err(anyhow::anyhow!("speech exceeds audio budget"))?;
-                }
-                yield (pcm, sample_rate);
-            }
-        }
-        if !buffer.is_empty() {
-            Err(anyhow::anyhow!(
-                "the speech server's audio ended inside a sample"
-            ))?;
-        }
-        if rate.is_none() {
-            Err(anyhow::anyhow!("the speech server returned no audio"))?;
-        }
-    }
-}
-
-/// The fields a model's `extra_body` may not replace.
-/// The guide keys are ene's own and never reach the engine either.
-const RESERVED: [&str; 6] = [
-    "model",
-    "input",
-    "voice",
-    "response_format",
-    "speech_guide",
-    "speech_markup",
-];
-
-/// The `/audio/speech` request one sentence becomes.
-fn speech_request(
-    model: &Model,
-    text: &str,
-    voice: &str,
-    tuning: &Tuning,
-) -> Result<http::Request<bytes::Bytes>> {
-    let voice = if voice.trim().is_empty() {
-        "alloy"
-    } else {
-        voice.trim()
-    };
-    let mut body = serde_json::Map::new();
-    body.insert("model".into(), json!(model.selection.model));
-    body.insert("input".into(), json!(text));
-    body.insert("voice".into(), json!(voice));
-    body.insert("response_format".into(), json!("pcm"));
-    body.insert("speed".into(), json!(tuning.speed));
-    // An engine's own switches, such as OpenAI's `instructions` or
-    // Irodori-TTS's `num_steps`, ride along as they are, from the model and
-    // then from the voice, unless they would redefine the request.
-    for (key, value) in model.params.extra_body.iter().chain(&tuning.params) {
-        if !RESERVED.contains(&key.as_str()) {
-            body.insert(key.clone(), value.clone());
-        }
-    }
-    let url = format!("{}/audio/speech", model.endpoint.trim_end_matches('/'));
-    let body = serde_json::to_vec(&serde_json::Value::Object(body))?;
-    Ok(http::Request::post(url)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(bytes::Bytes::from(body))?)
-}
-
-/// Posts the request and holds the answer's own body, which streams.
-async fn speech_response(
-    model: &Model,
-    request: http::Request<bytes::Bytes>,
-    cancel: &CancellationToken,
-) -> Result<rig_core::http_client::StreamingResponse> {
-    use rig_core::http_client::HttpClientExt as _;
-    let answer = tokio::select! {
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled"))?,
-        answer = model.http.send_streaming(request) => answer,
-    };
-    // The transport's own message can quote the request, which carries the
-    // character's words, so only the failure itself reaches the log.
-    let response = answer.map_err(|_| anyhow::anyhow!("the speech server is unreachable"))?;
-    let status = response.status();
-    ensure!(
-        status.is_success(),
-        "the speech server refused the request: {status}"
-    );
-    Ok(response)
-}
-
-/// Waits for the next piece of the answer, unless the turn is cancelled first.
-async fn next_chunk(
-    chunks: &mut rig_core::http_client::BoxedStream,
-    cancel: &CancellationToken,
-) -> Result<Option<bytes::Bytes>> {
-    tokio::select! {
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-        chunk = chunks.next() => match chunk {
-            Some(chunk) => Ok(Some(chunk.map_err(|_| {
-                anyhow::anyhow!("the speech server's audio stopped early")
-            })?)),
-            None => Ok(None),
-        },
-    }
-}
-
-/// How the first bytes of a streamed answer are framed.
-enum Framing {
-    /// Not enough bytes have arrived to tell yet.
-    Undecided,
-    /// Raw 16-bit PCM at the wire rate.
-    Pcm,
-    /// A WAV, with the header the caller skips.
-    Wav(super::wav::WavHeader),
-}
-
-/// Reads the framing of `buffer`, which only ever grows.
-fn framing(buffer: &[u8]) -> Result<Framing> {
-    // The shortest tag that decides between a WAV and raw samples.
-    const TAG: usize = 4;
-    if buffer.len() < TAG {
-        return Ok(if b"RIFF".starts_with(buffer) {
-            Framing::Undecided
-        } else {
-            Framing::Pcm
-        });
-    }
-    if !buffer.starts_with(b"RIFF") {
-        return Ok(Framing::Pcm);
-    }
-    Ok(match super::wav::parse_wav_header(buffer)? {
-        Some(header) => Framing::Wav(header),
-        None => Framing::Undecided,
-    })
-}
-
-/// Takes the whole samples out of `buffer`, leaving a trailing odd byte for the
-/// chunk it belongs to.
-fn take_aligned(buffer: &mut Vec<u8>) -> Vec<u8> {
-    let aligned = buffer.len() & !1;
-    let tail = buffer.split_off(aligned);
-    std::mem::replace(buffer, tail)
-}
 
 /// The characters a phrase may have and still be worth remembering.
 const SHORT_PHRASE_CHARS: usize = 12;
@@ -521,13 +214,7 @@ fn phrase_cache() -> &'static Mutex<PhraseCache> {
 
 /// The key a short phrase is remembered under, or `None` when it is too long to
 /// be worth remembering.
-fn phrase_key(
-    model: &Model,
-    text: &str,
-    voice: &str,
-    tuning: &Tuning,
-    hints: super::voicevox::SynthHints,
-) -> Option<PhraseKey> {
+fn phrase_key(model: &Model, text: &str, params: SpeechParams<'_>) -> Option<PhraseKey> {
     let text = text.trim();
     if text.chars().count() > SHORT_PHRASE_CHARS {
         return None;
@@ -535,11 +222,11 @@ fn phrase_key(
     Some(PhraseKey {
         endpoint: model.endpoint.clone(),
         model: model.selection.model.clone(),
-        voice: voice.trim().to_owned(),
-        speed_bits: tuning.speed.to_bits(),
-        params: serde_json::Value::Object(tuning.params.clone()).to_string(),
-        first_chunk: hints.first_chunk,
-        final_chunk: hints.final_chunk,
+        voice: params.voice.trim().to_owned(),
+        speed_bits: params.tuning.speed.to_bits(),
+        params: serde_json::Value::Object(params.tuning.params.clone()).to_string(),
+        first_chunk: params.hints.first_chunk,
+        final_chunk: params.hints.final_chunk,
         text: text.to_owned(),
     })
 }
@@ -597,14 +284,11 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, body::Body, extract::State, response::IntoResponse, routing::post};
-    use bytes::Bytes;
-    use serde_json::{Value, json};
-    use std::{
-        sync::{Arc, atomic::AtomicUsize},
-        time::Duration,
-    };
-    use tokio::sync::Notify;
+    use anyhow::Context as _;
+    use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
+    use serde_json::Value;
+    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::time::Duration;
 
     /// The rate every speech answer is normalized to.
     const RATE: u32 = super::super::WIRE_RATE;
@@ -675,41 +359,6 @@ mod tests {
         // A phrase longer than the budget is not remembered at all.
         cache.insert(key(MAX_ENTRIES + 1), vec![0; MAX_PHRASE_BYTES + 2], RATE);
         assert!(cache.get(&key(MAX_ENTRIES + 1)).is_none());
-    }
-
-    #[test]
-    fn a_framing_waits_for_the_bytes_that_decide_it() {
-        let wav = super::super::wav::encode_wav(16_000, &[1, 0, 2, 0]).unwrap();
-        assert!(matches!(
-            framing(b"RIF").unwrap_or(Framing::Pcm),
-            Framing::Undecided
-        ));
-        assert!(matches!(
-            framing(&wav[..20]).unwrap_or(Framing::Pcm),
-            Framing::Undecided
-        ));
-        assert!(matches!(
-            framing(&wav).unwrap_or(Framing::Pcm),
-            Framing::Wav(super::super::wav::WavHeader {
-                sample_rate: 16_000,
-                data_offset: 44
-            })
-        ));
-        // Anything else is raw PCM at the wire rate.
-        assert!(matches!(
-            framing(&[1, 0, 2, 0]).unwrap_or(Framing::Pcm),
-            Framing::Pcm
-        ));
-    }
-
-    #[test]
-    fn an_odd_trailing_byte_waits_for_the_rest_of_its_sample() {
-        let mut buffer = vec![1, 0, 2];
-        assert_eq!(take_aligned(&mut buffer), vec![1, 0]);
-        assert_eq!(buffer, vec![2]);
-        buffer.push(0);
-        assert_eq!(take_aligned(&mut buffer), vec![2, 0]);
-        assert_eq!(buffer, [] as [u8; 0]);
     }
 
     /// Serves `router` on a loopback port and answers its base URL.
@@ -783,8 +432,8 @@ mod tests {
                 voice: "fixture-voice",
                 tuning,
                 hints,
-                cache_hit,
             },
+            cache_hit,
             None,
             &cancel,
         ));
@@ -796,70 +445,6 @@ mod tests {
             pcm.extend(piece);
         }
         Ok((pcm, rate))
-    }
-
-    /// A speech server that only sends its last piece once the first arrived.
-    #[derive(Default)]
-    struct Gate {
-        released: Notify,
-        hits: AtomicUsize,
-        sent: AtomicUsize,
-    }
-
-    async fn gated_speech(State(gate): State<Arc<Gate>>) -> impl IntoResponse {
-        gate.hits.fetch_add(1, Ordering::Relaxed);
-        let first = gate.clone();
-        let stream = async_stream::stream! {
-            first.sent.fetch_add(1, Ordering::Relaxed);
-            yield Ok::<_, std::io::Error>(Bytes::from_static(&[1, 0, 2]));
-            gate.released.notified().await;
-            first.sent.fetch_add(1, Ordering::Relaxed);
-            yield Ok(Bytes::from_static(&[0, 3, 0]));
-        };
-        Body::from_stream(stream)
-    }
-
-    #[tokio::test]
-    async fn a_streamed_answer_arrives_before_the_server_has_finished_it() -> Result<()> {
-        let gate = Arc::new(Gate::default());
-        let router = Router::new()
-            .route("/v1/audio/speech", post(gated_speech))
-            .with_state(Arc::clone(&gate));
-        let (endpoint, _served) = serve(router).await?;
-        let root = tempfile::tempdir()?;
-        let engine = model(root.path(), &format!("{endpoint}/v1"), "").await?;
-        let cancel = CancellationToken::new();
-        let hints = super::super::voicevox::SynthHints::default();
-        let tuning = Tuning::default();
-        let mut parts = Box::pin(samples(
-            &engine,
-            "The speaker fixture is long enough",
-            SpeechParams {
-                voice: "fixture-voice",
-                tuning: &tuning,
-                hints,
-                cache_hit: None,
-            },
-            None,
-            &cancel,
-        ));
-        // The first piece is what the server had already sent: two samples,
-        // while the odd byte of the third waits for the rest of its sample.
-        let first = tokio::time::timeout(Duration::from_millis(800), parts.next())
-            .await?
-            .context("the stream ended early")??;
-        assert_eq!(first, (vec![1, 0], RATE));
-        // The fixture sends the rest only because that first piece arrived.
-        gate.released.notify_one();
-        let second = tokio::time::timeout(Duration::from_secs(5), parts.next())
-            .await?
-            .context("the stream ended early")??;
-        assert_eq!(second, (vec![2, 0, 3, 0], RATE));
-        let rest = tokio::time::timeout(Duration::from_secs(5), parts.next())
-            .await
-            .context("the stream did not end")?;
-        assert!(rest.is_none(), "{rest:?}");
-        Ok(())
     }
 
     /// The request bodies a speech server was asked with.
@@ -879,57 +464,6 @@ mod tests {
             [("content-type", "application/octet-stream")],
             vec![1_u8, 0],
         )
-    }
-
-    #[tokio::test]
-    async fn an_engines_own_switches_ride_along_without_redefining_the_request() -> Result<()> {
-        let recorded = Arc::new(Recorded::default());
-        let router = Router::new()
-            .route("/v1/audio/speech", post(recorded_speech))
-            .with_state(Arc::clone(&recorded));
-        let (endpoint, _served) = serve(router).await?;
-        let root = tempfile::tempdir()?;
-        let options = json!({
-            "extra_body": {
-                "num_steps": 10,
-                "cfg_scale": 1.5,
-                "model": "wrong",
-                "input": "wrong",
-                "voice": "wrong",
-                "response_format": "wav",
-                "irodori": {"mode": "fast"},
-            },
-        });
-        let engine = model(root.path(), &format!("{endpoint}/v1"), &options.to_string()).await?;
-        let tuning = Tuning {
-            speed: 1.25,
-            params: serde_json::from_value(json!({"instructions": "gentle", "num_steps": 12}))?,
-        };
-        let answer = clip(&engine, "The style fixture is long enough", &tuning, None).await?;
-        assert_eq!(answer, (vec![1, 0], RATE));
-        let body = recorded.bodies.lock().remove(0);
-        // The reserved fields are the request's own.
-        assert_eq!(body["model"], "fixture");
-        assert_eq!(body["input"], "The style fixture is long enough");
-        assert_eq!(body["voice"], "fixture-voice");
-        assert_eq!(body["response_format"], "pcm");
-        assert_eq!(body["speed"], 1.25);
-        // The voice's own settings ride along, over the model's.
-        assert_eq!(body["instructions"], "gentle");
-        assert_eq!(body["irodori"]["mode"], "fast");
-        assert_eq!(body["num_steps"], 12);
-        assert_eq!(body["cfg_scale"], 1.5);
-        // A voice without instructions asks for none at all.
-        clip(
-            &engine,
-            "The plain fixture is long enough",
-            &Tuning::default(),
-            None,
-        )
-        .await?;
-        let body = recorded.bodies.lock().remove(0);
-        assert!(body.get("instructions").is_none(), "{body}");
-        Ok(())
     }
 
     #[tokio::test]
@@ -987,8 +521,8 @@ mod tests {
                 voice: "fixture-voice",
                 tuning: &tuning,
                 hints: super::super::voicevox::SynthHints::default(),
-                cache_hit: None,
             },
+            None,
             Some(gate),
             &cancel,
         ));
