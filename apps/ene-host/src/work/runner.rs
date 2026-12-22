@@ -278,7 +278,6 @@ async fn check_mcp_receiver(actor: &Actor, expected: &McpServer, name: &str) -> 
 #[cfg(test)]
 #[tokio::test]
 async fn saving_a_new_secret_invalidates_the_previous_receiver() -> Result<()> {
-    crate::keyring::use_session_store();
     let state = tempfile::tempdir()?;
     let dir = state.path().join("plugins/acme");
     std::fs::create_dir_all(&dir)?;
@@ -289,7 +288,7 @@ async fn saving_a_new_secret_invalidates_the_previous_receiver() -> Result<()> {
             "mcp_servers":{"files":{"command":["true"],
                 "env":{"KEY":"${user_config.api_key}"}}}}"#,
     )?;
-    let (host, running) = Actor::start(state.path().to_owned()).await?;
+    let host = crate::testing::TestHost::on(state).await?;
     host.call(|actor| Box::pin(crate::plugins::switch(actor, "acme".into(), true)))
         .await?;
     let bound = host
@@ -312,8 +311,7 @@ async fn saving_a_new_secret_invalidates_the_previous_receiver() -> Result<()> {
         .await?;
     assert_ne!(rebound.digest, bound.digest);
     still_offered(&host, &rebound).await?;
-    host.shutdown.cancel();
-    running.await?;
+    host.stop().await?;
     Ok(())
 }
 
@@ -330,47 +328,38 @@ async fn still_offered(host: &Host, server: &McpServer) -> Result<()> {
 #[cfg(test)]
 #[tokio::test]
 async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Result<()> {
-    let state = tempfile::tempdir()?;
-    let (host, running) = Actor::start(state.path().to_owned()).await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let request = w::Connection {
-                id: "fixture".into(),
-                name: "Fixture".into(),
-                endpoint: "http://127.0.0.1:1234/mcp".into(),
-                kind: w::ProviderKind::McpHttp.into(),
-                enabled: true,
-                mcp_tools: Some(w::McpToolScope {
-                    names: vec!["list".into()],
-                    ..Default::default()
-                })
-                .into(),
-                ..Default::default()
-            };
-            let previous = actor.put_connection(request.clone()).await?;
-            let bound = served(actor, &format!("mcp/{}", previous.id))
-                .await
-                .context("the connection is not an MCP server")?;
-            check_mcp_receiver(actor, &bound, "list").await?;
-            actor
-                .delete_connection(w::Id {
-                    id: previous.id.clone(),
-                    ..Default::default()
-                })
-                .await?;
-            let current = actor.put_connection(request).await?;
-            assert!(current.revision > previous.revision);
-            assert!(check_mcp_receiver(actor, &bound, "list").await.is_err());
-            let rebound = served(actor, &format!("mcp/{}", current.id))
-                .await
-                .context("the connection is not an MCP server")?;
-            check_mcp_receiver(actor, &rebound, "list").await
+    let actor = &mut crate::testing::TestActor::new().await?;
+    let request = w::Connection {
+        id: "fixture".into(),
+        name: "Fixture".into(),
+        endpoint: "http://127.0.0.1:1234/mcp".into(),
+        kind: w::ProviderKind::McpHttp.into(),
+        enabled: true,
+        mcp_tools: Some(w::McpToolScope {
+            names: vec!["list".into()],
+            ..Default::default()
         })
-    })
-    .await?;
-    host.shutdown.cancel();
-    running.await?;
-    Ok(())
+        .into(),
+        ..Default::default()
+    };
+    let previous = actor.put_connection(request.clone()).await?;
+    let bound = served(actor, &format!("mcp/{}", previous.id))
+        .await
+        .context("the connection is not an MCP server")?;
+    check_mcp_receiver(actor, &bound, "list").await?;
+    actor
+        .delete_connection(w::Id {
+            id: previous.id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let current = actor.put_connection(request).await?;
+    assert!(current.revision > previous.revision);
+    assert!(check_mcp_receiver(actor, &bound, "list").await.is_err());
+    let rebound = served(actor, &format!("mcp/{}", current.id))
+        .await
+        .context("the connection is not an MCP server")?;
+    check_mcp_receiver(actor, &rebound, "list").await
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use crate::chat::turn::{Draft, TurnRunner};
+use crate::inbox;
 use crate::voice::latency::TurnTrace;
 use ene_core::speech_guide::SpeechGuide;
 use std::sync::Arc;
@@ -70,24 +71,21 @@ pub(super) async fn start_dialogue(
     let connection = actor
         .selection(&companion, model_selection::Role::Dialogue)
         .await;
-    let (selection, connection) = match connection {
-        Ok(value) => value,
-        Err(_) if trigger == Trigger::Schedule => return Ok(()),
-        Err(_) => {
+    let Ok((selection, connection)) = connection else {
+        // A retry of an inbox entry already told the person once.
+        if !inbox::retried(&mut *actor.db.acquire().await?, &turn).await? {
             actor.emit(Payload::Notice(Box::new(w::Notice {
                 companion_id: companion.id.clone(),
                 text: "対話モデルを設定してください。".into(),
                 ..Default::default()
             })));
-            let retracted = actor.retract_failed(&companion.id, &turn, trigger).await;
-            actor.turn_state(companion.id, turn, w::Outcome::Failed, retracted);
-            return Ok(());
         }
+        let retracted = actor.retract_failed(&companion.id, &turn, trigger).await;
+        actor.turn_state(companion.id, turn, w::Outcome::Failed, retracted);
+        return Ok(());
     };
     let history_budget = history_budget(actor, &selection, &connection);
-    let notices = actor.conversations.take_notices(&companion.id);
-    let mut context =
-        conversation(actor, &companion, &turn, input, history_budget, notices).await?;
+    let mut context = conversation(actor, &companion, &turn, input, history_budget).await?;
     if trigger == Trigger::Group {
         // A spoken turn one companion hears alone is told how to answer a
         // backchannel; a group is told how to stay quiet for the others.
@@ -204,10 +202,7 @@ pub(super) async fn draft_plan(
         .selection(companion, model_selection::Role::Dialogue)
         .await?;
     let history_budget = history_budget(actor, &selection, &connection);
-    // The draft leaves the queued notices to the committed turn: dropping a
-    // draft must not take a notice with it.
-    let mut context =
-        conversation(actor, companion, &id(), text, history_budget, Vec::new()).await?;
+    let mut context = conversation(actor, companion, &id(), text, history_budget).await?;
     // A draft is only ever made for the one companion that hears the spoken
     // turn, so it answers with the same single-companion instruction the
     // committed turn will.
@@ -246,11 +241,11 @@ async fn conversation(
     turn: &str,
     input: String,
     history_budget: usize,
-    notices: Vec<String>,
 ) -> Result<Conversation> {
     let mut mind = crate::memory::mind(actor, &companion.id).await?;
     ene_core::mind::expire_emotion(&mut mind.emotion, mind.observed_at, now());
     let memories = crate::memory::recall(actor, &companion.id, &input).await?;
+    let notices = actor.stalled(&companion.id);
     let observation = actor
         .activations
         .get(companion.id.as_str())
@@ -283,7 +278,7 @@ async fn finish_dialogue(
     memories: Vec<w::Memory>,
     result: Result<(String, bool, crate::model::TurnUsage)>,
 ) -> Result<()> {
-    if dialogue.cancel.is_cancelled() || !actor.is_current_turn(dialogue) {
+    if !actor.is_current_turn(dialogue) {
         return Ok(());
     }
     let (result, usage) = match result {
@@ -296,16 +291,7 @@ async fn finish_dialogue(
     let outcome = match result {
         Ok(()) => w::Outcome::Completed,
         Err(error) => {
-            let message = error
-                .downcast_ref::<crate::error::ApiError>()
-                .map_or("応答を生成できませんでした。", |error| {
-                    error.1
-                });
-            actor.emit(Payload::Notice(Box::new(w::Notice {
-                companion_id: dialogue.companion.clone(),
-                text: message.into(),
-                ..Default::default()
-            })));
+            tell_failure(actor, dialogue, &error).await?;
             w::Outcome::Failed
         }
     };
@@ -337,6 +323,26 @@ async fn finish_dialogue(
     }
     Ok(())
 }
+
+/// Tells the person a turn failed, unless this is another attempt at an inbox
+/// entry: that attempt was already told why it could not be answered.
+async fn tell_failure(actor: &mut Actor, dialogue: &Dialogue, error: &anyhow::Error) -> Result<()> {
+    if inbox::retried(&mut *actor.db.acquire().await?, &dialogue.turn).await? {
+        return Ok(());
+    }
+    let message = error
+        .downcast_ref::<crate::error::ApiError>()
+        .map_or("応答を生成できませんでした。", |error| {
+            error.1
+        });
+    actor.emit(Payload::Notice(Box::new(w::Notice {
+        companion_id: dialogue.companion.clone(),
+        text: message.into(),
+        ..Default::default()
+    })));
+    Ok(())
+}
+
 async fn persist_dialogue(
     actor: &mut Actor,
     dialogue: &Dialogue,
@@ -352,9 +358,8 @@ async fn persist_dialogue(
         append_reply(actor, dialogue, &shown).await?;
         notify_character(actor, &dialogue.companion, &shown).await;
     }
-    if dialogue.trigger == Trigger::Schedule {
-        crate::schedule::complete_schedule(actor, &dialogue.turn).await?;
-    }
+    // The turn answered whatever it was started for, a silent answer included.
+    inbox::acknowledge(&mut *actor.db.acquire().await?, &dialogue.turn).await?;
     if reply && !streamed {
         crate::voice::speak_if_configured(actor, &dialogue.companion, text).await?;
     }
@@ -503,82 +508,72 @@ pub(super) fn dynamic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestActor;
 
     #[tokio::test]
     async fn a_finished_turn_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let cancel = actor.host.shutdown.child_token();
-                actor.conversations.turns.insert(
-                    "ene".into(),
-                    Turn {
-                        id: "turn".into(),
-                        cancel: cancel.clone(),
-                        partial_text: String::new(),
-                    },
-                );
-                let intent = ene_core::policy::PermissionIntent::new(
-                    "workspace/local",
-                    "work.write",
-                    Default::default(),
-                )?;
-                actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
-                    "ene",
-                    "turn",
-                    actor.approvals.revision,
-                    &intent,
-                ));
-                let (response, answered) = tokio::sync::oneshot::channel();
-                actor.approvals.pending.insert(
-                    "card".into(),
-                    crate::approval::Pending {
-                        card: w::Approval {
-                            id: "card".into(),
-                            companion_id: "ene".into(),
-                            run_id: "turn".into(),
-                            ..Default::default()
-                        },
-                        intent,
-                        response,
-                    },
-                );
-                let dialogue = Dialogue {
-                    companion: "ene".into(),
-                    turn: "turn".into(),
-                    input: "hello".into(),
-                    cancel,
-                    trigger: Trigger::User,
-                    deferred: Default::default(),
-                    guide: Default::default(),
-                };
-                // What a failed turn answers has nothing to withdraw, but its
-                // grants go all the same.
-                finish_dialogue(actor, &dialogue, Vec::new(), Err(anyhow::anyhow!("boom"))).await?;
-                assert!(
-                    !actor.conversations.turns.contains_key("ene"),
-                    "the turn is over"
-                );
-                assert!(
-                    actor.approvals.for_run.is_empty(),
-                    "what it was allowed for goes with it"
-                );
-                assert!(
-                    actor.approvals.pending.is_empty(),
-                    "a card for a finished turn is answered no"
-                );
-                // A withdrawn card falls shut: the wait reads that as a no.
-                assert!(
-                    !answered.await.unwrap_or(false),
-                    "the waiting card is refused"
-                );
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+        let actor = &mut TestActor::new().await?;
+        let cancel = actor.host.shutdown.child_token();
+        actor.conversations.turns.insert(
+            "ene".into(),
+            Turn {
+                id: "turn".into(),
+                cancel: cancel.clone(),
+                partial_text: String::new(),
+            },
+        );
+        let intent = ene_core::policy::PermissionIntent::new(
+            "workspace/local",
+            "work.write",
+            Default::default(),
+        )?;
+        let revision = actor.approvals.revision;
+        actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
+            "ene", "turn", revision, &intent,
+        ));
+        let (response, answered) = tokio::sync::oneshot::channel();
+        actor.approvals.pending.insert(
+            "card".into(),
+            crate::approval::Pending {
+                card: w::Approval {
+                    id: "card".into(),
+                    companion_id: "ene".into(),
+                    run_id: "turn".into(),
+                    ..Default::default()
+                },
+                intent,
+                response,
+            },
+        );
+        let dialogue = Dialogue {
+            companion: "ene".into(),
+            turn: "turn".into(),
+            input: "hello".into(),
+            cancel,
+            trigger: Trigger::User,
+            deferred: Default::default(),
+            guide: Default::default(),
+        };
+        // What a failed turn answers has nothing to withdraw, but its
+        // grants go all the same.
+        finish_dialogue(actor, &dialogue, Vec::new(), Err(anyhow::anyhow!("boom"))).await?;
+        assert!(
+            !actor.conversations.turns.contains_key("ene"),
+            "the turn is over"
+        );
+        assert!(
+            actor.approvals.for_run.is_empty(),
+            "what it was allowed for goes with it"
+        );
+        assert!(
+            actor.approvals.pending.is_empty(),
+            "a card for a finished turn is answered no"
+        );
+        // A withdrawn card falls shut: the wait reads that as a no.
+        assert!(
+            !answered.await.unwrap_or(false),
+            "the waiting card is refused"
+        );
         Ok(())
     }
 

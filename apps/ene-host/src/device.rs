@@ -37,13 +37,9 @@ pub(crate) const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } els
 pub(crate) struct Device {
     label: String,
     declared: Vec<w::Capability>,
-    /// What the person decided about the switches of this device, by grant key:
-    /// one entry per switch they moved, either way.
+    /// The switches the person moved, by grant key.
     decisions: BTreeMap<String, bool>,
-    /// The grant keys that are granted here before the person decides: the list
-    /// this host was started with, and what the managed desktop declares it may
-    /// use. Computed again from every new declaration, so a capability declared
-    /// later still starts out as it was meant to.
+    /// The grant keys granted before they do, see [`grants::defaults`].
     defaults: Vec<String>,
     /// The declared capabilities the person granted: what companions may use.
     pub capabilities: Vec<w::Capability>,
@@ -66,8 +62,6 @@ impl Device {
             .collect();
     }
 
-    /// Whether the person granted a capability here: what they decided about
-    /// the switch it is held under, else the default.
     fn granted(&self, capability: &w::Capability) -> bool {
         self.granted_key(grants::key(capability))
     }
@@ -79,7 +73,6 @@ impl Device {
             .unwrap_or_else(|| self.defaults.iter().any(|name| name == grant))
     }
 
-    /// Every grant key this device holds, decided or defaulted.
     fn grant_keys(&self) -> impl Iterator<Item = &str> {
         self.decisions
             .keys()
@@ -97,16 +90,14 @@ impl Device {
             .any(|entry| entry.name == capability)
     }
 
-    /// The granted capabilities a call may name. A sense is not one of them: it
-    /// is what the device reports by itself, so nothing calls it.
+    /// The granted capabilities a call may name; nothing calls a sense.
     pub(crate) fn callable(&self) -> impl Iterator<Item = &w::Capability> {
         self.capabilities
             .iter()
             .filter(|capability| !capability.sense)
     }
 
-    /// Whether this device perceives something by itself, which a companion
-    /// needs before it has anything to watch.
+    /// Whether this device perceives something by itself.
     pub(crate) fn senses(&self) -> bool {
         self.capabilities.iter().any(|capability| capability.sense)
     }
@@ -320,24 +311,12 @@ pub(crate) async fn hello(
         .approvals
         .for_run
         .retain(|grant| grant.device != id.as_str());
-    // What this device declared before and what the person decided, so an
-    // edited plugin can be told from a reconnecting one: in memory while it is
-    // known, as the last start saved it otherwise. The defaults are worked out
-    // again from this declaration, so a capability it declares from now on
-    // starts out as it was meant to.
-    let (previous, decisions) = match actor.devices.remove(&id) {
-        Some(device) => (grants::fingerprint(&device.declared), device.decisions),
-        None => (
-            grants::declared(actor, &id).await?,
-            grants::decisions(actor, &id).await?,
-        ),
-    };
-    let defaults = grants::defaults(actor, &id, &hello.capabilities);
+    let previous = grants::declared(actor, &id).await?;
     let mut device = Device {
         label: hello.label,
+        decisions: grants::decisions(actor, &id).await?,
+        defaults: grants::defaults(actor, &id, &hello.capabilities),
         declared: hello.capabilities,
-        decisions,
-        defaults,
         capabilities: Vec::new(),
         link: Some(Link { number, sender }),
         offline: Instant::now(),
@@ -368,34 +347,22 @@ pub(crate) async fn hello(
     Ok(id.as_str().to_owned())
 }
 
-/// Withdraws what an earlier declaration covered but this one does not.
-///
-/// A plugin carries its revision in its capability schemas, so an edited or
-/// replaced plugin declares different ones: it is another receiver, and the
-/// approval a person gave the old one does not carry over. Its standing
-/// allows, its group grant and any waiting card go, an approval taken
-/// before the re-declaration fails its last check, and a call it had already
-/// offered but not started is stopped rather than started on the new one.
+/// Withdraws what was allowed for a capability declared differently before, such
+/// as the tools of an edited plugin: it is another receiver now. Its allows, group
+/// grant and cards go, and a call it was offered but had not started stops.
 async fn redeclared(actor: &mut Actor, device: &str, previous: &[(String, String)]) -> Result<()> {
     let declared = actor
         .devices
         .get(device)
         .map_or_default(|entry| grants::fingerprint(&entry.declared));
-    let mut operations = Vec::new();
-    for (name, recognized) in previous {
-        let unchanged = declared.iter().any(|(current, current_recognized)| {
-            current == name && current_recognized == recognized
-        });
-        if !unchanged {
-            operations.push(name.clone());
-        }
-    }
+    let operations: Vec<String> = previous
+        .iter()
+        .filter(|kept| !declared.contains(kept))
+        .map(|(name, _)| name.clone())
+        .collect();
     if operations.is_empty() {
         return Ok(());
     }
-    // A call already offered for one of the changed capabilities is never
-    // started on the new declaration: it was approved against the old one,
-    // whose allow is going now.
     stop_where(actor, "The capability changed.", |dispatch| {
         dispatch.device == device
             && !dispatch.started
@@ -596,8 +563,7 @@ pub(crate) fn require_device(actor: &Actor, device: &str, generation: u64) -> Re
     active(actor, device, generation).map(|_| ())
 }
 
-/// Whether the companion's active device reports something by itself, which is
-/// what a companion needs before it has anything to watch.
+/// Whether the companion's active device perceives something to watch.
 pub(crate) fn senses(actor: &Actor, companion: &str) -> bool {
     actor
         .activations
@@ -606,9 +572,7 @@ pub(crate) fn senses(actor: &Actor, companion: &str) -> bool {
         .is_some_and(Device::senses)
 }
 
-/// The call of `operation` naming `args` on the companion's active device, bound
-/// to the activation it happens on: the receiver, the device as a person named
-/// it, and that device.
+/// A call on the companion's active device, bound to that activation of it.
 fn on_active_device<'a>(
     actor: &'a Actor,
     companion: &str,
@@ -628,6 +592,9 @@ fn on_active_device<'a>(
         .on_device(active.device_id.clone(), active.generation);
     Ok((intent, device))
 }
+
+/// The call of a granted capability, with what its device declared about it:
+/// nothing is read off the capability's name nor an argument's.
 pub(crate) fn prepare_device(
     actor: &Actor,
     companion: &str,
@@ -648,15 +615,11 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(intent.arguments().clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    // What the call acts on is the capability's own declaration, read from the
-    // arguments it names: never the capability's name nor an argument's.
-    let risk = if helpers::read_only(declared) {
+    let risk = if declared.read_only {
         Risk::ReadOnly
     } else {
         Risk::Write
     };
-    // Presentation only: what the capability calls itself, or what it says it
-    // does, and the device as a person named it, never its identifier.
     let title = if declared.title.is_empty() {
         declared.description.clone()
     } else {
@@ -669,16 +632,13 @@ pub(crate) fn prepare_device(
     Ok(intent)
 }
 
-/// The receiver a device's calls are approved under: the device they happen on,
-/// whether the call is one of its capabilities or the host's own watch.
+/// The receiver a device's calls are approved under.
 pub(crate) fn receiver(device: &str) -> String {
     format!("device/{device}")
 }
 
-/// The call that sets one window watch of the companion's active device, which
-/// is bound and approved exactly as a call of that device's own capabilities: a
-/// watch sends what the device sees to the model, so it is no freer than they
-/// are. The title is presentation only.
+/// The call that sets one window watch, bound as a call of the device's own
+/// capabilities is.
 pub(crate) fn prepare_watch(
     actor: &Actor,
     companion: &str,
@@ -690,9 +650,8 @@ pub(crate) fn prepare_watch(
         .title("ウィンドウの変化を見張る"))
 }
 
-/// The subjects one call carries, from what its capability declares. A declared
-/// command is refused when the call does not name it, since a command is
-/// approved per command and a call approved as a tool call would run anything.
+/// The subjects one call carries. A call that leaves out its declared command is
+/// refused: approved as a plain call, it could run anything.
 fn declared_subjects(
     capability: &w::Capability,
     arguments: &Map<String, Value>,
@@ -701,7 +660,6 @@ fn declared_subjects(
     for declared in &capability.subjects {
         let text = match arguments.get(declared.argument.as_str()) {
             Some(Value::String(text)) => Some(text),
-            // A path or a URL the call does not name is nothing to approve.
             None => None,
             Some(_) => return Err(invalid("capability subject is not text")),
         };
@@ -713,8 +671,6 @@ fn declared_subjects(
             (Some(w::SubjectKind::Path), Some(text)) => Subject::Path(text.clone()),
             (Some(w::SubjectKind::Url), Some(text)) => Subject::Url(text.clone()),
             (Some(w::SubjectKind::Path | w::SubjectKind::Url), None) => continue,
-            // A kind the host does not know was refused when the device said
-            // hello; a declaration that reaches here is not one to approve.
             _ => return Err(invalid("capability subject is not declared")),
         };
         subjects.push(subject);
@@ -722,14 +678,11 @@ fn declared_subjects(
     Ok(subjects)
 }
 
-/// The operation one committed call offered its device, and the answer to wait
-/// for.
+/// An offered operation's id, and the answer to wait for.
 pub(crate) type Offered = (String, oneshot::Receiver<w::OperationResult>);
 
-/// Offers an approved call to its device, as the commit of a guarded call.
-/// Nothing reaches a device before the approval, and only the exact call
-/// approved: the caller verified the approval in this same turn, and the device
-/// must still declare the capability it was approved for.
+/// Offers a call to its device, as the commit of a guarded call: the approval was
+/// verified in this same turn, and the device must still declare what it covers.
 pub(crate) async fn dispatch(
     actor: &mut Actor,
     operation: &Operation,
@@ -738,7 +691,6 @@ pub(crate) async fn dispatch(
     if operation.cancel.is_cancelled() {
         return Err(denied("operation cancelled"));
     }
-    // The device must still offer the capability the call was approved for.
     let (capability, arguments) = (action.operation(), action.arguments().clone());
     if prepare_device(actor, &operation.companion, capability, arguments)? != *action {
         return Err(conflict("device capability changed after approval"));
@@ -844,7 +796,6 @@ impl Host {
         operation: &Operation,
         action: PermissionIntent,
     ) -> Result<w::OperationResult> {
-        // The offer itself is what the actor must do before the call runs.
         let (scope, cancel) = (operation.clone(), operation.cancel.clone());
         crate::approval::guarded(
             self,

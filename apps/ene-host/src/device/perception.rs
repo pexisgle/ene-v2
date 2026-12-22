@@ -275,9 +275,7 @@ pub(crate) async fn perception(
             if text.trim().eq_ignore_ascii_case("NONE") { continue; }
             let device = device.clone();
             let _closed = host.call(move |actor| Box::pin(async move {
-                if actor.observations.get(&device).is_some_and(|current| current.generation == generation)
-                    && !actor.conversations.turns.contains_key(&companion)
-                {
+                if actor.observations.get(&device).is_some_and(|current| current.generation == generation) {
                     actor.trigger(&companion, format!("[Transient observation] {}", truncate(&text, 1000))).await?;
                 }
                 Ok(())
@@ -297,7 +295,7 @@ pub(crate) async fn touch(actor: &mut Actor, device: &str, touch: &w::Touch) -> 
         .touched
         .get(companion)
         .is_some_and(|at| at.elapsed() < TOUCH_QUIET);
-    if quiet || actor.conversations.turns.contains_key(companion) {
+    if quiet {
         return Ok(());
     }
     let part = match touch.region.as_str() {
@@ -305,11 +303,15 @@ pub(crate) async fn touch(actor: &mut Actor, device: &str, touch: &w::Touch) -> 
         "body" => "body",
         _ => "avatar",
     };
-    actor.touched.insert(companion.to_owned(), Instant::now());
-    actor
+    // Only a touch that reached the companion quiets the next one.
+    if actor
         .trigger(
             companion,
             format!("[Touch] The person touched your {part}."),
         )
-        .await
+        .await?
+    {
+        actor.touched.insert(companion.to_owned(), Instant::now());
+    }
+    Ok(())
 }

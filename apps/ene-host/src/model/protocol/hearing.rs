@@ -1,9 +1,5 @@
-//! How a server on OpenAI's protocol hears a recording.
-//!
-//! The transcription route is the one every such server serves, so most of them
-//! take it as it is. A server that answers something else - a raw body, or one
-//! of the host's own engines with its own dialect - is asked in its own words
-//! here, and nowhere else.
+//! How a server of the host's own hears a recording. Every other server takes the
+//! transcription route Rig asks it for, so only its own dialects are listed here.
 
 use super::language_of;
 use crate::{local::catalog, model::Model, voice::options::Options};
@@ -19,11 +15,9 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_STT_PATH: &str = "/audio/transcriptions";
 
-/// How one server hears a recording.
-#[derive(Clone, Copy)]
+/// The dialects in which one of the host's own engines hears a recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hearing {
-    /// The transcription route every OpenAI-compatible server serves.
-    OpenAi,
     /// A raw WAV body, answered as plain text.
     Raw,
     /// llama.cpp through an audio projector.
@@ -46,19 +40,17 @@ impl Hearing {
         })
     }
 
-    /// The wording this server's embedding model expects before a search query
-    /// and before a stored document, when it expects one: a model the host runs
-    /// itself was trained with it.
+    /// The wording this server's embedding model expects before a search query and
+    /// before a stored document, when it expects one.
     pub(super) fn prefixes(self, model: &str) -> (&'static str, &'static str) {
         match self {
             Self::Llama | Self::Whisper | Self::Speech => catalog::spec(model)
                 .map_or(("", ""), |spec| (spec.query_prefix, spec.document_prefix)),
-            Self::OpenAi | Self::Raw => ("", ""),
+            Self::Raw => ("", ""),
         }
     }
 }
 
-/// The server's endpoint with `path` appended.
 fn endpoint(model: &Model, path: &str) -> String {
     format!("{}{path}", model.endpoint.trim_end_matches('/'))
 }
@@ -76,10 +68,6 @@ async fn raw(model: &Model, pcm: &[u8], cancel: &CancellationToken) -> Result<St
     Ok(text.trim().to_owned())
 }
 
-/// How the host's own engines hear a recording: llama.cpp through an audio
-/// projector, whisper.cpp and speech.cpp on the form they each take, and the
-/// `raw` route on a body of its own. Only the path and the fields differ, so
-/// the form is posted once.
 pub(super) async fn hear(
     model: &Model,
     hearing: Hearing,
@@ -90,8 +78,7 @@ pub(super) async fn hear(
     let language = language.as_deref();
     let (path, fields) = match hearing {
         Hearing::Raw => return raw(model, pcm, cancel).await,
-        // llama.cpp: the transcription route, and no prompt, since some models
-        // echo it back.
+        // llama.cpp: the transcription route, and no prompt, since some models echo it back.
         Hearing::Llama => (
             "/audio/transcriptions",
             [
@@ -111,21 +98,16 @@ pub(super) async fn hear(
                 ("language", language.unwrap_or("auto")),
             ],
         ),
-        // speech.cpp: the transcription route and its hint words, which is what
-        // the OpenAI route leaves to Rig.
-        Hearing::Speech | Hearing::OpenAi => (
+        Hearing::Speech => (
             "/audio/transcriptions",
             speech_fields(language, &model.params.keywords),
         ),
     };
-    // The answer is read past the wrapper Qwen3-ASR may put around it, which no
-    // other engine writes.
+    // The answer is read past the wrapper Qwen3-ASR may put around it, which no other engine writes.
     let text = form(model, endpoint(model, path), &fields, pcm, cancel).await?;
     Ok(asr_text(&text).to_owned())
 }
 
-/// The transcript without the `language Japanese<asr_text>` header and
-/// closing tag Qwen3-ASR may wrap it in.
 fn asr_text(text: &str) -> &str {
     let text = text
         .rsplit_once("<asr_text>")
@@ -134,10 +116,8 @@ fn asr_text(text: &str) -> &str {
     text.strip_suffix("</asr_text>").unwrap_or(text).trim()
 }
 
-/// The form fields a speech.cpp transcription carries: its answer shape, an
-/// optional language and the hint words that fit on one line each. No `model`
-/// field is sent: the server holds one model, and answers 404 when a name does
-/// not match the GGUF's internal id, while omitting the field is accepted.
+/// The form fields a speech.cpp transcription carries. No `model` field is sent:
+/// the server answers 404 when a name does not match the GGUF's internal id.
 fn speech_fields<'a>(
     language: Option<&'a str>,
     keywords: &'a [String],
@@ -155,8 +135,6 @@ fn speech_fields<'a>(
     fields
 }
 
-/// Posts the WAV and `fields` as a multipart form and reads the `text` of a
-/// JSON answer.
 async fn form(
     model: &Model,
     url: String,
@@ -175,7 +153,6 @@ async fn form(
         );
         body.extend_from_slice(part.as_bytes());
     }
-    // The recording itself is the form's one file.
     let file = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
          filename=\"input.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
@@ -198,8 +175,8 @@ async fn form(
     Ok(reply.text.trim().to_owned())
 }
 
-/// Sends `request` and reads the answer the server gives: bounded like text,
-/// within `timeout`, and given up when the turn is cancelled.
+/// Sends `request` and reads the answer: bounded like text, within `timeout`, and
+/// given up when the turn is cancelled.
 async fn answer(
     model: &Model,
     request: http::Request<Bytes>,
@@ -240,6 +217,8 @@ mod tests {
         assert_eq!(asr_text("language None<asr_text>"), "");
     }
 
+    /// speech.cpp rejects a model name that does not match the GGUF it holds, so
+    /// none is sent, and a hint that fits on no single line is never sent either.
     #[test]
     fn speech_fields_carry_no_model_and_only_one_line_keywords() {
         let keywords: Vec<String> = [
@@ -258,7 +237,6 @@ mod tests {
         assert!(fields.contains(&("language", "ja")));
         assert!(fields.contains(&("keywords[]", "ene")));
         assert!(fields.contains(&("keywords[]", "坂本さん")));
-        // The empty and the line-broken hints are dropped, never sent.
         assert_eq!(
             fields
                 .iter()
@@ -266,10 +244,7 @@ mod tests {
                 .count(),
             2
         );
-        // speech.cpp rejects a model name that does not match the GGUF it
-        // holds, so none is sent.
         assert!(!fields.iter().any(|(name, _)| *name == "model"));
-        // Without a language and hints the form carries its shape alone.
         assert_eq!(speech_fields(None, &[]), vec![("response_format", "json")]);
     }
 }

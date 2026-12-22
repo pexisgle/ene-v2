@@ -150,8 +150,8 @@ impl ModelCatalog {
             }
             Some(levels)
         });
-        let fallback = super::adapters::AdapterKind::parse(&connection.adapter)
-            .and_then(super::adapters::AdapterKind::fallback_levels);
+        let fallback = super::adapters::Adapter::parse(&connection.adapter)
+            .and_then(super::adapters::Adapter::fallback_levels);
         ene_core::reasoning::levels(fallback, supported, listed.as_deref())
             .into_iter()
             .map(effort_rpc)
@@ -264,16 +264,19 @@ fn bare(id: &str) -> String {
 }
 
 pub(super) fn vendor(connection: &Connection) -> Option<&'static str> {
-    use super::adapters::AdapterKind;
+    use super::adapters::Adapter;
+    let adapter = Adapter::parse(&connection.adapter);
     let host = url::Url::parse(&connection.endpoint).ok()?;
-    match (AdapterKind::parse(&connection.adapter), host.host_str()?) {
-        (Some(AdapterKind::OpenRouter), "openrouter.ai") => Some("openrouter"),
-        (Some(AdapterKind::Anthropic), "api.anthropic.com") => Some("anthropic"),
-        (Some(AdapterKind::Gemini), "generativelanguage.googleapis.com") => Some("google"),
-        (Some(AdapterKind::OpenAi), _) | (_, "api.openai.com") => Some("openai"),
-        (_, "api.ai.sakura.ad.jp") => Some("sakura"),
-        _ => None,
-    }
+    Some(
+        match (adapter.map(|adapter| adapter.name), host.host_str()?) {
+            (Some("openrouter"), "openrouter.ai") => "openrouter",
+            (Some("anthropic"), "api.anthropic.com") => "anthropic",
+            (Some("gemini"), "generativelanguage.googleapis.com") => "google",
+            (Some("openai"), _) | (_, "api.openai.com") => "openai",
+            (_, "api.ai.sakura.ad.jp") => "sakura",
+            _ => return None,
+        },
+    )
 }
 
 async fn download(http: &reqwest::Client) -> anyhow::Result<Catalog> {

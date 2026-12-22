@@ -150,8 +150,8 @@ impl HarnessPermission {
         )
     }
 
-    /// Whether the connection is still the one the approval was bound to, which
-    /// the committing turn checks: a disabled or changed one is another receiver.
+    /// Whether the connection is still the one the approval was bound to: a
+    /// disabled or changed one is another receiver.
     async fn unchanged(&self, actor: &mut Actor) -> Result<()> {
         let current = actor.connection(&self.connection.id).await?;
         if current != self.connection || !current.enabled {
@@ -160,9 +160,6 @@ impl HarnessPermission {
         Ok(())
     }
 
-    /// The intent of one ACP tool call: an execute call is bound to the exact
-    /// command it runs, and a call that names locations is bound to them. The
-    /// card shows the call's own title when the agent gave one.
     fn call_intent(&self, name: &str, call: &ToolCallUpdate) -> Result<PermissionIntent> {
         let mut intent = self.action(name, arguments_of(call))?;
         if let Some(title) = &call.fields.title {
@@ -385,14 +382,9 @@ impl Progress {
     }
 }
 
-/// Canonical approval arguments for one ACP tool call.
-///
-/// ACP agents only sometimes send `raw_input`, so the approval boundary hashes
-/// every field the client can see instead of refusing a call that carries no
-/// structured input of its own.
-///
-/// The call id is left out: the agent numbers every call anew, so a standing
-/// allow bound to it would never match again.
+/// What an approval of an ACP tool call is bound to: every field the agent sent,
+/// since only some send `raw_input`, but not the call id, which is new each time
+/// and would keep a standing allow from ever matching.
 fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     let mut object = Map::new();
     if let Some(title) = &call.fields.title {
@@ -431,13 +423,9 @@ fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     object
 }
 
-/// What an ACP tool call declares it acts on: an execute call names the exact
-/// command it runs, and a call that carries locations names those paths. A call
-/// whose kind the agent never said may run one, so it is held to the same.
-///
-/// The command is the call's raw input as compact JSON, so the approval binds
-/// exactly that call; a call whose input the agent did not send falls back to
-/// its title, then its name.
+/// What an ACP tool call acts on: the paths it names, and the command it runs as
+/// its raw input, else its title or name. A call whose kind the agent never said
+/// may run one, so it is held to the same.
 fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
     let mut subjects = Vec::new();
     if matches!(call.fields.kind, None | Some(ToolKind::Execute)) {
@@ -465,7 +453,8 @@ fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
-    use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
+    use crate::testing::{TestHost, operation};
+    use ene_rpc::{self as w, approval_answer::Choice};
     use std::time::Duration;
 
     #[test]
@@ -607,17 +596,14 @@ mod progress_tests {
 
     /// A person at the card of one agent's connection.
     struct Asked {
-        _state: tempfile::TempDir,
-        running: tokio::task::JoinHandle<()>,
+        host: TestHost,
         permission: HarnessPermission,
-        events: tokio::sync::broadcast::Receiver<w::Event>,
     }
 
     impl Asked {
         async fn start() -> Result<Self> {
-            let state = tempfile::tempdir()?;
-            let (host, running) = Actor::start(state.path().to_owned()).await?;
-            let (connection, events) = host
+            let host = TestHost::new().await?;
+            let connection = host
                 .call(|actor| {
                     Box::pin(async move {
                         let connection = w::Connection {
@@ -627,50 +613,23 @@ mod progress_tests {
                             enabled: true,
                             ..Default::default()
                         };
-                        let connection = actor.put_connection(connection).await?;
-                        Ok((connection, actor.events.subscribe()))
+                        actor.put_connection(connection).await
                     })
                 })
                 .await?;
-            let operation = Operation {
-                companion: "ene".into(),
-                run: String::new(),
-                brief: String::new(),
-                cancel: host.shutdown.child_token(),
+            let permission = HarnessPermission {
+                host: host.host.clone(),
+                operation: operation(&host, ""),
+                connection,
             };
-            Ok(Self {
-                _state: state,
-                running,
-                permission: HarnessPermission {
-                    host,
-                    operation,
-                    connection,
-                },
-                events,
-            })
+            Ok(Self { host, permission })
         }
 
         /// What the agent is told when a person answers the card with `choice`.
         async fn answered(&mut self, call: ToolCallUpdate, choice: Choice) -> Result<bool> {
             let asked = tokio::spawn(outcome(self.permission.clone(), call));
-            let card = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Some(Payload::Approval(card)) = self.events.recv().await?.payload {
-                        return Ok::<_, anyhow::Error>(card);
-                    }
-                }
-            })
-            .await
-            .context("the call ran without a card")??;
-            let answer = w::ApprovalAnswer {
-                id: card.id.clone(),
-                choice: choice.into(),
-                ..Default::default()
-            };
-            self.permission
-                .host
-                .call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
-                .await?;
+            let card = self.host.next_card().await?;
+            self.host.answer(&card, choice).await?;
             Ok(asked.await?)
         }
 
@@ -680,12 +639,6 @@ mod progress_tests {
             tokio::time::timeout(Duration::from_secs(5), asked)
                 .await
                 .context("the call waits on a card")
-        }
-
-        async fn stop(self) -> Result<()> {
-            self.permission.host.shutdown.cancel();
-            self.running.await?;
-            Ok(())
         }
     }
 
@@ -726,7 +679,7 @@ mod progress_tests {
         assert!(agent.unasked(command("call-2", "cargo test")).await?);
         let other = command("call-3", "cargo clean");
         assert!(!agent.answered(other, Choice::Deny).await?);
-        agent.stop().await
+        Ok(())
     }
 
     /// An agent may leave the kind out of its request. Allowing that call always
@@ -739,7 +692,7 @@ mod progress_tests {
         assert!(agent.unasked(shell("call-2", "cargo test")).await?);
         let other = shell("call-3", "cargo clean");
         assert!(!agent.answered(other, Choice::Deny).await?);
-        agent.stop().await
+        Ok(())
     }
 }
 

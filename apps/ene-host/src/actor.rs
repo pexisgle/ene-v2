@@ -148,8 +148,7 @@ pub(crate) struct Actor {
     pub state: PathBuf,
     pub models: Models,
     pub jobs: JoinSet<()>,
-    /// Journals, turns, group claims and the reports and notices waiting for a
-    /// turn.
+    /// Journals, turns and group claims in flight.
     pub conversations: Conversations,
     pub(crate) character_reactions: HashMap<String, crate::character::reactions::Pending>,
     pub work: HashMap<String, crate::work::Work>,
@@ -186,14 +185,14 @@ impl Actor {
         Self::start_with(state, crate::character::bundled::repository()).await
     }
 
-    /// Starts the host. `seeds` are written into the state, or complete it
-    /// where the person has not set anything yet.
-    pub(crate) async fn start_with(
+    /// Reads the state of a host nothing runs yet. `seeds` are written into it,
+    /// or complete it where the person has not set anything yet.
+    pub(crate) async fn open(
         state: PathBuf,
         seeds: Vec<crate::character::bundled::Seed>,
-    ) -> Result<(Host, tokio::task::JoinHandle<()>)> {
+    ) -> Result<(Self, mpsc::Receiver<Job>)> {
         let db = store::open(&state).await?;
-        let (send, mut receive) = mpsc::channel::<Job>(128);
+        let (send, receive) = mpsc::channel::<Job>(128);
         let (route, audio_route) = tokio::sync::watch::channel(Arc::new(AudioRoute::default()));
         let audio = broadcast::channel(64).0;
         let host = Host {
@@ -203,10 +202,9 @@ impl Actor {
             audio_route,
             audio: audio.clone(),
         };
-        let shutdown = host.shutdown.clone();
         let models = Models::new(db.clone(), state.clone())?;
         let mut actor = Self {
-            host: host.clone(),
+            host,
             db,
             state,
             models,
@@ -239,22 +237,19 @@ impl Actor {
             bundled_ids: std::collections::HashSet::new(),
         };
         actor.restore(seeds).await?;
-        let (initialized, mut ready) = oneshot::channel();
+        crate::plugins::sync(&actor.db, &actor.state).await?;
+        Ok((actor, receive))
+    }
+
+    /// Starts the host on `state`.
+    pub(crate) async fn start_with(
+        state: PathBuf,
+        seeds: Vec<crate::character::bundled::Seed>,
+    ) -> Result<(Host, tokio::task::JoinHandle<()>)> {
+        let (mut actor, mut receive) = Self::open(state, seeds).await?;
+        let host = actor.host.clone();
+        let shutdown = host.shutdown.clone();
         let running = tokio::spawn(async move {
-            // Finish starting up before a schedule or embedding job can run.
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => return,
-                    result = &mut ready => if result.is_ok() { break; } else { return; },
-                    job = receive.recv() => match job {
-                        Some(job) => {
-                            job(&mut actor).await;
-                            actor.sync_audio_route();
-                        }
-                        None => return,
-                    },
-                }
-            }
             actor.start_background().await;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -274,9 +269,7 @@ impl Actor {
                         }
                     }
                     _ = timer.tick() => {
-                        if actor.tick().await.is_err() {
-                            tracing::warn!("schedule processing failed");
-                        }
+                        actor.tick().await;
                     }
                 }
             }
@@ -293,17 +286,6 @@ impl Actor {
                 actor.jobs.shutdown().await;
             }
         });
-        let synced = host
-            .call(|actor| Box::pin(crate::plugins::sync(&actor.db, &actor.state)))
-            .await;
-        if let Err(error) = synced {
-            host.shutdown.cancel();
-            running.await?;
-            return Err(error);
-        }
-        initialized
-            .send(())
-            .map_err(|()| anyhow::anyhow!("actor stopped during initialization"))?;
         Ok((host, running))
     }
 
@@ -517,10 +499,8 @@ impl Actor {
         Ok(())
     }
 
-    /// Tells the client something without asking the companion to answer it:
-    /// the companion reads `for_model`, the person sees `text` in their words.
-    pub(crate) fn notice(&mut self, companion_id: String, for_model: String, text: String) {
-        self.conversations.queue_notice(&companion_id, for_model);
+    /// Tells the client something without asking the companion to answer it.
+    pub(crate) fn notice(&mut self, companion_id: String, text: String) {
         self.emit(Payload::Notice(Box::new(w::Notice {
             companion_id,
             text,
@@ -528,17 +508,23 @@ impl Actor {
         })));
     }
 
-    async fn tick(&mut self) -> Result<()> {
+    /// A step that fails is tried again on the next tick, and never keeps the
+    /// ones after it from running.
+    pub(crate) async fn tick(&mut self) {
         self.tick_work().await;
-        if let Some((companion, text)) = self.conversations.next_report() {
-            self.trigger(&companion, text).await?;
+        let steps = [
+            ("schedules", crate::schedule::queue_due(&self.db).await),
+            ("inbox", crate::inbox::deliver(self).await),
+            ("devices", crate::device::expire(self).await),
+        ];
+        for (step, result) in steps {
+            if result.is_err() {
+                tracing::warn!(step, "a tick step failed");
+            }
         }
-        crate::schedule::tick_schedule(self).await?;
-        crate::device::expire(self).await?;
         let now = tokio::time::Instant::now();
         self.observations
             .retain(|_, observation| observation.expires > now);
-        Ok(())
     }
 }
 

@@ -79,7 +79,8 @@ async fn delete(db: &SqlitePool) -> Result<()> {
          DELETE FROM reflection_checkpoints;
          DELETE FROM conversation_injections;
          DELETE FROM conversation_messages;
-         DELETE FROM conversation_summaries;",
+         DELETE FROM conversation_summaries;
+         DELETE FROM inbox WHERE json_extract(event,'$.kind')<>'schedule_due';",
     )
     .execute(&mut *tx)
     .await?;
@@ -117,7 +118,9 @@ mod tests {
              INSERT INTO conversation_summaries VALUES('ene',10,'summary');
              INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');
              INSERT INTO schedules VALUES('keep','ene','queued work',NULL,'UTC',1),('future','ene','future schedule',NULL,'UTC',2);
-             INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at,work_started) VALUES('keep',1,'started',1,1),('future',2,'pending',2,0);
+             INSERT INTO inbox(id,companion_id,source,event,ready_at) VALUES
+                 ('scheduled-turn','ene','keep',json_object('kind','schedule_due','instruction','queued work'),1),
+                 ('work-turn','ene','run',json_object('kind','work_ended','ending','finished','report','done'),2);
              INSERT INTO records VALUES('work','w',1,'{\"companionId\":\"ene\",\"runs\":[{\"id\":\"r\"}]}');",
         )
         .execute(&db)
@@ -138,13 +141,13 @@ mod tests {
         .fetch_one(&db)
         .await?;
         assert_eq!(indexed, 0);
-        let deliveries: Vec<(String, bool)> =
-            sqlx::query_as("SELECT turn_id,work_started FROM schedule_deliveries ORDER BY turn_id")
-                .fetch_all(&db)
-                .await?;
+        let waiting: Vec<String> = sqlx::query_scalar("SELECT id FROM inbox")
+            .fetch_all(&db)
+            .await?;
         assert_eq!(
-            deliveries,
-            [("pending".into(), false), ("started".into(), true)]
+            waiting,
+            ["scheduled-turn"],
+            "a scheduled request outlives the history it never wrote"
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM schedules")
@@ -158,27 +161,25 @@ mod tests {
     #[tokio::test]
     async fn erasing_history_keeps_the_host_running_and_tells_every_client() -> Result<()> {
         let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        let mut events = host
-            .call(|actor| {
-                Box::pin(async move {
-                    sqlx::raw_sql(
-                        "INSERT INTO records VALUES('mind','ene',1,'{}');
-                         INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');",
-                    )
-                    .execute(&actor.db)
-                    .await?;
-                    Ok(actor.events.subscribe())
-                })
+        let mut host = crate::testing::TestHost::on(state).await?;
+        host.call(|actor| {
+            Box::pin(async move {
+                sqlx::raw_sql(
+                    "INSERT INTO records VALUES('mind','ene',1,'{}');
+                     INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES('ene',0,'m1','turn','user','message',0,'draft');",
+                )
+                .execute(&actor.db)
+                .await?;
+                Ok::<_, anyhow::Error>(())
             })
-            .await?;
+        })
+        .await?;
         host.call(|actor| Box::pin(erase(actor))).await?;
-        let erased = loop {
-            if let Some(w::event::Payload::HistoryErased(_)) = events.recv().await?.payload {
-                break true;
+        loop {
+            if let Some(w::event::Payload::HistoryErased(_)) = host.events.recv().await?.payload {
+                break;
             }
-        };
-        assert!(erased);
+        }
         let (messages, companions) = host
             .call(|actor| {
                 Box::pin(async move {
@@ -193,10 +194,9 @@ mod tests {
             .await?;
         assert_eq!(messages, 0);
         assert!(companions);
-        assert!(!state.path().join(MARKER).exists());
+        assert!(!host.state().join(MARKER).exists());
         assert!(!host.shutdown.is_cancelled());
-        host.shutdown.cancel();
-        running.await?;
+        host.stop().await?;
         Ok(())
     }
 }

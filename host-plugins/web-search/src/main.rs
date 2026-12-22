@@ -1,16 +1,11 @@
-//! Standalone MCP stdio server exposing one `web_search` tool. stdout is the
-//! MCP channel, so this binary logs only to stderr.
-
+//! Stdout is the MCP channel, so this binary logs only to stderr.
 mod config;
 mod search;
 mod server;
 
 use rmcp::ServiceExt as _;
 
-/// Reads the configuration once, then serves MCP over stdio until the peer
-/// disconnects. A configuration error does not stop the server: every tool
-/// call answers with the error instead, so the person running it sees what is
-/// missing.
+/// Serves MCP over stdio; a configuration error answers every call with its message.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let config = config::from_env();

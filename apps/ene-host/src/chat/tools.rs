@@ -182,7 +182,7 @@ async fn keep_action(
     if let Err(error) = host
         .call(move |actor| {
             Box::pin(async move {
-                if dialogue.cancel.is_cancelled() || !actor.is_current_turn(&dialogue) {
+                if !actor.is_current_turn(&dialogue) {
                     return Ok(());
                 }
                 actor.append_action(&dialogue.companion, message).await
@@ -197,7 +197,7 @@ async fn keep_action(
 /// Whether the turn that speaks may still act, and whether it may claim the
 /// utterance: a superseded or group-losing turn may not.
 pub(crate) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {
-    if dialogue.cancel.is_cancelled() || !actor.is_current_turn(dialogue) {
+    if !actor.is_current_turn(dialogue) {
         return Err(invalid("dialogue turn is no longer active"));
     }
     if claim && !actor.claim(dialogue).await {
@@ -329,7 +329,6 @@ async fn memory_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::Actor;
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall::from_wire(
@@ -368,8 +367,7 @@ mod tests {
     /// it, while listing changes nothing and either companion may.
     #[tokio::test]
     async fn only_the_group_winner_can_save_a_skill() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        let host = crate::testing::TestHost::new().await?;
         let mut tools = Toolset::new();
         tools.push(crate::tools::skill()?);
         let (first, second) = host
@@ -435,8 +433,7 @@ mod tests {
             })
             .await?;
         assert_eq!(owners, ["first"]);
-        host.shutdown.cancel();
-        running.await?;
+        host.stop().await?;
         Ok(())
     }
 

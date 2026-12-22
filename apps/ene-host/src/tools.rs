@@ -50,8 +50,7 @@ impl Caller {
         }
     }
 
-    /// Whether this caller may still act: a turn that was superseded or lost its
-    /// group cannot, and neither can a run that has ended.
+    /// Refuses a turn that was superseded or lost its group, and a run that ended.
     pub(crate) async fn check(&self, actor: &mut Actor, claim: bool) -> Result<()> {
         match self {
             Self::Dialogue(dialogue) => crate::chat::check_tool(actor, dialogue, claim).await,
@@ -76,13 +75,7 @@ impl Caller {
     }
 }
 
-/// What one tool runs with, given the host, the caller and the arguments.
 type Run = dyn Fn(Host, Caller, Map<String, Value>) -> BoxFuture<'static, Result<ToolOutput>>
-    + Send
-    + Sync;
-
-/// What a tool's body does in one actor turn: the text the model reads.
-type Body = dyn for<'a> Fn(&'a mut Actor, Caller, Map<String, Value>) -> BoxFuture<'a, Result<String>>
     + Send
     + Sync;
 
@@ -113,31 +106,25 @@ impl Tool {
     }
 }
 
-/// A tool whose whole body is one actor turn, answering the text the model
-/// reads.
-///
-/// The turn or run that calls it is known to still be able to act before the
-/// body runs, in the same actor turn, so no tool of this kind can be left out of
-/// that check. A tool that claims the utterance calls `Caller::check` itself.
+/// A tool whose whole body is one actor turn, checked in that same turn to belong
+/// to a caller that may still act. One that claims the utterance checks again.
 pub(crate) fn actor_tool(
     name: &str,
     description: &str,
     schema: Value,
     run: impl for<'a> Fn(&'a mut Actor, Caller, Map<String, Value>) -> BoxFuture<'a, Result<String>>
+    + Copy
     + Send
     + Sync
     + 'static,
 ) -> Result<Tool> {
-    let run: Arc<Body> = Arc::new(run);
     Tool::new(name, description, schema, move |host, caller, args| {
-        let run = run.clone();
         Box::pin(async move {
-            let asked = caller.clone();
             let text = host
                 .call(move |actor| {
                     Box::pin(async move {
-                        asked.check(actor, false).await?;
-                        run(actor, asked, args).await
+                        caller.check(actor, false).await?;
+                        run(actor, caller, args).await
                     })
                 })
                 .await?;
@@ -154,9 +141,8 @@ impl Toolset {
         Self(Vec::new())
     }
 
-    /// Adds a tool. A name already taken is refused rather than silently
-    /// replaced: the model calls a tool by its name, and an approval is bound to
-    /// what that name ran.
+    /// Adds a tool, refusing a name already taken: what a name runs must not
+    /// change under the model that calls it.
     pub(crate) fn push(&mut self, tool: Tool) {
         if self.0.iter().any(|seen| seen.name() == tool.name()) {
             tracing::warn!(
@@ -178,8 +164,6 @@ impl Toolset {
         self.0.iter().map(|tool| tool.definition.clone()).collect()
     }
 
-    /// Runs the call the model made. A name no tool of this set has runs
-    /// nothing.
     pub(crate) async fn call(
         &self,
         host: &Host,
@@ -195,12 +179,9 @@ impl Toolset {
     }
 }
 
-/// The one spelling of a tool's name on the wire: the parts joined by `__`,
-/// with every character outside `[A-Za-z0-9_-]` replaced by `_`.
-///
-/// A name that sanitising changed, or one longer than a provider accepts, is cut
-/// and ends in `_` and the first eight hex digits of the SHA-256 of the original
-/// parts, so two names never collapse into one.
+/// A tool's name as providers accept it: the parts joined by `__`, other
+/// characters replaced by `_`. A name this changed or cut ends in a digest of the
+/// original, so two names never collapse into one.
 pub(crate) fn wire_name(parts: &[&str]) -> String {
     let joined = parts.join("__");
     let sanitised: String = joined
@@ -226,12 +207,8 @@ fn text<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// One tool per capability the companion's active device offers: the ones a
-/// dialogue may call when `dialogue_only` is set, and every callable capability
-/// of a work run otherwise.
-///
-/// The tool holds the capability's name and resolves it again when it is called,
-/// so a device that changed underneath is answered as it is now.
+/// One tool per capability the companion's active device offers. A tool keeps
+/// only the name and resolves it when called, so a changed device is met as it is.
 pub(crate) async fn devices(
     host: &Host,
     companion: &str,
@@ -301,8 +278,6 @@ fn device_tool(capability: &w::Capability) -> Result<Tool> {
     )
 }
 
-/// Listing, reading and recording a proven procedure, which both the dialogue
-/// and a work run may do.
 pub(crate) fn skill() -> Result<Tool> {
     actor_tool(
         "skill",
@@ -332,7 +307,6 @@ pub(crate) fn skill() -> Result<Tool> {
     )
 }
 
-/// The one way to search memories, for the turn that speaks and for a run.
 pub(crate) fn memory_search() -> Result<Tool> {
     Tool::new(
         "memory_search",
@@ -368,7 +342,6 @@ pub(crate) fn memory_search() -> Result<Tool> {
     )
 }
 
-/// Reporting progress on a work run.
 pub(crate) fn progress() -> Result<Tool> {
     actor_tool(
         "progress",
@@ -381,23 +354,22 @@ pub(crate) fn progress() -> Result<Tool> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| crate::error::invalid("progress text required"))?;
                 let text = crate::model::truncate(text, 2000).to_owned();
-                actor.conversations.report(
-                    caller.companion().to_owned(),
-                    format!("[Work progress] {text}"),
-                );
+                let source = caller.operation();
+                crate::inbox::push(
+                    &mut *actor.db.acquire().await?,
+                    &source.companion,
+                    &source.run,
+                    &ene_core::event::Event::WorkProgress { text },
+                )
+                .await?;
                 Ok("Progress recorded.".into())
             })
         },
     )
 }
 
-/// Watching the device's own perception for a window, which a run has only
-/// while its device has a granted sense.
-///
-/// A watch sends the device's window titles to the model, so it is approved like
-/// every other call: a saved rule may ask or deny it, the plugins see it, and it
-/// is audited. It is bound to the companion's active device as `device/{id}`, so
-/// the watch belongs to the activation it was approved for.
+/// Watching the device's windows. A watch sends their titles to the model, so it
+/// is approved like every other call on the device it is bound to.
 pub(crate) fn watch() -> Result<Tool> {
     Tool::new(
         "watch",
@@ -433,10 +405,7 @@ pub(crate) fn watch() -> Result<Tool> {
                     move |actor, _| {
                         Box::pin(async move {
                             caller.check(actor, false).await?;
-                            // The device may have lost its sense, or moved,
-                            // since the run began; the watches belong to the
-                            // device it is on now, and the approval was bound to
-                            // that one.
+                            // The device may have lost its sense since the run began.
                             if !crate::device::senses(actor, caller.companion()) {
                                 return Err(denied("the device has no sense to watch with"));
                             }
@@ -452,7 +421,6 @@ pub(crate) fn watch() -> Result<Tool> {
     )
 }
 
-/// Reading the companion's mind, which a run may do and never writes.
 pub(crate) fn mind_read() -> Result<Tool> {
     actor_tool(
         "mind_read",
@@ -472,7 +440,7 @@ pub(crate) fn mind_read() -> Result<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::Actor;
+    use crate::testing::TestHost;
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall::from_wire(
@@ -493,50 +461,26 @@ mod tests {
         }
     }
 
-    /// A run that has ended, with a device that still offers a capability.
-    async fn ended_run(host: &Host) -> Result<(Operation, Caller)> {
-        let operation = Operation {
-            companion: "ene".into(),
-            run: "gone".into(),
-            brief: String::new(),
-            cancel: host.shutdown.child_token(),
-        };
+    /// A run that has ended.
+    fn ended_run(host: &Host) -> Caller {
+        let operation = crate::testing::operation(host, "gone");
         operation.cancel.cancel();
-        Ok((operation.clone(), Caller::Work(operation)))
+        Caller::Work(operation)
     }
 
-    async fn device(host: &Host) -> Result<()> {
-        host.call(|actor| {
-            Box::pin(async move {
-                let (_, inbox) =
-                    crate::device::connect(actor, "desk", vec![capability("eye.screen")]).await?;
-                crate::device::activate(
-                    actor,
-                    w::ActivationRequest {
-                        companion_id: "ene".into(),
-                        device_id: "desk".into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                drop(inbox);
-                Ok(())
-            })
-        })
-        .await
-    }
-
-    /// A device that reports by itself, with the sense it watches with granted,
-    /// which is what a watch runs on.
-    async fn watching(host: &Host) -> Result<()> {
-        let reported = w::Capability {
-            sense: true,
-            ..capability("eye.sense")
-        };
+    /// `desk` connected to the companion, granting `grants` before the person
+    /// changes anything and offering `capabilities`.
+    async fn connected(
+        host: &Host,
+        grants: &[&str],
+        capabilities: Vec<w::Capability>,
+    ) -> Result<()> {
+        let grants: Vec<String> = grants.iter().map(|name| (*name).to_owned()).collect();
         host.call(move |actor| {
             Box::pin(async move {
-                actor.device_grants = vec!["eye.sense".into()];
-                let (_, inbox) = crate::device::connect(actor, "desk", vec![reported]).await?;
+                actor.device_grants = grants;
+                let (_, inbox) = crate::device::connect(actor, "desk", capabilities).await?;
+                drop(inbox);
                 crate::device::activate(
                     actor,
                     w::ActivationRequest {
@@ -545,12 +489,11 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .await?;
-                drop(inbox);
-                Ok(())
+                .await
             })
         })
-        .await
+        .await?;
+        Ok(())
     }
 
     /// A work run that has not ended, which this test answers itself.
@@ -576,48 +519,24 @@ mod tests {
         .await
     }
 
-    /// A plain name is its parts joined by `__`.
+    /// A tool's name on the wire is its parts joined by `__`; a name that
+    /// sanitising changed or cut ends in a digest of the original, so two names
+    /// never collapse into one.
     #[test]
-    fn a_plain_wire_name_is_its_parts_joined() {
+    fn a_wire_name_is_its_parts_and_marked_when_it_had_to_change() {
         assert_eq!(wire_name(&["work"]), "work");
         assert_eq!(wire_name(&["work", "start"]), "work__start");
         assert_eq!(
             wire_name(&["device", "body_look_at"]),
             "device__body_look_at"
         );
-    }
-
-    /// A name sanitising changed keeps its readable spelling and names the
-    /// original it came from, so it never collides with the sanitised one.
-    #[test]
-    fn a_sanitised_wire_name_is_marked() {
         let dotted = wire_name(&["device", "body.look_at"]);
         assert!(dotted.starts_with("device__body_look_at_"), "{dotted}");
         assert!(dotted.len() <= MAX_WIRE_NAME);
-        assert_ne!(dotted, wire_name(&["device", "body_look_at"]));
-    }
-
-    /// Two names that sanitise to the same string are still told apart.
-    #[test]
-    fn two_names_that_sanitise_alike_differ() {
-        assert_ne!(
-            wire_name(&["device", "body.look_at"]),
-            wire_name(&["device", "body/look_at"])
-        );
-    }
-
-    /// A name longer than a provider accepts is cut, and still distinct.
-    #[test]
-    fn an_over_long_wire_name_is_cut_and_marked() {
-        let long = "x".repeat(200);
-        let named = wire_name(&["mcp", &long, "tool"]);
-        assert_eq!(named.len(), MAX_WIRE_NAME);
-        assert!(
-            named.starts_with(&format!("mcp__{}", "x".repeat(50))),
-            "{named}"
-        );
-        assert!(named.ends_with(|c: char| c.is_ascii_hexdigit()));
-        assert_ne!(named, wire_name(&["mcp", &"y".repeat(200), "tool"]));
+        assert_ne!(dotted, wire_name(&["device", "body/look_at"]));
+        let long = wire_name(&["mcp", &"x".repeat(200), "tool"]);
+        assert_eq!(long.len(), MAX_WIRE_NAME);
+        assert_ne!(long, wire_name(&["mcp", &"y".repeat(200), "tool"]));
     }
 
     /// A name already taken is refused, never silently replaced: the model calls
@@ -638,35 +557,14 @@ mod tests {
         Ok(())
     }
 
-    /// An unknown name runs nothing.
-    #[tokio::test]
-    async fn an_unknown_name_runs_nothing() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        let mut tools = Toolset::new();
-        tools.push(skill()?);
-        let (_, caller) = ended_run(&host).await?;
-        let refused = tools
-            .call(&host, &caller, call("nothing", serde_json::json!({})))
-            .await;
-        assert_eq!(
-            refused.map(|_| ()).unwrap_err().to_string(),
-            "tool not available"
-        );
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
-    }
-
     /// A run that ended runs none of its tools: not a skill, not a device
     /// capability, not a step of the work folder, not the mind, not a report and
     /// not a memory search.
     #[tokio::test]
     async fn a_work_call_after_its_run_ended_is_refused() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        device(&host).await?;
-        let (_, caller) = ended_run(&host).await?;
+        let host = TestHost::new().await?;
+        connected(&host, &["eye.screen"], vec![capability("eye.screen")]).await?;
+        let caller = ended_run(&host);
         let mut tools = Toolset::new();
         tools.push(skill()?);
         tools.push(mind_read()?);
@@ -689,8 +587,12 @@ mod tests {
                 "{name}"
             );
         }
-        host.shutdown.cancel();
-        running.await?;
+        // A name no tool of this set has runs nothing either.
+        let refused = tools.call(&host, &caller, call("nothing", serde_json::json!({})));
+        assert_eq!(
+            refused.await.map(|_| ()).unwrap_err().to_string(),
+            "tool not available"
+        );
         Ok(())
     }
 
@@ -698,61 +600,40 @@ mod tests {
     /// capability it is not offered cannot be called by its name.
     #[tokio::test]
     async fn a_capability_the_dialogue_may_not_call_is_not_offered() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let gesture = w::Capability {
-                    dialogue: true,
-                    ..capability("body.motion")
-                };
-                let (_closed, inbox) =
-                    crate::device::connect(actor, "desk", vec![gesture, capability("eye.screen")])
-                        .await?;
-                drop(inbox);
-                crate::device::activate(
-                    actor,
-                    w::ActivationRequest {
-                        companion_id: "ene".into(),
-                        device_id: "desk".into(),
-                        ..Default::default()
-                    },
-                )
-                .await
-            })
-        })
-        .await?;
+        let host = TestHost::new().await?;
+        let gesture = w::Capability {
+            dialogue: true,
+            ..capability("body.motion")
+        };
+        let offered = vec![gesture, capability("eye.screen")];
+        connected(&host, &["body.motion", "eye.screen"], offered).await?;
         let mut only_dialogue = Toolset::new();
         only_dialogue.extend(devices(&host, "ene", true).await?);
-        let offered: Vec<String> = only_dialogue
+        let named: Vec<String> = only_dialogue
             .definitions()
             .into_iter()
             .map(|definition| definition.name.as_str().to_owned())
             .collect();
-        assert_eq!(offered, [wire_name(&["device", "body.motion"])]);
+        assert_eq!(named, [wire_name(&["device", "body.motion"])]);
         // A work run is offered both, as the dialogue never was.
         let mut all = Toolset::new();
         all.extend(devices(&host, "ene", false).await?);
         assert_eq!(all.definitions().len(), 2);
         // The dialogue cannot call what it is not offered.
+        let caller = Caller::Work(Operation {
+            companion: "ene".into(),
+            run: String::new(),
+            brief: String::new(),
+            cancel: host.shutdown.child_token(),
+        });
+        let screen = wire_name(&["device", "eye.screen"]);
         let refused = only_dialogue
-            .call(
-                &host,
-                &Caller::Work(Operation {
-                    companion: "ene".into(),
-                    run: String::new(),
-                    brief: String::new(),
-                    cancel: host.shutdown.child_token(),
-                }),
-                call(&wire_name(&["device", "eye.screen"]), serde_json::json!({})),
-            )
+            .call(&host, &caller, call(&screen, serde_json::json!({})))
             .await;
         assert_eq!(
             refused.map(|_| ()).unwrap_err().to_string(),
             "tool not available"
         );
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
@@ -761,9 +642,12 @@ mod tests {
     /// rule it runs without a card, since it changes nothing.
     #[tokio::test]
     async fn a_saved_deny_refuses_a_watch_and_without_one_it_runs() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        watching(&host).await?;
+        let host = TestHost::new().await?;
+        let reported = w::Capability {
+            sense: true,
+            ..capability("eye.sense")
+        };
+        connected(&host, &["eye.sense"], vec![reported]).await?;
         let caller = live(&host).await?;
         let mut tools = Toolset::new();
         tools.push(watch()?);
@@ -784,14 +668,12 @@ mod tests {
         // no intent of its own.
         host.call(|actor| {
             Box::pin(async move {
-                actor
-                    .put_rule(w::Rule {
-                        operation: "watch".into(),
-                        effect: w::RuleEffect::Deny.into(),
-                        ..Default::default()
-                    })
-                    .await
-                    .map(|_| ())
+                let deny = w::Rule {
+                    operation: "watch".into(),
+                    effect: w::RuleEffect::Deny.into(),
+                    ..Default::default()
+                };
+                actor.put_rule(deny).await.map(|_| ())
             })
         })
         .await?;
@@ -807,8 +689,6 @@ mod tests {
             1,
             "the refused watch is not stored"
         );
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 }

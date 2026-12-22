@@ -2,39 +2,244 @@ use crate::{
     actor::{Actor, Host, id, now},
     approval::Operation,
     error::ApiError,
+    testing::{TestActor, TestHost, operation},
 };
 use anyhow::{Context as _, Result};
 use connectrpc::ErrorCode;
 use ene_core::policy::PermissionIntent;
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
 
-async fn start(path: &std::path::Path) -> Result<(Host, tokio::task::JoinHandle<()>)> {
-    Actor::start(path.to_owned()).await
-}
-
-/// Starts a host in a fresh state directory.
-async fn boot() -> Result<(tempfile::TempDir, Host, tokio::task::JoinHandle<()>)> {
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
-    Ok((root, host, running))
-}
-
 /// Serves `router` on a loopback port; answers the server task and its base URL.
 async fn serve(
     router: axum::Router,
-) -> Result<(tokio::task::JoinHandle<std::io::Result<()>>, String)> {
+) -> Result<(
+    tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
+    String,
+)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     Ok((
-        tokio::spawn(async move { axum::serve(listener, router).await }),
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, router).await
+        })),
         base,
     ))
 }
 
-async fn stop(host: &Host, running: tokio::task::JoinHandle<()>) -> Result<()> {
-    host.shutdown.cancel();
-    running.await?;
-    Ok(())
+/// A host answering through a scripted model server, and the events of its turns.
+struct Fixture {
+    host: TestHost,
+    _server: tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
+}
+
+impl Fixture {
+    /// Boots a host whose companion's `roles` point at `router`, served on a
+    /// loopback port.
+    async fn start(router: axum::Router, roles: &[Role]) -> Result<Self> {
+        let (server, base) = serve(router).await?;
+        let host = TestHost::new().await?;
+        let endpoint = format!("{base}/v1");
+        let roles = roles.to_vec();
+        host.call(move |actor| {
+            Box::pin(async move { seed_models(actor, endpoint, &roles, None).await })
+        })
+        .await?;
+        Ok(Self {
+            host,
+            _server: server,
+        })
+    }
+
+    async fn finish(self) -> Result<()> {
+        self.host.stop().await?;
+        Ok(())
+    }
+}
+
+/// The verdict of the turn that ends next.
+async fn verdict(events: &mut tokio::sync::broadcast::Receiver<w::Event>) -> Result<w::TurnState> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match events.recv().await?.payload {
+                Some(Payload::Turn(state)) if state.outcome != w::Outcome::Running => {
+                    return Ok::<_, anyhow::Error>(*state);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?
+}
+
+/// One event of a streamed answer.
+fn event(delta: &serde_json::Value, finish: Option<&str>) -> String {
+    let event = serde_json::json!({
+        "id": "fixture",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "fixture",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    });
+    format!("data: {event}\n\n")
+}
+
+/// The stream of an answer in words.
+fn said(text: &str) -> String {
+    format!(
+        "{}{}data: [DONE]\n\n",
+        event(
+            &serde_json::json!({"role": "assistant", "content": text}),
+            None
+        ),
+        event(&serde_json::json!({}), Some("stop")),
+    )
+}
+
+/// The stream of an answer that calls `name` with `arguments`.
+fn called(name: &str, arguments: &str) -> String {
+    let call = serde_json::json!({
+        "index": 0,
+        "id": "call-1",
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    });
+    format!(
+        "{}{}data: [DONE]\n\n",
+        event(
+            &serde_json::json!({"role": "assistant", "tool_calls": [call]}),
+            None
+        ),
+        event(&serde_json::json!({}), Some("tool_calls")),
+    )
+}
+
+/// A model answering a script, and what it was asked.
+struct Script<R: Copy> {
+    replies: Vec<R>,
+    asked: std::sync::atomic::AtomicUsize,
+    requests: parking_lot::Mutex<Vec<serde_json::Value>>,
+}
+
+impl<R: Copy> Script<R> {
+    fn new(replies: &[R]) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            replies: replies.to_vec(),
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            requests: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The answer the dialogue's next request is given.
+    fn reply(&self) -> R {
+        let index = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.replies[index.min(self.replies.len() - 1)]
+    }
+}
+
+/// One answer the fixture gives a request.
+#[derive(Clone, Copy)]
+enum Reply {
+    /// Answer in words.
+    Say(&'static str),
+    /// Call a tool with these arguments.
+    Call(&'static str, &'static str),
+    /// Refuse the request, as a wrong credential or a broken provider does.
+    Fail,
+    /// Never answer, so the turn stays in flight until something ends it.
+    Hold,
+}
+
+/// The requests the dialogue itself makes. A work run a call started answers
+/// under a key of its own and is left waiting: its report would start a turn
+/// of its own, and these tests read the dialogue's history alone.
+const DIALOGUE_KEY: &str = "ene:dialogue";
+
+/// Serves the script's answers on the chat completions route, leaving a
+/// request that is not the dialogue's waiting so it reports nothing.
+fn scripted_chat(script: std::sync::Arc<Script<Reply>>) -> axum::Router {
+    use axum::{Json, response::IntoResponse as _, routing::post};
+    use serde_json::Value;
+
+    axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(request): Json<Value>| {
+            let script = std::sync::Arc::clone(&script);
+            async move {
+                if request["prompt_cache_key"] != DIALOGUE_KEY {
+                    tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+                }
+                let reply = script.reply();
+                script.requests.lock().push(request);
+                match reply {
+                    Reply::Say(text) => {
+                        ([("content-type", "text/event-stream")], said(text)).into_response()
+                    }
+                    Reply::Call(name, arguments) => (
+                        [("content-type", "text/event-stream")],
+                        called(name, arguments),
+                    )
+                        .into_response(),
+                    Reply::Fail => (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        "the credential was refused",
+                    )
+                        .into_response(),
+                    Reply::Hold => {
+                        tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+                        (axum::http::StatusCode::GATEWAY_TIMEOUT, "").into_response()
+                    }
+                }
+            }
+        }),
+    )
+}
+
+/// Every journalled message as its role and text, in the order it was kept.
+async fn journalled(host: &Host) -> Result<Vec<(String, String)>> {
+    host.call(|actor| {
+        let db = actor.db.clone();
+        Box::pin(async move {
+            Ok::<_, anyhow::Error>(
+                sqlx::query_as(
+                    "SELECT role,text FROM conversation_messages WHERE companion_id='ene'
+                     ORDER BY position",
+                )
+                .fetch_all(&db)
+                .await?,
+            )
+        })
+    })
+    .await
+}
+
+/// The streamed reply the chat fixtures answer with.
+const REPLY_STREAM: &str = concat!(
+    "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+    "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
+    "\"content\":\"The streamed companion reply\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+    "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n"
+);
+
+/// Registers the audio fixture device and activates each companion on it.
+/// Returns the generation of the last activation.
+async fn activate_audio_device(actor: &mut Actor, companions: &[&str]) -> Result<u64> {
+    crate::device::connect(actor, "test-audio", vec![]).await?;
+    let mut generation = 0;
+    for companion in companions {
+        generation = crate::device::activate(
+            actor,
+            w::ActivationRequest {
+                companion_id: (*companion).into(),
+                device_id: "test-audio".into(),
+                ..Default::default()
+            },
+        )
+        .await?
+        .generation;
+    }
+    Ok(generation)
 }
 
 /// Gives a companion `voice` on every speech model it has chosen.
@@ -74,18 +279,21 @@ fn applied_memory(result: w::MemoryChangeResult) -> w::Memory {
 #[tokio::test]
 #[ignore = "requires an unlocked, isolated Linux Secret Service"]
 async fn host_restarts_after_using_the_native_credential_store() -> Result<()> {
+    // The native store is the point of this test, so it keeps the actor a plain
+    // start gives it rather than the session store the shared setup installs.
     let root = tempfile::tempdir()?;
     let account = crate::actor::id();
-    let (host, running) = start(root.path()).await?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
     host.call({
         let account = account.clone();
         let secret = Some("fixture-secret".into());
         move |actor| Box::pin(actor.models.write_credential(account, secret))
     })
     .await?;
-    stop(&host, running).await?;
+    host.shutdown.cancel();
+    running.await?;
 
-    let (host, running) = start(root.path()).await?;
+    let (host, running) = Actor::start(root.path().to_owned()).await?;
     let value = tokio::task::spawn_blocking({
         let account = account.clone();
         move || crate::keyring::entry(&account)?.get_password()
@@ -93,105 +301,72 @@ async fn host_restarts_after_using_the_native_credential_store() -> Result<()> {
     .await??;
     host.call(move |actor| Box::pin(actor.models.write_credential(account, None)))
         .await?;
-    stop(&host, running).await?;
+    host.shutdown.cancel();
+    running.await?;
     assert_eq!(value, "fixture-secret");
     Ok(())
 }
 
 #[tokio::test]
 async fn forgotten_memory_stays_searchable_and_erasure_removes_it() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    let memory = host
-        .call(|actor| {
-            Box::pin(crate::memory::change_memory(
-                actor,
-                remember("Hiking in alpine forests", 10),
-            ))
-        })
-        .await?;
-    let memory = applied_memory(memory);
-    let forgotten = host
-        .call(move |actor| {
-            Box::pin(crate::memory::change_memory(
-                actor,
-                w::MemoryChange {
-                    operation: w::memory_change::Operation::Forget.into(),
-                    memory: Some(memory).into(),
-                    ..Default::default()
-                },
-            ))
-        })
-        .await?;
-    let forgotten = applied_memory(forgotten);
-    let implicit = host
-        .call(|actor| Box::pin(crate::memory::recall(actor, "ene", "alpine")))
-        .await?;
-    let explicit = search(&host, "alpine").await?;
-    assert_eq!(implicit, [] as [ene_rpc::Memory; 0]);
-    assert_eq!(explicit.items.len(), 1);
-    host.call(move |actor| {
-        Box::pin(crate::memory::change_memory(
+    let actor = &mut TestActor::new().await?;
+    let memory = applied_memory(
+        crate::memory::change_memory(actor, remember("Hiking in alpine forests", 10)).await?,
+    );
+    let forgotten = applied_memory(
+        crate::memory::change_memory(
             actor,
             w::MemoryChange {
-                operation: w::memory_change::Operation::Erase.into(),
-                memory: Some(forgotten).into(),
+                operation: w::memory_change::Operation::Forget.into(),
+                memory: Some(memory).into(),
                 ..Default::default()
             },
-        ))
-    })
+        )
+        .await?,
+    );
+    let implicit = crate::memory::recall(actor, "ene", "alpine").await?;
+    let explicit = search(actor, "alpine").await?;
+    assert_eq!(implicit, [] as [ene_rpc::Memory; 0]);
+    assert_eq!(explicit.items.len(), 1);
+    crate::memory::change_memory(
+        actor,
+        w::MemoryChange {
+            operation: w::memory_change::Operation::Erase.into(),
+            memory: Some(forgotten).into(),
+            ..Default::default()
+        },
+    )
     .await?;
-    let explicit = search(&host, "alpine").await?;
+    let explicit = search(actor, "alpine").await?;
     assert_eq!(explicit.items, [] as [ene_rpc::Memory; 0]);
-    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    let mut events = host
-        .call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
-        .await?;
+    let mut host = TestHost::new().await?;
     let action = PermissionIntent::new(
         "fixture",
         "write_note",
         serde_json::from_value(serde_json::json!({"text":"a note"}))?,
     )?;
     let operation = Operation {
-        companion: "ene".into(),
-        run: String::new(),
         brief: "write a note".into(),
-        cancel: host.shutdown.child_token(),
+        ..operation(&host, "")
     };
     let confirmation = tokio::spawn({
-        let host = host.clone();
+        let host = host.host.clone();
         let operation = operation.clone();
         let action = action.clone();
         async move { host.authorize(&operation, action).await }
     });
-    let card = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let event = events.recv().await?;
-            if let Some(Payload::Approval(card)) = event.payload {
-                break Ok::<_, anyhow::Error>(card);
-            }
-        }
-    })
-    .await??;
+    let card = host.next_card().await?;
     assert_eq!(card.operation, "write_note");
-    let answer = w::ApprovalAnswer {
-        id: card.id,
-        choice: w::approval_answer::Choice::AlwaysAllow.into(),
-        ..Default::default()
-    };
-    host.call({
-        let answer = answer.clone();
-        move |actor| Box::pin(crate::approval::answer(actor, answer))
-    })
-    .await?;
+    host.answer(&card, w::approval_answer::Choice::AlwaysAllow)
+        .await?;
     confirmation.await??;
     let again = host
-        .call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
+        .answer(&card, w::approval_answer::Choice::AlwaysAllow)
         .await
         .expect_err("a card is answered once");
     assert_eq!(
@@ -205,57 +380,50 @@ async fn always_allow_answers_the_card_and_saves_an_allow_rule() -> Result<()> {
         .await?;
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].effect, w::RuleEffect::Allow);
-    stop(&host, running).await?;
+    host.stop().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_recreated_rule_takes_a_new_revision_and_a_stale_write_is_refused() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async {
-            let change = |mode: w::RuleEffect| w::Rule {
-                operation: "work.read".into(),
-                effect: mode.into(),
-                ..Default::default()
-            };
-            let old = actor.put_rule(change(w::RuleEffect::Allow)).await?;
-            let delete = w::Id {
-                id: old.id.clone(),
-                ..Default::default()
-            };
-            actor.delete_rule(delete.clone()).await?;
-            actor.delete_rule(delete).await?;
-            let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
-            assert_eq!(old.id, replacement.id);
-            assert_ne!(old.revision, replacement.revision);
-            let stale = actor.put_rule(change(w::RuleEffect::Allow)).await;
-            assert!(
-                stale.is_err(),
-                "a write based on an older revision is refused"
-            );
-            assert_eq!(
-                actor.settings().await?.rules,
-                std::slice::from_ref(&replacement)
-            );
-            let last = actor
-                .put_rule(w::Rule {
-                    revision: replacement.revision,
-                    ..change(w::RuleEffect::Allow)
-                })
-                .await?;
-            assert_eq!(actor.settings().await?.rules, [last]);
-            Ok(())
+    let actor = &mut TestActor::new().await?;
+    let change = |mode: w::RuleEffect| w::Rule {
+        operation: "work.read".into(),
+        effect: mode.into(),
+        ..Default::default()
+    };
+    let old = actor.put_rule(change(w::RuleEffect::Allow)).await?;
+    let delete = w::Id {
+        id: old.id.clone(),
+        ..Default::default()
+    };
+    actor.delete_rule(delete.clone()).await?;
+    actor.delete_rule(delete).await?;
+    let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
+    assert_eq!(old.id, replacement.id);
+    assert_ne!(old.revision, replacement.revision);
+    let stale = actor.put_rule(change(w::RuleEffect::Allow)).await;
+    assert!(
+        stale.is_err(),
+        "a write based on an older revision is refused"
+    );
+    assert_eq!(
+        actor.settings().await?.rules,
+        std::slice::from_ref(&replacement)
+    );
+    let last = actor
+        .put_rule(w::Rule {
+            revision: replacement.revision,
+            ..change(w::RuleEffect::Allow)
         })
-    })
-    .await?;
-    stop(&host, running).await?;
+        .await?;
+    assert_eq!(actor.settings().await?.rules, [last]);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
-    let (_root, host, running) = boot().await?;
+    let host = TestHost::new().await?;
     let (approved, changed) = host
         .call(|actor| {
             Box::pin(async {
@@ -298,45 +466,49 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
         })
     })
     .await?;
-    stop(&host, running).await?;
+    host.stop().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn cancelling_dialogue_removes_its_pending_approval_and_publishes_the_snapshot() -> Result<()>
 {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| Box::pin(async {
-        let generation = seed_dialogue_activation(actor).await?;
-        let cancel = actor.host.shutdown.child_token();
-        actor.conversations.turns.insert("ene".into(), crate::actor::Turn {
+    let actor = &mut TestActor::new().await?;
+    let generation = seed_dialogue_activation(actor).await?;
+    let cancel = actor.host.shutdown.child_token();
+    actor.conversations.turns.insert(
+        "ene".into(),
+        crate::actor::Turn {
             id: "dialogue".into(),
             cancel: cancel.clone(),
             partial_text: String::new(),
-        });
-        let action = PermissionIntent::new("fixture-desktop", "body.motion", Default::default())?
-            .on_device("fixture-desktop", generation);
-        let mut pending = crate::approval::ask(actor, &Operation {
+        },
+    );
+    let action = PermissionIntent::new("fixture-desktop", "body.motion", Default::default())?
+        .on_device("fixture-desktop", generation);
+    let mut pending = crate::approval::ask(
+        actor,
+        &Operation {
             companion: "ene".into(),
             run: "dialogue".into(),
             brief: "play a gesture".into(),
             cancel: cancel.clone(),
-        }, action).await?;
-        assert_eq!(actor.snapshot().await?.approvals.len(), 1);
-        let mut events = actor.events.subscribe();
-        actor.cancel_turn("ene").await;
-        assert!(cancel.is_cancelled());
-        assert!(actor.approvals.pending.is_empty());
-        assert!(matches!(
-            pending.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-            matches!(event.payload, Some(Payload::Snapshot(snapshot)) if snapshot.approvals.is_empty())
-        }));
-        Ok(())
-    })).await?;
-    stop(&host, running).await?;
+        },
+        action,
+    )
+    .await?;
+    assert_eq!(actor.snapshot().await?.approvals.len(), 1);
+    let mut events = actor.events.subscribe();
+    actor.cancel_turn("ene").await;
+    assert!(cancel.is_cancelled());
+    assert!(actor.approvals.pending.is_empty());
+    assert!(matches!(
+        pending.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event.payload, Some(Payload::Snapshot(snapshot)) if snapshot.approvals.is_empty())
+    }));
     Ok(())
 }
 
@@ -347,25 +519,13 @@ fn streamed_reply_router(
 
     Router::new().route(
         "/v1/chat/completions",
-        post(
-            move |axum::Json(request): axum::Json<serde_json::Value>| {
-                let capture = body.clone();
-                async move {
-                    *capture.lock().expect("recorded model request") = request;
-                    (
-                        [("content-type", "text/event-stream")],
-                        concat!(
-                            "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
-                            "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
-                            "\"content\":\"The streamed companion reply\"},\"finish_reason\":null}]}\n\n",
-                            "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
-                            "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                            "data: [DONE]\n\n"
-                        ),
-                    )
-                }
-            },
-        ),
+        post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let capture = body.clone();
+            async move {
+                *capture.lock().expect("recorded model request") = request;
+                ([("content-type", "text/event-stream")], REPLY_STREAM)
+            }
+        }),
     )
 }
 
@@ -505,18 +665,15 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
 
     let body = Arc::new(Mutex::new(serde_json::Value::Null));
     let router = streamed_reply_router(body.clone());
-    let (fixture, base) = serve(router).await?;
-    let (_root, host, running) = boot().await?;
-    let mut events = host
-        .call(move |actor| {
-            Box::pin(async move {
-                seed_streamed_dialogue(actor, base).await?;
-                Ok(actor.events.subscribe())
-            })
+    let (_fixture, base) = serve(router).await?;
+    let mut host = TestHost::new().await?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            seed_streamed_dialogue(actor, base).await?;
+            seed_dialogue_activation(actor).await
         })
-        .await?;
-    host.call(|actor| Box::pin(async move { seed_dialogue_activation(actor).await }))
-        .await?;
+    })
+    .await?;
     wait_for_observation(&host).await?;
     host.call(|actor| {
         Box::pin(actor.send(w::SendRequest {
@@ -526,7 +683,7 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
         }))
     })
     .await?;
-    let (reply, delta) = collect_streamed_reply(&mut events).await?;
+    let (reply, delta) = collect_streamed_reply(&mut host.events).await?;
     assert_eq!(reply, "The streamed companion reply");
     assert_eq!(reply, delta);
     let actual = body.lock().expect("captured request").to_string();
@@ -568,8 +725,7 @@ async fn dialogue_uses_streamed_reply_and_keeps_dynamic_text_out_of_the_journal(
         })
     })
     .await?;
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
@@ -620,9 +776,18 @@ fn query(companion_id: &str, text: &str) -> w::MemoryQuery {
     }
 }
 
-async fn search(host: &Host, text: &str) -> Result<w::Memories> {
-    host.search_memories(query("ene", text), &host.shutdown)
-        .await
+async fn search(actor: &Actor, text: &str) -> Result<w::Memories> {
+    let items = crate::memory::search_memories(
+        &actor.db,
+        &actor.models,
+        &query("ene", text),
+        &actor.host.shutdown,
+    )
+    .await?;
+    Ok(w::Memories {
+        items: crate::memory::visible_memories(actor, "ene", items, true).await?,
+        ..Default::default()
+    })
 }
 
 /// Answers embeddings with 503, first holding the request for `input` until
@@ -665,25 +830,23 @@ async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Resu
         "/v1/embeddings",
         blocking_embeddings("Hello", started.clone(), release.clone()),
     );
-    let (fixture, base) = serve(router).await?;
-    let (_root, host, running) = boot().await?;
-    let mut events = host
-        .call(move |actor| {
-            Box::pin(async move {
-                seed_streamed_dialogue(actor, base).await?;
-                seed_embedding_role(actor).await?;
-                let events = actor.events.subscribe();
-                actor
-                    .send(w::SendRequest {
-                        companion_id: "ene".into(),
-                        text: "Hello".into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                Ok(events)
-            })
+    let (_fixture, base) = serve(router).await?;
+    let mut host = TestHost::new().await?;
+    host.call(move |actor| {
+        Box::pin(async move {
+            seed_streamed_dialogue(actor, base).await?;
+            seed_embedding_role(actor).await?;
+            actor
+                .send(w::SendRequest {
+                    companion_id: "ene".into(),
+                    text: "Hello".into(),
+                    ..Default::default()
+                })
+                .await?;
+            Ok::<_, anyhow::Error>(())
         })
-        .await?;
+    })
+    .await?;
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await?;
     host.call(|actor| {
         Box::pin(async move {
@@ -705,12 +868,11 @@ async fn dialogue_rechecks_lexical_memories_after_an_embedding_failure() -> Resu
     })
     .await?;
     release.notify_one();
-    collect_streamed_reply(&mut events).await?;
+    collect_streamed_reply(&mut host.events).await?;
     let prompt = body.lock().unwrap().to_string();
     assert!(prompt.contains("Hello"));
     assert!(!prompt.contains("pinned memory for this prompt only"));
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
@@ -731,8 +893,8 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
             "/v1/chat/completions",
             post(std::future::pending::<StatusCode>),
         );
-    let (provider, base) = serve(provider).await?;
-    let (_root, host, running) = boot().await?;
+    let (_provider, base) = serve(provider).await?;
+    let host = TestHost::new().await?;
     let receipt = host
         .call(move |actor| {
             Box::pin(async move {
@@ -752,8 +914,11 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
         })
         .await?;
     let search = tokio::spawn({
-        let host = host.clone();
-        async move { search(&host, "pinned memory").await }
+        let host = host.host.clone();
+        async move {
+            host.search_memories(query("ene", "pinned memory"), &host.shutdown)
+                .await
+        }
     });
     tokio::time::timeout(Duration::from_secs(3), started.notified()).await?;
     tokio::time::timeout(
@@ -778,8 +943,7 @@ async fn emergency_stop_completes_while_memory_search_waits_for_the_provider() -
     assert!(!search.is_finished());
     release.notify_one();
     assert_eq!(search.await??.items.len(), 1);
-    stop(&host, running).await?;
-    provider.abort();
+    host.stop().await?;
     Ok(())
 }
 
@@ -804,56 +968,49 @@ async fn seed_journal(actor: &mut Actor, companion_id: &str, count: usize) -> Re
 
 #[tokio::test]
 async fn history_pages_cross_the_resident_boundary_without_skipping_positions() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async {
-            seed_journal(actor, "ene", 150).await?;
-            actor
-                .journal("ene")
-                .await?
-                .append(ene_core::mind::Record::Summary(ene_core::mind::Summary {
-                    through: 130,
-                    text: "summary".into(),
-                }))
-                .await?;
-            let mut before = 0;
-            for (limit, first, last, next) in [
-                (70, 81, 150, 81),
-                (30, 51, 80, 51),
-                (40, 11, 50, 11),
-                (40, 1, 10, 0),
-            ] {
-                let page = actor
-                    .history(w::HistoryRequest {
-                        companion_id: "ene".into(),
-                        before,
-                        limit,
-                        ..Default::default()
-                    })
-                    .await?;
-                assert_eq!(page.next_before, next);
-                let positions = page
-                    .messages
-                    .iter()
-                    .map(|message| message.position)
-                    .collect::<Vec<_>>();
-                assert_eq!(positions, (first..=last).collect::<Vec<_>>());
-                for message in page.messages {
-                    assert_eq!(message.text, format!("entry {}", message.position - 1));
-                }
-                before = next;
-            }
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
+    let actor = &mut TestActor::new().await?;
+    seed_journal(actor, "ene", 150).await?;
+    actor
+        .journal("ene")
+        .await?
+        .append(ene_core::mind::Record::Summary(ene_core::mind::Summary {
+            through: 130,
+            text: "summary".into(),
+        }))
+        .await?;
+    let mut before = 0;
+    for (limit, first, last, next) in [
+        (70, 81, 150, 81),
+        (30, 51, 80, 51),
+        (40, 11, 50, 11),
+        (40, 1, 10, 0),
+    ] {
+        let page = actor
+            .history(w::HistoryRequest {
+                companion_id: "ene".into(),
+                before,
+                limit,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(page.next_before, next);
+        let positions = page
+            .messages
+            .iter()
+            .map(|message| message.position)
+            .collect::<Vec<_>>();
+        assert_eq!(positions, (first..=last).collect::<Vec<_>>());
+        for message in page.messages {
+            assert_eq!(message.text, format!("entry {}", message.position - 1));
+        }
+        before = next;
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Result<()> {
-    let (root, host, running) = boot().await?;
+    let mut actor = TestActor::new().await?;
     let request = w::SendRequest {
         companion_id: "ene".into(),
         text: "old request".into(),
@@ -863,176 +1020,142 @@ async fn a_resent_message_older_than_the_resident_history_is_taken_once() -> Res
     // The message the client already sent, back when a companion answered it.
     // It is journalled here directly: this host has no dialogue model, so a send
     // would fail and take its own message back.
-    let turn = host
-        .call({
-            let text = request.text.clone();
-            move |actor| {
-                Box::pin(async move {
-                    let turn = id();
-                    actor
-                        .append_message(
-                            "ene",
-                            ene_core::mind::Message {
-                                id: turn.clone(),
-                                turn_id: turn.clone(),
-                                role: ene_core::mind::Role::User,
-                                text,
-                                time: now(),
-                            },
-                            Some("draft-1".into()),
-                        )
-                        .await?;
-                    seed_journal(actor, "ene", 130).await?;
-                    actor
-                        .journal("ene")
-                        .await?
-                        .append(ene_core::mind::Record::Summary(ene_core::mind::Summary {
-                            through: 130,
-                            text: "summary".into(),
-                        }))
-                        .await?;
-                    Ok::<_, anyhow::Error>(turn)
-                })
-            }
-        })
+    let turn = id();
+    actor
+        .append_message(
+            "ene",
+            ene_core::mind::Message {
+                id: turn.clone(),
+                turn_id: turn.clone(),
+                role: ene_core::mind::Role::User,
+                text: request.text.clone(),
+                time: now(),
+            },
+            Some("draft-1".into()),
+        )
         .await?;
-    stop(&host, running).await?;
-
-    let (host, running) = start(root.path()).await?;
-    host.call(move |actor| {
-        Box::pin(async move {
-            assert_eq!(actor.send(request.clone()).await?.id, turn);
-            assert_eq!(actor.journal("ene").await?.len(), 131);
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
+    seed_journal(&mut actor, "ene", 130).await?;
+    actor
+        .journal("ene")
+        .await?
+        .append(ene_core::mind::Record::Summary(ene_core::mind::Summary {
+            through: 130,
+            text: "summary".into(),
+        }))
+        .await?;
+    let mut actor = actor.restart().await?;
+    assert_eq!(actor.send(request.clone()).await?.id, turn);
+    assert_eq!(actor.journal("ene").await?.len(), 131);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_mind_conflict_discards_only_the_mind_update() -> Result<()> {
-    let (_root, host, actor) = boot().await?;
-    let (summary, emotion, revision) = host
-        .call(|actor| {
-            Box::pin(async move {
-                seed_journal(actor, "ene", 2).await?;
-                let stored = crate::memory::put_mind(
-                    actor,
-                    w::MindChange {
-                        companion_id: "ene".into(),
-                        mind: Some(w::Mind {
-                            emotion: "calm".into(),
-                            relationship: "trusted colleague".into(),
-                            ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                // The dialogue moved the mind on after reflection had started.
-                crate::memory::commit_reflection(
-                    actor,
-                    "ene",
-                    progress(
-                        2,
-                        stored.revision - 1,
-                        "conversation:1:2",
-                        reflection(
-                            "Talked about tea.",
-                            vec![fact("利用者は紅茶が好き", 5, None)],
-                            Some(ene_core::mind::MindPatch {
-                                emotion: Some("sad".into()),
-                                ..Default::default()
-                            }),
-                        ),
-                    ),
-                )
-                .await?;
-                let summary = actor
-                    .journal("ene")
-                    .await?
-                    .summary
-                    .as_ref()
-                    .map(|summary| (summary.through, summary.text.clone()));
-                let mind = crate::memory::mind(actor, "ene").await?;
-                Ok((summary, mind.emotion, mind.revision))
+    let actor = &mut TestActor::new().await?;
+    seed_journal(actor, "ene", 2).await?;
+    let stored = crate::memory::put_mind(
+        actor,
+        w::MindChange {
+            companion_id: "ene".into(),
+            mind: Some(w::Mind {
+                emotion: "calm".into(),
+                relationship: "trusted colleague".into(),
+                ..Default::default()
             })
-        })
-        .await?;
+            .into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    // The dialogue moved the mind on after reflection had started.
+    crate::memory::commit_reflection(
+        actor,
+        "ene",
+        progress(
+            2,
+            stored.revision - 1,
+            "conversation:1:2",
+            reflection(
+                "Talked about tea.",
+                vec![fact("利用者は紅茶が好き", 5, None)],
+                Some(ene_core::mind::MindPatch {
+                    emotion: Some("sad".into()),
+                    ..Default::default()
+                }),
+            ),
+        ),
+    )
+    .await?;
+    let summary = actor
+        .journal("ene")
+        .await?
+        .summary
+        .as_ref()
+        .map(|summary| (summary.through, summary.text.clone()));
+    let mind = crate::memory::mind(actor, "ene").await?;
     assert_eq!(
-        search(&host, "紅茶").await?.items.len(),
+        search(actor, "紅茶").await?.items.len(),
         1,
         "the reflected fact still commits"
     );
     assert_eq!(summary, Some((2, "Talked about tea.".to_owned())));
-    assert_eq!(emotion, "calm", "only the mind update is discarded");
-    assert_eq!(revision, 1);
-    stop(&host, actor).await?;
+    assert_eq!(mind.emotion, "calm", "only the mind update is discarded");
+    assert_eq!(mind.revision, 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> {
-    let (_root, host, actor) = boot().await?;
-    let (patched, unnamed) = host
-        .call(|actor| {
-            Box::pin(async move {
-                seed_journal(actor, "ene", 2).await?;
-                let stored = crate::memory::put_mind(
-                    actor,
-                    w::MindChange {
-                        companion_id: "ene".into(),
-                        mind: Some(w::Mind {
-                            emotion: "calm".into(),
-                            relationship: "trusted colleague".into(),
-                            tendencies: vec!["careful".into()],
-                            interests: vec!["tea".into()],
-                            ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                crate::memory::commit_reflection(
-                    actor,
-                    "ene",
-                    progress(
-                        1,
-                        stored.revision,
-                        "conversation:1:1",
-                        reflection(
-                            "A cheerful evening.",
-                            Vec::new(),
-                            Some(ene_core::mind::MindPatch {
-                                emotion: Some("cheerful".into()),
-                                ..Default::default()
-                            }),
-                        ),
-                    ),
-                )
-                .await?;
-                let patched = crate::memory::mind(actor, "ene").await?;
-                // A reflection that names no field must not write a revision.
-                crate::memory::commit_reflection(
-                    actor,
-                    "ene",
-                    progress(
-                        2,
-                        patched.revision,
-                        "conversation:2:2",
-                        reflection("Nothing changed.", Vec::new(), None),
-                    ),
-                )
-                .await?;
-                let unnamed = crate::memory::mind(actor, "ene").await?;
-                Ok((patched, unnamed))
+    let actor = &mut TestActor::new().await?;
+    seed_journal(actor, "ene", 2).await?;
+    let stored = crate::memory::put_mind(
+        actor,
+        w::MindChange {
+            companion_id: "ene".into(),
+            mind: Some(w::Mind {
+                emotion: "calm".into(),
+                relationship: "trusted colleague".into(),
+                tendencies: vec!["careful".into()],
+                interests: vec!["tea".into()],
+                ..Default::default()
             })
-        })
-        .await?;
+            .into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    crate::memory::commit_reflection(
+        actor,
+        "ene",
+        progress(
+            1,
+            stored.revision,
+            "conversation:1:1",
+            reflection(
+                "A cheerful evening.",
+                Vec::new(),
+                Some(ene_core::mind::MindPatch {
+                    emotion: Some("cheerful".into()),
+                    ..Default::default()
+                }),
+            ),
+        ),
+    )
+    .await?;
+    let patched = crate::memory::mind(actor, "ene").await?;
+    // A reflection that names no field must not write a revision.
+    crate::memory::commit_reflection(
+        actor,
+        "ene",
+        progress(
+            2,
+            patched.revision,
+            "conversation:2:2",
+            reflection("Nothing changed.", Vec::new(), None),
+        ),
+    )
+    .await?;
+    let unnamed = crate::memory::mind(actor, "ene").await?;
     assert_eq!(patched.revision, 2);
     assert_eq!(patched.emotion, "cheerful");
     assert_eq!(patched.relationship, "trusted colleague");
@@ -1040,72 +1163,67 @@ async fn a_partial_mind_patch_keeps_the_fields_it_does_not_name() -> Result<()> 
     assert_eq!(patched.interests, vec!["tea".to_owned()]);
     assert_eq!(unnamed.revision, 2, "an empty patch writes nothing");
     assert_eq!(unnamed.emotion, "cheerful");
-    stop(&host, actor).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
-    let (_root, host, actor) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            seed_journal(actor, "ene", 2).await?;
-            let remembered = crate::memory::change_memory(
-                actor,
-                w::MemoryChange {
-                    operation: w::memory_change::Operation::Remember.into(),
-                    memory: Some(w::Memory {
-                        companion_id: "ene".into(),
-                        text: "利用者は紅茶が好き".into(),
-                        importance: 5,
-                        provenance: "user".into(),
-                        ..Default::default()
-                    })
-                    .into(),
+    let actor = &mut TestActor::new().await?;
+    seed_journal(actor, "ene", 2).await?;
+    let remembered = applied_memory(
+        crate::memory::change_memory(
+            actor,
+            w::MemoryChange {
+                operation: w::memory_change::Operation::Remember.into(),
+                memory: Some(w::Memory {
+                    companion_id: "ene".into(),
+                    text: "利用者は紅茶が好き".into(),
+                    importance: 5,
+                    provenance: "user".into(),
                     ..Default::default()
-                },
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
+    let _forgotten = crate::memory::change_memory(
+        actor,
+        w::MemoryChange {
+            operation: w::memory_change::Operation::Forget.into(),
+            memory: Some(remembered.clone()).into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    crate::memory::commit_reflection(
+        actor,
+        "ene",
+        crate::memory::ReflectionProgress {
+            existing_revisions: [(remembered.id.clone(), remembered.revision)].into(),
+            ..progress(
+                1,
+                0,
+                "conversation:1:1",
+                reflection(
+                    "Tea talk.",
+                    vec![
+                        // A paraphrase of the forgotten memory.
+                        fact("利用者は紅茶が好きです", 6, None),
+                        // Naming it as superseded must not revive it.
+                        fact("全く違う事実", 4, Some(&remembered.id)),
+                        // An unrelated fact still commits.
+                        fact("新しい事実", 3, None),
+                    ],
+                    None,
+                ),
             )
-            .await?;
-            let remembered = applied_memory(remembered);
-            let _forgotten = crate::memory::change_memory(
-                actor,
-                w::MemoryChange {
-                    operation: w::memory_change::Operation::Forget.into(),
-                    memory: Some(remembered.clone()).into(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            crate::memory::commit_reflection(
-                actor,
-                "ene",
-                crate::memory::ReflectionProgress {
-                    existing_revisions: [(remembered.id.clone(), remembered.revision)].into(),
-                    ..progress(
-                        1,
-                        0,
-                        "conversation:1:1",
-                        reflection(
-                            "Tea talk.",
-                            vec![
-                                // A paraphrase of the forgotten memory.
-                                fact("利用者は紅茶が好きです", 6, None),
-                                // Naming it as superseded must not revive it.
-                                fact("全く違う事実", 4, Some(&remembered.id)),
-                                // An unrelated fact still commits.
-                                fact("新しい事実", 3, None),
-                            ],
-                            None,
-                        ),
-                    )
-                },
-            )
-            .await
-        })
-    })
+        },
+    )
     .await?;
     assert_eq!(
-        search(&host, "利用者は紅茶が好き")
+        search(actor, "利用者は紅茶が好き")
             .await?
             .items
             .into_iter()
@@ -1114,63 +1232,58 @@ async fn reflection_cannot_revive_a_forgotten_memory() -> Result<()> {
         vec![("利用者は紅茶が好き".to_owned(), 0)],
         "a forgotten memory keeps its importance and gains no paraphrase"
     );
-    assert_eq!(search(&host, "新しい事実").await?.items.len(), 1);
-    assert_eq!(search(&host, "全く違う事実").await?.items.len(), 0);
-    stop(&host, actor).await?;
+    assert_eq!(search(actor, "新しい事実").await?.items.len(), 1);
+    assert_eq!(search(actor, "全く違う事実").await?.items.len(), 0);
     Ok(())
 }
 
 #[tokio::test]
 async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
-    let (_root, host, actor) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            seed_journal(actor, "ene", 2).await?;
-            let remembered = crate::memory::change_memory(
-                actor,
-                w::MemoryChange {
-                    operation: w::memory_change::Operation::Remember.into(),
-                    memory: Some(w::Memory {
-                        companion_id: "ene".into(),
-                        text: "利用者は紅茶が好き".into(),
-                        importance: 7,
-                        provenance: "user".into(),
-                        ..Default::default()
-                    })
-                    .into(),
+    let actor = &mut TestActor::new().await?;
+    seed_journal(actor, "ene", 2).await?;
+    let remembered = applied_memory(
+        crate::memory::change_memory(
+            actor,
+            w::MemoryChange {
+                operation: w::memory_change::Operation::Remember.into(),
+                memory: Some(w::Memory {
+                    companion_id: "ene".into(),
+                    text: "利用者は紅茶が好き".into(),
+                    importance: 7,
+                    provenance: "user".into(),
                     ..Default::default()
-                },
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
+    crate::memory::commit_reflection(
+        actor,
+        "ene",
+        crate::memory::ReflectionProgress {
+            existing_revisions: [(remembered.id.clone(), remembered.revision)].into(),
+            ..progress(
+                1,
+                0,
+                "conversation:1:1",
+                reflection(
+                    "The user prefers green tea now.",
+                    vec![fact("利用者は緑茶が好き", 6, Some(&remembered.id))],
+                    None,
+                ),
             )
-            .await?;
-            let remembered = applied_memory(remembered);
-            crate::memory::commit_reflection(
-                actor,
-                "ene",
-                crate::memory::ReflectionProgress {
-                    existing_revisions: [(remembered.id.clone(), remembered.revision)].into(),
-                    ..progress(
-                        1,
-                        0,
-                        "conversation:1:1",
-                        reflection(
-                            "The user prefers green tea now.",
-                            vec![fact("利用者は緑茶が好き", 6, Some(&remembered.id))],
-                            None,
-                        ),
-                    )
-                },
-            )
-            .await
-        })
-    })
+        },
+    )
     .await?;
-    let new = search(&host, "緑茶")
+    let new = search(actor, "緑茶")
         .await?
         .items
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no new memory"))?;
-    let old = search(&host, "紅茶")
+    let old = search(actor, "紅茶")
         .await?
         .items
         .into_iter()
@@ -1180,7 +1293,6 @@ async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
     assert_eq!(old.superseded_by, new.id);
     assert_eq!(old.revision, 2);
     assert_eq!(new.text, "利用者は緑茶が好き");
-    stop(&host, actor).await?;
     Ok(())
 }
 
@@ -1188,76 +1300,53 @@ async fn reflection_supersedes_an_active_memory_it_corrects() -> Result<()> {
 async fn a_direct_correction_wins_against_in_flight_reflection() -> Result<()> {
     use w::memory_change::Operation;
 
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            seed_journal(actor, "ene", 2).await?;
-            let original = applied_memory(
-                crate::memory::change_memory(actor, remember("The favorite color is red.", 5))
-                    .await?,
-            );
-            let corrected = applied_memory(
-                crate::memory::change_memory(
-                    actor,
-                    w::MemoryChange {
-                        operation: Operation::Correct.into(),
-                        memory: Some(w::Memory {
-                            text: "The favorite color is blue.".into(),
-                            ..original.clone()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
-                )
-                .await?,
-            );
-            crate::memory::commit_reflection(
-                actor,
-                "ene",
-                crate::memory::ReflectionProgress {
-                    existing_revisions: [(original.id.clone(), original.revision)].into(),
-                    ..progress(
-                        1,
-                        0,
-                        "conversation:1:1",
-                        reflection(
-                            "Color discussion.",
-                            vec![fact("The favorite color is orange.", 5, Some(&original.id))],
-                            None,
-                        ),
-                    )
-                },
+    let actor = &mut TestActor::new().await?;
+    seed_journal(actor, "ene", 2).await?;
+    let original = applied_memory(
+        crate::memory::change_memory(actor, remember("The favorite color is red.", 5)).await?,
+    );
+    let corrected = applied_memory(
+        crate::memory::change_memory(
+            actor,
+            w::MemoryChange {
+                operation: Operation::Correct.into(),
+                memory: Some(w::Memory {
+                    text: "The favorite color is blue.".into(),
+                    ..original.clone()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
+    crate::memory::commit_reflection(
+        actor,
+        "ene",
+        crate::memory::ReflectionProgress {
+            existing_revisions: [(original.id.clone(), original.revision)].into(),
+            ..progress(
+                1,
+                0,
+                "conversation:1:1",
+                reflection(
+                    "Color discussion.",
+                    vec![fact("The favorite color is orange.", 5, Some(&original.id))],
+                    None,
+                ),
             )
-            .await?;
-            let mut db = actor.db.acquire().await?;
-            let replacement: String =
-                sqlx::query_scalar("SELECT superseded_by FROM memories WHERE id=?")
-                    .bind(&original.id)
-                    .fetch_one(&mut *db)
-                    .await?;
-            assert_eq!(replacement, corrected.id);
-            Ok(())
-        })
-    })
+        },
+    )
     .await?;
-    assert_eq!(search(&host, "orange").await?.items, []);
-    stop(&host, running).await?;
+    let mut db = actor.db.acquire().await?;
+    let replacement: String = sqlx::query_scalar("SELECT superseded_by FROM memories WHERE id=?")
+        .bind(&original.id)
+        .fetch_one(&mut *db)
+        .await?;
+    assert_eq!(replacement, corrected.id);
+    drop(db);
+    assert_eq!(search(actor, "orange").await?.items, []);
     Ok(())
-}
-
-/// The names of the tools one captured chat request offers.
-fn tool_names(request: &serde_json::Value) -> Vec<String> {
-    request["tools"].as_array().map_or_default(|tools| {
-        tools
-            .iter()
-            .filter_map(|tool| {
-                tool.get("function")
-                    .and_then(|function| function["name"].as_str())
-                    .or_else(|| tool["name"].as_str())
-                    .map(str::to_owned)
-            })
-            .collect()
-    })
 }
 
 /// Points the companion's dialogue selection at one reasoning effort.
@@ -1274,39 +1363,34 @@ async fn choose_dialogue_effort(actor: &mut Actor, effort: w::ReasoningEffort) -
     Ok(())
 }
 
-/// The dialogue request asks for the effort its selection names, and for none
-/// when the selection leaves the model's default standing.
 #[tokio::test]
 async fn the_dialogue_request_carries_its_reasoning_effort() -> Result<()> {
     use std::sync::{Arc, Mutex};
 
     let body = Arc::new(Mutex::new(serde_json::Value::Null));
-    let (fixture, base) = serve(streamed_reply_router(body.clone())).await?;
-    let (_root, host, running) = boot().await?;
-    let mut events = host
-        .call(move |actor| {
-            Box::pin(async move {
-                seed_streamed_dialogue(actor, base).await?;
-                Ok(actor.events.subscribe())
-            })
-        })
+    let (_fixture, base) = serve(streamed_reply_router(body.clone())).await?;
+    let mut host = TestHost::new().await?;
+    host.call(move |actor| Box::pin(async move { seed_streamed_dialogue(actor, base).await }))
         .await?;
-    let say = |text: &'static str| {
-        let host = host.clone();
-        async move {
-            host.call(move |actor| {
-                Box::pin(actor.send(w::SendRequest {
-                    companion_id: "ene".into(),
-                    text: text.into(),
-                    ..Default::default()
-                }))
-            })
-            .await?;
-            Ok::<_, anyhow::Error>(())
+    let say = {
+        let host = host.host.clone();
+        move |text: &'static str| {
+            let host = host.clone();
+            async move {
+                host.call(move |actor| {
+                    Box::pin(actor.send(w::SendRequest {
+                        companion_id: "ene".into(),
+                        text: text.into(),
+                        ..Default::default()
+                    }))
+                })
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            }
         }
     };
     say("Hello").await?;
-    collect_streamed_reply(&mut events).await?;
+    collect_streamed_reply(&mut host.events).await?;
     let asked = body.lock().expect("captured request").clone();
     assert!(
         asked.get("reasoning_effort").is_none(),
@@ -1319,31 +1403,22 @@ async fn the_dialogue_request_carries_its_reasoning_effort() -> Result<()> {
     })
     .await?;
     say("Hello again").await?;
-    collect_streamed_reply(&mut events).await?;
+    collect_streamed_reply(&mut host.events).await?;
     let asked = body.lock().expect("captured request").clone();
     assert_eq!(asked["reasoning_effort"], "high", "{asked}");
     assert_eq!(asked["prompt_cache_key"], "ene:dialogue", "{asked}");
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
-/// The committed turn offers the dialogue's own tools as well as the device
-/// capabilities it may call.
 #[tokio::test]
 async fn the_committed_turn_offers_the_dialogue_tools() -> Result<()> {
     use std::sync::{Arc, Mutex};
 
     let body = Arc::new(Mutex::new(serde_json::Value::Null));
-    let (fixture, base) = serve(streamed_reply_router(body.clone())).await?;
-    let (_root, host, running) = boot().await?;
-    let mut events = host
-        .call(move |actor| {
-            Box::pin(async move {
-                seed_streamed_dialogue(actor, base).await?;
-                Ok(actor.events.subscribe())
-            })
-        })
+    let (_fixture, base) = serve(streamed_reply_router(body.clone())).await?;
+    let mut host = TestHost::new().await?;
+    host.call(move |actor| Box::pin(async move { seed_streamed_dialogue(actor, base).await }))
         .await?;
     host.call(|actor| {
         Box::pin(actor.send(w::SendRequest {
@@ -1353,42 +1428,42 @@ async fn the_committed_turn_offers_the_dialogue_tools() -> Result<()> {
         }))
     })
     .await?;
-    collect_streamed_reply(&mut events).await?;
+    collect_streamed_reply(&mut host.events).await?;
     let asked = body.lock().expect("captured request").clone();
-    let names = tool_names(&asked);
+    let names: Vec<String> = asked["tools"].as_array().map_or_default(|tools| {
+        tools
+            .iter()
+            .filter_map(|tool| {
+                tool.get("function")
+                    .and_then(|function| function["name"].as_str())
+                    .or_else(|| tool["name"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect()
+    });
     for expected in ["work", "schedule", "memory", "skill"] {
         assert!(
             names.iter().any(|name| name == expected),
             "the dialogue request must offer `{expected}`: {names:?}"
         );
     }
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
-/// An effort the model does not offer is refused where it is saved.
 #[tokio::test]
 async fn a_reasoning_effort_the_model_does_not_offer_is_refused() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            seed_models(
-                actor,
-                "http://127.0.0.1:9/v1".into(),
-                &[Role::Dialogue],
-                None,
-            )
-            .await?;
-            // An OpenAI-compatible provider offers the portable middle only.
-            choose_dialogue_effort(actor, w::ReasoningEffort::High).await
-        })
-    })
+    let actor = &mut TestActor::new().await?;
+    seed_models(
+        actor,
+        "http://127.0.0.1:9/v1".into(),
+        &[Role::Dialogue],
+        None,
+    )
     .await?;
-    let refused = host
-        .call(|actor| {
-            Box::pin(async move { choose_dialogue_effort(actor, w::ReasoningEffort::Max).await })
-        })
+    // An OpenAI-compatible provider offers the portable middle only.
+    choose_dialogue_effort(actor, w::ReasoningEffort::High).await?;
+    let refused = choose_dialogue_effort(actor, w::ReasoningEffort::Max)
         .await
         .expect_err("an effort the provider does not offer is refused");
     assert_eq!(
@@ -1396,7 +1471,6 @@ async fn a_reasoning_effort_the_model_does_not_offer_is_refused() -> Result<()> 
         Some(ErrorCode::InvalidArgument),
         "{refused}"
     );
-    stop(&host, running).await?;
     Ok(())
 }
 
@@ -1406,56 +1480,42 @@ fn authorized_reply_router(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) 
 
     Router::new().route(
         "/v1/chat/completions",
-        post(
-            move |headers: axum::http::HeaderMap| {
-                let seen = seen.clone();
-                async move {
-                    let authorization = headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .to_owned();
-                    seen.lock().expect("recorded authorization").push(authorization);
-                    (
-                        [("content-type", "text/event-stream")],
-                        concat!(
-                            "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
-                            "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
-                            "\"content\":\"The streamed companion reply\"},\"finish_reason\":null}]}\n\n",
-                            "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
-                            "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                            "data: [DONE]\n\n"
-                        ),
-                    )
-                }
-            },
-        ),
+        post(move |headers: axum::http::HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                let authorization = headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                seen.lock()
+                    .expect("recorded authorization")
+                    .push(authorization);
+                ([("content-type", "text/event-stream")], REPLY_STREAM)
+            }
+        }),
     )
 }
 
-/// A connection whose key is written again authenticates its next request with
-/// the new key: the resolved credential is never reused across the change.
 #[tokio::test]
 async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
     use std::sync::{Arc, Mutex};
 
-    // The in-memory credential store keeps the test off the owner's keychain.
-    crate::keyring::use_session_store();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (fixture, base) = serve(authorized_reply_router(seen.clone())).await?;
-    let (_root, host, running) = boot().await?;
-    let (mut events, connection_id) = host
+    let (_fixture, base) = serve(authorized_reply_router(seen.clone())).await?;
+    let mut host = TestHost::new().await?;
+    let connection_id = host
         .call(move |actor| {
             Box::pin(async move {
                 seed_streamed_dialogue(actor, base).await?;
                 let companion = actor.companion("ene").await?;
-                let connection_id = companion.models[0].connection_id.clone();
-                Ok::<_, anyhow::Error>((actor.events.subscribe(), connection_id))
+                Ok::<_, anyhow::Error>(companion.models[0].connection_id.clone())
             })
         })
         .await?;
+    let rpc = host.host.clone();
     let key = |secret: &'static str| {
-        let host = host.clone();
+        let host = rpc.clone();
         let connection_id = connection_id.clone();
         async move {
             let connection = host
@@ -1473,7 +1533,7 @@ async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
         }
     };
     let say = |text: &'static str| {
-        let host = host.clone();
+        let host = rpc.clone();
         async move {
             host.call(move |actor| {
                 Box::pin(actor.send(w::SendRequest {
@@ -1488,10 +1548,10 @@ async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
     };
     key("first-key").await?;
     say("Hello").await?;
-    collect_streamed_reply(&mut events).await?;
+    collect_streamed_reply(&mut host.events).await?;
     key("second-key").await?;
     say("Hello again").await?;
-    collect_streamed_reply(&mut events).await?;
+    collect_streamed_reply(&mut host.events).await?;
     let seen = seen.lock().expect("recorded authorization").clone();
     assert_eq!(
         seen,
@@ -1500,12 +1560,10 @@ async fn a_rewritten_credential_authenticates_the_next_request() -> Result<()> {
             "Bearer second-key".to_owned()
         ]
     );
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
-/// A speech engine that is slow to warm delays the voice, not the reply.
 #[tokio::test]
 async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()> {
     use axum::{Router, routing::post};
@@ -1542,52 +1600,41 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
                     let answered = answered.clone();
                     async move {
                         *answered.lock() = Some(Instant::now());
-                        (
-                            [("content-type", "text/event-stream")],
-                            concat!(
-                                "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
-                                "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
-                                "\"content\":\"The streamed companion reply\"},\"finish_reason\":null}]}\n\n",
-                                "data: {\"id\":\"reply-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
-                                "\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                                "data: [DONE]\n\n"
-                            ),
-                        )
+                        ([("content-type", "text/event-stream")], REPLY_STREAM)
                     }
                 }
             }),
         );
-    let (fixture, base) = serve(router).await?;
-    let (_root, host, running) = boot().await?;
-    let mut events = host
-        .call({
-            let base = base.clone();
-            move |actor| {
-                Box::pin(async move {
-                    seed_models(actor, format!("{base}/v1"), &[Role::Dialogue], None).await?;
-                    let speech = actor
-                        .put_connection(w::Connection {
-                            name: "slow speech".into(),
-                            adapter: "voicevox".into(),
-                            endpoint: base,
-                            enabled: true,
-                            kind: w::ProviderKind::Model.into(),
-                            ..Default::default()
-                        })
-                        .await?;
-                    let mut companion = actor.companion("ene").await?;
-                    companion.models.push(w::ModelSelection {
-                        role: Role::Synthesis.into(),
-                        connection_id: speech.id,
-                        model: "3".into(),
+    let (_fixture, base) = serve(router).await?;
+    let mut host = TestHost::new().await?;
+    host.call({
+        let base = base.clone();
+        move |actor| {
+            Box::pin(async move {
+                seed_models(actor, format!("{base}/v1"), &[Role::Dialogue], None).await?;
+                let speech = actor
+                    .put_connection(w::Connection {
+                        name: "slow speech".into(),
+                        adapter: "voicevox".into(),
+                        endpoint: base,
+                        enabled: true,
+                        kind: w::ProviderKind::Model.into(),
                         ..Default::default()
-                    });
-                    actor.put_companion(companion).await?;
-                    Ok(actor.events.subscribe())
-                })
-            }
-        })
-        .await?;
+                    })
+                    .await?;
+                let mut companion = actor.companion("ene").await?;
+                companion.models.push(w::ModelSelection {
+                    role: Role::Synthesis.into(),
+                    connection_id: speech.id,
+                    model: "3".into(),
+                    ..Default::default()
+                });
+                actor.put_companion(companion).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+        }
+    })
+    .await?;
     host.call(|actor| {
         Box::pin(actor.send(w::SendRequest {
             companion_id: "ene".into(),
@@ -1612,10 +1659,9 @@ async fn a_slow_speech_engine_does_not_delay_the_dialogue_request() -> Result<()
     .context("the reply waited for the speech warm-up")??;
     assert!(asked < Instant::now());
     release.notify_one();
-    let (reply, _) = collect_streamed_reply(&mut events).await?;
+    let (reply, _) = collect_streamed_reply(&mut host.events).await?;
     assert_eq!(reply, "The streamed companion reply");
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }
 
@@ -1631,50 +1677,48 @@ mod voice_tests;
 
 #[tokio::test]
 async fn deleting_a_companion_removes_only_what_it_owned() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    let counts = host
-        .call(|actor| {
-            Box::pin(async move {
-                actor
-                    .put_companion(w::Companion {
-                        id: "mika".into(),
-                        name: "Mika".into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                for companion in ["ene", "mika"] {
-                    for statement in [
-                        "INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES(?1,0,'m','t','user','hello',0,?1 || '-m')",
-                        "INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used) VALUES(?1 || '-own',?1,0,1,'own',5,'{}',0,0),(?1 || '-shared',?1,1,1,'shared',5,'{}',0,0)",
-                        "INSERT INTO skills VALUES(?1,'skill','overview','steps')",
-                        "INSERT INTO records VALUES('mind',?1,1,'{}')",
-                        "INSERT INTO records VALUES('work',?1 || '-work',1,json_object('companionId',?1))",
-                    ] {
-                        sqlx::query(statement).bind(companion).execute(&actor.db).await?;
-                    }
-                }
-                actor.conversations.reflecting.insert("mika".into(), 1);
-                actor
-                    .delete_companion(w::Id { id: "mika".into(), ..Default::default() })
-                    .await?;
-                assert!(!actor.conversations.reflecting.contains_key("mika"));
-                let mut counts = Vec::new();
-                for statement in [
-                    "SELECT count(*) FROM conversation_messages",
-                    "SELECT count(*) FROM memories WHERE shared=0",
-                    "SELECT count(*) FROM memories WHERE shared=1",
-                    "SELECT count(*) FROM skills",
-                    "SELECT count(*) FROM records WHERE kind IN ('mind','work')",
-                ] {
-                    let (count,): (i64,) = sqlx::query_as(statement).fetch_one(&actor.db).await?;
-                    counts.push(count);
-                }
-                Ok(counts)
-            })
+    let actor = &mut TestActor::new().await?;
+    actor
+        .put_companion(w::Companion {
+            id: "mika".into(),
+            name: "Mika".into(),
+            ..Default::default()
         })
         .await?;
+    for companion in ["ene", "mika"] {
+        for statement in [
+            "INSERT INTO conversation_messages(companion_id,position,id,turn_id,role,text,time,message_id) VALUES(?1,0,'m','t','user','hello',0,?1 || '-m')",
+            "INSERT INTO memories(id,companion_id,shared,revision,text,importance,provenance,updated_at,last_used) VALUES(?1 || '-own',?1,0,1,'own',5,'{}',0,0),(?1 || '-shared',?1,1,1,'shared',5,'{}',0,0)",
+            "INSERT INTO skills VALUES(?1,'skill','overview','steps')",
+            "INSERT INTO records VALUES('mind',?1,1,'{}')",
+            "INSERT INTO records VALUES('work',?1 || '-work',1,json_object('companionId',?1))",
+        ] {
+            sqlx::query(statement)
+                .bind(companion)
+                .execute(&actor.db)
+                .await?;
+        }
+    }
+    actor.conversations.reflecting.insert("mika".into(), 1);
+    actor
+        .delete_companion(w::Id {
+            id: "mika".into(),
+            ..Default::default()
+        })
+        .await?;
+    assert!(!actor.conversations.reflecting.contains_key("mika"));
+    let mut counts = Vec::new();
+    for statement in [
+        "SELECT count(*) FROM conversation_messages",
+        "SELECT count(*) FROM memories WHERE shared=0",
+        "SELECT count(*) FROM memories WHERE shared=1",
+        "SELECT count(*) FROM skills",
+        "SELECT count(*) FROM records WHERE kind IN ('mind','work')",
+    ] {
+        let (count,): (i64,) = sqlx::query_as(statement).fetch_one(&actor.db).await?;
+        counts.push(count);
+    }
     // Ene keeps all of its rows; Mika's own rows go and its shared fact stays.
     assert_eq!(counts, [1, 1, 2, 1, 2]);
-    stop(&host, running).await?;
     Ok(())
 }

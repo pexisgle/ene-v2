@@ -146,49 +146,19 @@ impl Outcome for Output {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{actor::Actor, approval::answer};
-    use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
+    use crate::testing::{TestActor, TestHost, operation};
+    use ene_rpc::{self as w, approval_answer::Choice};
     use serde_json::json;
-    use std::time::Duration;
 
-    type Running = tokio::task::JoinHandle<()>;
-    type Card = tokio::sync::broadcast::Receiver<w::Event>;
-
-    async fn boot() -> Result<(tempfile::TempDir, Host, Running)> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        Ok((state, host, running))
-    }
-
-    async fn stop(host: &Host, running: Running) -> Result<()> {
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
-    }
-
-    /// The work folder this test approves and runs calls against.
-    fn workspace(state: &tempfile::TempDir) -> Result<Workspace> {
-        std::fs::create_dir_all(state.path().join("work"))?;
-        Workspace::open(&state.path().join("work"))
-    }
-
-    /// A call of a run that has not ended, which this test answers itself.
-    fn operation(host: &Host) -> Operation {
-        Operation {
-            companion: "ene".into(),
-            run: String::new(),
-            brief: String::new(),
-            cancel: host.shutdown.child_token(),
-        }
+    /// The work folder of the host under test.
+    fn workspace(host: &TestHost) -> Result<Workspace> {
+        let root = host.state().join("work");
+        std::fs::create_dir_all(&root)?;
+        Workspace::open(&root)
     }
 
     fn arguments(value: &Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
-    }
-
-    async fn events(host: &Host) -> Result<Card> {
-        host.call(|actor| Box::pin(async { Ok(actor.events.subscribe()) }))
-            .await
     }
 
     /// The workspace tool `name`, as the table this host offers declares it.
@@ -205,69 +175,30 @@ mod tests {
     ) -> tokio::task::JoinHandle<Result<Output>> {
         let (host, workspace) = (host.clone(), workspace.clone());
         tokio::spawn(async move {
+            let arguments = arguments(&value);
             workspace
-                .invoke(&host, &operation(&host), spec, arguments(&value))
+                .invoke(&host, &operation(&host, ""), spec, arguments)
                 .await
         })
-    }
-
-    async fn next_card(events: &mut Card) -> Result<w::Approval> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let event = events.recv().await?;
-                if let Some(Payload::Approval(card)) = event.payload {
-                    return Ok::<_, anyhow::Error>(*card);
-                }
-            }
-        })
-        .await?
-    }
-
-    /// The cards raised so far, which a read-only or refused call leaves empty.
-    fn cards(events: &mut Card) -> Vec<w::Approval> {
-        std::iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|event| match event.payload? {
-                Payload::Approval(card) => Some(*card),
-                _ => None,
-            })
-            .collect()
-    }
-
-    async fn allow(host: &Host, card: &w::Approval, choice: Choice) -> Result<()> {
-        let request = w::ApprovalAnswer {
-            id: card.id.clone(),
-            choice: choice.into(),
-            ..Default::default()
-        };
-        host.call(move |actor| Box::pin(answer(actor, request)))
-            .await?;
-        Ok(())
-    }
-
-    async fn save(host: &Host, rule: w::Rule) -> Result<()> {
-        host.call(move |actor| Box::pin(async move { actor.put_rule(rule).await.map(|_| ()) }))
-            .await
     }
 
     /// A change waits for a person and is bound to the path it names; a
     /// read-only tool changes nothing, so it runs without a card.
     #[tokio::test]
     async fn a_change_is_approved_and_a_read_is_not() -> Result<()> {
-        let (state, host, running) = boot().await?;
-        let workspace = workspace(&state)?;
-        let mut events = events(&host).await?;
-        std::fs::write(state.path().join("work/notes.md"), "before")?;
-
+        let mut host = TestHost::new().await?;
+        let workspace = workspace(&host)?;
+        std::fs::write(host.state().join("work/notes.md"), "before")?;
         let read = workspace
             .invoke(
                 &host,
-                &operation(&host),
+                &operation(&host, ""),
                 spec("read"),
                 arguments(&json!({"path": "notes.md"})),
             )
             .await?;
         assert_eq!(read.metadata["text"], "before");
-        assert!(cards(&mut events).is_empty(), "a read raises no card");
+        assert!(host.cards().is_empty(), "a read raises no card");
 
         let write = spawn(
             &host,
@@ -275,37 +206,36 @@ mod tests {
             spec("write"),
             json!({"path": "created.md", "content": "after"}),
         );
-        let card = next_card(&mut events).await?;
+        let card = host.next_card().await?;
         assert_eq!(card.operation, "work.write");
         assert_eq!(card.title, "ファイルを作成・上書きする");
         assert_eq!(card.receiver_label, RECEIVER_LABEL);
         assert_eq!(card.subjects, ["created.md"]);
         assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Change));
         assert!(
-            !state.path().join("work/created.md").exists(),
+            !host.state().join("work/created.md").exists(),
             "nothing is written before the answer"
         );
-        allow(&host, &card, Choice::Allow).await?;
+        host.answer(&card, Choice::Allow).await?;
         write.await??;
         assert_eq!(
-            std::fs::read_to_string(state.path().join("work/created.md"))?,
+            std::fs::read_to_string(host.state().join("work/created.md"))?,
             "after"
         );
-        stop(&host, running).await
+        Ok(())
     }
 
-    /// An edit waits for a person too, and its deletion waits to be approved
-    /// with the revision the card covers.
+    /// An edit waits for a person too, and is bound to the revision the read
+    /// named, which the card covers.
     #[tokio::test]
     async fn an_edit_is_approved_with_the_revision_it_names() -> Result<()> {
-        let (state, host, running) = boot().await?;
-        let workspace = workspace(&state)?;
-        let mut events = events(&host).await?;
-        std::fs::write(state.path().join("work/notes.md"), "one\ntwo\n")?;
+        let mut host = TestHost::new().await?;
+        let workspace = workspace(&host)?;
+        std::fs::write(host.state().join("work/notes.md"), "one\ntwo\n")?;
         let read = workspace
             .invoke(
                 &host,
-                &operation(&host),
+                &operation(&host, ""),
                 spec("read"),
                 arguments(&json!({"path": "notes.md"})),
             )
@@ -317,35 +247,36 @@ mod tests {
             spec("edit"),
             json!({"path": "notes.md", "revision": revision, "edits": [{"oldText": "two", "newText": "three"}]}),
         );
-        let card = next_card(&mut events).await?;
+        let card = host.next_card().await?;
         assert_eq!(card.operation, "work.edit");
         assert_eq!(card.title, "ファイルの一部を書き換える");
         assert_eq!(card.subjects, ["notes.md"]);
-        allow(&host, &card, Choice::Allow).await?;
+        host.answer(&card, Choice::Allow).await?;
         edit.await??;
         assert_eq!(
-            std::fs::read_to_string(state.path().join("work/notes.md"))?,
+            std::fs::read_to_string(host.state().join("work/notes.md"))?,
             "one\nthree\n"
         );
-        stop(&host, running).await
+        Ok(())
     }
 
     /// A rule pattern reads the path the call names, never the tool's name, and
     /// an argument set the tool cannot parse is refused before a card.
     #[tokio::test]
     async fn a_deny_rule_matches_the_path_and_an_invalid_call_never_asks() -> Result<()> {
-        let (state, host, running) = boot().await?;
-        let workspace = workspace(&state)?;
-        let mut events = events(&host).await?;
-        save(
-            &host,
-            w::Rule {
-                operation: "work.*".into(),
-                pattern: "secret*".into(),
-                effect: w::RuleEffect::Deny.into(),
-                ..Default::default()
-            },
-        )
+        let mut host = TestHost::new().await?;
+        let workspace = workspace(&host)?;
+        host.call(|actor| {
+            Box::pin(async move {
+                let deny = w::Rule {
+                    operation: "work.*".into(),
+                    pattern: "secret*".into(),
+                    effect: w::RuleEffect::Deny.into(),
+                    ..Default::default()
+                };
+                actor.put_rule(deny).await.map(|_| ())
+            })
+        })
         .await?;
         for (name, call) in [
             ("write", json!({"path": "secret.txt", "content": "x"})),
@@ -355,7 +286,7 @@ mod tests {
             ),
         ] {
             let refused = workspace
-                .invoke(&host, &operation(&host), spec(name), arguments(&call))
+                .invoke(&host, &operation(&host, ""), spec(name), arguments(&call))
                 .await;
             assert_eq!(
                 refused.map(|_| ()).unwrap_err().to_string(),
@@ -364,29 +295,28 @@ mod tests {
             );
         }
         let invalid = workspace
-            .invoke(&host, &operation(&host), spec("write"), Map::new())
+            .invoke(&host, &operation(&host, ""), spec("write"), Map::new())
             .await;
         assert!(
             invalid.is_err(),
             "the arguments a card would cover are required"
         );
         assert!(
-            cards(&mut events).is_empty(),
+            host.cards().is_empty(),
             "neither a denied call nor an invalid one raises a card"
         );
-        stop(&host, running).await
+        Ok(())
     }
 
     /// A command is approved for its exact command line: the standing rule
     /// covers that one command and no other, and no run grant applies at all.
     #[tokio::test]
     async fn a_command_is_approved_for_its_exact_command_only() -> Result<()> {
-        let (state, host, running) = boot().await?;
-        let workspace = workspace(&state)?;
-        let mut events = events(&host).await?;
+        let mut host = TestHost::new().await?;
+        let workspace = workspace(&host)?;
         let shell = spec(if cfg!(windows) { "powershell" } else { "bash" });
         let first = spawn(&host, &workspace, shell, json!({"command": "echo inside"}));
-        let card = next_card(&mut events).await?;
+        let card = host.next_card().await?;
         assert_eq!(card.subjects, ["echo inside"]);
         assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Command));
         assert!(!card.for_run, "a command is never granted for the run");
@@ -395,48 +325,44 @@ mod tests {
             rule.arguments_json,
             json!({"command": "echo inside"}).to_string()
         );
-        allow(&host, &card, Choice::AlwaysAllow).await?;
+        host.answer(&card, Choice::AlwaysAllow).await?;
         assert_eq!(first.await??.metadata["exit_code"], 0);
 
         // The same command is allowed without asking, and no other one is.
         let repeated = spawn(&host, &workspace, shell, json!({"command": "echo inside"}));
         assert_eq!(repeated.await??.metadata["exit_code"], 0);
-        assert!(cards(&mut events).is_empty(), "the saved rule covers it");
+        assert!(host.cards().is_empty(), "the saved rule covers it");
         let other = spawn(
             &host,
             &workspace,
             shell,
             json!({"command": "echo elsewhere"}),
         );
-        let card = next_card(&mut events).await?;
+        let card = host.next_card().await?;
         assert_eq!(card.subjects, ["echo elsewhere"]);
-        allow(&host, &card, Choice::Deny).await?;
+        host.answer(&card, Choice::Deny).await?;
         assert!(other.await?.is_err(), "a person refused this command");
-        stop(&host, running).await
+        Ok(())
     }
 
     /// A run that ended before the call never runs it, and never asks.
     #[tokio::test]
     async fn a_cancelled_run_does_not_execute() -> Result<()> {
-        let (state, host, running) = boot().await?;
-        let workspace = workspace(&state)?;
-        let mut events = events(&host).await?;
-        let operation = operation(&host);
+        let actor = &mut TestActor::new().await?;
+        std::fs::create_dir_all(actor.state.join("work"))?;
+        let workspace = Workspace::open(&actor.state.join("work"))?;
+        let operation = operation(&actor.host, "");
         operation.cancel.cancel();
+        let call = json!({"path": "created.md", "content": "after"});
         let refused = workspace
-            .invoke(
-                &host,
-                &operation,
-                spec("write"),
-                arguments(&json!({"path": "created.md", "content": "after"})),
-            )
+            .invoke(&actor.host, &operation, spec("write"), arguments(&call))
             .await;
         assert!(refused.is_err(), "a stopped run runs nothing");
         assert!(
-            !state.path().join("work/created.md").exists(),
+            !actor.state.join("work/created.md").exists(),
             "it never ran"
         );
-        assert_eq!(cards(&mut events), []);
-        stop(&host, running).await
+        assert!(actor.approvals.pending.is_empty());
+        Ok(())
     }
 }

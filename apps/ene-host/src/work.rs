@@ -9,12 +9,14 @@ use crate::{
     actor::{Actor, Host, Turn, id, now},
     approval::Operation,
     error::{conflict, denied, invalid, missing},
+    inbox,
     mcp::Mcp,
     model::{Ask, Models, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};
 use ene_core::{
+    event::{Ending, Event},
     mind::{Prompt, Stopped},
     policy::{PermissionIntent, Risk},
 };
@@ -22,6 +24,9 @@ use ene_rpc::{self as w, model_selection::Role};
 use serde_json::Value;
 use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
 use tokio::time::Instant;
+
+/// What a run the last host did not finish is reported as.
+const CUT_OFF_REPORT: &str = "ホストが再起動したため、完了を確認できません。";
 
 pub(crate) struct Work {
     pub session: w::WorkSession,
@@ -53,6 +58,9 @@ fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&st
 }
 
 impl Actor {
+    /// Reports every run the last host stopped in the middle of, once: the
+    /// outcome it settles on is saved with the report in one write, so a second
+    /// start finds the run settled and says nothing again.
     pub(crate) async fn restore_work(&mut self) -> Result<()> {
         let mut db = self.db.acquire().await?;
         let rows = sqlx::query_as::<_, (String, sqlx::types::Json<w::WorkSession>)>(
@@ -60,18 +68,37 @@ impl Actor {
         )
         .fetch_all(&mut *db)
         .await?;
+        drop(db);
         for (id, body) in rows {
             let mut session = body.0;
-            let mut changed = false;
-            for run in &mut session.runs {
-                if run.outcome == w::Outcome::Running {
-                    run.outcome = w::Outcome::Unknown.into();
-                    run.report = "ホストが再起動したため、完了を確認できません。".into();
-                    changed = true;
+            let cut_off: Vec<String> = session
+                .runs
+                .iter()
+                .filter(|run| run.outcome == w::Outcome::Running)
+                .map(|run| run.id.clone())
+                .collect();
+            if !cut_off.is_empty() {
+                for run in &mut session.runs {
+                    if run.outcome == w::Outcome::Running {
+                        run.outcome = w::Outcome::Unknown.into();
+                        run.report = CUT_OFF_REPORT.into();
+                    }
                 }
-            }
-            if changed {
-                store::put(&mut db, "work", &id, &session).await?;
+                let mut tx = self.db.begin().await?;
+                store::put(&mut tx, "work", &id, &session).await?;
+                for run in cut_off {
+                    inbox::push(
+                        &mut tx,
+                        &session.companion_id,
+                        &run,
+                        &Event::WorkEnded {
+                            ending: Ending::Unknown,
+                            report: CUT_OFF_REPORT.into(),
+                        },
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
             }
             if session
                 .runs
@@ -91,17 +118,11 @@ impl Actor {
     ) -> Result<w::Receipt> {
         let mut tx = self.db.begin().await?;
         // A scheduled request starts its work once, however often its turn
-        // asks.
-        if let Some(turn) = schedule_turn {
-            let started = sqlx::query(
-                "UPDATE schedule_deliveries SET work_started=1 WHERE turn_id=? AND work_started=0",
-            )
-            .bind(turn)
-            .execute(&mut *tx)
-            .await?;
-            if started.rows_affected() == 0 {
-                return Err(conflict("this scheduled request already started its work"));
-            }
+        // asks: the entry that requested it is what says it has not yet.
+        if let Some(turn) = schedule_turn
+            && !inbox::take(&mut tx, turn).await?
+        {
+            return Err(conflict("this scheduled request already started its work"));
         }
         if request.instruction.trim().is_empty() || request.instruction.len() > 12000 {
             return Err(invalid("invalid work instruction"));
@@ -308,16 +329,22 @@ impl Actor {
             }
         }
         let companion = session.companion_id.clone();
-        // The outcome leads the report: a bare failure text such as "check the
-        // external effect" reads as work still under way.
-        let state = match run.outcome.as_known() {
-            Some(w::Outcome::Completed) => "finished",
-            Some(w::Outcome::Unknown) => "ended without knowing whether its last step took effect",
-            _ => "failed and is no longer running",
+        let ending = match run.outcome.as_known() {
+            Some(w::Outcome::Completed) => Ending::Finished,
+            Some(w::Outcome::Unknown) => Ending::Unknown,
+            _ => Ending::Failed,
         };
-        let report = format!("[Work outcome] The work {state}. {}", run.report);
-        let mut db = self.db.acquire().await?;
-        store::put(&mut db, "work", session_id, &session).await?;
+        let event = Event::WorkEnded {
+            ending,
+            report: run.report.clone(),
+        };
+        // The outcome and what it tells the companion are one write: a run is
+        // never saved as over with no one told. A write that fails leaves it
+        // active, so the next tick retries it as before.
+        let mut tx = self.db.begin().await?;
+        store::put(&mut tx, "work", session_id, &session).await?;
+        inbox::push(&mut tx, &companion, run_id, &event).await?;
+        tx.commit().await?;
         work.active = None;
         work.session = session;
         if !work
@@ -328,11 +355,9 @@ impl Actor {
         {
             self.work.remove(session_id);
         }
-        drop(db);
         // The run is over: what a person allowed for it goes with it, and the
         // cards it left are answered no.
         let withdrawn = self.approvals.revoke(&companion, run_id);
-        self.conversations.report(companion, report);
         if withdrawn != 0 {
             self.announce_snapshot().await?;
         }
@@ -393,18 +418,32 @@ impl Actor {
                 && work.last_activity.elapsed() >= Duration::from_secs(120)
             {
                 work.warned = true;
-                notices.push((
-                    work.session.companion_id.clone(),
-                    format!(
-                        "[Work status] Session {} has not reported progress for over 2 minutes.",
-                        work.session.id
-                    ),
-                ));
+                notices.push(work.session.companion_id.clone());
             }
         }
-        for (companion, message) in notices {
-            self.notice(companion, message, "作業が2分以上進んでいません。".into());
+        // The person is told once; the companion reads it in every prompt for as
+        // long as it holds.
+        for companion in notices {
+            self.notice(companion, "作業が2分以上進んでいません。".into());
         }
+    }
+
+    /// The runs of this companion that have stalled, as its next prompt says it.
+    /// This is read from the runs themselves, so it holds until one reports
+    /// progress or ends.
+    pub(crate) fn stalled(&self, companion: &str) -> Vec<String> {
+        self.work
+            .values()
+            .filter(|work| {
+                work.active.is_some() && work.warned && work.session.companion_id == companion
+            })
+            .map(|work| {
+                format!(
+                    "[Work status] Session {} has not reported progress for over 2 minutes.",
+                    work.session.id
+                )
+            })
+            .collect()
     }
 
     /// Marks a work run as active, which clears a pending stall warning.
@@ -471,6 +510,7 @@ fn failure_report(failure: &anyhow::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestActor;
     use ene_core::id::CompanionId;
 
     #[test]
@@ -503,119 +543,202 @@ mod tests {
 
     #[tokio::test]
     async fn a_started_work_session_records_the_active_device() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (host, running) = Actor::start(root.path().to_owned()).await?;
+        let actor = &mut TestActor::new().await?;
+        actor.activations.insert(
+            CompanionId::try_from("ene".to_owned())?,
+            w::Activation {
+                device_id: "device-7".into(),
+                companion_id: "ene".into(),
+                ..Default::default()
+            },
+        );
+        let receipt = actor
+            .submit_work(
+                w::WorkInput {
+                    companion_id: "ene".into(),
+                    instruction: "summarize the notes".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        let mut db = actor.db.acquire().await?;
+        let session = store::get::<w::WorkSession>(&mut db, "work", &receipt.session_id)
+            .await?
+            .context("work session missing")?;
+        assert_eq!(session.device_id, "device-7");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_start_and_completion_preserve_retryable_work() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail_start BEFORE UPDATE ON records
+             WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+        )
+        .execute(&actor.db)
+        .await?;
+        let request = w::WorkInput {
+            session_id: "retry".into(),
+            companion_id: "ene".into(),
+            instruction: "check a fixture".into(),
+            ..Default::default()
+        };
+        let accepted = actor.submit_work(request, None).await?;
+        assert!(actor.work["retry"].active.is_none());
+        assert_eq!(
+            actor.work["retry"].session.runs[0].outcome,
+            w::Outcome::Unspecified
+        );
+        sqlx::raw_sql("DROP TRIGGER fail_start")
+            .execute(&actor.db)
+            .await?;
+        actor.tick_work().await;
+        assert_eq!(
+            actor.work["retry"].session.runs[0].outcome,
+            w::Outcome::Running
+        );
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail_finish BEFORE UPDATE ON records
+             WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+        )
+        .execute(&actor.db)
+        .await?;
+        let result = Ok("done".into());
+        assert!(
+            actor
+                .finish_work("retry", &accepted.id, &result)
+                .await
+                .is_err()
+        );
+        assert!(actor.work["retry"].active.is_some());
+        assert_eq!(
+            actor.work["retry"].session.runs[0].outcome,
+            w::Outcome::Running
+        );
+        sqlx::raw_sql("DROP TRIGGER fail_finish")
+            .execute(&actor.db)
+            .await?;
+        actor.finish_work("retry", &accepted.id, &result).await?;
+        let stored: w::WorkSession = store::get(&mut *actor.db.acquire().await?, "work", "retry")
+            .await?
+            .context("work missing")?;
+        assert_eq!(stored.runs.len(), 1);
+        assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_report_that_cannot_be_queued_leaves_the_finished_run_active() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
         host.call(|actor| {
             Box::pin(async move {
-                actor.activations.insert(
-                    CompanionId::try_from("ene".to_owned())?,
-                    w::Activation {
-                        device_id: "device-7".into(),
-                        companion_id: "ene".into(),
+                let session = w::WorkSession {
+                    id: "session".into(),
+                    companion_id: "ene".into(),
+                    runs: vec![w::Run {
+                        id: "run".into(),
+                        outcome: w::Outcome::Running.into(),
                         ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let mut db = actor.db.acquire().await?;
+                store::put(&mut db, "work", &session.id, &session).await?;
+                drop(db);
+                actor.work.insert(
+                    session.id.clone(),
+                    Work {
+                        active: Some(Turn {
+                            id: "run".into(),
+                            cancel: actor.host.shutdown.child_token(),
+                            partial_text: String::new(),
+                        }),
+                        ..Work::new(session)
                     },
+                );
+                sqlx::raw_sql(
+                    "CREATE TRIGGER fail_inbox BEFORE INSERT ON inbox
+                     BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+                )
+                .execute(&actor.db)
+                .await?;
+                assert!(
+                    actor
+                        .finish_work("session", "run", &Ok("done".into()))
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    actor.work["session"].active.is_some(),
+                    "the run stays active for the next attempt"
+                );
+                let saved: w::WorkSession =
+                    store::get(&mut *actor.db.acquire().await?, "work", "session")
+                        .await?
+                        .context("work missing")?;
+                assert_eq!(
+                    saved.runs[0].outcome,
+                    w::Outcome::Running,
+                    "nothing of the end was saved"
+                );
+                sqlx::raw_sql("DROP TRIGGER fail_inbox")
+                    .execute(&actor.db)
+                    .await?;
+                actor
+                    .finish_work("session", "run", &Ok("done".into()))
+                    .await?;
+                assert!(!actor.work.contains_key("session"), "the run is over");
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM inbox WHERE source='run'")
+                        .fetch_one(&actor.db)
+                        .await?,
+                    1,
+                    "the report the person must hear is kept"
                 );
                 Ok(())
             })
         })
         .await?;
-        let receipt = host
-            .call(|actor| {
-                Box::pin(async move {
-                    actor
-                        .submit_work(
-                            w::WorkInput {
-                                companion_id: "ene".into(),
-                                instruction: "summarize the notes".into(),
-                                ..Default::default()
-                            },
-                            None,
-                        )
-                        .await
-                })
-            })
-            .await?;
-        let session = host
-            .call(move |actor| {
-                Box::pin(async move {
-                    let mut db = actor.db.acquire().await?;
-                    store::get::<w::WorkSession>(&mut db, "work", &receipt.session_id).await
-                })
-            })
-            .await?
-            .context("work session missing")?;
-        assert_eq!(session.device_id, "device-7");
         host.shutdown.cancel();
         running.await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn failed_start_and_completion_preserve_retryable_work() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                sqlx::raw_sql(
-                    "CREATE TRIGGER fail_start BEFORE UPDATE ON records
-                     WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
-                )
-                .execute(&actor.db)
-                .await?;
-                let request = w::WorkInput {
-                    session_id: "retry".into(),
-                    companion_id: "ene".into(),
-                    instruction: "check a fixture".into(),
-                    ..Default::default()
-                };
-                let accepted = actor.submit_work(request, None).await?;
-                assert!(actor.work["retry"].active.is_none());
-                assert_eq!(
-                    actor.work["retry"].session.runs[0].outcome,
-                    w::Outcome::Unspecified
-                );
-                sqlx::raw_sql("DROP TRIGGER fail_start")
-                    .execute(&actor.db)
-                    .await?;
-                actor.tick_work().await;
-                assert_eq!(
-                    actor.work["retry"].session.runs[0].outcome,
-                    w::Outcome::Running
-                );
-                sqlx::raw_sql(
-                    "CREATE TRIGGER fail_finish BEFORE UPDATE ON records
-                     WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
-                )
-                .execute(&actor.db)
-                .await?;
-                let result = Ok("done".into());
-                assert!(
-                    actor
-                        .finish_work("retry", &accepted.id, &result)
-                        .await
-                        .is_err()
-                );
-                assert!(actor.work["retry"].active.is_some());
-                assert_eq!(
-                    actor.work["retry"].session.runs[0].outcome,
-                    w::Outcome::Running
-                );
-                sqlx::raw_sql("DROP TRIGGER fail_finish")
-                    .execute(&actor.db)
-                    .await?;
-                actor.finish_work("retry", &accepted.id, &result).await?;
-                let stored: w::WorkSession =
-                    store::get(&mut *actor.db.acquire().await?, "work", "retry")
-                        .await?
-                        .context("work missing")?;
-                assert_eq!(stored.runs.len(), 1);
-                assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+    async fn a_stall_is_told_to_the_person_once_and_read_until_it_ends() -> Result<()> {
+        let mut actor = crate::testing::TestActor::new().await?;
+        actor.test_run("ene");
+        assert!(actor.stalled("ene").is_empty(), "the run just started");
+        tokio::time::pause();
+        let mut events = actor.events.subscribe();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        actor.tick_work().await;
+        actor.tick_work().await;
+        let mut told = 0;
+        while let Ok(event) = events.try_recv() {
+            told += usize::from(matches!(event.payload, Some(w::event::Payload::Notice(_))));
+        }
+        assert_eq!(told, 1, "the person is told once");
+        assert_eq!(actor.stalled("ene").len(), 1);
+        assert_eq!(actor.stalled("ene").len(), 1, "reading it keeps it");
+        assert!(actor.stalled("other").is_empty(), "the run is not theirs");
+        actor.touch_work("run");
+        assert!(actor.stalled("ene").is_empty(), "the run moved again");
+        tokio::time::advance(Duration::from_secs(121)).await;
+        actor.tick_work().await;
+        assert_eq!(actor.stalled("ene").len(), 1);
+        actor
+            .work
+            .get_mut("session")
+            .context("work missing")?
+            .active = None;
+        assert!(
+            actor.stalled("ene").is_empty(),
+            "a run that ended is not stalled"
+        );
         Ok(())
     }
 
@@ -658,153 +781,112 @@ mod tests {
         );
     }
 
+    /// A run ended by finishing or by a halt takes its run grant and its cards
+    /// with it.
     #[tokio::test]
-    async fn a_finished_run_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (host, running) = Actor::start(root.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let mut session = w::WorkSession {
-                    id: "session".into(),
-                    companion_id: "ene".into(),
-                    runs: vec![w::Run {
-                        id: "run".into(),
-                        outcome: w::Outcome::Running.into(),
-                        ..Default::default()
-                    }],
+    async fn an_ended_run_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
+        for halt in [false, true] {
+            let actor = &mut TestActor::new().await?;
+            let mut session = w::WorkSession {
+                id: "session".into(),
+                companion_id: "ene".into(),
+                runs: vec![w::Run {
+                    id: "run".into(),
+                    outcome: w::Outcome::Running.into(),
                     ..Default::default()
-                };
-                current_run(actor, &mut session);
+                }],
+                ..Default::default()
+            };
+            current_run(actor, &mut session);
+            if halt {
+                actor.stop_session("session", None).await?;
+            } else {
                 actor
                     .finish_work("session", "run", &Ok("done".into()))
                     .await?;
-                assert!(
-                    actor.approvals.for_run.is_empty(),
-                    "the run's grant ends with it"
-                );
-                assert!(
-                    actor.approvals.pending.is_empty(),
-                    "a card for a finished run is answered no"
-                );
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_halted_session_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (host, running) = Actor::start(root.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let mut session = w::WorkSession {
-                    id: "session".into(),
-                    companion_id: "ene".into(),
-                    runs: vec![w::Run {
-                        id: "run".into(),
-                        outcome: w::Outcome::Running.into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                };
-                current_run(actor, &mut session);
-                actor.stop_session("session", None).await?;
-                assert!(
-                    actor.approvals.for_run.is_empty(),
-                    "an interrupted run grants nothing"
-                );
-                assert!(actor.approvals.pending.is_empty());
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+            }
+            assert!(
+                actor.approvals.for_run.is_empty(),
+                "the run's grant ends with it"
+            );
+            assert!(
+                actor.approvals.pending.is_empty(),
+                "a card for a finished run is answered no"
+            );
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn a_failed_stop_cancels_immediately_and_can_be_retried() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (host, running) = Actor::start(root.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let session = w::WorkSession {
-                    id: "session".into(),
-                    companion_id: "ene".into(),
-                    runs: vec![
-                        w::Run {
-                            id: "active".into(),
-                            outcome: w::Outcome::Running.into(),
-                            ..Default::default()
-                        },
-                        w::Run {
-                            id: "queued".into(),
-                            ..Default::default()
-                        },
-                    ],
+        let actor = &mut TestActor::new().await?;
+        let session = w::WorkSession {
+            id: "session".into(),
+            companion_id: "ene".into(),
+            runs: vec![
+                w::Run {
+                    id: "active".into(),
+                    outcome: w::Outcome::Running.into(),
                     ..Default::default()
-                };
-                let mut db = actor.db.acquire().await?;
-                store::put(&mut db, "work", &session.id, &session).await?;
-                drop(db);
-                let cancel = actor.host.shutdown.child_token();
-                actor.work.insert(
-                    session.id.clone(),
-                    Work {
-                        active: Some(Turn {
-                            id: "active".into(),
-                            cancel: cancel.clone(),
-                            partial_text: String::new(),
-                        }),
-                        ..Work::new(session)
-                    },
-                );
-                sqlx::query(
-                    "CREATE TRIGGER fail_stop BEFORE UPDATE ON records WHEN OLD.kind='work'
-                 BEGIN SELECT RAISE(FAIL, 'stop write failed'); END",
-                )
-                .execute(&actor.db)
-                .await?;
-                assert!(actor.stop_session("session", None).await.is_err());
-                assert!(cancel.is_cancelled());
-                assert!(actor.work["session"].active.is_none());
-                assert!(
-                    actor.work["session"]
-                        .session
-                        .runs
-                        .iter()
-                        .all(|run| run.outcome == w::Outcome::Stopped)
-                );
-
-                sqlx::query("DROP TRIGGER fail_stop")
-                    .execute(&actor.db)
-                    .await?;
-                actor.stop_session("session", None).await?;
-                assert!(!actor.work.contains_key("session"));
-                // A finished or unknown session is an error, so a wrong ID is visible.
-                assert!(actor.stop_session("session", None).await.is_err());
-                assert!(actor.stop_session("unknown", None).await.is_err());
-                let mut db = actor.db.acquire().await?;
-                let saved: w::WorkSession = store::get(&mut db, "work", "session")
-                    .await?
-                    .context("work session missing")?;
-                assert!(
-                    saved
-                        .runs
-                        .iter()
-                        .all(|run| run.outcome == w::Outcome::Stopped)
-                );
-                Ok(())
-            })
-        })
+                },
+                w::Run {
+                    id: "queued".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        {
+            let mut db = actor.db.acquire().await?;
+            store::put(&mut db, "work", &session.id, &session).await?;
+        }
+        let cancel = actor.host.shutdown.child_token();
+        actor.work.insert(
+            session.id.clone(),
+            Work {
+                active: Some(Turn {
+                    id: "active".into(),
+                    cancel: cancel.clone(),
+                    partial_text: String::new(),
+                }),
+                ..Work::new(session)
+            },
+        );
+        sqlx::query(
+            "CREATE TRIGGER fail_stop BEFORE UPDATE ON records WHEN OLD.kind='work'
+         BEGIN SELECT RAISE(FAIL, 'stop write failed'); END",
+        )
+        .execute(&actor.db)
         .await?;
-        host.shutdown.cancel();
-        running.await?;
+        assert!(actor.stop_session("session", None).await.is_err());
+        assert!(cancel.is_cancelled());
+        assert!(actor.work["session"].active.is_none());
+        assert!(
+            actor.work["session"]
+                .session
+                .runs
+                .iter()
+                .all(|run| run.outcome == w::Outcome::Stopped)
+        );
+
+        sqlx::query("DROP TRIGGER fail_stop")
+            .execute(&actor.db)
+            .await?;
+        actor.stop_session("session", None).await?;
+        assert!(!actor.work.contains_key("session"));
+        // A finished or unknown session is an error, so a wrong ID is visible.
+        assert!(actor.stop_session("session", None).await.is_err());
+        assert!(actor.stop_session("unknown", None).await.is_err());
+        let mut db = actor.db.acquire().await?;
+        let saved: w::WorkSession = store::get(&mut db, "work", "session")
+            .await?
+            .context("work session missing")?;
+        assert!(
+            saved
+                .runs
+                .iter()
+                .all(|run| run.outcome == w::Outcome::Stopped)
+        );
         Ok(())
     }
 

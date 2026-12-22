@@ -8,6 +8,7 @@ mod cli;
 mod configuration;
 mod device;
 mod error;
+mod inbox;
 mod journal;
 mod keyring;
 mod local;
@@ -30,5 +31,7 @@ mod workspace;
 pub use cli::HostArgs;
 pub use server::run;
 
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod verification_tests;

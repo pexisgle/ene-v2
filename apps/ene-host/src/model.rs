@@ -109,10 +109,6 @@ pub(crate) struct Model {
     cache_key: String,
 }
 
-/// What resolving a model settles before it exists.
-///
-/// The host reaches a server for these, and so does its own runtime, which
-/// starts one first: both roads meet in [`Models::assemble`].
 struct Parts {
     protocol: Arc<Protocol>,
     http: DynHttpClient,
@@ -150,7 +146,6 @@ fn reasoning(effort: Option<ReasoningEffort>) -> Option<Reasoning> {
     })
 }
 
-/// A voice setting a person types a value into.
 pub(crate) fn text_setting(key: &str, label: &str, default: &str) -> ene_rpc::SettingField {
     ene_rpc::SettingField {
         key: key.into(),
@@ -259,15 +254,15 @@ impl Models {
         if !connection.enabled {
             return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
         }
-        let kind = adapters::AdapterKind::parse(&connection.adapter)
+        let adapter = adapters::Adapter::parse(&connection.adapter)
             .ok_or_else(|| invalid("unknown provider adapter"))?;
         // The host's own runtime starts a server for its model, which is a
         // different wait from reaching one already running.
-        if kind == adapters::AdapterKind::Local {
+        if adapter == adapters::LOCAL {
             return self.local_model(selection, connection).await;
         }
         let speech = selection.role.as_known() == Some(ModelRole::Synthesis);
-        let endpoint = kind.base(&connection, speech)?;
+        let endpoint = adapter.base(&connection, speech)?;
         let credential = self.credential(&connection).await?;
         let http = DynHttpClient::new(transport::ConnectionHttp::new(
             &connection,
@@ -277,7 +272,8 @@ impl Models {
         )?);
         let base = endpoint.as_str().trim_end_matches('/').to_owned();
         let protocol = Arc::new(
-            kind.protocol(self, &connection, &base, speech, None)
+            adapter
+                .protocol(self, &connection, &base, speech, None)
                 .await?,
         );
         let params = ene_rpc::ModelParams::of(&selection);
@@ -286,9 +282,7 @@ impl Models {
             self.catalog
                 .metadata(&connection, &selection.model, params.image_input, &known);
         metadata.embedding_dimensions =
-            kind.embedding_width(&connection.endpoint, &selection.model);
-        // Only a language model reads a context, so no other role is worth a
-        // request to its server.
+            adapter.embedding_width(&connection.endpoint, &selection.model);
         let language = selection
             .role
             .as_known()
@@ -354,7 +348,7 @@ impl Models {
             .serving(Some(running)),
         );
         let protocol = Arc::new(
-            adapters::AdapterKind::Local
+            adapters::LOCAL
                 .protocol(self, &connection, &base, false, Some(spec.engine))
                 .await?,
         );
@@ -385,7 +379,6 @@ impl Models {
         ))
     }
 
-    /// The model both roads to one end with, whatever started it.
     fn assemble(&self, selection: ModelSelection, connection: Connection, parts: Parts) -> Model {
         let Parts {
             protocol,
@@ -425,8 +418,8 @@ impl Models {
         connection: Connection,
     ) -> Result<Vec<ene_rpc::ModelInfo>> {
         let role = role.filter(|role| *role != ModelRole::Unspecified);
-        let kind = adapters::AdapterKind::parse(&connection.adapter);
-        if kind == Some(adapters::AdapterKind::Local) {
+        let adapter = adapters::Adapter::parse(&connection.adapter);
+        if adapter == Some(adapters::LOCAL) {
             return Ok(match role {
                 Some(role) => self.local.models(role).await,
                 None => Vec::new(),
@@ -458,7 +451,9 @@ impl Models {
         let mut listed = Vec::with_capacity(ids.len());
         for id in ids {
             let metadata = self.catalog.metadata(&connection, &id, None, &known);
-            let width = kind.map_or(0, |kind| kind.embedding_width(&connection.endpoint, &id));
+            let width = adapter.map_or(0, |adapter| {
+                adapter.embedding_width(&connection.endpoint, &id)
+            });
             let window = match language {
                 true => Some(self.window(&connection, &id, &params, sizing, &known).await),
                 false => None,
@@ -714,9 +709,35 @@ mod windows {
         Ok((base, server))
     }
 
-    /// The window a language model is used with, in the order the host tries:
-    /// the person's number, what the server reports, the catalog's, then the
-    /// default.
+    async fn assign(
+        models: &Models,
+        role: ModelRole,
+        id: &str,
+        endpoint: &str,
+        params: &str,
+    ) -> Result<Model> {
+        models
+            .model(
+                ModelSelection {
+                    role: role.into(),
+                    connection_id: "harbor".into(),
+                    model: id.into(),
+                    params_json: params.into(),
+                    ..Default::default()
+                },
+                Connection {
+                    id: "harbor".into(),
+                    revision: 1,
+                    kind: ProviderKind::Model.into(),
+                    adapter: "openai-compatible".into(),
+                    endpoint: endpoint.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
     #[tokio::test]
     async fn a_gateway_sizes_its_model_and_a_typed_number_overrules_it() -> Result<()> {
         let (base, server) = gateway(serde_json::json!({"data":[
@@ -726,36 +747,25 @@ mod windows {
         let state = tempfile::tempdir()?;
         let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
         let models = Models::new(db, state.path().to_owned())?;
-        let assign = |params: &str| {
-            models.model(
-                ModelSelection {
-                    role: ModelRole::Work.into(),
-                    connection_id: "harbor".into(),
-                    model: "deepseek-v4.1-flash-1017".into(),
-                    params_json: params.into(),
-                    ..Default::default()
-                },
-                Connection {
-                    id: "harbor".into(),
-                    revision: 1,
-                    kind: ProviderKind::Model.into(),
-                    adapter: "openai-compatible".into(),
-                    endpoint: format!("{base}/v1"),
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
-        };
-        // No vendor maps this connection, so its own list is what sizes the
-        // model: room for the tool definitions a work run carries, where the
-        // default would have refused the run.
-        let sized = assign("").await?;
+        let model = "deepseek-v4.1-flash-1017";
+        let endpoint = format!("{base}/v1");
+        // No vendor maps this connection, so its own list is what sizes the model:
+        // room for the tool definitions a work run carries, where the default would
+        // have refused the run.
+        let sized = assign(&models, ModelRole::Work, model, &endpoint, "").await?;
         assert_eq!(sized.metadata.context_window, 131_072);
         assert_eq!(sized.metadata.context_source, context::Source::Endpoint);
         assert_eq!(sized.budget(), 131_072 - 1_024);
         assert!(sized.budget() > 23_000);
         // The number a person typed wins over everything.
-        let typed = assign(r#"{"context_window":32768}"#).await?;
+        let typed = assign(
+            &models,
+            ModelRole::Work,
+            model,
+            &endpoint,
+            r#"{"context_window":32768}"#,
+        )
+        .await?;
         assert_eq!(typed.metadata.context_window, 32_768);
         assert_eq!(typed.metadata.context_source, context::Source::Manual);
         assert_eq!(typed.budget(), 32_768 - 1_024);
@@ -763,35 +773,16 @@ mod windows {
         Ok(())
     }
 
-    /// A server that names no window, and one that answers nothing at all,
-    /// leave the default standing.
+    /// A server that names no window, and one that answers nothing at all, leave the
+    /// default standing.
     #[tokio::test]
     async fn a_silent_server_leaves_the_default_window() -> Result<()> {
         let (base, server) = gateway(serde_json::json!({"data":[{"id":"silent"}]})).await?;
         let state = tempfile::tempdir()?;
         let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
         let models = Models::new(db, state.path().to_owned())?;
-        let assign = |id: &str, endpoint: String| {
-            let id = id.to_owned();
-            models.model(
-                ModelSelection {
-                    role: ModelRole::Work.into(),
-                    connection_id: id.clone(),
-                    model: "silent".into(),
-                    ..Default::default()
-                },
-                Connection {
-                    id,
-                    revision: 1,
-                    kind: ProviderKind::Model.into(),
-                    adapter: "openai-compatible".into(),
-                    endpoint,
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
-        };
-        let silent = assign("harbor", format!("{base}/v1")).await?;
+        let endpoint = format!("{base}/v1");
+        let silent = assign(&models, ModelRole::Work, "silent", &endpoint, "").await?;
         assert_eq!(
             silent.metadata.context_window,
             context::DEFAULT_CONTEXT_WINDOW
@@ -803,32 +794,21 @@ mod windows {
         );
         // A server that answers nothing at all costs the default too.
         let (unrouted, unreachable) = gateway(serde_json::json!({})).await?;
-        let answered = assign("quiet", format!("{unrouted}/v1")).await?;
+        let answered = assign(
+            &models,
+            ModelRole::Work,
+            "silent",
+            &format!("{unrouted}/v1"),
+            "",
+        )
+        .await?;
         assert_eq!(
             answered.metadata.context_window,
             context::DEFAULT_CONTEXT_WINDOW
         );
         assert_eq!(answered.metadata.context_source, context::Source::Default);
         // A model that reads no context is never asked about.
-        let embedded = models
-            .model(
-                ModelSelection {
-                    role: ModelRole::Embedding.into(),
-                    connection_id: "harbor".into(),
-                    model: "silent".into(),
-                    ..Default::default()
-                },
-                Connection {
-                    id: "harbor".into(),
-                    revision: 1,
-                    kind: ProviderKind::Model.into(),
-                    adapter: "openai-compatible".into(),
-                    endpoint: format!("{base}/v1"),
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let embedded = assign(&models, ModelRole::Embedding, "silent", &endpoint, "").await?;
         assert_eq!(embedded.metadata.context_source, context::Source::Default);
         server.abort();
         unreachable.abort();
@@ -842,7 +822,7 @@ async fn each_adapter_is_spoken_to_by_the_protocol_its_kind_names() -> Result<()
     let state = tempfile::tempdir()?;
     let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
     let models = Models::new(db, state.path().to_owned())?;
-    let model = |adapter: &str, endpoint: &str| {
+    let model = |adapter: &str, endpoint: &str, options: &str| {
         models.model(
             ModelSelection {
                 role: ModelRole::Dialogue.into(),
@@ -853,22 +833,17 @@ async fn each_adapter_is_spoken_to_by_the_protocol_its_kind_names() -> Result<()
                 kind: ProviderKind::Model.into(),
                 adapter: adapter.into(),
                 endpoint: endpoint.into(),
+                options_json: options.into(),
                 enabled: true,
                 ..Default::default()
             },
         )
     };
-    // OpenAI keeps its native provider wherever its URL points, such as a
-    // proxy that mirrors it, and one Rig cannot speak natively is reached on
-    // OpenAI's own protocol.
-    for endpoint in [
-        "https://api.openai.com/v1",
-        "https://openai-proxy.example/v1",
-    ] {
-        let official = model("openai", endpoint).await?;
-        assert_eq!(official.protocol.name(), "openai", "{endpoint}");
-    }
-    for (adapter, endpoint, protocol) in [
+    // OpenAI keeps its native provider wherever its URL points, such as a proxy that
+    // mirrors it, and one Rig cannot speak natively is reached on OpenAI's protocol.
+    let cases = [
+        ("openai", "https://api.openai.com/v1", "openai"),
+        ("openai", "https://openai-proxy.example/v1", "openai"),
         ("openai-compatible", "http://127.0.0.1:18765/v1", "openai"),
         (
             "gemini",
@@ -876,35 +851,28 @@ async fn each_adapter_is_spoken_to_by_the_protocol_its_kind_names() -> Result<()
             "gemini",
         ),
         ("anthropic", "https://api.anthropic.com", "openai"),
-    ] {
-        let resolved = model(adapter, endpoint).await?;
-        assert_eq!(resolved.protocol.name(), protocol, "{adapter}");
+    ];
+    for (adapter, endpoint, protocol) in cases {
+        let resolved = model(adapter, endpoint, "").await?;
+        assert_eq!(
+            resolved.protocol.name(),
+            protocol,
+            "{adapter} at {endpoint}"
+        );
     }
-    // An adapter the host knows nothing about is refused where it always was,
-    // and so is a compatible server whose options name an API it cannot be
-    // asked for.
-    let unknown = model("openai-dialect", "https://harbor.example/v1").await;
+    // An adapter the host knows nothing about is refused where it always was, and so
+    // is a compatible server whose options name an API it cannot be asked for.
+    let unknown = model("openai-dialect", "https://harbor.example/v1", "").await;
     assert_eq!(
         unknown.err().map(|error| error.to_string()),
         Some("unknown provider adapter".to_owned())
     );
-    let broken = models
-        .model(
-            ModelSelection {
-                role: ModelRole::Dialogue.into(),
-                model: "gpt-6-luna".into(),
-                ..Default::default()
-            },
-            Connection {
-                kind: ProviderKind::Model.into(),
-                adapter: "openai-compatible".into(),
-                endpoint: "http://127.0.0.1:18765/v1".into(),
-                options_json: r#"{"api":"soap"}"#.into(),
-                enabled: true,
-                ..Default::default()
-            },
-        )
-        .await;
+    let broken = model(
+        "openai-compatible",
+        "http://127.0.0.1:18765/v1",
+        r#"{"api":"soap"}"#,
+    )
+    .await;
     assert!(broken.is_err());
     Ok(())
 }
