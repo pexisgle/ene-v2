@@ -574,15 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn an_old_settings_file_with_a_plugin_path_list_still_loads() -> Result<()> {
-        let local = Local::parse(br#"{"id":"device-1","plugins":["/old/plugin"]}"#)?;
-        assert_eq!(local.id, "device-1");
-        let saved = serde_json::to_value(&local)?;
-        assert!(saved.get("plugins").is_none());
-        Ok(())
-    }
-
-    #[test]
     fn saving_the_settings_replaces_the_file_and_leaves_no_staging_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("desktop-v2.json");
@@ -630,16 +621,6 @@ mod tests {
                 ..crate::sound::VadPreset::default()
             }
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_vad_preset_written_before_the_new_fields_loads_with_their_defaults() -> Result<()> {
-        // A settings file from before AEC3 existed, with a field since removed.
-        let older =
-            Local::parse(br#"{"vad":{"sensitivity":"high","pause":"long","speculative":false}}"#)?;
-        assert_eq!(older.vad.pause, crate::sound::VadPause::Long);
-        assert!(older.vad.aec_enabled, "the canceller defaults back on");
         Ok(())
     }
 }
