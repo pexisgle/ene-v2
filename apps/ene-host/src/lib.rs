@@ -31,4 +31,6 @@ pub use cli::HostArgs;
 pub use server::run;
 
 #[cfg(test)]
+mod testing;
+#[cfg(test)]
 mod verification_tests;
