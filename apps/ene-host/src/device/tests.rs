@@ -313,6 +313,8 @@ async fn another_devices_claim_or_result_is_refused() -> Result<()> {
     assert_eq!(actor.activations["ene"].device_id, "laptop");
     assert!(claim(&mut actor, "phone", &id).is_err());
     claim(&mut actor, "laptop", &id)?;
+    // The phone coming back loses nothing the laptop runs.
+    connect(&mut actor, "phone", vec![capability("work.read")]).await?;
     assert!(result(&mut actor, "phone", finished(&id)).is_err());
     result(&mut actor, "laptop", finished(&id))?;
     assert_eq!(answer.await?.outcome, w::Outcome::Completed);
