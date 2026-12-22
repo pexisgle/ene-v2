@@ -153,28 +153,18 @@ fn work_shortcut_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -
 }
 
 fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border)
-        .px(px(16.))
-        .py(px(12.))
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child(if policy.text.is_empty() {
-                    "自由文ポリシー（自動モードの判定基準）: 未設定".to_owned()
-                } else {
-                    policy.text.clone()
-                }),
-        )
-        .child(widgets::action_button(
+    widgets::fenced_row(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme.ink_muted)
+            .child(if policy.text.is_empty() {
+                "自由文ポリシー（自動モードの判定基準）: 未設定".to_owned()
+            } else {
+                policy.text.clone()
+            }),
+        widgets::action_button(
             "edit-policy",
             "ポリシーを編集",
             ButtonStyle::new(Tone::Ghost).icon(Icon::Shield),
@@ -188,8 +178,10 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
                     cx.notify();
                 }
             },
-        ))
-        .into_any_element()
+        ),
+        theme,
+    )
+    .into_any_element()
 }
 
 /// How a rule reads: `receiver: operation(pattern) arguments`, leaving out
@@ -243,30 +235,20 @@ fn rules(
                 .find(|(name, _)| *name == rule.operation)
                 .map(|(_, title)| *title);
             let label = rule_label(rule, title);
-            div()
-                .w_full()
-                .border_t_1()
-                .border_color(theme.border)
-                .px(px(16.))
-                .py(px(11.))
-                .h_flex()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .h_flex()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(rule_badge(rule, theme))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.ink)
-                                .child(label.clone()),
-                        ),
-                )
-                .child(widgets::action_button(
+            widgets::fenced_row(
+                div()
+                    .h_flex()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(rule_badge(rule, theme))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.ink)
+                            .child(label.clone()),
+                    ),
+                widgets::action_button(
                     format!("rule-{id}"),
                     "解除",
                     ButtonStyle::new(Tone::Danger).icon(Icon::Trash),
@@ -283,8 +265,11 @@ fn rules(
                             cx,
                         );
                     },
-                ))
-                .into_any_element()
+                ),
+                theme,
+            )
+            .py(px(11.))
+            .into_any_element()
         })
         .collect()
 }

@@ -28,13 +28,7 @@ pub(super) fn row(
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(connection.name.clone()),
-                )
+                .child(widgets::title(connection.name.clone(), theme).truncate())
                 .child(
                     div()
                         .truncate()
@@ -136,18 +130,15 @@ fn row_actions(connection: &w::Connection, editing: bool, cx: &Context<Window>) 
         commands.push(models_cell(&id, cx));
     }
     commands.push(delete_cell(connection, cx));
-    div()
-        .w_full()
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(probe_cell(&id, cx))
-        .child(action_menu::menu(
+    widgets::row(
+        probe_cell(&id, cx),
+        action_menu::menu(
             format!("{id}-actions"),
             format!("{}の操作", connection.name),
             commands,
-        ))
-        .into_any_element()
+        ),
+    )
+    .into_any_element()
 }
 
 fn toggle_cell(connection: &w::Connection, cx: &Context<Window>) -> AnyElement {

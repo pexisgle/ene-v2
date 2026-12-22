@@ -247,30 +247,40 @@ fn declared_settings(settings: &Settings, cx: &App) -> Vec<w::SettingField> {
         .map_or_else(Vec::new, |preset| preset.settings.clone())
 }
 
-fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    div()
-        .w_full()
-        .h_flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .child("この接続を有効にする"),
-        )
-        .child(crate::ui::widgets::toggle_switch(
-            "provider-enabled",
-            settings.connection.enabled,
+/// One muted caption with the switch that flips the value beside it.
+fn toggle_row(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    theme: &Theme,
+    cx: &Context<Window>,
+    flip: impl Fn(&mut Settings) + 'static,
+) -> AnyElement {
+    widgets::row(
+        div().text_xs().text_color(theme.ink_muted).child(label),
+        crate::ui::widgets::toggle_switch(
+            id,
+            on,
             true,
             theme,
-            widgets::deferred(cx, |window, _, cx| {
-                let enabled = window.editor().connection.enabled;
-                window.editor().connection.enabled = !enabled;
+            widgets::deferred(cx, move |window, _, cx| {
+                flip(window.editor());
                 cx.notify();
             }),
-        ))
-        .into_any_element()
+        ),
+    )
+    .into_any_element()
+}
+
+fn enabled_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyElement {
+    toggle_row(
+        "provider-enabled",
+        "この接続を有効にする",
+        settings.connection.enabled,
+        theme,
+        cx,
+        |settings| settings.connection.enabled = !settings.connection.enabled,
+    )
 }
 
 /// The preset the form's name and adapter still describe.
@@ -379,82 +389,49 @@ fn mcp_scope(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> AnyEle
         .w_full()
         .v_flex()
         .gap(px(8.))
-        .child(
+        .child(toggle_row(
+            "mcp-scope",
+            "すべての MCP ツールを公開する",
+            settings.connection.mcp_tools.all,
+            theme,
+            cx,
+            |settings| {
+                let scope = settings.connection.mcp_tools.get_or_insert_default();
+                scope.all = !scope.all;
+            },
+        ))
+        .child(toggle_row(
+            "mcp-trust-read-only",
+            "サーバーが「読み取り専用」と示すツールは確認せずに使う",
+            settings.connection.trust_read_only,
+            theme,
+            cx,
+            |settings| {
+                let connection = &mut settings.connection;
+                connection.trust_read_only = !connection.trust_read_only;
+            },
+        ))
+        .child(widgets::row(
+            widgets::action_button(
+                "mcp-fetch-tools",
+                "MCP ツールを取得",
+                ButtonStyle::new(Tone::Ghost)
+                    .icon(Icon::RefreshCw)
+                    .enabled(has_connection),
+                cx,
+                move |window, _, cx| {
+                    window.apply_settings(Action::McpTools(id.clone()), cx);
+                },
+            ),
             div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child("すべての MCP ツールを公開する"),
-                )
-                .child(crate::ui::widgets::toggle_switch(
-                    "mcp-scope",
-                    settings.connection.mcp_tools.all,
-                    true,
-                    theme,
-                    widgets::deferred(cx, |window, _, cx| {
-                        let scope = window.editor().connection.mcp_tools.get_or_insert_default();
-                        scope.all = !scope.all;
-                        cx.notify();
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child("サーバーが「読み取り専用」と示すツールは確認せずに使う"),
-                )
-                .child(crate::ui::widgets::toggle_switch(
-                    "mcp-trust-read-only",
-                    settings.connection.trust_read_only,
-                    true,
-                    theme,
-                    widgets::deferred(cx, |window, _, cx| {
-                        let connection = &mut window.editor().connection;
-                        connection.trust_read_only = !connection.trust_read_only;
-                        cx.notify();
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(widgets::action_button(
-                    "mcp-fetch-tools",
-                    "MCP ツールを取得",
-                    ButtonStyle::new(Tone::Ghost)
-                        .icon(Icon::RefreshCw)
-                        .enabled(has_connection),
-                    cx,
-                    move |window, _, cx| {
-                        window.apply_settings(Action::McpTools(id.clone()), cx);
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.ink_muted)
-                        .child(if has_connection {
-                            "保存済みの接続から一覧を取得します。"
-                        } else {
-                            "先に接続を保存すると取得できます。"
-                        }),
-                ),
-        )
+                .text_xs()
+                .text_color(theme.ink_muted)
+                .child(if has_connection {
+                    "保存済みの接続から一覧を取得します。"
+                } else {
+                    "先に接続を保存すると取得できます。"
+                }),
+        ))
         .when(!settings.connection.mcp_tools.all, |this| {
             this.child(forms::plain_field(settings, TOOLS))
         })
@@ -496,16 +473,13 @@ fn tool_checklist(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> A
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme.ink_muted)
-                .child(format!(
-                    "公開する MCP ツール（候補 {} 件）",
-                    settings.mcp_tools.len()
-                )),
-        )
+        .child(widgets::caption(
+            format!(
+                "公開する MCP ツール（候補 {} 件）",
+                settings.mcp_tools.len()
+            ),
+            theme,
+        ))
         .child(widgets::checklist("mcp-tools").children(rows))
         .into_any_element()
 }
