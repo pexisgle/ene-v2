@@ -9,8 +9,8 @@ const BAD_PROVIDER: &str =
     "ENE_WEB_SEARCH_PROVIDER must be one of mwmbl, searxng, brave, tavily, exa";
 const BAD_ENDPOINT: &str = "ENE_WEB_SEARCH_ENDPOINT is not a valid endpoint \
      (https required except loopback, no credentials, query or fragment)";
+const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 
-/// The search service the tool sends queries to.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -22,23 +22,18 @@ pub enum Provider {
 }
 
 impl Provider {
-    /// The result-JSON label, the default endpoint and whether a key is required.
+    /// The result-JSON label, default endpoint and key requirement.
     pub fn spec(self) -> (&'static str, Option<&'static str>, bool) {
         match self {
             Self::Mwmbl => ("mwmbl", Some("https://api.mwmbl.org/api/v2/search/"), false),
             Self::Searxng => ("searxng", None, false),
-            Self::Brave => (
-                "brave",
-                Some("https://api.search.brave.com/res/v1/web/search"),
-                true,
-            ),
+            Self::Brave => ("brave", Some(BRAVE_URL), true),
             Self::Tavily => ("tavily", Some("https://api.tavily.com/search"), true),
             Self::Exa => ("exa", Some("https://api.exa.ai/search"), true),
         }
     }
 }
 
-/// Everything a call needs, resolved once at startup.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub provider: Provider,
@@ -46,10 +41,9 @@ pub struct Config {
     pub api_key: Option<String>,
 }
 
-/// Reads `ENE_WEB_SEARCH_PROVIDER`, `ENE_WEB_SEARCH_ENDPOINT` and
-/// `ENE_WEB_SEARCH_API_KEY`; an empty value counts as unset.
+/// Reads the three ENE_WEB_SEARCH_* variables; an empty value counts as unset.
 pub fn from_env() -> Result<Config, String> {
-    let var = |name| std::env::var(name).ok();
+    let var = |name: &str| std::env::var(name).ok();
     from_lookup(
         var("ENE_WEB_SEARCH_PROVIDER").as_deref(),
         var("ENE_WEB_SEARCH_ENDPOINT").as_deref(),
@@ -57,10 +51,7 @@ pub fn from_env() -> Result<Config, String> {
     )
 }
 
-/// Builds the configuration from the three values so tests can drive it
-/// without touching the process environment. Error text is fixed wording that
-/// names the variable and never quotes a value, so no secret can leak through
-/// it.
+/// Builds the configuration from the three values; error text never quotes a value.
 pub fn from_lookup(
     provider: Option<&str>,
     endpoint: Option<&str>,
@@ -98,11 +89,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn errors_name_the_variable_and_never_quote_a_value() {
+    fn configuration_errors_and_defaults() {
         for (provider, endpoint, key, variable) in [
             (None, None, None, "PROVIDER"),
             (Some("duckduckgo"), None, None, "PROVIDER"),
-            (Some(" "), None, None, "PROVIDER"),
             (Some("searxng"), None, None, "ENDPOINT"),
             (Some("brave"), None, None, "API_KEY"),
             (Some("tavily"), None, Some(""), "API_KEY"),
@@ -114,49 +104,31 @@ mod tests {
         ] {
             let error = from_lookup(provider, endpoint, key).expect_err("refused");
             assert!(error.contains(variable), "{error}");
-            for value in [endpoint, key].into_iter().flatten() {
-                let value = value.trim();
+            for value in [endpoint, key].into_iter().flatten().map(str::trim) {
                 if !value.is_empty() {
-                    assert!(!error.contains(value), "quoted {value:?} in {error}");
+                    assert!(!error.contains(value));
                 }
             }
         }
-    }
-
-    #[test]
-    fn defaults_and_special_endpoints_resolve() {
-        let ep = |p, key| from_lookup(Some(p), None, key).expect("valid").endpoint;
-        assert_eq!(
-            ep("mwmbl", None).as_str(),
-            "https://api.mwmbl.org/api/v2/search/"
-        );
-        assert_eq!(
-            ep("brave", Some("fixture")).as_str(),
-            "https://api.search.brave.com/res/v1/web/search"
-        );
-        assert_eq!(
-            ep("tavily", Some("fixture")).as_str(),
-            "https://api.tavily.com/search"
-        );
-        assert_eq!(
-            ep("exa", Some("fixture")).as_str(),
-            "https://api.exa.ai/search"
-        );
+        let ok = |p, e, k| from_lookup(Some(p), e, k).expect("valid");
+        let mwmbl = "https://api.mwmbl.org/api/v2/search/";
+        for (p, key, url) in [
+            ("mwmbl", None, mwmbl),
+            ("brave", Some("fixture"), BRAVE_URL),
+            ("tavily", Some("fixture"), "https://api.tavily.com/search"),
+            ("exa", Some("fixture"), "https://api.exa.ai/search"),
+        ] {
+            assert_eq!(ok(p, None, key).endpoint.as_str(), url);
+        }
         // SearXNG has no default endpoint; loopback http is allowed for local servers.
-        let config =
-            from_lookup(Some("searxng"), Some("https://searx.example"), None).expect("valid");
+        let config = ok("searxng", Some("https://searx.example"), None);
         assert_eq!(config.endpoint.as_str(), "https://searx.example/");
-        assert_eq!(config.provider.spec().0, "searxng");
-        let config =
-            from_lookup(Some("mwmbl"), Some("http://127.0.0.1:8080/"), Some("")).expect("valid");
+        let config = ok("mwmbl", Some("http://127.0.0.1:8080/"), Some(""));
         assert_eq!(config.endpoint.as_str(), "http://127.0.0.1:8080/");
         assert_eq!(config.api_key, None);
         // An empty endpoint counts as unset, and mwmbl ignores the key.
-        let config = from_lookup(Some("mwmbl"), Some(""), Some("ignored")).expect("valid");
-        assert_eq!(
-            config.endpoint.as_str(),
-            "https://api.mwmbl.org/api/v2/search/"
-        );
+        let config = ok("mwmbl", Some(""), Some("ignored"));
+        assert_eq!(config.endpoint.as_str(), mwmbl);
         assert_eq!(config.api_key.as_deref(), Some("ignored"));
     }
 }

@@ -1,19 +1,15 @@
-//! The one table of workspace tools.
-//!
-//! The desktop hands this table to the model and the host approves and runs it,
-//! so both sides offer the same calls, read the same arguments and return the
-//! same results.
+//! The one table of workspace tools, offered identically to model and host.
 
 use crate::{
     Browse, EditArgs, FindArgs, GrepArgs, OUTPUT_LIMIT, ReadArgs, Search, Workspace, WriteArgs,
     decode_bounded_image, glob, process,
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use image::imageops::FilterType;
+use image::{ExtendedColorType, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// A hung command must not hold the caller, so every call is bounded.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -22,8 +18,7 @@ const EDGE: u32 = 1280;
 /// Largest JPEG the workspace returns.
 const JPEG_LIMIT: usize = 512 * 1024;
 
-/// What a call acts on, declared by the tool beside its schema. A rule pattern
-/// only ever sees the argument named here, never the argument's name.
+/// What a call acts on; a rule pattern only ever sees the argument named here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Subject {
     Path,
@@ -31,7 +26,6 @@ pub enum Subject {
 }
 
 impl Subject {
-    /// The call argument this subject is read from.
     pub fn argument(self) -> &'static str {
         if self == Self::Path {
             "path"
@@ -41,12 +35,10 @@ impl Subject {
     }
 }
 
-/// How a tool runs once its call is approved.
 #[derive(Clone, Copy, Debug)]
 pub enum Run {
     /// Blocks on file work, so [`run`] moves it off the async thread.
     Files(fn(&Workspace, Value) -> Result<Output>),
-    /// Runs one command line through [`crate::process`].
     Shell,
 }
 
@@ -59,21 +51,18 @@ pub struct Tool {
     pub read_only: bool,
     pub subject: Subject,
     pub schema: fn() -> Value,
-    /// Checks the arguments without running anything.
     check: fn(Value) -> Result<()>,
     run: Run,
 }
 
 impl Tool {
-    /// Checks a call's arguments, so an invalid call can be refused before an
-    /// approval is asked for it.
+    /// Checks a call's arguments, so an invalid call is refused before approval.
     pub fn validate(&self, arguments: &Map<String, Value>) -> Result<()> {
         (self.check)(Value::Object(arguments.clone()))
     }
 
-    /// The text a call names for the argument this tool declares. A command is
-    /// required, since a command is approved per command, and a path the call
-    /// does not name is nothing to approve.
+    /// The text a call names for the declared argument. A command is required,
+    /// since a command is approved per command.
     pub fn subject_of(&self, arguments: &Map<String, Value>) -> Result<Option<String>> {
         match (self.subject, arguments.get(self.subject.argument())) {
             (_, Some(Value::String(text))) => Ok(Some(text.clone())),
@@ -100,8 +89,6 @@ pub struct Image {
 }
 
 impl Output {
-    /// A result that carries metadata alone, which is every tool but a read
-    /// that found a picture.
     fn json<T: Serialize>(metadata: T) -> Result<Self> {
         Ok(serde_json::to_value(metadata)?.into())
     }
@@ -116,11 +103,8 @@ impl From<Value> for Output {
     }
 }
 
-// Declare each tool's schema, parser and runner together. A tool marked
-// `(read_only)` changes nothing, so the host runs it without approval, and
-// every tool declares what its call acts on here, beside it: a rule pattern and
-// the card read the `path` argument a call names, which the host never guesses
-// from the tool's name.
+// Declares each tool's schema, parser and runner together; `(read_only)` marks
+// a tool the host runs without approval.
 macro_rules! file_tool {
     (@read_only) => { false };
     (@read_only read_only) => { true };
@@ -152,25 +136,22 @@ pub fn tools() -> &'static [Tool] {
     TOOLS
 }
 
-/// The tool a call names.
 pub fn tool(name: &str) -> Option<&'static Tool> {
     tools().iter().find(|tool| tool.name == name)
 }
 
-/// Runs one tool with the arguments a call named. File work blocks, so it runs
-/// on the blocking pool; the shell runs on the async runtime and its child dies
-/// with the future.
+/// Runs one tool; file work blocks, so it moves to the blocking pool.
 pub async fn run(workspace: &Arc<Workspace>, tool: &Tool, arguments: Value) -> Result<Output> {
     match tool.run {
         Run::Shell => shell(workspace, &command(arguments)?, COMMAND_TIMEOUT).await,
         Run::Files(run) => {
-            let (workspace, run) = (workspace.clone(), run);
+            let workspace = workspace.clone();
             tokio::task::spawn_blocking(move || run(&workspace, arguments)).await?
         }
     }
 }
 
-/// Decodes an image and encodes it as a JPEG within the frame limit.
+/// Encodes pixels as a JPEG within the frame and size limits.
 pub fn encode_image(mut pixels: image::RgbImage) -> Result<Image> {
     let size = pixels.dimensions();
     let edge = size.0.max(size.1);
@@ -183,21 +164,15 @@ pub fn encode_image(mut pixels: image::RgbImage) -> Result<Image> {
     let mut jpeg = Vec::new();
     for quality in [75, 55, 35] {
         jpeg.clear();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
-        encoder.encode(
-            pixels.as_raw(),
-            width,
-            height,
-            image::ExtendedColorType::Rgb8,
-        )?;
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, quality);
+        encoder.encode(pixels.as_raw(), width, height, ExtendedColorType::Rgb8)?;
         if jpeg.len() <= JPEG_LIMIT {
             break;
         }
     }
-    ensure!(
-        jpeg.len() <= JPEG_LIMIT,
-        "picture exceeds the supported size"
-    );
+    if jpeg.len() > JPEG_LIMIT {
+        bail!("picture exceeds the supported size");
+    }
     Ok(Image {
         jpeg,
         width,
@@ -209,51 +184,39 @@ fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T> {
     serde_json::from_value(arguments).context("invalid workspace tool arguments")
 }
 
-/// The JSON schema of a tool's arguments, inline and without a meta schema so
-/// it names what a call may carry.
+/// The JSON schema of a tool's arguments, inline and without a meta schema.
 fn schema<T: JsonSchema>() -> Value {
-    schemars::generate::SchemaSettings::draft2020_12()
-        .with(|settings| {
-            settings.inline_subschemas = true;
-            settings.meta_schema = None;
-        })
-        .into_generator()
-        .into_root_schema_for::<T>()
-        .to_value()
+    let mut settings = schemars::generate::SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    settings.meta_schema = None;
+    let generator = settings.into_generator();
+    generator.into_root_schema_for::<T>().to_value()
 }
 
-/// Reads text by line, or decodes an image into a JPEG frame.
 fn read(workspace: &Workspace, args: &ReadArgs) -> Result<Output> {
-    // Only the bytes say whether the file is text or an image, so the read is
-    // bounded once more for the text path.
+    // Only the bytes say whether the file is text or an image.
     let bytes = workspace.load(&args.path)?;
     if image::guess_format(&bytes).is_ok_and(|format| format.can_read()) {
         let pixels = decode_bounded_image(&bytes)?.into_rgb8();
-        return Ok(Output {
-            metadata: json!({"path": args.path}),
-            image: Some(encode_image(pixels)?),
-        });
+        let mut output = Output::from(json!({"path": args.path}));
+        output.image = Some(encode_image(pixels)?);
+        return Ok(output);
     }
     Output::json(workspace.read(args)?)
 }
 
 fn grep(workspace: &Workspace, arguments: &GrepArgs) -> Result<Output> {
-    let pattern = if arguments.literal {
-        Cow::Owned(regex::escape(&arguments.pattern))
-    } else {
-        Cow::Borrowed(&arguments.pattern)
-    };
-    let regex = regex::RegexBuilder::new(&pattern)
+    let escaped = arguments.literal.then(|| regex::escape(&arguments.pattern));
+    let pattern = escaped.as_deref().unwrap_or(&arguments.pattern);
+    let regex = regex::RegexBuilder::new(pattern)
         .case_insensitive(arguments.ignore_case)
         .build()?;
     let filter = arguments.glob.as_deref().map(glob).transpose()?;
-    Output::json(workspace.search(
-        &arguments.browse,
-        Search::Grep {
-            regex: &regex,
-            glob: filter.as_ref(),
-        },
-    )?)
+    let search = Search::Grep {
+        regex: &regex,
+        glob: filter.as_ref(),
+    };
+    Output::json(workspace.search(&arguments.browse, search)?)
 }
 
 fn find(workspace: &Workspace, arguments: &FindArgs) -> Result<Output> {
@@ -267,25 +230,19 @@ struct ShellArgs {
     command: String,
 }
 
-/// The platform's shell: the name a call names it by, the program it runs, and
-/// the words its card carries.
+/// The platform shell: name, program and card text.
 #[cfg(windows)]
-const SHELL: (&str, &str, &str) = (
-    "powershell",
-    "powershell.exe",
-    "Run a PowerShell command inside the workspace. Every command is visible to the host and \
-     passes the approval boundary.",
-);
+const SHELL: (&str, &str, &str) = ("powershell", "powershell.exe", SHELL_CARD);
+#[cfg(windows)]
+const SHELL_CARD: &str = "Run a PowerShell command inside the workspace. Every command is \
+     visible to the host and passes the approval boundary.";
 #[cfg(not(windows))]
-const SHELL: (&str, &str, &str) = (
-    "bash",
-    "bash",
-    "Run a bash command inside the workspace. Every command is visible to the host and passes \
-     the approval boundary.",
-);
+const SHELL: (&str, &str, &str) = ("bash", "bash", SHELL_CARD);
+#[cfg(not(windows))]
+const SHELL_CARD: &str = "Run a bash command inside the workspace. Every command is visible \
+     to the host and passes the approval boundary.";
 
-/// The platform shell is approved per command, so its `command` argument is the
-/// subject a rule pattern sees.
+/// Approved per command, so `command` is the subject a rule pattern sees.
 const SHELL_TOOL: Tool = Tool {
     name: SHELL.0,
     title: "作業フォルダーでコマンドを実行する",
@@ -297,7 +254,6 @@ const SHELL_TOOL: Tool = Tool {
     run: Run::Shell,
 };
 
-/// The command a call runs, which must not be blank.
 fn command(arguments: Value) -> Result<String> {
     let ShellArgs { command } = parse(arguments)?;
     ensure!(!command.trim().is_empty(), "a command is required");
@@ -307,8 +263,7 @@ fn command(arguments: Value) -> Result<String> {
 async fn shell(workspace: &Workspace, command: &str, timeout: Duration) -> Result<Output> {
     let mut prepared = process::prepare(SHELL.1, Some(workspace.path()));
     arguments(&mut prepared, command);
-    // `output_bounded` owns a `KillOnDrop` child, so a dropped run takes the
-    // whole group or job down and reaps it.
+    // `output_bounded` owns a `KillOnDrop` child, so a dropped run reaps it.
     let output = tokio::time::timeout(timeout, process::output_bounded(prepared, OUTPUT_LIMIT))
         .await
         .map_err(|_| anyhow::anyhow!("the command exceeded the 60 second limit"))??;
@@ -330,12 +285,8 @@ fn arguments(child: &mut tokio::process::Command, command: &str) {
         let script = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); {command}");
         let encoded: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
         child
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-            ])
+            .args(["-NoLogo", "-NoProfile"])
+            .args(["-NonInteractive", "-EncodedCommand"])
             .arg(STANDARD.encode(encoded));
     } else {
         child.args(["--noprofile", "--norc", "-c", command]);
@@ -356,21 +307,12 @@ mod tests {
         run(workspace, tool(name).expect("a declared tool"), args).await
     }
 
-    fn write_args(path: &str, content: &str, revision: Option<&str>) -> Value {
-        json!({"path": path, "content": content, "revision": revision})
+    fn object(value: &Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
     }
 
-    fn object(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        }
-    }
-
-    /// Each tool declares a name, the card's title, what its call acts on and a
-    /// schema naming that argument, and only the shell runs a command.
     #[test]
-    fn every_tool_declares_its_title_subject_and_schema() {
+    fn tools_declare_and_validate_their_arguments() {
         let expected = [
             ("read", "ファイルを読む", true, Subject::Path),
             ("write", "ファイルを作成・上書きする", false, Subject::Path),
@@ -386,56 +328,43 @@ mod tests {
             ),
         ];
         assert_eq!(tools().len(), expected.len());
-        for (tool, (name, title, read_only, path)) in tools().iter().zip(expected) {
+        for (tool, (name, title, read_only, subject)) in tools().iter().zip(expected) {
             assert_eq!(tool.name, name);
             assert_eq!(tool.title, title);
             assert_eq!(tool.read_only, read_only);
-            assert_eq!(tool.subject, path);
+            assert_eq!(tool.subject, subject);
             let schema = (tool.schema)();
-            assert!(
-                schema["properties"].get(tool.subject.argument()).is_some(),
-                "{name} names an argument its schema has"
-            );
+            assert!(schema["properties"].get(subject.argument()).is_some());
         }
-    }
-
-    /// A command is approved per command, so a call that names none, or a blank
-    /// one, is refused before an approval could be asked for it.
-    #[test]
-    fn a_command_must_be_named_and_not_blank() {
         let shell = tool(SHELL.0).expect("the platform shell");
-        for arguments in [json!({}), json!({"command": ""}), json!({"command": "  "})] {
-            assert!(shell.validate(&object(arguments)).is_err());
+        for (arguments, validate_err, subject_err) in [
+            (json!({}), true, true),
+            (json!({"command": 7}), true, true),
+            (json!({"command": ""}), true, false),
+            (json!({"command": "  "}), true, false),
+        ] {
+            let arguments = object(&arguments);
+            assert_eq!(shell.validate(&arguments).is_err(), validate_err);
+            assert_eq!(shell.subject_of(&arguments).is_err(), subject_err);
         }
-        for arguments in [json!({}), json!({"command": 7})] {
-            assert!(
-                shell.subject_of(&object(arguments)).is_err(),
-                "a command is what the card is bound to"
-            );
-        }
-        let named = object(json!({"command": "cargo test"}));
+        let named = object(&json!({"command": "cargo test"}));
         assert!(shell.validate(&named).is_ok());
-        assert_eq!(
-            shell.subject_of(&named).ok().flatten().as_deref(),
-            Some("cargo test")
-        );
-        // A path the call does not name is nothing to approve, and an argument
-        // the schema does not have is refused.
+        let subject = shell.subject_of(&named).ok().flatten();
+        assert_eq!(subject.as_deref(), Some("cargo test"));
         let read = tool("read").expect("read");
         assert_eq!(read.subject_of(&Map::new()).ok().flatten(), None);
         assert!(read.validate(&Map::new()).is_err());
-        let path = object(json!({"path": "notes.md"}));
-        assert_eq!(
-            read.subject_of(&path).ok().flatten().as_deref(),
-            Some("notes.md")
-        );
+        let path = object(&json!({"path": "notes.md"}));
+        let subject = read.subject_of(&path).ok().flatten();
+        assert_eq!(subject.as_deref(), Some("notes.md"));
     }
 
     #[tokio::test]
     async fn a_read_of_an_image_returns_a_picture() -> Result<()> {
         let (directory, workspace) = workspace()?;
         image::RgbImage::new(2, 3).save(directory.path().join("tiny.png"))?;
-        let output = run_named(&workspace, "read", json!({"path": "tiny.png"})).await?;
+        let args = json!({"path": "tiny.png"});
+        let output = run_named(&workspace, "read", args).await?;
         assert_eq!(output.metadata, json!({"path": "tiny.png"}));
         let picture = output.image.expect("an image read must carry a picture");
         assert_eq!((picture.width, picture.height), (2, 3));
@@ -446,87 +375,55 @@ mod tests {
     #[tokio::test]
     async fn a_write_requires_the_revision_that_was_read() -> Result<()> {
         let (directory, workspace) = workspace()?;
-        run_named(&workspace, "write", write_args("notes.md", "before", None)).await?;
-        let read = run_named(&workspace, "read", json!({"path": "notes.md"})).await?;
+        let path = directory.path().join("notes.md");
+        let args = json!({"path": "notes.md", "content": "before", "revision": null});
+        run_named(&workspace, "write", args).await?;
+        let args = json!({"path": "notes.md"});
+        let read = run_named(&workspace, "read", args).await?;
         let revision = read.metadata["revision"].as_str().expect("a revision");
         let revision = revision.to_owned();
-        std::fs::write(directory.path().join("notes.md"), "changed by user")?;
-        let stale = run_named(
-            &workspace,
-            "write",
-            write_args("notes.md", "overwrite", Some(&revision)),
-        )
-        .await;
-        assert_eq!(
-            stale.map(|_| ()).unwrap_err().to_string(),
-            "file contents changed since the last read"
-        );
-        assert!(
-            run_named(&workspace, "write", write_args("notes.md", "create", None))
-                .await
-                .is_err(),
-            "an existing file is never replaced without its revision"
-        );
-        assert_eq!(
-            std::fs::read_to_string(directory.path().join("notes.md"))?,
-            "changed by user"
-        );
+        std::fs::write(&path, "changed by user")?;
+        let args = json!({"path": "notes.md", "content": "overwrite", "revision": revision});
+        let stale = run_named(&workspace, "write", args).await;
+        let error = stale.unwrap_err().to_string();
+        assert_eq!(error, "file contents changed since the last read");
+        let args = json!({"path": "notes.md", "content": "create", "revision": null});
+        assert!(run_named(&workspace, "write", args).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "changed by user");
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_command_runs_inside_the_workspace_root() -> Result<()> {
+    async fn a_command_runs_in_the_workspace_and_stops_at_the_deadline() -> Result<()> {
         let (directory, workspace) = workspace()?;
         std::fs::write(directory.path().join("marker.txt"), "inside")?;
         #[cfg(windows)]
-        let command = "Get-Content -Raw marker.txt";
+        let (read_marker, sleep) = ("Get-Content -Raw marker.txt", "Start-Sleep -Seconds 30");
         #[cfg(unix)]
-        let command = "cat marker.txt";
-        let output = run_named(&workspace, SHELL.0, json!({"command": command})).await?;
-        assert!(
-            output.metadata["stdout"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("inside"),
-            "{}",
-            output.metadata
-        );
+        let (read_marker, sleep) = ("cat marker.txt", "sleep 30");
+        let args = json!({"command": read_marker});
+        let output = run_named(&workspace, SHELL.0, args).await?;
+        let stdout = output.metadata["stdout"].as_str().unwrap_or_default();
+        assert!(stdout.contains("inside"), "{}", output.metadata);
         assert_eq!(output.metadata["exit_code"], 0);
         assert_eq!(output.metadata["success"], true);
+        let stopped = shell(&workspace, sleep, Duration::from_millis(300)).await;
+        let error = stopped.unwrap_err().to_string();
+        assert_eq!(error, "the command exceeded the 60 second limit");
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_command_is_stopped_at_the_deadline() -> Result<()> {
-        let (_directory, workspace) = workspace()?;
-        #[cfg(windows)]
-        let command = "Start-Sleep -Seconds 30";
-        #[cfg(unix)]
-        let command = "sleep 30";
-        let stopped = shell(&workspace, command, Duration::from_millis(300)).await;
-        assert_eq!(
-            stopped.map(|_| ()).unwrap_err().to_string(),
-            "the command exceeded the 60 second limit"
-        );
-        Ok(())
-    }
-
-    /// Every tool but a read of text is a change: the table is what the host
-    /// reads to decide whether a person is asked.
     #[tokio::test]
     async fn a_search_reports_matches_and_a_read_numbers_its_lines() -> Result<()> {
         let (directory, workspace) = workspace()?;
         std::fs::write(directory.path().join("notes.txt"), "one\ntwo\n")?;
-        let found = run_named(&workspace, "grep", json!({"pattern": "two"})).await?;
+        let args = json!({"pattern": "two"});
+        let found = run_named(&workspace, "grep", args).await?;
         assert_eq!(found.metadata["entries"][0]["line"], 2);
         let listed = run_named(&workspace, "ls", json!({})).await?;
         assert!(listed.metadata["entries"].as_array().is_some());
-        let read = run_named(
-            &workspace,
-            "read",
-            json!({"path": "notes.txt", "offset": 2, "limit": 200}),
-        )
-        .await?;
+        let args = json!({"path": "notes.txt", "offset": 2, "limit": 200});
+        let read = run_named(&workspace, "read", args).await?;
         assert_eq!(read.metadata["text"], "two\n");
         assert_eq!(read.metadata["next_offset"], Value::Null);
         Ok(())
