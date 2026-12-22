@@ -222,7 +222,7 @@ impl Manifest {
             );
             if let Some(api) = &provider.api {
                 ensure!(
-                    crate::model::presets::adapter_of(api).is_some(),
+                    crate::model::adapters::adapter_of(api).is_some(),
                     "provider {} names an unknown api",
                     provider.id
                 );

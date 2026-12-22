@@ -261,12 +261,13 @@ fn bare(id: &str) -> String {
 }
 
 pub(super) fn vendor(connection: &Connection) -> Option<&'static str> {
+    use super::adapters::AdapterKind;
     let host = url::Url::parse(&connection.endpoint).ok()?;
-    match (connection.adapter.as_str(), host.host_str()?) {
-        ("openrouter", "openrouter.ai") => Some("openrouter"),
-        ("anthropic", "api.anthropic.com") => Some("anthropic"),
-        ("gemini", "generativelanguage.googleapis.com") => Some("google"),
-        ("openai", _) | (_, "api.openai.com") => Some("openai"),
+    match (AdapterKind::parse(&connection.adapter), host.host_str()?) {
+        (Some(AdapterKind::OpenRouter), "openrouter.ai") => Some("openrouter"),
+        (Some(AdapterKind::Anthropic), "api.anthropic.com") => Some("anthropic"),
+        (Some(AdapterKind::Gemini), "generativelanguage.googleapis.com") => Some("google"),
+        (Some(AdapterKind::OpenAi), _) | (_, "api.openai.com") => Some("openai"),
         (_, "api.ai.sakura.ad.jp") => Some("sakura"),
         _ => None,
     }

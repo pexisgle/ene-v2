@@ -1,29 +1,28 @@
 //! The providers the host ships with, and those enabled plugins add.
 //!
-//! A built-in provider is named by its connection `adapter`: `openai`
-//! (OpenAI's own API), `openai-compatible` (any other server that speaks its
-//! protocol, on the API its options name), `openrouter`, `anthropic`, `gemini`, `sakura`
-//! (OpenAI-compatible with its own quirks; its speech is VOICEVOX-compatible),
-//! `voicevox` and `raw` (a local endpoint that turns a WAV body into text).
-//! A plugin's command provider uses the adapter `plugin`.
-use crate::plugins::{Installed, manifest::Modality};
-use ene_rpc::{ModelKind, ProviderKind, ProviderList, ProviderPreset, model_selection::Role};
+//! A built-in provider is one row per service, serving every kind of model that
+//! service answers, and named by the connection `adapter` the table in
+//! [`super::adapters`] gives it. A plugin's command provider uses the adapter
+//! `plugin`.
+use crate::{
+    model::adapters::{AdapterKind, adapter_of},
+    plugins::{Installed, manifest::Modality},
+};
+use ene_rpc::{ModelKind, ProviderKind, ProviderList, ProviderPreset};
 
-/// The kinds of model a preset serves, one row per kind.
+/// The kinds of model a preset serves: the service's own set, and all of them
+/// for a service that answers every role.
 const LANGUAGE: &[ModelKind] = &[ModelKind::Language];
-const EMBEDDING: &[ModelKind] = &[ModelKind::Embedding];
 const SYNTHESIS: &[ModelKind] = &[ModelKind::Synthesis];
 const TRANSCRIPTION: &[ModelKind] = &[ModelKind::Transcription];
-
-/// The kinds the host's own local runtime can serve.
-const LOCAL_KINDS: &[ModelKind] = &[
+const EVERY_KIND: &[ModelKind] = &[
     ModelKind::Language,
     ModelKind::Embedding,
     ModelKind::Synthesis,
     ModelKind::Transcription,
 ];
 
-const OPENAI: &str = "https://api.openai.com/v1";
+pub(super) const OPENAI: &str = "https://api.openai.com/v1";
 const SAKURA: &str = "https://api.ai.sakura.ad.jp/v1";
 const GEMINI: &str = "https://generativelanguage.googleapis.com";
 const LOCAL: &str = "http://localhost:8000/v1";
@@ -31,205 +30,102 @@ const LOCAL: &str = "http://localhost:8000/v1";
 /// (label, adapter, endpoint, signup page, model kinds)
 type Row = (
     &'static str,
-    &'static str,
+    AdapterKind,
     &'static str,
     &'static str,
     &'static [ModelKind],
 );
 
+/// One row per service, in the order the owner sees them: the first preset of
+/// each role is the one a new assignment starts from, so a conversation starts
+/// on OpenRouter and a voice on the host's own runtime.
 const BUILT_IN: &[Row] = &[
     (
         "OpenRouter",
-        "openrouter",
+        AdapterKind::OpenRouter,
         "https://openrouter.ai/api/v1",
         "https://openrouter.ai/keys",
         LANGUAGE,
     ),
     (
-        "OpenAI",
-        "openai",
-        OPENAI,
-        "https://platform.openai.com/api-keys",
-        LANGUAGE,
+        "ローカル（ene 管理）",
+        AdapterKind::Local,
+        crate::local::ENDPOINT,
+        "",
+        EVERY_KIND,
     ),
     (
         "Anthropic",
-        "anthropic",
+        AdapterKind::Anthropic,
         "https://api.anthropic.com",
         "https://console.anthropic.com/",
         LANGUAGE,
     ),
     (
+        "OpenAI",
+        AdapterKind::OpenAi,
+        OPENAI,
+        "https://platform.openai.com/api-keys",
+        EVERY_KIND,
+    ),
+    (
         "Google Gemini",
-        "gemini",
+        AdapterKind::Gemini,
         GEMINI,
         "https://aistudio.google.com/apikey",
-        LANGUAGE,
+        &[
+            ModelKind::Language,
+            ModelKind::Synthesis,
+            ModelKind::Transcription,
+        ],
     ),
     (
         "さくらのAI Engine",
-        "sakura",
+        AdapterKind::Sakura,
         SAKURA,
         "https://www.sakura.ad.jp/aipf/",
-        LANGUAGE,
+        EVERY_KIND,
     ),
     (
         "Ollama（ローカル）",
-        "openai-compatible",
+        AdapterKind::Compatible,
         "http://127.0.0.1:11434/v1",
         "",
         LANGUAGE,
     ),
-    ("OpenAI 互換", "openai-compatible", LOCAL, "", LANGUAGE),
     (
-        "ローカル（ene 管理）",
-        crate::local::ADAPTER,
-        crate::local::ENDPOINT,
-        "",
-        LOCAL_KINDS,
-    ),
-    (
-        "さくらのAI Engine Embedding",
-        "sakura",
-        SAKURA,
-        "https://www.sakura.ad.jp/aipf/",
-        EMBEDDING,
-    ),
-    (
-        "OpenAI Embedding",
-        "openai",
-        OPENAI,
-        "https://platform.openai.com/api-keys",
-        EMBEDDING,
-    ),
-    (
-        "OpenAI 互換 Embedding",
-        "openai-compatible",
+        "OpenAI 互換",
+        AdapterKind::Compatible,
         LOCAL,
         "",
-        EMBEDDING,
+        EVERY_KIND,
     ),
     (
         "VOICEVOX 互換（URL を指定）",
-        "voicevox",
+        AdapterKind::Voicevox,
         "http://127.0.0.1:50021",
         "https://voicevox.hiroshiba.jp/",
         SYNTHESIS,
     ),
     (
         "Irodori-TTS（ローカル）",
-        "openai-compatible",
+        AdapterKind::Compatible,
         "http://127.0.0.1:8088/v1",
         "https://github.com/Aratako/Irodori-TTS",
         SYNTHESIS,
     ),
     (
-        "さくらのAI Engine TTS",
-        "sakura",
-        SAKURA,
-        "https://www.sakura.ad.jp/aipf/",
-        SYNTHESIS,
-    ),
-    (
-        "OpenAI TTS",
-        "openai",
-        OPENAI,
-        "https://platform.openai.com/api-keys",
-        SYNTHESIS,
-    ),
-    (
-        "Google Gemini TTS",
-        "gemini",
-        GEMINI,
-        "https://aistudio.google.com/apikey",
-        SYNTHESIS,
-    ),
-    ("OpenAI 互換 TTS", "openai-compatible", LOCAL, "", SYNTHESIS),
-    (
-        "さくらのAI Engine STT",
-        "sakura",
-        SAKURA,
-        "https://www.sakura.ad.jp/aipf/",
-        TRANSCRIPTION,
-    ),
-    (
-        "OpenAI Whisper",
-        "openai",
-        OPENAI,
-        "https://platform.openai.com/api-keys",
-        TRANSCRIPTION,
-    ),
-    (
-        "Google Gemini STT",
-        "gemini",
-        GEMINI,
-        "https://aistudio.google.com/apikey",
-        TRANSCRIPTION,
-    ),
-    (
         "ローカル Raw STT",
-        "raw",
+        AdapterKind::Raw,
         "http://127.0.0.1:8080",
-        "",
-        TRANSCRIPTION,
-    ),
-    (
-        "OpenAI 互換 STT",
-        "openai-compatible",
-        LOCAL,
         "",
         TRANSCRIPTION,
     ),
 ];
 
-/// The adapter a plugin's declared `api` selects. A plugin's own server only
-/// speaks OpenAI's protocol, so `openai` there is `openai-compatible`.
-pub(crate) fn adapter_of(api: &str) -> Option<&'static str> {
-    match api {
-        "openai" => Some("openai-compatible"),
-        _ => ["anthropic", "gemini", "voicevox"]
-            .into_iter()
-            .find(|known| *known == api),
-    }
-}
-
-/// Whether `adapter` names a built-in provider.
-pub(crate) fn is_adapter(adapter: &str) -> bool {
-    [
-        "openai",
-        "openai-compatible",
-        "openrouter",
-        "anthropic",
-        "gemini",
-        "sakura",
-        "voicevox",
-        "raw",
-        crate::local::ADAPTER,
-    ]
-    .contains(&adapter)
-}
-
-/// The vector width a known embedding model answers with; zero when unknown.
-pub(crate) fn embedding_width(adapter: &str, endpoint: &str, model: &str) -> u32 {
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
-    match (adapter, name.as_str()) {
-        (crate::local::ADAPTER, _) => {
-            crate::local::catalog::spec(&name).map_or(0, |spec| spec.dimensions)
-        }
-        ("sakura", "qwen3-embedding-4b") => 2560,
-        ("sakura", _) => 1024,
-        ("openai", _) if endpoint.trim_end_matches('/') == OPENAI => 1536,
-        _ => 0,
-    }
-}
-
 fn preset(
     label: &str,
-    adapter: &str,
+    kind: AdapterKind,
     endpoint: &str,
     signup: &str,
     kinds: &[ModelKind],
@@ -237,22 +133,17 @@ fn preset(
     ProviderPreset {
         kind: ProviderKind::Model.into(),
         label: label.into(),
-        adapter: adapter.into(),
+        adapter: kind.as_str().into(),
         endpoint: endpoint.into(),
         signup_url: signup.into(),
-        roles: roles(kinds).into_iter().map(Into::into).collect(),
-        options_json: if adapter == "raw" {
-            r#"{"path":"/asr"}"#.into()
-        } else {
-            String::new()
-        },
+        roles: kinds
+            .iter()
+            .flat_map(|kind| kind.roles())
+            .map(Into::into)
+            .collect(),
+        options_json: kind.options_json().into(),
         ..Default::default()
     }
-}
-
-/// The roles a preset serving `kinds` fills, in the order the owner sees them.
-fn roles(kinds: &[ModelKind]) -> Vec<Role> {
-    kinds.iter().flat_map(|kind| kind.roles()).collect()
 }
 
 /// The kind of model a plugin's declared modality serves.
@@ -269,32 +160,29 @@ fn kind_of(modality: Modality) -> ModelKind {
 pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
     let mut presets: Vec<_> = BUILT_IN
         .iter()
-        .map(|(label, adapter, endpoint, signup, kinds)| {
-            preset(label, adapter, endpoint, signup, kinds)
-        })
+        .map(|(label, kind, endpoint, signup, kinds)| preset(label, *kind, endpoint, signup, kinds))
         .collect();
     for plugin in plugins {
         for provider in &plugin.manifest.providers {
-            let adapter = provider
+            let kind = provider
                 .api
                 .as_deref()
                 .and_then(adapter_of)
-                .unwrap_or("plugin");
-            for kind in &provider.kinds {
-                let mut row = preset(
-                    &provider.name,
-                    adapter,
-                    &provider.endpoint,
-                    &provider.signup_url,
-                    &[kind_of(*kind)],
-                );
-                row.suggested_models.clone_from(&provider.models);
-                if adapter == "plugin" {
-                    row.plugin_id.clone_from(&plugin.record.id);
-                    row.provider.clone_from(&provider.id);
-                }
-                presets.push(row);
+                .unwrap_or(AdapterKind::Plugin);
+            let kinds: Vec<ModelKind> = provider.kinds.iter().map(|kind| kind_of(*kind)).collect();
+            let mut row = preset(
+                &provider.name,
+                kind,
+                &provider.endpoint,
+                &provider.signup_url,
+                &kinds,
+            );
+            row.suggested_models.clone_from(&provider.models);
+            if kind == AdapterKind::Plugin {
+                row.plugin_id.clone_from(&plugin.record.id);
+                row.provider.clone_from(&provider.id);
             }
+            presets.push(row);
         }
         for agent in &plugin.manifest.agents {
             let Ok((command, args)) = agent.command.resolve(&plugin.dir) else {
@@ -320,6 +208,8 @@ pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
 
 #[cfg(test)]
 mod tests {
+    use ene_rpc::model_selection::Role;
+
     use super::*;
 
     #[test]
@@ -345,6 +235,14 @@ mod tests {
             .find(|p| p.label == "OpenAI")
             .expect("openai");
         assert!(openai.roles.contains(&Role::QuickReply.into()));
+        // A service is one row, however many kinds it serves.
+        assert_eq!(
+            list.presets.iter().filter(|p| p.label == "OpenAI").count(),
+            1
+        );
+        assert!(openai.roles.contains(&Role::Embedding.into()));
+        assert!(openai.roles.contains(&Role::Synthesis.into()));
+        assert!(openai.roles.contains(&Role::Transcription.into()));
         // The host's own engine comes first; another VOICEVOX by its URL.
         assert_eq!(
             for_role(Role::Synthesis).next().map(|p| p.adapter.as_str()),
@@ -358,10 +256,10 @@ mod tests {
         assert_eq!(irodori.adapter, "openai-compatible");
         assert_eq!(irodori.endpoint, "http://127.0.0.1:8088/v1");
         assert_eq!(irodori.signup_url, "https://github.com/Aratako/Irodori-TTS");
-        assert!(for_role(Role::Transcription).any(|p| p.adapter == "raw"));
-        assert_eq!(
-            embedding_width("sakura", SAKURA, "sakura/qwen3-embedding-4b"),
-            2560
-        );
+        // A raw transcription endpoint answers on the path its preset names.
+        let raw = for_role(Role::Transcription)
+            .find(|p| p.adapter == "raw")
+            .expect("raw");
+        assert_eq!(raw.options_json, r#"{"path":"/asr"}"#);
     }
 }

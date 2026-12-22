@@ -14,7 +14,7 @@ mod rpc;
 
 pub(crate) use hooks::{before_speech, before_tool, character, mask_perception, observe_tool};
 pub(crate) use manifest::Manifest;
-pub(crate) use provider::{PluginProvider, Processes};
+pub(crate) use provider::{PluginProvider, Processes, SpeechStream};
 
 use crate::{
     actor::{Actor, Host},

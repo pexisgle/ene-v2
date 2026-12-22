@@ -23,7 +23,7 @@
 //! transport the model's own requests use, is bounded in size and time, and
 //! nothing it answers is logged.
 
-use super::catalog::vendor;
+use super::{adapters::AdapterKind, catalog::vendor};
 use ene_rpc::Connection;
 use rig_core::http_client::DynHttpClient;
 use std::{
@@ -150,7 +150,8 @@ pub(crate) fn defined(manual: Option<u32>, declared: u32) -> Resolved {
 /// server on a host no vendor maps. A known vendor's catalog row is already
 /// what the server would report.
 fn askable(connection: &Connection) -> bool {
-    connection.adapter == "openai-compatible" && vendor(connection).is_none()
+    AdapterKind::parse(&connection.adapter) == Some(AdapterKind::Compatible)
+        && vendor(connection).is_none()
 }
 
 /// One connection's server, asked about the models it serves.

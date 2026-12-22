@@ -101,7 +101,7 @@ impl Actor {
         {
             return Err(crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject));
         }
-        crate::model::CompatibleApi::of(&value)?;
+        crate::model::route(&value)?;
         let stored = store::get::<w::Connection>(&mut db, "connection", &value.id).await?;
         let moved = stored.is_some_and(|stored| destination(&stored) != destination(&value));
         if moved {
@@ -278,9 +278,10 @@ pub(crate) fn validate_profile(profile: &w::Profile) -> Result<()> {
 /// connection's endpoint is one its package may reach, so a wrong URL is
 /// reported when it is saved rather than on first use.
 fn check_kind(value: &w::Connection) -> Result<()> {
-    match value.kind.as_known() {
-        Some(w::ProviderKind::McpHttp) => check_endpoint(&value.endpoint).map(drop),
-        Some(w::ProviderKind::Model) if value.adapter == "plugin" => {
+    use crate::model::adapters::AdapterKind;
+    match (value.kind.as_known(), AdapterKind::parse(&value.adapter)) {
+        (Some(w::ProviderKind::McpHttp), _) => check_endpoint(&value.endpoint).map(drop),
+        (Some(w::ProviderKind::Model), Some(AdapterKind::Plugin)) => {
             if value.plugin_id.is_empty() || value.provider.is_empty() {
                 return Err(crate::error::reject(
                     ene_rpc::ErrorReason::IncompleteConnection,
@@ -291,17 +292,15 @@ fn check_kind(value: &w::Connection) -> Result<()> {
             }
             check_endpoint(&value.endpoint).map(drop)
         }
-        Some(w::ProviderKind::Model) if value.adapter == crate::local::ADAPTER => {
+        (Some(w::ProviderKind::Model), Some(AdapterKind::Local)) => {
             if value.endpoint == crate::local::ENDPOINT {
                 Ok(())
             } else {
                 Err(invalid("a local connection keeps its managed endpoint"))
             }
         }
-        Some(w::ProviderKind::Model) if crate::model::presets::is_adapter(&value.adapter) => {
-            check_endpoint(&value.endpoint).map(drop)
-        }
-        Some(w::ProviderKind::McpStdio | w::ProviderKind::Agent)
+        (Some(w::ProviderKind::Model), Some(_)) => check_endpoint(&value.endpoint).map(drop),
+        (Some(w::ProviderKind::McpStdio | w::ProviderKind::Agent), _)
             if !value.command.trim().is_empty() =>
         {
             Ok(())
