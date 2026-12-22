@@ -15,7 +15,7 @@ pub(crate) mod recommend;
 mod source;
 mod supervisor;
 
-use crate::error::{ApiError, invalid, missing};
+use crate::error::{ApiError, Rejected, invalid, missing};
 use anyhow::{Context as _, Result, bail};
 use budget::{Budget, Level};
 use catalog::{Engine, Spec, Use};
@@ -87,7 +87,7 @@ struct Job {
     done: u64,
     total: u64,
     running: bool,
-    error: String,
+    reason: w::ErrorReason,
     cancel: Option<CancellationToken>,
 }
 
@@ -255,10 +255,7 @@ impl Local {
             self.0.servers.on_demand_mb().await
         };
         if available + reclaimable < memory_mb + START_RESERVE_MB {
-            bail!(ApiError(
-                ErrorCode::ResourceExhausted,
-                "not enough free memory to start the local model now"
-            ));
+            bail!(crate::error::reject(w::ErrorReason::MemoryInsufficient));
         }
         Ok(())
     }
@@ -375,10 +372,10 @@ impl Local {
                         } else {
                             0
                         },
-                        error: if mine {
-                            job.error.clone()
+                        reason: if mine {
+                            job.reason.into()
                         } else {
-                            String::new()
+                            w::ErrorReason::Unspecified.into()
                         },
                         stage: if mine && job.running {
                             job.stage.clone()
@@ -405,10 +402,7 @@ impl Local {
     ) -> Result<(u64, CancellationToken)> {
         let mut job = self.0.job.lock();
         if job.running {
-            bail!(ApiError(
-                ErrorCode::Aborted,
-                "another local runtime job is running"
-            ));
+            bail!(crate::error::reject(w::ErrorReason::Busy));
         }
         let cancel = shutdown.child_token();
         *job = Job {
@@ -453,14 +447,13 @@ impl Local {
         match failure {
             None => {
                 "完了".clone_into(&mut job.stage);
-                job.error.clear();
+                job.reason = w::ErrorReason::Unspecified;
             }
             Some(error) => {
-                job.error = match error.downcast_ref::<ApiError>() {
-                    Some(ApiError(_, message)) => (*message).to_owned(),
-                    None => "local runtime job failed".to_owned(),
-                };
-                tracing::warn!("local runtime job failed");
+                job.reason = error
+                    .downcast_ref::<Rejected>()
+                    .map_or(w::ErrorReason::InstallFailed, |rejected| rejected.0);
+                tracing::warn!("local runtime job failed: {error}");
             }
         }
     }
@@ -530,17 +523,11 @@ impl Local {
             plan.backend = backend;
         }
         if plan.choices.is_empty() {
-            bail!(ApiError(
-                ErrorCode::ResourceExhausted,
-                "this machine has too little memory for the chosen roles"
-            ));
+            bail!(crate::error::reject(w::ErrorReason::MemoryInsufficient));
         }
         let needed: u64 = plan.download_mb;
         if hardware.disk_free_mb > 0 && hardware.disk_free_mb < needed + 512 {
-            bail!(ApiError(
-                ErrorCode::ResourceExhausted,
-                "not enough free disk space for the local models"
-            ));
+            bail!(crate::error::reject(w::ErrorReason::DiskFull));
         }
         let target = source::Target {
             os: hardware.os.clone(),
@@ -573,8 +560,7 @@ impl Local {
                     break;
                 }
                 if !prebuilt(engine, &target) {
-                    bail!(ApiError(
-                        ErrorCode::FailedPrecondition,
+                    bail!(crate::error::reject(w::ErrorReason::NoPrebuiltServer).context(
                         "no prebuilt server for this platform; set ENE_HOST_LLAMA_SERVER, ENE_HOST_WHISPER_SERVER, ENE_HOST_SPEECH_SERVER or ENE_HOST_VOICEVOX_ENGINE"
                     ));
                 }
@@ -831,10 +817,7 @@ impl Local {
     /// Deletes an installed model and stops its server.
     pub(crate) async fn remove_model(&self, id: &str) -> Result<()> {
         if self.0.job.lock().running {
-            bail!(ApiError(
-                ErrorCode::Aborted,
-                "wait for the running local runtime job"
-            ));
+            bail!(crate::error::reject(w::ErrorReason::Busy));
         }
         self.0.servers.stop(|running| running.model == id).await;
         if self.0.installed.lock().models.remove(id).is_none() {

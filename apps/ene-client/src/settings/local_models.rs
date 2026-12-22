@@ -45,16 +45,17 @@ pub(super) fn page(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     let select = widgets::deferred_value(cx, |window, level: &String, _, cx| {
         window.apply_settings(Action::ResourceLevel(level.clone()), cx);
     });
+    let connection = local_connection(settings).to_owned();
     let update = widgets::action_button(
         "local-update",
         "エンジンを更新",
         Tone::Ghost,
         cx,
-        |window, _, cx| {
+        move |window, _, cx| {
             window.apply_settings(
                 Action::Install(w::InstallRequest {
                     target: Some(w::ModelRef {
-                        connection_id: LOCAL_CONNECTION.into(),
+                        connection_id: connection.clone(),
                         ..Default::default()
                     })
                     .into(),
@@ -98,43 +99,4 @@ pub(super) fn page(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                 .child(div().text_xs().text_color(theme.ink_muted).child(help)),
         )
         .into_any_element()
-}
-
-/// The connection to the host's own runtime, which the host keeps from the start.
-pub(crate) const LOCAL_CONNECTION: &str = "ene-local";
-
-/// Explains a host failure in Japanese, leaving unknown messages as sent.
-pub(crate) fn explain(message: &str) -> &str {
-    match message {
-        "download cancelled" | "local server start cancelled" => "キャンセルしました。",
-        "downloaded file does not match its published checksum" => {
-            "ダウンロードしたファイルが公開されているチェックサムと一致しません。もう一度お試しください。"
-        }
-        "not enough free disk space for the local models" => "ディスクの空き容量が足りません。",
-        "this machine has too little memory for the chosen roles" => {
-            "この環境のメモリでは選んだモデルを動かせません。"
-        }
-        "download source unreachable" | "download interrupted" => {
-            "ダウンロード先に接続できません。ネットワークを確認して、もう一度お試しください。"
-        }
-        "local server failed to start; the model may not fit in memory" => {
-            "ローカルサーバーを起動できませんでした。メモリが足りない可能性があります。"
-        }
-        "another local runtime job is running" => "ほかのダウンロードが終わるまでお待ちください。",
-        message if message.starts_with("no prebuilt server") => {
-            "この環境向けのビルド済みサーバーがありません。ENE_HOST_LLAMA_SERVER などの環境変数でサーバーを指定してください。"
-        }
-        _ => message,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_failures_read_in_japanese() {
-        assert_eq!(explain("download cancelled"), "キャンセルしました。");
-        assert_eq!(explain("something new"), "something new");
-    }
 }

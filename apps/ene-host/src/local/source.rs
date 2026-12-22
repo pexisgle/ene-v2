@@ -12,6 +12,7 @@ use super::{
     hardware::{Backend, parse_version},
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use ene_rpc::ErrorReason;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -98,7 +99,10 @@ pub(crate) async fn release(
     recent
         .iter()
         .find_map(|release| assemble(engine, release, target).ok())
-        .context("no prebuilt server for this platform and backend")
+        .ok_or(ErrorReason::NoPrebuiltServer)
+        .map_err(crate::error::reject)
+        // The detail stays in the log: the client shows its own words.
+        .with_context(|| format!("no prebuilt server for {engine:?} on this platform and backend"))
 }
 
 /// The build a `nightly-tag.txt` names.
@@ -140,7 +144,9 @@ fn assemble(engine: Engine, release: &GithubRelease, target: &Target) -> Result<
         .map(|asset| asset.name.as_str())
         .collect();
     let wanted = select(engine, target, &names)
-        .context("no prebuilt server for this platform and backend")?;
+        .ok_or(ErrorReason::NoPrebuiltServer)
+        .map_err(crate::error::reject)
+        .with_context(|| format!("no prebuilt server for {engine:?} in {}", release.tag_name))?;
     let mut assets = Vec::new();
     for name in wanted {
         let asset = release

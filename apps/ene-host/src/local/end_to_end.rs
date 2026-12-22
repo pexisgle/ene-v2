@@ -142,8 +142,22 @@ async fn a_setup_job_refuses_a_second_one_and_ends_when_cancelled() -> Result<()
     local.finish(generation, Some(&anyhow::anyhow!("cancelled")));
     let job = local.0.job.lock().clone();
     assert!(!job.running);
-    assert_eq!(job.error, "local runtime job failed");
+    // A failure with no reason of its own is an install failure: its text
+    // never reaches the client.
+    assert_eq!(job.reason, ene_rpc::ErrorReason::InstallFailed);
     assert!(local.begin("m", "next", &shutdown).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_that_knows_why_it_failed_keeps_its_reason() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let local = Local::new(state.path())?;
+    let shutdown = CancellationToken::new();
+    let (generation, _) = local.begin("m", "testing", &shutdown)?;
+    let failure = crate::error::reject(ene_rpc::ErrorReason::DiskFull);
+    local.finish(generation, Some(&failure));
+    assert_eq!(local.0.job.lock().reason, ene_rpc::ErrorReason::DiskFull);
     Ok(())
 }
 

@@ -54,40 +54,8 @@ impl Processes {
         if pid == me || self.0.lock().is_ok_and(|pids| pids.contains(&pid)) {
             return true;
         }
-        descendant(pid, me)
+        ene_platform_os::process::descendant(pid, me)
     }
-}
-
-/// Whether `pid` runs under `ancestor`, by walking Linux's parent links. Other
-/// systems cannot tell, so only the processes this desktop started are known.
-#[cfg(target_os = "linux")]
-fn descendant(pid: u32, ancestor: u32) -> bool {
-    let mut current = pid;
-    for _ in 0..32 {
-        let Some(parent) = parent_of(current) else {
-            return false;
-        };
-        if parent == ancestor {
-            return true;
-        }
-        if parent == 0 || parent == current {
-            return false;
-        }
-        current = parent;
-    }
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn parent_of(pid: u32) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status.lines().find(|line| line.starts_with("PPid:"))?;
-    line["PPid:".len()..].trim().parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn descendant(_pid: u32, _ancestor: u32) -> bool {
-    false
 }
 
 /// Stops a script call's own work when the call ends, however it ends: `play`

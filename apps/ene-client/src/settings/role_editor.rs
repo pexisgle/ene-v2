@@ -23,9 +23,21 @@ const PICTURES: [&str; 3] = ["自動", "渡す", "渡さない"];
 
 const PICTURES_LABEL: &str = "画像（画面のスクリーンショットなど）";
 
+/// Whether `preset` is the one that serves `connection`: the same kind,
+/// adapter, plugin and provider. A built-in preset and its connection leave the
+/// last two empty, and a plugin's carry both.
+pub(super) fn describes(preset: &w::ProviderPreset, connection: &w::Connection) -> bool {
+    preset.kind.as_known() == connection.kind.as_known()
+        && preset.adapter == connection.adapter
+        && preset.plugin_id == connection.plugin_id
+        && preset.provider == connection.provider
+}
+
+/// Whether a connection serves `role`: the host lists a preset for every
+/// connection it offers, including the ones enabled plugins add, so a
+/// connection without one serves nothing.
 pub(super) fn available(
     presets: &[w::ProviderPreset],
-    plugins: &[w::Plugin],
     connection: &w::Connection,
     role: Role,
 ) -> bool {
@@ -33,23 +45,9 @@ pub(super) fn available(
         return false;
     }
     match connection.kind.as_known() {
-        Some(w::ProviderKind::Model) => {
-            let plugin = connection.adapter == "plugin";
-            if plugin
-                && !plugins
-                    .iter()
-                    .any(|p| p.enabled && p.id == connection.plugin_id)
-            {
-                return false;
-            }
-            presets.iter().any(|preset| {
-                preset.adapter == connection.adapter
-                    && (!plugin
-                        || (preset.plugin_id == connection.plugin_id
-                            && preset.provider == connection.provider))
-                    && preset.roles.contains(&role.into())
-            })
-        }
+        Some(w::ProviderKind::Model) => presets
+            .iter()
+            .any(|preset| describes(preset, connection) && preset.roles.contains(&role.into())),
         _ => false,
     }
 }
@@ -734,8 +732,12 @@ fn install_row(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> Opti
         ),
     };
     let mut status = install_text(install);
-    if !install.error.is_empty() {
-        status = format!("{status}　前回の失敗: {}", super::explain(&install.error));
+    let failed = install
+        .reason
+        .as_known()
+        .filter(|reason| *reason != w::ErrorReason::Unspecified);
+    if let Some(reason) = failed {
+        status = format!("{status}　前回の失敗: {}", crate::network::explain(reason));
     }
     if !model.license.is_empty() {
         status = format!(
@@ -776,18 +778,15 @@ mod tests {
 
     #[test]
     fn only_model_connections_can_be_assigned_and_voicevox_only_serves_synthesis() {
-        let installed = [w::Plugin {
-            id: "speech".into(),
-            enabled: true,
-            ..Default::default()
-        }];
         let presets = [
             w::ProviderPreset {
+                kind: w::ProviderKind::Model.into(),
                 adapter: "voicevox".into(),
                 roles: vec![Role::Synthesis.into()],
                 ..Default::default()
             },
             w::ProviderPreset {
+                kind: w::ProviderKind::Model.into(),
                 adapter: "plugin".into(),
                 plugin_id: "speech".into(),
                 provider: "tts".into(),
@@ -795,36 +794,49 @@ mod tests {
                 ..Default::default()
             },
         ];
-        for (kind, adapter, plugin_id, dialogue, synthesis) in [
-            (w::ProviderKind::McpStdio, "", "", false, false),
-            (w::ProviderKind::Agent, "", "", false, false),
-            (w::ProviderKind::Model, "voicevox", "", false, true),
-            (w::ProviderKind::Model, "plugin", "speech", false, true),
-            (w::ProviderKind::Model, "plugin", "missing", false, false),
+        // A plugin's connection names the plugin and provider its preset names;
+        // a built-in one leaves both empty.
+        for (kind, adapter, plugin_id, provider, dialogue, synthesis) in [
+            (w::ProviderKind::McpStdio, "", "", "", false, false),
+            (w::ProviderKind::Agent, "", "", "", false, false),
+            (w::ProviderKind::Model, "voicevox", "", "", false, true),
+            (
+                w::ProviderKind::Model,
+                "plugin",
+                "speech",
+                "tts",
+                false,
+                true,
+            ),
+            (
+                w::ProviderKind::Model,
+                "plugin",
+                "missing",
+                "tts",
+                false,
+                false,
+            ),
+            (
+                w::ProviderKind::Model,
+                "plugin",
+                "speech",
+                "stt",
+                false,
+                false,
+            ),
         ] {
             let mut connection = w::Connection {
                 kind: kind.into(),
                 adapter: adapter.into(),
                 plugin_id: plugin_id.into(),
-                provider: "tts".into(),
+                provider: provider.into(),
                 enabled: true,
                 ..Default::default()
             };
-            assert_eq!(
-                available(&presets, &installed, &connection, Role::Dialogue),
-                dialogue
-            );
-            assert_eq!(
-                available(&presets, &installed, &connection, Role::Synthesis),
-                synthesis
-            );
+            assert_eq!(available(&presets, &connection, Role::Dialogue), dialogue);
+            assert_eq!(available(&presets, &connection, Role::Synthesis), synthesis);
             connection.enabled = false;
-            assert!(!available(
-                &presets,
-                &installed,
-                &connection,
-                Role::Synthesis
-            ));
+            assert!(!available(&presets, &connection, Role::Synthesis));
         }
     }
 

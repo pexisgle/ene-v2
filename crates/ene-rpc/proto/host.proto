@@ -109,6 +109,15 @@ enum ErrorReason {
   ERROR_REASON_PROVIDER_REJECTED_REQUEST = 19;
   ERROR_REASON_PROVIDER_HAS_NO_MODEL = 20;
   ERROR_REASON_PROVIDER_UNAVAILABLE = 21;
+  ERROR_REASON_CANCELLED = 22;
+  ERROR_REASON_CHECKSUM_MISMATCH = 23;
+  ERROR_REASON_DISK_FULL = 24;
+  ERROR_REASON_MEMORY_INSUFFICIENT = 25;
+  ERROR_REASON_DOWNLOAD_UNREACHABLE = 26;
+  ERROR_REASON_SERVER_START_FAILED = 27;
+  ERROR_REASON_BUSY = 28;
+  ERROR_REASON_NO_PREBUILT_SERVER = 29;
+  ERROR_REASON_INSTALL_FAILED = 30;
 }
 // A stored VRM, read by the SHA-256 ID that materials and companions name.
 message Avatar {
@@ -325,10 +334,12 @@ message ModelListRequest {
   // The one model GetModel describes; ListModels ignores it.
   string model = 3;
 }
-// One choice of a CHOICE setting: the value saved and the name shown.
+// One choice of a CHOICE setting: the value saved, the name shown, and what
+// choosing it means.
 message SettingChoice {
   string value = 1;
   string label = 2;
+  string detail = 3;
 }
 // One setting a model takes, saved under `key` in the assignment's
 // `params_json`. The client draws it as the host describes it.
@@ -360,8 +371,11 @@ message InstallState {
   uint64 memory_mb = 3;
   bool recommended = 4;
   uint64 done_mb = 5;
-  // Why the last install of this model failed; empty when it did not.
-  string error = 6;
+  // Why the last install of this model failed, as the client explains it;
+  // UNSPECIFIED when it did not.
+  reserved 6;
+  reserved "error";
+  ErrorReason reason = 8;
   // What the running install is doing now.
   string stage = 7;
 }
@@ -438,6 +452,11 @@ message ProviderPreset {
   string command = 13;
   repeated string args = 14;
   string cwd = 15;
+  // Keys of `options_json` a person may set for it, drawn as the host
+  // describes them.
+  repeated SettingField settings = 16;
+  // The connection the host already keeps for it: no other is made.
+  string connection_id = 17;
 }
 message ProbeResult {
   string connection_id = 1;

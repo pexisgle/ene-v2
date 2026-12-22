@@ -78,7 +78,7 @@ async fn forward(clients: Clients, updates: mpsc::Sender<Update>, action: Action
 
 /// Explains a refused call in Japanese. The host's own English never reaches
 /// the screen, so a reason this build does not know reads as a plain failure.
-fn explain(reason: w::ErrorReason) -> &'static str {
+pub(crate) fn explain(reason: w::ErrorReason) -> &'static str {
     use w::ErrorReason as R;
     match reason {
         R::ChangedElsewhere => "ほかの端末で変更されました。開き直してから保存してください。",
@@ -112,6 +112,23 @@ fn explain(reason: w::ErrorReason) -> &'static str {
         R::ProviderRejectedRequest => "接続先に断られました。モデルと詳細設定を確認してください。",
         R::ProviderHasNoModel => "接続先にそのモデルがありません。",
         R::ProviderUnavailable => "接続先につながりません。",
+        R::Cancelled => "キャンセルしました。",
+        R::ChecksumMismatch => {
+            "ダウンロードしたファイルが公開されているチェックサムと一致しません。もう一度お試しください。"
+        }
+        R::DiskFull => "ディスクの空き容量が足りません。",
+        R::MemoryInsufficient => "この環境のメモリでは選んだモデルを動かせません。",
+        R::DownloadUnreachable => {
+            "ダウンロード先に接続できません。ネットワークを確認して、もう一度お試しください。"
+        }
+        R::ServerStartFailed => {
+            "ローカルサーバーを起動できませんでした。メモリが足りない可能性があります。"
+        }
+        R::Busy => "ほかのダウンロードが終わるまでお待ちください。",
+        R::NoPrebuiltServer => {
+            "この環境向けのビルド済みサーバーがありません。ENE_HOST_LLAMA_SERVER などの環境変数でサーバーを指定してください。"
+        }
+        R::InstallFailed => "モデルの準備に失敗しました。ホストのログを確認してください。",
         R::Unspecified => "操作に失敗しました。",
     }
 }
@@ -229,6 +246,20 @@ mod tests {
         assert_eq!(
             shown(&refused(w::ErrorReason::NameRequired)),
             "名前を入力してください。"
+        );
+        // An install failure reads in its own words too, and one with no fixed
+        // reason stays generic instead of leaking the host's message.
+        assert_eq!(
+            shown(&refused(w::ErrorReason::DiskFull)),
+            "ディスクの空き容量が足りません。"
+        );
+        assert_eq!(
+            shown(&refused(w::ErrorReason::NoPrebuiltServer)),
+            "この環境向けのビルド済みサーバーがありません。ENE_HOST_LLAMA_SERVER などの環境変数でサーバーを指定してください。"
+        );
+        assert_eq!(
+            shown(&refused(w::ErrorReason::Unspecified)),
+            "操作に失敗しました。"
         );
         assert_eq!(
             shown(&connectrpc::ConnectError::invalid_argument("name required")),

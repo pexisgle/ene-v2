@@ -142,6 +142,14 @@ fn preset(
             .map(Into::into)
             .collect(),
         options_json: kind.options_json().into(),
+        settings: kind.settings(),
+        // The host keeps its own runtime's connection from the start, so this
+        // preset never makes another.
+        connection_id: if kind == AdapterKind::Local {
+            crate::local::CONNECTION_ID.to_owned()
+        } else {
+            String::new()
+        },
         ..Default::default()
     }
 }
@@ -261,5 +269,43 @@ mod tests {
             .find(|p| p.adapter == "raw")
             .expect("raw");
         assert_eq!(raw.options_json, r#"{"path":"/asr"}"#);
+    }
+
+    /// A compatible server says which completion API its options may name, and
+    /// only the host's own runtime names a connection it already keeps.
+    #[test]
+    fn a_preset_describes_what_its_connection_may_set() {
+        let list = list(&[]);
+        let compatible = list
+            .presets
+            .iter()
+            .find(|p| p.label == "OpenAI 互換")
+            .expect("compatible");
+        assert_eq!(compatible.settings.len(), 1);
+        let api = &compatible.settings[0];
+        assert_eq!((api.key.as_str(), api.label.as_str()), ("api", "API"));
+        assert_eq!(api.default_value, "chat");
+        assert_eq!(
+            api.choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["chat", "responses"]
+        );
+        assert!(
+            list.presets
+                .iter()
+                .filter(|p| p.adapter == "raw")
+                .all(|p| p.settings.is_empty()),
+            "only a compatible server has settings"
+        );
+        let kept: Vec<_> = list
+            .presets
+            .iter()
+            .filter(|p| !p.connection_id.is_empty())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].connection_id, crate::local::CONNECTION_ID);
+        assert_eq!(kept[0].label, "ローカル（ene 管理）");
     }
 }

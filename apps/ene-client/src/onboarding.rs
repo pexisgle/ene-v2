@@ -139,7 +139,7 @@ impl Onboarding {
                             cx,
                         ))
                         .when(!voiced, |row| {
-                            row.child(self.voice_action(companion, &theme, cx))
+                            row.child(self.voice_action(settings, companion, &theme, cx))
                         }),
                 )
                 .into_any_element(),
@@ -224,13 +224,14 @@ impl Onboarding {
     /// The action that installs the reading voice, offered until it is set up.
     fn voice_action(
         &self,
+        settings: &Settings,
         companion: &w::Companion,
         theme: &Theme,
         cx: &Context<Window>,
     ) -> gpui::AnyElement {
         let request = w::InstallRequest {
             target: Some(w::ModelRef {
-                connection_id: crate::settings::LOCAL_CONNECTION.into(),
+                connection_id: crate::settings::local_connection(settings).into(),
                 model_id: "voicevox".into(),
                 ..Default::default()
             })

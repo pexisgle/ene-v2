@@ -32,6 +32,7 @@ use ene_rpc::{self as w, event::Payload};
 use observation::observe_enabled;
 pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
 use operations::device_result;
+pub(crate) use requests::explain;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub(crate) use session::id;

@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
+use ene_rpc::ErrorReason;
 
 /// Where a running server listens and the key it requires.
 ///
@@ -207,14 +208,11 @@ impl Supervisor {
                     {
                         servers.remove(&launch.id);
                     }
-                    bail!(ApiError(
-                        ErrorCode::Unavailable,
-                        "local server failed to start; the model may not fit in memory"
-                    ));
+                    bail!(crate::error::reject(ErrorReason::ServerStartFailed));
                 }
             }
             tokio::select! {
-                () = cancel.cancelled() => bail!(ApiError(ErrorCode::Canceled, "local server start cancelled")),
+                () = cancel.cancelled() => bail!(crate::error::reject(ErrorReason::Cancelled)),
                 () = tokio::time::sleep(START_POLL) => {}
             }
         }
