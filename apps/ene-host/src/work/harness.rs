@@ -381,6 +381,9 @@ impl Progress {
 /// ACP agents only sometimes send `raw_input`, so the approval boundary hashes
 /// every field the client can see instead of refusing a call that carries no
 /// structured input of its own.
+///
+/// The call id is left out: the agent numbers every call anew, so a standing
+/// allow bound to it would never match again.
 fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     let mut object = Map::new();
     if let Some(title) = &call.fields.title {
@@ -416,7 +419,6 @@ fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
     if let Some(raw) = &call.fields.raw_output {
         object.insert("raw_output".into(), raw.clone());
     }
-    object.insert("tool_call_id".into(), json!(call.tool_call_id.to_string()));
     object
 }
 
@@ -506,7 +508,10 @@ mod progress_tests {
         assert_eq!(args["name"], "fs.write");
         assert_eq!(args["content"], "hello");
         assert_eq!(args["locations"], json!(["/tmp/out.txt"]));
-        assert_eq!(args["tool_call_id"], "tc-2");
+        assert!(
+            !args.contains_key("tool_call_id"),
+            "it names one call, not what runs"
+        );
         assert!(!args.contains_key("raw_input"));
 
         let fields = ToolCallUpdateFields::new().raw_input(json!("plain text"));
@@ -549,6 +554,97 @@ mod progress_tests {
             subjects_of(&ToolCallUpdate::new("tc-6", fields)),
             [Subject::Path("/tmp/out.txt".into())]
         );
+    }
+
+    /// The agent numbers every call anew, so the number is no part of what a
+    /// standing allow is bound to: the same command runs unasked the next time,
+    /// and any other command still asks.
+    #[tokio::test]
+    async fn always_allowing_a_command_covers_its_next_call() -> Result<()> {
+        use ene_rpc::{self as w, approval_answer::Choice, event::Payload};
+        use std::time::Duration;
+
+        let state = tempfile::tempdir()?;
+        let (host, running) = Actor::start(state.path().to_owned()).await?;
+        let (connection, mut events) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    let connection = w::Connection {
+                        name: "agent".into(),
+                        kind: w::ProviderKind::Agent.into(),
+                        command: "agent".into(),
+                        enabled: true,
+                        ..Default::default()
+                    };
+                    let connection = actor.put_connection(connection).await?;
+                    Ok((connection, actor.events.subscribe()))
+                })
+            })
+            .await?;
+        let permission = HarnessPermission {
+            host: host.clone(),
+            operation: Operation {
+                companion: "ene".into(),
+                run: String::new(),
+                brief: String::new(),
+                cancel: host.shutdown.child_token(),
+            },
+            connection,
+        };
+        // Each request comes under its own id, as an agent sends it.
+        let request = |id: &'static str, command: &str| {
+            let fields = ToolCallUpdateFields::new()
+                .kind(ToolKind::Execute)
+                .name("bash")
+                .title(command)
+                .raw_input(json!({"command": command}));
+            let (permission, call) = (permission.clone(), ToolCallUpdate::new(id, fields));
+            tokio::spawn(async move {
+                let options = [
+                    PermissionOption::new("yes", "Allow", PermissionOptionKind::AllowOnce),
+                    PermissionOption::new("no", "Reject", PermissionOptionKind::RejectOnce),
+                ];
+                match permission.answer(call, &options).await {
+                    RequestPermissionOutcome::Selected(chosen) => chosen.option_id.to_string(),
+                    _ => "cancelled".to_owned(),
+                }
+            })
+        };
+        let mut answer_card = async |choice: Choice| -> Result<()> {
+            let card = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(Payload::Approval(card)) = events.recv().await?.payload {
+                        return Ok::<_, anyhow::Error>(card);
+                    }
+                }
+            })
+            .await??;
+            let answer = w::ApprovalAnswer {
+                id: card.id.clone(),
+                choice: choice.into(),
+                ..Default::default()
+            };
+            host.call(move |actor| Box::pin(crate::approval::answer(actor, answer)))
+                .await?;
+            Ok(())
+        };
+
+        let first = request("call-1", "cargo test");
+        answer_card(Choice::AlwaysAllow).await?;
+        assert_eq!(first.await?, "yes");
+
+        let again = tokio::time::timeout(Duration::from_secs(5), request("call-2", "cargo test"))
+            .await
+            .context("the same command asked again")??;
+        assert_eq!(again, "yes");
+
+        let other = request("call-3", "cargo clean");
+        answer_card(Choice::Deny).await?;
+        assert_eq!(other.await?, "no", "another command is asked about");
+
+        host.shutdown.cancel();
+        running.await?;
+        Ok(())
     }
 }
 
