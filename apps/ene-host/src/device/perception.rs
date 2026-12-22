@@ -5,7 +5,7 @@ use super::{Actor, Duration, Instant, Result, Send, conflict, denied, id, invali
 use crate::model::truncate;
 use ene_rpc::model_selection::Role;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 /// How many window watches one companion keeps.
@@ -30,20 +30,44 @@ impl Drop for Observation {
     }
 }
 
-/// One `eye.watch` rule a companion set.
+/// One window watch a companion keeps, as the `watch` work tool sets it.
 #[derive(Clone, Deserialize, Serialize)]
-struct Watch {
+pub(crate) struct Watch {
     #[serde(default)]
     id: String,
     target_pattern: String,
-    match_kind: String,
-    notify_on: String,
+    match_kind: MatchKind,
+    notify_on: Trigger,
+    /// Whether the companion keeps this watch, or asks for it to go.
+    #[serde(default = "kept")]
+    enabled: bool,
+}
+
+/// Which part of a window a watch's pattern is read against.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MatchKind {
+    Title,
+    AppId,
+}
+
+/// The transition a watch reports.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Trigger {
+    Focus,
+    Blur,
+    TitleChange,
+}
+
+fn kept() -> bool {
+    true
 }
 
 impl Watch {
     fn same(&self, other: &Self) -> bool {
-        (&self.target_pattern, &self.match_kind, &self.notify_on)
-            == (&other.target_pattern, &other.match_kind, &other.notify_on)
+        (&self.target_pattern, self.match_kind, self.notify_on)
+            == (&other.target_pattern, other.match_kind, other.notify_on)
     }
 }
 
@@ -63,15 +87,10 @@ fn companions_on<'a>(actor: &'a Actor, device: &'a str) -> impl Iterator<Item = 
 }
 
 /// Adds, replaces or (when disabled) removes one watch of a companion.
-pub(super) async fn watch(
-    actor: &mut Actor,
-    companion: &str,
-    arguments: &Map<String, Value>,
-) -> Result<()> {
-    let mut rule: Watch = serde_json::from_value(Value::Object(arguments.clone()))?;
+pub(crate) async fn watch(actor: &mut Actor, companion: &str, rule: &Watch) -> Result<()> {
     let mut rules = watches(actor, companion).await?;
-    let existing = rules.iter().position(|kept| kept.same(&rule));
-    if arguments.get("enabled") == Some(&Value::Bool(false)) {
+    let existing = rules.iter().position(|kept| kept.same(rule));
+    if !rule.enabled {
         if let Some(index) = existing {
             rules.remove(index);
         }
@@ -80,8 +99,10 @@ pub(super) async fn watch(
     } else if rules.len() >= WATCHES {
         return Err(conflict("a companion keeps at most 8 window watches"));
     } else {
-        rule.id = id();
-        rules.push(rule);
+        rules.push(Watch {
+            id: id(),
+            ..rule.clone()
+        });
     }
     let mut db = actor.db.acquire().await?;
     store::put(&mut db, "watch", companion, &rules).await?;
@@ -102,14 +123,19 @@ pub(super) async fn push_watch(actor: &Actor, device: &str) -> Result<()> {
     for companion in companions_on(actor, device) {
         for watch in watches(actor, companion).await? {
             rules.push(w::WatchRule {
-                arguments_json: json!({
-                    "target_pattern": watch.target_pattern,
-                    "match_kind": watch.match_kind,
-                    "notify_on": watch.notify_on,
-                    "enabled": true,
-                })
-                .to_string(),
                 id: watch.id,
+                target_pattern: watch.target_pattern,
+                match_kind: match watch.match_kind {
+                    MatchKind::Title => w::WatchMatch::Title,
+                    MatchKind::AppId => w::WatchMatch::AppId,
+                }
+                .into(),
+                notify_on: match watch.notify_on {
+                    Trigger::Focus => w::WatchTrigger::Focus,
+                    Trigger::Blur => w::WatchTrigger::Blur,
+                    Trigger::TitleChange => w::WatchTrigger::TitleChange,
+                }
+                .into(),
                 ..Default::default()
             });
         }
@@ -155,11 +181,9 @@ pub(crate) async fn perception(
     device: &str,
     request: w::Perception,
 ) -> Result<()> {
-    if !actor
-        .devices
-        .get(device)
-        .is_some_and(|entry| entry.offers("eye.watch"))
-    {
+    // A report is what a granted sense is for: a device that declares none
+    // hears nothing from the host and has nothing to answer.
+    if !actor.devices.get(device).is_some_and(super::Device::senses) {
         return Err(denied("perception disabled"));
     }
     if request.observation.len() > 4_000

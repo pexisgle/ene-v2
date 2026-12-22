@@ -234,9 +234,9 @@ async fn activate_fixture_device(actor: &mut Actor) -> Result<()> {
                 ..Default::default()
             },
             w::Capability {
-                name: "eye.watch".into(),
+                name: "eye.sense".into(),
                 schema_json: r#"{"type":"object"}"#.into(),
-                read_only: true,
+                sense: true,
                 ..Default::default()
             },
         ],

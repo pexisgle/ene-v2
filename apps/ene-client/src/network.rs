@@ -30,9 +30,9 @@ use connectrpc::client::{ClientConfig, HttpClient};
 pub(crate) use ene_rpc::HostTarget;
 use ene_rpc::{self as w, event::Payload};
 use observation::observe_enabled;
-pub(crate) use observation::{WatchState, supported as watch_supported, watch_capability};
+pub(crate) use observation::{WatchState, sense_capability, supported as watch_supported};
 use operations::device_result;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 pub(crate) use session::id;
 use session::{Session, subscription};
@@ -44,17 +44,6 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use voice::audio_worker;
-
-pub(crate) fn capability_schema<T: schemars::JsonSchema>() -> Value {
-    schemars::generate::SchemaSettings::draft2020_12()
-        .with(|settings| {
-            settings.inline_subschemas = true;
-            settings.meta_schema = None;
-        })
-        .into_generator()
-        .into_root_schema_for::<T>()
-        .to_value()
-}
 
 /// The eyes this person turned on here, which this device declares.
 #[derive(Clone)]
@@ -69,14 +58,6 @@ impl DeviceAccess {
 
     pub(crate) fn set(&mut self, eyes: bool) {
         self.eyes = eyes;
-    }
-
-    /// Declares the eyes only while they are on here.
-    fn declare(&self, device: &mut w::DeviceHello, watch_supported: bool) {
-        device.capabilities.retain(|cap| cap.name != "eye.watch");
-        if self.eyes && watch_supported {
-            device.capabilities.push(watch_capability());
-        }
     }
 }
 
@@ -105,7 +86,7 @@ pub(crate) struct Network {
     pub playback: crate::sound::PlaybackHandle,
     /// Avatar interactions the renderer saw, such as a click.
     pub perception: tokio::sync::broadcast::Sender<crate::overlay::renderer::AvatarTouch>,
-    /// The `eye.watch` rule the host registered.
+    /// The window watches the host keeps for the companions here.
     pub watch: WatchState,
     /// The desktop lock state the shared watcher publishes.
     #[cfg(target_os = "linux")]

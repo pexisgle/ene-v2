@@ -28,7 +28,6 @@ mod setup;
 mod voice;
 mod widgets;
 
-pub(crate) use administration::capability_label;
 pub(crate) use chapters::Chapter;
 pub(crate) use connections::ConnectionPage;
 use connections::is_mcp;

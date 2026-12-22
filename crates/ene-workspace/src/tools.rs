@@ -141,11 +141,11 @@ macro_rules! file_tool {
 pub fn tools() -> &'static [Tool] {
     static TOOLS: &[Tool] = &[
         file_tool! { "read" (read_only): "ファイルを読む", "Read text by line or a PNG, JPEG, GIF or WebP image.", ReadArgs, read },
-        file_tool! { "write": "ファイルを書く", "Create a UTF-8 file in an existing folder, or replace one whose revision was read.", WriteArgs, write },
-        file_tool! { "edit": "ファイルを編集", "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.", EditArgs, edit },
-        file_tool! { "grep" (read_only): "ファイルを検索", "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.", GrepArgs, grep },
-        file_tool! { "find" (read_only): "ファイルを探す", "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.", FindArgs, find },
-        file_tool! { "ls" (read_only): "フォルダーを見る", "List a directory. Path defaults to the workspace.", Browse, list },
+        file_tool! { "write": "ファイルを作成・上書きする", "Create a UTF-8 file in an existing folder, or replace one whose revision was read.", WriteArgs, write },
+        file_tool! { "edit": "ファイルの一部を書き換える", "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.", EditArgs, edit },
+        file_tool! { "grep" (read_only): "ファイル内の文字を検索する", "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.", GrepArgs, grep },
+        file_tool! { "find" (read_only): "ファイルを名前で探す", "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.", FindArgs, find },
+        file_tool! { "ls" (read_only): "フォルダーの中身を一覧する", "List a directory. Path defaults to the workspace.", Browse, list },
         SHELL_TOOL,
     ];
     TOOLS
@@ -306,7 +306,7 @@ const DESCRIPTION: &str = "Run a bash command inside the workspace. Every comman
 /// subject a rule pattern sees.
 const SHELL_TOOL: Tool = Tool {
     name: SHELL,
-    title: "コマンドを実行",
+    title: "作業フォルダーでコマンドを実行する",
     description: DESCRIPTION,
     read_only: false,
     subject: Subject::Command,
@@ -406,12 +406,17 @@ mod tests {
     fn every_tool_declares_its_title_subject_and_schema() {
         let expected = [
             ("read", "ファイルを読む", true, Subject::Path),
-            ("write", "ファイルを書く", false, Subject::Path),
-            ("edit", "ファイルを編集", false, Subject::Path),
-            ("grep", "ファイルを検索", true, Subject::Path),
-            ("find", "ファイルを探す", true, Subject::Path),
-            ("ls", "フォルダーを見る", true, Subject::Path),
-            (SHELL, "コマンドを実行", false, Subject::Command),
+            ("write", "ファイルを作成・上書きする", false, Subject::Path),
+            ("edit", "ファイルの一部を書き換える", false, Subject::Path),
+            ("grep", "ファイル内の文字を検索する", true, Subject::Path),
+            ("find", "ファイルを名前で探す", true, Subject::Path),
+            ("ls", "フォルダーの中身を一覧する", true, Subject::Path),
+            (
+                SHELL,
+                "作業フォルダーでコマンドを実行する",
+                false,
+                Subject::Command,
+            ),
         ];
         assert_eq!(tools().len(), expected.len());
         for (tool, (name, title, read_only, path)) in tools().iter().zip(expected) {

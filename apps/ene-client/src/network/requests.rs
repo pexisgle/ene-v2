@@ -164,7 +164,7 @@ async fn set_plugin(
     };
     network.plugin_catalog = catalog;
     network.plugins = selected.plugins.into();
-    let declared = network.refresh_body_capabilities();
+    let declared = network.refresh_capabilities(live.watch_available);
     if declared.changed {
         live.publish_device(&network.device);
     }
@@ -198,15 +198,14 @@ async fn open_workspace(network: &mut Network, path: PathBuf, live: &Session<'_>
             .await?;
         return Ok(());
     };
-    let capabilities = &mut network.device.capabilities;
-    capabilities.retain(|cap| !cap.name.starts_with(crate::workspace::PREFIX));
-    capabilities.extend(workspace.specs());
-    live.publish_device(&network.device);
-    live.state
-        .updates
-        .send(Update::Workspace(workspace.path().to_owned()))
-        .await?;
+    // The folder's tools are part of what this device declares, so the whole
+    // declaration is built again from its sources and the host hears it.
+    let opened = workspace.path().to_owned();
     network.workspace = Some(std::sync::Arc::new(workspace));
+    if network.refresh_capabilities(live.watch_available).changed {
+        live.publish_device(&network.device);
+    }
+    live.state.updates.send(Update::Workspace(opened)).await?;
     Ok(())
 }
 

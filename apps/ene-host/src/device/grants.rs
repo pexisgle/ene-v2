@@ -6,31 +6,22 @@ use crate::{
 use anyhow::Result;
 use ene_core::id::ClientId;
 use ene_rpc as w;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-
-#[derive(Deserialize, Serialize)]
-struct Grants {
-    names: Vec<String>,
-}
-
-impl Grants {
-    fn of(device: &super::Device) -> Self {
-        Self {
-            names: device.granted.clone(),
-        }
-    }
-}
+use std::collections::{BTreeMap, HashSet};
 
 /// What a device declared when it last said hello: each capability's name and
-/// schema. Kept apart from its grants, which a person may never have saved, so
+/// schema. Kept apart from its grants, which a person may never have touched, so
 /// the defaults stay defaults.
 const DECLARED: &str = "device_declared";
 
-/// A declaration as it is kept: each capability's name, and the schema it is
-/// recognised by. What the capability says its arguments act on is folded into
-/// that schema, because a record a database already holds is a pair of strings:
-/// a capability whose subjects changed reads as re-declared.
+/// What the person decided about a device's capabilities, by grant key: one
+/// entry per switch they moved, either way. A key nothing decided keeps the
+/// default, so a capability declared after the person changed something is
+/// still granted as it was meant to be.
+const DECIDED: &str = "device_grant";
+
+/// A declaration as it is kept: each capability's name, and what it is
+/// recognised by. A record a database already holds is a pair of strings, so
+/// everything an approval relied on is folded into the second one.
 pub(super) fn fingerprint(declared: &[w::Capability]) -> Vec<(String, String)> {
     declared
         .iter()
@@ -38,52 +29,65 @@ pub(super) fn fingerprint(declared: &[w::Capability]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The text a declaration is recognised by: its schema, then the subjects it
-/// declares when it declares any, in the order it declares them.
+/// Everything an approval of one capability relied on: its schema, the subjects
+/// it declares in the order it declares them, what a call may change and the
+/// group the person grants it with.
+///
+/// Serialized as one JSON array rather than joined lines, so no argument name,
+/// schema or group can run into another field and pass an edited capability off
+/// as the one that was approved. What a person reads is not part of it.
 fn recognized_by(capability: &w::Capability) -> String {
-    if capability.subjects.is_empty() {
-        return capability.schema_json.clone();
-    }
-    let subjects: Vec<String> = capability
+    let subjects: Vec<(&str, i32)> = capability
         .subjects
         .iter()
-        .map(|subject| format!("{}:{}", subject.argument, subject.kind.to_i32()))
+        .map(|subject| (subject.argument.as_str(), subject.kind.to_i32()))
         .collect();
-    format!(
-        "{}\nsubjects\n{}",
+    serde_json::json!([
         capability.schema_json,
-        subjects.join("\n")
-    )
+        subjects,
+        capability.read_only,
+        capability.group
+    ])
+    .to_string()
 }
 
-/// What the local desktop of a host it started may do before the person
-/// changes anything. Screen control is not here: it is a plugin to enable.
-const MANAGED: [&str; 11] = [
-    "body.motion",
-    "body.expression",
-    "body.look_at",
-    "body.perch",
-    "eye.watch",
-    "work.read",
-    "work.grep",
-    "work.find",
-    "work.ls",
-    "work.write",
-    "work.edit",
-];
-
-/// The grants the person saved for a device, or the defaults, which stay live
-/// until the person saves something.
-pub(super) async fn saved(actor: &Actor, id: &ClientId) -> Result<Vec<String>> {
+/// What the person decided about a device's capabilities, or nothing when they
+/// never touched its switches.
+pub(super) async fn decisions(actor: &Actor, id: &ClientId) -> Result<BTreeMap<String, bool>> {
     let mut db = actor.db.acquire().await?;
-    if let Some(grants) = store::get::<Grants>(&mut db, "device_grant", id.as_str()).await? {
-        return Ok(grants.names);
-    }
+    Ok(store::get(&mut db, DECIDED, id.as_str())
+        .await?
+        .unwrap_or_default())
+}
+
+/// The grant keys a device's capabilities have before the person changes
+/// anything: the list this host was started with, and — for the desktop of a
+/// host it started — whatever that desktop declares it may use.
+pub(super) fn defaults(actor: &Actor, id: &ClientId, declared: &[w::Capability]) -> Vec<String> {
     let mut names = actor.device_grants.clone();
     if actor.managed_device.as_ref() == Some(id) {
-        names.extend(MANAGED.map(str::to_owned));
+        names.extend(
+            declared
+                .iter()
+                .filter(|capability| manageable(capability))
+                .map(|capability| key(capability).to_owned()),
+        );
     }
-    Ok(names)
+    names
+}
+
+/// Whether a desktop may declare a capability as one to use before the person
+/// changes anything. A grant covers what it takes to be usable: a capability
+/// belonging to a group is granted with the group, which only the person
+/// switches, and one that runs a command is approved per command, which such a
+/// grant would skip.
+fn manageable(capability: &w::Capability) -> bool {
+    capability.default_granted
+        && capability.group.is_empty()
+        && !capability
+            .subjects
+            .iter()
+            .any(|subject| subject.kind.as_known() == Some(w::SubjectKind::Command))
 }
 
 /// What a device declared the last time it said hello, or nothing if this is
@@ -107,9 +111,9 @@ pub(super) async fn remember(actor: &mut Actor, id: &ClientId) -> Result<()> {
     Ok(())
 }
 
-async fn save(actor: &mut Actor, id: &str, grants: Grants) -> Result<()> {
+async fn save(actor: &mut Actor, id: &str, decided: &BTreeMap<String, bool>) -> Result<()> {
     let mut db = actor.db.acquire().await?;
-    store::put(&mut db, "device_grant", id, &grants).await?;
+    store::put(&mut db, DECIDED, id, decided).await?;
     Ok(())
 }
 
@@ -122,7 +126,7 @@ async fn save(actor: &mut Actor, id: &str, grants: Grants) -> Result<()> {
 /// body and its folder over one plugin, so the headroom has to cover the tools
 /// a person may install.
 const MAX_CAPABILITIES: usize = 128;
-/// The longest name or group a capability may have.
+/// The longest name, group, title or source a capability may have.
 const MAX_NAME: usize = 100;
 /// The largest schema a capability may carry, which is what a model is sent.
 const MAX_SCHEMA: usize = 8000;
@@ -150,6 +154,8 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
                 .any(|name| name.len() > MAX_PRESETS)
             || !names.insert(&capability.name)
             || capability.group.len() > MAX_NAME
+            || capability.title.len() > MAX_NAME
+            || capability.source.len() > MAX_NAME
             || !named_in_group(capability)
             || capability.schema_json.len() > MAX_SCHEMA
             || !tool_schema(&schema)
@@ -231,14 +237,11 @@ pub(crate) async fn set(actor: &mut Actor, request: w::CapabilityGrant) -> Resul
     if request.granted && !device.declared.iter().any(|c| key(c) == request.name) {
         return Err(invalid("capability is not declared by this device"));
     }
-    device.granted.retain(|name| *name != request.name);
-    if request.granted {
-        device.granted.push(request.name);
-    }
+    device.decisions.insert(request.name, request.granted);
     device.refresh();
-    let grants = Grants::of(device);
     let wire = device.wire(id.as_str());
-    save(actor, id.as_str(), grants).await?;
+    let decided = device.decisions.clone();
+    save(actor, id.as_str(), &decided).await?;
     super::retire(actor, id.as_str());
     actor.announce_snapshot().await?;
     Ok(wire)
@@ -253,28 +256,41 @@ pub(crate) fn key(capability: &w::Capability) -> &str {
     }
 }
 
-/// Forgets the grants a device holds for `groups`, in memory and on disk, so a
-/// group whose declaration changed is granted again by the person.
-pub(super) async fn forget(actor: &mut Actor, device: &str, groups: &[String]) -> Result<()> {
+/// Forgets the group grants a changed declaration covers, in memory and on
+/// disk, so the person grants the group again.
+///
+/// One switch grants every tool of a group, so a changed tool is that switch's:
+/// the group's grant goes, and is recorded as a decision so it cannot fall back
+/// to a default. A capability granted on its own keeps its grant whatever
+/// became of its schema, since its own switch is exactly what the person moved.
+pub(super) async fn forget(actor: &mut Actor, device: &str, changed: &[String]) -> Result<()> {
     let Some(entry) = actor.devices.get_mut(device) else {
         return Ok(());
     };
-    let held = entry.granted.len();
-    entry.granted.retain(|name| !groups.contains(name));
-    if entry.granted.len() == held {
+    let mut groups: Vec<String> = Vec::new();
+    for grant in entry.grant_keys() {
+        let covered = changed
+            .iter()
+            .any(|name| name != grant && covers(name, grant));
+        if covered && entry.granted_key(grant) && !groups.iter().any(|seen| seen == grant) {
+            groups.push(grant.to_owned());
+        }
+    }
+    if groups.is_empty() {
         return Ok(());
     }
+    for group in groups {
+        entry.decisions.insert(group, false);
+    }
     entry.refresh();
-    let grants = Grants::of(entry);
-    save(actor, device, grants).await
+    let decided = entry.decisions.clone();
+    save(actor, device, &decided).await
 }
 
-/// The group a plugin gives its own tool names, which is what a person grants
-/// with one switch: `plugin.<id>.<tool>` belongs to `plugin.<id>`.
-pub(super) fn group(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("plugin.")?;
-    let end = rest.find('.')?;
-    Some(name[.."plugin.".len() + end].to_owned())
+/// Whether a changed capability `name` is held by `grant`: the grant itself, or
+/// one it covers by a dotted prefix.
+fn covers(name: &str, grant: &str) -> bool {
+    ene_core::policy::receiver_covered(grant, name)
 }
 
 /// The dialogue tool name of a capability the dialogue model may call.
@@ -388,7 +404,6 @@ mod declaration_tests {
             "body.expression",
             "body.look_at",
             "body.perch",
-            "eye.watch",
             "work.read",
             "work.write",
             "work.edit",
@@ -399,6 +414,13 @@ mod declaration_tests {
         .iter()
         .map(|name| capability((*name).to_owned()))
         .collect();
+        // What it perceives by itself, which is granted like any other
+        // capability but is no tool.
+        capabilities.push(w::Capability {
+            sense: true,
+            schema_json: "{\"type\":\"object\"}".into(),
+            ..capability("eye.sense".into())
+        });
         capabilities.push(capability(if cfg!(windows) {
             "work.powershell".into()
         } else {

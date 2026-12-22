@@ -21,7 +21,7 @@ pub(super) async fn invoke(
                     .get(companion.as_str())
                     .and_then(|active| actor.devices.get(active.device_id.as_str()))
                     .and_then(|device| {
-                        device.capabilities.iter().find(|capability| {
+                        device.callable().find(|capability| {
                             crate::device::grants::tool_name(&capability.name) == name
                         })
                     })

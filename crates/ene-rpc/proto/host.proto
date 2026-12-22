@@ -696,6 +696,14 @@ message Capability {
   bool immediate = 8;
   // What a call acts on: the arguments an approval rule and the card read.
   repeated CapabilitySubject subjects = 9;
+  // What a person reads for it, and where it comes from. Presentation only.
+  string title = 10;
+  string source = 11;
+  // Something the device perceives and reports by itself. It is granted like
+  // any other capability, but it is no tool: nothing calls it.
+  bool sense = 12;
+  // The desktop a host started may use it before the person changes anything.
+  bool default_granted = 13;
 }
 // One argument a call acts on, named by the tool that offers the capability:
 // nothing is inferred from an argument name on the host.
@@ -801,8 +809,22 @@ message WatchRules {
 }
 message WatchRule {
   string id = 1;
-  // The arguments of the `eye.watch` call that set it.
-  string arguments_json = 2;
+  string target_pattern = 2;
+  WatchMatch match_kind = 3;
+  WatchTrigger notify_on = 4;
+}
+// Which part of a window a rule's pattern is matched against.
+enum WatchMatch {
+  WATCH_MATCH_UNSPECIFIED = 0;
+  WATCH_MATCH_TITLE = 1;
+  WATCH_MATCH_APP_ID = 2;
+}
+// The transition a rule reports.
+enum WatchTrigger {
+  WATCH_TRIGGER_UNSPECIFIED = 0;
+  WATCH_TRIGGER_FOCUS = 1;
+  WATCH_TRIGGER_BLUR = 2;
+  WATCH_TRIGGER_TITLE_CHANGE = 3;
 }
 message ScreenFrame {
   string id = 1;

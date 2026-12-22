@@ -261,10 +261,10 @@ async fn a_device_dispatch_runs_only_the_approved_call() -> Result<()> {
             Box::pin(async {
                 seed_dialogue_activation(actor).await?;
                 let approved =
-                    crate::device::prepare_device(actor, "ene", "eye.watch", Default::default())?;
+                    crate::device::prepare_device(actor, "ene", "body.motion", Default::default())?;
                 let mut arguments = serde_json::Map::new();
                 arguments.insert("window".into(), serde_json::json!("other"));
-                let changed = crate::device::prepare_device(actor, "ene", "eye.watch", arguments);
+                let changed = crate::device::prepare_device(actor, "ene", "body.motion", arguments);
                 Ok((approved, changed.ok()))
             })
         })
@@ -417,15 +417,16 @@ async fn seed_dialogue_activation(actor: &mut Actor) -> Result<u64> {
         actor,
         "fixture-desktop",
         vec![
+            // What it perceives by itself, which is what a report needs.
             w::Capability {
-                name: "eye.watch".into(),
+                name: "eye.sense".into(),
                 schema_json: r#"{"type":"object"}"#.into(),
-                read_only: true,
+                sense: true,
                 ..Default::default()
             },
             w::Capability {
                 name: "body.motion".into(),
-                schema_json: r#"{"type":"object"}"#.into(),
+                schema_json: r#"{"type":"object","additionalProperties":false}"#.into(),
                 read_only: true,
                 dialogue: true,
                 ..Default::default()

@@ -263,10 +263,15 @@ impl Rule {
             return true;
         }
         let subjects: Vec<String> = intent.subjects.iter().map(Subject::text).collect();
-        let Ok(glob) = GlobBuilder::new(&self.pattern).build() else {
+        // An allow stays case-sensitive and reads its subjects as declared,
+        // since it is the person's own statement of what may run unattended. An
+        // ask or a deny reads both the pattern and the subject with Windows
+        // separators folded, and matches as the file systems of Windows and
+        // macOS read a name, where case never separates two files: a deny meant
+        // to catch `del C:\*` catches `del C:/tmp/x` too.
+        let Some(glob) = matcher(&self.pattern, self.effect != RuleEffect::Allow) else {
             return self.effect != RuleEffect::Allow;
         };
-        let glob = glob.compile_matcher();
         match self.effect {
             RuleEffect::Allow => {
                 !subjects.is_empty()
@@ -274,16 +279,32 @@ impl Rule {
                         !subject.split('/').any(|part| part == "..") && glob.is_match(subject)
                     })
             }
-            RuleEffect::Ask | RuleEffect::Deny => {
-                subjects.iter().any(|subject| glob.is_match(subject))
-            }
+            RuleEffect::Ask | RuleEffect::Deny => subjects
+                .iter()
+                .any(|subject| glob.is_match(slashed(subject))),
         }
     }
 }
 
 /// Whether a rule pattern is well formed.
 pub fn valid_pattern(pattern: &str) -> bool {
-    pattern.is_empty() || GlobBuilder::new(pattern).build().is_ok()
+    pattern.is_empty() || matcher(pattern, false).is_some()
+}
+
+/// A pattern or a subject with `\` folded to `/`, the way a declared path is
+/// written: a rule typed with Windows separators would otherwise be an escape
+/// and match nothing, and a command that names one would never be caught.
+fn slashed(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
+/// The glob a rule pattern names, matched case-sensitively or not.
+fn matcher(pattern: &str, case_insensitive: bool) -> Option<globset::GlobMatcher> {
+    GlobBuilder::new(&slashed(pattern))
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()
+        .map(|glob| glob.compile_matcher())
 }
 
 fn operation_matches(pattern: &str, operation: &str) -> bool {
@@ -711,5 +732,66 @@ mod tests {
         for text in ["いいよ、ついでにメールも", "approve card-1 please", "ok"] {
             assert_eq!(dialogue_answer(text), None, "{text}");
         }
+    }
+
+    /// A pattern is read the way a declared path is written: a rule typed with
+    /// Windows separators matches the `/` a subject normalises to, instead of
+    /// reading as an escape and matching nothing.
+    #[test]
+    fn a_pattern_typed_with_windows_separators_matches_the_declared_path() -> Result<()> {
+        let secret = intent("work.read", json!({"path": "secrets/key.txt"}))?
+            .subject(Subject::Path(r"secrets\key.txt".into()));
+        assert!(valid_pattern(r"secrets\*.txt"), "a rule the editor accepts");
+        for (pattern, reached) in [
+            // Read as an escape, `\*` would be a literal star and match nothing.
+            (r"secrets\*", Gate::Deny),
+            (r"secrets\*.txt", Gate::Deny),
+            (r"other\*.txt", Gate::Ask),
+        ] {
+            let rules = [rule("work.*", pattern, RuleEffect::Deny)];
+            assert_eq!(gate(&secret, &rules), reached, "{pattern}");
+        }
+        // Both spellings of the same pattern cover the same call.
+        let windows = [rule("work.*", r"secrets\*.txt", RuleEffect::Ask)];
+        let slashes = [rule("work.*", "secrets/*.txt", RuleEffect::Ask)];
+        assert_eq!(gate(&secret, &windows), gate(&secret, &slashes));
+        Ok(())
+    }
+
+    /// A deny or an ask matches as the file systems of Windows and macOS read a
+    /// name, where case never separates two files; an allow is the person's own
+    /// statement and stays exact.
+    #[test]
+    fn an_ask_or_deny_matches_case_insensitively_and_an_allow_does_not() -> Result<()> {
+        let upper = intent("work.read", json!({"path": "Secrets/KEY.txt"}))?
+            .subject(Subject::Path("Secrets/KEY.txt".into()));
+        for (effect, expected) in [(RuleEffect::Ask, Gate::Ask), (RuleEffect::Deny, Gate::Deny)] {
+            let caught = [rule("work.*", "secrets/*.txt", effect)];
+            assert_eq!(gate(&upper, &caught), expected, "{effect:?}");
+        }
+        let allow = [rule("work.*", "secrets/*.txt", RuleEffect::Allow)];
+        assert_eq!(gate(&upper, &allow), Gate::Ask, "an allow stays exact");
+        let exact = [rule("work.*", "Secrets/KEY.txt", RuleEffect::Allow)];
+        assert_eq!(gate(&upper, &exact), Gate::Allow);
+        Ok(())
+    }
+
+    /// A command names its paths the way the shell that runs it does, so an ask
+    /// or a deny folds a command's separators too: a pattern a person typed with
+    /// Windows separators catches the command it names.
+    #[test]
+    fn an_ask_or_deny_catches_a_command_typed_with_windows_separators() -> Result<()> {
+        let command = intent("work.powershell", json!({"command": r"del C:\tmp\x.txt"}))?
+            .subject(Subject::Command(vec!["del".into(), r"C:\tmp\x.txt".into()]));
+        for (effect, expected) in [(RuleEffect::Ask, Gate::Ask), (RuleEffect::Deny, Gate::Deny)] {
+            let caught = [rule("work.*", r"del C:\*", effect)];
+            assert_eq!(gate(&command, &caught), expected, "{effect:?}");
+        }
+        // The same rule typed with `/` catches it too: both spellings are one.
+        let slashed = [rule("work.*", "del C:/*", RuleEffect::Deny)];
+        assert_eq!(gate(&command, &slashed), Gate::Deny);
+        let elsewhere = [rule("work.*", r"del D:\*", RuleEffect::Deny)];
+        assert_eq!(gate(&command, &elsewhere), Gate::Ask, "another drive");
+        Ok(())
     }
 }

@@ -249,7 +249,7 @@ mod tests {
         );
         let card = next_card(&mut events).await?;
         assert_eq!(card.operation, "work.write");
-        assert_eq!(card.title, "ファイルを書く");
+        assert_eq!(card.title, "ファイルを作成・上書きする");
         assert_eq!(card.receiver_label, RECEIVER_LABEL);
         assert_eq!(card.subjects, ["created.md"]);
         assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Change));

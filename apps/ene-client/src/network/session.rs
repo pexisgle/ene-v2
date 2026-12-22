@@ -18,6 +18,9 @@ pub(super) struct Session<'a> {
     pub(super) speaking: watch::Sender<bool>,
     pub(super) eye_enabled: watch::Sender<bool>,
     pub(super) plugins_changed: watch::Sender<std::sync::Arc<[crate::plugins::ClientPlugin]>>,
+    /// Whether this desktop can perceive a foreground window at all, which the
+    /// declaration and every later recomputation of it depend on.
+    pub(super) watch_available: bool,
     pub(super) scope: CancellationToken,
     pub(super) workers: tokio::task::JoinSet<()>,
     outbox: mpsc::UnboundedSender<w::DeviceMessage>,
@@ -35,7 +38,12 @@ impl Network {
         state: &mut ConnectionState,
     ) -> Result<()> {
         let mut avatar_status = self.renderer.as_ref().map(Renderer::status);
-        let watch_available = self.declare(&state.updates).await?;
+        let watch_available = self.watch_supported().await?;
+        state
+            .updates
+            .send(Update::WatchAvailable(watch_available))
+            .await?;
+        self.declare_access(watch_available);
         let (mut send, mut receive) = clients.device.connect().await?.into_split();
         let (outbox, queued) = mpsc::unbounded_channel();
         let operations = state.operations.clone();
@@ -52,7 +60,7 @@ impl Network {
         let Some(Payload::Snapshot(snapshot)) = first.payload.as_ref() else {
             anyhow::bail!("host did not send an initial snapshot");
         };
-        let mut live = self.attach(clients, state, outbox, snapshot);
+        let mut live = self.attach(clients, state, outbox, snapshot, watch_available);
         let _close = live.scope.clone().drop_guard();
         live.sync_avatar(snapshot);
         live.state.updates.send(Update::Connection(true)).await?;
@@ -63,7 +71,7 @@ impl Network {
                 () = live.scope.cancelled() => return Ok(()),
                 changed = self.access.changed() => {
                     if changed.is_err() { return Ok(()); }
-                    self.update_access(&mut live, watch_available);
+                    self.update_access(&mut live);
                 }
                 req = live.state.requests.recv() => {
                     let Some(req) = req else { return Ok(()) };
@@ -80,7 +88,7 @@ impl Network {
                     self.hear(message, &live);
                 }
                 () = renderer_changed(&mut avatar_status) => {
-                    if self.refresh_body_capabilities().changed {
+                    if self.refresh_capabilities(watch_available).changed {
                         live.publish_device(&self.device);
                     }
                 }
@@ -105,17 +113,11 @@ impl Network {
         Ok(())
     }
 
-    /// Settles what this device declares before it says hello.
-    async fn declare(&mut self, updates: &mpsc::Sender<Update>) -> Result<bool> {
-        let watch_available = tokio::task::spawn_blocking(watch_supported).await?;
-        updates
-            .send(Update::WatchAvailable(watch_available))
-            .await?;
-        self.declare_access(watch_available);
-        self.refresh_body_capabilities();
-        Ok(watch_available)
+    /// Whether this desktop can perceive a foreground window, which is what the
+    /// eyes need before they are worth declaring.
+    async fn watch_supported(&self) -> Result<bool> {
+        Ok(tokio::task::spawn_blocking(watch_supported).await?)
     }
-
     fn hear(&self, message: w::HostMessage, live: &Session<'_>) {
         let operations = &live.state.operations;
         match message.payload {
@@ -137,17 +139,19 @@ impl Network {
         }
     }
 
-    fn declare_access(&mut self, watch_available: bool) {
-        let access = self.access.borrow_and_update();
-        access.declare(&mut self.device, watch_available);
-        if !access.eyes {
+    /// What this device declares now, and the sense going with the eyes.
+    fn declare_access(&mut self, watch_available: bool) -> Declared {
+        let eyes = self.access.borrow_and_update().eyes;
+        let declared = self.refresh_capabilities(watch_available);
+        if !eyes {
             self.watch.lock().clear();
         }
+        declared
     }
 
     /// Applies a local access change without waiting for the host round-trip.
-    fn update_access(&mut self, live: &mut Session<'_>, watch_available: bool) {
-        self.declare_access(watch_available);
+    fn update_access(&mut self, live: &mut Session<'_>) {
+        self.declare_access(live.watch_available);
         if !declares_eyes(&self.device) {
             live.eye_enabled.send_replace(false);
         }
@@ -160,6 +164,7 @@ impl Network {
         state: &'s mut ConnectionState,
         outbox: mpsc::UnboundedSender<w::DeviceMessage>,
         snapshot: &w::Snapshot,
+        watch_available: bool,
     ) -> Session<'s> {
         state.activation.send_replace(snapshot.activations.clone());
         let device = self.device.id.clone();
@@ -197,6 +202,7 @@ impl Network {
             speaking,
             eye_enabled,
             plugins_changed,
+            watch_available,
             scope,
             workers,
             outbox,
@@ -230,29 +236,32 @@ impl Network {
         });
     }
 
-    pub(super) fn refresh_body_capabilities(&mut self) -> Declared {
-        let kept: Vec<_> = self
-            .device
-            .capabilities
-            .iter()
-            .filter(|capability| !capability.immediate)
-            .cloned()
-            .collect();
+    /// What this device declares, recomputed whole from its sources: what it
+    /// perceives by itself, the tools of the work folder, what the body offers,
+    /// then what each plugin offers. Every one of them changes on its own, so
+    /// nothing is added or removed in place: the list is built again and only a
+    /// difference reaches the host.
+    pub(super) fn refresh_capabilities(&mut self, watch_available: bool) -> Declared {
+        let eyes = self.access.borrow().eyes;
+        let mut capabilities = Vec::new();
+        if eyes && watch_available {
+            capabilities.push(sense_capability());
+        }
+        if let Some(workspace) = &self.workspace {
+            capabilities.extend(workspace.specs());
+        }
         let status = self.renderer.as_ref().map(Renderer::status);
-        let body = status.as_ref().map_or_else(Vec::new, |watcher| {
+        if let Some(watcher) = status {
             let status = watcher.borrow();
             if status.available() {
-                crate::body::capabilities(&self.assets, &status)
-            } else {
-                Vec::new()
+                capabilities.extend(crate::body::capabilities(&self.assets, &status));
             }
-        });
-        let plugins = || {
-            self.plugins
-                .iter()
-                .flat_map(crate::plugins::ClientPlugin::capabilities)
-        };
-        let (capabilities, left_out) = declared(kept, body, plugins());
+        }
+        let plugins = self
+            .plugins
+            .iter()
+            .flat_map(crate::plugins::ClientPlugin::capabilities);
+        let (capabilities, left_out) = declared(capabilities, plugins);
         if left_out {
             tracing::warn!(
                 limit = MAX_DECLARED,
@@ -288,16 +297,13 @@ pub(super) struct Declared {
 /// so the plugin tools are the ones that give way.
 pub(super) const MAX_DECLARED: usize = 128;
 
-/// What this device declares: the capabilities that last beyond the connection,
-/// then what the body offers, then what each plugin offers. Plugins past
+/// What this device declares: what it perceives, the tools of the open work
+/// folder, what the body offers, then what each plugin offers. Plugins past
 /// [`MAX_DECLARED`] are left out, which the caller reports.
 fn declared(
-    kept: Vec<w::Capability>,
-    body: Vec<w::Capability>,
+    mut capabilities: Vec<w::Capability>,
     plugins: impl Iterator<Item = w::Capability>,
 ) -> (Vec<w::Capability>, bool) {
-    let mut capabilities = kept;
-    capabilities.extend(body);
     let mut left_out = false;
     for capability in plugins {
         if capabilities.len() >= MAX_DECLARED {
@@ -387,14 +393,12 @@ impl Session<'_> {
     }
 }
 
+/// Whether this device declares a sense, so the host may keep watches for it.
 fn declares_eyes(device: &w::DeviceHello) -> bool {
-    device
-        .capabilities
-        .iter()
-        .any(|cap| cap.name == "eye.watch")
+    device.capabilities.iter().any(|cap| cap.sense)
 }
 
-/// Whether the person granted this device's eyes on the host.
+/// Whether the person granted this device's sense on the host.
 fn eyes_granted(snapshot: &w::Snapshot, device: &str) -> bool {
     snapshot
         .devices
@@ -404,7 +408,7 @@ fn eyes_granted(snapshot: &w::Snapshot, device: &str) -> bool {
             entry
                 .capabilities
                 .iter()
-                .any(|cap| cap.granted && cap.capability.name == "eye.watch")
+                .any(|cap| cap.granted && cap.capability.sense)
         })
 }
 
@@ -452,15 +456,59 @@ pub(super) fn subscription(device_id: &str) -> w::AudioSubscription {
 mod access_tests {
     use super::*;
 
+    fn declared(capabilities: Vec<w::Capability>) -> w::DeviceHello {
+        w::DeviceHello {
+            id: "desk".into(),
+            capabilities,
+            ..Default::default()
+        }
+    }
+
+    fn granted(capabilities: Vec<(w::Capability, bool)>) -> w::Snapshot {
+        w::Snapshot {
+            devices: vec![w::Device {
+                id: "desk".into(),
+                capabilities: capabilities
+                    .into_iter()
+                    .map(|(capability, granted)| w::DeviceCapability {
+                        capability: Some(capability).into(),
+                        granted,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The eyes are what a capability says it is, not what it is called: a sense
+    /// declared and granted is the eyes, and an ordinary capability of any name
+    /// is not.
     #[test]
-    fn offline_opt_out_is_used_by_the_next_registration() {
-        let (ui, mut settings) = watch::channel(DeviceAccess::new(true));
-        let mut device = w::DeviceHello::default();
-        settings.borrow_and_update().declare(&mut device, true);
-        assert!(declares_eyes(&device));
-        ui.send_modify(|access| access.set(false));
-        settings.borrow_and_update().declare(&mut device, true);
-        assert!(!declares_eyes(&device));
+    fn the_eyes_are_a_granted_sense() {
+        assert!(declares_eyes(&declared(vec![sense_capability()])));
+        let ordinary = w::Capability {
+            name: "eye.sense".into(),
+            ..Default::default()
+        };
+        assert!(
+            !declares_eyes(&declared(vec![ordinary])),
+            "a name alone perceives nothing"
+        );
+        assert!(eyes_granted(
+            &granted(vec![(sense_capability(), true)]),
+            "desk"
+        ));
+        assert!(!eyes_granted(
+            &granted(vec![(sense_capability(), false)]),
+            "desk"
+        ));
+        assert!(!eyes_granted(&granted(Vec::new()), "desk"));
+        assert!(
+            !eyes_granted(&granted(Vec::new()), "another desk"),
+            "another device's sense is not this one's"
+        );
     }
 }
 
@@ -468,8 +516,8 @@ mod access_tests {
 mod declaration_tests {
     use super::*;
 
-    /// The body's capabilities end with the connection, so a refresh drops
-    /// them and asks the body again; the eyes last.
+    /// What the body offers, which lasts no longer than the connection it was
+    /// declared on.
     fn body() -> Vec<w::Capability> {
         ["body.motion", "body.look_at"]
             .iter()
@@ -481,11 +529,8 @@ mod declaration_tests {
             .collect()
     }
 
-    fn eyes() -> w::Capability {
-        w::Capability {
-            name: "eye.watch".into(),
-            ..Default::default()
-        }
+    fn sense() -> w::Capability {
+        sense_capability()
     }
 
     fn plugin_tools(count: usize) -> Vec<w::Capability> {
@@ -499,16 +544,19 @@ mod declaration_tests {
             .collect()
     }
 
+    /// What the sources declare, in the order the device declares them.
+    fn sources(plugins: Vec<w::Capability>) -> (Vec<w::Capability>, bool) {
+        let mut capabilities = vec![sense()];
+        capabilities.extend(body());
+        declared(capabilities, plugins.into_iter())
+    }
+
     /// A plugin's tools are declared while it is on, and gone once it is off:
-    /// the declaration keeps everything that lasts and re-adds what runs now.
+    /// the declaration is built from its sources, so a stopped plugin's tools
+    /// are simply not among them.
     #[test]
     fn turning_a_plugin_off_takes_its_capabilities_out_of_the_declaration() {
-        let tools = plugin_tools(3);
-        assert!(
-            tools.iter().all(|tool| tool.immediate),
-            "a plugin's tools end with the connection"
-        );
-        let on = declared(vec![eyes()], body(), tools.into_iter());
+        let on = sources(plugin_tools(3));
         assert_eq!(on.0.len(), 6);
         assert_eq!(
             on.0.iter()
@@ -517,29 +565,21 @@ mod declaration_tests {
             3
         );
         assert!(!on.1);
-
-        // Off: the plugin no longer runs, and what it declared ended with the
-        // connection, so a refresh keeps only what lasts.
-        let kept: Vec<_> =
-            on.0.into_iter()
-                .filter(|capability| !capability.immediate)
-                .collect();
-        let off = declared(kept, body(), std::iter::empty());
+        let off = sources(Vec::new());
         assert!(
             off.0
                 .iter()
                 .all(|capability| capability.group != "plugin.computer-use"),
-            "a stopped plugin is still declared"
+            "a stopped plugin is not declared"
         );
-        assert_eq!(off.0.len(), 3, "the eyes and the body stay");
+        assert_eq!(off.0.len(), 3, "the sense and the body stay");
     }
 
-    /// One plugin cannot cost the device its body, eyes and work folder by
+    /// One plugin cannot cost the device its body, sense and work folder by
     /// pushing the declaration past what the host accepts.
     #[test]
     fn plugin_capabilities_past_the_limit_are_left_out_not_the_body() {
-        let (capabilities, left_out) =
-            declared(vec![eyes()], body(), plugin_tools(MAX_DECLARED).into_iter());
+        let (capabilities, left_out) = sources(plugin_tools(MAX_DECLARED));
         assert!(left_out);
         assert_eq!(capabilities.len(), MAX_DECLARED);
         assert_eq!(capabilities[1].name, "body.motion");

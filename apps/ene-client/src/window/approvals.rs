@@ -101,7 +101,7 @@ pub(super) fn render_pending(window: &Window, cx: &Context<Window>) -> gpui::Any
                     this.child(waiting(&further, &theme))
                 }),
         )
-        .child(choices(window, current, &theme, cx))
+        .child(choices(current, &theme, cx))
         .into_any_element()
 }
 
@@ -136,12 +136,7 @@ fn details(
         .into_any_element()
 }
 
-fn choices(
-    window: &Window,
-    card: &w::Approval,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> gpui::AnyElement {
+fn choices(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::AnyElement {
     div()
         .flex_shrink_0()
         .v_flex()
@@ -151,7 +146,7 @@ fn choices(
         .border_color(theme.border)
         .child(answers(card, theme, cx))
         .when_some(card.always.as_option(), |this, rule| {
-            this.child(standing_answer(window, card, rule, theme, cx))
+            this.child(standing_answer(card, rule, theme, cx))
         })
         .into_any_element()
 }
@@ -311,7 +306,6 @@ fn answers(card: &w::Approval, theme: &Theme, cx: &Context<Window>) -> gpui::Div
 }
 
 fn standing_answer(
-    window: &Window,
     card: &w::Approval,
     rule: &w::Rule,
     theme: &Theme,
@@ -330,7 +324,10 @@ fn standing_answer(
         ))
         .child(div().text_xs().text_color(theme.ink_muted).child(format!(
             "「{}」を許可するルールを保存します",
-            crate::settings::rule_label(rule, &window.local.plugin_rows)
+            crate::settings::rule_label(
+                rule,
+                (!card.title.is_empty()).then_some(card.title.as_str())
+            )
         )))
         .into_any_element()
 }

@@ -13,7 +13,6 @@ base64.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 regex = "1"
-schemars.workspace = true
 clap.workspace = true
 connectrpc.workspace = true
 cpal = "0.18"

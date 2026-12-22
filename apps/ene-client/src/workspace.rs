@@ -17,6 +17,8 @@ use std::{
 
 /// The prefix of every workspace capability this device declares.
 pub(crate) const PREFIX: &str = "work.";
+/// The heading the folder's tools are listed under.
+const SOURCE: &str = "作業フォルダー";
 
 pub(crate) struct Workspace {
     inner: Arc<ene_workspace::Workspace>,
@@ -77,9 +79,13 @@ impl Workspace {
         schema["additionalProperties"] = json!(false);
         w::Capability {
             name: format!("{PREFIX}{}", tool.name),
+            title: tool.title.into(),
+            source: SOURCE.into(),
             schema_json: schema.to_string(),
             description: tool.description.into(),
             read_only: tool.read_only,
+            // A command is approved each time, so it is never granted unasked.
+            default_granted: tool.subject != Subject::Command,
             subjects: vec![w::CapabilitySubject {
                 argument: tool.subject.argument().into(),
                 kind: match tool.subject {

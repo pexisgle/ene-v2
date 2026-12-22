@@ -6,7 +6,7 @@ use crate::ui::widgets::ButtonStyle;
 /// The whole block: the mode, the `work.*` shortcut, the policy and the rules.
 pub(super) fn card(
     settings: &Settings,
-    local: &crate::Local,
+    snapshot: &w::Snapshot,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> AnyElement {
@@ -22,7 +22,7 @@ pub(super) fn card(
                 .child(mode_row(&policy, theme, cx))
                 .child(work_shortcut_row(settings, theme, cx))
                 .child(policy_text_row(&policy, theme, cx))
-                .children(rules(settings, local, theme, cx))
+                .children(rules(settings, snapshot, theme, cx))
                 .when(add_open, |this| {
                     this.child(widgets::expansion_fence(
                         theme,
@@ -193,10 +193,14 @@ fn policy_text_row(policy: &w::Policy, theme: &Theme, cx: &Context<Window>) -> A
 }
 
 /// How a rule reads: `receiver: operation(pattern) arguments`, leaving out
-/// what it does not narrow. The operation is named the way the rest of the
-/// screen names it, so a plugin's tool shows the plugin the person turned on.
-pub(crate) fn rule_label(rule: &w::Rule, plugins: &[crate::plugins::Row]) -> String {
-    let mut label = capability_label(&rule.operation, plugins);
+/// what it does not narrow.
+///
+/// The operation reads as the title of the connected device's capability of
+/// that name, when one declares it: a device says how its own capabilities are
+/// read, and a rule the person saved names one of them. A capability nothing
+/// declares any more keeps its operation.
+pub(crate) fn rule_label(rule: &w::Rule, title: Option<&str>) -> String {
+    let mut label = title.unwrap_or(&rule.operation).to_owned();
     if !rule.pattern.is_empty() {
         label = format!("{label}({})", rule.pattern);
     }
@@ -209,19 +213,36 @@ pub(crate) fn rule_label(rule: &w::Rule, plugins: &[crate::plugins::Row]) -> Str
     label
 }
 
+/// The titles the connected devices declare, by capability name.
+fn titles(snapshot: &w::Snapshot) -> Vec<(&str, &str)> {
+    snapshot
+        .devices
+        .iter()
+        .flat_map(|device| device.capabilities.iter())
+        .filter_map(|entry| entry.capability.as_option())
+        .filter(|capability| !capability.title.is_empty())
+        .map(|capability| (capability.name.as_str(), capability.title.as_str()))
+        .collect()
+}
+
 fn rules(
     settings: &Settings,
-    local: &crate::Local,
+    snapshot: &w::Snapshot,
     theme: &Theme,
     cx: &Context<Window>,
 ) -> Vec<AnyElement> {
+    let titles = titles(snapshot);
     settings
         .data
         .rules
         .iter()
         .map(|rule| {
             let id = rule.id.clone();
-            let label = rule_label(rule, &local.plugin_rows);
+            let title = titles
+                .iter()
+                .find(|(name, _)| *name == rule.operation)
+                .map(|(_, title)| *title);
+            let label = rule_label(rule, title);
             div()
                 .w_full()
                 .border_t_1()
