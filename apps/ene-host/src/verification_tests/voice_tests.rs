@@ -1945,8 +1945,11 @@ async fn heard_plugin_speech(
 }
 
 /// Starts a host on the fixture plugin, speaks both sentences, and answers the
-/// audio levels heard and how the utterance ended.
-async fn speak_through_plugin(state: tempfile::TempDir) -> Result<(Vec<u8>, w::AudioOutput)> {
+/// audio levels heard, how the utterance ended, and the state the plugin's log is
+/// in.
+async fn speak_through_plugin(
+    state: tempfile::TempDir,
+) -> Result<(Vec<u8>, w::AudioOutput, tempfile::TempDir)> {
     let host = TestHost::on(state).await?;
     let (mut audio, queue) = host
         .call(|actor| {
@@ -1965,8 +1968,8 @@ async fn speak_through_plugin(state: tempfile::TempDir) -> Result<(Vec<u8>, w::A
     queue.send("これが二文目です。".into()).await?;
     drop(queue);
     let (levels, ended) = heard_plugin_speech(&mut audio).await?;
-    host.stop().await?;
-    Ok((levels, ended))
+    let state = host.stop().await?;
+    Ok((levels, ended, state))
 }
 
 /// A plugin voice speaks the whole utterance through one streaming session,
@@ -1980,7 +1983,7 @@ async fn a_plugin_speaks_through_one_session_or_sentence_by_sentence() -> Result
     for streaming in [true, false] {
         let root = tempfile::tempdir()?;
         let log = write_plugin_voice(root.path(), python, streaming)?;
-        let (levels, ended) = speak_through_plugin(root).await?;
+        let (levels, ended, _state) = speak_through_plugin(root).await?;
         assert!(ended.end, "the utterance never reached its end: {ended:?}");
         if streaming {
             assert_eq!(levels, [0x11, 0x22], "the clauses played out of order");
