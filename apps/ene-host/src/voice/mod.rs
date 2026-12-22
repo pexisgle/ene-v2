@@ -547,9 +547,7 @@ pub(crate) async fn submit_voice_transcript(
                         .get(companion.id.as_str())
                         .is_some_and(|active| active.device_id == device)
                 });
-                actor
-                    .send_group_with_trace(companions, text, trace, draft)
-                    .await
+                actor.send_group(companions, text, trace, draft).await
             })
         })
         .await?;

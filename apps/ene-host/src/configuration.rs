@@ -13,7 +13,7 @@ pub(crate) mod providers;
 mod storage;
 
 pub(crate) use storage::{
-    dismiss, dismissal, dismissed, identifier, rule_id, save, save_setting, staged, undismiss,
+    dismissal, dismissed, identifier, rule_id, save, save_setting, staged, undismiss,
 };
 
 pub(crate) async fn policy_rules(
@@ -76,9 +76,13 @@ impl Actor {
             validate_params(&self.models.catalog, &connection, model)?;
         }
         drop(db);
-        let saved = save_setting(&self.db, value).await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        store::put_setting(&mut tx, &mut value).await?;
+        // A bundled companion saved again with its own id is the person's own.
+        undismiss(&mut tx, "companion", &value.id).await?;
+        tx.commit().await?;
         self.announce_snapshot().await?;
-        Ok(saved)
+        Ok(value)
     }
 
     pub(crate) async fn put_connection(&mut self, request: w::Connection) -> Result<w::Connection> {
@@ -175,45 +179,57 @@ impl Actor {
         save_setting(&self.db, value).await
     }
 
-    pub(crate) async fn delete_record(
-        &mut self,
-        kind: &'static str,
-        request: w::Id,
-    ) -> Result<w::Empty> {
+    /// Deletes a companion: refused while it is talking or working, then its
+    /// record and everything it alone owns, and what it was doing. A bundled
+    /// companion stays deleted.
+    pub(crate) async fn delete_companion(&mut self, request: w::Id) -> Result<w::Empty> {
+        if self.conversations.turns.contains_key(&request.id) {
+            return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionTalking));
+        }
+        if self
+            .work
+            .values()
+            .any(|work| work.session.companion_id == request.id)
+        {
+            return Err(crate::error::reject(ene_rpc::ErrorReason::CompanionWorking));
+        }
         let mut tx = self.db.begin().await?;
-        storage::validate_delete(self, &mut tx, kind, &request.id).await?;
-        store::delete(&mut tx, kind, &request.id).await?;
-        // A bundled record the person deleted stays deleted on later starts.
-        if self.bundled_ids.contains(&dismissal(kind, &request.id)) {
-            dismiss(&mut tx, kind, &request.id).await?;
-        }
-        if kind == "companion" {
-            storage::forget_companion(&mut tx, &request.id).await?;
-        }
-        let retired = storage::retire_connection(&mut tx, kind, &request.id).await?;
-        let response = w::Empty::default();
+        storage::delete_bundled(&mut tx, &self.bundled_ids, "companion", &request.id).await?;
+        storage::forget_companion(&mut tx, &request.id).await?;
         tx.commit().await?;
-        match kind {
-            "connection" => {
-                self.models.forget_credential(&request.id);
-                self.models.mcp.evict(&request.id).await;
-                crate::approval::revoke(self, &receivers(&request.id), true).await?;
-            }
-            "character" => self.announce_snapshot().await?,
-            "companion" => {
-                crate::voice::stop_speech(self, &request.id);
-                crate::character::reactions::cancel_character_event(self, &request.id);
-                self.activations.remove(request.id.as_str());
-                // A reflection still on its way finds its companion gone.
-                self.conversations.reflecting.remove(&request.id);
-                self.conversations.unanswered.remove(&request.id);
-                self.talked.remove(&request.id);
-                self.work
-                    .retain(|_, work| work.session.companion_id != request.id);
-                self.announce_snapshot().await?;
-            }
-            _ => {}
-        }
+        crate::voice::stop_speech(self, &request.id);
+        crate::character::reactions::cancel_character_event(self, &request.id);
+        self.activations.remove(request.id.as_str());
+        // A reflection still on its way finds its companion gone.
+        self.conversations.reflecting.remove(&request.id);
+        self.conversations.unanswered.remove(&request.id);
+        self.talked.remove(&request.id);
+        self.work
+            .retain(|_, work| work.session.companion_id != request.id);
+        self.announce_snapshot().await?;
+        Ok(w::Empty::default())
+    }
+
+    /// Deletes a connection: its record, its probe history and its credential,
+    /// then forgets the credential, evicts its MCP tools, revokes the
+    /// approvals its receivers held and cleans out its keychain slot.
+    pub(crate) async fn delete_connection(&mut self, request: w::Id) -> Result<w::Empty> {
+        let mut tx = self.db.begin().await?;
+        store::delete(&mut tx, "connection", &request.id).await?;
+        sqlx::query("DELETE FROM records WHERE kind='probe' AND id=?")
+            .bind(&request.id)
+            .execute(&mut *tx)
+            .await?;
+        let retired = sqlx::query_scalar::<_, String>(
+            "DELETE FROM credentials WHERE connection_id=? RETURNING slot",
+        )
+        .bind(&request.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.models.forget_credential(&request.id);
+        self.models.mcp.evict(&request.id).await;
+        crate::approval::revoke(self, &receivers(&request.id), true).await?;
         if let Some(slot) = retired {
             let models = self.models.clone();
             self.jobs.spawn(async move {
@@ -222,7 +238,24 @@ impl Actor {
                 }
             });
         }
-        Ok(response)
+        Ok(w::Empty::default())
+    }
+
+    /// Deletes a character: its record, which a bundled one stays deleted
+    /// under, then announces the new settings.
+    pub(crate) async fn delete_character(&mut self, request: w::Id) -> Result<w::Empty> {
+        let mut tx = self.db.begin().await?;
+        storage::delete_bundled(&mut tx, &self.bundled_ids, "character", &request.id).await?;
+        tx.commit().await?;
+        self.announce_snapshot().await?;
+        Ok(w::Empty::default())
+    }
+
+    /// Deletes a rule: its record.
+    pub(crate) async fn delete_rule(&mut self, request: w::Id) -> Result<w::Empty> {
+        let mut db = self.db.acquire().await?;
+        store::delete(&mut db, "rule", &request.id).await?;
+        Ok(w::Empty::default())
     }
 }
 

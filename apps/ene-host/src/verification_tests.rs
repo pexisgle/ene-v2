@@ -224,8 +224,8 @@ async fn a_recreated_rule_takes_a_new_revision_and_a_stale_write_is_refused() ->
                 id: old.id.clone(),
                 ..Default::default()
             };
-            actor.delete_record("rule", delete.clone()).await?;
-            actor.delete_record("rule", delete).await?;
+            actor.delete_rule(delete.clone()).await?;
+            actor.delete_rule(delete).await?;
             let replacement = actor.put_rule(change(w::RuleEffect::Deny)).await?;
             assert_eq!(old.id, replacement.id);
             assert_ne!(old.revision, replacement.revision);
@@ -1655,7 +1655,7 @@ async fn deleting_a_companion_removes_only_what_it_owned() -> Result<()> {
                 }
                 actor.conversations.reflecting.insert("mika".into(), 1);
                 actor
-                    .delete_record("companion", w::Id { id: "mika".into(), ..Default::default() })
+                    .delete_companion(w::Id { id: "mika".into(), ..Default::default() })
                     .await?;
                 assert!(!actor.conversations.reflecting.contains_key("mika"));
                 let mut counts = Vec::new();

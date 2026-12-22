@@ -126,8 +126,9 @@ impl ModelCatalog {
 
     /// The reasoning effort levels `model` accepts on `connection`.
     ///
-    /// A model the catalog does not list is answered from its provider's table,
-    /// so a selection is never refused for a model the host cannot look up.
+    /// A model the catalog does not list is answered from its adapter's
+    /// fallback levels, so a selection is never refused for a model the host
+    /// cannot look up.
     pub(crate) fn reasoning_levels(
         &self,
         connection: &Connection,
@@ -149,7 +150,9 @@ impl ModelCatalog {
             }
             Some(levels)
         });
-        ene_core::reasoning::levels(&connection.adapter, supported, listed.as_deref())
+        let fallback = super::adapters::AdapterKind::parse(&connection.adapter)
+            .and_then(super::adapters::AdapterKind::fallback_levels);
+        ene_core::reasoning::levels(fallback, supported, listed.as_deref())
             .into_iter()
             .map(effort_rpc)
             .collect()

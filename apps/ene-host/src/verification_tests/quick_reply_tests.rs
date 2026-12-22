@@ -302,7 +302,7 @@ async fn spoken_turn_with(
                 crate::voice::latency::TurnTrace::new(),
             ));
             actor
-                .send_group_with_trace(vec![companion], text, Some(trace), draft)
+                .send_group(vec![companion], text, Some(trace), draft)
                 .await?;
             Ok(())
         })
@@ -744,7 +744,7 @@ async fn a_group_of_companions_never_opens_with_a_quick_reply() -> Result<()> {
                     crate::voice::latency::TurnTrace::new(),
                 ));
                 actor
-                    .send_group_with_trace(
+                    .send_group(
                         vec![first, second],
                         "みんな元気？".into(),
                         Some(trace),

@@ -18,7 +18,7 @@ impl w::SettingsService for Api {
         Response::ok(self.run_job(job).await.map_err(rpc)?)
     }
     unary!(delete_connection, w::Id, w::Empty, |actor, req| actor
-        .delete_record("connection", req)
+        .delete_connection(req)
         .await);
     unary!(put_policy, w::Policy, w::Policy, |actor, req| actor
         .put_policy(req)
@@ -27,7 +27,7 @@ impl w::SettingsService for Api {
         .put_rule(req)
         .await);
     unary!(delete_rule, w::Id, w::Empty, |actor, req| actor
-        .delete_record("rule", req)
+        .delete_rule(req)
         .await);
     async fn put_plugin(
         &self,
