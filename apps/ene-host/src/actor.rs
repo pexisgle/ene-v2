@@ -357,8 +357,6 @@ impl Actor {
     }
 
     async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        crate::configuration::providers::split_openai_compatible(&self.db).await?;
-        crate::configuration::forget_unknown_connections(&self.db).await?;
         self.seed(seeds).await?;
         std::fs::create_dir_all(self.state.join("avatars"))?;
         crate::character::settle_avatars(self).await?;

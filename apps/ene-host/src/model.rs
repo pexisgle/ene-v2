@@ -195,12 +195,6 @@ fn compatible_config(endpoint: &str, sakura: bool) -> OpenAIConfig {
     }
 }
 
-/// Whether `endpoint` is OpenAI's own API rather than another server that
-/// speaks its protocol.
-pub(crate) fn openai_api(endpoint: &str) -> bool {
-    url::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.openai.com"))
-}
-
 /// The API an `openai-compatible` connection is reached on. A compatible
 /// server says nothing about which APIs it serves, so the connection names it
 /// in its options as `"api"`; Chat Completions, the one every such server

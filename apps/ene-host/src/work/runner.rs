@@ -353,6 +353,60 @@ async fn check_mcp_receiver(actor: &Actor, expected: &McpServer, name: &str) -> 
     Ok(())
 }
 
+/// A saved secret writes a new row, so the server is a different receiver and
+/// a call bound to the old one is refused.
+#[cfg(test)]
+#[tokio::test]
+async fn saving_a_new_secret_invalidates_the_previous_receiver() -> Result<()> {
+    crate::keyring::use_session_store();
+    let state = tempfile::tempdir()?;
+    let dir = state.path().join("plugins/acme");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"id":"acme","name":"Acme",
+            "user_config":{"api_key":{"title":"API キー","sensitive":true}},
+            "mcp_servers":{"files":{"command":["true"],
+                "env":{"KEY":"${user_config.api_key}"}}}}"#,
+    )?;
+    let (host, running) = Actor::start(state.path().to_owned()).await?;
+    host.call(|actor| Box::pin(crate::plugins::switch(actor, "acme".into(), true)))
+        .await?;
+    let bound = host
+        .call(|actor| Box::pin(served(actor, "plugin/acme.files")))
+        .await?;
+    still_offered(&host, &bound).await?;
+    let change = w::PluginChange {
+        id: "acme".into(),
+        settings: std::iter::once(("api_key".to_owned(), "one".to_owned())).collect(),
+        ..Default::default()
+    };
+    crate::plugins::put_plugin(&host, change).await?;
+    assert!(
+        still_offered(&host, &bound).await.is_err(),
+        "a saved secret is a different receiver"
+    );
+    // The server found now is the one to bind a call to.
+    let rebound = host
+        .call(|actor| Box::pin(served(actor, "plugin/acme.files")))
+        .await?;
+    assert_ne!(rebound.digest, bound.digest);
+    still_offered(&host, &rebound).await?;
+    host.shutdown.cancel();
+    running.await?;
+    Ok(())
+}
+
+#[cfg(test)]
+/// Whether the host still offers `server` as the tool list was built from it.
+async fn still_offered(host: &Host, server: &McpServer) -> Result<()> {
+    let server = server.clone();
+    host.call(move |actor| {
+        Box::pin(async move { check_mcp_receiver(actor, &server, "read").await })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Result<()> {
@@ -374,7 +428,7 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
                 ..Default::default()
             };
             let previous = actor.put_connection(request.clone()).await?;
-            let bound = served(actor, &previous.id)
+            let bound = served(actor, &format!("mcp/{}", previous.id))
                 .await
                 .context("the connection is not an MCP server")?;
             check_mcp_receiver(actor, &bound, "list").await?;
@@ -390,7 +444,7 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
             let current = actor.put_connection(request).await?;
             assert!(current.revision > previous.revision);
             assert!(check_mcp_receiver(actor, &bound, "list").await.is_err());
-            let rebound = served(actor, &current.id)
+            let rebound = served(actor, &format!("mcp/{}", current.id))
                 .await
                 .context("the connection is not an MCP server")?;
             check_mcp_receiver(actor, &rebound, "list").await
@@ -403,13 +457,12 @@ async fn recreating_a_connection_invalidates_the_previous_mcp_receiver() -> Resu
 }
 
 #[cfg(test)]
-/// The MCP server the host offers for one connection, as a work run would
-/// take it.
-async fn served(actor: &mut Actor, id: &str) -> Result<McpServer> {
+/// The MCP server the host offers with `receiver`, as a work run would take it.
+async fn served(actor: &mut Actor, receiver: &str) -> Result<McpServer> {
     crate::plugins::mcp_servers(actor)
         .await?
         .into_iter()
-        .find(|server| server.receiver == format!("mcp/{id}"))
+        .find(|server| server.receiver == receiver)
         .context("the connection is not an MCP server")
 }
 

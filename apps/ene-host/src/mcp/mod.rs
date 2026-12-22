@@ -11,7 +11,7 @@ use rmcp::{
         streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -274,18 +274,28 @@ impl Mcp {
         let (service, child) = tokio::time::timeout(Duration::from_secs(seconds), async {
             match connection.kind.as_known() {
                 Some(ProviderKind::McpStdio) => {
-                    let mut extra_env: Vec<(String, String)> = connection
+                    let mut env: BTreeMap<String, String> = connection
                         .env
                         .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .map(|(name, value)| (name.clone(), value.clone()))
                         .collect();
                     let secret_var = connection.secret_env_var.trim();
                     if !secret_var.is_empty()
                         && let Some(secret) = models.credential(&connection).await?
                     {
-                        extra_env.retain(|(k, _)| k != secret_var);
-                        extra_env.push((secret_var.to_owned(), secret));
+                        env.insert(secret_var.to_owned(), secret);
                     }
+                    // A plugin's server reads its secrets from the keychain as
+                    // it starts, so nothing else ever holds them.
+                    if !connection.plugin_id.is_empty() {
+                        crate::plugins::fill_secrets(
+                            &models.state,
+                            &connection.plugin_id,
+                            &mut env,
+                        )
+                        .await?;
+                    }
+                    let extra_env: Vec<(String, String)> = env.into_iter().collect();
                     let cwd = (!connection.cwd.trim().is_empty())
                         .then(|| Path::new(connection.cwd.trim()));
                     let (program, args) =

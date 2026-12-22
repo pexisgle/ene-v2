@@ -25,26 +25,6 @@ pub(crate) async fn policy_rules(
     ))
 }
 
-/// Deletes the connections whose kind this host no longer knows, such as the
-/// built-in web search a previous version saved. Their ids are logged and
-/// nothing else is.
-pub(crate) async fn forget_unknown_connections(db: &sqlx::SqlitePool) -> Result<()> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let mut gone = Vec::new();
-    for connection in store::list::<w::Connection>(&mut tx, "connection").await? {
-        if connection.kind.as_known().is_some() {
-            continue;
-        }
-        store::delete(&mut tx, "connection", &connection.id).await?;
-        gone.push(connection.id);
-    }
-    tx.commit().await?;
-    for id in gone {
-        tracing::info!(connection = %id, "removed a connection of a kind this host no longer has");
-    }
-    Ok(())
-}
-
 impl Actor {
     pub(crate) async fn settings(&self) -> Result<w::Settings> {
         let mut db = self.db.acquire().await?;
