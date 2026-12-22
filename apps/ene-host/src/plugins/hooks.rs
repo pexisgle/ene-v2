@@ -28,9 +28,9 @@ async fn run(
     for plugin in &plugins {
         for command in plugin.manifest.hooks.get(&event).into_iter().flatten() {
             match ask(plugin, command, &input).await {
-                Ok(Some(decision)) => decisions.push((plugin.record.id.clone(), decision)),
+                Ok(Some(decision)) => decisions.push((plugin.id().to_owned(), decision)),
                 Ok(None) => {}
-                Err(error) => tracing::warn!(plugin_id = %plugin.record.id, %error, "hook failed"),
+                Err(error) => tracing::warn!(plugin_id = %plugin.id(), %error, "hook failed"),
             }
         }
     }
@@ -192,13 +192,13 @@ mod tests {
                 "perception":[["sh","-c","sed 's/.*/{\"observation\":\"[redacted]\"}/'"]],
                 "before_speech":[["sh","-c","echo '{\"speed\":9}'"]]}}"#,
         )?;
-        super::super::sync(&db, state.path()).await?;
         let (mut observation, mut interpretation) = ("secret".to_owned(), "reading".to_owned());
         mask_perception(&db, state.path(), &mut observation, &mut interpretation).await;
         assert_eq!(observation, "secret", "a disabled plugin runs no hooks");
         sqlx::query(
-            "UPDATE records SET body=json_set(body,'$.enabled',json('true')) WHERE kind='plugin'",
+            "INSERT OR REPLACE INTO records(kind,id,revision,body) VALUES('plugin','mask',1,?)",
         )
+        .bind(r#"{"enabled":true}"#)
         .execute(&db)
         .await?;
         mask_perception(&db, state.path(), &mut observation, &mut interpretation).await;

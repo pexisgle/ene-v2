@@ -133,7 +133,7 @@ PR スタックのマージ前に行ったレビュー・CI・Windows 実機確�
 | --- | --- |
 | 0 | 完了（A1・C2・C3・C5。C4 は一部、下記） |
 | 1 | 中核を完了：`PermissionIntent` と純粋な承認規則の ene-core 移設、唯一の実行経路 `guarded`、承認カード、MCP サーバーの一本化と Web 検索の同梱プラグイン化。続く PR で、ツールの表（定義と実行を一緒に持つ。`external_N` は廃止）、ホストと端末で共通の作業フォルダーのツール、端末の能力の申告を入れた。trait の `ToolRegistry` と `ene-mcp` は、共通になる実装が足りないため作っていない |
-| 2 | 一部：通信方式を閉じた列挙 `Protocol`（rig・VOICEVOX・プラグイン）にまとめ、プロバイダの設定項目・管理用の接続・導入の失敗理由をホストが申告する形にした。`Provider` と `Connection` の分離、`ProviderTypeId` は未着手 |
+| 2 | 一部：通信方式を閉じた列挙 `Protocol`（rig・VOICEVOX・プラグイン）にまとめ、プロバイダの設定項目・管理用の接続・導入の失敗理由をホストが申告する形にした。プロバイダごとの事実（名前・資格情報のヘッダー・推論の深さ・話し方）は `adapters.rs` の 1 行ずつの表に、設定項目の宣言はモデルもプラグインも `SettingField` の 1 つの型にした。`Provider` と `Connection` の分離、`ProviderTypeId` は未着手 |
 | 3・4 | 未着手 |
 
 §4-3 の決定: `before_tool` は `deny` だけ。`eye.watch` は端末の目 `eye.sense` とホストのツール `watch` に分けた。承認ルールの保存形式は変えず、対象の照合を `PermissionIntent` の申告に切り替えた。詳細は [tool-and-approval-abstraction.md §10](tool-and-approval-abstraction.md#10-実装の状況2026-12-22-時点)。

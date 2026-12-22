@@ -129,7 +129,6 @@ macro_rules! setting {
 
 setting!(Companion, "companion");
 setting!(Connection, "connection");
-setting!(Plugin, "plugin");
 setting!(Rule, "rule");
 
 /// Writes a setting with the next settings revision, replacing what was

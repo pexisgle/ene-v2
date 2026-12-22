@@ -237,7 +237,7 @@ impl Actor {
             bundled_ids: std::collections::HashSet::new(),
         };
         actor.restore(seeds).await?;
-        crate::plugins::sync(&actor.db, &actor.state).await?;
+        crate::plugins::forget_vanished(&actor.db, &actor.state).await?;
         Ok((actor, receive))
     }
 

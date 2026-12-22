@@ -341,20 +341,24 @@ message SettingChoice {
   string label = 2;
   string detail = 3;
 }
-// One setting a model takes, saved under `key` in the assignment's
-// `params_json`. The client draws it as the host describes it.
+// One setting a model or a plugin declares, saved under `key`. The client
+// draws it as the host describes it.
 message SettingField {
   enum Type {
     TYPE_UNSPECIFIED = 0;
     TYPE_TEXT = 1;
     TYPE_CHOICE = 2;
     TYPE_NUMBER = 3;
+    // Kept in the host's credential store and never sent back.
+    TYPE_SECRET = 4;
   }
   string key = 1;
   string label = 2;
   Type type = 3;
   repeated SettingChoice choices = 4;
   string default_value = 5;
+  string description = 6;
+  bool required = 7;
 }
 // Where a model the host downloads stands. Absent for a model that needs no
 // download.
@@ -589,7 +593,8 @@ message ApprovalAnswer {
 // A host plugin in the host's plugins folder.
 message Plugin {
   string id = 1;
-  int64 revision = 2;
+  reserved 2;
+  reserved "revision";
   bool enabled = 4;
   string label = 5;
   // What the plugin adds: provider, mcp, agent, hook.
@@ -606,21 +611,14 @@ message Plugin {
   // empty; empty when nothing stops them.
   string problem = 11;
 }
-// One setting a plugin declares.
+// One setting a plugin declares, with what is saved for it.
 message PluginSetting {
-  string key = 1;
-  string title = 2;
-  string description = 3;
-  // Kept in the host's credential store and never sent back.
-  bool sensitive = 4;
-  bool required = 5;
-  // The values to pick from; free text when empty.
-  repeated string choices = 6;
+  SettingField field = 1;
   // The saved value, or the default when none is saved. Always empty for a
-  // sensitive setting.
-  string value = 7;
-  // Whether a value is saved, which is all a sensitive setting tells.
-  bool configured = 8;
+  // secret.
+  string value = 2;
+  // Whether a value is saved, which is all a secret tells.
+  bool configured = 3;
 }
 
 // Switches a plugin, or installs one from the zip of its folder; the id comes

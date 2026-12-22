@@ -71,7 +71,7 @@ impl PluginProvider {
         let installed = super::installed(&models.db, &models.state)
             .await?
             .into_iter()
-            .find(|plugin| plugin.record.id == connection.plugin_id && plugin.record.enabled)
+            .find(|plugin| plugin.id() == connection.plugin_id && plugin.kept.enabled)
             .context("the provider's plugin is not enabled")?;
         let provider = installed
             .manifest
@@ -664,10 +664,10 @@ for line in sys.stdin:
             "command": [python, "-u", "-c", script], "streaming_tts": streaming}]});
         std::fs::write(dir.join("plugin.json"), serde_json::to_string(&manifest)?)?;
         let db = crate::store::open(state).await?;
-        super::super::sync(&db, state).await?;
         sqlx::query(
-            "UPDATE records SET body=json_set(body,'$.enabled',json('true')) WHERE kind='plugin'",
+            "INSERT OR REPLACE INTO records(kind,id,revision,body) VALUES('plugin','acme',1,?)",
         )
+        .bind(r#"{"enabled":true}"#)
         .execute(&db)
         .await?;
         let models = Models::new(db, state.to_owned())?;

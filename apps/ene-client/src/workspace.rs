@@ -141,18 +141,16 @@ mod tests {
         let workspace = Arc::new(Workspace::open(directory.path())?);
         let specs = workspace.specs();
         for (spec, tool) in specs.iter().zip(ene_workspace::tools::tools()) {
+            let kind = match tool.subject {
+                Subject::Path => w::SubjectKind::Path,
+                Subject::Command => w::SubjectKind::Command,
+            };
             assert_eq!(spec.name, format!("{PREFIX}{}", tool.name));
             assert_eq!(spec.read_only, tool.read_only);
             assert_eq!(spec.subjects.len(), 1);
             let subject = &spec.subjects[0];
             assert_eq!(subject.argument, tool.subject.argument());
-            assert_eq!(
-                subject.kind.as_known(),
-                Some(match tool.subject {
-                    Subject::Path => w::SubjectKind::Path,
-                    Subject::Command => w::SubjectKind::Command,
-                })
-            );
+            assert_eq!(subject.kind.as_known(), Some(kind));
             let schema: Value = serde_json::from_str(&spec.schema_json)?;
             assert_eq!(
                 schema["properties"]["workspace"]["const"],
@@ -165,15 +163,12 @@ mod tests {
                 spec.name
             );
         }
-        let refused = workspace
-            .clone()
-            .run(
-                &specs[0].name,
-                json!({"workspace": "not-this-folder", "path": "notes.txt"}),
-            )
-            .await;
+        let refused = workspace.clone().run(
+            &specs[0].name,
+            json!({"workspace": "not-this-folder", "path": "notes.txt"}),
+        );
         assert_eq!(
-            refused.map(|_| ()).unwrap_err().to_string(),
+            refused.await.map(|_| ()).unwrap_err().to_string(),
             "the workspace has changed"
         );
         Ok(())

@@ -294,7 +294,21 @@ mod tests {
     fn an_unknown_adapter_is_refused() {
         assert_eq!(Adapter::parse("openai-dialect"), None);
         assert_eq!(Adapter::parse(""), None);
-        assert_eq!(Adapter::parse("openai"), Some(OPENAI));
+        // The names saved connections hold.
+        for name in [
+            "openai",
+            "anthropic",
+            "gemini",
+            "openrouter",
+            "openai-compatible",
+            "sakura",
+            "voicevox",
+            "plugin",
+            "raw",
+            "local",
+        ] {
+            assert!(Adapter::parse(name).is_some(), "{name}");
+        }
     }
 
     #[tokio::test]

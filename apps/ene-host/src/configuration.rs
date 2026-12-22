@@ -37,12 +37,16 @@ impl Actor {
             })
         });
         let (policy, rules) = policy_rules(&mut db).await?;
+        let plugins = crate::plugins::installed(&self.db, &self.state).await?;
         Ok(w::Settings {
             connections,
             last_checks,
             policy: Some(policy).into(),
             rules,
-            plugins: crate::plugins::sync(&self.db, &self.state).await?,
+            plugins: plugins
+                .iter()
+                .map(crate::plugins::Installed::wire)
+                .collect(),
             resource_level: self.models.local.level_name().into(),
             ..Default::default()
         })

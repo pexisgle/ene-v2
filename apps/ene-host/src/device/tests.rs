@@ -277,6 +277,21 @@ async fn an_operation_waits_for_its_start_and_never_runs_twice_across_reconnects
 }
 
 #[tokio::test]
+async fn a_call_of_an_ended_run_or_another_activation_raises_no_card() -> Result<()> {
+    use crate::approval::ask;
+    let (mut actor, _inbox) = laptop().await?;
+    let call = prepare_device(&actor, "ene", "work.read", Map::new())?;
+    let live = operation(&actor.host, "");
+    assert!(ask(&mut actor, &live, call.clone()).await.is_ok());
+    let ended = operation(&actor.host, "ended");
+    assert!(ask(&mut actor, &ended, call.clone()).await.is_err());
+    let generation = actor.activations["ene"].generation;
+    let other = call.on_device("laptop", generation + 1);
+    assert!(ask(&mut actor, &live, other).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_running_operation_the_device_lost_is_uncertain() -> Result<()> {
     let (mut actor, _inbox) = laptop().await?;
     let (id, answer) = offer(&mut actor, "work.read").await?;
@@ -298,6 +313,8 @@ async fn another_devices_claim_or_result_is_refused() -> Result<()> {
     assert_eq!(actor.activations["ene"].device_id, "laptop");
     assert!(claim(&mut actor, "phone", &id).is_err());
     claim(&mut actor, "laptop", &id)?;
+    // The phone coming back loses nothing the laptop runs.
+    connect(&mut actor, "phone", vec![capability("work.read")]).await?;
     assert!(result(&mut actor, "phone", finished(&id)).is_err());
     result(&mut actor, "laptop", finished(&id))?;
     assert_eq!(answer.await?.outcome, w::Outcome::Completed);
@@ -396,6 +413,8 @@ async fn each_companion_keeps_its_own_watches_and_one_judges_a_report() -> Resul
     other.revision = 0;
     actor.put_companion(other).await?;
     let (_, mut inbox) = connect(actor, "laptop", vec![sense()]).await?;
+    // What a device perceives by itself is no tool.
+    assert!(prepare_device(actor, "ene", "eye.sense", Map::new()).is_err());
     // Both companions had no device, so both came along.
     assert_eq!(actor.activations["other"].device_id, "laptop");
     perception::watch(actor, "ene", &rule("Mail", "focus", true)).await?;
