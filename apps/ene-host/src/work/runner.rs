@@ -153,12 +153,12 @@ async fn mcp_tools(
                 &name,
                 &description,
                 schema,
-                Remote {
+                Arc::new(Remote {
                     peer: peer.clone(),
                     server: server.clone(),
                     spec,
                     read_only,
-                },
+                }),
             )?);
         }
     }
@@ -176,18 +176,11 @@ struct Remote {
 
 /// One MCP tool: approved and bound to the server it came from as the list was
 /// built, with the arguments it was sent validated first.
-fn mcp_tool(name: &str, description: &str, schema: Value, remote: Remote) -> Result<Tool> {
-    let Remote {
-        peer,
-        server,
-        spec,
-        read_only,
-    } = remote;
+fn mcp_tool(name: &str, description: &str, schema: Value, remote: Arc<Remote>) -> Result<Tool> {
     Tool::new(name, description, schema, move |host, caller, args| {
-        let peer = peer.clone();
-        let server = server.clone();
-        let spec = spec.clone();
+        let remote = remote.clone();
         Box::pin(async move {
+            let (peer, server, spec) = (&remote.peer, &remote.server, &remote.spec);
             let operation = caller.operation();
             let cancel = operation.cancel.clone();
             ensure!(
@@ -201,7 +194,7 @@ fn mcp_tool(name: &str, description: &str, schema: Value, remote: Remote) -> Res
             // its own.
             let action =
                 PermissionIntent::new(server.receiver.clone(), spec.name.to_string(), args)?
-                    .risk(if read_only {
+                    .risk(if remote.read_only {
                         Risk::ReadOnly
                     } else {
                         Risk::Write
@@ -213,15 +206,16 @@ fn mcp_tool(name: &str, description: &str, schema: Value, remote: Remote) -> Res
                             .unwrap_or_else(|| spec.name.to_string()),
                     )
                     .receiver_label(server.label.clone());
-            let expected = server.clone();
-            let tool = spec.name.clone();
+            let binding = remote.clone();
             let arguments = action.arguments().clone();
             let text = crate::approval::guarded(
                 &host,
                 &operation,
                 action,
-                move |actor| {
-                    Box::pin(async move { check_mcp_receiver(actor, &expected, &tool).await })
+                move |actor, _| {
+                    Box::pin(async move {
+                        check_mcp_receiver(actor, &binding.server, &binding.spec.name).await
+                    })
                 },
                 move |()| async move {
                     let params = rmcp::model::CallToolRequestParams::new(spec.name.clone())

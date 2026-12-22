@@ -23,6 +23,8 @@ const ASSESSMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Pending {
     pub card: w::Approval,
+    /// The call the card shows, so an answer grants exactly that one.
+    pub(crate) intent: PermissionIntent,
     pub(crate) response: oneshot::Sender<bool>,
 }
 
@@ -36,29 +38,18 @@ pub(crate) struct Operation {
 
 /// Permission to run one exact call within one run.
 pub(crate) struct Authorization {
-    action: PermissionIntent,
-    companion: String,
-    run: String,
+    operation: Operation,
+    intent: PermissionIntent,
     revision: u64,
 }
 
 impl Authorization {
     /// Checks, right before execution, that the run is live and the call allowed.
-    pub(crate) fn verify(
-        &self,
-        actor: &Actor,
-        operation: &Operation,
-        action: &PermissionIntent,
-    ) -> Result<()> {
-        if operation.cancel.is_cancelled()
-            || self.companion != operation.companion
-            || self.run != operation.run
-            || self.action != *action
-            || self.revision != actor.approvals.revision
-        {
+    pub(crate) fn verify(&self, actor: &Actor) -> Result<()> {
+        if self.operation.cancel.is_cancelled() || self.revision != actor.approvals.revision {
             return Err(denied("operation is no longer authorized"));
         }
-        check_operation(actor, &operation.companion, &operation.run, action)
+        check_operation(actor, &self.operation, &self.intent)
     }
 }
 
@@ -74,26 +65,25 @@ impl Host {
     pub(crate) async fn authorize(
         &self,
         operation: &Operation,
-        action: PermissionIntent,
+        intent: PermissionIntent,
     ) -> Result<Authorization> {
-        let (seen, seen_action) = (operation.clone(), action.clone());
+        let (seen, seen_action) = (operation.clone(), intent.clone());
         let (decision, assessment, revision) = self
             .call(move |actor| Box::pin(async move { decide(actor, &seen, &seen_action).await }))
             .await?;
         let authorization = Authorization {
-            action: action.clone(),
-            companion: operation.companion.clone(),
-            run: operation.run.clone(),
+            operation: operation.clone(),
+            intent,
             revision,
         };
         let ask_person = match decision {
             Gate::Allow => false,
             Gate::Deny => return Err(denied("operation prohibited")),
             Gate::Ask => true,
-            Gate::Assess => !assess(assessment, operation, &action).await,
+            Gate::Assess => !assess(assessment, operation, &authorization.intent).await,
         };
         if ask_person {
-            let seen = operation.clone();
+            let (seen, action) = (operation.clone(), authorization.intent.clone());
             let response = self
                 .call(move |actor| Box::pin(async move { ask(actor, &seen, action).await }))
                 .await?;
@@ -104,7 +94,7 @@ impl Host {
                 },
             }
         } else {
-            let name = action.operation().to_owned();
+            let name = authorization.intent.operation().to_owned();
             let source = if decision == Gate::Assess {
                 "assessment"
             } else {
@@ -126,22 +116,17 @@ impl Host {
 
 /// Whether a finished guarded call did what it said, as its hooks are told.
 pub(crate) trait Outcome {
-    fn failed(&self) -> bool;
-}
-
-/// A report: a call that returned is a call that ran.
-impl Outcome for String {
+    /// A report or a permission answer: only a failed device operation failed.
     fn failed(&self) -> bool {
         false
     }
 }
 
-/// A permission answer: only an allow settled the call.
-impl Outcome for bool {
-    fn failed(&self) -> bool {
-        !self
-    }
-}
+/// A report: a call that returned is a call that ran.
+impl Outcome for String {}
+
+/// A permission answer: allowed only where the call settled.
+impl Outcome for () {}
 
 /// A device result: anything short of a completed operation failed.
 impl Outcome for w::OperationResult {
@@ -163,7 +148,9 @@ pub(crate) async fn guarded<P, T, C, F, Fut>(
     finish: F,
 ) -> Result<T>
 where
-    C: for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, Result<P>> + Send + 'static,
+    C: for<'a> FnOnce(&'a mut Actor, &'a PermissionIntent) -> BoxFuture<'a, Result<P>>
+        + Send
+        + 'static,
     P: Send + 'static,
     F: FnOnce(P) -> Fut + Send,
     Fut: Future<Output = Result<T>> + Send,
@@ -175,17 +162,16 @@ where
         }
         crate::plugins::before_tool(host, operation, &intent).await?;
         let authorization = host.authorize(operation, intent.clone()).await?;
-        let prepared = {
-            let operation = operation.clone();
-            let candidate = intent.clone();
-            host.call(move |actor| {
+        // The commit runs the call the authorization owns, so the approval and
+        // what is committed cannot be two different calls.
+        let prepared = host
+            .call(move |actor| {
                 Box::pin(async move {
-                    authorization.verify(actor, &operation, &candidate)?;
-                    commit(actor).await
+                    authorization.verify(actor)?;
+                    commit(actor, &authorization.intent).await
                 })
             })
-            .await?
-        };
+            .await?;
         finish(prepared).await
     };
     let result = call.await;
@@ -199,7 +185,7 @@ async fn decide(
     operation: &Operation,
     action: &PermissionIntent,
 ) -> Result<(Gate, Option<Assessment>, u64)> {
-    check_operation(actor, &operation.companion, &operation.run, action)?;
+    check_operation(actor, operation, action)?;
     let mut db = actor.db.acquire().await?;
     let (policy, rules) = crate::configuration::policy_rules(&mut db).await?;
     let mut decision = evaluate(action, &policy, &rules);
@@ -263,7 +249,7 @@ pub(crate) async fn ask(
     if operation.cancel.is_cancelled() {
         return Err(denied("operation cancelled"));
     }
-    check_operation(actor, &operation.companion, &operation.run, &action)?;
+    check_operation(actor, operation, &action)?;
     let (_, rules) = crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
     let rules = saved_rules(&rules);
     // An ask rule wins over any allow, so "always allow" would not take effect.
@@ -284,7 +270,7 @@ pub(crate) async fn ask(
         subjects: action.subjects().iter().map(Subject::text).collect(),
         receiver_label: action.receiver_label_text().to_owned(),
         risk: card_risk(&action).into(),
-        grant_scope: if in_dialogue_turn(actor, &operation.companion, &operation.run, &action) {
+        grant_scope: if in_dialogue_turn(actor, operation, &action) {
             w::GrantScope::Turn
         } else {
             w::GrantScope::Run
@@ -305,10 +291,15 @@ pub(crate) async fn ask(
         format!("[Approval pending] {}", card.operation),
     );
     actor.emit(Payload::Approval(Box::new(card.clone())));
+    let pending = Pending {
+        card,
+        intent: action,
+        response,
+    };
     actor
         .approvals
         .pending
-        .insert(card.id.clone(), Pending { card, response });
+        .insert(pending.card.id.clone(), pending);
     Ok(receive)
 }
 
@@ -351,28 +342,18 @@ pub(crate) async fn answer_in_conversation(
 }
 
 async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> Result<()> {
-    let (offers_rule, offers_run) = actor
-        .approvals
-        .pending
-        .get(id)
-        .map(|pending| {
-            (
-                pending.card.always.as_option().is_some(),
-                pending.card.for_run,
-            )
-        })
-        .ok_or_else(|| missing("approval no longer pending"))?;
-    if choice == Choice::AlwaysAllow && !offers_rule {
+    let Some(pending) = actor.approvals.pending.get(id) else {
+        return Err(missing("approval no longer pending"));
+    };
+    if choice == Choice::AlwaysAllow && pending.card.always.as_option().is_none() {
         return Err(invalid("this approval offers no standing rule"));
     }
-    if choice == Choice::AllowForRun && !offers_run {
+    if choice == Choice::AllowForRun && !pending.card.for_run {
         return Err(invalid("this approval cannot cover the run"));
     }
-    let pending = actor
-        .approvals
-        .pending
-        .remove(id)
-        .ok_or_else(|| missing("approval no longer pending"))?;
+    let Some(pending) = actor.approvals.pending.remove(id) else {
+        return Err(missing("approval no longer pending"));
+    };
     let allow = choice != Choice::Deny;
     let mut tx = actor.db.begin().await?;
     // The rule saved is the one the card showed, unchanged.
@@ -388,14 +369,13 @@ async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> R
     store::audit(&mut tx, &pending.card.operation, decision, source).await?;
     tx.commit().await?;
     if choice == Choice::AllowForRun {
+        let revision = actor.approvals.revision;
         let card = &pending.card;
         actor.approvals.for_run.push(RunGrant::of(
             &card.companion_id,
             &card.run_id,
-            actor.approvals.revision,
-            &card.receiver,
-            &card.operation,
-            &card.device_id,
+            revision,
+            &pending.intent,
         ));
     }
     let _closed = pending.response.send(allow);
@@ -414,9 +394,7 @@ fn granted_for_run(
             &operation.companion,
             &operation.run,
             actor.approvals.revision,
-            action.receiver(),
-            action.operation(),
-            action.device().map_or("", |(device, _)| device.as_str()),
+            action,
         ))
 }
 
@@ -434,7 +412,8 @@ fn card_risk(action: &PermissionIntent) -> w::ApprovalRisk {
 
 /// Whether the call belongs to a dialogue turn rather than a work run: a
 /// dialogue capability of its device, in the companion's live conversation turn.
-fn in_dialogue_turn(actor: &Actor, companion: &str, run: &str, action: &PermissionIntent) -> bool {
+fn in_dialogue_turn(actor: &Actor, operation: &Operation, action: &PermissionIntent) -> bool {
+    let (companion, run) = (operation.companion.as_str(), operation.run.as_str());
     action.device().is_some_and(|(device, _)| {
         actor.devices.get(device.as_str()).is_some_and(|device| {
             device
@@ -450,13 +429,9 @@ fn in_dialogue_turn(actor: &Actor, companion: &str, run: &str, action: &Permissi
 }
 
 /// Whether the run (or the device activation) the call belongs to is still live.
-fn check_operation(
-    actor: &Actor,
-    companion: &str,
-    run: &str,
-    action: &PermissionIntent,
-) -> Result<()> {
-    let dialogue = in_dialogue_turn(actor, companion, run, action);
+fn check_operation(actor: &Actor, operation: &Operation, action: &PermissionIntent) -> Result<()> {
+    let (companion, run) = (operation.companion.as_str(), operation.run.as_str());
+    let dialogue = in_dialogue_turn(actor, operation, action);
     if !run.is_empty()
         && !dialogue
         && !actor.work.values().any(|work| {
@@ -638,7 +613,15 @@ mod tests {
             operation: "work.write".into(),
             ..Default::default()
         };
-        (Pending { card, response }, answered)
+        let intent = PermissionIntent::new(receiver, "work.write", Map::new()).expect("an intent");
+        (
+            Pending {
+                card,
+                intent,
+                response,
+            },
+            answered,
+        )
     }
 
     /// A call of `run` in flight.
@@ -689,7 +672,7 @@ mod tests {
             host,
             &operation(host),
             intent,
-            move |_actor| {
+            move |_actor, _| {
                 Box::pin(async move {
                     commit.store(true, Ordering::SeqCst);
                     Ok(())
@@ -876,6 +859,7 @@ mod tests {
                 let (mut waiting, answered) = card("card", "ene", "mcp/server-a");
                 waiting.card.operation = "click".into();
                 waiting.card.run_id = "run".into();
+                waiting.intent = click.clone();
                 actor.approvals.pending.insert("card".into(), waiting);
                 assert!(
                     resolve(actor, "card", Choice::AllowForRun, "card")
@@ -1121,7 +1105,7 @@ mod tests {
             &host,
             &operation(&host),
             write("work.edit")?,
-            move |actor| {
+            move |actor, _| {
                 Box::pin(async move {
                     assert_eq!(
                         actor.approvals.revision, revision,
@@ -1160,7 +1144,7 @@ mod tests {
             &host,
             &operation(&host),
             intent,
-            move |_actor| Box::pin(async { Ok::<(), anyhow::Error>(()) }),
+            move |_actor, _| Box::pin(async { Ok::<(), anyhow::Error>(()) }),
             move |()| async move {
                 Ok(w::OperationResult {
                     outcome: w::Outcome::Failed.into(),
@@ -1182,8 +1166,6 @@ mod tests {
         assert!(!of(w::Outcome::Completed.into()).failed());
         assert!(of(w::Outcome::Unknown.into()).failed());
         assert!(!String::new().failed(), "a report that returned ran");
-        assert!(!true.failed(), "an allow settled the call");
-        assert!(false.failed(), "a refusal did not");
         stop(&host, running).await
     }
 

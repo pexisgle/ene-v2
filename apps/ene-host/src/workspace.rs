@@ -6,7 +6,7 @@
 //! version it names by the `revision` argument the approval covers.
 
 use crate::{
-    actor::{Actor, Host},
+    actor::Host,
     approval::{Operation, Outcome},
     error::denied,
 };
@@ -17,7 +17,6 @@ use ene_workspace::{
     Workspace as Files,
     tools::{self, Output, Tool as Spec},
 };
-use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
 use std::{path::Path, sync::Arc};
 
@@ -49,10 +48,9 @@ impl Workspace {
         &self,
         host: &Host,
         operation: &Operation,
-        name: &str,
+        tool: &'static Spec,
         arguments: Map<String, Value>,
     ) -> Result<Output> {
-        let tool = tools::tool(name).context("unknown workspace tool")?;
         tool.validate(&arguments)?;
         let mut intent = PermissionIntent::new(
             format!("workspace/{}", self.files.path().display()),
@@ -71,21 +69,29 @@ impl Workspace {
         }
         let (files, cancel) = (self.files.clone(), operation.cancel.clone());
         let arguments = Value::Object(arguments);
-        crate::approval::guarded(host, operation, intent, nothing, move |()| async move {
-            // A cancelled run drops the future, which kills a command and its
-            // whole group or job.
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(denied("work stopped")),
-                output = tools::run(&files, tool, arguments) => output,
-            }
-        })
+        crate::approval::guarded(
+            host,
+            operation,
+            intent,
+            // The file capability is the receiver the approval was verified
+            // against, so the call changes nothing on the actor before it runs.
+            |_actor, _intent| Box::pin(async { Ok(()) }),
+            move |()| async move {
+                // A cancelled run drops the future, which kills a command and its
+                // whole group or job.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(denied("work stopped")),
+                    output = tools::run(&files, tool, arguments) => output,
+                }
+            },
+        )
         .await
     }
 }
 
 /// The folder's tools, one per entry of the same table the desktop offers. Each
-/// holds the name it runs, so nothing joins a definition to an implementation by
+/// holds the spec it runs, so nothing joins a definition to an implementation by
 /// what the model called.
 pub(crate) fn tools() -> Result<Vec<crate::tools::Tool>> {
     tools::tools()
@@ -97,19 +103,16 @@ pub(crate) fn tools() -> Result<Vec<crate::tools::Tool>> {
                 (spec.schema)(),
                 move |host, caller, arguments| {
                     Box::pin(async move {
-                        let asked = caller.clone();
+                        let operation = caller.operation();
                         host.call(move |actor| {
-                            Box::pin(async move { asked.check(actor, false).await })
+                            Box::pin(async move { caller.check(actor, false).await })
                         })
                         .await?;
-                        let operation = caller.operation();
                         let workspace = host
                             .workspace
                             .as_ref()
                             .context("workspace tools unavailable")?;
-                        let output = workspace
-                            .invoke(&host, &operation, spec.name, arguments)
-                            .await?;
+                        let output = workspace.invoke(&host, &operation, spec, arguments).await?;
                         let frame = output.image.map(|image| w::ScreenFrame {
                             id: crate::actor::id(),
                             jpeg: image.jpeg,
@@ -128,12 +131,6 @@ pub(crate) fn tools() -> Result<Vec<crate::tools::Tool>> {
         .collect()
 }
 
-/// A call changes nothing on the actor before it runs: the file capability is
-/// the receiver the approval was verified against.
-fn nothing<'a>(_: &'a mut Actor) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async { Ok(()) })
-}
-
 /// The thing a call acts on, as its tool declares it: a path inside the folder,
 /// or a command that is approved per command.
 fn subject(tool: &Spec, named: String) -> Subject {
@@ -144,11 +141,7 @@ fn subject(tool: &Spec, named: String) -> Subject {
 }
 
 /// A tool result that returned is a call that ran.
-impl Outcome for Output {
-    fn failed(&self) -> bool {
-        false
-    }
-}
+impl Outcome for Output {}
 
 #[cfg(test)]
 mod tests {
@@ -198,17 +191,22 @@ mod tests {
             .await
     }
 
+    /// The workspace tool `name`, as the table this host offers declares it.
+    fn spec(name: &str) -> &'static Spec {
+        tools::tool(name).expect("a workspace tool")
+    }
+
     /// Runs one call in the background, so the card it raises can be answered.
     fn spawn(
         host: &Host,
         workspace: &Workspace,
-        name: &str,
+        spec: &'static Spec,
         value: Value,
     ) -> tokio::task::JoinHandle<Result<Output>> {
-        let (host, workspace, name) = (host.clone(), workspace.clone(), name.to_owned());
+        let (host, workspace) = (host.clone(), workspace.clone());
         tokio::spawn(async move {
             workspace
-                .invoke(&host, &operation(&host), &name, arguments(&value))
+                .invoke(&host, &operation(&host), spec, arguments(&value))
                 .await
         })
     }
@@ -264,7 +262,7 @@ mod tests {
             .invoke(
                 &host,
                 &operation(&host),
-                "read",
+                spec("read"),
                 arguments(&json!({"path": "notes.md"})),
             )
             .await?;
@@ -274,7 +272,7 @@ mod tests {
         let write = spawn(
             &host,
             &workspace,
-            "write",
+            spec("write"),
             json!({"path": "created.md", "content": "after"}),
         );
         let card = next_card(&mut events).await?;
@@ -308,7 +306,7 @@ mod tests {
             .invoke(
                 &host,
                 &operation(&host),
-                "read",
+                spec("read"),
                 arguments(&json!({"path": "notes.md"})),
             )
             .await?;
@@ -316,7 +314,7 @@ mod tests {
         let edit = spawn(
             &host,
             &workspace,
-            "edit",
+            spec("edit"),
             json!({"path": "notes.md", "revision": revision, "edits": [{"oldText": "two", "newText": "three"}]}),
         );
         let card = next_card(&mut events).await?;
@@ -357,7 +355,7 @@ mod tests {
             ),
         ] {
             let refused = workspace
-                .invoke(&host, &operation(&host), name, arguments(&call))
+                .invoke(&host, &operation(&host), spec(name), arguments(&call))
                 .await;
             assert_eq!(
                 refused.map(|_| ()).unwrap_err().to_string(),
@@ -366,7 +364,7 @@ mod tests {
             );
         }
         let invalid = workspace
-            .invoke(&host, &operation(&host), "write", Map::new())
+            .invoke(&host, &operation(&host), spec("write"), Map::new())
             .await;
         assert!(
             invalid.is_err(),
@@ -386,7 +384,7 @@ mod tests {
         let (state, host, running) = boot().await?;
         let workspace = workspace(&state)?;
         let mut events = events(&host).await?;
-        let shell = if cfg!(windows) { "powershell" } else { "bash" };
+        let shell = spec(if cfg!(windows) { "powershell" } else { "bash" });
         let first = spawn(&host, &workspace, shell, json!({"command": "echo inside"}));
         let card = next_card(&mut events).await?;
         assert_eq!(card.subjects, ["echo inside"]);
@@ -429,7 +427,7 @@ mod tests {
             .invoke(
                 &host,
                 &operation,
-                "write",
+                spec("write"),
                 arguments(&json!({"path": "created.md", "content": "after"})),
             )
             .await;

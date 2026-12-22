@@ -1,5 +1,5 @@
 use crate::{
-    actor::Host,
+    actor::{Actor, Host},
     approval::Operation,
     error::{conflict, denied},
     model::truncate,
@@ -57,7 +57,6 @@ pub(crate) async fn run(
         host: host.clone(),
         operation: operation.clone(),
         connection: connection.clone(),
-        receiver: format!("agent/{}", connection.id),
     };
     let action = permission
         .action(
@@ -93,36 +92,33 @@ pub(crate) async fn run(
     };
     // The approval covers this connection as it was: a disabled or changed
     // connection is a different receiver, checked in the same turn.
-    let expected = connection.clone();
-    let finish = {
-        let session_key = session_key.clone();
-        move |()| async move {
-            let saved = host
-                .call({
-                    let key = session_key.clone();
-                    move |actor| {
-                        Box::pin(async move {
-                            let mut db = actor.db.acquire().await?;
-                            store::get::<String>(&mut db, "acp_session", &key).await
-                        })
-                    }
-                })
-                .await?;
-            let (report, resumable) =
-                acp(permission, cwd, &command, &env, prompt, saved.clone()).await?;
-            if saved.is_none()
-                && let Some(resumable) = resumable
-            {
-                host.call(move |actor| {
+    let binding = permission.clone();
+    let finish = move |()| async move {
+        let saved = host
+            .call({
+                let key = session_key.clone();
+                move |actor| {
                     Box::pin(async move {
                         let mut db = actor.db.acquire().await?;
-                        store::put(&mut db, "acp_session", &session_key, &resumable).await
+                        store::get::<String>(&mut db, "acp_session", &key).await
                     })
+                }
+            })
+            .await?;
+        let (report, resumable) =
+            acp(permission, cwd, &command, &env, prompt, saved.clone()).await?;
+        if saved.is_none()
+            && let Some(resumable) = resumable
+        {
+            host.call(move |actor| {
+                Box::pin(async move {
+                    let mut db = actor.db.acquire().await?;
+                    store::put(&mut db, "acp_session", &session_key, &resumable).await
                 })
-                .await?;
-            }
-            Ok(report)
+            })
+            .await?;
         }
+        Ok(report)
     };
     tokio::select! {
         biased;
@@ -131,15 +127,7 @@ pub(crate) async fn run(
             host,
             operation,
             action,
-            move |actor| {
-                Box::pin(async move {
-                    let current = actor.connection(&expected.id).await?;
-                    if current != expected || !current.enabled {
-                        return Err(conflict("harness receiver changed"));
-                    }
-                    Ok(())
-                })
-            },
+            move |actor, _| Box::pin(async move { binding.unchanged(actor).await }),
             finish,
         ) => result,
     }
@@ -151,16 +139,25 @@ struct HarnessPermission {
     operation: Operation,
     /// The connection the approval is bound to, as it was when the run started.
     connection: Connection,
-    receiver: String,
 }
 
 impl HarnessPermission {
     fn action(&self, name: &str, arguments: Map<String, Value>) -> Result<PermissionIntent> {
         Ok(
-            PermissionIntent::new(self.receiver.clone(), name, arguments)?
+            PermissionIntent::new(format!("agent/{}", self.connection.id), name, arguments)?
                 // Presentation only: the connection as a person named it.
                 .receiver_label(self.connection.name.clone()),
         )
+    }
+
+    /// Whether the connection is still the one the approval was bound to, which
+    /// the committing turn checks: a disabled or changed one is another receiver.
+    async fn unchanged(&self, actor: &mut Actor) -> Result<()> {
+        let current = actor.connection(&self.connection.id).await?;
+        if current != self.connection || !current.enabled {
+            return Err(conflict("harness receiver changed"));
+        }
+        Ok(())
     }
 
     /// The intent of one ACP tool call: an execute call is bound to the exact
@@ -200,30 +197,20 @@ impl HarnessPermission {
                 .context("tool name missing")?
                 .to_owned();
             let action = self.call_intent(&name, &call)?;
-            // The approval is bound to this connection as it was; a disabled or
-            // changed one is a different receiver, checked in the same turn.
-            let expected = self.connection.clone();
             // Allowing here only lets the harness make the call; what the host
             // itself would run is guarded on its own.
+            let binding = self.clone();
             crate::approval::guarded(
                 &self.host,
                 &self.operation,
                 action,
-                move |actor| {
-                    Box::pin(async move {
-                        let current = actor.connection(&expected.id).await?;
-                        if current != expected || !current.enabled {
-                            return Err(conflict("harness receiver changed"));
-                        }
-                        Ok(())
-                    })
-                },
-                |()| async { Ok::<bool, anyhow::Error>(true) },
+                move |actor, _| Box::pin(async move { binding.unchanged(actor).await }),
+                |()| async { Ok(()) },
             )
             .await
         }
         .await;
-        let kind = if matches!(decision, Ok(true)) {
+        let kind = if decision.is_ok() {
             PermissionOptionKind::AllowOnce
         } else {
             PermissionOptionKind::RejectOnce
@@ -625,7 +612,6 @@ for line in sys.stdin:
                 id: "fixture".into(),
                 ..Default::default()
             },
-            receiver: "fixture".into(),
         };
         let cwd = home.path().canonicalize()?;
         let (first, saved) = acp(

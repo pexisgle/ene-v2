@@ -634,14 +634,14 @@ mod tests {
                 ..Work::new(session.clone())
             },
         );
-        actor.approvals.for_run.push(ene_core::policy::RunGrant {
-            companion: "ene".into(),
-            run: "run".into(),
-            receiver: "workspace/local".into(),
-            operation: "work.write".into(),
-            device: String::new(),
-            revision: actor.approvals.revision,
-        });
+        let intent = PermissionIntent::new("workspace/local", "work.write", Default::default())
+            .expect("an intent");
+        actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
+            "ene",
+            "run",
+            actor.approvals.revision,
+            &intent,
+        ));
         let (response, _answered) = tokio::sync::oneshot::channel();
         actor.approvals.pending.insert(
             "card".into(),
@@ -652,6 +652,7 @@ mod tests {
                     run_id: "run".into(),
                     ..Default::default()
                 },
+                intent,
                 response,
             },
         );
