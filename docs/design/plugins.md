@@ -43,8 +43,6 @@
 | `local` | ホストが導入・起動する llama.cpp / whisper.cpp（[ローカル推論ランタイム](local-models.md)）。接続先は固定の `local://ene` |
 | `plugin` | プラグインの子プロセス（接続の `plugin_id` と `provider` で指定） |
 
-`openai-compatible` ができる前は互換サーバーも `openai` でした。ホストは起動時に、`api.openai.com` 以外を指す `openai` の接続を `openai-compatible` へ移し、保存済みの API キーとメモリーのベクトルはそのまま使い続けます。
-
 ```jsonc
 {
   "id": "acme",                // 英小文字・数字・ハイフン。フォルダー名と同じ
@@ -86,8 +84,8 @@ API キーや接続先のように利用者が決める値は、`user_config` �
   "env": { "PROVIDER": "${user_config.provider}", "API_KEY": "${user_config.api_key}" } } }
 ```
 
-- キーは英小文字・数字・`_`。`default` は `choices` の一つでなければならず、`sensitive` と `choices` は併用できません。宣言していないキーの参照は manifest の誤りです。
-- `sensitive` の値は OS のキーチェーン（`plugin/<ID>/<キー>`）に保存し、設定画面へは「設定済みかどうか」だけを返します。秘密の値は `env` にだけ埋め込めます（`command` に書くと manifest の誤り。コマンドラインはほかのプロセスから見えるため）。
+- キーは英小文字・数字・`_`。`default` は `choices` の一つでなければならず、`sensitive` は `choices` とも `default` とも併用できません。宣言していないキーの参照は manifest の誤りです。
+- `sensitive` の値は OS のキーチェーン（`plugin/<ID>/<キー>`）に保存し、設定画面へは「設定済みかどうか」だけを返します。キーチェーンを読むのは MCP サーバーを起動するときだけです。秘密の値は `env` にだけ埋め込めます（`command` に書くと manifest の誤り。コマンドラインはほかのプロセスから見えるため）。
 - `required` の値が未入力のプラグインは、理由を設定画面に出し、MCP サーバーを起動しません。
 - 値を変えると、そのプラグインへの許可（「常に許可」と「この作業の間は許可」）と確認待ちのカードは取り消され、MCP サーバーは新しい値で起動し直します。
 
