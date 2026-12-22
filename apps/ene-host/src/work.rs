@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(told, 1, "the person is told once");
         assert_eq!(actor.stalled("ene").len(), 1);
         assert_eq!(actor.stalled("ene").len(), 1, "reading it keeps it");
-        assert!(actor.stalled("other").is_empty());
+        assert!(actor.stalled("other").is_empty(), "the run is not theirs");
         actor.touch_work("run");
         assert!(actor.stalled("ene").is_empty(), "the run moved again");
         tokio::time::advance(Duration::from_secs(121)).await;
