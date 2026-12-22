@@ -235,11 +235,11 @@ impl Model {
                         // A long output keeps both of its ends, so what a tool
                         // writes last (the rows after a long value, an exit
                         // code) still reaches the model.
-                        let text = shortened_output(&output.text);
-                        let text = text.as_ref();
+                        let (text, frame) = result_content(output, self.metadata.image_input);
+                        let text = text.as_str();
                         tool_context += text.len() + 128;
                         let mut content = vec![ToolResultContent::text(text)];
-                        if let Some(frame) = output.frame {
+                        if let Some(frame) = frame {
                             use base64::Engine as _;
                             if let Some(index) = image_message.replace(request.chat_history.len())
                                 && let Message::User { content } =
@@ -386,6 +386,30 @@ impl From<String> for ToolOutput {
     fn from(text: String) -> Self {
         Self { text, frame: None }
     }
+}
+
+/// What a tool result tells the model when the call returned a picture the model
+/// is not given, so that nothing is dropped in silence.
+const PICTURE_DROPPED: &str = "(a picture was returned but this model is not given pictures)";
+
+/// What the model reads for a tool result: its text, with the one picture a call
+/// may return kept for a model that reads pictures and named in the text for a
+/// model that reads text alone.
+///
+/// Every tool returns its picture, whichever caller it belongs to; whether the
+/// model is given it belongs here, with the loop that knows what the model reads.
+fn result_content(output: ToolOutput, image_input: bool) -> (String, Option<ene_rpc::ScreenFrame>) {
+    let mut text = shortened_output(&output.text).into_owned();
+    let frame = match output.frame {
+        Some(frame) if image_input => Some(frame),
+        Some(_) => {
+            text.push('\n');
+            text.push_str(PICTURE_DROPPED);
+            None
+        }
+        None => None,
+    };
+    (text, frame)
 }
 
 /// What the model reads when a tool call fails. A host refusal carries fixed
@@ -798,7 +822,7 @@ mod tests {
     fn leaked_call() -> String {
         written(concat!(
             "<||DSML|| calls>\n",
-            "<||DSML|| invoke name=\"device_plugin_computer_use_get_window_state\">\n",
+            "<||DSML|| invoke name=\"device__plugin_computer-use_get_window_state\">\n",
             "<||DSML|| parameter name=\"pid\" string=\"false\">28444</||DSML|| parameter>\n",
             "</||DSML|| invoke>\n",
             "</||DSML|| calls>",
@@ -849,12 +873,12 @@ mod tests {
         // A call rendered as a plain tag is the reply from its first word
         // whether or not the name is spelled in another case.
         for text in [
-            "<tool_calls>\n{\"name\": \"device_work_ls\"}\n</tool_calls>",
+            "<tool_calls>\n{\"name\": \"device__work_ls\"}\n</tool_calls>",
             "  \n\t<tool_calls>\n</tool_calls>",
             "<tool_call>",
             "<TOOL_CALLS>",
-            "<tool name=\"device_work_ls\">\n{\"path\": \".\"}\n</tool>",
-            "\n<ToOl NaMe=\"device_work_ls\">",
+            "<tool name=\"device__work_ls\">\n{\"path\": \".\"}\n</tool>",
+            "\n<ToOl NaMe=\"device__work_ls\">",
         ] {
             assert!(leaks_tool_call_markup(text), "{text} is a leaked call");
         }
@@ -888,7 +912,7 @@ mod tests {
     /// One tool definition whose JSON runs to about `bytes` bytes.
     fn tool_of_about(bytes: usize) -> Result<ToolDefinition> {
         Ok(ToolDefinition::new(
-            ToolName::new("external_1")?,
+            ToolName::new("mcp__files_read")?,
             "a".repeat(bytes),
             serde_json::json!({}),
         ))
@@ -1338,5 +1362,51 @@ mod rounds {
         assert!(error.to_string().contains(TOOL_CALL_AS_TEXT), "{error}");
         server.abort();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    fn picture() -> ene_rpc::ScreenFrame {
+        ene_rpc::ScreenFrame {
+            id: "9b6f3f6e-0000-4000-8000-000000000000".into(),
+            jpeg: vec![1, 2, 3],
+            width: 4,
+            height: 4,
+            ..Default::default()
+        }
+    }
+
+    /// A picture a call returned reaches a model that reads pictures, whichever
+    /// caller made the call, and a model that reads text alone is told that one
+    /// was returned instead of losing it in silence.
+    #[test]
+    fn a_picture_is_kept_for_a_model_that_reads_one_and_named_for_a_model_that_does_not() {
+        let text = || ToolOutput {
+            text: r#"{"text":"the screen"}"#.into(),
+            frame: Some(picture()),
+        };
+        let (kept, frame) = result_content(text(), true);
+        assert_eq!(kept, r#"{"text":"the screen"}"#);
+        assert!(frame.is_some());
+        let (named, frame) = result_content(text(), false);
+        assert!(frame.is_none());
+        assert_eq!(
+            named,
+            format!("{}\n{PICTURE_DROPPED}", r#"{"text":"the screen"}"#)
+        );
+        // A result without a picture is the text alone, whichever the model
+        // reads.
+        for image_input in [true, false] {
+            let plain = ToolOutput {
+                text: r#"{"text":"the screen"}"#.into(),
+                frame: None,
+            };
+            let (text, frame) = result_content(plain, image_input);
+            assert_eq!(text, r#"{"text":"the screen"}"#);
+            assert!(frame.is_none());
+        }
     }
 }

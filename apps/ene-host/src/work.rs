@@ -1,8 +1,6 @@
-mod device_tool;
 pub(crate) mod harness;
 mod runner;
 mod status;
-mod tools;
 
 use runner::run_work;
 use status::halt_session;
@@ -12,7 +10,7 @@ use crate::{
     approval::Operation,
     error::{conflict, denied, invalid, missing},
     mcp::Mcp,
-    model::{Ask, Models, ToolOutput, truncate},
+    model::{Ask, Models, truncate},
     store,
 };
 use anyhow::{Context, Result, ensure};
@@ -21,16 +19,8 @@ use ene_core::{
     policy::{PermissionIntent, Risk},
 };
 use ene_rpc::{self as w, model_selection::Role};
-use rig_core::{
-    completion::ToolDefinition,
-    message::{ToolCall, ToolName},
-};
-use serde_json::{Map, Value, json};
-use std::{
-    collections::{BTreeMap, hash_map::Entry},
-    sync::Arc,
-    time::Duration,
-};
+use serde_json::Value;
+use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub(crate) struct Work {
@@ -38,23 +28,6 @@ pub(crate) struct Work {
     pub active: Option<Turn>,
     last_activity: Instant,
     warned: bool,
-}
-
-/// One external tool this run offers.
-struct Tool {
-    peer: Arc<Mcp>,
-    /// The server the tool came from, as it was when the list was built. A
-    /// call is approved for this receiver, and its digest is checked again
-    /// before the call reaches the server.
-    server: crate::plugins::McpServer,
-    spec: rmcp::model::Tool,
-    read_only: bool,
-}
-
-struct WorkContext {
-    image_input: bool,
-    operation: Operation,
-    tools: BTreeMap<String, Tool>,
 }
 
 impl Work {
@@ -473,11 +446,15 @@ mod tests {
 
     #[test]
     fn the_work_agent_reaches_memories_and_mind_read_only() -> Result<()> {
-        let names: Vec<String> = tools::mind_tools()?
+        let mut tools = crate::tools::Toolset::new();
+        tools.push(crate::tools::memory_search()?);
+        tools.push(crate::tools::mind_read()?);
+        let names: Vec<String> = tools
+            .definitions()
             .into_iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        assert!(names.contains(&"mind_recall".to_owned()));
+        assert!(names.contains(&"memory_search".to_owned()));
         assert!(names.contains(&"mind_read".to_owned()));
         Ok(())
     }

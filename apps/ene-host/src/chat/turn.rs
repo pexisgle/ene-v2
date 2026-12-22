@@ -216,7 +216,7 @@ impl TurnRunner {
                     .quick_reply_model(dialogue, (selection, connection))
                     .await?;
                 let tools = quick_reply_tools(&self.host, &dialogue.companion).await;
-                let request = quick_reply_request(&model, context, tools)?;
+                let request = quick_reply_request(&model, context, &tools)?;
                 QuickAnswer::Ask(Box::new((model, request)))
             }
         };
@@ -364,7 +364,7 @@ impl TurnRunner {
                 Generation {
                     host: &self.host,
                     model: &model,
-                    tools,
+                    tools: &tools,
                     prompt: context.prompt(&dynamic, &input),
                     progress,
                 },
@@ -435,9 +435,10 @@ impl TurnRunner {
     }
 
     /// The dialogue's own tools, then the device capabilities it may call.
-    async fn tools(&self, dialogue: &Arc<Dialogue>) -> Result<Vec<ToolDefinition>> {
-        let mut tools = dialogue_tools(dialogue.trigger)?;
-        tools.extend(super::capabilities::definitions(&self.host, &dialogue.companion).await?);
+    async fn tools(&self, dialogue: &Arc<Dialogue>) -> Result<crate::tools::Toolset> {
+        let mut tools = crate::tools::Toolset::new();
+        tools.extend(dialogue_tools(dialogue.trigger)?);
+        tools.extend(crate::tools::devices(&self.host, &dialogue.companion, true).await?);
         Ok(tools)
     }
 
@@ -507,7 +508,7 @@ impl TurnRunner {
 /// The answers the head's first clause waits for.
 struct Resolved {
     model: crate::model::Model,
-    tools: Vec<ToolDefinition>,
+    tools: crate::tools::Toolset,
 }
 
 /// What the head opens with: its resolved model and tools, the utterance a
@@ -557,7 +558,7 @@ impl SpeechWarmup {
 struct Generation<'a> {
     host: &'a Host,
     model: &'a crate::model::Model,
-    tools: Vec<ToolDefinition>,
+    tools: &'a crate::tools::Toolset,
     prompt: Prompt<'a>,
     progress: Option<tokio::sync::mpsc::Sender<Option<String>>>,
 }
@@ -622,13 +623,15 @@ fn quick_reply_text(text: &str) -> Option<String> {
 /// schedules, memories and skills are the head's. An execution still runs
 /// through the head's own path, so the approval a gesture needs is bound to
 /// this turn exactly as it always was.
-async fn quick_reply_tools(host: &Host, companion: &str) -> Vec<ToolDefinition> {
-    super::capabilities::definitions_matching(host, companion, |capability| capability.dialogue)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::debug!(%error, "the quick reply answered without device capabilities");
-            Vec::new()
-        })
+async fn quick_reply_tools(host: &Host, companion: &str) -> crate::tools::Toolset {
+    let mut tools = crate::tools::Toolset::new();
+    match crate::tools::devices(host, companion, true).await {
+        Ok(devices) => tools.extend(devices),
+        Err(error) => {
+            tracing::debug!(%error, "the quick reply answered without device capabilities")
+        }
+    }
+    tools
 }
 
 /// The request one quick reply answer streams from: the head's own prompt, the
@@ -637,13 +640,13 @@ async fn quick_reply_tools(host: &Host, companion: &str) -> Vec<ToolDefinition> 
 fn quick_reply_request(
     model: &crate::model::Model,
     context: &Conversation,
-    tools: Vec<ToolDefinition>,
+    tools: &crate::tools::Toolset,
 ) -> Option<CompletionRequest> {
     let dynamic = quick_reply_prompt(context)?;
     model
         .capped_request(
             context.prompt(&dynamic, &context.input),
-            tools,
+            tools.definitions(),
             Some(QUICK_REPLY_MAX_TOKENS),
         )
         .inspect_err(|error| tracing::debug!(%error, "the quick reply request was not built"))
@@ -694,8 +697,9 @@ async fn generate_quick_reply(
         // The listener drops what the quick reply streamed before it decided to
         // act: the head is the one that reports what came of the act.
         let _cleared = progress.send(None).await;
+        let tools = quick_reply_tools(host, &dialogue.companion).await;
         for call in calls {
-            if let Err(error) = execute_tool(host.clone(), dialogue.clone(), call).await {
+            if let Err(error) = execute_tool(host.clone(), dialogue.clone(), &tools, call).await {
                 tracing::debug!(%error, "the quick reply tool call was refused");
             }
         }
@@ -713,12 +717,19 @@ async fn generate(
         .respond(
             Ask {
                 prompt: generation.prompt,
-                tools: generation.tools,
+                tools: generation.tools.definitions(),
                 rounds: crate::model::DIALOGUE_TOOL_ROUNDS,
             },
             &dialogue.cancel,
             generation.progress,
-            |call| execute_tool(generation.host.clone(), dialogue.clone(), call),
+            |call| {
+                execute_tool(
+                    generation.host.clone(),
+                    dialogue.clone(),
+                    generation.tools,
+                    call,
+                )
+            },
         )
         .await?;
     Ok((reply.text, reply.usage))
@@ -1188,7 +1199,7 @@ async fn write_draft(
         .await?
         .cached_for(&plan.companion_id);
     let tools = quick_reply_tools(&host, &plan.companion_id).await;
-    let request = quick_reply_request(&model, &plan.context, tools)
+    let request = quick_reply_request(&model, &plan.context, &tools)
         .context("the draft request was not built")?;
     // The draft asks exactly as the turn would, streaming, and shows nobody
     // what streams: the turn shows the answer once it takes it.

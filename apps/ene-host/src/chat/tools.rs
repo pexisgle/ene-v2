@@ -1,63 +1,22 @@
 use super::*;
+use crate::tools::{Caller, Tool, Toolset};
 
-pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<ToolDefinition>> {
+/// The dialogue's own tools, in the order the model is offered them: none for a
+/// host event, only `work` for a schedule, and all of them for a person.
+pub(super) fn dialogue_tools(trigger: Trigger) -> Result<Vec<Tool>> {
     if trigger == Trigger::Event {
         return Ok(Vec::new());
     }
-    let define = |name, description, properties| {
-        Ok::<_, anyhow::Error>(ToolDefinition::new(
-            ToolName::new(name)?,
-            description,
-            json!({"type": "object", "properties": properties, "additionalProperties": false}),
-        ))
-    };
-    let work = define(
-        "work",
-        "List delegated work, start or update it, or stop a session. Start work for anything that needs a tool you do not have here, such as operating the screen, running commands or a plugin's tools; work has them. Before stop, list the work when you are not sure of its session ID.",
-        json!({
-            "action": {"enum": ["list", "start", "update", "stop"]},
-            "session": {"type": "string"},
-            "instruction": {"type": "string"},
-        }),
-    )?;
+    let work = work_tool()?;
     if trigger == Trigger::Schedule {
         return Ok(vec![work]);
     }
     Ok(vec![
         work,
-        define(
-            "schedule",
-            "Create, list or delete once-only and cron schedules",
-            json!({
-                "action": {"enum": ["create", "list", "delete"]},
-                "id": {"type": "string"},
-                "instruction": {"type": "string"},
-                "at": {"type": "string"},
-                "cron": {"type": "string"},
-                "zone": {"type": "string"},
-            }),
-        )?,
-        define(
-            "memory",
-            "Search, remember, correct, forget, share or erase memories",
-            json!({
-                "action": {"enum": ["search", "remember", "correct", "forget", "share", "erase"]},
-                "id": {"type": "string"},
-                "text": {"type": "string"},
-                "importance": {"type": "integer", "minimum": 0, "maximum": 10},
-                "shared": {"type": "boolean"},
-            }),
-        )?,
-        define(
-            "skill",
-            "List reusable skills, read one, or record a proven procedure",
-            json!({
-                "action": {"enum": ["list", "get", "save"]},
-                "name": {"type": "string"},
-                "overview": {"type": "string"},
-                "instructions": {"type": "string"},
-            }),
-        )?,
+        schedule_tool()?,
+        memory_tool()?,
+        crate::tools::memory_search()?,
+        crate::tools::skill()?,
     ])
 }
 
@@ -66,9 +25,85 @@ fn arg<'a>(input: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
     input.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+fn work_tool() -> Result<Tool> {
+    crate::tools::actor_tool(
+        "work",
+        "List delegated work, start or update it, or stop a session. Start work for anything that needs a tool you do not have here, such as operating the screen, running commands or a plugin's tools; work has them. Before stop, list the work when you are not sure of its session ID.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"enum": ["list", "start", "update", "stop"]},
+                "session": {"type": "string"},
+                "instruction": {"type": "string"},
+            },
+            "additionalProperties": false
+        }),
+        |actor, caller, input| {
+            Box::pin(async move {
+                caller.check(actor, true).await?;
+                let dialogue = caller.dialogue()?.clone();
+                match arg(&input, "action") {
+                    "list" => list_work(actor, &dialogue).await,
+                    "stop" => stop_work(actor, &dialogue, &input).await,
+                    _ => start_work(actor, &dialogue, &input).await,
+                }
+            })
+        },
+    )
+}
+
+fn schedule_tool() -> Result<Tool> {
+    crate::tools::actor_tool(
+        "schedule",
+        "Create, list or delete once-only and cron schedules",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"enum": ["create", "list", "delete"]},
+                "id": {"type": "string"},
+                "instruction": {"type": "string"},
+                "at": {"type": "string"},
+                "cron": {"type": "string"},
+                "zone": {"type": "string"},
+            }
+        }),
+        |actor, caller, input| {
+            Box::pin(async move {
+                caller.check(actor, true).await?;
+                let companion = caller.companion().to_owned();
+                crate::schedule::schedule_tool(actor, &companion, &input).await
+            })
+        },
+    )
+}
+
+fn memory_tool() -> Result<Tool> {
+    crate::tools::actor_tool(
+        "memory",
+        "Remember, correct, forget, share or erase memories",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"enum": ["remember", "correct", "forget", "share", "erase"]},
+                "id": {"type": "string"},
+                "text": {"type": "string"},
+                "importance": {"type": "integer", "minimum": 0, "maximum": 10},
+                "shared": {"type": "boolean"},
+            }
+        }),
+        |actor, caller, input| {
+            Box::pin(async move {
+                caller.check(actor, true).await?;
+                let dialogue = caller.dialogue()?.clone();
+                memory_change(actor, &dialogue, &input).await
+            })
+        },
+    )
+}
+
 /// Runs one call of the turn and journals it as the turn's action, which is the
-/// one path every call takes: the head's, the quick reply's, the dialogue tools
-/// and the device capabilities.
+/// one path every call takes: the head's, the quick reply's and the device
+/// capabilities.
 ///
 /// The action is journalled whatever the call answers, since the history must
 /// show what the turn did; the call's own output, or its failure, is what it
@@ -76,11 +111,12 @@ fn arg<'a>(input: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
 pub(super) async fn execute_tool(
     host: Host,
     dialogue: std::sync::Arc<Dialogue>,
+    tools: &Toolset,
     call: ToolCall,
-) -> Result<String> {
+) -> Result<crate::model::ToolOutput> {
     // Boxed so running and journalling a call does not grow every future that
     // awaits one.
-    let result = Box::pin(run_tool(&host, &dialogue, &call)).await;
+    let result = Box::pin(run_tool(&host, &dialogue, tools, &call)).await;
     Box::pin(keep_action(&host, &dialogue, &call, &result)).await;
     result
 }
@@ -88,10 +124,9 @@ pub(super) async fn execute_tool(
 async fn run_tool(
     host: &Host,
     dialogue: &std::sync::Arc<Dialogue>,
+    tools: &Toolset,
     call: &ToolCall,
-) -> Result<String> {
-    let input = call.function.arguments.clone();
-    let name = call.function.name.clone();
+) -> Result<crate::model::ToolOutput> {
     // A turn that acted has answered: what the speaker says next is new.
     let companion = dialogue.companion.clone();
     host.call(move |actor| {
@@ -101,31 +136,8 @@ async fn run_tool(
         })
     })
     .await?;
-    if name.as_str().starts_with("device_") {
-        return super::capabilities::invoke(host, dialogue, name.as_str(), input).await;
-    }
-    if name.as_str() == "memory" && arg(&input, "action") == "search" {
-        host.call({
-            let dialogue = dialogue.clone();
-            move |actor| Box::pin(async move { check_tool(actor, &dialogue, true).await })
-        })
-        .await?;
-        let memories = host
-            .search_memories(
-                w::MemoryQuery {
-                    companion_id: dialogue.companion.clone(),
-                    query: arg(&input, "text").into(),
-                    limit: 10,
-                    ..Default::default()
-                },
-                &dialogue.cancel,
-            )
-            .await?;
-        return Ok(serde_json::to_string(&memories)?);
-    }
-    let dialogue = dialogue.clone();
-    host.call(move |actor| Box::pin(async move { dispatch(actor, &dialogue, &name, &input).await }))
-        .await
+    let caller = Caller::Dialogue(dialogue.clone());
+    tools.call(host, &caller, call.clone()).await
 }
 
 /// How much of a call's output the history keeps: the model already read all of
@@ -137,15 +149,16 @@ const ACTION_OUTPUT_CHARS: usize = 2_000;
 /// the companion said.
 ///
 /// A journal that refuses the action leaves the turn as it was; the call itself
-/// already ran.
+/// already ran. The history keeps the text alone, never a picture the call
+/// returned.
 async fn keep_action(
     host: &Host,
     dialogue: &std::sync::Arc<Dialogue>,
     call: &ToolCall,
-    result: &Result<String>,
+    result: &Result<crate::model::ToolOutput>,
 ) {
     let output = match result {
-        Ok(output) => output.clone(),
+        Ok(output) => output.text.clone(),
         Err(error) => crate::error::tool_failure(error),
     };
     let action = Action {
@@ -181,7 +194,9 @@ async fn keep_action(
     }
 }
 
-pub(super) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {
+/// Whether the turn that speaks may still act, and whether it may claim the
+/// utterance: a superseded or group-losing turn may not.
+pub(crate) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bool) -> Result<()> {
     if dialogue.cancel.is_cancelled() || !actor.is_current_turn(dialogue) {
         return Err(invalid("dialogue turn is no longer active"));
     }
@@ -189,25 +204,6 @@ pub(super) async fn check_tool(actor: &mut Actor, dialogue: &Dialogue, claim: bo
         return Err(invalid("another companion owns this utterance"));
     }
     Ok(())
-}
-
-async fn dispatch(
-    actor: &mut Actor,
-    dialogue: &Dialogue,
-    name: &str,
-    input: &serde_json::Map<String, Value>,
-) -> Result<String> {
-    let claim = name != "skill" || arg(input, "action") == "save";
-    check_tool(actor, dialogue, claim).await?;
-    match name {
-        "work" if arg(input, "action") == "list" => list_work(actor, dialogue).await,
-        "work" if arg(input, "action") == "stop" => stop_work(actor, dialogue, input).await,
-        "work" => start_work(actor, dialogue, input).await,
-        "schedule" => crate::schedule::schedule_tool(actor, &dialogue.companion, input).await,
-        "memory" => memory_tool(actor, dialogue, input).await,
-        "skill" => crate::skills::skill(actor, &dialogue.companion, input).await,
-        _ => Err(invalid("unknown dialogue tool")),
-    }
 }
 
 async fn list_work(actor: &mut Actor, dialogue: &Dialogue) -> Result<String> {
@@ -286,7 +282,7 @@ fn memory_operation(action: &str) -> Result<w::memory_change::Operation> {
     })
 }
 
-async fn memory_tool(
+async fn memory_change(
     actor: &mut Actor,
     dialogue: &Dialogue,
     input: &serde_json::Map<String, Value>,
@@ -334,61 +330,111 @@ async fn memory_tool(
 mod tests {
     use super::*;
     use crate::actor::Actor;
-    use serde_json::{Map, Value, json};
 
-    fn arguments(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        }
+    fn call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall::from_wire(
+            "call".to_owned(),
+            rig_core::message::ToolFunction::new(
+                rig_core::message::ToolName::new(name).expect("a tool name"),
+                arguments,
+            ),
+        )
     }
 
+    /// The tools one trigger is offered, by the name the model calls them.
+    #[test]
+    fn a_trigger_offers_its_own_tools() -> Result<()> {
+        let names = |trigger| {
+            let mut tools = Toolset::new();
+            tools.extend(dialogue_tools(trigger)?);
+            Ok::<Vec<String>, anyhow::Error>(
+                tools
+                    .definitions()
+                    .into_iter()
+                    .map(|definition| definition.name.as_str().to_owned())
+                    .collect(),
+            )
+        };
+        assert_eq!(names(Trigger::Event)?, Vec::<String>::new());
+        assert_eq!(names(Trigger::Schedule)?, ["work"]);
+        assert_eq!(
+            names(Trigger::User)?,
+            ["work", "schedule", "memory", "memory_search", "skill"]
+        );
+        Ok(())
+    }
+
+    /// Recording a skill claims the utterance, so only the group's winner does
+    /// it, while listing changes nothing and either companion may.
     #[tokio::test]
     async fn only_the_group_winner_can_save_a_skill() -> Result<()> {
         let state = tempfile::tempdir()?;
         let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                actor.conversations.groups.insert("group".into(), None);
-                let dialogue = |name: &str| Dialogue {
-                    companion: name.into(),
-                    turn: "group".into(),
-                    trigger: Trigger::Group,
-                    input: "save my skill".into(),
-                    cancel: Default::default(),
-                    deferred: Default::default(),
-                    guide: Default::default(),
-                };
-                let first = dialogue("first");
-                let second = dialogue("second");
-                for candidate in [&first, &second] {
-                    actor.conversations.turns.insert(
-                        candidate.companion.clone(),
-                        crate::actor::Turn {
-                            id: candidate.turn.clone(),
-                            cancel: candidate.cancel.clone(),
-                            partial_text: String::new(),
-                        },
-                    );
-                }
-                dispatch(
-                    actor,
-                    &second,
-                    "skill",
-                    &arguments(json!({"action":"list"})),
-                )
-                .await?;
-                let save = arguments(json!({"action":"save","name":"one","instructions":"one"}));
-                dispatch(actor, &first, "skill", &save).await?;
-                assert!(dispatch(actor, &second, "skill", &save).await.is_err());
-                let owners: Vec<String> = sqlx::query_scalar("SELECT companion_id FROM skills")
-                    .fetch_all(&actor.db)
-                    .await?;
-                assert_eq!(owners, ["first"]);
-                Ok(())
+        let mut tools = Toolset::new();
+        tools.push(crate::tools::skill()?);
+        let (first, second) = host
+            .call(|actor| {
+                Box::pin(async move {
+                    actor.conversations.groups.insert("group".into(), None);
+                    let dialogue = |name: &str| {
+                        std::sync::Arc::new(Dialogue {
+                            companion: name.into(),
+                            turn: "group".into(),
+                            trigger: Trigger::Group,
+                            input: "save my skill".into(),
+                            cancel: Default::default(),
+                            deferred: Default::default(),
+                            guide: Default::default(),
+                        })
+                    };
+                    let (first, second) = (dialogue("first"), dialogue("second"));
+                    for candidate in [&first, &second] {
+                        actor.conversations.turns.insert(
+                            candidate.companion.clone(),
+                            crate::actor::Turn {
+                                id: candidate.turn.clone(),
+                                cancel: candidate.cancel.clone(),
+                                partial_text: String::new(),
+                            },
+                        );
+                    }
+                    Ok::<_, anyhow::Error>((first, second))
+                })
             })
-        })
-        .await?;
+            .await?;
+        tools
+            .call(
+                &host,
+                &Caller::Dialogue(second.clone()),
+                call("skill", json!({"action": "list"})),
+            )
+            .await?;
+        let save = call(
+            "skill",
+            json!({"action":"save","name":"one","instructions":"one"}),
+        );
+        tools
+            .call(&host, &Caller::Dialogue(first), save.clone())
+            .await?;
+        assert!(
+            tools
+                .call(&host, &Caller::Dialogue(second), save)
+                .await
+                .is_err(),
+            "the loser of the group records nothing"
+        );
+        let owners: Vec<String> = host
+            .call(|actor| {
+                Box::pin(async move {
+                    Ok::<_, anyhow::Error>(
+                        sqlx::query_scalar("SELECT companion_id FROM skills")
+                            .fetch_all(&actor.db)
+                            .await?,
+                    )
+                })
+            })
+            .await?;
+        assert_eq!(owners, ["first"]);
         host.shutdown.cancel();
         running.await?;
         Ok(())
@@ -396,8 +442,10 @@ mod tests {
 
     #[test]
     fn skill_tool_uses_the_stored_skill_fields() -> Result<()> {
-        let tools = dialogue_tools(Trigger::User)?;
-        let skill = tools
+        let mut tools = Toolset::new();
+        tools.push(crate::tools::skill()?);
+        let definitions = tools.definitions();
+        let skill = definitions
             .iter()
             .find(|tool| tool.name.as_str() == "skill")
             .expect("the dialogue tools include skill");
@@ -406,61 +454,6 @@ mod tests {
         assert_eq!(properties["instructions"]["type"], "string");
         assert!(properties.get("summary").is_none());
         assert!(properties.get("body").is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn skill_saved_with_tool_fields_is_listed_and_fetched() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        let saved = host
-            .call(|actor| {
-                Box::pin(async move {
-                    crate::skills::skill(
-                        actor,
-                        "ene",
-                        &arguments(json!({
-                            "action": "save",
-                            "name": "brew-tea",
-                            "overview": "Steeping tea without bitterness",
-                            "instructions": "Boil water, steep three minutes, then pour."
-                        })),
-                    )
-                    .await
-                })
-            })
-            .await?;
-        assert_eq!(saved, "Skill saved.");
-        let listed = host
-            .call(|actor| {
-                Box::pin(async move {
-                    crate::skills::skill(actor, "ene", &arguments(json!({"action": "list"}))).await
-                })
-            })
-            .await?;
-        let listed: Vec<(String, String)> = serde_json::from_str(&listed)?;
-        assert_eq!(
-            listed,
-            [(
-                "brew-tea".to_owned(),
-                "Steeping tea without bitterness".to_owned()
-            )]
-        );
-        let fetched = host
-            .call(|actor| {
-                Box::pin(async move {
-                    crate::skills::skill(
-                        actor,
-                        "ene",
-                        &arguments(json!({"action":"get","name":"brew-tea"})),
-                    )
-                    .await
-                })
-            })
-            .await?;
-        assert_eq!(fetched, "Boil water, steep three minutes, then pour.");
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 }

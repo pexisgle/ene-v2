@@ -12,12 +12,12 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ene_core::policy::{PermissionIntent, Risk, Subject};
+use ene_rpc as w;
 use ene_workspace::{
     Workspace as Files,
-    tools::{self, Output, Tool},
+    tools::{self, Output, Tool as Spec},
 };
 use futures_util::future::BoxFuture;
-use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde_json::{Map, Value};
 use std::{path::Path, sync::Arc};
 
@@ -41,20 +41,6 @@ impl Workspace {
         Ok(Self {
             files: Arc::new(Files::open(root)?),
         })
-    }
-
-    /// The tools offered to the model, exactly as the desktop offers them.
-    pub(crate) fn definitions(&self) -> Result<Vec<ToolDefinition>> {
-        tools::tools()
-            .iter()
-            .map(|tool| {
-                Ok(ToolDefinition::new(
-                    ToolName::new(tool.name)?,
-                    tool.description,
-                    (tool.schema)(),
-                ))
-            })
-            .collect()
     }
 
     /// Approves one call and runs it. The arguments are validated first, so an
@@ -98,6 +84,50 @@ impl Workspace {
     }
 }
 
+/// The folder's tools, one per entry of the same table the desktop offers. Each
+/// holds the name it runs, so nothing joins a definition to an implementation by
+/// what the model called.
+pub(crate) fn tools() -> Result<Vec<crate::tools::Tool>> {
+    tools::tools()
+        .iter()
+        .map(|spec| {
+            crate::tools::Tool::new(
+                spec.name,
+                spec.description,
+                (spec.schema)(),
+                move |host, caller, arguments| {
+                    Box::pin(async move {
+                        let asked = caller.clone();
+                        host.call(move |actor| {
+                            Box::pin(async move { asked.check(actor, false).await })
+                        })
+                        .await?;
+                        let operation = caller.operation();
+                        let workspace = host
+                            .workspace
+                            .as_ref()
+                            .context("workspace tools unavailable")?;
+                        let output = workspace
+                            .invoke(&host, &operation, spec.name, arguments)
+                            .await?;
+                        let frame = output.image.map(|image| w::ScreenFrame {
+                            id: crate::actor::id(),
+                            jpeg: image.jpeg,
+                            width: image.width,
+                            height: image.height,
+                            ..Default::default()
+                        });
+                        Ok(crate::model::ToolOutput {
+                            text: output.metadata.to_string(),
+                            frame,
+                        })
+                    })
+                },
+            )
+        })
+        .collect()
+}
+
 /// A call changes nothing on the actor before it runs: the file capability is
 /// the receiver the approval was verified against.
 fn nothing<'a>(_: &'a mut Actor) -> BoxFuture<'a, Result<()>> {
@@ -106,7 +136,7 @@ fn nothing<'a>(_: &'a mut Actor) -> BoxFuture<'a, Result<()>> {
 
 /// The thing a call acts on, as its tool declares it: a path inside the folder,
 /// or a command that is approved per command.
-fn subject(tool: &Tool, named: String) -> Subject {
+fn subject(tool: &Spec, named: String) -> Subject {
     match tool.subject {
         tools::Subject::Path => Subject::Path(named),
         tools::Subject::Command => Subject::Command(vec![named]),
@@ -291,7 +321,7 @@ mod tests {
         );
         let card = next_card(&mut events).await?;
         assert_eq!(card.operation, "work.edit");
-        assert_eq!(card.title, "ファイルを編集");
+        assert_eq!(card.title, "ファイルの一部を書き換える");
         assert_eq!(card.subjects, ["notes.md"]);
         allow(&host, &card, Choice::Allow).await?;
         edit.await??;

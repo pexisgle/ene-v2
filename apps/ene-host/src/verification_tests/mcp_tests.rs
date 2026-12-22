@@ -47,7 +47,7 @@ async fn approved_stdio_mcp_result_reaches_conversation_history() -> Result<()> 
             json!({"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ECHO: hello"}})
         } else {
             let tools = request["tools"].as_array().expect("work tool definitions");
-            let name = tools.iter().find_map(|v| v["function"]["name"].as_str().filter(|n| n.starts_with("external_"))).expect("registered MCP tool");
+            let name = tools.iter().find_map(|v| v["function"]["name"].as_str().filter(|n| n.starts_with("mcp_"))).expect("registered MCP tool");
             json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
                 {"id":"echo","type":"function","function":{"name":name,"arguments":"{\"text\":\"hello\"}"}}]}})
         };
