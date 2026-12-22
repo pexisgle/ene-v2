@@ -132,10 +132,11 @@ PR スタックのマージ前に行ったレビュー・CI・Windows 実機確�
 | 段階 | 状態 |
 | --- | --- |
 | 0 | 完了（A1・C2・C3・C5。C4 は一部、下記） |
-| 1 | 中核を完了：`PermissionIntent` と純粋な承認規則の ene-core 移設、唯一の実行経路 `guarded`、承認カード、MCP サーバーの一本化と Web 検索の同梱プラグイン化。`ToolSpec` / `ToolRegistry`（`external_N` の廃止）と `ene-mcp` の抽出は次の PR |
-| 2〜4 | 未着手 |
+| 1 | 中核を完了：`PermissionIntent` と純粋な承認規則の ene-core 移設、唯一の実行経路 `guarded`、承認カード、MCP サーバーの一本化と Web 検索の同梱プラグイン化。続く PR で、ツールの表（定義と実行を一緒に持つ。`external_N` は廃止）、ホストと端末で共通の作業フォルダーのツール、端末の能力の申告を入れた。trait の `ToolRegistry` と `ene-mcp` は、共通になる実装が足りないため作っていない |
+| 2 | 一部：通信方式を閉じた列挙 `Protocol`（rig・VOICEVOX・プラグイン）にまとめ、プロバイダの設定項目・管理用の接続・導入の失敗理由をホストが申告する形にした。`Provider` と `Connection` の分離、`ProviderTypeId` は未着手 |
+| 3・4 | 未着手 |
 
-§4-3 の決定: `before_tool` は `deny` だけ。`eye.watch` は `ToolRegistry` と Node モデルが決まるまで保留（`device::dispatch` の分岐が残る）。承認ルールの保存形式は変えず、対象の照合を `PermissionIntent` の申告に切り替えた。詳細は [tool-and-approval-abstraction.md §10](tool-and-approval-abstraction.md#10-実装の状況2026-12-22-時点)。
+§4-3 の決定: `before_tool` は `deny` だけ。`eye.watch` は端末の目 `eye.sense` とホストのツール `watch` に分けた。承認ルールの保存形式は変えず、対象の照合を `PermissionIntent` の申告に切り替えた。詳細は [tool-and-approval-abstraction.md §10](tool-and-approval-abstraction.md#10-実装の状況2026-12-22-時点)。
 
 ### 5-2. 既知の問題
 
@@ -147,7 +148,7 @@ PR スタックのマージ前に行ったレビュー・CI・Windows 実機確�
 | A4 | 解消。カードはホストが送る操作名・受け手の表示名・対象・リスクを表示し、要約を切らない |
 | B1 | 解消。供給元ごとの見出しで分け、内側のスクロールをやめた |
 | B2〜B4 | 未対応（関係する段階のまま） |
-| C1 | 未対応（`ene-mcp` の抽出時） |
+| C1 | 解消。`ene-platform-os` の `process` に移した |
 | C2・C3・C5 | 解消。C3 のうち `apps/ene-client/src/overlay/core/avatar.rs` の `Event::PerchLost` の抑制だけが残る |
 | C4 | 一部。音声認識の待ちを固定の待ち時間からイベント待ちに変えたが、待つ前の 0.36 秒で失敗した例が 1 回あり、原因は未特定 |
 | C6 | 変わらず（横断） |

@@ -93,7 +93,7 @@ flowchart TB
 
 | 供給元 | 担当するツール | 備考 |
 | --- | --- | --- |
-| `BuiltinSource` | Dialogue 組込（`work`, `schedule`, `memory`, `skill`）、Work 組込（`progress`, `skill`, `mind_recall`, `mind_read`） | 承認不要（`CallGate::Direct`）だが Hook は通過 |
+| `BuiltinSource` | Dialogue 組込（`work`, `schedule`, `memory`, `skill`）、Work 組込（`progress`, `skill`, `memory_search`, `mind_read`） | 承認不要（`CallGate::Direct`）だが Hook は通過 |
 | `WorkspaceSource` | `ene-workspace` 共通の `read`, `write`, `edit`, `grep`, `find`, `ls`, `shell` | Host Node 上で動作（Client Node の Workspace と同一ツールセット） |
 | `McpSource` | 手動設定 MCP（HTTP / Stdio）およびホストプラグイン同梱 MCP（`mcp_servers`） | **Web 検索もここに統合**（`ProviderKind::Search` / `web_search.rs` / 専用 UI を廃止）。偽 `Connection` 生成と `starts_with("plugin.")` 分岐を廃止 |
 | `DeviceSource` | アクティブ端末が申告した `Capability` 群（本体機能・端末 Workspace・クライアントプラグイン JS / MCP） | 端末側の `DeviceToolRegistry` と対称に接続 |
@@ -161,7 +161,7 @@ pub(crate) enum CallScope {
 pub(crate) trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
-    /// フェーズ1: スキーマ検証・引数正規化（previous_sha256 / argv / frame_id 等）を行い、
+    /// フェーズ1: スキーマ検証・引数正規化（revision / argv / frame_id 等）を行い、
     /// 引数依存の needs_claim や PermissionIntent（read_only / risk / subjects）を確定させる。
     async fn prepare(
         &self,
@@ -335,7 +335,7 @@ flowchart TB
 ## 9. 実装しながら検証・見直しするポイント（仮決定メモ）
 
 1. **`before_tool` Hook の返却値範囲**: `deny` のみに留めるか、`ask`（強制確認）も返せるようにするか。
-2. **`eye.watch` の扱い**: 端末が申告する能力だが実処理はホスト側で行う特殊な性質を、`DeviceSource` 内のフックにするかホスト側ツールへ移すか。
+2. **`eye.watch` の扱い**: 決定済み。端末の目 `eye.sense` とホストのツール `watch` に分けた（§10-1）。
 3. **承認ルール DB スキーマ**: `Rule` の `group` / `subject` フィールド追加と設定画面 UI でのグループ表示・編集体験。
 4. **OS サンドボックスとの組み合わせ**: `ene-workspace` のパス境界に加え、`shell` や MCP 子プロセス実行に対する OS レベル隔離（Job Object / `bwrap` 等）をどこまで導入するか。
 
@@ -343,7 +343,7 @@ flowchart TB
 
 ## 10. 実装の状況（2026-12-22 時点）
 
-段階 0 と段階 1 の中核をブランチ `refactor/stage1-approval-core` で実装しました（[実装着手計画](implementation-plan.md)）。設計からの主な決定と、まだ残っているものは次のとおりです。
+段階 0 と段階 1 の中核（`refactor/stage1-approval-core`）と、残っていた特別扱いの整理（`refactor/simplify-special-cases`）を実装しました（[実装着手計画](implementation-plan.md)）。設計からの主な決定と、まだ残っているものは次のとおりです。
 
 ### 10-1. 実装したもの
 
@@ -357,11 +357,24 @@ flowchart TB
 - **プラグインの設定と Web 検索**: MCPB 形式の `user_config` で設定と秘密値を宣言できるようにし（比較は [プラグイン拡張](plugins.md#プラグインの設定user_config)）、`ProviderKind::Search`・`web_search.rs`・専用の設定カードを削除して、Web 検索を同梱のホストプラグイン `host-plugins/web-search/`（rmcp の stdio サーバー `ene-web-search`）にしました。
 - **公開機能の一覧（B1）**: 供給元ごとの見出しで分け、高さ 216px の内側スクロールをやめました。
 - **ローカル推論サーバーのリース（A1）**: リースを `Endpoint` の複製の寿命ではなく実行中のリクエストに持たせ、予算に収まらない起動は断ります。Ollama の `keep_alive`（最後の要求からの時間で解放）と llama-swap の TTL（同じく最後の要求から）を比べ、ene では承認待ちで止まった作業がサーバーを抱え続けないよう「リクエストの間だけ保持し、あとはアイドル期限で解放する」形にしました。
+- **ツールの表（§5）**: ホストのツールは `apps/ene-host/src/tools.rs` の `Toolset` にあり、1 つの `Tool` が定義（名前・説明・スキーマ）と実行を一緒に持ちます。以前は定義と実行が別の場所にあり、`match name`・`starts_with("device_")`・`external_N` の対応表でつないでいました。対話と作業で別々に書いていた `skill`・記憶の検索・端末の能力は 1 つの定義になり、呼び出し元の違い（ターンか作業か）は `Caller` が持ちます。`ToolRegistry`・`ToolSource`・`Tool` の trait は、実装が 1 つずつしかないため作っていません。
+- **公開名（§5-2）**: `wire_name` が `mcp__<サーバー>__<ツール>`・`device__<能力>` の形にします。使えない文字は `_` に置き換え、置き換えたか 64 文字を超えたときは元の名前の SHA-256 の先頭 8 桁を末尾に付けるので、別のツールが同じ名前になりません。同じ名前の 2 つ目は登録を断ります。比べた方式は次のとおりです。
+
+  | 方式 | 例 | 良い点 | 困る点 |
+  | --- | --- | --- | --- |
+  | 連番 | 以前の ene（`external_1`） | 必ず短い | モデルに意味が伝わらず、一覧が変わると同じ名前が別のツールを指す |
+  | `mcp__<サーバー>__<ツール>` | Claude Code・[Codex](https://codex.danielvaughan.com/2026/04/15/mcp-tool-namespace-unification/) | 読めて、供給元が分かる | [64 文字を超えると API に断られる](https://claudeissues.com/issue/20643-mcp-tool-names-can-exceed-64-character-api-limit-causing-session-breaking-errors) |
+  | 上の形＋ハッシュの末尾 | [Codex の長い名前](https://instagit.com/openai/codex/codex-mcp-server-support-implementation/) | 上限と衝突の両方を防ぐ | 末尾が読みにくい |
+
+  MCP の仕様（[SEP-986](https://modelcontextprotocol.io/community/seps/986-specify-format-for-tool-names)）はドットも認めますが、モデルの API が受け付けないため 3 つ目を選びました。
+- **作業フォルダーのツール（§8-1）**: `read`・`write`・`edit`・`grep`・`find`・`ls`・`shell` は `crates/ene-workspace/src/tools.rs` の 1 つの表にあり、ホストと端末が同じ定義・検証・実行を使います。ホストだけにあった名前付きタスク（`ENE_WORKSPACE_TASKS`）は削除しました。`shell` はどちらでもコマンドの完全一致で承認します。
+- **端末の能力の申告（§9-2 の決定）**: 能力は表示名（`title`）・見出し（`source`）・既定の許可（`default_granted`）・自分から知らせる目かどうか（`sense`）を自分で申告し、ホストの名前の一覧はなくなりました。`eye.watch` は端末が知らせる目 `eye.sense` と、作業モデルが使うホストのツール `watch` に分けました。監視の条件はホストが持つ状態なので、ホストのツールにするほうが `device::dispatch` に例外を作らずに済みます。許可は「利用者が動かしたスイッチ」だけを保存し、既定は申告のたびに計算し直します。
 
 ### 10-2. 残っているもの
 
-- **ツールの正規 ID と公開名の統一**（`external_N` の廃止、`ToolRegistry`）と **`ene-mcp` の切り出し（C1、§8-2）**: 次の段階で行います。
-- **`eye.watch`（§9-2）**: `device::dispatch` の名前による分岐が残っています。ホストが持つ監視状態をどこに置くかは Node モデルと `ToolRegistry` に依存するため、そちらと一緒に決めます。
+- **`ene-mcp` の切り出し（C1、§8-2）**: 行っていません。ホストと端末の MCP で共通なのは rmcp の呼び出しだけで、接続の管理・認証・権限の扱いが違うため、いま切り出すとコードが増えます。
+- **正規 ID（§5-2）**: 公開名とは別の ID は作っていません。承認は受け手と操作名で決まり、`before_tool` も同じ値を受け取るためです。
+- **パスを指定しない検索**: `grep`・`find`・`ls` を `path` なしで呼ぶか `glob` だけで絞ると、照合できる対象がなく、ファイル名の拒否ルール（例: `*.env`）は効きません。`.env`・`.git`・秘密鍵などの保護されたファイルは、ルールとは別に常に読めません。
 - **ACP の `harness.prompt`** は対象（`Subject`）を申告しません。依頼文は自由文で、照合できる対象がないためです。
 - **プラグインの MCP サーバーのダイジェストは実行ファイルを含まない**: ダイジェストは `plugin.json`・設定・有効かどうかから作るため、`plugin.json` を変えずにプラグインのフォルダーのプログラムやホストの隣の実行ファイルを差し替えても、許可は残ります。実行ファイルの内容まで含めるか（起動のたびにハッシュを取る費用）、署名で確かめるかは、`ene-mcp` の切り出しと一緒に決めます。
 - **MCP の受け手の再確認でプラグインの探索が走る**: 呼び出しのたびに `mcp_servers` がプラグインのフォルダーと設定の行を読みます。キーチェーンはサーバーの起動時にしか読まないので待ち時間は短くなりましたが、一覧を変更時だけ作り直す形にはまだしていません。

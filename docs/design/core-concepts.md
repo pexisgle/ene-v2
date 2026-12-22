@@ -109,7 +109,7 @@ flowchart TB
   end
 
   subgraph Eye["目（Perception & Attention 層）"]
-    WATCH["Watch（統一イベント購読管理）<br/>※旧 eye.watch を一般化。Presence / Node へ監視条件を登録・解除"]
+    WATCH["Watch（統一イベント購読管理）<br/>※今のツール watch と端末の目 eye.sense を一般化。Presence / Node へ監視条件を登録・解除"]
     NORM["1. プライバシー / Hook フィルタ（旧 mask_perception を一般化）<br/>2. 重複除外・クールダウン（旧 digest / TOUCH_QUIET を統合）<br/>3. 環境状態 AmbientState を静かに更新（旧 observations を一般化）"]
     ROUTE["4. 優先度＆宛先調停<br/>・urgency: Interrupt / Queue / DropIfBusy / Background<br/>・target: Watch登録者 / 特定コンパニオン / Active全員(グループ調停)"]
     JUDGE["5. 軽量選別（Ambient 刺激のみ・判定器: Decision → Fast → Dialogue）<br/>話しかける価値があるか判定 → NONE なら環境状態だけ保持して終了"]
