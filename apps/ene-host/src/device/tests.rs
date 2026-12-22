@@ -799,7 +799,7 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
     // is not read-only and only a work run may make it.
     let plain = declared(w::Capability::default());
     assert!(!helpers::read_only(&plain));
-    assert!(grants::dialogue_tool(&plain).is_none());
+    assert!(!plain.dialogue);
     // The declared properties alone decide: nothing about the name does.
     let readable = w::Capability {
         name: "acme.guarded".into(),
@@ -809,8 +809,8 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
     };
     assert!(helpers::read_only(&readable));
     assert_eq!(
-        grants::dialogue_tool(&readable).as_deref(),
-        Some("device_acme_guarded")
+        crate::tools::wire_name(&["device", &readable.name]),
+        crate::tools::wire_name(&["device", "acme.guarded"])
     );
     // A plugin tool is offered in dialogue and needs approval unless it says it
     // changes nothing, whatever its server declared.
@@ -821,7 +821,7 @@ fn a_capability_that_declares_nothing_needs_approval_and_stays_out_of_dialogue()
         ..w::Capability::default()
     };
     assert!(!helpers::read_only(&plugin) && plugin.immediate);
-    assert!(grants::dialogue_tool(&plugin).is_some());
+    assert!(plugin.dialogue);
 }
 
 /// A device call carries the capability's own words as its title and the

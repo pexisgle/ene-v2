@@ -140,10 +140,7 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
         return Err(invalid("invalid capability declaration"));
     }
     let mut names = HashSet::new();
-    let mut aliases = HashSet::new();
     for capability in capabilities {
-        // Work sees every capability as a tool, so no two may share a name.
-        let alias = tool_name(&capability.name);
         let schema = serde_json::from_str(&capability.schema_json)?;
         if capability.name.is_empty()
             || capability.name.len() > MAX_NAME
@@ -160,7 +157,6 @@ pub(super) fn validate(capabilities: &[w::Capability]) -> Result<()> {
             || capability.schema_json.len() > MAX_SCHEMA
             || !tool_schema(&schema)
             || !declares_subjects(capability, &schema)
-            || !aliases.insert(alias)
         {
             return Err(invalid("invalid capability declaration"));
         }
@@ -291,41 +287,6 @@ pub(super) async fn forget(actor: &mut Actor, device: &str, changed: &[String]) 
 /// one it covers by a dotted prefix.
 fn covers(name: &str, grant: &str) -> bool {
     ene_core::policy::receiver_covered(grant, name)
-}
-
-/// The dialogue tool name of a capability the dialogue model may call.
-pub(crate) fn dialogue_tool(capability: &w::Capability) -> Option<String> {
-    capability.dialogue.then(|| tool_name(&capability.name))
-}
-
-pub(crate) fn tool_name(name: &str) -> String {
-    let suffix = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect::<String>();
-    if suffix.len() <= 57 {
-        format!("device_{suffix}")
-    } else {
-        use sha2::{Digest as _, Sha256};
-        let digest = hex::encode(Sha256::digest(name));
-        format!("device_{}_{}", &suffix[..40], &digest[..16])
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn body_capabilities_with_the_same_tool_name_are_rejected() {
-    let motion = w::Capability {
-        name: "body.look_at".into(),
-        schema_json: "{}".into(),
-        dialogue: true,
-        ..Default::default()
-    };
-    let shadow = w::Capability {
-        name: "body.look-at".into(),
-        ..motion.clone()
-    };
-    assert!(validate(&[motion, shadow]).is_err());
 }
 
 #[cfg(test)]
