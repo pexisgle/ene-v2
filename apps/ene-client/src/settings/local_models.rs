@@ -87,7 +87,7 @@ pub(super) fn page(settings: &Settings, cx: &Context<Window>) -> AnyElement {
                 .child(widgets::labeled_field(
                     "資源の使い方",
                     Picker {
-                        id: "local-resource-level",
+                        id: "local-resource-level".into(),
                         placeholder: "資源レベル",
                         selected,
                         choices,

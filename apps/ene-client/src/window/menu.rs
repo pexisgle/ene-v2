@@ -228,7 +228,7 @@ fn companion_picker(window: &Window, cx: &Context<Window>) -> Option<AnyElement>
     let pod = cx.entity();
     Some(
         Picker {
-            id: "pod-companion-picker",
+            id: "pod-companion-picker".into(),
             selected: window.companion.clone(),
             placeholder: "コンパニオンを選ぶ",
             choices: companions

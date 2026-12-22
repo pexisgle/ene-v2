@@ -191,7 +191,7 @@ fn preset_row(
         div()
             .w(px(180.))
             .child(Picker {
-                id,
+                id: id.into(),
                 selected: current,
                 placeholder: title,
                 choices,
@@ -310,7 +310,7 @@ fn mode_row(
         .gap(px(8.))
         .child(
             div().w(px(135.)).child(Picker {
-                id: "voice-input-mode",
+                id: "voice-input-mode".into(),
                 selected: if voice.auto_vad { modes[0] } else { modes[1] }.to_owned(),
                 placeholder: "入力モード",
                 choices: modes

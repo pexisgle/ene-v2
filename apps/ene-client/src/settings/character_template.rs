@@ -23,7 +23,7 @@ pub(super) fn row(settings: &Settings, cx: &Context<Window>) -> AnyElement {
     widgets::labeled_field(
         "性格の雛形（任意）",
         Picker {
-            id: "character-starter",
+            id: "character-starter".into(),
             selected: selected.map_or("", |s| s.id).to_owned(),
             placeholder: "雛形を選ぶ",
             choices: STARTERS
