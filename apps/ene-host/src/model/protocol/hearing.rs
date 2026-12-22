@@ -58,14 +58,15 @@ impl Hearing {
     }
 }
 
+/// The server's endpoint with `path` appended.
+fn endpoint(model: &Model, path: &str) -> String {
+    format!("{}{path}", model.endpoint.trim_end_matches('/'))
+}
+
 /// The `raw` route: the endpoint takes a WAV body and answers plain UTF-8 text.
-pub(super) async fn raw(model: &Model, pcm: &[u8], cancel: &CancellationToken) -> Result<String> {
+async fn raw(model: &Model, pcm: &[u8], cancel: &CancellationToken) -> Result<String> {
     let options = Options::parse(&model.connection)?;
-    let url = format!(
-        "{}{}",
-        model.endpoint.trim_end_matches('/'),
-        options.path(DEFAULT_STT_PATH)
-    );
+    let url = endpoint(model, &options.path(DEFAULT_STT_PATH));
     let request = http::Request::post(url)
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
         .header(http::header::ACCEPT, "text/plain")
@@ -75,23 +76,45 @@ pub(super) async fn raw(model: &Model, pcm: &[u8], cancel: &CancellationToken) -
     Ok(text.trim().to_owned())
 }
 
-/// llama.cpp hearing through an audio projector: the OpenAI transcription
-/// route, answering `{"text": ...}`. No prompt is sent, since some models echo
-/// it back.
-pub(super) async fn llama(model: &Model, pcm: &[u8], cancel: &CancellationToken) -> Result<String> {
+/// How the host's own engines hear a recording: llama.cpp through an audio
+/// projector, whisper.cpp and speech.cpp on the form they each take, and the
+/// `raw` route on a body of its own. Only the path and the fields differ, so
+/// the form is posted once.
+pub(super) async fn hear(
+    model: &Model,
+    hearing: Hearing,
+    pcm: &[u8],
+    cancel: &CancellationToken,
+) -> Result<String> {
     let language = language_of(model);
-    let mut fields = vec![
-        ("model", model.selection.model.as_str()),
-        ("response_format", "json"),
-    ];
-    if let Some(language) = language.as_deref() {
-        fields.push(("language", language));
-    }
-    let url = format!(
-        "{}/audio/transcriptions",
-        model.endpoint.trim_end_matches('/')
-    );
-    let text = form(model, url, &fields, pcm, cancel).await?;
+    let language = language.as_deref();
+    let (path, fields) = match hearing {
+        Hearing::Raw => return raw(model, pcm, cancel).await,
+        // llama.cpp: the transcription route, and no prompt, since some models
+        // echo it back.
+        Hearing::Llama => (
+            "/audio/transcriptions",
+            [("model", model.selection.model.as_str()), ("response_format", "json")]
+                .into_iter()
+                .chain(language.map(|language| ("language", language)))
+                .collect(),
+        ),
+        // whisper.cpp: its own route, which always names a language.
+        Hearing::Whisper => (
+            "/inference",
+            vec![
+                ("response_format", "json"),
+                ("temperature", "0"),
+                ("language", language.unwrap_or("auto")),
+            ],
+        ),
+        // speech.cpp: the transcription route and its hint words, which is what
+        // the OpenAI route leaves to Rig.
+        _ => ("/audio/transcriptions", speech_fields(language, &model.params.keywords)),
+    };
+    // The answer is read past the wrapper Qwen3-ASR may put around it, which no
+    // other engine writes.
+    let text = form(model, endpoint(model, path), &fields, pcm, cancel).await?;
     Ok(asr_text(&text).to_owned())
 }
 
@@ -103,38 +126,6 @@ fn asr_text(text: &str) -> &str {
         .map_or(text, |(_, rest)| rest)
         .trim();
     text.strip_suffix("</asr_text>").unwrap_or(text).trim()
-}
-
-/// whisper.cpp: a multipart form on `/inference` that answers `{"text": ...}`.
-pub(super) async fn whisper(
-    model: &Model,
-    pcm: &[u8],
-    cancel: &CancellationToken,
-) -> Result<String> {
-    let language = language_of(model);
-    let fields = [
-        ("response_format", "json"),
-        ("temperature", "0"),
-        ("language", language.as_deref().unwrap_or("auto")),
-    ];
-    let url = format!("{}/inference", model.endpoint.trim_end_matches('/'));
-    form(model, url, &fields, pcm, cancel).await
-}
-
-/// speech.cpp: a multipart form on the OpenAI transcription route, answering
-/// `{"text": ...}`.
-pub(super) async fn speech(
-    model: &Model,
-    pcm: &[u8],
-    cancel: &CancellationToken,
-) -> Result<String> {
-    let language = language_of(model);
-    let fields = speech_fields(language.as_deref(), &model.params.keywords);
-    let url = format!(
-        "{}/audio/transcriptions",
-        model.endpoint.trim_end_matches('/')
-    );
-    form(model, url, &fields, pcm, cancel).await
 }
 
 /// The form fields a speech.cpp transcription carries: its answer shape, an
@@ -149,14 +140,12 @@ fn speech_fields<'a>(
     if let Some(language) = language.filter(|language| !language.is_empty()) {
         fields.push(("language", language));
     }
-    for keyword in keywords
+    keywords
         .iter()
         .map(String::as_str)
         .map(str::trim)
         .filter(|keyword| !keyword.is_empty() && !keyword.contains('\n') && !keyword.contains('\r'))
-    {
-        fields.push(("keywords[]", keyword));
-    }
+        .for_each(|keyword| fields.push(("keywords[]", keyword)));
     fields
 }
 
@@ -172,7 +161,22 @@ async fn form(
     let mut boundary = [0_u8; 12];
     getrandom::fill(&mut boundary).map_err(|_| anyhow::anyhow!("random boundary unavailable"))?;
     let boundary = format!("ene{}", hex::encode(boundary));
-    let body = multipart(&boundary, fields, &super::transcription_wav(pcm)?);
+    let wav = super::transcription_wav(pcm)?;
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    for (name, value) in fields {
+        let part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        );
+        body.extend_from_slice(part.as_bytes());
+    }
+    // The recording itself is the form's one file.
+    let file = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+         filename=\"input.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    );
+    body.extend_from_slice(file.as_bytes());
+    body.extend_from_slice(&wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let request = http::Request::post(url)
         .header(
             http::header::CONTENT_TYPE,
@@ -213,28 +217,6 @@ async fn answer(
         () = cancel.cancelled() => Err(crate::error::denied("transcription cancelled")),
         result = tokio::time::timeout(timeout, read) => result?,
     }
-}
-
-/// A `multipart/form-data` body with text `fields` and the WAV as `file`.
-fn multipart(boundary: &str, fields: &[(&str, &str)], wav: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(wav.len() + 512);
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(wav);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
 }
 
 #[cfg(test)]

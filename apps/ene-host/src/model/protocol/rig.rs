@@ -26,6 +26,7 @@ use rig_core::{
     completion::{CompletionRequest, CompletionResponse},
     http_client::HttpClientExt as _,
     providers::{
+        gemini::GeminiConfig,
         openai::{OpenAIConfig, Route},
         registry::{ProviderConfig, ProviderId},
     },
@@ -60,43 +61,37 @@ pub(crate) struct Rig {
 impl Rig {
     /// A provider Rig speaks natively, on the connection's own endpoint.
     pub(crate) fn native(kind: AdapterKind, keyed: bool, base: &str) -> Result<Self> {
-        let provider = kind
-            .rig_vendor()
-            .and_then(ProviderId::catalog)
-            .ok_or_else(|| invalid("unknown provider adapter"))?;
+        let provider = kind.rig_vendor().and_then(ProviderId::catalog);
         let config = provider
-            .config(PLACEHOLDER_KEY)
+            .and_then(|provider| provider.config(PLACEHOLDER_KEY))
             .ok_or_else(|| invalid("unknown provider adapter"))?
             .with_base_url(base);
         Ok(Self {
             config,
-            provider: Some(provider),
+            provider,
             hearing: Hearing::OpenAi,
             keyed,
         })
     }
 
-    /// The same type for a server on OpenAI's protocol: no catalog entry, and
-    /// heard the way its own dialect says.
-    fn openai(config: OpenAIConfig, hearing: Hearing) -> Self {
-        Self {
-            config: ProviderConfig::OpenAi(config),
-            provider: None,
-            hearing,
-            keyed: false,
-        }
-    }
-
-    /// A server on OpenAI's protocol, heard the way `hearing` says.
+    /// A server on OpenAI's protocol, heard the way `hearing` says: no catalog
+    /// entry of its own.
     pub(crate) fn compatible(
         connection: &Connection,
         base: &str,
         hearing: Hearing,
     ) -> Result<Self> {
-        let config = OpenAIConfig::new(PLACEHOLDER_KEY)
-            .with_base_url(base)
-            .with_route(route(connection)?);
-        Ok(Self::openai(config, hearing))
+        let config = ProviderConfig::OpenAi(
+            OpenAIConfig::new(PLACEHOLDER_KEY)
+                .with_base_url(base)
+                .with_route(route(connection)?),
+        );
+        Ok(Self {
+            config,
+            provider: None,
+            hearing,
+            keyed: false,
+        })
     }
 
     /// Sakura's own quirks: Chat Completions only, and an embedding reply that
@@ -113,12 +108,16 @@ impl Rig {
             "SAKURA_AI_API_KEY",
         )
         .with_quirks(quirks);
-        Self::openai(
-            OpenAIConfig::with_key(&dialect, PLACEHOLDER_KEY)
-                .with_base_url(base)
-                .with_route(Route::Chat),
-            Hearing::OpenAi,
-        )
+        Self {
+            config: ProviderConfig::OpenAi(
+                OpenAIConfig::with_key(&dialect, PLACEHOLDER_KEY)
+                    .with_base_url(base)
+                    .with_route(Route::Chat),
+            ),
+            provider: None,
+            hearing: Hearing::OpenAi,
+            keyed: false,
+        }
     }
 
     /// The name a trace reports this server by.
@@ -145,10 +144,7 @@ impl Rig {
             self.config
                 .completion_model(&model.selection.model, model.http.clone(), facts);
         let Some(progress) = progress else {
-            return completion
-                .call(request.clone())
-                .await
-                .map_err(provider_error);
+            return completion.call(request.clone()).await.map_err(provider_error);
         };
         let mut stream = completion.stream(request.clone()).map_err(provider_error)?;
         let mut text = String::new();
@@ -186,11 +182,10 @@ impl Rig {
         // before a search query and before a stored document.
         let (query_prefix, document_prefix) = self.hearing.prefixes(&model.selection.model);
         let prefix = if query { query_prefix } else { document_prefix };
-        if !prefix.is_empty() {
-            for input in &mut inputs {
-                input.insert_str(0, prefix);
-            }
-        }
+        // An empty prefix leaves the input as it is.
+        inputs
+            .iter_mut()
+            .for_each(|input| input.insert_str(0, prefix));
         let embedding = match &self.config {
             ProviderConfig::Gemini(config) => config
                 .clone()
@@ -210,11 +205,7 @@ impl Rig {
             () = cancel.cancelled() => anyhow::bail!("embedding cancelled"),
             reply = embedding.call(inputs) => reply.map_err(provider_error)?,
         };
-        Ok(vectors
-            .embeddings
-            .into_iter()
-            .map(|vector| vector.vec)
-            .collect())
+        Ok(vectors.embeddings.into_iter().map(|v| v.vec).collect())
     }
 
     pub(super) fn samples<'a>(
@@ -227,10 +218,10 @@ impl Rig {
     ) -> SampleStream<'a> {
         match &self.config {
             // Gemini answers a sentence whole, in a voice it names itself.
-            ProviderConfig::Gemini(_) => buffered(
+            ProviderConfig::Gemini(config) => buffered(
                 gate,
                 cancel,
-                self.gemini_speech(model, params.voice, text, cancel),
+                gemini_speech(config, model, params.voice, text, cancel),
             ),
             ProviderConfig::OpenAi(_) => speech_stream(model, text, params, gate, cancel),
             ProviderConfig::Anthropic(_) => Box::pin(futures_util::stream::once(async {
@@ -246,10 +237,6 @@ impl Rig {
         cancel: &CancellationToken,
     ) -> Result<String> {
         match self.hearing {
-            Hearing::Raw => super::hearing::raw(model, pcm, cancel).await,
-            Hearing::Llama => super::hearing::llama(model, pcm, cancel).await,
-            Hearing::Whisper => super::hearing::whisper(model, pcm, cancel).await,
-            Hearing::Speech => super::hearing::speech(model, pcm, cancel).await,
             Hearing::OpenAi => {
                 let transcriber = match &self.config {
                     ProviderConfig::Gemini(config) => config
@@ -278,6 +265,7 @@ impl Rig {
                 };
                 Ok(reply.text)
             }
+            hearing => super::hearing::hear(model, hearing, pcm, cancel).await,
         }
     }
 
@@ -325,38 +313,35 @@ impl Rig {
         .map_err(provider_error)?;
         Ok(list.data.into_iter().map(|model| model.id).collect())
     }
+}
 
-    /// Gemini's buffered speech, decoded off the async runtime.
-    async fn gemini_speech(
-        &self,
-        model: &Model,
-        voice: &str,
-        text: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(Vec<u8>, u32)> {
-        let ProviderConfig::Gemini(config) = &self.config else {
-            return Err(invalid("role requires a Gemini provider"));
-        };
-        let provider = config.clone().connect(model.http.clone());
-        let voice = if voice.trim().is_empty() {
-            GEMINI_VOICE
-        } else {
-            voice.trim()
-        };
-        let request = AudioGenerationRequestBuilder::new(text, voice).build();
-        let generation = provider
-            .audio_generation(&model.selection.model)
-            .call(request);
-        let response = tokio::select! {
-            () = cancel.cancelled() => return Err(denied("speech cancelled")),
-            result = generation => result.map_err(provider_error)?,
-        };
-        // A long clip would otherwise stall every other speech and
-        // transcription task on the worker.
-        tokio::task::spawn_blocking(move || crate::voice::wav::decode_wav(&response.audio))
-            .await
-            .context("audio decoding task failed")?
-    }
+/// Gemini's buffered speech, decoded off the async runtime.
+async fn gemini_speech(
+    config: &GeminiConfig,
+    model: &Model,
+    voice: &str,
+    text: &str,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, u32)> {
+    let provider = config.clone().connect(model.http.clone());
+    let voice = if voice.trim().is_empty() {
+        GEMINI_VOICE
+    } else {
+        voice.trim()
+    };
+    let request = AudioGenerationRequestBuilder::new(text, voice).build();
+    let generation = provider
+        .audio_generation(&model.selection.model)
+        .call(request);
+    let response = tokio::select! {
+        () = cancel.cancelled() => return Err(denied("speech cancelled")),
+        result = generation => result.map_err(provider_error)?,
+    };
+    // A long clip would otherwise stall every other speech and transcription
+    // task on the worker.
+    tokio::task::spawn_blocking(move || crate::voice::wav::decode_wav(&response.audio))
+        .await
+        .context("audio decoding task failed")?
 }
 
 /// The route a compatible server's completion takes, named in its options as
@@ -400,47 +385,40 @@ fn speech_stream<'a>(
         let mut buffer: Vec<u8> = Vec::new();
         let mut rate = None;
         let mut total = 0;
-        while let Some(chunk) = next_chunk(&mut body, cancel).await? {
-            buffer.extend_from_slice(&chunk);
+        let mut chunk = next_chunk(&mut body, cancel).await?;
+        loop {
+            // The end of the answer is one last pass over what is left.
+            let end = chunk.is_none();
+            if let Some(bytes) = chunk {
+                buffer.extend_from_slice(&bytes);
+            } else if rate.is_none() && !buffer.starts_with(b"RIFF") {
+                // An answer shorter than the tag that decides its framing is
+                // PCM too.
+                rate = Some(crate::voice::WIRE_RATE);
+            }
+            // The framing is read while the first bytes are still arriving, and
+            // until it says, nothing is taken out of the buffer.
             if rate.is_none() {
-                match framing(&buffer)? {
-                    // The first bytes are still arriving.
-                    Framing::Undecided => continue,
-                    Framing::Pcm => rate = Some(crate::voice::WIRE_RATE),
-                    Framing::Wav(header) => {
-                        buffer.drain(..header.data_offset);
-                        rate = Some(header.sample_rate);
+                rate = framing(&mut buffer)?;
+            }
+            if let Some(sample_rate) = rate {
+                // A trailing odd byte stays behind for the chunk it belongs to,
+                // so a 16-bit sample is never split across two pieces.
+                let pcm = crate::voice::wav::take_aligned(&mut buffer);
+                if !pcm.is_empty() {
+                    total += pcm.len();
+                    // The stream macro cannot rewrite a check inside a nested
+                    // macro, so the budget is a plain comparison here.
+                    if total > crate::voice::MAX_AUDIO {
+                        Err(anyhow::anyhow!("speech exceeds audio budget"))?;
                     }
+                    yield (pcm, sample_rate);
                 }
             }
-            let Some(sample_rate) = rate else { continue };
-            // A trailing odd byte stays behind for the chunk it belongs to, so
-            // a 16-bit sample is never split across two pieces.
-            let pcm = crate::voice::wav::take_aligned(&mut buffer);
-            if pcm.is_empty() {
-                continue;
+            if end {
+                break;
             }
-            total += pcm.len();
-            // The stream macro cannot rewrite a check inside a nested macro,
-            // so the budget is a plain comparison here.
-            if total > crate::voice::MAX_AUDIO {
-                Err(anyhow::anyhow!("speech exceeds audio budget"))?;
-            }
-            yield (pcm, sample_rate);
-        }
-        // An answer shorter than the tag that decides its framing is PCM too.
-        if rate.is_none() && !buffer.starts_with(b"RIFF") {
-            rate = Some(crate::voice::WIRE_RATE);
-        }
-        if let Some(sample_rate) = rate {
-            let pcm = crate::voice::wav::take_aligned(&mut buffer);
-            if !pcm.is_empty() {
-                total += pcm.len();
-                if total > crate::voice::MAX_AUDIO {
-                    Err(anyhow::anyhow!("speech exceeds audio budget"))?;
-                }
-                yield (pcm, sample_rate);
-            }
+            chunk = next_chunk(&mut body, cancel).await?;
         }
         if !buffer.is_empty() {
             Err(anyhow::anyhow!(
@@ -452,17 +430,6 @@ fn speech_stream<'a>(
         }
     })
 }
-
-/// The fields a model's `extra_body` may not replace.
-/// The guide keys are ene's own and never reach the engine either.
-const RESERVED: [&str; 6] = [
-    "model",
-    "input",
-    "voice",
-    "response_format",
-    "speech_guide",
-    "speech_markup",
-];
 
 /// The `/audio/speech` request one sentence becomes.
 fn speech_request(
@@ -484,9 +451,13 @@ fn speech_request(
     body.insert("speed".into(), json!(tuning.speed));
     // An engine's own switches, such as OpenAI's `instructions` or
     // Irodori-TTS's `num_steps`, ride along as they are, from the model and
-    // then from the voice, unless they would redefine the request.
+    // then from the voice, unless they would redefine the request. The guide
+    // keys are ene's own and never reach the engine either.
     for (key, value) in model.params.extra_body.iter().chain(&tuning.params) {
-        if !RESERVED.contains(&key.as_str()) {
+        if !matches!(
+            key.as_str(),
+            "model" | "input" | "voice" | "response_format" | "speech_guide" | "speech_markup"
+        ) {
             body.insert(key.clone(), value.clone());
         }
     }
@@ -525,43 +496,30 @@ async fn next_chunk(
 ) -> Result<Option<bytes::Bytes>> {
     tokio::select! {
         () = cancel.cancelled() => Err(denied("speech cancelled")),
-        chunk = chunks.next() => match chunk {
-            Some(chunk) => Ok(Some(chunk.map_err(|_| {
-                anyhow::anyhow!("the speech server's audio stopped early")
-            })?)),
-            None => Ok(None),
-        },
+        chunk = chunks.next() => chunk.transpose().map_err(|_| {
+            anyhow::anyhow!("the speech server's audio stopped early")
+        }),
     }
 }
 
-/// How the first bytes of a streamed answer are framed.
-enum Framing {
-    /// Not enough bytes have arrived to tell yet.
-    Undecided,
-    /// Raw 16-bit PCM at the wire rate.
-    Pcm,
-    /// A WAV, with the header the caller skips.
-    Wav(crate::voice::wav::WavHeader),
-}
-
-/// Reads the framing of `buffer`, which only ever grows.
-fn framing(buffer: &[u8]) -> Result<Framing> {
+/// The rate the samples of a streamed answer are at, read from its first bytes,
+/// whose WAV header it takes out of `buffer`: `None` while they have not all
+/// arrived.
+fn framing(buffer: &mut Vec<u8>) -> Result<Option<u32>> {
     // The shortest tag that decides between a WAV and raw samples.
     const TAG: usize = 4;
     if buffer.len() < TAG {
-        return Ok(if b"RIFF".starts_with(buffer) {
-            Framing::Undecided
-        } else {
-            Framing::Pcm
-        });
+        let pcm = !b"RIFF".starts_with(buffer);
+        return Ok(pcm.then_some(crate::voice::WIRE_RATE));
     }
     if !buffer.starts_with(b"RIFF") {
-        return Ok(Framing::Pcm);
+        return Ok(Some(crate::voice::WIRE_RATE));
     }
-    Ok(match crate::voice::wav::parse_wav_header(buffer)? {
-        Some(header) => Framing::Wav(header),
-        None => Framing::Undecided,
-    })
+    let Some(header) = crate::voice::wav::parse_wav_header(buffer)? else {
+        return Ok(None);
+    };
+    buffer.drain(..header.data_offset);
+    Ok(Some(header.sample_rate))
 }
 
 #[cfg(test)]
@@ -689,26 +647,14 @@ mod tests {
     #[test]
     fn a_framing_waits_for_the_bytes_that_decide_it() {
         let wav = crate::voice::wav::encode_wav(16_000, &[1, 0, 2, 0]).expect("wav");
-        assert!(matches!(
-            framing(b"RIF").unwrap_or(Framing::Pcm),
-            Framing::Undecided
-        ));
-        assert!(matches!(
-            framing(&wav[..20]).unwrap_or(Framing::Pcm),
-            Framing::Undecided
-        ));
-        assert!(matches!(
-            framing(&wav).unwrap_or(Framing::Pcm),
-            Framing::Wav(crate::voice::wav::WavHeader {
-                sample_rate: 16_000,
-                data_offset: 44
-            })
-        ));
-        // Anything else is raw PCM at the wire rate.
-        assert!(matches!(
-            framing(&[1, 0, 2, 0]).unwrap_or(Framing::Pcm),
-            Framing::Pcm
-        ));
+        assert_eq!(framing(&mut b"RIF".to_vec()).unwrap(), None);
+        assert_eq!(framing(&mut wav[..20].to_vec()).unwrap(), None);
+        // A WAV answers its own rate, and its header is the caller's to skip.
+        let mut whole = wav.clone();
+        assert_eq!(framing(&mut whole).unwrap(), Some(16_000));
+        assert_eq!(whole, wav[44..]);
+        // Anything else is raw PCM at the wire rate, left as it is.
+        assert_eq!(framing(&mut wav[44..].to_vec()).unwrap(), Some(RATE));
     }
 
     #[test]
