@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ene_core::id::{ClientId, CompanionId};
-use ene_core::policy::{PermissionIntent, Risk};
+use ene_core::policy::{PermissionIntent, Risk, Subject};
 use ene_rpc::{self as w, event::Payload, host_message::Payload as Send};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -586,21 +586,57 @@ pub(crate) fn prepare_device(
     if !jsonschema::is_valid(&schema, &Value::Object(args.clone())) {
         return Err(invalid("capability arguments do not match schema"));
     }
-    // A capability is approved per capability, and declares no subject.
+    // What the call acts on is the capability's own declaration, read from the
+    // arguments it names: never the capability's name nor an argument's.
     let risk = if helpers::read_only(declared) {
         Risk::ReadOnly
     } else {
         Risk::Write
     };
-    Ok(
+    let mut intent =
         PermissionIntent::new(format!("device/{}", active.device_id), capability, args)?
             .risk(risk)
             // Presentation only: the capability's own words, and the device
             // as a person named it, never its identifier.
             .title(declared.description.clone())
             .receiver_label(device.label.clone())
-            .on_device(active.device_id.clone(), active.generation),
-    )
+            .on_device(active.device_id.clone(), active.generation);
+    for subject in declared_subjects(declared, intent.arguments())? {
+        intent = intent.subject(subject);
+    }
+    Ok(intent)
+}
+
+/// The subjects one call carries, from what its capability declares. A declared
+/// command is refused when the call does not name it, since a command is
+/// approved per command and a call approved as a tool call would run anything.
+fn declared_subjects(
+    capability: &w::Capability,
+    arguments: &Map<String, Value>,
+) -> Result<Vec<Subject>> {
+    let mut subjects = Vec::with_capacity(capability.subjects.len());
+    for declared in &capability.subjects {
+        let text = match arguments.get(declared.argument.as_str()) {
+            Some(Value::String(text)) => Some(text),
+            // A path or a URL the call does not name is nothing to approve.
+            None => None,
+            Some(_) => return Err(invalid("capability subject is not text")),
+        };
+        let subject = match (declared.kind.as_known(), text) {
+            (Some(w::SubjectKind::Command), Some(text)) => Subject::Command(vec![text.clone()]),
+            (Some(w::SubjectKind::Command), None) => {
+                return Err(invalid("capability command is missing"));
+            }
+            (Some(w::SubjectKind::Path), Some(text)) => Subject::Path(text.clone()),
+            (Some(w::SubjectKind::Url), Some(text)) => Subject::Url(text.clone()),
+            (Some(w::SubjectKind::Path | w::SubjectKind::Url), None) => continue,
+            // A kind the host does not know was refused when the device said
+            // hello; a declaration that reaches here is not one to approve.
+            _ => return Err(invalid("capability subject is not declared")),
+        };
+        subjects.push(subject);
+    }
+    Ok(subjects)
 }
 
 /// The operation one committed call offered its device, and the answer to wait

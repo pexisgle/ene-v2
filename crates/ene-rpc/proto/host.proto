@@ -694,6 +694,22 @@ message Capability {
   string group = 7;
   // Ends with the connection instead of waiting for the device to return.
   bool immediate = 8;
+  // What a call acts on: the arguments an approval rule and the card read.
+  repeated CapabilitySubject subjects = 9;
+}
+// One argument a call acts on, named by the tool that offers the capability:
+// nothing is inferred from an argument name on the host.
+message CapabilitySubject {
+  // The argument that holds it.
+  string argument = 1;
+  SubjectKind kind = 2;
+}
+// What one declared argument holds.
+enum SubjectKind {
+  SUBJECT_KIND_UNSPECIFIED = 0;
+  SUBJECT_KIND_PATH = 1;
+  SUBJECT_KIND_COMMAND = 2;
+  SUBJECT_KIND_URL = 3;
 }
 // A device as the host sees it: one that is connected, or reconnecting.
 message Device {
