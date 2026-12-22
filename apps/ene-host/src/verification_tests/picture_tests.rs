@@ -195,16 +195,14 @@ async fn play(host: &Host, inbox: &mut UnboundedReceiver<w::HostMessage>) -> Res
 #[tokio::test]
 async fn a_gateway_model_known_to_read_pictures_is_sent_the_screens_picture() -> Result<()> {
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
-    let (fixture, base) = serve(router(requests.clone())).await?;
-    let root = tempfile::tempdir()?;
-    let (host, running) = start(root.path()).await?;
-    let (mut events, mut inbox) = host
+    let (_fixture, base) = serve(router(requests.clone())).await?;
+    let mut host = TestHost::new().await?;
+    let mut inbox = host
         .call(move |actor| {
             Box::pin(async move {
-                let events = actor.events.subscribe();
                 // Two of the three rows read pictures; the third is a reseller
                 // that strips them, which must not decide for the model.
-                let inbox = seed(
+                seed(
                     actor,
                     gateway(&base),
                     &[
@@ -213,8 +211,7 @@ async fn a_gateway_model_known_to_read_pictures_is_sent_the_screens_picture() ->
                         ("groq", MODEL, false),
                     ],
                 )
-                .await?;
-                Ok((events, inbox))
+                .await
             })
         })
         .await?;
@@ -235,7 +232,7 @@ async fn a_gateway_model_known_to_read_pictures_is_sent_the_screens_picture() ->
     // with any other model.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if let Some(Payload::Message(message)) = events.recv().await?.payload
+            if let Some(Payload::Message(message)) = host.events.recv().await?.payload
                 && message.role == w::message::Role::Assistant
             {
                 break anyhow::Ok(());
@@ -269,7 +266,6 @@ async fn a_gateway_model_known_to_read_pictures_is_sent_the_screens_picture() ->
         attached.contains("image_url") && attached.contains("data:image/jpeg;base64,"),
         "the picture was not sent with the text: {attached}"
     );
-    stop(&host, running).await?;
-    fixture.abort();
+    host.stop().await?;
     Ok(())
 }

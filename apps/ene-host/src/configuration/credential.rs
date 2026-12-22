@@ -108,7 +108,7 @@ async fn publish(
 async fn a_key_saved_with_its_connection_replaces_the_old_slot_and_a_stale_save_leaves_none()
 -> Result<()> {
     let state = tempfile::tempdir()?;
-    let (host, running) = Actor::start(state.path().to_owned()).await?;
+    let host = crate::testing::TestHost::on(state).await?;
     let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let keychain = |written: std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
         move |state: &Path, account: &str, secret: Option<&str>| {
@@ -138,30 +138,30 @@ async fn a_key_saved_with_its_connection_replaces_the_old_slot_and_a_stale_save_
         ..Default::default()
     };
     let first = put_with(
-        host.clone(),
+        host.host.clone(),
         change(fresh, "one"),
         keychain(written.clone()),
     )
     .await?;
     assert!(first.credential_configured);
     let second = put_with(
-        host.clone(),
+        host.host.clone(),
         change(first.clone(), "two"),
         keychain(written.clone()),
     )
     .await?;
     let slots: Vec<String> = written.lock().map_err(|_| anyhow::anyhow!("lock"))?.clone();
     assert!(
-        !state.path().join(&slots[0]).exists(),
+        !host.state().join(&slots[0]).exists(),
         "the old slot is removed"
     );
     assert_eq!(
-        std::fs::read_to_string(state.path().join(&slots[1]))?,
+        std::fs::read_to_string(host.state().join(&slots[1]))?,
         "two"
     );
 
     let stale = put_with(
-        host.clone(),
+        host.host.clone(),
         change(first, "three"),
         keychain(written.clone()),
     )
@@ -169,17 +169,21 @@ async fn a_key_saved_with_its_connection_replaces_the_old_slot_and_a_stale_save_
     assert!(stale.is_err(), "a save over a newer revision is refused");
     let slots: Vec<String> = written.lock().map_err(|_| anyhow::anyhow!("lock"))?.clone();
     assert!(
-        !state.path().join(&slots[2]).exists(),
+        !host.state().join(&slots[2]).exists(),
         "the refused key is removed"
     );
-    assert!(state.path().join(&slots[1]).exists());
+    assert!(host.state().join(&slots[1]).exists());
 
-    put_with(host.clone(), change(second, ""), keychain(written.clone())).await?;
+    put_with(
+        host.host.clone(),
+        change(second, ""),
+        keychain(written.clone()),
+    )
+    .await?;
     assert!(
-        !state.path().join(&slots[1]).exists(),
+        !host.state().join(&slots[1]).exists(),
         "an empty key clears it"
     );
-    host.shutdown.cancel();
-    running.await?;
+    host.stop().await?;
     Ok(())
 }

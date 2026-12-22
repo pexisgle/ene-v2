@@ -4,112 +4,81 @@ use ene_core::mind::{Message, Role};
 
 #[tokio::test]
 async fn schedule_survives_restart_and_recognizes_a_durable_reply() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = crate::store::open(root.path()).await?;
+    let mut actor = TestActor::new().await?;
     sqlx::query("INSERT INTO schedules VALUES('reminder','ene','remind me',NULL,'UTC',?)")
         .bind(now() - 1)
-        .execute(&store)
+        .execute(&actor.db)
         .await?;
-    store.close().await;
 
-    let (host, running) = start(root.path()).await?;
-    let turn = host
-        .call(|actor| {
-            Box::pin(async move {
-                crate::schedule::tick_schedule(actor).await?;
-                assert!(
-                    actor.conversations.turns.is_empty(),
-                    "there is no dialogue model"
-                );
-                let turn =
-                    sqlx::query_scalar::<_, String>("SELECT turn_id FROM schedule_deliveries")
-                        .fetch_one(&actor.db)
-                        .await?;
-                Ok(turn)
-            })
-        })
+    crate::schedule::tick_schedule(&mut actor).await?;
+    assert!(
+        actor.conversations.turns.is_empty(),
+        "there is no dialogue model"
+    );
+    let turn = sqlx::query_scalar::<_, String>("SELECT turn_id FROM schedule_deliveries")
+        .fetch_one(&actor.db)
         .await?;
-    stop(&host, running).await?;
 
-    let (host, running) = start(root.path()).await?;
-    host.call(move |actor| {
-        Box::pin(async move {
-            let stored = sqlx::query_scalar::<_, String>("SELECT turn_id FROM schedule_deliveries")
-                .fetch_one(&actor.db)
-                .await?;
-            assert_eq!(stored, turn);
-            actor
-                .append_message(
-                    "ene",
-                    Message {
-                        id: "completed-message".into(),
-                        turn_id: turn,
-                        role: Role::Assistant,
-                        text: "Scheduled reminder".into(),
-                        time: now(),
-                    },
-                    None,
-                )
-                .await?;
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
+    let mut actor = actor.restart().await?;
+    let stored = sqlx::query_scalar::<_, String>("SELECT turn_id FROM schedule_deliveries")
+        .fetch_one(&actor.db)
+        .await?;
+    assert_eq!(stored, turn);
+    actor
+        .append_message(
+            "ene",
+            Message {
+                id: "completed-message".into(),
+                turn_id: turn,
+                role: Role::Assistant,
+                text: "Scheduled reminder".into(),
+                time: now(),
+            },
+            None,
+        )
+        .await?;
 
-    let (host, running) = start(root.path()).await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            sqlx::query("UPDATE schedule_deliveries SET ready_at=0")
-                .execute(&actor.db)
-                .await?;
-            crate::schedule::tick_schedule(actor).await?;
-            assert_eq!(
-                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM schedules")
-                    .fetch_one(&actor.db)
-                    .await?,
-                0
-            );
-            assert_eq!(actor.journal("ene").await?.len(), 1);
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
+    let mut actor = actor.restart().await?;
+    sqlx::query("UPDATE schedule_deliveries SET ready_at=0")
+        .execute(&actor.db)
+        .await?;
+    crate::schedule::tick_schedule(&mut actor).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM schedules")
+            .fetch_one(&actor.db)
+            .await?,
+        0
+    );
+    assert_eq!(actor.journal("ene").await?.len(), 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn changing_one_companions_device_leaves_the_other_subscription_live() -> Result<()> {
-    let (root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let mut other = actor.companion("ene").await?;
-            other.id = "other".into();
-            other.revision = 0;
-            actor.put_companion(other).await?;
-            for device in ["one", "two"] {
-                crate::device::connect(actor, device, vec![]).await?;
-            }
-            let first = crate::device::activate(actor, activation("ene", "one")).await?;
-            let other = crate::device::activate(actor, activation("other", "two")).await?;
-            let changed = crate::device::activate(actor, activation("ene", "two")).await?;
-            assert!(crate::device::active(actor, "one", first.generation).is_err());
-            assert_eq!(
-                crate::device::active(actor, "two", other.generation)?.companion_id,
-                "other"
-            );
-            assert_eq!(
-                crate::device::active(actor, "two", changed.generation)?.companion_id,
-                "ene"
-            );
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
-    let (host, running) = start(root.path()).await?;
-    let snapshot = host.call(|actor| Box::pin(actor.snapshot())).await?;
+    let mut actor = TestActor::new().await?;
+    {
+        let mut other = actor.companion("ene").await?;
+        other.id = "other".into();
+        other.revision = 0;
+        actor.put_companion(other).await?;
+        for device in ["one", "two"] {
+            crate::device::connect(&mut actor, device, vec![]).await?;
+        }
+        let first = crate::device::activate(&mut actor, activation("ene", "one")).await?;
+        let other = crate::device::activate(&mut actor, activation("other", "two")).await?;
+        let changed = crate::device::activate(&mut actor, activation("ene", "two")).await?;
+        assert!(crate::device::active(&actor, "one", first.generation).is_err());
+        assert_eq!(
+            crate::device::active(&actor, "two", other.generation)?.companion_id,
+            "other"
+        );
+        assert_eq!(
+            crate::device::active(&actor, "two", changed.generation)?.companion_id,
+            "ene"
+        );
+    }
+    let actor = actor.restart().await?;
+    let snapshot = actor.snapshot().await?;
     assert_eq!(snapshot.activations.len(), 2);
     assert!(
         snapshot
@@ -117,7 +86,6 @@ async fn changing_one_companions_device_leaves_the_other_subscription_live() -> 
             .iter()
             .all(|entry| entry.device_id == "two")
     );
-    stop(&host, running).await?;
     Ok(())
 }
 
@@ -131,81 +99,68 @@ fn activation(companion: &str, device: &str) -> w::ActivationRequest {
 
 #[tokio::test]
 async fn model_role_fallback_resolves_secondary_roles_from_dialogue_and_work() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let companion = seed_models(
-                actor,
-                "http://127.0.0.1:9999/v1".into(),
-                &[w::model_selection::Role::Dialogue],
-                None,
-            )
-            .await?;
-            for role in [
-                w::model_selection::Role::Work,
-                w::model_selection::Role::Reflection,
-                w::model_selection::Role::Perception,
-                w::model_selection::Role::Policy,
-            ] {
-                let (sel, _) = actor.selection(&companion, role).await?;
-                assert_eq!(sel.model, "fixture");
-            }
-            let mut companion = companion;
-            companion.models.push(w::ModelSelection {
-                role: w::model_selection::Role::Work.into(),
-                connection_id: companion.models[0].connection_id.clone(),
-                model: "work-model".into(),
-                ..Default::default()
-            });
-            let companion = actor.put_companion(companion).await?;
-            let (policy_sel, _) = actor
-                .selection(&companion, w::model_selection::Role::Policy)
-                .await?;
-            assert_eq!(policy_sel.model, "work-model");
-            Ok(())
-        })
-    })
+    let mut actor = TestActor::new().await?;
+    let companion = seed_models(
+        &mut actor,
+        "http://127.0.0.1:9999/v1".into(),
+        &[w::model_selection::Role::Dialogue],
+        None,
+    )
     .await?;
-    stop(&host, running).await?;
+    for role in [
+        w::model_selection::Role::Work,
+        w::model_selection::Role::Reflection,
+        w::model_selection::Role::Perception,
+        w::model_selection::Role::Policy,
+    ] {
+        let (sel, _) = actor.selection(&companion, role).await?;
+        assert_eq!(sel.model, "fixture");
+    }
+    let mut companion = companion;
+    companion.models.push(w::ModelSelection {
+        role: w::model_selection::Role::Work.into(),
+        connection_id: companion.models[0].connection_id.clone(),
+        model: "work-model".into(),
+        ..Default::default()
+    });
+    let companion = actor.put_companion(companion).await?;
+    let (policy_sel, _) = actor
+        .selection(&companion, w::model_selection::Role::Policy)
+        .await?;
+    assert_eq!(policy_sel.model, "work-model");
     Ok(())
 }
 
 #[tokio::test]
 async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    let (old, updated) = host
-        .call(|actor| {
-            Box::pin(async move {
-                let old = crate::memory::change_memory(actor, remember("旧好物はメロンソーダ", 5))
-                    .await?;
-                let old = applied_memory(old);
-                let updated = crate::memory::change_memory(
-                    actor,
-                    w::MemoryChange {
-                        operation: w::memory_change::Operation::Correct.into(),
-                        memory: Some(w::Memory {
-                            id: old.id.clone(),
-                            companion_id: "ene".into(),
-                            text: "新しい好物は苺ミルク".into(),
-                            importance: 5,
-                            ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                let updated = applied_memory(updated);
-                let recalled = crate::memory::recall(actor, "ene", "メロンソーダ").await?;
-                assert!(
-                    recalled.iter().all(|item| item.id != old.id),
-                    "auto recall must exclude superseded memories"
-                );
-                Ok((old, updated))
-            })
-        })
-        .await?;
-    let old_hits = search(&host, "メロンソーダ").await?;
+    let mut actor = TestActor::new().await?;
+    let old = applied_memory(
+        crate::memory::change_memory(&mut actor, remember("旧好物はメロンソーダ", 5)).await?,
+    );
+    let updated = applied_memory(
+        crate::memory::change_memory(
+            &mut actor,
+            w::MemoryChange {
+                operation: w::memory_change::Operation::Correct.into(),
+                memory: Some(w::Memory {
+                    id: old.id.clone(),
+                    companion_id: "ene".into(),
+                    text: "新しい好物は苺ミルク".into(),
+                    importance: 5,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
+    let recalled = crate::memory::recall(&actor, "ene", "メロンソーダ").await?;
+    assert!(
+        recalled.iter().all(|item| item.id != old.id),
+        "auto recall must exclude superseded memories"
+    );
+    let old_hits = search(&actor, "メロンソーダ").await?;
     assert_eq!(
         old_hits.items.len(),
         1,
@@ -213,105 +168,126 @@ async fn superseded_memory_is_excluded_from_search_and_recall() -> Result<()> {
     );
     assert_eq!(old_hits.items[0].id, old.id);
     assert_eq!(old_hits.items[0].superseded_by, updated.id);
-    let new_hits = search(&host, "苺ミルクは好き？").await?;
+    let new_hits = search(&actor, "苺ミルクは好き？").await?;
     assert_eq!(new_hits.items.len(), 1);
     assert_eq!(new_hits.items[0].id, updated.id);
-    stop(&host, running).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn busy_companions_do_not_fill_the_delivery_batch() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| Box::pin(async {
-        actor.conversations.turns.insert("busy".into(), crate::actor::Turn {
+    let mut actor = TestActor::new().await?;
+    let cancel = actor.host.shutdown.child_token();
+    actor.conversations.turns.insert(
+        "busy".into(),
+        crate::actor::Turn {
             id: "dialogue".into(),
-            cancel: actor.host.shutdown.child_token(),
+            cancel,
             partial_text: String::new(),
-        });
-        for index in 0..33 {
-            let id = format!("schedule-{index}");
-            let companion = if index < 32 { "busy" } else { "ene" };
-            sqlx::query("INSERT INTO schedules VALUES(?,?,'remind me',NULL,'UTC',?)")
-                .bind(&id).bind(companion).bind(index).execute(&actor.db).await?;
-            sqlx::query("INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at) VALUES(?,?,?,?)")
-                .bind(&id).bind(index).bind(&id).bind(index).execute(&actor.db).await?;
-        }
-        crate::schedule::tick_schedule(actor).await?;
-        let attempted: Vec<String> = sqlx::query_scalar(
-            "SELECT schedule_id FROM schedule_deliveries WHERE attempts > 0",
-        ).fetch_all(&actor.db).await?;
-        assert_eq!(attempted, ["schedule-32"]);
-        Ok(())
-    })).await?;
-    stop(&host, running).await?;
+        },
+    );
+    for index in 0..33 {
+        let id = format!("schedule-{index}");
+        let companion = if index < 32 { "busy" } else { "ene" };
+        sqlx::query("INSERT INTO schedules VALUES(?,?,'remind me',NULL,'UTC',?)")
+            .bind(&id)
+            .bind(companion)
+            .bind(index)
+            .execute(&actor.db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO schedule_deliveries(schedule_id,due,turn_id,ready_at) VALUES(?,?,?,?)",
+        )
+        .bind(&id)
+        .bind(index)
+        .bind(&id)
+        .bind(index)
+        .execute(&actor.db)
+        .await?;
+    }
+    crate::schedule::tick_schedule(&mut actor).await?;
+    let attempted: Vec<String> =
+        sqlx::query_scalar("SELECT schedule_id FROM schedule_deliveries WHERE attempts > 0")
+            .fetch_all(&actor.db)
+            .await?;
+    assert_eq!(attempted, ["schedule-32"]);
     Ok(())
 }
 
 #[tokio::test]
 async fn overdue_cron_schedule_advances_from_now_without_catchup_storm() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| {
-        Box::pin(async move {
-            let two_hours_ago = now() - 7200;
-            sqlx::query("INSERT INTO schedules VALUES('cron-1','ene','tick','* * * * *','UTC',?)")
-                .bind(two_hours_ago)
-                .execute(&actor.db)
-                .await?;
-            crate::schedule::tick_schedule(actor).await?;
-            let next_due =
-                sqlx::query_scalar::<_, i64>("SELECT due FROM schedules WHERE id='cron-1'")
-                    .fetch_one(&actor.db)
-                    .await?;
-            assert!(
-                next_due > now() - 5,
-                "overdue cron must jump to next future tick instead of catching up past ticks"
-            );
-            Ok(())
-        })
-    })
-    .await?;
-    stop(&host, running).await?;
+    let mut actor = TestActor::new().await?;
+    let two_hours_ago = now() - 7200;
+    sqlx::query("INSERT INTO schedules VALUES('cron-1','ene','tick','* * * * *','UTC',?)")
+        .bind(two_hours_ago)
+        .execute(&actor.db)
+        .await?;
+    crate::schedule::tick_schedule(&mut actor).await?;
+    let next_due = sqlx::query_scalar::<_, i64>("SELECT due FROM schedules WHERE id='cron-1'")
+        .fetch_one(&actor.db)
+        .await?;
+    assert!(
+        next_due > now() - 5,
+        "overdue cron must jump to next future tick instead of catching up past ticks"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn reconnect_snapshots_the_active_reply_before_resuming_live_deltas() -> Result<()> {
-    let (_root, host, running) = boot().await?;
-    host.call(|actor| Box::pin(async {
-        let (_, mut first) = actor.subscribe().await?;
-        actor.conversations.turns.insert("ene".into(), crate::actor::Turn {
-            id: "reply".into(), cancel: actor.host.shutdown.child_token(), partial_text: String::new(),
-        });
-        let delta = |turn_id: &str, text: &str, reset| w::TextDelta {
-            companion_id: "ene".into(), turn_id: turn_id.into(), text: text.into(), reset, ..Default::default()
-        };
-        actor.emit_delta(delta("reply", "first", false));
-        assert!(matches!(first.try_recv()?.payload, Some(Payload::Delta(delta)) if delta.text == "first"));
-        drop(first);
-        actor.emit_delta(delta("reply", " ignored reset text", true));
-        actor.emit_delta(delta("old", "ignored stale reply", false));
-        actor.emit_delta(delta("reply", "while offline", false));
+    let mut actor = TestActor::new().await?;
+    let (_, mut first) = actor.subscribe().await?;
+    let cancel = actor.host.shutdown.child_token();
+    actor.conversations.turns.insert(
+        "ene".into(),
+        crate::actor::Turn {
+            id: "reply".into(),
+            cancel,
+            partial_text: String::new(),
+        },
+    );
+    let delta = |turn_id: &str, text: &str, reset| w::TextDelta {
+        companion_id: "ene".into(),
+        turn_id: turn_id.into(),
+        text: text.into(),
+        reset,
+        ..Default::default()
+    };
+    actor.emit_delta(delta("reply", "first", false));
+    assert!(
+        matches!(first.try_recv()?.payload, Some(Payload::Delta(delta)) if delta.text == "first")
+    );
+    drop(first);
+    actor.emit_delta(delta("reply", " ignored reset text", true));
+    actor.emit_delta(delta("old", "ignored stale reply", false));
+    actor.emit_delta(delta("reply", "while offline", false));
 
-        let (event, mut reconnected) = actor.subscribe().await?;
-        let Some(Payload::Snapshot(snapshot)) = &event.payload else { anyhow::bail!("expected an initial snapshot") };
-        assert_eq!(snapshot.active_turns, [w::ActiveTurn {
-            companion_id: "ene".into(), turn_id: "reply".into(), partial_text: "while offline".into(), ..Default::default()
-        }]);
-        actor.emit_delta(delta("reply", " after reconnect", false));
-        let update = reconnected.try_recv()?;
-        assert!(matches!(update.payload, Some(Payload::Delta(delta)) if delta.turn_id == "reply" && delta.text == " after reconnect"));
-        actor.cancel_turn("ene").await;
-        assert_eq!(actor.snapshot().await?.active_turns, []);
-        Ok(())
-    })).await?;
-    stop(&host, running).await?;
+    let (event, mut reconnected) = actor.subscribe().await?;
+    let Some(Payload::Snapshot(snapshot)) = &event.payload else {
+        anyhow::bail!("expected an initial snapshot")
+    };
+    assert_eq!(
+        snapshot.active_turns,
+        [w::ActiveTurn {
+            companion_id: "ene".into(),
+            turn_id: "reply".into(),
+            partial_text: "while offline".into(),
+            ..Default::default()
+        }]
+    );
+    actor.emit_delta(delta("reply", " after reconnect", false));
+    let update = reconnected.try_recv()?;
+    assert!(
+        matches!(update.payload, Some(Payload::Delta(delta)) if delta.turn_id == "reply" && delta.text == " after reconnect")
+    );
+    actor.cancel_turn("ene").await;
+    assert_eq!(actor.snapshot().await?.active_turns, []);
     Ok(())
 }
 
 #[tokio::test]
 async fn mcp_stdio_without_a_secret_variable_refuses_a_credential() -> Result<()> {
-    let (_root, host, running) = boot().await?;
+    let host = TestHost::new().await?;
     let stdio_no_var = host
         .call(|actor| {
             Box::pin(async move {
@@ -329,7 +305,7 @@ async fn mcp_stdio_without_a_secret_variable_refuses_a_credential() -> Result<()
         })
         .await?;
     let err = crate::configuration::credential::put(
-        host.clone(),
+        host.host.clone(),
         w::ConnectionChange {
             connection: stdio_no_var.into(),
             secret: Some("secret".into()),
@@ -341,6 +317,6 @@ async fn mcp_stdio_without_a_secret_variable_refuses_a_credential() -> Result<()
         err.is_err(),
         "McpStdio without secret_env_var must reject credential"
     );
-    stop(&host, running).await?;
+    host.stop().await?;
     Ok(())
 }

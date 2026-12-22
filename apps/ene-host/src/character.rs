@@ -358,118 +358,107 @@ pub(crate) fn persona(name: String, profile: w::Profile) -> ene_core::persona::P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestActor;
+
+    /// Opens the state with `seeds`, as a start would, without running a host.
+    async fn open(dir: &tempfile::TempDir, seeds: Vec<bundled::Seed>) -> Result<Actor> {
+        crate::keyring::use_session_store();
+        Ok(Actor::open(dir.path().to_owned(), seeds).await?.0)
+    }
+
+    /// Reopens the state `actor` leaves, as a restart would.
+    async fn reopen(
+        actor: Actor,
+        dir: &tempfile::TempDir,
+        seeds: Vec<bundled::Seed>,
+    ) -> Result<Actor> {
+        actor.db.close().await;
+        open(dir, seeds).await
+    }
 
     #[tokio::test]
     async fn packages_preserve_voices_and_respect_the_export_scope() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (host, running) = Actor::start(dir.path().to_owned()).await?;
-        let companion = host
-            .call(|actor| {
-                Box::pin(async move {
-                    let mut companion = actor.companion("ene").await?;
-                    companion.voices = vec![w::Voice {
-                        model: "fixture-model".into(),
-                        voice: "fixture-speaker".into(),
-                        speed: Some(1.3),
-                        params_json: r#"{"pitch":-0.1}"#.into(),
-                        ..Default::default()
-                    }];
-                    actor.put_companion(companion).await
-                })
-            })
-            .await?;
-        let voice = host
-            .call(|actor| {
-                Box::pin(prepare_character_export(
-                    actor,
-                    w::ExportRequest {
-                        companion_id: "ene".into(),
-                        voice: true,
-                        ..Default::default()
-                    },
-                ))
-            })
-            .await?
-            .finish()
-            .await;
-        let profile = host
-            .call(|actor| {
-                Box::pin(prepare_character_export(
-                    actor,
-                    w::ExportRequest {
-                        companion_id: "ene".into(),
-                        profile: true,
-                        ..Default::default()
-                    },
-                ))
-            })
-            .await?
-            .finish()
-            .await;
+        let mut actor = open(&dir, bundled::repository()).await?;
+        let companion = {
+            let mut companion = actor.companion("ene").await?;
+            companion.voices = vec![w::Voice {
+                model: "fixture-model".into(),
+                voice: "fixture-speaker".into(),
+                speed: Some(1.3),
+                params_json: r#"{"pitch":-0.1}"#.into(),
+                ..Default::default()
+            }];
+            actor.put_companion(companion).await?
+        };
+        let voice = prepare_character_export(
+            &actor,
+            w::ExportRequest {
+                companion_id: "ene".into(),
+                voice: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .finish()
+        .await;
+        let profile = prepare_character_export(
+            &actor,
+            w::ExportRequest {
+                companion_id: "ene".into(),
+                profile: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .finish()
+        .await;
         assert_eq!(profile.voices, Vec::<w::Voice>::new());
         assert_eq!(voice.voices, companion.voices);
         let import = CharacterImport::prepare(&dir.path().join("avatars"), voice)?;
-        let imported = host
-            .call(move |actor| Box::pin(import_character(actor, import)))
-            .await?;
+        let imported = import_character(&mut actor, import).await?;
         assert_eq!(imported.voices, companion.voices);
         assert_eq!(imported.name, companion.name);
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn a_companion_keeps_its_copy_and_refuses_a_stale_write() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (host, running) = Actor::start(dir.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let companion = actor.companion("ene").await?;
-                let material = w::Id {
-                    id: "ene".into(),
-                    ..Default::default()
-                };
-                actor.delete_character(material).await?;
-                assert_eq!(actor.companion("ene").await?, companion);
-                let mut renamed = companion.clone();
-                renamed.name = "新しい名前".into();
-                actor.put_companion(renamed).await?;
-                let mut stale = companion;
-                stale.name = "古い名前".into();
-                assert!(actor.put_companion(stale).await.is_err());
-                assert_eq!(actor.companion("ene").await?.name, "新しい名前");
-                Ok(())
+        let actor = &mut TestActor::new().await?;
+        let companion = actor.companion("ene").await?;
+        actor
+            .delete_character(w::Id {
+                id: "ene".into(),
+                ..Default::default()
             })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+            .await?;
+        assert_eq!(actor.companion("ene").await?, companion);
+        let mut renamed = companion.clone();
+        renamed.name = "新しい名前".into();
+        actor.put_companion(renamed).await?;
+        let mut stale = companion;
+        stale.name = "古い名前".into();
+        assert!(actor.put_companion(stale).await.is_err());
+        assert_eq!(actor.companion("ene").await?.name, "新しい名前");
         Ok(())
     }
 
     #[tokio::test]
     async fn avatars_are_stored_by_id_and_unused_ones_go_at_start() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let bundled = std::fs::read(
+        let model = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/characters/ene/ENE.vrm"),
         )?;
-        let id = hex::encode(Sha256::digest(&bundled));
-        let (host, running) = Actor::start(dir.path().to_owned()).await?;
-        let avatar = host
-            .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
-            .await?;
+        let id = hex::encode(Sha256::digest(&model));
+        let actor = open(&dir, bundled::repository()).await?;
+        let avatar = actor.companion("ene").await?.avatar;
         assert_eq!(avatar, id);
         // Files nothing uses.
         let avatars = dir.path().join("avatars");
         std::fs::write(avatars.join(format!("{}.vrm", "0".repeat(64))), b"unused")?;
         std::fs::write(avatars.join("left.tmp"), b"partial")?;
-        host.shutdown.cancel();
-        running.await?;
-        let (host, running) = Actor::start(dir.path().to_owned()).await?;
-        let avatar = host
-            .call(|actor| Box::pin(async move { Ok(actor.companion("ene").await?.avatar) }))
-            .await?;
+        let actor = reopen(actor, &dir, bundled::repository()).await?;
+        let avatar = actor.companion("ene").await?.avatar;
         assert_eq!(avatar, id);
         let mut left: Vec<_> = std::fs::read_dir(&avatars)?
             .filter_map(Result::ok)
@@ -477,12 +466,8 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, [format!("{id}.vrm")]);
-        let missing = host
-            .call(|actor| Box::pin(async move { avatar_file(actor, "../ene.db").await }))
-            .await;
+        let missing = avatar_file(&actor, "../ene.db").await;
         assert!(missing.is_err());
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
@@ -515,49 +500,26 @@ mod tests {
         }
     }
 
-    /// The persona a stored companion carries, as the tests compare it.
-    async fn persona(actor: &Actor) -> Result<String> {
-        Ok(actor
-            .companion("ene")
-            .await?
-            .profile
-            .as_option()
-            .map_or_else(String::new, |profile| profile.persona.clone()))
-    }
-
     #[tokio::test]
     async fn a_companion_that_has_its_own_avatar_and_profile_keeps_them() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let own = "a".repeat(64);
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        host.call({
-            let own = own.clone();
-            move |actor| {
-                Box::pin(async move {
-                    let mut companion = actor.companion("ene").await?;
-                    companion.avatar = own;
-                    companion.name = "自分の名前".into();
-                    companion.profile = Some(w::Profile {
-                        persona: "自分で決めた".into(),
-                        ..Default::default()
-                    })
-                    .into();
-                    let mut tx = actor.db.begin().await?;
-                    store::put_setting(&mut tx, &mut companion).await?;
-                    tx.commit().await?;
-                    Ok(())
-                })
-            }
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        let companion = host
-            .call(|actor| Box::pin(async move { actor.companion("ene").await }))
-            .await?;
+        let actor = open(&dir, vec![seed("エネ", "明るい")]).await?;
+        {
+            let mut companion = actor.companion("ene").await?;
+            companion.avatar = own.clone();
+            companion.name = "自分の名前".into();
+            companion.profile = Some(w::Profile {
+                persona: "自分で決めた".into(),
+                ..Default::default()
+            })
+            .into();
+            let mut tx = actor.db.begin().await?;
+            store::put_setting(&mut tx, &mut companion).await?;
+            tx.commit().await?;
+        }
+        let actor = reopen(actor, &dir, vec![seed("エネ", "明るい")]).await?;
+        let companion = actor.companion("ene").await?;
         assert_eq!(companion.avatar, own);
         assert_eq!(companion.name, "自分の名前");
         assert_eq!(
@@ -567,130 +529,87 @@ mod tests {
                 .map(|profile| profile.persona.clone()),
             Some("自分で決めた".into())
         );
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn a_missing_bundled_companion_is_created_on_start() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
+        let actor = open(&dir, vec![seed("エネ", "明るい")]).await?;
         // Removed without a dismissal, as a state from before the refresh was.
-        host.call(|actor| {
-            Box::pin(async move {
-                let mut db = actor.db.acquire().await?;
-                store::delete(&mut db, "companion", "ene").await?;
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        let (avatar, persona) = host
-            .call(|actor| {
-                Box::pin(async move {
-                    Ok((actor.companion("ene").await?.avatar, persona(actor).await?))
-                })
-            })
-            .await?;
+        {
+            let mut db = actor.db.acquire().await?;
+            store::delete(&mut db, "companion", "ene").await?;
+        }
+        let actor = reopen(actor, &dir, vec![seed("エネ", "明るい")]).await?;
+        let avatar = actor.companion("ene").await?.avatar;
         assert!(is_avatar_id(&avatar), "{avatar}");
-        assert_eq!(persona, "明るい");
-        host.shutdown.cancel();
-        running.await?;
+        assert_eq!(
+            actor
+                .companion("ene")
+                .await?
+                .profile
+                .as_option()
+                .map_or_else(String::new, |profile| profile.persona.clone()),
+            "明るい"
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn a_deleted_bundled_companion_and_material_are_not_created_again() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                actor
-                    .delete_companion(w::Id {
-                        id: "ene".into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                actor
-                    .delete_character(w::Id {
-                        id: "ene".into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        let (companion, material) = host
-            .call(|actor| {
-                Box::pin(async move {
-                    let mut db = actor.db.acquire().await?;
-                    Ok((
-                        store::get::<w::Companion>(&mut db, "companion", "ene")
-                            .await?
-                            .is_some(),
-                        store::get::<w::Character>(&mut db, "character", "ene")
-                            .await?
-                            .is_some(),
-                    ))
-                })
+        let mut actor = open(&dir, vec![seed("エネ", "明るい")]).await?;
+        actor
+            .delete_companion(w::Id {
+                id: "ene".into(),
+                ..Default::default()
             })
             .await?;
+        actor
+            .delete_character(w::Id {
+                id: "ene".into(),
+                ..Default::default()
+            })
+            .await?;
+        let actor = reopen(actor, &dir, vec![seed("エネ", "明るい")]).await?;
+        let mut db = actor.db.acquire().await?;
+        let companion = store::get::<w::Companion>(&mut db, "companion", "ene")
+            .await?
+            .is_some();
+        let material = store::get::<w::Character>(&mut db, "character", "ene")
+            .await?
+            .is_some();
         assert!(!companion, "the deleted companion came back");
         assert!(!material, "the deleted material came back");
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn a_change_to_the_bundled_material_reaches_the_stored_one() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (host, running) =
-            Actor::start_with(dir.path().to_owned(), vec![seed("エネ", "明るい")]).await?;
-        host.shutdown.cancel();
-        running.await?;
-        let (host, running) = Actor::start_with(
-            dir.path().to_owned(),
-            vec![seed("新しい名前", "新しい人格")],
-        )
-        .await?;
-        let (name, persona, companion) = host
-            .call(|actor| {
-                Box::pin(async move {
-                    let mut db = actor.db.acquire().await?;
-                    let material = store::get::<w::Character>(&mut db, "character", "ene")
-                        .await?
-                        .unwrap_or_default();
-                    Ok((
-                        material.name,
-                        material
-                            .profile
-                            .as_option()
-                            .map_or_else(String::new, |profile| profile.persona.clone()),
-                        actor.companion("ene").await?.name,
-                    ))
-                })
-            })
-            .await?;
+        let actor = open(&dir, vec![seed("エネ", "明るい")]).await?;
+        let actor = reopen(actor, &dir, vec![seed("新しい名前", "新しい人格")]).await?;
+        let (name, persona, companion) = {
+            let mut db = actor.db.acquire().await?;
+            let material = store::get::<w::Character>(&mut db, "character", "ene")
+                .await?
+                .unwrap_or_default();
+            (
+                material.name,
+                material
+                    .profile
+                    .as_option()
+                    .map_or_else(String::new, |profile| profile.persona.clone()),
+                actor.companion("ene").await?.name,
+            )
+        };
         assert_eq!(
             (name.as_str(), persona.as_str()),
             ("新しい名前", "新しい人格")
         );
         // The stored companion is left alone.
         assert_eq!(companion, "エネ");
-        host.shutdown.cancel();
-        running.await?;
         Ok(())
     }
 
