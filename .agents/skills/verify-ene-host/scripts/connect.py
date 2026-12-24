@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Call the scratch host over Connect. Supply request JSON or @file."""
+"""Call a scratch host over Connect. Supply the request as JSON or as @file."""
 
 import argparse
 from contextlib import closing, contextmanager
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -12,90 +12,102 @@ import sys
 from urllib.parse import urlsplit
 
 
-SNAPSHOT = "ene.host.v2.HostService/GetSnapshot"
+class Refused(Exception):
+    """An answer that is not the one a call asks for."""
+
+    def __init__(self, status, detail):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
 
 
-def connection(path):
-    value = json.loads(Path(path).read_bytes())
-    parts = urlsplit(value["endpoint"])
-    if (parts.scheme, parts.hostname, parts.path) != ("http", "127.0.0.1", "/rpc") or not parts.port:
-        raise ValueError("expected a scratch host on http://127.0.0.1:<port>/rpc")
-    return parts.hostname, parts.port, parts.path, value["token"]
+class Host:
+    """The host a discovery file points at.
 
+    The file is read again for every call, because each start of a host changes its
+    port and its owner token. What was asked and answered goes to `log`, which never
+    sees the token.
+    """
 
-@contextmanager
-def open_call(target, method, body, timeout, streaming=False, authenticated=True):
-    host, port, prefix, token = target
-    headers = {
-        "Content-Type": "application/connect+json" if streaming else "application/json",
-        "Connect-Protocol-Version": "1",
-    }
-    if authenticated:
-        headers["Authorization"] = f"Bearer {token}"
-    with closing(HTTPConnection(host, port, timeout=timeout)) as client:
-        client.request("POST", f"{prefix}/{method}", body, headers)
-        with client.getresponse() as response:
-            yield response
+    def __init__(self, discovery, timeout=10, log=None):
+        self.discovery = Path(discovery)
+        self.timeout = timeout
+        self.log = log
 
+    def call(self, method, request=None, owner=True):
+        """One unary call, by `Service/Method`."""
+        with self._open(method, json.dumps(request or {}).encode(), "json", owner) as response:
+            answer = json.load(response)
+        self._record(method, request, answer)
+        return answer
 
-def emit(payload):
-    if payload:
-        sys.stdout.buffer.write(payload + b"\n")
-        sys.stdout.buffer.flush()
+    @contextmanager
+    def subscribe(self, method="HostService/Subscribe", request=None):
+        """The messages of a server stream, one at a time, until the host ends it."""
+        body = json.dumps(request or {}).encode()
+        body = struct.pack(">BI", 0, len(body)) + body
+        with self._open(method, body, "connect+json") as response:
+            yield self._messages(method, request, response)
 
+    @contextmanager
+    def _open(self, method, body, kind, owner=True):
+        discovery = json.loads(self.discovery.read_bytes())
+        address = urlsplit(discovery["endpoint"])
+        if address.hostname != "127.0.0.1":
+            raise ValueError("only a scratch host on this machine is driven")
+        headers = {"Content-Type": f"application/{kind}", "Connect-Protocol-Version": "1"}
+        if owner:
+            headers["Authorization"] = f"Bearer {discovery['token']}"
+        client = HTTPConnection(address.hostname, address.port, timeout=self.timeout)
+        with closing(client):
+            client.request("POST", f"{address.path}/ene.host.v2.{method}", body, headers)
+            with client.getresponse() as response:
+                if response.status != 200:
+                    raise Refused(response.status, response.read().decode(errors="replace"))
+                yield response
 
-def stream(response, count):
-    for _ in range(count):
-        header = response.read(5)
-        if not header:
-            return 3
-        flags, length = struct.unpack(">BI", header)
-        payload = response.read(length)
-        if len(payload) != length or flags not in (0, 2):
-            raise ValueError("invalid Connect envelope")
-        if flags == 2:
-            if "error" in json.loads(payload):
-                emit(payload)
-                return 1
-            return 3
-        emit(payload)
-    return 0
+    def _messages(self, method, request, response):
+        while header := response.read(5):
+            last, length = struct.unpack(">BI", header)
+            message = json.loads(response.read(length))
+            if last:
+                if "error" in message:
+                    raise Refused(200, message["error"])
+                return
+            self._record(method, request, message)
+            yield message
+
+    def _record(self, method, request, answer):
+        if self.log:
+            line = {"method": method, "request": request, "answer": answer}
+            self.log.write(json.dumps(line, ensure_ascii=False) + "\n")
+            self.log.flush()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("rpc", "stream"):
-        call = sub.add_parser(command)
-        call.add_argument("method", help="full service and method, e.g. " + SNAPSHOT)
-        call.add_argument("body", nargs="?", default="{}")
-        call.add_argument("--connection", default=os.environ.get("ENE_HOST_CONNECTION"))
-        call.add_argument("--timeout", type=float, default=10, help="I/O timeout in seconds")
-        if command == "stream":
-            call.add_argument("--count", type=int, default=1, help="number of data messages")
+    parser.add_argument("method", help="such as HostService/Subscribe")
+    parser.add_argument("request", nargs="?", default="{}")
+    parser.add_argument("--connection", default=os.environ.get("ENE_HOST_CONNECTION"))
+    parser.add_argument("--events", type=int, help="read this many messages of a stream")
     args = parser.parse_args()
-    streaming = args.command == "stream"
-    if not args.connection or "/" not in args.method:
-        parser.error("set ENE_HOST_CONNECTION or pass --connection and use SERVICE/Method")
-    if args.timeout <= 0 or (streaming and args.count < 1):
-        parser.error("--timeout and --count must be positive")
+    if not args.connection:
+        parser.error("set ENE_HOST_CONNECTION or pass --connection")
+    text = args.request
+    request = json.loads(Path(text[1:]).read_bytes() if text.startswith("@") else text)
+    host = Host(args.connection)
+    show = lambda answer: print(json.dumps(answer, ensure_ascii=False, indent=2), flush=True)
     try:
-        body = Path(args.body[1:]).read_bytes() if args.body.startswith("@") else args.body.encode()
-        if streaming:
-            body = struct.pack(">BI", 0, len(body)) + body
-        with open_call(connection(args.connection), args.method, body, args.timeout, streaming) as response:
-            print(f"HTTP {response.status}", file=sys.stderr, flush=True)
-            if streaming and response.status == 200:
-                return stream(response, args.count)
-            emit(response.read())
-            return 0 if response.status == 200 else 1
-    except TimeoutError:
-        print("response timed out", file=sys.stderr)
-        return 3 if streaming else 2
-    except (OSError, HTTPException, KeyError, ValueError, struct.error) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
+        if args.events is None:
+            show(host.call(args.method, request))
+        else:
+            with host.subscribe(args.method, request) as messages:
+                for _, message in zip(range(args.events), messages):
+                    show(message)
+    except (Refused, OSError, ValueError) as error:
+        sys.exit(f"{args.method}: {error}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # A Windows console is not UTF-8 unless it is told so.
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()
