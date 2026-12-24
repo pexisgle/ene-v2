@@ -10,6 +10,7 @@ pub use particles::check_shader;
 pub(crate) use particles::{GpuParticles, ParticleInstance};
 pub use surface::Target;
 
+use crate::asset::Slot;
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
@@ -19,6 +20,11 @@ use std::{
     },
 };
 use wgpu::*;
+
+const SHADER: &str = concat!(
+    include_str!("gpu/stage.wgsl"),
+    include_str!("gpu/shader.wgsl")
+);
 
 #[derive(Debug)]
 pub struct Graphics {
@@ -36,7 +42,7 @@ pub struct Graphics {
     white: Texture,
     /// Samplers are immutable GPU objects, so one per distinct glTF sampler
     /// description is enough for every material in the scene.
-    samplers: Mutex<HashMap<model::SamplerKey, Sampler>>,
+    samplers: Mutex<HashMap<[u32; 4], Sampler>>,
     lost: Arc<AtomicBool>,
 }
 
@@ -91,7 +97,12 @@ impl Graphics {
                 flag.store(true, Ordering::Relaxed);
             }
         });
-        let scope = device.push_error_scope(ErrorFilter::Validation);
+        checked(&device.clone(), ErrorFilter::Validation, || {
+            Self::new(adapter, device, queue, lost)
+        })
+    }
+
+    fn new(adapter: Adapter, device: Device, queue: Queue, lost: Arc<AtomicBool>) -> Self {
         let vertex = ShaderStages::VERTEX;
         let both = vertex | ShaderStages::FRAGMENT;
         let view = layout(&device, "overlay camera", &[buffer(0, both, false)]);
@@ -110,10 +121,10 @@ impl Graphics {
             &[buffer(0, vertex, true), buffer(1, vertex, false)],
         );
         let mut entries = vec![buffer(0, both, false)];
-        for i in 0..crate::asset::SLOTS as u32 {
-            let visibility = match i {
-                5 => both,   // UV animation mask
-                6 => vertex, // outline width
+        for (i, slot) in (0..).zip(Slot::ALL) {
+            let visibility = match slot {
+                Slot::ScrollMask => both,
+                Slot::OutlineWidth => vertex,
                 _ => ShaderStages::FRAGMENT,
             };
             entries.extend([
@@ -153,13 +164,10 @@ impl Graphics {
         });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("VRM skinning and materials"),
-            source: ShaderSource::Wgsl(include_str!("gpu/shader.wgsl").into()),
+            source: ShaderSource::Wgsl(SHADER.into()),
         });
         let white = model::texture(&device, &queue, 1, 1, &[255; 4]);
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            anyhow::bail!("{error}");
-        }
-        Ok(Self {
+        Self {
             device,
             queue,
             adapter,
@@ -174,7 +182,7 @@ impl Graphics {
             white,
             samplers: Mutex::new(HashMap::new()),
             lost,
-        })
+        }
     }
 
     pub fn available(&self) -> Result<()> {
@@ -183,6 +191,17 @@ impl Graphics {
             "avatar graphics device was lost"
         );
         Ok(())
+    }
+}
+
+/// What `create` made, unless the GPU found an error of this kind in it.
+fn checked<T>(device: &Device, kind: ErrorFilter, create: impl FnOnce() -> T) -> Result<T> {
+    let scope = device.push_error_scope(kind);
+    let created = create();
+    // Vulkan and DX12 report errors during the call, so this returns at once.
+    match pollster::block_on(scope.pop()) {
+        Some(error) => anyhow::bail!("{error}"),
+        None => Ok(created),
     }
 }
 

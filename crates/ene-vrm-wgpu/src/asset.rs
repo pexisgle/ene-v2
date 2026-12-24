@@ -9,7 +9,7 @@ mod physics;
 pub(crate) use animation::{Clip, Pose};
 pub(crate) use expressions::{Expressions, Face};
 pub(crate) use geometry::{Bounds, Mesh, Vertex};
-pub(crate) use material::{Material, SLOTS, Sampler};
+pub(crate) use material::{Map, Material, OutlineMode, Sampler, Shading, Slot};
 pub(crate) use physics::{Constraints, Springs};
 
 use anyhow::{Context, Result, ensure};
@@ -46,7 +46,7 @@ struct NodeRef {
     node: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Humanoid {
     human_bones: Bones,
@@ -113,15 +113,15 @@ impl Rig {
             bones.values().all(|bone| bone.node < local.len()),
             "VRM humanoid node is out of range"
         );
+        let mut rest = vec![Mat4::IDENTITY; local.len()];
         let mut rig = Self {
-            rest: vec![Mat4::IDENTITY; local.len()],
+            rest: Vec::new(),
             local,
             parent,
             order,
             bones,
             hips_height: 1.,
         };
-        let mut rest = std::mem::take(&mut rig.rest);
         rig.propagate(&rig.local, &mut rest);
         rig.rest = rest;
         rig.hips_height = rig
@@ -132,11 +132,11 @@ impl Rig {
         Ok(rig)
     }
 
-    pub fn bone(&self, name: &str) -> Option<usize> {
+    pub(crate) fn bone(&self, name: &str) -> Option<usize> {
         self.bones.get(name).map(|bone| bone.node)
     }
 
-    pub fn propagate(&self, local: &[Transform], world: &mut [Mat4]) {
+    pub(crate) fn propagate(&self, local: &[Transform], world: &mut [Mat4]) {
         for &node in &self.order {
             world[node] =
                 self.parent[node].map_or(Mat4::IDENTITY, |p| world[p]) * local[node].matrix();
@@ -208,64 +208,50 @@ struct Vrm {
 }
 
 impl Model {
-    pub fn load(path: &Path) -> Result<Self> {
-        ensure_extension(path, "vrm")?;
+    /// A character, with the skeleton and the face its VRM declares.
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        ensure_extension(path, &["vrm"])?;
         let gltf = Gltf::load(path, MODEL_FILE_BYTES)?;
         let vrm: Vrm = extension(gltf.doc.extension_value("VRMC_vrm"), "VRMC_vrm")?;
         version(&vrm.spec_version, "VRMC_vrm")?;
-        let rig = Rig::read(&gltf.doc, vrm.humanoid.human_bones)?;
-        let (meshes, joints) = geometry::read(&gltf)?;
-        let materials = material::read(&gltf.doc)?;
-        let expressions = Expressions::new(
-            vrm.expressions,
-            vrm.look_at,
-            &rig,
-            &meshes,
-            materials.len() - 1,
-        )?;
-        let constraints = Constraints::read(&gltf.doc, &rig)?;
-        let springs = Springs::read(&gltf.doc, &rig)?;
-        Ok(Self {
-            rig,
-            meshes,
-            joints,
-            materials,
-            images: gltf.images(MODEL_TEXTURE_BYTES)?,
-            expressions,
-            constraints,
-            springs,
-        })
+        Self::read(&gltf, vrm.humanoid, vrm.expressions, vrm.look_at)
     }
-}
 
-impl Model {
-    /// A plain glTF model shown beside a character: no humanoid, expressions
-    /// or physics, only its meshes and materials.
-    pub fn load_prop(path: &Path) -> Result<Self> {
-        ensure!(
-            ensure_extension(path, "glb").is_ok() || ensure_extension(path, "gltf").is_ok(),
-            "expected a .glb or .gltf path"
-        );
+    /// A plain glTF model shown beside a character, with neither.
+    pub(crate) fn load_prop(path: &Path) -> Result<Self> {
+        ensure_extension(path, &["glb", "gltf"])?;
         let gltf = Gltf::load(path, MODEL_FILE_BYTES)?;
-        let rig = Rig::read(&gltf.doc, Bones::new())?;
-        let (meshes, joints) = geometry::read(&gltf)?;
-        let materials = material::read(&gltf.doc)?;
-        let expressions = Expressions::new(
+        Self::read(
+            &gltf,
+            Humanoid::default(),
             expressions::Definitions::default(),
             None,
-            &rig,
-            &meshes,
-            materials.len() - 1,
-        )?;
+        )
+    }
+
+    fn read(
+        gltf: &Gltf,
+        humanoid: Humanoid,
+        definitions: expressions::Definitions,
+        look_at: Option<expressions::LookAt>,
+    ) -> Result<Self> {
+        let rig = Rig::read(&gltf.doc, humanoid.human_bones)?;
+        let (meshes, joints) = geometry::read(gltf)?;
+        let materials = material::read(&gltf.doc)?;
         Ok(Self {
+            expressions: Expressions::new(
+                definitions,
+                look_at,
+                &meshes,
+                gltf.doc.materials().len(),
+            )?,
             constraints: Constraints::read(&gltf.doc, &rig)?,
             springs: Springs::read(&gltf.doc, &rig)?,
+            images: gltf.images(MODEL_TEXTURE_BYTES)?,
             rig,
             meshes,
             joints,
             materials,
-            images: gltf.images(MODEL_TEXTURE_BYTES)?,
-            expressions,
         })
     }
 }
@@ -294,7 +280,7 @@ impl Gltf {
                 .with_context(|| format!("could not inspect {}", path.display()))?
                 .len()
                 <= max_bytes,
-            "VRM file exceeds the size limit"
+            "glTF file exceeds the size limit"
         );
         let (document, mut blob) =
             read().with_context(|| format!("could not load {}", path.display()))?;
@@ -347,7 +333,7 @@ impl Gltf {
             };
             ensure!(
                 !bytes.is_empty() && bytes.len() as u64 <= TEXTURE_BYTES,
-                "VRM texture exceeds the size limit"
+                "glTF texture exceeds the size limit"
             );
             let format = image::guess_format(&bytes)?;
             let read = || image::ImageReader::with_format(Cursor::new(&*bytes), format);
@@ -355,10 +341,10 @@ impl Gltf {
             probe.limits(budget.clone());
             let (width, height) = probe
                 .into_dimensions()
-                .context("VRM texture has an unreadable image header")?;
+                .context("glTF texture has an unreadable image header")?;
             budget
                 .reserve_buffer(width, height, image::ColorType::Rgba8)
-                .context("VRM images exceed texture memory or dimension limits")?;
+                .context("glTF images exceed texture memory or dimension limits")?;
             // The decoder accounts for its own output again, so hand back the
             // bytes this image already reserved.
             let mut limits = budget.clone();
@@ -368,7 +354,7 @@ impl Gltf {
             images.push(
                 decoder
                     .decode()
-                    .context("VRM texture exceeds the decode limits")?
+                    .context("glTF texture exceeds the decode limits")?
                     .into_rgba8(),
             );
         }
@@ -430,13 +416,17 @@ fn local_data(directory: &Dir, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// `.vrm` and `.vrma` names are user supplied, so their extension is matched
-/// without regard to case.
-fn ensure_extension(path: &Path, extension: &str) -> Result<()> {
+/// File names are user supplied, so their extension is matched without regard
+/// to case.
+pub(crate) fn ensure_extension(path: &Path, accepted: &[&str]) -> Result<()> {
     ensure!(
-        path.extension()
-            .is_some_and(|value| value.eq_ignore_ascii_case(extension)),
-        "expected a .{extension} path"
+        path.extension().is_some_and(|value| {
+            accepted
+                .iter()
+                .any(|accepted| value.eq_ignore_ascii_case(accepted))
+        }),
+        "expected a .{} path",
+        accepted.join(" or .")
     );
     Ok(())
 }
@@ -457,6 +447,8 @@ fn version(version: &str, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::document;
+    use serde_json::json;
 
     #[test]
     fn a_plain_gltf_loads_as_a_prop() -> Result<()> {
@@ -469,7 +461,7 @@ mod tests {
             bin.extend(index.to_le_bytes());
         }
         std::fs::write(dir.path().join("prop.bin"), &bin)?;
-        let gltf = serde_json::json!({
+        let gltf = json!({
             "asset": {"version": "2.0"},
             "scene": 0,
             "scenes": [{"nodes": [0]}],
@@ -499,7 +491,7 @@ mod tests {
     #[test]
     fn validates_gltf_with_required_vrm_extensions() {
         let document = |extension| {
-            let data = serde_json::json!({
+            let data = json!({
                 "asset": { "version": "2.0" },
                 "extensionsRequired": ["VRMC_vrm", extension],
             });
@@ -514,29 +506,33 @@ mod tests {
 
     #[test]
     fn normal_and_occlusion_use_the_authored_atlas_transform() -> Result<()> {
-        let transform = serde_json::json!({"KHR_texture_transform": {
+        let transform = json!({"KHR_texture_transform": {
             "scale": [0.5, 0.25], "rotation": std::f32::consts::FRAC_PI_2,
             "offset": [0.25, 0.5], "texCoord": 1
         }});
-        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+        let doc = document(json!({
             "asset": {"version":"2.0"}, "images":[{"uri":"atlas.png"}], "textures":[{"source":0}],
             "materials": [{
                 "normalTexture":{"index":0, "extensions":transform},
                 "occlusionTexture":{"index":0, "extensions":transform}
             }, {"normalTexture":{"index":0,"texCoord":1}, "occlusionTexture":{"index":0}}]
-        }))?)?;
+        }))?;
         let materials = material::read(&doc)?;
-        for slot in &materials[0].slots[9..] {
-            assert_eq!(slot.uv, 1);
+        for slot in [Slot::Normal, Slot::Occlusion] {
+            let map = materials[0].map(slot);
+            assert_eq!(map.uv, 1);
             assert!(
-                slot.transform
+                map.transform
                     .transform_point2(glam::Vec2::ONE)
                     .abs_diff_eq(glam::Vec2::Y, 1e-6)
             );
         }
-        assert_eq!(materials[1].slots[9].uv, 1);
-        assert_eq!(materials[1].slots[10].uv, 0);
-        assert_eq!(materials[1].slots[9].transform, glam::Mat3::IDENTITY);
+        assert_eq!(materials[1].map(Slot::Normal).uv, 1);
+        assert_eq!(materials[1].map(Slot::Occlusion).uv, 0);
+        assert_eq!(
+            materials[1].map(Slot::Normal).transform,
+            glam::Mat3::IDENTITY
+        );
         Ok(())
     }
 
@@ -575,11 +571,11 @@ mod tests {
 
     #[test]
     fn model_and_motion_extensions_are_case_insensitive() {
-        assert!(ensure_extension(Path::new("ENE.vrm"), "vrm").is_ok());
-        assert!(ensure_extension(Path::new("ENE.VRM"), "vrm").is_ok());
-        assert!(ensure_extension(Path::new("idle.VrMa"), "vrma").is_ok());
-        assert!(ensure_extension(Path::new("ENE.glb"), "vrm").is_err());
-        assert!(ensure_extension(Path::new("vrma"), "vrma").is_err());
+        assert!(ensure_extension(Path::new("ENE.vrm"), &["vrm"]).is_ok());
+        assert!(ensure_extension(Path::new("ENE.VRM"), &["vrm"]).is_ok());
+        assert!(ensure_extension(Path::new("idle.VrMa"), &["vrma"]).is_ok());
+        assert!(ensure_extension(Path::new("ENE.glb"), &["vrm"]).is_err());
+        assert!(ensure_extension(Path::new("vrma"), &["vrma"]).is_err());
     }
 
     #[test]
@@ -596,7 +592,10 @@ mod tests {
             }"#,
         )?;
         let materials = material::read(&gltf.document)?;
-        assert_eq!([materials[0].rim_power, materials[1].rim_power], [5., 2.]);
+        assert_eq!(
+            [materials[0].toon.rim_power, materials[1].toon.rim_power],
+            [5., 2.]
+        );
         Ok(())
     }
 }

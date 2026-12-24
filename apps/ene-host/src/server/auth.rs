@@ -1,4 +1,5 @@
 //! Owner Bearer authentication and strict loopback Host/Origin checks.
+
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -10,7 +11,7 @@ use subtle::ConstantTimeEq;
 
 /// What the middleware compares a request against.
 #[derive(Clone)]
-pub(super) struct Guard {
+pub(crate) struct Guard {
     token: String,
     /// Authorities trusted besides loopback, from `ENE_HOST_ALLOWED_HOSTS`.
     /// A tunnel forwards the public name in `Host`, so the operator names it.
@@ -19,7 +20,7 @@ pub(super) struct Guard {
 
 impl Guard {
     /// Builds the guard from the already-parsed `ENE_HOST_ALLOWED_HOSTS` value.
-    pub(super) fn with_allowed_hosts(token: String, allowed_hosts: &str) -> Self {
+    pub(crate) fn with_allowed_hosts(token: String, allowed_hosts: &str) -> Self {
         Self {
             token,
             allowed: authority_list(allowed_hosts),
@@ -51,47 +52,36 @@ pub(super) async fn authenticate(
     next.run(request).await
 }
 
-/// The destination this request names. HTTP/1.1 carries it in `Host`, HTTP/2
-/// and HTTP/3 in the protocol's authority; a request that carries both must
-/// agree, and a repeated `Host` is never trusted.
+/// Whether the destination a request names is this host's own.
 fn host_allowed(
     headers: &http::HeaderMap,
     uri: Option<&Authority>,
     allowed: &[ValidatedAuthority],
 ) -> bool {
-    let mut values = headers.get_all(http::header::HOST).iter();
-    let host = values.next();
-    if values.next().is_some() {
-        return false;
-    }
-    let host = match host {
-        Some(header) => match header.to_str().ok().and_then(authority) {
-            Some(host) => Some(host),
-            None => return false,
-        },
-        None => None,
-    };
-    let uri = match uri {
-        Some(uri) => match authority(uri.as_str()) {
-            Some(uri) => Some(uri),
-            None => return false,
-        },
-        None => None,
-    };
-    let trusted =
-        |authority: &ValidatedAuthority| authority.is_loopback() || configured(authority, allowed);
-    match (host, uri) {
-        (Some(host), Some(uri)) => same(&host, &uri) && trusted(&host),
-        (Some(host), None) => trusted(&host),
-        (None, Some(uri)) => trusted(&uri),
-        (None, None) => false,
-    }
+    destination(headers, uri).is_some_and(|host| own(&host, allowed))
 }
 
-/// Whether two spellings name the same destination.
-fn same(left: &ValidatedAuthority, right: &ValidatedAuthority) -> bool {
-    left.0.host().eq_ignore_ascii_case(right.0.host())
-        && left.0.port().map(|port| port.as_u16()) == right.0.port().map(|port| port.as_u16())
+/// Whether an authority is this host's own: this machine, or one the operator
+/// named.
+fn own(host: &ValidatedAuthority, allowed: &[ValidatedAuthority]) -> bool {
+    host.is_loopback() || configured(host, allowed)
+}
+
+/// The destination a request names. HTTP/1.1 carries it in `Host`, HTTP/2 and
+/// HTTP/3 in the protocol's authority. A request that carries both must agree, and
+/// one that repeats `Host` names none.
+fn destination(headers: &http::HeaderMap, uri: Option<&Authority>) -> Option<ValidatedAuthority> {
+    let mut hosts = headers.get_all(http::header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return None;
+    }
+    let host = host.map(|host| host.to_str().ok().and_then(authority));
+    let uri = uri.map(|uri| authority(uri.as_str()));
+    if host.is_some() && uri.is_some() && host != uri {
+        return None;
+    }
+    host.or(uri).flatten()
 }
 
 /// One `Origin`, when the request has one: a repeated or conflicting value is
@@ -132,34 +122,28 @@ fn configured(host: &ValidatedAuthority, allowed: &[ValidatedAuthority]) -> bool
     })
 }
 
-/// HTTP authorities may carry userinfo or an invalid port; ene trusts neither.
-#[derive(Clone, Debug)]
+/// An HTTP authority that is a host and at most a port. It may also carry
+/// userinfo or a port that is no number, and ene trusts neither.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ValidatedAuthority(Authority);
 
 impl ValidatedAuthority {
     fn is_loopback(&self) -> bool {
-        matches!(self.0.host(), "[::1]" | "localhost" | "127.0.0.1")
+        url::Url::parse(&format!("http://{}", self.0))
+            .is_ok_and(|url| ene_core::net::is_loopback(&url))
     }
 }
 
 fn authority(value: &str) -> Option<ValidatedAuthority> {
     let parsed: Authority = value.parse().ok()?;
-    let suffix = value.strip_prefix(parsed.host())?;
-    if value.contains('@')
-        || (!suffix.is_empty()
-            && !parsed
-                .port()
-                .is_some_and(|port| suffix.strip_prefix(':') == Some(port.as_str())))
-    {
-        return None;
-    }
-    Some(ValidatedAuthority(parsed))
+    let port = parsed.port().map(|port| format!(":{}", port.as_str()));
+    let trusted = format!("{}{}", parsed.host(), port.unwrap_or_default());
+    (trusted == value).then_some(ValidatedAuthority(parsed))
 }
 
-/// A `Host` authority: `localhost`, `127.0.0.1` or `[::1]`, with a numeric
-/// port. Userinfo, paths and whitespace are never accepted.
-/// An `Origin` header: an http(s) URL whose authority is a literal loopback
-/// address, with no userinfo, path, query or fragment.
+/// Whether an `Origin` header names a page of this host's own: an http(s) URL
+/// with no userinfo, path, query or fragment, whose authority is a loopback
+/// address or one the operator named.
 fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
@@ -173,9 +157,6 @@ fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
     {
         return false;
     }
-    if ene_core::net::is_loopback(&url) {
-        return true;
-    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -185,7 +166,7 @@ fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     };
-    self::authority(&authority).is_some_and(|host| configured(&host, allowed))
+    self::authority(&authority).is_some_and(|host| own(&host, allowed))
 }
 
 #[cfg(test)]
@@ -211,50 +192,47 @@ mod tests {
         value.parse().unwrap()
     }
 
+    /// Whether a request naming `host` in its Host headers and `authority` in
+    /// its request line is let in.
+    fn let_in(host: &[&str], authority: Option<&str>, allowed: &[ValidatedAuthority]) -> bool {
+        let authority = authority.map(uri);
+        host_allowed(&hosts(host), authority.as_ref(), allowed)
+    }
+
     #[test]
     fn a_request_names_its_destination_in_host_or_authority() {
-        // HTTP/1.1 carries the destination in `Host`.
-        assert!(host_allowed(&hosts(&["127.0.0.1:1234"]), None, &[]));
-        assert!(host_allowed(&hosts(&["[::1]"]), None, &[]));
-        assert!(!host_allowed(&hosts(&[]), None, &[]));
-        assert!(!host_allowed(&hosts(&["example.com"]), None, &[]));
-        assert!(!host_allowed(
-            &hosts(&["localhost", "localhost"]),
-            None,
-            &[]
-        ));
-        // HTTP/2 and HTTP/3 carry it in the protocol's authority.
-        assert!(host_allowed(&hosts(&[]), Some(&uri("127.0.0.1:1234")), &[]));
-        assert!(host_allowed(
-            &hosts(&["localhost:1234"]),
-            Some(&uri("localhost:1234")),
-            &[]
-        ));
-        assert!(!host_allowed(&hosts(&[]), Some(&uri("example.com")), &[]));
-        // Both spellings must agree when both are present.
-        assert!(!host_allowed(
-            &hosts(&["localhost:1"]),
-            Some(&uri("localhost:2")),
-            &[]
-        ));
-        assert!(!host_allowed(
-            &hosts(&["localhost:1234"]),
-            Some(&uri("example.com:1234")),
-            &[]
-        ));
-        // An unreadable or userinfo-bearing spelling is refused.
+        let rows: &[(&[&str], Option<&str>, bool)] = &[
+            // HTTP/1.1 carries the destination in `Host`.
+            (&["127.0.0.1:1234"], None, true),
+            (&["[::1]"], None, true),
+            (&[], None, false),
+            (&["example.com"], None, false),
+            (&["localhost", "localhost"], None, false),
+            // HTTP/2 and HTTP/3 carry it in the protocol's authority.
+            (&[], Some("127.0.0.1:1234"), true),
+            (&["localhost:1234"], Some("localhost:1234"), true),
+            (&[], Some("example.com"), false),
+            // Both spellings must agree when both are present.
+            (&["localhost:1"], Some("localhost:2"), false),
+            (&["localhost:1234"], Some("example.com:1234"), false),
+            // A userinfo-bearing spelling is refused.
+            (&["user@127.0.0.1"], None, false),
+            (&[], Some("user@127.0.0.1"), false),
+        ];
+        for &(host, authority, expected) in rows {
+            assert_eq!(
+                let_in(host, authority, &[]),
+                expected,
+                "hosts {host:?}, authority {authority:?}"
+            );
+        }
+        // An unreadable spelling is refused; its bytes cannot come from a &str.
         let mut unreadable = http::HeaderMap::new();
         unreadable.insert(
             http::header::HOST,
             http::HeaderValue::from_bytes(b"\xff").unwrap(),
         );
         assert!(!host_allowed(&unreadable, Some(&uri("127.0.0.1")), &[]));
-        assert!(!host_allowed(&hosts(&["user@127.0.0.1"]), None, &[]));
-        assert!(!host_allowed(
-            &hosts(&[]),
-            Some(&uri("user@127.0.0.1")),
-            &[]
-        ));
     }
 
     #[test]
@@ -265,57 +243,46 @@ mod tests {
                 .iter()
                 .map(|host| host.0.as_str())
                 .collect::<Vec<_>>(),
-            vec!["ene.example.com", "desk.ts.net:443"]
+            ["ene.example.com", "desk.ts.net:443"]
         );
-        // The tunnel forwards its public name; the operator named it.
-        assert!(host_allowed(&hosts(&["ene.example.com"]), None, &allowed));
-        assert!(host_allowed(
-            &hosts(&["ene.example.com:8443"]),
-            None,
-            &allowed
-        ));
-        assert!(host_allowed(&hosts(&["desk.ts.net:443"]), None, &allowed));
-        // A named port is exact, and an unnamed host is not a wildcard.
-        assert!(!host_allowed(&hosts(&["desk.ts.net:8443"]), None, &allowed));
-        assert!(!host_allowed(&hosts(&["evil.example.com"]), None, &allowed));
-        assert!(!host_allowed(
-            &hosts(&["127.0.0.1.evil.com"]),
-            None,
-            &allowed
-        ));
-        // The same list gates the authority HTTP/2 carries.
-        assert!(host_allowed(
-            &hosts(&[]),
-            Some(&uri("ene.example.com:443")),
-            &allowed
-        ));
-        // An entry that names a port does not match another one.
-        assert!(!host_allowed(
-            &hosts(&[]),
-            Some(&uri("desk.ts.net:8443")),
-            &allowed
-        ));
-        // Disagreeing spellings are refused even when both are named.
-        assert!(!host_allowed(
-            &hosts(&["ene.example.com"]),
-            Some(&uri("desk.ts.net:443")),
-            &allowed
-        ));
+        let rows: &[(&[&str], Option<&str>, bool)] = &[
+            // The tunnel forwards its public name; the operator named it.
+            (&["ene.example.com"], None, true),
+            (&["ene.example.com:8443"], None, true),
+            (&["desk.ts.net:443"], None, true),
+            // A named port is exact, and an unnamed host is not a wildcard.
+            (&["desk.ts.net:8443"], None, false),
+            (&["evil.example.com"], None, false),
+            (&["127.0.0.1.evil.com"], None, false),
+            // The same list gates the authority HTTP/2 carries.
+            (&[], Some("ene.example.com:443"), true),
+            // An entry that names a port does not match another one.
+            (&[], Some("desk.ts.net:8443"), false),
+            // Disagreeing spellings are refused even when both are named.
+            (&["ene.example.com"], Some("desk.ts.net:443"), false),
+        ];
+        for &(host, authority, expected) in rows {
+            assert_eq!(
+                let_in(host, authority, &allowed),
+                expected,
+                "hosts {host:?}, authority {authority:?}"
+            );
+        }
         // Origins use the same list and keep the same shape rules.
-        assert!(origin_allowed("https://ene.example.com", &allowed));
-        assert!(origin_allowed("https://desk.ts.net:443", &allowed));
-        assert!(!origin_allowed("https://evil.example.com", &allowed));
-        assert!(!origin_allowed("https://ene.example.com/path", &allowed));
-        assert!(!origin_allowed("https://ene.example.com?x=1", &allowed));
-        // An entry with no port still matches a default-port origin.
-        assert!(origin_allowed("https://ene.example.com", &allowed));
+        let origins: &[(&str, bool)] = &[
+            // An entry with no port still matches a default-port origin.
+            ("https://ene.example.com", true),
+            ("https://desk.ts.net:443", true),
+            ("https://evil.example.com", false),
+            ("https://ene.example.com/path", false),
+            ("https://ene.example.com?x=1", false),
+        ];
+        for &(origin, expected) in origins {
+            assert_eq!(origin_allowed(origin, &allowed), expected, "{origin}");
+        }
         // Nothing is trusted when the list is empty, whatever the listener.
-        assert!(!host_allowed(&hosts(&["ene.example.com"]), None, &[]));
-        assert!(!host_allowed(
-            &hosts(&[]),
-            Some(&uri("ene.example.com")),
-            &[]
-        ));
+        assert!(!let_in(&["ene.example.com"], None, &[]));
+        assert!(!let_in(&[], Some("ene.example.com"), &[]));
         assert!(!origin_allowed("https://ene.example.com", &[]));
     }
 
@@ -337,17 +304,17 @@ mod tests {
 
     #[test]
     fn an_authority_list_drops_entries_that_are_not_authorities() {
-        assert!(authority_list("").is_empty());
-        assert!(authority_list(" , ").is_empty());
-        assert!(authority_list("bad host,host@evil,/path").is_empty());
+        for nothing in ["", " , ", "bad host,host@evil,/path"] {
+            assert_eq!(authority_list(nothing), []);
+        }
         assert_eq!(authority_list("Example.COM")[0].0.as_str(), "example.com");
     }
 
     #[test]
-    fn authority_ports_stay_lexical_and_origin_loopback_stays_broader() {
+    fn an_authority_is_compared_as_it_is_written() {
         let allowed = authority_list("Example.COM:0443,[2001:db8::1]:443");
-        assert!(host_allowed(&hosts(&["EXAMPLE.com:0443"]), None, &allowed));
-        assert!(!host_allowed(&hosts(&["example.com:443"]), None, &allowed));
+        assert!(let_in(&["EXAMPLE.com:0443"], None, &allowed));
+        assert!(!let_in(&["example.com:443"], None, &allowed));
         assert!(!origin_allowed("https://example.com:0443", &allowed));
         assert!(origin_allowed("https://[2001:db8::1]", &allowed));
         for value in [
@@ -359,10 +326,10 @@ mod tests {
             "[::1]evil",
         ] {
             assert!(authority(value).is_none(), "{value}");
-            assert!(!host_allowed(&hosts(&[value]), None, &allowed), "{value}");
+            assert!(!let_in(&[value], None, &allowed), "{value}");
         }
         for host in ["127.0.0.2", "[0:0:0:0:0:0:0:1]", "LOCALHOST"] {
-            assert!(!host_allowed(&hosts(&[host]), None, &[]), "{host}");
+            assert!(let_in(&[host], None, &[]), "{host}");
             assert!(origin_allowed(&format!("http://{host}"), &[]), "{host}");
         }
     }

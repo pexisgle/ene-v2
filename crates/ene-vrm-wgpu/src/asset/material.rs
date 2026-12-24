@@ -1,7 +1,12 @@
+//! How the surfaces of a character look, with the toon shading VRM adds.
+
 use super::version;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Vec2, Vec3, Vec4};
-use gltf::json::extensions::texture::{Info as TextureExtensions, TextureTransform};
+use gltf::json::extensions::texture::{
+    Info as TextureExtensions, TextureTransform, TextureTransformOffset, TextureTransformRotation,
+    TextureTransformScale,
+};
 use gltf::{
     Document,
     material::AlphaMode,
@@ -9,13 +14,55 @@ use gltf::{
 };
 use serde::Deserialize;
 
-pub(crate) const SLOTS: usize = 11;
+/// What a material samples a texture for. The shader binds and numbers its
+/// textures in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Base,
+    Shade,
+    ShadingShift,
+    Rim,
+    Matcap,
+    ScrollMask,
+    OutlineWidth,
+    Emission,
+    MetallicRoughness,
+    Normal,
+    Occlusion,
+}
 
+impl Slot {
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Base,
+        Self::Shade,
+        Self::ShadingShift,
+        Self::Rim,
+        Self::Matcap,
+        Self::ScrollMask,
+        Self::OutlineWidth,
+        Self::Emission,
+        Self::MetallicRoughness,
+        Self::Normal,
+        Self::Occlusion,
+    ];
+
+    /// Whether the texture holds sRGB colors rather than plain numbers.
+    pub(crate) fn holds_color(self) -> bool {
+        matches!(
+            self,
+            Self::Base | Self::Shade | Self::Rim | Self::Matcap | Self::Emission
+        )
+    }
+}
+
+/// The texture in one slot, if any, and where on it a vertex falls.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Slot {
+pub(crate) struct Map {
     pub texture: Option<Texture>,
     pub uv: u32,
     pub transform: Mat3,
+    /// How much its numbers count, in the slots that have a strength.
+    pub scale: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -43,72 +90,152 @@ impl Default for Sampler {
     }
 }
 
+/// How light falls on a material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shading {
+    /// As on the metals and plastics of glTF.
+    Standard,
+    /// Not at all: its colors are shown as they are.
+    Unlit,
+    /// In the steps of a drawing, as its [`Toon`] says.
+    Toon,
+}
+
 #[derive(Clone)]
 pub(crate) struct Material {
     pub base: Vec4,
-    pub shade: Vec3,
     pub emission: Vec3,
-    pub rim: Vec3,
-    pub matcap: Vec3,
-    pub outline: Vec3,
-    pub shift: f32,
-    pub toony: f32,
-    pub rim_power: f32,
-    pub rim_lift: f32,
-    pub rim_mix: f32,
-    pub outline_width: f32,
-    pub outline_mix: f32,
-    pub outline_screen: bool,
-    pub scroll: Vec3,
-    pub shift_tex_scale: f32,
-    pub slots: [Slot; SLOTS],
+    pub emission_strength: f32,
+    pub metallic: f32,
+    pub roughness: f32,
     pub alpha: AlphaMode,
     pub cutoff: f32,
     pub double_sided: bool,
     pub depth_write: bool,
-    pub queue: i32,
-    pub toon: bool,
-    pub unlit: bool,
-    pub emission_strength: f32,
-    pub metallic: f32,
-    pub roughness: f32,
-    pub normal_scale: f32,
-    pub occlusion_strength: f32,
+    pub shading: Shading,
+    pub toon: Toon,
+    pub maps: [Map; Slot::ALL.len()],
 }
 
 impl Default for Material {
     fn default() -> Self {
         Self {
             base: Vec4::ONE,
-            shade: Vec3::ZERO,
             emission: Vec3::ZERO,
-            rim: Vec3::ZERO,
-            matcap: Vec3::ONE,
-            outline: Vec3::ZERO,
-            shift: 0.,
-            toony: 0.9,
-            rim_power: 1.,
-            rim_lift: 0.,
-            rim_mix: 1.,
-            outline_width: 0.,
-            outline_mix: 1.,
-            outline_screen: false,
-            scroll: Vec3::ZERO,
-            shift_tex_scale: 1.,
-            slots: [Slot::default(); SLOTS],
+            emission_strength: 1.,
+            metallic: 1.,
+            roughness: 1.,
             alpha: AlphaMode::Opaque,
             cutoff: 0.5,
             double_sided: false,
             depth_write: true,
-            queue: 0,
-            toon: false,
-            unlit: false,
-            emission_strength: 1.,
-            metallic: 1.,
-            roughness: 1.,
-            normal_scale: 1.,
-            occlusion_strength: 1.,
+            shading: Shading::Standard,
+            toon: Toon::default(),
+            maps: [Map::default(); Slot::ALL.len()],
         }
+    }
+}
+
+/// What `VRMC_materials_mtoon` says of a material, or what the extension has it
+/// be where it says nothing.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default)]
+pub(crate) struct Toon {
+    #[serde(rename = "shadeColorFactor")]
+    pub shade: Vec3,
+    #[serde(rename = "shadingShiftFactor")]
+    pub shift: f32,
+    #[serde(rename = "shadingToonyFactor")]
+    pub toony: f32,
+    #[serde(rename = "matcapFactor")]
+    pub matcap: Vec3,
+    #[serde(rename = "parametricRimColorFactor")]
+    pub rim: Vec3,
+    #[serde(rename = "parametricRimFresnelPowerFactor")]
+    pub rim_power: f32,
+    #[serde(rename = "parametricRimLiftFactor")]
+    pub rim_lift: f32,
+    #[serde(rename = "rimLightingMixFactor")]
+    pub rim_mix: f32,
+    #[serde(rename = "outlineWidthMode")]
+    pub outline_mode: OutlineMode,
+    #[serde(rename = "outlineWidthFactor")]
+    pub outline_width: f32,
+    #[serde(rename = "outlineColorFactor")]
+    pub outline: Vec3,
+    #[serde(rename = "outlineLightingMixFactor")]
+    pub outline_mix: f32,
+    #[serde(rename = "uvAnimationScrollXSpeedFactor")]
+    pub scroll_x: f32,
+    #[serde(rename = "uvAnimationScrollYSpeedFactor")]
+    pub scroll_y: f32,
+    #[serde(rename = "uvAnimationRotationSpeedFactor")]
+    pub spin: f32,
+    #[serde(rename = "renderQueueOffsetNumber")]
+    pub queue: i32,
+    #[serde(rename = "transparentWithZWrite")]
+    depth_write: bool,
+}
+
+/// What the width of an outline is measured in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OutlineMode {
+    #[default]
+    None,
+    WorldCoordinates,
+    ScreenCoordinates,
+}
+
+impl Default for Toon {
+    fn default() -> Self {
+        Self {
+            shade: Vec3::ZERO,
+            shift: 0.,
+            toony: 0.9,
+            matcap: Vec3::ONE,
+            rim: Vec3::ZERO,
+            rim_power: 5.,
+            rim_lift: 0.,
+            rim_mix: 1.,
+            outline_mode: OutlineMode::None,
+            outline_width: 0.,
+            outline: Vec3::ZERO,
+            outline_mix: 1.,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            spin: 0.,
+            queue: 0,
+            depth_write: false,
+        }
+    }
+}
+
+/// The textures `VRMC_materials_mtoon` adds to a material.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToonTextures {
+    spec_version: String,
+    shade_multiply_texture: Option<TextureInfo>,
+    shading_shift_texture: Option<TextureInfo>,
+    rim_multiply_texture: Option<TextureInfo>,
+    matcap_texture: Option<TextureInfo>,
+    uv_animation_mask_texture: Option<TextureInfo>,
+    outline_width_multiply_texture: Option<TextureInfo>,
+}
+
+impl Material {
+    /// Whether a line is drawn around it.
+    pub(crate) fn outlined(&self) -> bool {
+        self.toon.outline_mode != OutlineMode::None && self.toon.outline_width > 0.
+    }
+
+    pub(crate) fn map(&self, slot: Slot) -> &Map {
+        &self.maps[slot as usize]
+    }
+
+    fn set(&mut self, slot: Slot, map: Map) {
+        self.maps[slot as usize] = map;
     }
 }
 
@@ -126,35 +253,6 @@ struct TextureInfo {
 
 fn one() -> f32 {
     1.
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Toon {
-    spec_version: String,
-    shade_color_factor: Option<[f32; 3]>,
-    parametric_rim_color_factor: Option<[f32; 3]>,
-    matcap_factor: Option<[f32; 3]>,
-    outline_color_factor: Option<[f32; 3]>,
-    shading_shift_factor: Option<f32>,
-    shading_toony_factor: Option<f32>,
-    parametric_rim_fresnel_power_factor: Option<f32>,
-    parametric_rim_lift_factor: Option<f32>,
-    rim_lighting_mix_factor: Option<f32>,
-    outline_width_mode: Option<String>,
-    outline_width_factor: Option<f32>,
-    outline_lighting_mix_factor: Option<f32>,
-    uv_animation_scroll_x_speed_factor: Option<f32>,
-    uv_animation_scroll_y_speed_factor: Option<f32>,
-    uv_animation_rotation_speed_factor: Option<f32>,
-    transparent_with_z_write: Option<bool>,
-    render_queue_offset_number: Option<i32>,
-    shade_multiply_texture: Option<TextureInfo>,
-    shading_shift_texture: Option<TextureInfo>,
-    rim_multiply_texture: Option<TextureInfo>,
-    matcap_texture: Option<TextureInfo>,
-    uv_animation_mask_texture: Option<TextureInfo>,
-    outline_width_multiply_texture: Option<TextureInfo>,
 }
 
 pub(super) fn read(doc: &Document) -> Result<Vec<Material>> {
@@ -176,113 +274,71 @@ fn read_material(doc: &Document, gltf: &gltf::Material<'_>) -> Result<Material> 
         cutoff: gltf.alpha_cutoff().unwrap_or(0.5),
         double_sided: gltf.double_sided(),
         depth_write: gltf.alpha_mode() != AlphaMode::Blend,
-        unlit: gltf.unlit(),
+        shading: if gltf.unlit() {
+            Shading::Unlit
+        } else {
+            Shading::Standard
+        },
         metallic: pbr.metallic_factor(),
         roughness: pbr.roughness_factor(),
         ..Material::default()
     };
-    material.slots[0] = slot(pbr.base_color_texture())?;
-    material.slots[7] = slot(gltf.emissive_texture())?;
-    material.slots[8] = slot(pbr.metallic_roughness_texture())?;
+    material.set(Slot::Base, map(pbr.base_color_texture())?);
+    material.set(Slot::Emission, map(gltf.emissive_texture())?);
+    material.set(
+        Slot::MetallicRoughness,
+        map(pbr.metallic_roughness_texture())?,
+    );
     if let Some(normal) = gltf.normal_texture() {
-        material.normal_scale = normal.scale();
-        material.slots[9] = transformed_slot(
-            &normal.texture(),
-            normal.tex_coord(),
-            normal
-                .extension_value("KHR_texture_transform")
-                .map(TextureTransform::deserialize)
-                .transpose()?,
-        )?;
+        let moved = moved(normal.extension_value("KHR_texture_transform"))?;
+        let map = map_of(&normal.texture(), normal.tex_coord(), moved, normal.scale())?;
+        material.set(Slot::Normal, map);
     }
     if let Some(occlusion) = gltf.occlusion_texture() {
-        material.occlusion_strength = occlusion.strength();
-        material.slots[10] = transformed_slot(
-            &occlusion.texture(),
-            occlusion.tex_coord(),
-            occlusion
-                .extension_value("KHR_texture_transform")
-                .map(TextureTransform::deserialize)
-                .transpose()?,
-        )?;
+        let moved = moved(occlusion.extension_value("KHR_texture_transform"))?;
+        let texture = occlusion.texture();
+        let map = map_of(&texture, occlusion.tex_coord(), moved, occlusion.strength())?;
+        material.set(Slot::Occlusion, map);
     }
     if let Some(value) = gltf.extension_value("VRMC_materials_mtoon") {
-        apply_toon(
-            doc,
-            &mut material,
-            Toon::deserialize(value).context("invalid MToon material")?,
-        )?;
+        let toon = Toon::deserialize(value).context("invalid MToon material")?;
+        material.shading = Shading::Toon;
+        material.depth_write |= toon.depth_write;
+        material.toon = toon;
+        let textures = ToonTextures::deserialize(value).context("invalid MToon material")?;
+        version(&textures.spec_version, "VRMC_materials_mtoon")?;
+        for (slot, info) in [
+            (Slot::Shade, textures.shade_multiply_texture),
+            (Slot::ShadingShift, textures.shading_shift_texture),
+            (Slot::Rim, textures.rim_multiply_texture),
+            (Slot::Matcap, textures.matcap_texture),
+            (Slot::ScrollMask, textures.uv_animation_mask_texture),
+            (Slot::OutlineWidth, textures.outline_width_multiply_texture),
+        ] {
+            if let Some(info) = info {
+                let texture = doc
+                    .textures()
+                    .nth(info.index)
+                    .context("MToon texture index out of range")?;
+                let moved = info.extensions.texture_transform;
+                material.set(slot, map_of(&texture, info.tex_coord, moved, info.scale)?);
+            }
+        }
     }
     Ok(material)
 }
 
-fn apply_toon(doc: &Document, material: &mut Material, toon: Toon) -> Result<()> {
-    version(&toon.spec_version, "VRMC_materials_mtoon")?;
-    material.toon = true;
-    material.shade = toon
-        .shade_color_factor
-        .map_or(material.shade, Vec3::from_array);
-    material.rim = toon
-        .parametric_rim_color_factor
-        .map_or(material.rim, Vec3::from_array);
-    material.matcap = toon.matcap_factor.map_or(material.matcap, Vec3::from_array);
-    material.outline = toon
-        .outline_color_factor
-        .map_or(material.outline, Vec3::from_array);
-    material.shift = toon.shading_shift_factor.unwrap_or(material.shift);
-    material.toony = toon.shading_toony_factor.unwrap_or(material.toony);
-    material.rim_power = toon.parametric_rim_fresnel_power_factor.unwrap_or(5.);
-    material.rim_lift = toon.parametric_rim_lift_factor.unwrap_or(material.rim_lift);
-    material.rim_mix = toon.rim_lighting_mix_factor.unwrap_or(material.rim_mix);
-    material.outline_screen = toon.outline_width_mode.as_deref() == Some("screenCoordinates");
-    if matches!(
-        toon.outline_width_mode.as_deref(),
-        Some("screenCoordinates" | "worldCoordinates")
-    ) {
-        material.outline_width = toon.outline_width_factor.unwrap_or(0.);
-    }
-    material.outline_mix = toon
-        .outline_lighting_mix_factor
-        .unwrap_or(material.outline_mix);
-    material.scroll = Vec3::new(
-        toon.uv_animation_scroll_x_speed_factor.unwrap_or(0.),
-        toon.uv_animation_scroll_y_speed_factor.unwrap_or(0.),
-        toon.uv_animation_rotation_speed_factor.unwrap_or(0.),
-    );
-    material.depth_write |= toon.transparent_with_z_write.unwrap_or(false);
-    material.queue = toon.render_queue_offset_number.unwrap_or(0).clamp(-9, 9);
-    material.shift_tex_scale = toon
-        .shading_shift_texture
-        .as_ref()
-        .map_or(1., |info| info.scale);
-    for (index, info) in [
-        toon.shade_multiply_texture,
-        toon.shading_shift_texture,
-        toon.rim_multiply_texture,
-        toon.matcap_texture,
-        toon.uv_animation_mask_texture,
-        toon.outline_width_multiply_texture,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if let Some(info) = info {
-            let texture = doc
-                .textures()
-                .nth(info.index)
-                .context("MToon texture index out of range")?;
-            material.slots[index + 1] =
-                transformed_slot(&texture, info.tex_coord, info.extensions.texture_transform)?;
-        }
-    }
-    Ok(())
+/// The `KHR_texture_transform` of a texture that gltf leaves unread.
+fn moved(extension: Option<&serde_json::Value>) -> Result<Option<TextureTransform>> {
+    Ok(extension.map(TextureTransform::deserialize).transpose()?)
 }
 
-fn transformed_slot(
+fn map_of(
     source: &gltf::Texture<'_>,
     uv: u32,
     transform: Option<TextureTransform>,
-) -> Result<Slot> {
+    scale: f32,
+) -> Result<Map> {
     let (uv, transform) = match transform {
         Some(transform) => (
             transform.tex_coord.unwrap_or(uv),
@@ -290,30 +346,26 @@ fn transformed_slot(
         ),
         None => (uv, Mat3::IDENTITY),
     };
-    Ok(Slot {
+    Ok(Map {
         texture: Some(texture(source)),
         uv,
         transform,
+        scale,
     })
 }
 
-fn slot(info: Option<gltf::texture::Info<'_>>) -> Result<Slot> {
+fn map(info: Option<gltf::texture::Info<'_>>) -> Result<Map> {
     let Some(info) = info else {
-        return Ok(Slot::default());
+        return Ok(Map::default());
     };
-    let mut uv = info.tex_coord();
-    let transform = match info.texture_transform() {
-        Some(transform) => {
-            uv = transform.tex_coord().unwrap_or(uv);
-            uv_matrix(transform.scale(), transform.rotation(), transform.offset())?
-        }
-        None => Mat3::IDENTITY,
-    };
-    Ok(Slot {
-        texture: Some(texture(&info.texture())),
-        uv,
-        transform,
-    })
+    let moved = info.texture_transform().map(|moved| TextureTransform {
+        offset: TextureTransformOffset(moved.offset()),
+        rotation: TextureTransformRotation(moved.rotation()),
+        scale: TextureTransformScale(moved.scale()),
+        tex_coord: moved.tex_coord(),
+        extras: Default::default(),
+    });
+    map_of(&info.texture(), info.tex_coord(), moved, 1.)
 }
 
 /// `KHR_texture_transform` composes `T * R * S` around a counter-clockwise

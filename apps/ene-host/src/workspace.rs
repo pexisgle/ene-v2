@@ -7,15 +7,16 @@
 
 use crate::{
     actor::Host,
-    approval::{Operation, Outcome},
-    error::denied,
+    agent::ToolOutput,
+    approval::Operation,
+    error::{denied, invalid},
 };
-use anyhow::{Context, Result};
-use ene_core::policy::{PermissionIntent, Risk, Subject};
+use anyhow::Result;
+use ene_core::policy::{PermissionIntent, Subject};
 use ene_rpc as w;
 use ene_workspace::{
     Workspace as Files,
-    tools::{self, Output, Tool as Spec},
+    tools::{self, Tool as Spec},
 };
 use serde_json::{Map, Value};
 use std::{path::Path, sync::Arc};
@@ -29,41 +30,53 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
-    pub(crate) fn from_env() -> Result<Option<Self>> {
-        let Some(root) = std::env::var_os("ENE_WORKSPACE") else {
-            return Ok(None);
-        };
-        Ok(Some(Self::open(Path::new(&root))?))
-    }
-
-    fn open(root: &Path) -> Result<Self> {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
         Ok(Self {
             files: Arc::new(Files::open(root)?),
         })
     }
 
+    /// The folder's tools, one per entry of the same table the desktop offers.
+    /// Each holds the spec it runs, so nothing joins a definition to an
+    /// implementation by what the model called.
+    pub(crate) fn tools(&self) -> Result<Vec<crate::tools::Tool>> {
+        let offer = |spec: &'static Spec| {
+            let workspace = self.clone();
+            crate::tools::Tool::external(
+                spec.name,
+                spec.description,
+                (spec.schema)(),
+                move |host, caller, arguments| {
+                    let workspace = workspace.clone();
+                    async move {
+                        let operation = caller.operation();
+                        workspace.invoke(&host, &operation, spec, arguments).await
+                    }
+                },
+            )
+        };
+        tools::tools().iter().map(offer).collect()
+    }
+
     /// Approves one call and runs it. The arguments are validated first, so an
     /// invalid call never raises a card.
-    pub(crate) async fn invoke(
+    async fn invoke(
         &self,
         host: &Host,
         operation: &Operation,
         tool: &'static Spec,
         arguments: Map<String, Value>,
-    ) -> Result<Output> {
-        tool.validate(&arguments)?;
+    ) -> Result<ToolOutput> {
+        tool.validate(&arguments)
+            .map_err(|error| invalid(error.to_string()))?;
         let mut intent = PermissionIntent::new(
             format!("workspace/{}", self.files.path().display()),
             format!("work.{}", tool.name),
             arguments.clone(),
         )?
-        .risk(if tool.read_only {
-            Risk::ReadOnly
-        } else {
-            Risk::Write
-        })
-        .title(tool.title)
-        .receiver_label(RECEIVER_LABEL);
+        .read_only(tool.read_only)
+        .titled(tool.title)
+        .known_as(RECEIVER_LABEL);
         if let Some(named) = tool.subject_of(&arguments)? {
             intent = intent.subject(subject(tool, named));
         }
@@ -75,60 +88,26 @@ impl Workspace {
             intent,
             // The file capability is the receiver the approval was verified
             // against, so the call changes nothing on the actor before it runs.
-            |_actor, _intent| Box::pin(async { Ok(()) }),
+            async |_actor, _intent| Ok(()),
             move |()| async move {
                 // A cancelled run drops the future, which kills a command and its
                 // whole group or job.
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => Err(denied("work stopped")),
-                    output = tools::run(&files, tool, arguments) => output,
-                }
+                let run = tools::run(&files, tool, arguments);
+                let output = match cancel.run_until_cancelled(run).await {
+                    None => return Err(denied("work stopped")),
+                    // What is wrong with the call is for the model to put right.
+                    Some(Err(error)) => return Ok(ToolOutput::failed(error.to_string())),
+                    Some(Ok(output)) => output,
+                };
+                Ok(ToolOutput {
+                    text: output.metadata.to_string(),
+                    frame: output.picture.map(w::ScreenFrame::new),
+                    failed: false,
+                })
             },
         )
         .await
     }
-}
-
-/// The folder's tools, one per entry of the same table the desktop offers. Each
-/// holds the spec it runs, so nothing joins a definition to an implementation by
-/// what the model called.
-pub(crate) fn tools() -> Result<Vec<crate::tools::Tool>> {
-    tools::tools()
-        .iter()
-        .map(|spec| {
-            crate::tools::Tool::new(
-                spec.name,
-                spec.description,
-                (spec.schema)(),
-                move |host, caller, arguments| {
-                    Box::pin(async move {
-                        let operation = caller.operation();
-                        host.call(move |actor| {
-                            Box::pin(async move { caller.check(actor, false).await })
-                        })
-                        .await?;
-                        let workspace = host
-                            .workspace
-                            .as_ref()
-                            .context("workspace tools unavailable")?;
-                        let output = workspace.invoke(&host, &operation, spec, arguments).await?;
-                        let frame = output.image.map(|image| w::ScreenFrame {
-                            id: crate::actor::id(),
-                            jpeg: image.jpeg,
-                            width: image.width,
-                            height: image.height,
-                            ..Default::default()
-                        });
-                        Ok(crate::model::ToolOutput {
-                            text: output.metadata.to_string(),
-                            frame,
-                        })
-                    })
-                },
-            )
-        })
-        .collect()
 }
 
 /// The thing a call acts on, as its tool declares it: a path inside the folder,
@@ -140,13 +119,10 @@ fn subject(tool: &Spec, named: String) -> Subject {
     }
 }
 
-/// A tool result that returned is a call that ran.
-impl Outcome for Output {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{TestActor, TestHost, operation};
+    use crate::testing::{TestActor, TestHost, refusal, run as live_run};
     use ene_rpc::{self as w, approval_answer::Choice};
     use serde_json::json;
 
@@ -161,6 +137,11 @@ mod tests {
         value.as_object().cloned().unwrap_or_default()
     }
 
+    /// What a call answered, as the JSON it wrote.
+    fn answered(output: &ToolOutput) -> Result<Value> {
+        Ok(serde_json::from_str(&output.text)?)
+    }
+
     /// The workspace tool `name`, as the table this host offers declares it.
     fn spec(name: &str) -> &'static Spec {
         tools::tool(name).expect("a workspace tool")
@@ -172,12 +153,12 @@ mod tests {
         workspace: &Workspace,
         spec: &'static Spec,
         value: Value,
-    ) -> tokio::task::JoinHandle<Result<Output>> {
+    ) -> tokio::task::JoinHandle<Result<ToolOutput>> {
         let (host, workspace) = (host.clone(), workspace.clone());
         tokio::spawn(async move {
-            let arguments = arguments(&value);
+            let operation = live_run(&host).await?;
             workspace
-                .invoke(&host, &operation(&host, ""), spec, arguments)
+                .invoke(&host, &operation, spec, arguments(&value))
                 .await
         })
     }
@@ -192,12 +173,12 @@ mod tests {
         let read = workspace
             .invoke(
                 &host,
-                &operation(&host, ""),
+                &live_run(&host).await?,
                 spec("read"),
                 arguments(&json!({"path": "notes.md"})),
             )
             .await?;
-        assert_eq!(read.metadata["text"], "before");
+        assert_eq!(answered(&read)?["text"], "before");
         assert!(host.cards().is_empty(), "a read raises no card");
 
         let write = spawn(
@@ -226,7 +207,8 @@ mod tests {
     }
 
     /// An edit waits for a person too, and is bound to the revision the read
-    /// named, which the card covers.
+    /// named, which the card covers. One that no longer fits the file changes
+    /// nothing, and says so to the model that asked.
     #[tokio::test]
     async fn an_edit_is_approved_with_the_revision_it_names() -> Result<()> {
         let mut host = TestHost::new().await?;
@@ -235,18 +217,17 @@ mod tests {
         let read = workspace
             .invoke(
                 &host,
-                &operation(&host, ""),
+                &live_run(&host).await?,
                 spec("read"),
                 arguments(&json!({"path": "notes.md"})),
             )
             .await?;
-        let revision = read.metadata["revision"].as_str().expect("a revision");
-        let edit = spawn(
-            &host,
-            &workspace,
-            spec("edit"),
-            json!({"path": "notes.md", "revision": revision, "edits": [{"oldText": "two", "newText": "three"}]}),
-        );
+        let revision = answered(&read)?["revision"]
+            .as_str()
+            .expect("a revision")
+            .to_owned();
+        let call = json!({"path": "notes.md", "revision": revision, "edits": [{"oldText": "two", "newText": "three"}]});
+        let edit = spawn(&host, &workspace, spec("edit"), call.clone());
         let card = host.next_card().await?;
         assert_eq!(card.operation, "work.edit");
         assert_eq!(card.title, "ファイルの一部を書き換える");
@@ -257,6 +238,15 @@ mod tests {
             std::fs::read_to_string(host.state().join("work/notes.md"))?,
             "one\nthree\n"
         );
+        let stale = spawn(&host, &workspace, spec("edit"), call);
+        let card = host.next_card().await?;
+        host.answer(&card, Choice::Allow).await?;
+        let refused = stale.await??;
+        assert!(
+            refused.failed && refused.text.contains("changed"),
+            "{}",
+            refused.text
+        );
         Ok(())
     }
 
@@ -266,18 +256,17 @@ mod tests {
     async fn a_deny_rule_matches_the_path_and_an_invalid_call_never_asks() -> Result<()> {
         let mut host = TestHost::new().await?;
         let workspace = workspace(&host)?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let deny = w::Rule {
-                    operation: "work.*".into(),
-                    pattern: "secret*".into(),
-                    effect: w::RuleEffect::Deny.into(),
-                    ..Default::default()
-                };
-                actor.put_rule(deny).await.map(|_| ())
-            })
+        host.call(async move |actor| {
+            let deny = w::Rule {
+                operation: "work.*".into(),
+                pattern: "secret*".into(),
+                effect: w::RuleEffect::Deny.into(),
+                ..Default::default()
+            };
+            actor.put_rule(deny).await.map(|_| ())
         })
         .await?;
+        let operation = live_run(&host).await?;
         for (name, call) in [
             ("write", json!({"path": "secret.txt", "content": "x"})),
             (
@@ -285,17 +274,15 @@ mod tests {
                 json!({"path": "secret.txt", "revision": "", "edits": []}),
             ),
         ] {
-            let refused = workspace
-                .invoke(&host, &operation(&host, ""), spec(name), arguments(&call))
-                .await;
+            let invoked = workspace.invoke(&host, &operation, spec(name), arguments(&call));
             assert_eq!(
-                refused.map(|_| ()).unwrap_err().to_string(),
+                refusal(invoked.await),
                 "operation prohibited",
                 "{name} on the path the rule names"
             );
         }
         let invalid = workspace
-            .invoke(&host, &operation(&host, ""), spec("write"), Map::new())
+            .invoke(&host, &operation, spec("write"), Map::new())
             .await;
         assert!(
             invalid.is_err(),
@@ -309,7 +296,7 @@ mod tests {
     }
 
     /// A command is approved for its exact command line: the standing rule
-    /// covers that one command and no other, and no run grant applies at all.
+    /// covers that one command and no other, and no grant applies at all.
     #[tokio::test]
     async fn a_command_is_approved_for_its_exact_command_only() -> Result<()> {
         let mut host = TestHost::new().await?;
@@ -319,18 +306,18 @@ mod tests {
         let card = host.next_card().await?;
         assert_eq!(card.subjects, ["echo inside"]);
         assert_eq!(card.risk.as_known(), Some(w::ApprovalRisk::Command));
-        assert!(!card.for_run, "a command is never granted for the run");
+        assert!(!card.for_scope, "a command is never granted for its scope");
         let rule = card.always.clone().into_option().expect("a standing rule");
         assert_eq!(
             rule.arguments_json,
             json!({"command": "echo inside"}).to_string()
         );
         host.answer(&card, Choice::AlwaysAllow).await?;
-        assert_eq!(first.await??.metadata["exit_code"], 0);
+        assert_eq!(answered(&first.await??)?["exit_code"], 0);
 
         // The same command is allowed without asking, and no other one is.
         let repeated = spawn(&host, &workspace, shell, json!({"command": "echo inside"}));
-        assert_eq!(repeated.await??.metadata["exit_code"], 0);
+        assert_eq!(answered(&repeated.await??)?["exit_code"], 0);
         assert!(host.cards().is_empty(), "the saved rule covers it");
         let other = spawn(
             &host,
@@ -351,7 +338,7 @@ mod tests {
         let actor = &mut TestActor::new().await?;
         std::fs::create_dir_all(actor.state.join("work"))?;
         let workspace = Workspace::open(&actor.state.join("work"))?;
-        let operation = operation(&actor.host, "");
+        let operation = actor.test_run("ene");
         operation.cancel.cancel();
         let call = json!({"path": "created.md", "content": "after"});
         let refused = workspace
@@ -362,7 +349,7 @@ mod tests {
             !actor.state.join("work/created.md").exists(),
             "it never ran"
         );
-        assert!(actor.approvals.pending.is_empty());
+        assert!(actor.approvals.cards().next().is_none());
         Ok(())
     }
 }

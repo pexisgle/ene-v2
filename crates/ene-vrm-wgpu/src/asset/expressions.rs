@@ -1,3 +1,5 @@
+//! The face of a character: its expressions, its eyes, and what they move.
+
 use super::{Material, Mesh, Pose, Rig, Transform};
 use anyhow::{Result, ensure};
 use glam::{EulerRot, Mat3, Quat, Vec2, Vec4};
@@ -42,6 +44,27 @@ impl Override {
     }
 }
 
+/// The parts of the face that move by themselves, which an expression may hold
+/// still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Automatic {
+    Mouth,
+    Blink,
+    LookAt,
+}
+
+impl Automatic {
+    /// The part a preset moves, or `None` for one that shows a feeling.
+    fn of(preset: &str) -> Option<Self> {
+        match preset {
+            "aa" | "ih" | "ou" | "ee" | "oh" => Some(Self::Mouth),
+            "blink" | "blinkLeft" | "blinkRight" => Some(Self::Blink),
+            "lookUp" | "lookDown" | "lookLeft" | "lookRight" => Some(Self::LookAt),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct MorphBind {
     node: usize,
@@ -55,7 +78,7 @@ struct ColorBind {
     material: usize,
     #[serde(rename = "type")]
     property: ColorProperty,
-    target_value: [f32; 4],
+    target_value: Vec4,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -72,22 +95,24 @@ enum ColorProperty {
 #[derive(Deserialize)]
 struct UvBind {
     material: usize,
-    #[serde(default = "uv_identity")]
-    scale: [f32; 2],
+    #[serde(default = "unscaled")]
+    scale: Vec2,
     #[serde(default)]
-    offset: [f32; 2],
+    offset: Vec2,
     #[serde(default)]
     rotation: f32,
 }
 
-fn uv_identity() -> [f32; 2] {
-    [1.; 2]
+fn unscaled() -> Vec2 {
+    Vec2::ONE
 }
 
 fn uv_transform(bind: &UvBind, weight: f32) -> Mat3 {
-    let scale = Vec2::ONE.lerp(Vec2::from(bind.scale), weight);
-    let offset = Vec2::ZERO.lerp(Vec2::from(bind.offset), weight);
-    Mat3::from_scale_angle_translation(scale, bind.rotation * weight, offset)
+    Mat3::from_scale_angle_translation(
+        Vec2::ONE.lerp(bind.scale, weight),
+        bind.rotation * weight,
+        bind.offset * weight,
+    )
 }
 
 #[derive(Default, Deserialize)]
@@ -132,7 +157,6 @@ impl Expressions {
     pub(super) fn new(
         definitions: Definitions,
         look_at: Option<LookAt>,
-        rig: &Rig,
         meshes: &[Mesh],
         materials: usize,
     ) -> Result<Self> {
@@ -144,49 +168,33 @@ impl Expressions {
             .chain(definitions.custom.values())
         {
             for bind in &definition.morph_target_binds {
+                let bound: Vec<_> = meshes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mesh)| mesh.node == bind.node && bind.index < mesh.weights.len())
+                    .map(|(mesh, _)| (mesh, bind.index))
+                    .collect();
                 ensure!(
-                    bind.node < rig.local.len()
-                        && (0. ..=1.).contains(&bind.weight)
-                        && meshes
-                            .iter()
-                            .any(|mesh| mesh.node == bind.node && bind.index < mesh.weights.len()),
+                    !bound.is_empty() && (0. ..=1.).contains(&bind.weight),
                     "invalid VRM expression morph bind"
                 );
-                morph_binds.extend(
-                    meshes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, mesh)| {
-                            mesh.node == bind.node && bind.index < mesh.weights.len()
-                        })
-                        .map(|(mesh, _)| (mesh, bind.index)),
-                );
+                morph_binds.extend(bound);
             }
-            ensure!(
-                definition
-                    .material_color_binds
-                    .iter()
-                    .all(|bind| bind.material < materials
-                        && Vec4::from_array(bind.target_value).is_finite()),
-                "invalid VRM expression color bind"
-            );
             for bind in &definition.material_color_binds {
+                ensure!(
+                    bind.material < materials && bind.target_value.is_finite(),
+                    "invalid VRM expression color bind"
+                );
                 material_binds.insert(bind.material);
             }
-            ensure!(
-                definition
-                    .texture_transform_binds
-                    .iter()
-                    .all(|bind| bind.material < materials
-                        && bind.rotation.is_finite()
-                        && bind
-                            .scale
-                            .into_iter()
-                            .chain(bind.offset)
-                            .all(f32::is_finite)),
-                "invalid VRM expression texture bind"
-            );
             for bind in &definition.texture_transform_binds {
+                ensure!(
+                    bind.material < materials
+                        && bind.rotation.is_finite()
+                        && bind.scale.is_finite()
+                        && bind.offset.is_finite(),
+                    "invalid VRM expression texture bind"
+                );
                 material_binds.insert(bind.material);
             }
         }
@@ -198,26 +206,26 @@ impl Expressions {
         })
     }
 
-    pub fn names(&self) -> Vec<String> {
+    pub(crate) fn names(&self) -> Vec<String> {
         self.definitions
             .preset
             .keys()
-            .filter(|name| category(name).is_none())
+            .filter(|name| Automatic::of(name).is_none())
             .map(|name| name.to_ascii_lowercase())
             .chain(self.definitions.custom.keys().cloned())
             .collect()
     }
 
-    pub fn apply(
+    pub(crate) fn apply(
         &self,
         model: &super::Model,
         pose: &mut Pose,
         local: &mut [Transform],
-        gaze: Option<(f32, f32)>,
+        gaze: Option<[f32; 2]>,
         face: &mut Face,
     ) {
         if let Some(look_at) = &self.look_at {
-            let angles = gaze.or_else(|| {
+            let angles = gaze.map(<(f32, f32)>::from).or_else(|| {
                 pose.gaze.map(|rotation| {
                     let (yaw, pitch, _) = rotation.to_euler(EulerRot::YXZ);
                     (yaw.to_degrees(), -pitch.to_degrees())
@@ -229,11 +237,12 @@ impl Expressions {
                     pose,
                     local,
                     (yaw, pitch),
-                    1. - self.override_rates(pose)[2],
+                    1. - self.held(pose, Automatic::LookAt),
                 );
             }
         }
-        let rates = self.override_rates(pose);
+        let held = [Automatic::Mouth, Automatic::Blink, Automatic::LookAt]
+            .map(|part| self.held(pose, part));
         for &(mesh, index) in &self.morph_binds {
             if let Some(target) = face
                 .morphs
@@ -252,8 +261,8 @@ impl Expressions {
         }
         for (name, definition, preset) in self.bindings() {
             let mut weight = Self::weight(pose, name, definition, preset);
-            if let Some(index) = preset.then(|| category(name)).flatten() {
-                let multiplier = 1. - rates[index];
+            if let Some(part) = preset.then(|| Automatic::of(name)).flatten() {
+                let multiplier = 1. - held[part as usize];
                 weight = if definition.is_binary && multiplier < 1. {
                     0.
                 } else {
@@ -274,26 +283,20 @@ impl Expressions {
             .chain(self.definitions.custom.iter().map(|(k, v)| (k, v, false)))
     }
 
-    fn override_rates(&self, pose: &Pose) -> [f32; 3] {
-        let mut rates = [0.; 3];
-        for (name, definition, preset) in self.bindings() {
-            let weight = Self::weight(pose, name, definition, preset);
-            let own = preset.then(|| category(name)).flatten();
-            for (index, (rate, rule)) in rates
-                .iter_mut()
-                .zip([
-                    definition.override_mouth,
-                    definition.override_blink,
-                    definition.override_look_at,
-                ])
-                .enumerate()
-            {
-                if own != Some(index) {
-                    *rate = (*rate + rule.rate(weight)).min(1.);
-                }
-            }
-        }
-        rates
+    /// How far the expressions shown hold `part` still, from 0 to 1.
+    fn held(&self, pose: &Pose, part: Automatic) -> f32 {
+        self.bindings()
+            .filter(|(name, _, preset)| !preset || Automatic::of(name) != Some(part))
+            .map(|(name, definition, preset)| {
+                let rule = match part {
+                    Automatic::Mouth => definition.override_mouth,
+                    Automatic::Blink => definition.override_blink,
+                    Automatic::LookAt => definition.override_look_at,
+                };
+                rule.rate(Self::weight(pose, name, definition, preset))
+            })
+            .sum::<f32>()
+            .min(1.)
     }
 
     fn weight(pose: &Pose, name: &str, definition: &Expression, preset: bool) -> f32 {
@@ -314,7 +317,7 @@ impl Expressions {
         }
     }
 
-    pub fn normalize(&self, name: &str) -> String {
+    pub(crate) fn normalize(&self, name: &str) -> String {
         let normalized: String = name
             .chars()
             .filter(|c| !matches!(c, '_' | '-'))
@@ -342,17 +345,17 @@ impl Expression {
         for bind in &self.material_color_binds {
             let base = &model.materials[bind.material];
             let material = &mut face.materials[bind.material];
-            let target = Vec4::from_array(bind.target_value);
+            let target = bind.target_value;
             let (current, original) = match bind.property {
-                ColorProperty::EmissionColor => (&mut material.emission, base.emission),
-                ColorProperty::ShadeColor => (&mut material.shade, base.shade),
-                ColorProperty::MatcapColor => (&mut material.matcap, base.matcap),
-                ColorProperty::RimColor => (&mut material.rim, base.rim),
-                ColorProperty::OutlineColor => (&mut material.outline, base.outline),
                 ColorProperty::Color => {
                     material.base += (target - base.base) * weight;
                     continue;
                 }
+                ColorProperty::EmissionColor => (&mut material.emission, base.emission),
+                ColorProperty::ShadeColor => (&mut material.toon.shade, base.toon.shade),
+                ColorProperty::MatcapColor => (&mut material.toon.matcap, base.toon.matcap),
+                ColorProperty::RimColor => (&mut material.toon.rim, base.toon.rim),
+                ColorProperty::OutlineColor => (&mut material.toon.outline, base.toon.outline),
             };
             *current += (target.truncate() - original) * weight;
         }
@@ -360,19 +363,10 @@ impl Expression {
             let target = uv_transform(bind, weight);
             let material = &mut face.materials[bind.material];
             let base = &model.materials[bind.material];
-            for (slot, original) in material.slots.iter_mut().zip(base.slots) {
-                slot.transform = target * original.transform;
+            for (map, original) in material.maps.iter_mut().zip(base.maps) {
+                map.transform = target * original.transform;
             }
         }
-    }
-}
-
-fn category(name: &str) -> Option<usize> {
-    match name {
-        "aa" | "ih" | "ou" | "ee" | "oh" => Some(0),
-        "blink" | "blinkLeft" | "blinkRight" => Some(1),
-        "lookUp" | "lookDown" | "lookLeft" | "lookRight" => Some(2),
-        _ => None,
     }
 }
 
@@ -445,54 +439,36 @@ impl LookAt {
 mod tests {
     use super::*;
 
-    fn bind(scale: [f32; 2], offset: [f32; 2], rotation: f32) -> UvBind {
-        UvBind {
+    /// The uv transform of a bind goes from nothing to the bind itself as its
+    /// weight rises from 0 to 1, lerping scale, angle and offset.
+    #[test]
+    fn uv_transform_goes_from_nothing_to_the_bind_with_its_weight() {
+        let bind = UvBind {
             material: 0,
-            scale,
-            offset,
-            rotation,
+            scale: Vec2::new(2., 3.),
+            offset: Vec2::new(0.5, -0.25),
+            rotation: 0.6,
+        };
+        for (weight, scale, angle, offset) in [
+            (0., Vec2::ONE, 0., Vec2::ZERO),
+            (1., Vec2::new(2., 3.), 0.6, Vec2::new(0.5, -0.25)),
+            (0.5, Vec2::new(1.5, 2.), 0.3, Vec2::new(0.25, -0.125)),
+        ] {
+            let expected = Mat3::from_scale_angle_translation(scale, angle, offset);
+            assert!(
+                uv_transform(&bind, weight).abs_diff_eq(expected, 1e-5),
+                "weight {weight}"
+            );
         }
     }
 
-    fn assert_matrix(actual: Mat3, expected: Mat3) {
-        let actual = actual.to_cols_array();
-        let expected = expected.to_cols_array();
-        for (actual, expected) in actual.into_iter().zip(expected) {
-            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
-        }
-    }
-
     #[test]
-    fn uv_transform_is_identity_when_unweighted() {
-        let uv = bind([2., 3.], [0.5, -0.25], 0.6);
-        assert_matrix(uv_transform(&uv, 0.), Mat3::IDENTITY);
-    }
-
-    #[test]
-    fn uv_transform_matches_the_bind_when_fully_weighted() {
-        let uv = bind([2., 3.], [0.5, -0.25], 0.6);
-        assert_matrix(
-            uv_transform(&uv, 1.),
-            Mat3::from_scale_angle_translation(Vec2::new(2., 3.), 0.6, Vec2::new(0.5, -0.25)),
-        );
-    }
-
-    #[test]
-    fn uv_transform_lerps_each_field() {
-        let uv = bind([2., 3.], [0.5, -0.25], 0.6);
-        assert_matrix(
-            uv_transform(&uv, 0.5),
-            Mat3::from_scale_angle_translation(Vec2::new(1.5, 2.), 0.3, Vec2::new(0.25, -0.125)),
-        );
-    }
-
-    #[test]
-    fn presets_are_grouped_by_category() {
-        assert_eq!(category("aa"), Some(0));
-        assert_eq!(category("ou"), Some(0));
-        assert_eq!(category("blinkLeft"), Some(1));
-        assert_eq!(category("lookDown"), Some(2));
-        assert_eq!(category("happy"), None);
-        assert_eq!(category("AA"), None);
+    fn presets_name_the_part_of_the_face_they_move() {
+        assert_eq!(Automatic::of("aa"), Some(Automatic::Mouth));
+        assert_eq!(Automatic::of("ou"), Some(Automatic::Mouth));
+        assert_eq!(Automatic::of("blinkLeft"), Some(Automatic::Blink));
+        assert_eq!(Automatic::of("lookDown"), Some(Automatic::LookAt));
+        assert_eq!(Automatic::of("happy"), None);
+        assert_eq!(Automatic::of("AA"), None);
     }
 }

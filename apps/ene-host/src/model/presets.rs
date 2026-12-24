@@ -1,11 +1,15 @@
 //! The providers the host ships with, and those enabled plugins add: one row per
-//! service, named by the adapter row in [`super::adapters`].
+//! service, named by the adapter row in [`super::adapters`], offered as the
+//! template a new connection is made from.
 
 use crate::{
     model::adapters::{self, Adapter},
-    plugins::{Installed, manifest::Modality},
+    plugins::Installed,
 };
-use ene_rpc::{ModelKind, ProviderKind, ProviderList, ProviderPreset};
+use ene_rpc::{
+    Command, Connection, ModelKind, ModelProvider, PluginProvider, ProviderPreset, SettingField,
+    connection::Target, model_provider::At, model_selection::Role,
+};
 
 /// The kinds of model a preset serves: the service's own set, and all of them for
 /// a service that answers every role.
@@ -19,285 +23,233 @@ const EVERY_KIND: &[ModelKind] = &[
     ModelKind::Transcription,
 ];
 
-pub(super) const OPENAI: &str = "https://api.openai.com/v1";
-const SAKURA: &str = "https://api.ai.sakura.ad.jp/v1";
-const GEMINI: &str = "https://generativelanguage.googleapis.com";
-const LOCAL: &str = "http://localhost:8000/v1";
+/// The model provider reached at `endpoint` over `adapter`.
+fn provider(adapter: Adapter, endpoint: &str) -> ModelProvider {
+    ModelProvider {
+        adapter: adapter.name.into(),
+        at: Some(At::Endpoint(endpoint.into())),
+        ..Default::default()
+    }
+}
 
-/// (label, adapter, endpoint, signup page, model kinds)
-type Row = (
-    &'static str,
-    Adapter,
-    &'static str,
-    &'static str,
-    &'static [ModelKind],
-);
+/// The connection a preset hands out: its name, and the one thing it reaches.
+fn template(name: &str, target: impl Into<Target>) -> Connection {
+    Connection {
+        name: name.into(),
+        target: Some(target.into()),
+        ..Default::default()
+    }
+}
 
-/// One row per service, in the order the owner sees them: the first preset of each
-/// role is the one a new assignment starts from.
-const BUILT_IN: &[Row] = &[
-    (
-        "OpenRouter",
-        adapters::OPENROUTER,
-        "https://openrouter.ai/api/v1",
-        "https://openrouter.ai/keys",
-        LANGUAGE,
-    ),
-    (
-        "ローカル（ene 管理）",
-        adapters::LOCAL,
-        crate::local::ENDPOINT,
-        "",
-        EVERY_KIND,
-    ),
-    (
-        "Anthropic",
-        adapters::ANTHROPIC,
-        "https://api.anthropic.com",
-        "https://console.anthropic.com/",
-        LANGUAGE,
-    ),
-    (
-        "OpenAI",
-        adapters::OPENAI,
-        OPENAI,
-        "https://platform.openai.com/api-keys",
-        EVERY_KIND,
-    ),
-    (
-        "Google Gemini",
-        adapters::GEMINI,
-        GEMINI,
-        "https://aistudio.google.com/apikey",
-        &[
-            ModelKind::Language,
-            ModelKind::Synthesis,
-            ModelKind::Transcription,
-        ],
-    ),
-    (
-        "さくらのAI Engine",
-        adapters::SAKURA,
-        SAKURA,
-        "https://www.sakura.ad.jp/aipf/",
-        EVERY_KIND,
-    ),
-    (
-        "Ollama（ローカル）",
-        adapters::COMPATIBLE,
-        "http://127.0.0.1:11434/v1",
-        "",
-        LANGUAGE,
-    ),
-    ("OpenAI 互換", adapters::COMPATIBLE, LOCAL, "", EVERY_KIND),
-    (
-        "VOICEVOX 互換（URL を指定）",
-        adapters::VOICEVOX,
-        "http://127.0.0.1:50021",
-        "https://voicevox.hiroshiba.jp/",
-        SYNTHESIS,
-    ),
-    (
-        "Irodori-TTS（ローカル）",
-        adapters::COMPATIBLE,
-        "http://127.0.0.1:8088/v1",
-        "https://github.com/Aratako/Irodori-TTS",
-        SYNTHESIS,
-    ),
-    (
-        "ローカル Raw STT",
-        adapters::RAW,
-        "http://127.0.0.1:8080",
-        "",
-        TRANSCRIPTION,
-    ),
-];
-
+/// The preset of a service that serves models.
 fn preset(
-    label: &str,
-    adapter: Adapter,
-    endpoint: &str,
+    connection: Connection,
+    settings: Vec<SettingField>,
     signup: &str,
     kinds: &[ModelKind],
 ) -> ProviderPreset {
     ProviderPreset {
-        kind: ProviderKind::Model.into(),
-        label: label.into(),
-        adapter: adapter.name.into(),
-        endpoint: endpoint.into(),
+        connection: Some(connection).into(),
         signup_url: signup.into(),
         roles: kinds
             .iter()
             .flat_map(|kind| kind.roles())
             .map(Into::into)
             .collect(),
-        options_json: adapter.options_json().into(),
-        settings: adapter.settings(),
-        // The host keeps its own runtime's connection from the start, so this preset
-        // never makes another.
-        connection_id: if adapter == adapters::LOCAL {
-            crate::local::CONNECTION_ID.to_owned()
-        } else {
-            String::new()
-        },
+        settings,
         ..Default::default()
     }
 }
 
-/// The kind of model a plugin's declared modality serves.
-fn kind_of(modality: Modality) -> ModelKind {
-    match modality {
-        Modality::Llm => ModelKind::Language,
-        Modality::Embedding => ModelKind::Embedding,
-        Modality::Tts => ModelKind::Synthesis,
-        Modality::Stt => ModelKind::Transcription,
-    }
+/// The preset of a service a person adds: the name they see, how it is spoken to,
+/// where it is reached, its sign-up page, and the kinds of model it serves.
+fn service(
+    name: &str,
+    adapter: Adapter,
+    endpoint: &str,
+    signup: &str,
+    kinds: &[ModelKind],
+) -> ProviderPreset {
+    preset(
+        template(name, provider(adapter, endpoint)),
+        adapter.settings(),
+        signup,
+        kinds,
+    )
 }
 
-pub(crate) fn list(plugins: &[Installed]) -> ProviderList {
-    let mut presets: Vec<_> = BUILT_IN
-        .iter()
-        .map(|(label, adapter, endpoint, signup, kinds)| {
-            preset(label, *adapter, endpoint, signup, kinds)
-        })
-        .collect();
-    for plugin in plugins {
-        for provider in &plugin.manifest.providers {
-            let kind = provider
-                .api
-                .as_deref()
-                .and_then(adapters::adapter_of)
-                .unwrap_or(adapters::PLUGIN);
-            let kinds: Vec<ModelKind> = provider.kinds.iter().map(|kind| kind_of(*kind)).collect();
-            let mut row = preset(
-                &provider.name,
-                kind,
-                &provider.endpoint,
-                &provider.signup_url,
-                &kinds,
-            );
-            row.suggested_models.clone_from(&provider.models);
-            if kind == adapters::PLUGIN {
-                row.plugin_id.clone_from(&plugin.manifest.id);
-                row.provider.clone_from(&provider.id);
-            }
-            presets.push(row);
-        }
-        for agent in &plugin.manifest.agents {
-            let Ok((command, args)) = agent.command.resolve(&plugin.dir) else {
-                continue;
-            };
-            presets.push(ProviderPreset {
-                kind: ProviderKind::Agent.into(),
-                label: agent.name.clone(),
+/// The services the host ships with, in the order the owner sees them: the first
+/// preset of each role is the one a new assignment starts from.
+fn built_in() -> [ProviderPreset; 11] {
+    [
+        service(
+            "OpenRouter",
+            adapters::OPENROUTER,
+            "https://openrouter.ai/api/v1",
+            "https://openrouter.ai/keys",
+            LANGUAGE,
+        ),
+        // The host keeps the connection to its own runtime from the start.
+        preset(
+            crate::local::connection(),
+            adapters::LOCAL.settings(),
+            "",
+            EVERY_KIND,
+        ),
+        service(
+            "Anthropic",
+            adapters::ANTHROPIC,
+            "https://api.anthropic.com",
+            "https://console.anthropic.com/",
+            LANGUAGE,
+        ),
+        service(
+            "OpenAI",
+            adapters::OPENAI,
+            "https://api.openai.com/v1",
+            "https://platform.openai.com/api-keys",
+            EVERY_KIND,
+        ),
+        service(
+            "Google Gemini",
+            adapters::GEMINI,
+            "https://generativelanguage.googleapis.com",
+            "https://aistudio.google.com/apikey",
+            &[
+                ModelKind::Language,
+                ModelKind::Synthesis,
+                ModelKind::Transcription,
+            ],
+        ),
+        service(
+            "さくらのAI Engine",
+            adapters::SAKURA,
+            "https://api.ai.sakura.ad.jp/v1",
+            "https://www.sakura.ad.jp/aipf/",
+            EVERY_KIND,
+        ),
+        service(
+            "Ollama（ローカル）",
+            adapters::COMPATIBLE,
+            "http://127.0.0.1:11434/v1",
+            "",
+            LANGUAGE,
+        ),
+        service(
+            "OpenAI 互換",
+            adapters::COMPATIBLE,
+            "http://localhost:8000/v1",
+            "",
+            EVERY_KIND,
+        ),
+        service(
+            "VOICEVOX 互換（URL を指定）",
+            adapters::VOICEVOX,
+            "http://127.0.0.1:50021",
+            "https://voicevox.hiroshiba.jp/",
+            SYNTHESIS,
+        ),
+        service(
+            "Irodori-TTS（ローカル）",
+            adapters::COMPATIBLE,
+            "http://127.0.0.1:8088/v1",
+            "https://github.com/Aratako/Irodori-TTS",
+            SYNTHESIS,
+        ),
+        service(
+            "ローカル Raw STT",
+            adapters::RAW,
+            "http://127.0.0.1:8080",
+            "",
+            TRANSCRIPTION,
+        ),
+    ]
+}
+
+/// The presets of the providers a plugin declares, then those of its agents.
+fn declared(plugin: &Installed) -> impl Iterator<Item = ProviderPreset> {
+    let providers = plugin.manifest.providers.iter().filter_map(|declared| {
+        let adapter = adapters::adapter_of(&declared.api)?;
+        let provider = ModelProvider {
+            adapter: adapter.name.into(),
+            at: PluginProvider {
                 plugin_id: plugin.manifest.id.clone(),
-                provider: agent.id.clone(),
-                command,
-                args,
-                cwd: plugin.dir.to_string_lossy().into_owned(),
+                provider: declared.id.clone(),
                 ..Default::default()
-            });
-        }
-    }
-    ProviderList {
-        presets,
-        ..Default::default()
-    }
+            }
+            .into(),
+            settings: declared.settings.clone().into_iter().collect(),
+            ..Default::default()
+        };
+        Some(preset(
+            template(&declared.name, provider),
+            adapter.settings(),
+            &declared.signup_url,
+            &declared.kinds,
+        ))
+    });
+    let agents = plugin.manifest.agents.iter().filter_map(|agent| {
+        let (program, args) = agent.command.resolve(&plugin.dir).ok()?;
+        let command = Command {
+            program,
+            args,
+            cwd: plugin.dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        Some(ProviderPreset {
+            connection: Some(template(&agent.name, command)).into(),
+            // An agent is the harness the work role runs, and no other.
+            roles: vec![Role::Work.into()],
+            ..Default::default()
+        })
+    });
+    providers.chain(agents)
+}
+
+/// Every service a new connection can start from: the host's own list, then what
+/// the plugins declare.
+pub(crate) fn list<'a>(plugins: impl Iterator<Item = &'a Installed>) -> Vec<ProviderPreset> {
+    built_in()
+        .into_iter()
+        .chain(plugins.flat_map(declared))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use ene_rpc::model_selection::Role;
-
     use super::*;
+    use crate::connection::check;
+    use std::collections::BTreeSet;
 
+    /// Every role has a service to start from, which is one row however many
+    /// roles it serves.
     #[test]
-    fn every_role_has_built_in_presets() {
-        let list = list(&[]);
-        let for_role = |role: Role| {
-            list.presets
-                .iter()
-                .filter(move |row| row.roles.contains(&role.into()))
+    fn every_role_starts_from_a_built_in_service() {
+        let list = list(std::iter::empty());
+        let first = |role: Role| {
+            let row = list.iter().find(|row| row.roles.contains(&role.into()))?;
+            let provider = row.connection.as_option()?.model()?;
+            Some(provider.adapter.as_str())
         };
         for role in ModelKind::Language.roles() {
-            assert_eq!(for_role(role).count(), 8, "{role:?}");
-            assert_eq!(
-                for_role(role).next().map(|row| row.adapter.as_str()),
-                Some("openrouter")
-            );
+            assert_eq!(first(role), Some("openrouter"), "{role:?}");
         }
-        // A service is one row, however many kinds it serves, and any provider that
-        // serves a conversation model serves the quick reply too.
-        let openai: Vec<_> = list
-            .presets
-            .iter()
-            .filter(|row| row.label == "OpenAI")
-            .collect();
-        assert_eq!(openai.len(), 1);
-        for role in [
-            Role::QuickReply,
-            Role::Embedding,
-            Role::Synthesis,
-            Role::Transcription,
-        ] {
-            assert!(openai[0].roles.contains(&role.into()), "{role:?}");
+        for role in [Role::Embedding, Role::Synthesis, Role::Transcription] {
+            assert_eq!(first(role), Some("local"), "{role:?}");
         }
-        // The host's own engine comes first; another VOICEVOX by its URL.
-        assert_eq!(
-            for_role(Role::Synthesis)
-                .next()
-                .map(|row| row.adapter.as_str()),
-            Some(crate::local::ADAPTER)
-        );
-        assert!(for_role(Role::Synthesis).any(|row| row.adapter == "voicevox"));
-        // A local engine that speaks OpenAI's speech protocol sits beside it.
-        let irodori = for_role(Role::Synthesis)
-            .find(|row| row.label == "Irodori-TTS（ローカル）")
-            .expect("irodori");
-        assert_eq!(irodori.adapter, "openai-compatible");
-        // A raw transcription endpoint answers on the path its preset names.
-        let raw = for_role(Role::Transcription)
-            .find(|row| row.adapter == "raw")
-            .expect("raw");
-        assert_eq!(raw.options_json, r#"{"path":"/asr"}"#);
+        let names: BTreeSet<_> = list.iter().map(|row| &*row.connection.name).collect();
+        assert_eq!(names.len(), list.len());
     }
 
-    /// A compatible server says which completion API its options may name, and only
-    /// the host's own runtime names a connection it already keeps.
+    /// The host takes the connection of every preset as it stands, and keeps none
+    /// but the one to its own runtime already.
     #[test]
-    fn a_preset_describes_what_its_connection_may_set() {
-        let list = list(&[]);
-        let compatible = list
-            .presets
-            .iter()
-            .find(|row| row.label == "OpenAI 互換")
-            .expect("compatible");
-        let [api] = compatible.settings.as_slice() else {
-            panic!("one setting");
-        };
-        assert_eq!((api.key.as_str(), api.label.as_str()), ("api", "API"));
-        assert_eq!(api.default_value, "chat");
-        assert_eq!(
-            api.choices
-                .iter()
-                .map(|choice| choice.value.as_str())
-                .collect::<Vec<_>>(),
-            ["chat", "responses"]
-        );
-        assert!(
-            list.presets
-                .iter()
-                .filter(|row| row.adapter == "raw")
-                .all(|row| row.settings.is_empty()),
-            "only a compatible server has settings"
-        );
-        let kept: Vec<_> = list
-            .presets
-            .iter()
-            .filter(|row| !row.connection_id.is_empty())
-            .collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].connection_id, crate::local::CONNECTION_ID);
-        assert_eq!(kept[0].label, "ローカル（ene 管理）");
+    fn every_preset_is_a_connection_the_host_takes() {
+        for row in built_in() {
+            let mut connection = row.connection.into_option().expect("a connection");
+            let kept = connection.model().is_some_and(|model| model.at.is_none());
+            assert_eq!(connection.id.is_empty(), !kept, "{connection:?}");
+            assert!(check(&mut connection).is_ok(), "{connection:?}");
+        }
     }
 }

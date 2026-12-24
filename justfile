@@ -7,8 +7,9 @@ fmt:
     cargo fmt --all
 
 verify:
+    buf lint
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 test:
     cargo nextest run --workspace --locked

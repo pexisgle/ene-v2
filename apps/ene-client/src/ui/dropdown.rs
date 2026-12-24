@@ -1,4 +1,5 @@
 //! Searchable choices for setup and settings.
+
 use gpui::base::StyledExt as _;
 use gpui::component::{
     IndexPath,
@@ -53,7 +54,7 @@ impl SelectItem for Choice {
 }
 
 #[derive(IntoElement)]
-pub(crate) struct Picker<F: Fn(String, &mut Window, &mut App) + 'static> {
+pub(crate) struct Picker<F: Fn(&String, &mut Window, &mut App) + 'static> {
     pub(crate) id: SharedString,
     pub(crate) selected: String,
     pub(crate) placeholder: &'static str,
@@ -61,7 +62,7 @@ pub(crate) struct Picker<F: Fn(String, &mut Window, &mut App) + 'static> {
     pub(crate) on_select: F,
 }
 
-impl<F: Fn(String, &mut Window, &mut App) + 'static> RenderOnce for Picker<F> {
+impl<F: Fn(&String, &mut Window, &mut App) + 'static> RenderOnce for Picker<F> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut hash = DefaultHasher::new();
         self.choices.hash(&mut hash);
@@ -85,7 +86,7 @@ impl<F: Fn(String, &mut Window, &mut App) + 'static> RenderOnce for Picker<F> {
         window.use_keyed_state(("picker-confirm", state.entity_id()), cx, |window, cx| {
             window.subscribe(&state, cx, move |_, event, window, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    (self.on_select)(value.clone(), window, cx);
+                    (self.on_select)(value, window, cx);
                 }
             })
         });

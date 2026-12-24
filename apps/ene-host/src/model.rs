@@ -1,545 +1,461 @@
+//! Models: what the host knows about each, and one request to any of them, whoever
+//! provides it.
+
 pub(crate) mod adapters;
+mod assignment;
 pub(crate) mod catalog;
 mod context;
-mod endpoints;
 pub(crate) mod presets;
-pub(crate) mod protocol;
-mod response;
-mod transport;
-pub(crate) use endpoints::{check_endpoint, receiver};
-pub(crate) use protocol::{Protocol, route};
-
-pub(crate) use response::{
-    Ask, DIALOGUE_TOOL_ROUNDS, ToolOutput, TurnUsage, WORK_TOOL_ROUNDS, leaks_tool_call_markup,
-    provider_error, truncate,
-};
+mod protocol;
+mod server;
+mod settings;
+pub(crate) use assignment::Assignment;
+pub(crate) use protocol::SampleStream;
+pub(crate) use server::Server;
+pub(crate) use settings::Settings;
 
 use crate::{
-    error::{ApiError, invalid},
-    store,
+    connection::{check_endpoint, incomplete},
+    credentials::Credentials,
+    error::{Reason, invalid, reject, status_error},
+    local::{Endpoint, Local, catalog::Engine},
+    plugins::Plugins,
+    voice::Voice,
 };
-use anyhow::{Context, Result, ensure};
-use connectrpc::ErrorCode;
-use ene_core::mind::{Action, Prompt, Role};
+use adapters::{Adapter, Spoken};
+use anyhow::{Result, ensure};
 use ene_rpc::{
-    Connection, ModelSelection, ProviderKind, ReasoningEffort, model_selection::Role as ModelRole,
+    Connection, ModelKind, ModelProvider, ModelSelection, SettingField, model_provider::At,
+    model_selection::Role as ModelRole,
 };
-use futures_util::StreamExt as _;
-use rig_core::{
-    completion::{
-        AssistantContent, AssistantMessage, CacheRetention, CompletionRequest, CompletionResponse,
-        GenerationOptions, Message, OnUnsupported, Reasoning, ToolDefinition,
-    },
-    http_client::DynHttpClient,
-    message::{
-        DocumentSourceKind, Image, ImageMediaType, StopReason, ToolCall, ToolFunction, ToolName,
-        ToolResultContent, UserContent,
-    },
+use protocol::{Protocol, Raw, Rig};
+use rig_core::completion::{
+    CacheRetention, CompletionRequest, CompletionResponse, GenerationOptions, Message,
+    OnUnsupported,
 };
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use rig_core::error::ProviderError;
+use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, UserContent};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) async fn bounded_body(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<bytes::Bytes> {
-    use http_body_util::{BodyExt as _, LengthLimitError, Limited};
-    let body = Limited::new(reqwest::Body::from(response), limit)
-        .collect()
-        .await
-        .map_err(|e| {
-            if e.is::<LengthLimitError>() {
-                anyhow::anyhow!("response body exceeds limit")
-            } else {
-                anyhow::anyhow!("response body could not be read")
-            }
-        })?;
-    Ok(body.to_bytes())
+/// Where Sakura serves its speech API, which is a VOICEVOX engine's protocol.
+const TTS_PATH: &str = "/tts/v1";
+
+/// The most tokens the host asks one reply for.
+const LONGEST_REPLY: u32 = 4_096;
+
+/// The failure one request to a provider ended with, as the host reports it.
+///
+/// Only a fixed word for the kind of failure and the status reach the log: a
+/// provider's reply body can echo the request back.
+pub(crate) fn provider_error(error: impl Into<ProviderError>) -> anyhow::Error {
+    let error = error.into();
+    // The kind tells a refused connection from a bad reply without the reply.
+    let kind = match &error {
+        ProviderError::Http(_) => "transport",
+        ProviderError::Json(_) | ProviderError::Response(_) => "unreadable reply",
+        ProviderError::ProviderResponse(_) => "error reply",
+        ProviderError::InvalidAuthentication(_) => "authentication",
+        _ => "other",
+    };
+    let status = match error {
+        ProviderError::InvalidAuthentication(_) => Some(http::StatusCode::UNAUTHORIZED),
+        ProviderError::ProviderResponse(response) => response.status,
+        _ => None,
+    };
+    tracing::warn!(status = ?status, kind, "provider request failed");
+    status_error(status).into()
 }
 
-pub(super) async fn read_stream(
-    response: rig_core::http_client::StreamingResponse,
-    limit: usize,
-) -> Result<Vec<u8>> {
-    let mut stream = response.into_body();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| anyhow::anyhow!("response body could not be read"))?;
-        ensure!(
-            chunk.len() <= limit - bytes.len(),
-            "response body exceeds limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
+/// The models of every connection: what the host knows about them, and how it
+/// reaches them.
 #[derive(Clone)]
-pub(crate) struct Models {
-    pub(crate) http: reqwest::Client,
-    pub(crate) catalog: catalog::ModelCatalog,
-    /// The VOICEVOX engine every local style is loaded through.
-    pub(crate) voicevox: crate::voice::voicevox::Engine,
-    pub(crate) db: sqlx::SqlitePool,
-    pub(crate) state: std::path::PathBuf,
-    pub mcp: crate::mcp::Pool,
-    pub(crate) processes: crate::plugins::Processes,
-    pub(crate) local: crate::local::Local,
-    /// Credentials already resolved, keyed by the connection and the revision
-    /// it resolved at: a turn reads the keychain once, not once per request.
-    credentials: Arc<parking_lot::Mutex<HashMap<CredentialKey, Option<String>>>>,
+pub(crate) struct Models(Arc<Inner>);
+
+struct Inner {
+    http: reqwest::Client,
+    catalog: catalog::ModelCatalog,
+    /// The keys of the connections, read once per connection and revision.
+    credentials: Credentials,
+    /// The plugins some connections reach a provider of.
+    plugins: Plugins,
+    /// The runtime of the host's own models.
+    local: Local,
     /// What each connection's own server last reported its models' context
     /// windows to be, so a turn does not ask again.
-    windows: context::EndpointWindows,
+    windows: context::Reported,
 }
 
 #[derive(Clone)]
 pub(crate) struct Model {
-    pub selection: ModelSelection,
-    pub connection: Connection,
-    /// The way this model is spoken to, decided once when it was resolved.
-    pub(crate) protocol: Arc<Protocol>,
-    pub(crate) metadata: catalog::ModelMetadata,
-    /// How this assignment uses the model, read once from its `params_json`.
-    pub(crate) params: ene_rpc::ModelParams,
-    input_limit: Option<u32>,
-    pub(crate) http: DynHttpClient,
-    pub(crate) endpoint: String,
-    /// The prompt-cache routing key of the conversation this model serves.
+    pub(crate) selection: ModelSelection,
+    /// The provider this model is reached at, as the connection described it.
+    pub(crate) provider: ModelProvider,
+    /// The way this model is spoken to, and the server it is spoken to through.
+    protocol: Protocol,
+    /// What the assignment says about this model, read once from its settings.
+    pub(crate) settings: Settings,
+    /// Whether a screen frame may be sent with a request.
+    reads_pictures: bool,
+    limits: Limits,
+    /// Where the provider keeps this model's prompt cache: the role, under the
+    /// companion whose conversation it serves.
     cache_key: String,
 }
 
-struct Parts {
-    protocol: Arc<Protocol>,
-    http: DynHttpClient,
-    endpoint: String,
-    metadata: catalog::ModelMetadata,
-    window: context::Resolved,
-    input_limit: Option<u32>,
+/// How much one request to a model may carry, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    /// What the prompt may take.
+    prompt: u32,
+    /// What the reply may take.
+    reply: u32,
 }
 
-/// The connection and the revision a credential was resolved at.
-type CredentialKey = (String, i64);
-
-/// The name a role gives a prompt-cache key, such as `"dialogue"`.
-fn role_name(selection: &ModelSelection) -> String {
-    selection
-        .role
-        .as_known()
-        .map_or("unspecified", ModelRole::name)
-        .to_owned()
+impl Limits {
+    /// The reply gets what the model can say, up to a quarter of the window, and the
+    /// prompt what is left of it, within what the model reads at once.
+    fn of(window: u32, facts: &catalog::Facts) -> Self {
+        let longest = facts.output.unwrap_or(LONGEST_REPLY).min(LONGEST_REPLY);
+        let reply = longest.min(window / 4).max(1);
+        let left = window.saturating_sub(reply);
+        Self {
+            prompt: facts.input.unwrap_or(left).min(left),
+            reply,
+        }
+    }
 }
 
-/// The rig reasoning setting an effort asks for, or `None` when the selection
-/// leaves the model's own default standing.
-fn reasoning(effort: Option<ReasoningEffort>) -> Option<Reasoning> {
-    use rig_core::completion::Effort as RigEffort;
-    Some(match effort? {
-        ReasoningEffort::Off => Reasoning::Off,
-        ReasoningEffort::Minimal => Reasoning::Effort(RigEffort::Minimal),
-        ReasoningEffort::Low => Reasoning::Effort(RigEffort::Low),
-        ReasoningEffort::Medium => Reasoning::Effort(RigEffort::Medium),
-        ReasoningEffort::High => Reasoning::Effort(RigEffort::High),
-        ReasoningEffort::Xhigh => Reasoning::Effort(RigEffort::XHigh),
-        ReasoningEffort::Max => Reasoning::Effort(RigEffort::Max),
-        _ => return None,
-    })
-}
-
-pub(crate) fn text_setting(key: &str, label: &str, default: &str) -> ene_rpc::SettingField {
-    ene_rpc::SettingField {
-        key: key.into(),
-        label: label.into(),
-        r#type: ene_rpc::setting_field::Type::Text.into(),
-        default_value: default.into(),
+/// A screen frame as a request carries it.
+pub(crate) fn picture(frame: &ene_rpc::ScreenFrame) -> Image {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    Image {
+        data: DocumentSourceKind::Base64(STANDARD.encode(&frame.jpeg)),
+        media_type: Some(ImageMediaType::JPEG),
         ..Default::default()
     }
 }
 
+/// The provider a connection reaches models at, and its row of the adapter table.
+pub(crate) fn provider_of(connection: &Connection) -> Result<(Adapter, &ModelProvider)> {
+    let provider = connection
+        .model()
+        .ok_or_else(|| invalid("connection cannot serve this model role"))?;
+    let adapter =
+        Adapter::parse(&provider.adapter).ok_or_else(|| invalid("unknown provider adapter"))?;
+    Ok((adapter, provider))
+}
+
 impl Models {
-    pub(crate) fn new(db: sqlx::SqlitePool, state: std::path::PathBuf) -> Result<Self> {
+    pub(crate) fn new(credentials: Credentials, plugins: Plugins, local: Local) -> Result<Self> {
         let http = crate::net::client_builder()
             .timeout(Duration::from_secs(90))
             .build()?;
-        Ok(Self {
-            db,
-            catalog: catalog::ModelCatalog::default(),
-            mcp: crate::mcp::Pool::default(),
-            voicevox: crate::voice::voicevox::Engine::new(http.clone()),
-            processes: crate::plugins::Processes::default(),
-            local: crate::local::Local::new(&state)?,
-            credentials: Arc::default(),
-            windows: context::EndpointWindows::default(),
-            state,
+        Ok(Self(Arc::new(Inner {
             http,
-        })
+            catalog: catalog::ModelCatalog::default(),
+            credentials,
+            plugins,
+            local,
+            windows: context::Reported::default(),
+        })))
     }
 
-    /// The credential this connection authenticates with, resolved once and
-    /// kept until the connection or its revision changes.
-    pub(crate) async fn credential(&self, connection: &Connection) -> Result<Option<String>> {
-        let key = (connection.id.clone(), connection.revision);
-        if let Some(cached) = self.credentials.lock().get(&key) {
-            return Ok(cached.clone());
+    /// Reads `catalog` as what the host downloaded, so a test names its own rows.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, catalog: rig_core::catalog::Catalog) {
+        self.0.catalog.hold(catalog);
+    }
+
+    /// Keeps what the host knows about public models up to date until it stops.
+    pub(crate) async fn follow_catalog(&self, stop: CancellationToken) {
+        self.0.catalog.refresh(&self.0.http, stop).await;
+    }
+
+    /// Refuses an assignment its connection cannot serve, or that says something
+    /// about its model the model does not take.
+    pub(crate) fn check(&self, connection: &Connection, selection: &ModelSelection) -> Result<()> {
+        // An agent is the harness a work role runs, and reaches a model by itself.
+        if connection.agent().is_some() && selection.role == ModelRole::Work {
+            return Ok(());
         }
-        let secret = self.resolve_credential(connection).await?;
-        self.credentials.lock().insert(key, secret.clone());
-        Ok(secret)
+        crate::settings::check(&self.declared(connection, selection)?, &selection.settings)
     }
 
-    /// Forgets the cached credential of a connection, so the next request reads
-    /// the keychain again.
-    pub(crate) fn forget_credential(&self, connection: &str) {
-        self.credentials
-            .lock()
-            .retain(|(id, _), _| id.as_str() != connection);
-    }
-
-    async fn resolve_credential(&self, connection: &Connection) -> Result<Option<String>> {
-        if let Some(name) = &connection.credential_env {
-            return std::env::var(name).map(Some).map_err(|_| {
-                ApiError(
-                    ErrorCode::Unauthenticated,
-                    "configured environment credential is missing",
-                )
-                .into()
-            });
-        }
-        if !connection.credential_configured {
-            return Ok(None);
-        }
-        let row = sqlx::query_as::<_, (String, String)>(
-            "SELECT destination,slot FROM credentials WHERE connection_id=?",
-        )
-        .bind(&connection.id)
-        .fetch_optional(&self.db)
-        .await?;
-        let account = row
-            .filter(|(destination, _)| {
-                receiver(connection).is_ok_and(|selected| selected == *destination)
-            })
-            .map(|(_, slot)| slot)
-            .ok_or(ApiError(
-                ErrorCode::Unauthenticated,
-                "credential does not match its provider",
-            ))?;
-        let state = self.state.clone();
-        let secret =
-            tokio::task::spawn_blocking(move || crate::keyring::get_secret(&state, &account))
-                .await??;
-        Ok(Some(secret))
-    }
-
-    pub(crate) async fn write_credential(
+    /// What may be said about a model: by an assignment of it, and by a voice when
+    /// it speaks.
+    ///
+    /// The connection's server is asked how long the model's context is, and none
+    /// of the host's own is started for it. An agent reaches a model by itself, so
+    /// nothing may be said about one here.
+    pub(crate) async fn describe(
         &self,
-        account: String,
-        secret: Option<String>,
-    ) -> Result<()> {
-        let state = self.state.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::keyring::set_secret(&state, &account, secret.as_deref())
+        connection: Connection,
+        selection: &ModelSelection,
+    ) -> Result<ene_rpc::ModelSettings> {
+        if connection.agent().is_some() {
+            return Ok(ene_rpc::ModelSettings::default());
+        }
+        let (adapter, provider) = provider_of(&connection)?;
+        let role = selection.role.as_known().unwrap_or_default();
+        if role.kind() == Some(ModelKind::Language)
+            && let Ok(protocol) = self.protocol(&connection, role, None).await
+        {
+            self.learn_window(&connection, &protocol, &selection.model)
+                .await;
+        }
+        let voice = if role == ModelRole::Synthesis {
+            let mut voice = self.voice(adapter, provider, &selection.model).await?;
+            voice.extend(crate::voice::guide_settings());
+            voice
+        } else {
+            Vec::new()
+        };
+        Ok(ene_rpc::ModelSettings {
+            settings: self.declared(&connection, selection)?,
+            voice,
+            ..Default::default()
         })
-        .await??;
-        Ok(())
     }
 
+    /// What a voice may say to the engine of a speech model: what its adapter
+    /// declares, unless the plugin that brings the engine knows better.
+    async fn voice(
+        &self,
+        adapter: Adapter,
+        provider: &ModelProvider,
+        model: &str,
+    ) -> Result<Vec<SettingField>> {
+        let declared = match provider.plugin() {
+            Some(plugin) => self.0.plugins.voice(plugin).await?,
+            None => Vec::new(),
+        };
+        Ok(if declared.is_empty() {
+            adapter.voice(model)
+        } else {
+            declared
+        })
+    }
+
+    /// The fields an assignment may hold, declared from what the host already
+    /// knows: this runs on the actor too, where no request may wait.
+    fn declared(
+        &self,
+        connection: &Connection,
+        selection: &ModelSelection,
+    ) -> Result<Vec<SettingField>> {
+        let (adapter, _) = provider_of(connection)?;
+        let role = selection.role.as_known().unwrap_or_default();
+        let facts = self.facts(adapter, &selection.model);
+        let window = self.window(connection, &selection.model, None);
+        Ok(settings::fields(
+            role,
+            adapter,
+            &selection.model,
+            &facts,
+            window,
+        ))
+    }
+
+    /// What an assignment says about its model.
+    fn settings(&self, connection: &Connection, selection: &ModelSelection) -> Result<Settings> {
+        let (adapter, _) = provider_of(connection)?;
+        let facts = self.facts(adapter, &selection.model);
+        let declared = self.declared(connection, selection)?;
+        Ok(Settings::of(&declared, &facts, &selection.settings))
+    }
+
+    /// Reaches the model a selection names on its connection, starting the server
+    /// of one the host runs itself.
     pub(crate) async fn model(
         &self,
         selection: ModelSelection,
         connection: Connection,
     ) -> Result<Model> {
-        if connection.kind != ProviderKind::Model {
-            return Err(invalid("connection cannot serve this model role"));
-        }
         if !connection.enabled {
-            return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
+            return Err(reject(Reason::ProviderDisabled));
         }
-        let adapter = adapters::Adapter::parse(&connection.adapter)
-            .ok_or_else(|| invalid("unknown provider adapter"))?;
-        // The host's own runtime starts a server for its model, which is a
-        // different wait from reaching one already running.
-        if adapter == adapters::LOCAL {
-            return self.local_model(selection, connection).await;
+        let (adapter, provider) = provider_of(&connection)?;
+        let role = selection.role.as_known().unwrap_or_default();
+        let running = match adapter.spoken {
+            Spoken::Local => Some(self.0.local.serve(&selection.model, role).await?),
+            _ => None,
+        };
+        let protocol = self.protocol(&connection, role, running).await?;
+        let settings = self.settings(&connection, &selection)?;
+        if settings.window.is_none() && role.kind() == Some(ModelKind::Language) {
+            self.learn_window(&connection, &protocol, &selection.model)
+                .await;
         }
-        let speech = selection.role.as_known() == Some(ModelRole::Synthesis);
-        let endpoint = adapter.base(&connection, speech)?;
-        let credential = self.credential(&connection).await?;
-        let http = DynHttpClient::new(transport::ConnectionHttp::new(
-            &connection,
-            &endpoint,
-            credential.as_deref(),
-            self.http.clone(),
-        )?);
-        let base = endpoint.as_str().trim_end_matches('/').to_owned();
-        let protocol = Arc::new(
-            adapter
-                .protocol(self, &connection, &base, speech, None)
-                .await?,
-        );
-        let params = ene_rpc::ModelParams::of(&selection);
-        let known = self.catalog.index();
-        let mut metadata =
-            self.catalog
-                .metadata(&connection, &selection.model, params.image_input, &known);
-        metadata.embedding_dimensions =
-            adapter.embedding_width(&connection.endpoint, &selection.model);
-        let language = selection
-            .role
-            .as_known()
-            .and_then(ModelRole::kind)
-            .is_some_and(|role| role == ene_rpc::ModelKind::Language);
-        let window = self
-            .window(
-                &connection,
-                &selection.model,
-                &params,
-                language.then(|| context::Sizing::new(&connection, &base, &http, &self.windows)),
-                &known,
-            )
-            .await;
-        // A catalog row may cap input below the window the model was sized
-        // with; the smaller of the two is what a request may carry.
-        let input_limit = self
-            .catalog
-            .context(&connection, &selection.model)
-            .map_or(window.tokens, |limit| limit.min(window.tokens));
-        Ok(self.assemble(
+        let window = self.window(&connection, &selection.model, settings.window);
+        let facts = self.facts(adapter, &selection.model);
+        tracing::debug!(model = %selection.model, ?window, "model context window");
+        Ok(Model {
+            cache_key: role.name().to_owned(),
+            // The person's answer wins either way.
+            reads_pictures: settings.pictures.unwrap_or(facts.pictures),
+            limits: Limits::of(window.tokens, &facts),
+            provider: provider.clone(),
+            settings,
             selection,
-            connection,
-            Parts {
-                protocol,
-                http,
-                endpoint: base,
-                metadata,
-                window,
-                input_limit: Some(input_limit),
-            },
-        ))
+            protocol,
+        })
     }
 
-    /// A model on the host's local runtime: its server is started on first use
-    /// and reached on loopback with the key the host gave it.
-    async fn local_model(
+    /// How the models of a connection are spoken to in `role`: through the server
+    /// they are reached at, which is `running` for one the host started.
+    async fn protocol(
+        &self,
+        connection: &Connection,
+        role: ModelRole,
+        running: Option<Endpoint>,
+    ) -> Result<Protocol> {
+        let (adapter, provider) = provider_of(connection)?;
+        let speech = role == ModelRole::Synthesis;
+        // The host's own servers take the key the host gave them.
+        let (base, key) = match &running {
+            Some(running) => (running.base(), running.key.clone()),
+            None => {
+                let mut base = self.address(provider).await?;
+                if adapter.spoken == Spoken::Sakura && speech {
+                    base.set_path(TTS_PATH);
+                }
+                let key = self.0.credentials.key(connection).await?;
+                (base.to_string(), key)
+            }
+        };
+        let spec = running.as_ref().map(|running| running.spec);
+        let http = self.0.http.clone();
+        let server = Server::new(adapter, &base, key.as_deref(), http, running)?;
+        let voice = if speech {
+            self.voice(adapter, provider, "").await?
+        } else {
+            Vec::new()
+        };
+        let rig = |rig| Protocol::Rig(Box::new(rig));
+        Ok(match adapter.spoken {
+            Spoken::Voicevox => Protocol::Voicevox(server),
+            Spoken::Raw => Protocol::Raw(Raw::new(server, provider)),
+            Spoken::Sakura if speech => Protocol::Voicevox(server),
+            Spoken::Sakura => rig(Rig::sakura(server)),
+            Spoken::Native { vendor, key_check } => {
+                rig(Rig::native(server, vendor, key_check, voice)?)
+            }
+            Spoken::Local if spec.is_some_and(|spec| spec.engine == Engine::Voicevox) => {
+                Protocol::Voicevox(server)
+            }
+            Spoken::Compatible | Spoken::Local => {
+                rig(Rig::compatible(server, provider, spec, voice))
+            }
+        })
+    }
+
+    /// The address a provider answers at. One a plugin brings runs once this is
+    /// known.
+    async fn address(&self, provider: &ModelProvider) -> Result<url::Url> {
+        let (plugins, credentials) = (&self.0.plugins, &self.0.credentials);
+        match &provider.at {
+            Some(At::Endpoint(url)) => check_endpoint(url),
+            Some(At::Plugin(plugin)) => check_endpoint(&plugins.reach(credentials, plugin).await?),
+            None => Err(incomplete()),
+        }
+    }
+
+    /// The models a connection offers for `role`, in the order its server lists them.
+    pub(crate) async fn list(
+        &self,
+        role: ModelRole,
+        connection: Connection,
+    ) -> Result<Vec<ene_rpc::ModelInfo>> {
+        let (adapter, _) = provider_of(&connection)?;
+        if adapter.spoken == Spoken::Local {
+            return Ok(self.0.local.models(role).await);
+        }
+        let protocol = self.protocol(&connection, role, None).await?;
+        let ids = protocol.models().await?.into_iter();
+        Ok(ids
+            .map(|id| ene_rpc::ModelInfo {
+                id,
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    /// The voices a speech model speaks in, which starts the engine of one the
+    /// host runs itself: only a running one knows them.
+    pub(crate) async fn voices(
         &self,
         selection: ModelSelection,
         connection: Connection,
-    ) -> Result<Model> {
-        let spec = crate::local::catalog::spec(&selection.model)
-            .ok_or_else(|| invalid("unknown local model"))?;
-        let running = self
-            .local
-            .ensure(&selection.model, &CancellationToken::new())
-            .await?;
-        use crate::local::catalog::Engine;
-        let base = match spec.engine {
-            Engine::Whisper | Engine::Voicevox => running.url.clone(),
-            Engine::Llama | Engine::Speech => format!("{}/v1", running.url),
-        };
-        let endpoint = url::Url::parse(&base)?;
-        // Every request this model makes holds the server it reaches: the model
-        // outliving a request keeps nothing running.
-        let http = DynHttpClient::new(
-            transport::ConnectionHttp::new(
-                &connection,
-                &endpoint,
-                running.key.as_deref(),
-                self.http.clone(),
-            )?
-            .serving(Some(running)),
-        );
-        let protocol = Arc::new(
-            adapters::LOCAL
-                .protocol(self, &connection, &base, false, Some(spec.engine))
-                .await?,
-        );
-        // A model the host runs itself reads pictures when its engine holds
-        // them: the person may turn that off, but no setting gives an engine
-        // what it does not have.
-        let params = ene_rpc::ModelParams::of(&selection);
-        let metadata = catalog::ModelMetadata {
-            image_input: spec.serves(crate::local::catalog::Use::Vision)
-                && params.image_input != Some(false),
-            embedding_dimensions: spec.dimensions,
-            ..Default::default()
-        };
-        // The host starts the engine with the context its catalog gives the
-        // model; a number the person typed overrules what the prompt may use.
-        let window = context::defined(params.context_window, spec.context);
-        Ok(self.assemble(
-            selection,
-            connection,
-            Parts {
-                protocol,
-                http,
-                endpoint: base,
-                metadata,
-                window,
-                input_limit: None,
-            },
-        ))
+    ) -> Result<Vec<ene_rpc::VoiceInfo>> {
+        self.model(selection, connection)
+            .await?
+            .protocol
+            .voices()
+            .await
     }
 
-    fn assemble(&self, selection: ModelSelection, connection: Connection, parts: Parts) -> Model {
-        let Parts {
-            protocol,
-            http,
-            endpoint,
-            mut metadata,
-            window,
-            input_limit,
-        } = parts;
-        metadata.context_window = window.tokens;
-        metadata.context_source = window.source;
-        tracing::debug!(
-            model = %selection.model,
-            window = window.tokens,
-            source = window.source.name(),
-            "model context window"
-        );
-        Model {
-            cache_key: role_name(&selection),
-            params: ene_rpc::ModelParams::of(&selection),
-            selection,
-            connection,
-            metadata,
-            input_limit,
-            protocol,
-            http,
-            endpoint,
+    /// Asks the connection's server how long the context of `model` is, unless it
+    /// already said. Only a server on OpenAI's protocol can be asked.
+    async fn learn_window(&self, connection: &Connection, protocol: &Protocol, model: &str) {
+        let compatible = provider_of(connection).is_ok_and(|(adapter, _)| adapter.is_compatible());
+        if let Protocol::Rig(rig) = protocol
+            && compatible
+        {
+            self.0.windows.ask(connection, rig.server(), model).await;
         }
     }
 
-    /// The models `connection` offers for `role`, each with the settings it
-    /// takes. The host's own runtime lists its catalog, downloaded or not,
-    /// without starting any of it.
-    pub(crate) async fn list(
-        &self,
-        role: Option<ModelRole>,
-        connection: Connection,
-    ) -> Result<Vec<ene_rpc::ModelInfo>> {
-        let role = role.filter(|role| *role != ModelRole::Unspecified);
-        let adapter = adapters::Adapter::parse(&connection.adapter);
-        if adapter == Some(adapters::LOCAL) {
-            return Ok(match role {
-                Some(role) => self.local.models(role).await,
-                None => Vec::new(),
-            });
-        }
-        let selection = ModelSelection {
-            role: role.unwrap_or(ModelRole::Unspecified).into(),
-            connection_id: connection.id.clone(),
-            ..Default::default()
+    /// What is known about `model` on a connection of `adapter`.
+    fn facts(&self, adapter: Adapter, model: &str) -> catalog::Facts {
+        let vendor = match adapter.spoken {
+            Spoken::Local => {
+                let spec = crate::local::catalog::spec(model);
+                return spec.map_or_else(Default::default, Into::into);
+            }
+            Spoken::Native { vendor, .. } => Some(vendor),
+            _ => None,
         };
-        let model = self.model(selection, connection.clone()).await?;
-        let ids = model.models().await?;
-        // A language model is listed with the context window the host would
-        // use for it, which the settings show beside the number a person may
-        // type; no other role reads a context.
-        let language = role
-            .and_then(ModelRole::kind)
-            .is_some_and(|kind| kind == ene_rpc::ModelKind::Language);
-        let sizing = language.then(|| {
-            context::Sizing::new(
-                &model.connection,
-                &model.endpoint,
-                &model.http,
-                &self.windows,
-            )
-        });
-        let params = ene_rpc::ModelParams::default();
-        let known = self.catalog.index();
-        let mut listed = Vec::with_capacity(ids.len());
-        for id in ids {
-            let metadata = self.catalog.metadata(&connection, &id, None, &known);
-            let width = adapter.map_or(0, |adapter| {
-                adapter.embedding_width(&connection.endpoint, &id)
-            });
-            let window = match language {
-                true => Some(self.window(&connection, &id, &params, sizing, &known).await),
-                false => None,
-            };
-            listed.push(ene_rpc::ModelInfo {
-                settings: role.map_or_else(Vec::new, |role| {
-                    fields(
-                        role,
-                        &self.catalog.reasoning_levels(&connection, &id),
-                        width,
-                    )
-                }),
-                image_input: metadata.image_input,
-                embedding_dimensions: width,
-                context_window: window.map_or(0, |window| window.tokens),
-                context_source: window
-                    .map_or(ene_rpc::ContextSource::Unspecified, |window| {
-                        window.source.rpc()
-                    })
-                    .into(),
-                id,
-                ..Default::default()
-            });
-        }
-        Ok(listed)
+        self.0.catalog.facts(vendor, model)
     }
 
-    /// The context window `model` is used with on `connection`, and where the
-    /// host learned it: the number on the assignment, what the connection's
-    /// server reports, the catalog's, then the default.
-    async fn window(
-        &self,
-        connection: &Connection,
-        model: &str,
-        params: &ene_rpc::ModelParams,
-        sizing: Option<context::Sizing<'_>>,
-        known: &catalog::ModelIndex,
-    ) -> context::Resolved {
-        // A listing resolves no window for the connection itself, whose
-        // selection names no model.
-        if model.is_empty() {
-            return context::resolve(params.context_window, None, None);
-        }
-        let row = self.catalog.context_window(connection, model);
-        // A vendor the catalog maps is answered by its own row; a model only
-        // some other provider lists, which is what a gateway serves, is looked
-        // for by id.
-        let catalog = match row {
-            Some(window) => Some(window),
-            None if catalog::vendor(connection).is_none() => known.window(model),
-            None => None,
-        };
-        let endpoint = match sizing {
-            Some(sizing) => sizing.endpoint(model).await,
-            None => None,
-        };
-        context::resolve(params.context_window, endpoint, catalog)
+    /// The window `model` is used with, and who said so: the person who `typed` a
+    /// number, the connection's server, or what is known about the model.
+    fn window(&self, connection: &Connection, model: &str, typed: Option<u32>) -> context::Window {
+        let known = provider_of(connection)
+            .ok()
+            .and_then(|(adapter, _)| self.facts(adapter, model).window);
+        context::Window::of(typed, self.0.windows.window(connection, model), known)
     }
 }
 
 impl Model {
-    /// The name a trace reports this model's protocol by.
-    pub(crate) fn protocol(&self) -> &'static str {
-        self.protocol.name()
-    }
-
-    /// Routes this model's prompt cache to `companion`'s conversation, so one
-    /// companion's prefix is never looked up under another's.
-    pub(crate) fn cached_for(mut self, companion: &str) -> Self {
-        self.cache_key = format!("{companion}:{}", role_name(&self.selection));
-        self
-    }
-
     /// The portable generation options every request of this model carries.
-    fn options(&self) -> GenerationOptions {
+    pub(crate) fn options(&self) -> GenerationOptions {
         let options = GenerationOptions::default()
             .cache(CacheRetention::Short)
             .cache_key(self.cache_key.clone())
             .on_unsupported(OnUnsupported::Ignore);
-        match reasoning(Some(self.params.effort())) {
-            Some(reasoning) => options.reasoning(reasoning),
+        match self.settings.depth {
+            Some(depth) => options.reasoning(depth),
             None => options,
         }
     }
 
-    pub(crate) async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+    /// One generation, forwarding its text as it arrives when a listener is
+    /// listening: the deltas of one reply add up to the whole of it.
+    pub(crate) async fn reply(
+        &self,
+        request: &CompletionRequest,
+        written: Option<&mpsc::UnboundedSender<String>>,
+    ) -> Result<CompletionResponse> {
+        self.protocol
+            .reply(&self.selection.model, request, written)
+            .await
+    }
+
+    async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
         let response = self.reply(&request, None).await?;
         ensure!(
             !response.stop().is_failure(),
@@ -559,384 +475,251 @@ impl Model {
         frame: Option<&ene_rpc::ScreenFrame>,
     ) -> Result<String> {
         let mut request = CompletionRequest::new(input).options(self.options());
-        if let Some(frame) = frame.filter(|_| self.metadata.image_input) {
-            use base64::Engine as _;
-            let image = Image {
-                data: DocumentSourceKind::Base64(
-                    base64::engine::general_purpose::STANDARD.encode(&frame.jpeg),
-                ),
-                media_type: Some(ImageMediaType::JPEG),
-                ..Default::default()
-            };
-            if let Some(Message::User { content }) =
+        if let Some(frame) = frame.filter(|_| self.reads_pictures)
+            && let Some(Message::User { content }) =
                 request.chat_history.last_mut().map(Arc::make_mut)
-            {
-                content.push(UserContent::Image(image));
-            }
+        {
+            content.push(UserContent::Image(picture(frame)));
         }
         request
             .chat_history
             .insert(0, Arc::new(Message::system(system)));
-        request.max_tokens = Some(self.output_limit().unwrap_or(4096).min(4096));
+        request.max_tokens = Some(self.limits.reply.into());
         let output = self.complete(request).await?.text();
         ensure!(!output.trim().is_empty(), "provider returned no text");
         Ok(output)
     }
 
-    /// The speakers this speech model offers and the settings a voice may
-    /// carry, with the two every engine takes: how a spoken reply is written,
-    /// and what the display leaves out of it.
-    pub(crate) async fn voices(&self) -> Result<ene_rpc::VoiceCatalog> {
-        let mut catalog = self.protocol.voices(self).await?;
-        catalog.settings.extend([
-            text_setting(
-                "speech_guide",
-                "発言の書き方の指示（対話モデルに渡す）",
-                ene_core::speech_guide::PLAIN_TEXT,
-            ),
-            text_setting(
-                "speech_markup",
-                "表示から除く書き方（angle・square・emoji をカンマ区切り）",
-                "",
-            ),
-        ]);
-        Ok(catalog)
-    }
-
-    pub(crate) async fn models(&self) -> Result<Vec<String>> {
-        self.protocol.models(self).await
-    }
-
     /// Embeds stored text: memories, documents and probes.
-    pub(crate) async fn embed(
-        &self,
-        inputs: Vec<String>,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<f64>>> {
-        self.embed_as(inputs, false, cancel).await
+    pub(crate) async fn embed(&self, inputs: Vec<String>) -> Result<Vec<Vec<f64>>> {
+        self.embed_as(inputs, false).await
     }
 
     /// Embeds a search query, which some models expect worded apart from the
     /// documents it is compared with.
-    pub(crate) async fn embed_query(
-        &self,
-        inputs: Vec<String>,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<f64>>> {
-        self.embed_as(inputs, true, cancel).await
+    pub(crate) async fn embed_query(&self, inputs: Vec<String>) -> Result<Vec<Vec<f64>>> {
+        self.embed_as(inputs, true).await
     }
 
-    async fn embed_as(
-        &self,
-        inputs: Vec<String>,
-        query: bool,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<f64>>> {
-        // The operator may pin the width a model should answer with; zero means
-        // the provider decides, and recall reads the width from the answer.
-        let dimensions = usize::try_from(self.params.dimensions()).unwrap_or(0);
-        let pinned = (dimensions > 0).then_some(dimensions);
+    async fn embed_as(&self, inputs: Vec<String>, query: bool) -> Result<Vec<Vec<f64>>> {
+        // A width nobody pinned is the provider's to decide, and recall reads it
+        // from the answer.
+        let pinned = self.settings.dimensions;
         let count = inputs.len();
         let vectors = self
             .protocol
-            .embed(self, inputs, query, pinned, cancel)
+            .embed(&self.selection.model, inputs, query, pinned)
             .await?;
-        response::validate_embeddings(&vectors, count, pinned)?;
+        validate_embeddings(&vectors, count, pinned)?;
         Ok(vectors)
     }
 
-    fn output_limit(&self) -> Option<u64> {
-        (self.metadata.max_output_tokens > 0)
-            .then_some(u64::from(self.metadata.max_output_tokens.min(4096)))
+    /// One sentence of speech, in the pieces the engine produces it in.
+    pub(crate) fn samples<'a>(&'a self, text: &'a str, voice: &'a Voice) -> SampleStream<'a> {
+        self.protocol
+            .samples(&self.selection.model, &self.settings, text, voice)
     }
 
-    /// How many tokens of a prompt this model may be given: what its window
-    /// holds, less what a reply may take, and no more than it reads at once.
-    pub(crate) fn budget(&self) -> usize {
-        let input = self.input_limit.unwrap_or(context::DEFAULT_CONTEXT_WINDOW);
-        let available = if self.metadata.context_window > 0 {
-            let reserve = self
-                .output_limit()
-                .unwrap_or(1024)
-                .min(u64::from(self.metadata.context_window / 4)) as u32;
-            input.min(self.metadata.context_window.saturating_sub(reserve))
-        } else {
-            input
-        };
-        available as usize
-    }
-}
-
-#[cfg(test)]
-mod body_tests {
-    use super::*;
-    use bytes::Bytes;
-
-    #[tokio::test]
-    async fn streamed_bodies_may_reach_the_limit_but_never_exceed_it() -> Result<()> {
-        let response = || {
-            let chunks = ["ab", "cd"]
-                .map(|text| Ok::<_, std::io::Error>(Bytes::from_static(text.as_bytes())));
-            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
-                futures_util::stream::iter(chunks),
-            )))
-        };
-        assert_eq!(bounded_body(response(), 4).await?, "abcd");
-        assert!(bounded_body(response(), 3).await.is_err());
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod windows {
-    use super::*;
-
-    /// A stub server answering an OpenAI model list with `body`, as the
-    /// gateway a work model is reached on would.
-    async fn gateway(body: serde_json::Value) -> Result<(String, tokio::task::JoinHandle<()>)> {
-        let router = axum::Router::new().route(
-            "/v1/models",
-            axum::routing::get(move || {
-                let body = body.clone();
-                async move { axum::Json(body) }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base = format!("http://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move {
-            let _served: std::io::Result<()> = axum::serve(listener, router).await;
-        });
-        Ok((base, server))
+    /// Whether the engine takes a whole utterance as it is written, which
+    /// [`Self::converse`] then tells it.
+    pub(crate) fn converses(&self) -> bool {
+        self.protocol.converses()
     }
 
-    async fn assign(
-        models: &Models,
-        role: ModelRole,
-        id: &str,
-        endpoint: &str,
-        params: &str,
-    ) -> Result<Model> {
-        models
-            .model(
-                ModelSelection {
-                    role: role.into(),
-                    connection_id: "harbor".into(),
-                    model: id.into(),
-                    params_json: params.into(),
-                    ..Default::default()
-                },
-                Connection {
-                    id: "harbor".into(),
-                    revision: 1,
-                    kind: ProviderKind::Model.into(),
-                    adapter: "openai-compatible".into(),
-                    endpoint: endpoint.into(),
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
+    /// A whole utterance, told as its `sentences` are written and heard as the
+    /// engine speaks it.
+    pub(crate) fn converse<'a>(
+        &'a self,
+        sentences: mpsc::UnboundedReceiver<String>,
+        voice: &'a Voice,
+    ) -> SampleStream<'a> {
+        self.protocol
+            .converse(&self.selection.model, &self.settings, sentences, voice)
+    }
+
+    /// Loads the style one voice needs before the first sentence arrives.
+    pub(crate) async fn warm(&self, voice: &Voice) {
+        self.protocol.warm(voice).await;
+    }
+
+    /// What was said in `pcm`, which is at the rate transcription engines expect.
+    pub(crate) async fn transcribe(&self, pcm: &[u8]) -> Result<String> {
+        self.protocol
+            .transcribe(&self.selection.model, &self.settings, pcm)
             .await
+    }
+
+    /// How many tokens of a prompt this model may be given.
+    pub(crate) fn budget(&self) -> usize {
+        self.limits.prompt as usize
+    }
+
+    /// The most tokens one reply of this model may take.
+    pub(crate) fn reply_limit(&self) -> u64 {
+        self.limits.reply.into()
+    }
+
+    /// Whether a screen frame may be sent with a request.
+    pub(crate) fn reads_pictures(&self) -> bool {
+        self.reads_pictures
+    }
+}
+
+/// The vectors an embedding model answered with, refused unless it answered
+/// every input with one finite vector, all of them in one space of the width
+/// the operator pinned when they pinned one.
+fn validate_embeddings(vectors: &[Vec<f64>], count: usize, pinned: Option<usize>) -> Result<()> {
+    let width = vectors.first().map_or(0, Vec::len);
+    ensure!(
+        count == vectors.len()
+            && (1..=8192).contains(&width)
+            && pinned.is_none_or(|n| n == width)
+            && vectors
+                .iter()
+                .all(|v| v.len() == width && v.iter().all(|x| (*x as f32).is_finite())),
+        "invalid embedding response"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        local,
+        testing::{answers, connection_to, models, provider, selection, serve},
+    };
+    use anyhow::Context as _;
+    use axum::{Json, Router, routing::get};
+    use catalog::Facts;
+    use context::{Source, Window};
+    use serde_json::{Value, json};
+
+    /// A gateway which lists `models`, and a connection to it.
+    async fn gateway(models: Value) -> Result<(impl Sized, Connection)> {
+        let list = async move || Json(json!({"data": models}));
+        let (serving, base) = serve(Router::new().route("/v1/models", get(list))).await?;
+        let provider = provider("openai-compatible", &format!("{base}/v1"));
+        Ok((serving, connection_to("harbor", provider)))
     }
 
     #[tokio::test]
     async fn a_gateway_sizes_its_model_and_a_typed_number_overrules_it() -> Result<()> {
-        let (base, server) = gateway(serde_json::json!({"data":[
-            {"id":"deepseek-v4.1-flash-1017","context_length":131072}
-        ]}))
-        .await?;
-        let state = tempfile::tempdir()?;
-        let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
-        let models = Models::new(db, state.path().to_owned())?;
-        let model = "deepseek-v4.1-flash-1017";
-        let endpoint = format!("{base}/v1");
-        // No vendor maps this connection, so its own list is what sizes the model:
-        // room for the tool definitions a work run carries, where the default would
-        // have refused the run.
-        let sized = assign(&models, ModelRole::Work, model, &endpoint, "").await?;
-        assert_eq!(sized.metadata.context_window, 131_072);
-        assert_eq!(sized.metadata.context_source, context::Source::Endpoint);
-        assert_eq!(sized.budget(), 131_072 - 1_024);
-        assert!(sized.budget() > 23_000);
-        // The number a person typed wins over everything.
-        let typed = assign(
-            &models,
-            ModelRole::Work,
-            model,
-            &endpoint,
-            r#"{"context_window":32768}"#,
-        )
-        .await?;
-        assert_eq!(typed.metadata.context_window, 32_768);
-        assert_eq!(typed.metadata.context_source, context::Source::Manual);
-        assert_eq!(typed.budget(), 32_768 - 1_024);
-        server.abort();
+        let listed = json!([{"id": "deepseek-v4.1-flash-1017", "context_length": 131_072}]);
+        let (_serving, connection) = gateway(listed).await?;
+        let models = models().await?;
+        let chosen = selection(ModelRole::Work, "harbor", "deepseek-v4.1-flash-1017");
+        // The rows the id is filed under name a reply limit, so that much of the
+        // window is kept for one.
+        let sized = models.model(chosen.clone(), connection.clone()).await?;
+        assert_eq!(sized.budget(), 131_072 - 4_096);
+        let typed = ModelSelection {
+            settings: answers(&[("context_window", "32768")]),
+            ..chosen
+        };
+        let typed = models.model(typed, connection).await?;
+        assert_eq!(typed.budget(), 32_768 - 4_096);
         Ok(())
     }
 
-    /// A server that names no window, and one that answers nothing at all, leave the
-    /// default standing.
     #[tokio::test]
-    async fn a_silent_server_leaves_the_default_window() -> Result<()> {
-        let (base, server) = gateway(serde_json::json!({"data":[{"id":"silent"}]})).await?;
-        let state = tempfile::tempdir()?;
-        let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
-        let models = Models::new(db, state.path().to_owned())?;
-        let endpoint = format!("{base}/v1");
-        let silent = assign(&models, ModelRole::Work, "silent", &endpoint, "").await?;
-        assert_eq!(
-            silent.metadata.context_window,
-            context::DEFAULT_CONTEXT_WINDOW
-        );
-        assert_eq!(silent.metadata.context_source, context::Source::Default);
-        assert_eq!(
-            silent.budget(),
-            context::DEFAULT_CONTEXT_WINDOW as usize - 1_024
-        );
-        // A server that answers nothing at all costs the default too.
-        let (unrouted, unreachable) = gateway(serde_json::json!({})).await?;
-        let answered = assign(
-            &models,
-            ModelRole::Work,
-            "silent",
-            &format!("{unrouted}/v1"),
-            "",
-        )
-        .await?;
-        assert_eq!(
-            answered.metadata.context_window,
-            context::DEFAULT_CONTEXT_WINDOW
-        );
-        assert_eq!(answered.metadata.context_source, context::Source::Default);
-        // A model that reads no context is never asked about.
-        let embedded = assign(&models, ModelRole::Embedding, "silent", &endpoint, "").await?;
-        assert_eq!(embedded.metadata.context_source, context::Source::Default);
-        server.abort();
-        unreachable.abort();
+    async fn a_server_that_names_no_window_leaves_the_default() -> Result<()> {
+        let models = models().await?;
+        let default =
+            Limits::of(context::DEFAULT_CONTEXT_WINDOW, &Facts::default()).prompt as usize;
+        for listed in [json!([{"id": "silent"}]), Value::Null] {
+            let (_serving, connection) = gateway(listed).await?;
+            let chosen = selection(ModelRole::Work, "harbor", "silent");
+            let silent = models.model(chosen, connection).await?;
+            assert_eq!(silent.budget(), default);
+        }
         Ok(())
     }
-}
 
-#[cfg(test)]
-#[tokio::test]
-async fn each_adapter_is_spoken_to_by_the_protocol_its_kind_names() -> Result<()> {
-    let state = tempfile::tempdir()?;
-    let db = sqlx::SqlitePool::connect_lazy("sqlite::memory:")?;
-    let models = Models::new(db, state.path().to_owned())?;
-    let model = |adapter: &str, endpoint: &str, options: &str| {
-        models.model(
-            ModelSelection {
-                role: ModelRole::Dialogue.into(),
-                model: "gpt-6-luna".into(),
-                ..Default::default()
-            },
-            Connection {
-                kind: ProviderKind::Model.into(),
-                adapter: adapter.into(),
-                endpoint: endpoint.into(),
-                options_json: options.into(),
-                enabled: true,
-                ..Default::default()
-            },
-        )
-    };
-    // OpenAI keeps its native provider wherever its URL points, such as a proxy that
-    // mirrors it, and one Rig cannot speak natively is reached on OpenAI's protocol.
-    let cases = [
-        ("openai", "https://api.openai.com/v1", "openai"),
-        ("openai", "https://openai-proxy.example/v1", "openai"),
-        ("openai-compatible", "http://127.0.0.1:18765/v1", "openai"),
-        (
-            "gemini",
-            "https://generativelanguage.googleapis.com",
-            "gemini",
-        ),
-        ("anthropic", "https://api.anthropic.com", "openai"),
-    ];
-    for (adapter, endpoint, protocol) in cases {
-        let resolved = model(adapter, endpoint, "").await?;
-        assert_eq!(
-            resolved.protocol.name(),
-            protocol,
-            "{adapter} at {endpoint}"
-        );
+    /// A turn cannot wait for the server, so it sizes its history from what the
+    /// server told the last time it was asked, and the settings show the same.
+    #[tokio::test]
+    async fn a_window_is_known_once_its_server_told_it() -> Result<()> {
+        let listed = json!([{"id": "gateway-model", "context_length": 128_000}]);
+        let (_serving, connection) = gateway(listed).await?;
+        let models = models().await?;
+        let window = || models.window(&connection, "gateway-model", None);
+        assert_eq!(window().source, Source::Default);
+        let chosen = selection(ModelRole::Work, "harbor", "gateway-model");
+        let shown = models.describe(connection.clone(), &chosen).await?.settings;
+        let told = Window {
+            tokens: 128_000,
+            source: Source::Endpoint,
+        };
+        assert_eq!(window(), told);
+        let field = shown.iter().find(|field| field.key == "context_window");
+        let field = field.context("a language role names its window")?;
+        assert_eq!(field.default_value, "128000");
+        Ok(())
     }
-    // An adapter the host knows nothing about is refused where it always was, and so
-    // is a compatible server whose options name an API it cannot be asked for.
-    let unknown = model("openai-dialect", "https://harbor.example/v1", "").await;
-    assert_eq!(
-        unknown.err().map(|error| error.to_string()),
-        Some("unknown provider adapter".to_owned())
-    );
-    let broken = model(
-        "openai-compatible",
-        "http://127.0.0.1:18765/v1",
-        r#"{"api":"soap"}"#,
-    )
-    .await;
-    assert!(broken.is_err());
-    Ok(())
-}
 
-/// The settings a model takes in `role`: how deeply it reasons when it offers
-/// levels, the width an embedding returns, and the language speech is heard
-/// in. Each is saved under its key in the assignment's `params_json`.
-pub(crate) fn fields(
-    role: ModelRole,
-    levels: &[ReasoningEffort],
-    dimensions: u32,
-) -> Vec<ene_rpc::SettingField> {
-    use ene_rpc::{SettingChoice, SettingField, setting_field::Type};
-    const EFFORTS: [(ReasoningEffort, &str, &str); 7] = [
-        (ReasoningEffort::Off, "off", "オフ"),
-        (ReasoningEffort::Minimal, "minimal", "最小"),
-        (ReasoningEffort::Low, "low", "低"),
-        (ReasoningEffort::Medium, "medium", "中"),
-        (ReasoningEffort::High, "high", "高"),
-        (ReasoningEffort::Xhigh, "xhigh", "特高"),
-        (ReasoningEffort::Max, "max", "最大"),
-    ];
-    let choice = |value: &str, label: &str| SettingChoice {
-        value: value.into(),
-        label: label.into(),
-        ..Default::default()
-    };
-    let mut fields = Vec::new();
-    if role.reasons() && !levels.is_empty() {
-        fields.push(SettingField {
-            key: "reasoning_effort".into(),
-            label: "推論の深さ".into(),
-            r#type: Type::Choice.into(),
-            choices: std::iter::once(choice("", "既定"))
-                .chain(
-                    EFFORTS
-                        .iter()
-                        .filter(|(effort, ..)| levels.contains(effort))
-                        .map(|(_, value, label)| choice(value, label)),
-                )
-                .collect(),
-            ..Default::default()
-        });
+    /// What a voice may say is known without its engine: describing one of the
+    /// host's own speech models starts nothing, and only a speech model has any.
+    #[tokio::test]
+    async fn a_voice_is_described_without_its_engine() -> Result<()> {
+        let models = models().await?;
+        let voice = async |role| -> Result<Vec<String>> {
+            let chosen = selection(role, "local", "voicevox");
+            let described = models.describe(local::connection(), &chosen).await?;
+            Ok(described.voice.into_iter().map(|field| field.key).collect())
+        };
+        let known = [
+            "speed",
+            "pitch",
+            "intonation",
+            "volume",
+            "speech_guide",
+            "speech_markup",
+        ];
+        assert_eq!(voice(ModelRole::Synthesis).await?, known);
+        assert_eq!(voice(ModelRole::Dialogue).await?, Vec::<String>::new());
+        Ok(())
     }
-    if role == ModelRole::Embedding {
-        fields.push(SettingField {
-            key: "dimensions".into(),
-            label: "次元数".into(),
-            r#type: Type::Number.into(),
-            default_value: if dimensions == 0 {
-                String::new()
-            } else {
-                dimensions.to_string()
-            },
-            ..Default::default()
-        });
+
+    /// The prompt and the reply share the window, whatever the model could say.
+    #[test]
+    fn a_prompt_and_its_reply_fit_the_window_together() {
+        let (input, output) = (Some(8_000), Some(1_000));
+        for (window, input, output, prompt, reply) in [
+            (32_768, None, None, 32_768 - 4_096, 4_096),
+            // A model that says less leaves more to read.
+            (32_768, None, output, 32_768 - 1_000, 1_000),
+            // One that reads less than its window at once is given no more.
+            (32_768, input, None, 8_000, 4_096),
+            // A small window keeps three quarters for the prompt.
+            (8_192, None, None, 8_192 - 2_048, 2_048),
+        ] {
+            let facts = Facts {
+                input,
+                output,
+                ..Default::default()
+            };
+            assert_eq!(Limits::of(window, &facts), Limits { prompt, reply });
+        }
     }
-    if role == ModelRole::Transcription {
-        fields.push(SettingField {
-            key: "language".into(),
-            label: "言語（例: ja）".into(),
-            r#type: Type::Text.into(),
-            ..Default::default()
-        });
+
+    /// Vectors that answer the wrong number of inputs, in more than one space, of
+    /// a width nobody asked for, or with a value that is not finite, are refused
+    /// before anything stores them.
+    #[test]
+    fn vectors_are_one_for_each_input_and_of_one_space() {
+        assert!(validate_embeddings(&[vec![1., 2.]], 1, Some(2)).is_ok());
+        for (vectors, count, pinned) in [
+            (vec![], 1, None),
+            (vec![vec![1.], vec![2.]], 1, None),
+            (vec![vec![1.]], 1, Some(2)),
+            (vec![vec![]], 1, None),
+            (vec![vec![1.], vec![1., 2.]], 2, None),
+            (vec![vec![0.; 8193]], 1, None),
+            (vec![vec![f64::MAX]], 1, None),
+            (vec![vec![f64::NAN]], 1, None),
+        ] {
+            assert!(validate_embeddings(&vectors, count, pinned).is_err());
+        }
     }
-    fields
 }

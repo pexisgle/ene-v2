@@ -1,271 +1,315 @@
-//! Connection settings are organized by the task the user is performing.
+//! `モデルの提供元`, `MCP サーバー` and `外部エージェント`: what the host reaches
+//! outside itself. They are one list of connections, told apart by what each
+//! one reaches.
 
-use super::*;
-use crate::ui::widgets::ButtonStyle;
+mod form;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ConnectionPage {
-    #[default]
-    Providers,
-    Models,
-    Local,
-    Mcp,
-    Host,
+use super::{
+    controls::{action, button, more, on},
+    host,
+    sheet::{confirm, edit},
+    tell,
+};
+use crate::ui::{TagVariant, icons::Icon, pill};
+use ene_rpc::{
+    self as w, ErrorReason, mcp_server::Transport, model_provider::At, model_selection::Role,
+};
+use form::{ConnectionForm, Reach};
+use gpui::{
+    App, ParentElement as _, SharedString, Styled as _,
+    base::StyledExt as _,
+    component::{
+        menu::PopupMenuItem,
+        setting::{SettingField, SettingGroup, SettingItem},
+        switch::Switch,
+    },
+    div,
+};
+use std::rc::Rc;
+
+pub(super) fn providers(cx: &App) -> Vec<SettingGroup> {
+    page("提供元を追加", &[Reach::Model], cx)
 }
 
-impl ConnectionPage {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Providers => "プロバイダー",
-            Self::Models => "モデル割り当て",
-            Self::Local => "ローカルモデル",
-            Self::Mcp => "MCP",
-            Self::Host => "ホスト",
-        }
-    }
+pub(super) fn mcp_servers(cx: &App) -> Vec<SettingGroup> {
+    page("サーバーを追加", &[Reach::Http, Reach::Stdio], cx)
+}
 
-    fn includes(self, connection: &w::Connection) -> bool {
-        match connection.kind.as_known() {
-            kind if is_mcp(kind) => self == Self::Mcp,
-            _ => self == Self::Providers,
-        }
+pub(super) fn agents(cx: &App) -> Vec<SettingGroup> {
+    page("エージェントを追加", &[Reach::Agent], cx)
+}
+
+/// The connections that reach something in one of `ways`, and the button that
+/// adds another.
+fn page(add: &'static str, ways: &'static [Reach], cx: &App) -> Vec<SettingGroup> {
+    let saved = host(cx).settings.connections.iter();
+    let listed =
+        saved.filter(|connection| Reach::of(connection).is_some_and(|reach| ways.contains(&reach)));
+    let rows = listed.map(|connection| row(connection, cx));
+    let new = ways[0];
+    vec![
+        SettingGroup::new().items(rows),
+        SettingGroup::new().item(action(add, "追加", move |cx| {
+            let form = ConnectionForm::blank(new, &host(cx).settings.presets);
+            edit(form, cx);
+        })),
+    ]
+}
+
+/// One connection: how its last check went, its switch, and what can be done
+/// with it.
+fn row(connection: &w::Connection, cx: &App) -> SettingItem {
+    let checked = check(&host(cx).settings, connection);
+    let shown = Rc::new(connection.clone());
+    let field = SettingField::render(move |_, _, _| {
+        let id = &shown.id;
+        let (tone, word) = checked;
+        let switch = Switch::new(SharedString::from(format!("connection-{id}")))
+            .checked(shown.enabled)
+            .accessibility_label(shown.name.clone())
+            .on_change({
+                let shown = shown.clone();
+                move |on, _, cx| {
+                    let connection = w::Connection {
+                        enabled: *on,
+                        ..(*shown).clone()
+                    };
+                    put(connection, None, cx);
+                }
+            });
+        let configure = button(format!("connection-edit-{id}"), &shown.name, "編集").on_click(on(
+            &shown,
+            |connection, cx| {
+                let form = ConnectionForm::of(connection, &host(cx).settings.presets);
+                edit(form, cx);
+            },
+        ));
+        let menu = shown.clone();
+        div()
+            .h_flex()
+            .gap_2()
+            .children((shown.enabled).then(|| pill(tone, word)))
+            .child(switch)
+            .child(configure)
+            .child(more(id, &shown.name, move || commands(&menu)))
+    });
+    SettingItem::new(connection.name.clone(), field).description(reached(connection))
+}
+
+/// Where a connection goes, in the words of its row.
+pub(super) fn reached(connection: &w::Connection) -> String {
+    if let Some(command) = connection.command() {
+        return format!("{} {}", command.program, command.args.join(" "));
+    }
+    if let Some(Transport::Http(http)) = connection.mcp().and_then(|mcp| mcp.transport.as_ref()) {
+        return http.url.clone();
+    }
+    match connection.model().and_then(|model| model.at.as_ref()) {
+        Some(At::Endpoint(url)) => url.clone(),
+        Some(At::Plugin(from)) => format!("プラグイン {}", from.plugin_id),
+        None => "ホストが自分でモデルを動かします。".to_owned(),
     }
 }
 
-pub(super) fn navigation(settings: &Settings, theme: &Theme, cx: &Context<Window>) -> gpui::Div {
-    use ConnectionPage::*;
-    div()
-        .flex_none()
-        .v_flex()
-        .gap(px(14.))
-        .px(px(24.))
-        .pt(px(20.))
-        .child(widgets::title("接続", theme).text_size(px(22.)))
-        .child(
-            div()
-                .w_full()
-                .h_flex()
-                .border_b_1()
-                .border_color(theme.border)
-                .children([Providers, Models, Local, Mcp, Host].map(|page| {
-                    let active = settings.connection_page == page;
-                    let press = widgets::deferred(cx, move |window, _, cx| {
-                        if window.editor().connection_page != page {
-                            window.editor().show_connections(page);
-                            cx.notify();
-                        }
-                    });
-                    gpui::base::Button::new(gpui::SharedString::from(format!("nav-{page:?}")))
-                        .accessibility_label(page.label())
-                        .selected(active)
-                        .px(px(10.))
-                        .py(px(8.))
-                        .text_sm()
-                        .font_weight(if active {
-                            gpui::FontWeight::BOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            theme.accent_soft_fg
-                        } else {
-                            theme.ink_muted
-                        })
-                        .border_b_2()
-                        .border_color(if active {
-                            theme.accent
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|style| style.bg(theme.bg_blush))
-                        .focus_visible(|style| style.bg(theme.accent_soft))
-                        .child(page.label())
-                        .on_click(move |_, gpui, cx| press(gpui, cx))
-                })),
-        )
+/// How the last check of `connection` went. A check of a revision it has left
+/// says nothing about the one here.
+fn check(settings: &w::Settings, connection: &w::Connection) -> (TagVariant, &'static str) {
+    let now = (&connection.id, connection.revision);
+    let mut checks = settings.last_checks.iter();
+    let Some(check) = checks.find(|check| (&check.connection_id, check.connection_revision) == now)
+    else {
+        return (TagVariant::Secondary, "未確認");
+    };
+    let Some(failure) = check.failure else {
+        return (TagVariant::Success, "確認済み");
+    };
+    let word = match failure.as_known().unwrap_or_default() {
+        ErrorReason::ProviderRejectedCredentials => "認証エラー",
+        ErrorReason::ProviderDenied => "アクセス拒否",
+        ErrorReason::ProviderRateLimited => "利用制限",
+        ErrorReason::ProviderRejectedRequest | ErrorReason::ProviderHasNoModel => "設定エラー",
+        _ => "接続エラー",
+    };
+    (TagVariant::Danger, word)
 }
 
-pub(super) fn render(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    studio: Studio<'_>,
-    cx: &Context<Window>,
-) -> AnyElement {
-    use ConnectionPage::*;
-    let theme = Theme::strawberry_milk();
-    let page = settings.connection_page;
-    if page == Host {
-        return remote::card(settings, studio.connected, cx);
-    }
-    if !studio.connected {
-        return empty_state(
-            "ホストに接続していません",
-            "接続すると、ホストに保存した設定を編集できます。",
-            Some(widgets::action_button(
-                "offline-host",
-                "ホスト接続を開く",
-                Tone::Soft,
-                cx,
-                |window, _, cx| {
-                    window.editor().show_connections(Host);
-                    cx.notify();
-                },
-            )),
-            &theme,
+fn commands(connection: &Rc<w::Connection>) -> Vec<PopupMenuItem> {
+    let danger = |label| PopupMenuItem::new(label).icon(Icon::Trash).danger();
+    let verify = PopupMenuItem::new("接続を確認").icon(Icon::Gauge);
+    let verify = verify.on_click(on(connection, |connection, cx| {
+        let request = probe(connection);
+        tell(cx, async move |clients| {
+            clients.settings.probe(request).await
+        });
+    }));
+    let forget = danger("キーを削除").on_click(on(connection, |connection, cx| {
+        let connection = connection.clone();
+        let detail = "次の認証にはキーの再登録が必要です。";
+        confirm(
+            "API キーを削除しますか？",
+            detail,
+            "削除する",
+            cx,
+            move |cx| {
+                put(connection.clone(), Some(String::new()), cx);
+            },
         );
-    }
-    if page == Local {
-        return local_models::page(settings, cx);
-    }
-    if page == Models {
-        return snapshot
-            .companions
-            .iter()
-            .find(|row| row.id == studio.companion_id)
-            .map_or_else(
-                || {
-                    empty_state(
-                        "コンパニオンが選ばれていません",
-                        "コンパニオンを選ぶと、用途ごとにモデルを指定できます。",
-                        None,
-                        &theme,
-                    )
-                },
-                |companion| {
-                    if companion.models.is_empty()
-                        && !settings
-                            .data
-                            .connections
-                            .iter()
-                            .any(|c| c.enabled && Providers.includes(c))
-                    {
-                        empty_state(
-                            "モデルの接続先がありません",
-                            "プロバイダーを追加するか、登録済みの接続先を有効にしてください。",
-                            Some(widgets::action_button(
-                                "models-open-providers",
-                                "プロバイダーを開く",
-                                Tone::Soft,
-                                cx,
-                                |window, _, cx| {
-                                    window.show_connections(Providers);
-                                    cx.notify();
-                                },
-                            )),
-                            &theme,
-                        )
-                    } else {
-                        roles::table(settings, companion, &theme, cx)
-                    }
-                },
-            );
-    }
-    if settings.pending_connection_write.is_some() {
-        return div()
-            .py(px(16.))
-            .text_sm()
-            .child("接続先を保存しています…")
-            .into_any_element();
-    }
-    if settings.creating(Form::Provider) {
-        return provider_form::new_form(settings, &theme, cx);
-    }
-    let mut rows = settings
-        .data
-        .connections
-        .iter()
-        .filter(|connection| page.includes(connection))
-        .peekable();
-    let mut body = div().v_flex().w_full().gap(px(12.));
-    let (title, empty_title, help) = match page {
-        Providers => (
-            "登録したプロバイダー",
-            "プロバイダーを追加しましょう",
-            "対話モデルや音声サービスの接続先を登録します。",
-        ),
-        Mcp => (
-            "MCP サーバー",
-            "MCP サーバーは未登録です",
-            "サーバーを追加して、作業モデルが使えるツールを選びます。",
-        ),
-        Models | Local | Host => unreachable!(),
-    };
-    let add = add_button(page, cx);
-    if rows.peek().is_some() {
-        body = body
-            .child(widgets::section_heading(title, add, &theme))
-            .children(rows.map(|connection| connection_row::row(settings, connection, &theme, cx)));
-    } else {
-        body = body.child(empty_state(empty_title, help, add, &theme));
-    }
-    body.into_any_element()
+    }));
+    let delete = danger("削除").on_click(on(connection, |connection, cx| {
+        let id = w::Id {
+            id: connection.id.clone(),
+            ..Default::default()
+        };
+        let detail = format!(
+            "{} の設定と、保存した API キーを削除します。",
+            connection.name
+        );
+        confirm(
+            "接続先を削除しますか？",
+            detail,
+            "削除する",
+            cx,
+            move |cx| {
+                let id = id.clone();
+                tell(cx, async move |clients| {
+                    clients.settings.delete_connection(id).await
+                });
+            },
+        );
+    }));
+    let forget = connection.in_keychain().then_some(forget);
+    [Some(verify), forget, Some(delete)]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
-/// Opens the connection editor for a new provider or MCP server.
-fn add_button(page: ConnectionPage, cx: &Context<Window>) -> Option<AnyElement> {
-    use ConnectionPage::*;
-    let (id, label, kind) = match page {
-        Providers => ("new-provider", "プロバイダーを追加", w::ProviderKind::Model),
-        Mcp => ("new-mcp", "MCP を追加", w::ProviderKind::McpStdio),
-        _ => return None,
+/// Asks whether a saved connection answers, and what an MCP server offers.
+fn probe(connection: &w::Connection) -> w::ProbeRequest {
+    w::ProbeRequest {
+        target: Some(w::probe_request::Target::ConnectionId(
+            connection.id.clone(),
+        )),
+        ..Default::default()
+    }
+}
+
+/// Saves a connection, and its key when `secret` says what becomes of it.
+fn put(connection: w::Connection, secret: Option<String>, cx: &App) {
+    let change = w::ConnectionChange {
+        connection: Some(connection).into(),
+        secret,
+        ..Default::default()
     };
-    Some(widgets::action_button(
-        id,
-        label,
-        ButtonStyle::new(Tone::Primary).icon(Icon::Plus),
-        cx,
-        move |window, gpui, cx| {
-            let settings = window.editor();
+    tell(cx, async move |clients| {
+        clients.settings.put_connection(change).await
+    });
+}
+
+/// The preset of the service `connection` reaches, which says what it can do.
+fn preset_of<'a>(
+    presets: &'a [w::ProviderPreset],
+    connection: &w::Connection,
+) -> Option<&'a w::ProviderPreset> {
+    let model = connection.model()?;
+    let service = (&model.adapter, model.plugin());
+    let mut presets = presets.iter();
+    presets.find(|preset| {
+        let offered = preset.connection.model();
+        offered.is_some_and(|offered| (&offered.adapter, offered.plugin()) == service)
+    })
+}
+
+/// Whether `connection` can serve `role`: it is on, and its service has models
+/// for the role.
+pub(super) fn serves(
+    presets: &[w::ProviderPreset],
+    connection: &w::Connection,
+    role: Role,
+) -> bool {
+    let preset = preset_of(presets, connection);
+    connection.enabled && preset.is_some_and(|preset| preset.roles.contains(&role.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connection to the model provider `adapter`, or to the one the plugin
+    /// `from` brings.
+    fn model(adapter: &str, from: Option<&str>) -> w::Connection {
+        let at = from.map(|plugin| w::PluginProvider {
+            plugin_id: plugin.into(),
+            provider: "tts".into(),
+            ..Default::default()
+        });
+        w::Connection {
+            enabled: true,
+            target: w::ModelProvider {
+                adapter: adapter.into(),
+                at: at.map(Into::into),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    /// Only a service that has models for a role can be assigned to it, and only
+    /// while its connection is on.
+    #[test]
+    fn a_connection_serves_the_roles_its_service_has_models_for() {
+        let speaks = |connection| w::ProviderPreset {
+            connection: Some(connection).into(),
+            roles: vec![Role::Synthesis.into()],
+            ..Default::default()
+        };
+        let presets = [
+            speaks(model("voicevox", None)),
+            speaks(model("openai-compatible", Some("speech"))),
+        ];
+        let agent = w::Connection {
+            enabled: true,
+            target: w::Command::default().into(),
+            ..Default::default()
+        };
+        for (mut connection, served) in [
+            (agent, false),
+            (model("voicevox", None), true),
+            (model("openai-compatible", Some("speech")), true),
+            (model("openai-compatible", None), false),
+            (model("openai-compatible", Some("missing")), false),
+        ] {
+            assert_eq!(
+                serves(&presets, &connection, Role::Synthesis),
+                served,
+                "{connection:?}"
+            );
+            assert!(!serves(&presets, &connection, Role::Dialogue));
+            connection.enabled = false;
+            assert!(!serves(&presets, &connection, Role::Synthesis));
+        }
+    }
+
+    /// A check says how the connection was when it was made, not how it is after
+    /// a change.
+    #[test]
+    fn a_changed_connection_counts_as_unchecked() {
+        let settings = w::Settings {
+            last_checks: vec![w::ConnectionCheck {
+                connection_id: "one".into(),
+                connection_revision: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (revision, word) in [(2, "確認済み"), (3, "未確認")] {
             let connection = w::Connection {
-                kind: kind.into(),
-                enabled: true,
-                mcp_tools: is_mcp(Some(kind))
-                    .then(|| w::McpToolScope {
-                        all: true,
-                        ..Default::default()
-                    })
-                    .into(),
+                id: "one".into(),
+                revision,
                 ..Default::default()
             };
-            settings.open(
-                Form::Provider,
-                String::new(),
-                provider_form::specs(&connection),
-                gpui,
-                cx,
-            );
-            settings.connection = connection;
-            settings.expanded_connection = None;
-            cx.notify();
-        },
-    ))
-}
-
-fn empty_state(
-    title: &'static str,
-    hint: &'static str,
-    action: Option<AnyElement>,
-    theme: &Theme,
-) -> AnyElement {
-    div()
-        .w_full()
-        .v_flex()
-        .items_center()
-        .gap(px(12.))
-        .py(px(36.))
-        .px(px(16.))
-        .rounded(px(14.))
-        .bg(theme.bg_blush)
-        .child(crate::ui::icons::icon(Icon::Plug, 26., theme.accent))
-        .child(widgets::title(title, theme).text_lg())
-        .child(div().text_sm().text_color(theme.ink_muted).child(hint))
-        .children(action)
-        .into_any_element()
-}
-
-pub(super) fn is_mcp(kind: Option<w::ProviderKind>) -> bool {
-    matches!(
-        kind,
-        Some(w::ProviderKind::McpHttp | w::ProviderKind::McpStdio)
-    )
+            assert_eq!(check(&settings, &connection).1, word);
+        }
+    }
 }

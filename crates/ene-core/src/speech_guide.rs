@@ -5,8 +5,6 @@
 //! language model should be told and which tags to hide from what the listener
 //! reads. The defaults suit a model that reads plain text only.
 
-use serde_json::{Map, Value};
-
 /// What a model that reads plain text only asks the language model for.
 pub const PLAIN_TEXT: &str =
     "発言はそのまま音声で読み上げられるため、Markdown・絵文字・記号の装飾は使いません。";
@@ -59,33 +57,21 @@ impl Default for SpeechGuide {
 }
 
 impl SpeechGuide {
-    /// The guide a voice's settings describe: `speech_guide` replaces the
-    /// instructions (an empty one adds none), and `speech_markup` lists the
-    /// markup to hide, as `angle`, `square` and `emoji` separated by commas.
-    pub fn from_params(params: &Map<String, Value>) -> Self {
-        let mut guide = Self::default();
-        if let Some(text) = params.get("speech_guide").and_then(Value::as_str) {
-            text.trim().clone_into(&mut guide.instructions);
+    /// The guide a voice's two texts describe: `guide` replaces the instructions,
+    /// and `markup` lists what to hide, as `angle`, `square` and `emoji`
+    /// separated by commas.
+    pub fn new(guide: &str, markup: &str) -> Self {
+        Self {
+            instructions: guide.trim().to_owned(),
+            markup: markup.split(',').filter_map(Markup::parse).collect(),
         }
-        if let Some(names) = params.get("speech_markup").and_then(Value::as_str) {
-            guide.markup = names.split(',').filter_map(Markup::parse).collect();
-        }
-        guide
-    }
-
-    /// `text` without the markup this guide hides.
-    pub fn strip(&self, text: &str) -> String {
-        let mut filter = MarkupFilter::new(self);
-        let mut shown = filter.push(text);
-        shown.push_str(&filter.finish());
-        shown
     }
 }
 
 /// Hides markup from streamed text. A tag still being written is held back
 /// until it closes, so the listener never sees half of one.
 #[derive(Clone, Debug)]
-pub struct MarkupFilter {
+pub(crate) struct MarkupFilter {
     markup: Vec<Markup>,
     pending: String,
 }
@@ -93,8 +79,14 @@ pub struct MarkupFilter {
 /// The longest run after `<` or `[` still taken for a tag.
 const MAX_TAG: usize = 64;
 
+/// Whether `text` starts a tag that is still being written.
+pub(crate) fn is_open_tag(text: &str) -> bool {
+    let closer = text.chars().next().and_then(Markup::closer);
+    closer.is_some_and(|(_, close)| text.len() <= MAX_TAG && !text.contains(close))
+}
+
 impl MarkupFilter {
-    pub fn new(guide: &SpeechGuide) -> Self {
+    pub(crate) fn new(guide: &SpeechGuide) -> Self {
         Self {
             markup: guide.markup.clone(),
             pending: String::new(),
@@ -102,7 +94,7 @@ impl MarkupFilter {
     }
 
     /// The part of `delta` the listener may read now.
-    pub fn push(&mut self, delta: &str) -> String {
+    pub(crate) fn push(&mut self, delta: &str) -> String {
         if self.markup.is_empty() {
             return delta.to_owned();
         }
@@ -131,7 +123,7 @@ impl MarkupFilter {
 
     /// What is still held back at the end of the reply: a tag that never
     /// closed is shown as it was written.
-    pub fn finish(&mut self) -> String {
+    pub(crate) fn finish(&mut self) -> String {
         std::mem::take(&mut self.pending)
     }
 }
@@ -146,33 +138,45 @@ mod tests {
     use super::*;
 
     fn guide(markup: &str) -> SpeechGuide {
-        let params = serde_json::json!({"speech_markup": markup});
-        SpeechGuide::from_params(params.as_object().unwrap())
+        SpeechGuide::new(PLAIN_TEXT, markup)
+    }
+
+    /// `text` as the listener reads it, through a filter that sees the whole
+    /// reply.
+    fn shown(guide: &SpeechGuide, text: &str) -> String {
+        let mut filter = MarkupFilter::new(guide);
+        let mut shown = filter.push(text);
+        shown.push_str(&filter.finish());
+        shown
     }
 
     #[test]
     fn the_default_asks_for_plain_text_and_hides_nothing() {
-        let guide = SpeechGuide::from_params(&Map::new());
+        let guide = SpeechGuide::default();
         assert_eq!(guide.instructions, PLAIN_TEXT);
         assert_eq!(
-            guide.strip("<happy>はい[laughs]😊"),
+            shown(&guide, "<happy>はい[laughs]😊"),
             "<happy>はい[laughs]😊"
         );
     }
 
     #[test]
     fn a_voice_replaces_the_instructions_and_names_its_markup() {
-        let params = serde_json::json!({"speech_guide": " [laughs] で笑う ", "speech_markup": "square, emoji, other"});
-        let guide = SpeechGuide::from_params(params.as_object().unwrap());
+        let guide = SpeechGuide::new(" [laughs] で笑う ", "square, emoji, other");
         assert_eq!(guide.instructions, "[laughs] で笑う");
         assert_eq!(guide.markup, [Markup::Square, Markup::Emoji]);
+        // A voice that asks for nothing adds no instruction at all.
+        assert_eq!(SpeechGuide::new("", "").instructions, "");
     }
 
     #[test]
     fn only_the_named_markup_is_hidden() {
-        assert_eq!(guide("angle").strip("<happy>はい[laughs]"), "はい[laughs]");
         assert_eq!(
-            guide("square,emoji").strip("<happy>はい[laughs]😊"),
+            shown(&guide("angle"), "<happy>はい[laughs]"),
+            "はい[laughs]"
+        );
+        assert_eq!(
+            shown(&guide("square,emoji"), "<happy>はい[laughs]😊"),
             "<happy>はい"
         );
     }
@@ -191,6 +195,6 @@ mod tests {
         assert_eq!(filter.push("1 <"), "1 ");
         assert_eq!(filter.finish(), "<");
         let long = format!("<{}", "a".repeat(MAX_TAG + 1));
-        assert_eq!(guide("angle").strip(&long), long);
+        assert_eq!(shown(&guide("angle"), &long), long);
     }
 }

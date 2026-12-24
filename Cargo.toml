@@ -5,10 +5,10 @@ members = [
     "crates/ene-core",
     "crates/ene-platform-os",
     "crates/ene-rpc",
+    "crates/ene-sidecar",
     "crates/ene-vrm-wgpu",
     "crates/ene-workspace",
     "host-plugins/web-search",
-    "plugins/examples/native-echo",
 ]
 resolver = "3"
 
@@ -21,6 +21,7 @@ publish = false
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -33,6 +34,8 @@ large_futures = "warn"
 too_many_lines = "warn"
 cognitive_complexity = "warn"
 rest_pat_in_fully_bound_structs = "warn"
+# A module `name` is `name.rs`, with its parts in `name/`.
+mod_module_files = "warn"
 # Each `unsafe` block holds one operation and states its invariant in a
 # `// SAFETY:` comment.
 undocumented_unsafe_blocks = "deny"
@@ -50,58 +53,107 @@ inefficient_to_string = "warn"
 needless_pass_by_value = "warn"
 
 [workspace.dependencies]
+agent-client-protocol = "5.6.1"
 anyhow = "1"
+apple-native-keyring-store = "1"
 async-stream = "0.3"
 axum = "0.8"
 base64 = "0.23"
 buffa = { version = "0.9", features = ["json"] }
+bytemuck = "1"
 bytes = "1"
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
 cap-tempfile = "4.0.3"
 clap = { version = "4.6", features = ["derive", "env"] }
 connectrpc = { version = "0.9", default-features = false, features = ["json"] }
+connectrpc-build = "0.9"
+cpal = "0.18"
 croner = { version = "5", default-features = false, features = ["jiff"] }
 data-url = "0.3"
+directories = "6"
+dunce = "1"
+earshot = "2.0.0"
+embed-resource = "3"
 ene-core = { path = "crates/ene-core" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-rpc = { path = "crates/ene-rpc" }
+ene-sidecar = { path = "crates/ene-sidecar" }
 ene-vrm-wgpu = { path = "crates/ene-vrm-wgpu" }
 ene-workspace = { path = "crates/ene-workspace" }
+exwlshellev = "0.21.4"
+flate2 = "1.1"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+getrandom = "0.4"
+glam = "0.34"
 globset = "0.4"
-gpui = { package = "gpui-kit", version = "0.12.0" }
+gltf = { version = "1.4", default-features = false }
+gpui = { package = "gpui-kit", version = "1.1.0" }
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
+ignore = "0.4"
+image = { version = "0.25", default-features = false }
+io-lifetimes = "3"
 jiff = "1"
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
-# naga and wgpu follow the wgpu that gpui-kit renders with, so the client
-# links one copy. Raise them together with gpui-kit.
-naga = { version = "30", default-features = false }
+keyring-core = "1"
+ksni = "0.3.8"
+lazy-regex = "3.6"
+# naga and wgpu follow the wgpu that gpui-kit renders with on Linux, so the
+# client links one copy. Raise them together with gpui-kit.
+naga = { version = "31", default-features = false }
+ort = { version = "2.0.0-rc.15", default-features = false }
 parking_lot = "0.13"
+percent-encoding = "2"
+petgraph = { version = "0.8.3", default-features = false }
 pollster = "1"
+private-fs = "0.2.1"
 process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+raw-window-handle = "0.6"
+realfft = "3.5"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "multipart", "query"] }
+reqwest-websocket = "0.6"
 rig-core = { version = "0.47.1", default-features = false }
 rig-reqwest = { version = "0.47.1", features = ["rustls"] }
+rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rquickjs = "0.15"
 rubato = "5.1"
-rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "which-command"] }
-rtrb = "0.4"
-rustix = { version = "1", features = ["fs", "process"] }
+rustls-platform-verifier = "0.7"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+sonora = "0.3.0"
+sqlx = { version = "0.9.1", default-features = false }
+subtle = "2"
+sysinfo = { version = "0.40", default-features = false }
+tar = "0.4"
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["macros", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"
+tracing-subscriber = "0.3"
+tray-icon = { version = "0.28", default-features = false }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-wgpu = { version = "30", default-features = false }
+walkdir = "2"
+wayland-client = "0.31"
+wayland-protocols = "0.32"
+wayland-protocols-wlr = "0.3"
+wgpu = { version = "31", default-features = false }
+which = "8"
+windows = "0.101"
+windows-native-keyring-store = "1"
+winit = { version = "0.30", default-features = false }
+x11rb = "0.14"
+xcap = { version = "0.9.10", default-features = false }
+zbus = "6.6"
+zbus-secret-service-keyring-store = "1"
+zip = { version = "9", default-features = false }
 
 [profile.dev]
 opt-level = 1

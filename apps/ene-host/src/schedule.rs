@@ -1,14 +1,22 @@
+//! Schedules: what a companion is asked to do later, once or again and again.
+
 use crate::{
     actor::{Actor, id, now},
-    error::invalid,
+    error::{invalid, required},
     inbox,
-    model::truncate,
+    tools::Arguments,
 };
 use anyhow::Result;
 use croner::{Cron, errors::CronError};
 use ene_core::event::Event;
-use serde_json::{Map, Value, json};
-use sqlx::FromRow;
+use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::{FromRow, SqliteConnection};
+
+/// The most bytes one instruction may take.
+const INSTRUCTION_BYTES: usize = 8_000;
 
 #[derive(FromRow)]
 struct Schedule {
@@ -20,14 +28,45 @@ struct Schedule {
     due: i64,
 }
 
+/// What the `schedule` tool asks for: one action, and what it needs.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ScheduleCall {
+    action: Action,
+    /// The schedule to delete, for `delete`.
+    id: Option<String>,
+    /// What the companion should do, for `create`.
+    instruction: Option<String>,
+    /// A local date and time for a once-only schedule, for `create`.
+    at: Option<String>,
+    /// A cron expression for a repeating schedule, for `create`.
+    cron: Option<String>,
+    /// The time zone of `at` or `cron`; the person's own when left out.
+    zone: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    List,
+    Create,
+    Delete,
+}
+
+impl Arguments for ScheduleCall {
+    /// Listing changes nothing, so only creating or deleting claims the
+    /// utterance.
+    fn acts(&self) -> bool {
+        !matches!(self.action, Action::List)
+    }
+}
+
 pub(crate) async fn schedule_tool(
     actor: &Actor,
     companion: &str,
-    args: &Map<String, Value>,
+    call: ScheduleCall,
 ) -> Result<String> {
-    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
-    match text("action") {
-        "list" => {
+    match call.action {
+        Action::List => {
             let rows: Vec<Schedule> = sqlx::query_as(
                 "SELECT * FROM schedules WHERE companion_id=? ORDER BY due LIMIT 100",
             )
@@ -38,56 +77,74 @@ pub(crate) async fn schedule_tool(
                     "id": row.id, "instruction": row.instruction, "cron": row.cron, "zone": row.zone, "due": row.due,
                 })).collect::<Vec<_>>())?)
         }
-        "delete" => {
+        Action::Delete => {
+            let id = required(call.id, "schedule delete requires an id")?;
             // The entry waiting for this companion goes with the schedule, even
             // when a once-only schedule already left its instruction to it.
             let mut tx = actor.db.begin().await?;
             sqlx::query("DELETE FROM inbox WHERE source=? AND companion_id=?")
-                .bind(text("id"))
+                .bind(&id)
                 .bind(companion)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM schedules WHERE id=? AND companion_id=?")
-                .bind(text("id"))
+                .bind(&id)
                 .bind(companion)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
             Ok("Schedule removed.".into())
         }
-        "create" => {
-            let instruction = text("instruction");
-            let cron = (!text("cron").is_empty()).then_some(text("cron"));
-            let local = jiff::ZonedDateTime::now();
-            let zone = if text("zone").is_empty() {
-                local.time_zone().iana_name().unwrap_or("UTC")
+        Action::Create => {
+            let instruction =
+                required(call.instruction, "schedule create requires an instruction")?;
+            if instruction.trim().is_empty() || instruction.len() > INSTRUCTION_BYTES {
+                return Err(invalid(format!(
+                    "a schedule's instruction must hold 1 to {INSTRUCTION_BYTES} bytes of text"
+                )));
+            }
+            let zone = given(call.zone).unwrap_or_else(own_zone);
+            let cron = given(call.cron);
+            let due = if let Some(cron) = &cron {
+                next(cron, &zone)?
             } else {
-                text("zone")
+                let at = required(given(call.at), "schedule create requires `at` or `cron`")?;
+                Some(instant(&at, &zone)?)
             };
             // A cron with no date ahead is refused like a time already past.
-            let due = match cron {
-                Some(cron) => next(cron, zone, now())?.unwrap_or_default(),
-                None => parse_run_at(text("at"), zone)?,
-            };
-            if due <= now() || instruction.trim().is_empty() || instruction.len() > 8_000 {
-                return Err(invalid(
-                    "schedule requires a future date and an instruction",
-                ));
-            }
+            let due = due
+                .filter(|due| *due > now())
+                .ok_or_else(|| invalid("a schedule must fall due in the future"))?;
             let id = id();
-            sqlx::query("INSERT INTO schedules VALUES(?,?,?,?,?,?)")
-                .bind(&id)
-                .bind(companion)
-                .bind(instruction)
-                .bind(cron)
-                .bind(zone)
-                .bind(due)
-                .execute(&actor.db)
-                .await?;
+            sqlx::query(
+                "INSERT INTO schedules(id,companion_id,instruction,cron,zone,due)
+                 VALUES(?,?,?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(companion)
+            .bind(&instruction)
+            .bind(cron)
+            .bind(&zone)
+            .bind(due)
+            .execute(&actor.db)
+            .await?;
             Ok(id)
         }
-        _ => Err(invalid("invalid schedule action")),
     }
+}
+
+/// A field a model left blank is one it left out.
+fn given(text: Option<String>) -> Option<String> {
+    text.filter(|text| !text.trim().is_empty())
+}
+
+/// Forgets one companion's schedules, or every companion's.
+pub(crate) async fn forget(db: &mut SqliteConnection, companion: Option<&str>) -> Result<()> {
+    sqlx::query("DELETE FROM schedules WHERE ?1 IS NULL OR companion_id=?1")
+        .bind(companion)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Turns every due schedule into an inbox entry, which is then the only copy of
@@ -104,7 +161,7 @@ pub(crate) async fn queue_due(db: &sqlx::SqlitePool) -> Result<()> {
     .await?;
     for row in rows {
         let due = match row.cron.as_deref() {
-            Some(cron) => next(cron, &row.zone, now())?,
+            Some(cron) => next(cron, &row.zone)?,
             None => None,
         };
         match due {
@@ -129,7 +186,7 @@ pub(crate) async fn queue_due(db: &sqlx::SqlitePool) -> Result<()> {
             &row.companion_id,
             &row.id,
             &Event::ScheduleDue {
-                instruction: truncate(&row.instruction, 8000).into(),
+                instruction: row.instruction,
             },
         )
         .await?;
@@ -138,39 +195,43 @@ pub(crate) async fn queue_due(db: &sqlx::SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a one-shot time given either as an offset instant or as a local date
-/// and time read in `zone`, so a companion can say "tomorrow at nine" without
-/// naming a UTC offset.
-fn parse_run_at(text: &str, zone: &str) -> Result<i64> {
-    let text = text.trim();
-    if let Ok(at) = text.parse::<jiff::Timestamp>() {
-        return Ok(at.as_second());
-    }
-    if !text.contains(['T', 't', ' ']) {
-        return Err(invalid(
-            "run_at must be an RFC 3339 time or a local date and time",
-        ));
-    }
-    let local: jiff::civil::DateTime = text
-        .parse()
-        .map_err(|_| invalid("run_at must be an RFC 3339 time or a local date and time"))?;
-    let zone = if zone.trim().is_empty() {
-        jiff::tz::TimeZone::system()
-    } else {
-        jiff::tz::TimeZone::get(zone)?
-    };
-    zone.to_zoned_datetime(local)
-        .map(|at| at.timestamp().as_second())
-        .map_err(|_| invalid("run_at is outside the supported range"))
+/// The zone this machine keeps its own time in.
+fn own_zone() -> String {
+    TimeZone::system().iana_name().unwrap_or("UTC").to_owned()
 }
 
-/// When `cron` falls due after `now`, or nothing once its dates have run out.
-fn next(cron: &str, zone: &str, now: i64) -> Result<Option<i64>> {
-    let date = jiff::ZonedDateTime::new(
-        jiff::Timestamp::from_second(now)?,
-        jiff::tz::TimeZone::get(zone)?,
-    );
-    match cron.parse::<Cron>()?.find_next_occurrence(&date, false) {
+fn time_zone(name: &str) -> Result<TimeZone> {
+    TimeZone::get(name).map_err(|_| invalid("`zone` must be an IANA time zone, like Asia/Tokyo"))
+}
+
+/// The moment `at` names: a time with its own offset, or a local date and time
+/// read in `zone`, so a companion can say "tomorrow at nine" without naming an
+/// offset.
+fn instant(at: &str, zone: &str) -> Result<i64> {
+    let refused =
+        || invalid("`at` must be a local date and time, like 2026-04-01T09:00, or RFC 3339");
+    let at = at.trim();
+    if let Ok(at) = at.parse::<Timestamp>() {
+        return Ok(at.as_second());
+    }
+    // A date alone would mean midnight, which nobody asks for by leaving it out.
+    if !at.contains(['T', 't', ' ']) {
+        return Err(refused());
+    }
+    let local: DateTime = at.parse().map_err(|_| refused())?;
+    let at = time_zone(zone)?
+        .to_zoned_datetime(local)
+        .map_err(|_| refused())?;
+    Ok(at.timestamp().as_second())
+}
+
+/// When `cron` falls due next, or nothing once its dates have run out.
+fn next(cron: &str, zone: &str) -> Result<Option<i64>> {
+    let now = ZonedDateTime::new(Timestamp::from_second(now())?, time_zone(zone)?);
+    let cron: Cron = cron
+        .parse()
+        .map_err(|_| invalid("`cron` must be a cron expression, like 0 9 * * 1"))?;
+    match cron.find_next_occurrence(&now, false) {
         Ok(next) => Ok(Some(next.timestamp().as_second())),
         Err(CronError::TimeSearchLimitExceeded) => Ok(None),
         Err(error) => Err(error.into()),
@@ -180,24 +241,45 @@ fn next(cron: &str, zone: &str, now: i64) -> Result<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestActor;
 
     #[test]
     fn a_local_time_without_an_offset_is_read_in_the_named_zone() -> Result<()> {
-        let local = parse_run_at("2099-06-01T09:00:00", "Asia/Tokyo")?;
-        let offset = parse_run_at("2099-06-01T09:00:00+09:00", "Asia/Tokyo")?;
-        assert_eq!(local, offset);
+        let local = instant("2099-06-01T09:00:00", "Asia/Tokyo")?;
+        assert_eq!(local, instant("2099-06-01T09:00:00+09:00", "UTC")?);
         assert_eq!(
             local,
-            "2099-06-01T00:00:00Z"
-                .parse::<jiff::Timestamp>()?
-                .as_second()
+            "2099-06-01T00:00:00Z".parse::<Timestamp>()?.as_second()
         );
         Ok(())
     }
 
-    #[test]
-    fn a_date_without_a_time_is_rejected() {
-        assert!(parse_run_at("2099-06-01", "Asia/Tokyo").is_err());
-        assert!(parse_run_at("tomorrow at nine", "Asia/Tokyo").is_err());
+    /// A model that asks for something wrong reads what to correct, in the
+    /// names of the arguments it wrote.
+    #[tokio::test]
+    async fn a_schedule_that_cannot_be_kept_says_what_is_wrong_with_it() -> Result<()> {
+        let actor = TestActor::new().await?;
+        let ahead = "2099-06-01T09:00";
+        for (asked, named) in [
+            (json!({}), "`at` or `cron`"),
+            (json!({"at": "2099-06-01"}), "`at`"),
+            (json!({"at": "tomorrow at nine"}), "`at`"),
+            (json!({"at": "2001-06-01T09:00"}), "future"),
+            (json!({"cron": "every day"}), "`cron`"),
+            (json!({"cron": "0 0 30 2 *"}), "future"),
+            (json!({"at": ahead, "zone": "Mars"}), "`zone`"),
+            (json!({"at": ahead, "instruction": " "}), "instruction"),
+        ] {
+            let mut call = json!({"action": "create", "instruction": "water the plants"});
+            for (key, value) in asked.as_object().into_iter().flatten() {
+                call[key] = value.clone();
+            }
+            let refused = schedule_tool(&actor, "ene", serde_json::from_value(call)?).await;
+            let refused = crate::error::tool_failure(&refused.expect_err("refused"));
+            assert!(refused.contains(named), "{asked}: {refused}");
+        }
+        let call = json!({"action": "create", "instruction": "water the plants", "at": ahead});
+        schedule_tool(&actor, "ene", serde_json::from_value(call)?).await?;
+        Ok(())
     }
 }

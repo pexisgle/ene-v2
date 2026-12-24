@@ -1,3 +1,6 @@
+//! What moves by itself: the bones that follow others, and the springs of hair and
+//! clothes.
+
 use super::{Rig, Transform, extension, version};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
@@ -25,7 +28,8 @@ struct Rules {
 #[serde(rename_all = "camelCase")]
 struct ConstraintInput {
     source: usize,
-    weight: Option<f32>,
+    #[serde(default = "whole")]
+    weight: f32,
     roll_axis: Option<String>,
     aim_axis: Option<String>,
 }
@@ -67,22 +71,21 @@ impl Constraints {
                 definition.constraint.rotation,
             ) {
                 (Some(input), None, None) => {
-                    let axis = axis(input.roll_axis.as_deref(), true)?;
+                    let axis = axis(&ROLL_AXES, input.roll_axis.as_deref())?;
                     (input, Rule::Roll(axis))
                 }
                 (None, Some(input), None) => {
-                    let axis = axis(input.aim_axis.as_deref(), false)?;
+                    let axis = axis(&AIM_AXES, input.aim_axis.as_deref())?;
                     (input, Rule::Aim(axis))
                 }
                 (None, None, Some(input)) => (input, Rule::Rotation),
                 _ => anyhow::bail!("VRM node constraint must have one rule"),
             };
             let target = node.index();
-            let weight = input.weight.unwrap_or(1.);
             ensure!(
                 input.source < rig.local.len()
                     && input.source != target
-                    && (0. ..=1.).contains(&weight),
+                    && (0. ..=1.).contains(&input.weight),
                 "invalid VRM node constraint"
             );
             if matches!(rule, Rule::Aim(_)) {
@@ -98,7 +101,7 @@ impl Constraints {
                 Constraint {
                     target,
                     source: input.source,
-                    weight,
+                    weight: input.weight,
                     rule,
                 },
             );
@@ -122,7 +125,7 @@ impl Constraints {
         ))
     }
 
-    pub fn apply(&self, rig: &Rig, local: &mut [Transform]) {
+    pub(crate) fn apply(&self, rig: &Rig, local: &mut [Transform]) {
         for constraint in &self.0 {
             let Constraint {
                 target,
@@ -175,16 +178,21 @@ fn twist_about(rotation: Quat, axis: Vec3) -> Quat {
     }
 }
 
-fn axis(name: Option<&str>, roll: bool) -> Result<Vec3> {
-    Ok(match (roll, name) {
-        (true, Some("X")) | (false, Some("PositiveX")) => Vec3::X,
-        (true, Some("Y")) | (false, Some("PositiveY")) => Vec3::Y,
-        (true, Some("Z")) | (false, Some("PositiveZ")) => Vec3::Z,
-        (false, Some("NegativeX")) => Vec3::NEG_X,
-        (false, Some("NegativeY")) => Vec3::NEG_Y,
-        (false, Some("NegativeZ")) => Vec3::NEG_Z,
-        _ => anyhow::bail!("invalid VRM node constraint axis"),
-    })
+const ROLL_AXES: [(&str, Vec3); 3] = [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)];
+const AIM_AXES: [(&str, Vec3); 6] = [
+    ("PositiveX", Vec3::X),
+    ("PositiveY", Vec3::Y),
+    ("PositiveZ", Vec3::Z),
+    ("NegativeX", Vec3::NEG_X),
+    ("NegativeY", Vec3::NEG_Y),
+    ("NegativeZ", Vec3::NEG_Z),
+];
+
+fn axis(known: &[(&str, Vec3)], name: Option<&str>) -> Result<Vec3> {
+    let found = known.iter().find(|(known, _)| Some(*known) == name);
+    found
+        .map(|&(_, axis)| axis)
+        .context("invalid VRM node constraint axis")
 }
 
 #[derive(Default, Deserialize)]
@@ -214,9 +222,9 @@ struct Shapes {
 #[derive(Deserialize)]
 struct Shape {
     #[serde(default)]
-    offset: [f32; 3],
+    offset: Vec3,
     #[serde(default)]
-    tail: [f32; 3],
+    tail: Vec3,
     #[serde(default)]
     radius: f32,
 }
@@ -240,10 +248,10 @@ struct ChainDefinition {
 struct Joint {
     node: usize,
     #[serde(default = "down")]
-    gravity_dir: [f32; 3],
+    gravity_dir: Vec3,
     #[serde(default)]
     gravity_power: f32,
-    #[serde(default = "stiffness")]
+    #[serde(default = "whole")]
     stiffness: f32,
     #[serde(default = "drag")]
     drag_force: f32,
@@ -251,12 +259,14 @@ struct Joint {
     hit_radius: f32,
 }
 
-fn down() -> [f32; 3] {
-    [0., -1., 0.]
+fn down() -> Vec3 {
+    Vec3::NEG_Y
 }
-fn stiffness() -> f32 {
+
+fn whole() -> f32 {
     1.
 }
+
 fn drag() -> f32 {
     0.5
 }
@@ -303,26 +313,17 @@ impl Springs {
                 collider.node < rig.local.len(),
                 "VRM collider node out of range"
             );
-            let (shape, capsule) = match (collider.shape.sphere, collider.shape.capsule) {
-                (Some(shape), None) => (shape, false),
-                (None, Some(shape)) => (shape, true),
+            let (head, tail, radius) = match (collider.shape.sphere, collider.shape.capsule) {
+                (Some(sphere), None) => (sphere.offset, sphere.offset, sphere.radius),
+                (None, Some(capsule)) => (capsule.offset, capsule.tail, capsule.radius),
                 _ => anyhow::bail!("invalid VRM spring collider shape"),
             };
-            ensure!(
-                shape.radius >= 0. && shape.radius.is_finite(),
-                "invalid VRM collider radius"
-            );
-            let head = Vec3::from_array(shape.offset);
-            let tail = if capsule {
-                Vec3::from_array(shape.tail)
-            } else {
-                head
-            };
+            ensure!(magnitude(radius), "invalid VRM collider radius");
             springs.colliders.push(Bound {
                 node: collider.node,
                 head,
                 tail,
-                radius: shape.radius,
+                radius,
             });
         }
         for chain in definition.springs {
@@ -361,15 +362,11 @@ impl Springs {
         );
         for joint in &chain.joints {
             ensure!(
-                joint.stiffness.is_finite()
-                    && joint.stiffness >= 0.
-                    && joint.drag_force.is_finite()
+                magnitude(joint.stiffness)
+                    && magnitude(joint.gravity_power)
+                    && magnitude(joint.hit_radius)
                     && (0. ..=1.).contains(&joint.drag_force)
-                    && joint.gravity_power.is_finite()
-                    && joint.gravity_power >= 0.
-                    && joint.gravity_dir.iter().all(|value| value.is_finite())
-                    && joint.hit_radius.is_finite()
-                    && joint.hit_radius >= 0.,
+                    && joint.gravity_dir.is_finite(),
                 "invalid VRM spring joint"
             );
         }
@@ -406,7 +403,7 @@ impl Springs {
         Ok(())
     }
 
-    pub fn apply(&mut self, rig: &Rig, local: &mut [Transform], dt: f32) {
+    pub(crate) fn apply(&mut self, rig: &Rig, local: &mut [Transform], dt: f32) {
         // A fixed step keeps the integration independent of the frame time.
         const STEP: Duration = Duration::from_nanos(16_666_667);
         const MAX_STEPS: u32 = 15;
@@ -439,20 +436,14 @@ impl Chain {
         let inverse_center = center.inverse();
         self.bounds.clear();
         for &index in &self.colliders {
-            let Some(bound) = colliders.get(index) else {
-                continue;
-            };
+            let bound = &colliders[index];
             let world = rig.global(local, bound.node);
             let scale = world.to_scale_rotation_translation().0.abs().max_element();
             let radius = bound.radius * scale;
             self.bounds.push((
                 world.transform_point3(bound.head),
                 world.transform_point3(bound.tail),
-                if radius.is_finite() && radius >= 0. {
-                    radius
-                } else {
-                    0.
-                },
+                if magnitude(radius) { radius } else { 0. },
             ));
         }
         for swing in &mut self.joints {
@@ -478,11 +469,9 @@ impl Chain {
                 state.map(|point| center.transform_point3(point))
             });
             let restoring = along * (props.stiffness * dt * scale);
-            let gravity = Vec3::from_array(props.gravity_dir) * (props.gravity_power * dt * scale);
-            let proposed = current
-                + (current - previous) * (1. - props.drag_force.clamp(0., 1.))
-                + restoring
-                + gravity;
+            let gravity = props.gravity_dir * (props.gravity_power * dt * scale);
+            let proposed =
+                current + (current - previous) * (1. - props.drag_force) + restoring + gravity;
             let mut next = on_sphere(proposed, head, length, along);
             for &(from, to, radius) in &self.bounds {
                 let segment = to - from;
@@ -516,6 +505,11 @@ impl Chain {
     }
 }
 
+/// Whether `value` can be a length or a force: not negative, and with an end.
+fn magnitude(value: f32) -> bool {
+    (0. ..f32::INFINITY).contains(&value)
+}
+
 fn on_sphere(point: Vec3, center: Vec3, radius: f32, fallback: Vec3) -> Vec3 {
     center + (point - center).normalize_or(fallback) * radius
 }
@@ -523,15 +517,17 @@ fn on_sphere(point: Vec3, center: Vec3, radius: f32, fallback: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::document;
+    use serde_json::json;
 
     #[test]
     fn aiming_at_a_descendant_would_read_the_constraints_own_output() -> Result<()> {
-        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+        let doc = document(json!({
             "asset": {"version":"2.0"},
             "nodes": [{"children":[1], "extensions":{"VRMC_node_constraint":{
                 "specVersion":"1.0", "constraint":{"aim":{"source":1, "aimAxis":"PositiveY"}}
             }}}, {}]
-        }))?)?;
+        }))?;
         let rig = Rig::read(&doc, Default::default())?;
         assert!(
             Constraints::read(&doc, &rig).is_err_and(|error| error.to_string().contains("cycle"))
@@ -541,7 +537,7 @@ mod tests {
 
     #[test]
     fn sphere_and_capsule_default_to_zero_radius() -> Result<()> {
-        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+        let doc = document(json!({
             "asset":{"version":"2.0"}, "nodes":[{}], "extensions":{"VRMC_springBone":{
                 "specVersion":"1.0", "colliders":[
                     {"node":0,"shape":{"sphere":{}}},
@@ -549,7 +545,7 @@ mod tests {
                     {"node":0,"shape":{"sphere":{"radius":0.25}}}
                 ]
             }}
-        }))?)?;
+        }))?;
         let rig = Rig::read(&doc, Default::default())?;
         let springs = Springs::read(&doc, &rig)?;
         assert_eq!(

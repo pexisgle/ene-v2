@@ -2,17 +2,20 @@
 //! any other the operator points a connection at.
 //!
 //! A spoken answer waits for this engine, so everything here keeps that wait
-//! short: a style is loaded before the first sentence needs it, and the
-//! samples of a long sentence arrive as the engine produces them.
-use anyhow::{Context as _, Result, ensure};
-use futures_util::{Stream, StreamExt as _};
-use parking_lot::Mutex;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, OnceLock},
-    time::Duration,
+//! short: a style is loaded before the first sentence needs it, and the samples
+//! of a long sentence arrive as the engine produces them.
+
+use super::speaker::Voice;
+use crate::{
+    model::{Server, provider_error},
+    settings::{self, Values},
 };
-use tokio_util::sync::CancellationToken;
+use anyhow::{Context as _, Result};
+use bytes::Bytes;
+use ene_rpc as w;
+use rig_core::http_client::{HttpClientExt as _, StreamingResponse};
+use serde_json::Value;
+use std::{ops::RangeInclusive, time::Duration};
 
 /// How long loading one style may take.
 const WARM_TIMEOUT: Duration = Duration::from_secs(2);
@@ -23,86 +26,48 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(2);
 /// at 1.23 times real time in 0.3 s pieces, which starved playback all through
 /// the sentence; 1 s pieces ran at 0.72 times real time and spoke within 0.9 s.
 const SEGMENT_LENGTH: &str = "1";
-/// The silence the engine leaves before a first chunk, and after one that is
-/// not the last: enough to keep the phonemes from clipping, no more.
+/// The silence the engine leaves before every sentence: enough to keep the
+/// first phoneme from clipping, no more. The silence after a sentence is the
+/// engine's own, and it is the pause the listener hears.
 const PRE_PHONEME_LENGTH: f64 = 0.01;
-const POST_PHONEME_LENGTH: f64 = 0.03;
+/// The style a voice that names none speaks in.
+const DEFAULT_STYLE: &str = "3";
+/// The body of a request read at once is bounded like the audio it answers.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
-#[derive(Clone)]
-pub(crate) struct Engine {
-    http: reqwest::Client,
-    /// The styles each engine has already loaded.
-    initialized_speakers: Arc<Mutex<HashSet<(String, u64)>>>,
+/// What VOICEVOX reads from a voice: the setting, how the settings page shows it,
+/// what stands while nothing is saved, the range the engine accepts, and the
+/// field of the audio query it sets.
+const TUNING: [(&str, &str, &str, RangeInclusive<f64>, &str); 4] = [
+    ("speed", "速さ", "1", 0.5..=2.0, "speedScale"),
+    ("pitch", "音高", "0", -0.15..=0.15, "pitchScale"),
+    ("intonation", "抑揚", "1", 0.0..=2.0, "intonationScale"),
+    ("volume", "音量", "1", 0.0..=2.0, "volumeScale"),
+];
+
+/// The settings a voice of the engine declares.
+pub(crate) fn settings() -> Vec<w::SettingField> {
+    TUNING
+        .into_iter()
+        .map(|(key, label, default, range, _)| settings::number(key, label, default, range))
+        .collect()
 }
 
-/// Where one chunk of a sentence sits in it, which decides how much silence the
-/// engine leaves around the chunk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SynthHints {
-    pub(crate) first_chunk: bool,
-    pub(crate) final_chunk: bool,
-}
-
-/// A future a caller holds the synthesis request with, once the engine has
-/// answered its audio query. The gate lets the query start while something
-/// else, such as the audio of the previous chunk, is still playing.
-pub(crate) type SynthGate = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
-impl Engine {
-    pub(crate) fn new(http: reqwest::Client) -> Self {
-        Self {
-            http,
-            initialized_speakers: Arc::default(),
-        }
-    }
-
-    /// Loads a style in the engine before the first sentence needs it, so the
-    /// engine's own initialisation does not delay the voice.
-    pub(crate) async fn warm_speaker(
-        &self,
-        model: &crate::model::Model,
-        voice: &str,
-    ) -> Result<()> {
-        let speaker = speaker_of(model, voice)?;
-        let key = (model.endpoint.clone(), speaker);
-        if self.initialized_speakers.lock().contains(&key) {
-            return Ok(());
-        }
-        let url = format!(
-            "{}/initialize_speaker?speaker={speaker}&skip_reinit=true",
-            model.endpoint
-        );
-        let answer = self.http.post(url).timeout(WARM_TIMEOUT).send().await;
-        ensure!(
-            answer.is_ok_and(|answer| answer.status().is_success()),
-            "the speech engine could not load that style"
-        );
-        self.initialized_speakers.lock().insert(key);
-        Ok(())
-    }
-}
-
-/// Sends one request through the connection's client and reads the whole body.
-async fn exchange(
-    model: &crate::model::Model,
-    request: http::Request<bytes::Bytes>,
-) -> Result<Vec<u8>> {
-    use rig_core::http_client::HttpClientExt as _;
-    let response = model
-        .http
-        .send_streaming(request)
-        .await
-        .map_err(|_| anyhow::anyhow!("the speech engine is unreachable"))?;
-    ensure!(
-        response.status().is_success(),
-        "the speech engine refused the request: {}",
-        response.status()
-    );
-    crate::model::read_stream(response, super::synthesis::MAX_AUDIO).await
+/// Loads a style in the engine before the first sentence needs it.
+///
+/// The request is repeatable, so nothing has to remember which styles an engine
+/// already holds, and it goes through the connection's own client like every
+/// other request.
+pub(crate) async fn warm(server: &Server, voice: &Voice) -> Result<()> {
+    let style = voice.speaker_or(DEFAULT_STYLE);
+    let query = [("speaker", style), ("skip_reinit", "true")];
+    let request = post(server, "initialize_speaker", &query)?.body(Bytes::new())?;
+    tokio::time::timeout(WARM_TIMEOUT, server.send(request)).await??;
+    Ok(())
 }
 
 /// The engine's speaker styles, grouped by speaker.
-pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<ene_rpc::VoiceInfo>> {
+pub(crate) async fn voices(server: &Server) -> Result<Vec<w::VoiceInfo>> {
     #[derive(serde::Deserialize)]
     struct Speaker {
         name: String,
@@ -113,260 +78,89 @@ pub(crate) async fn voices(model: &crate::model::Model) -> Result<Vec<ene_rpc::V
         id: u64,
         name: String,
     }
-    let request =
-        http::Request::get(format!("{}/speakers", model.endpoint)).body(bytes::Bytes::new())?;
-    let speakers: Vec<Speaker> = serde_json::from_slice(&exchange(model, request).await?)?;
+    let request = http::Request::get(format!("{}/speakers", server.base())).body(Bytes::new())?;
+    let speakers: Vec<Speaker> = serde_json::from_slice(&server.fetch(request, MAX_ANSWER).await?)?;
     Ok(speakers
         .into_iter()
         .flat_map(|speaker| {
-            speaker
-                .styles
-                .into_iter()
-                .map(move |style| ene_rpc::VoiceInfo {
-                    id: style.id.to_string(),
-                    label: style.name,
-                    group: speaker.name.clone(),
-                    ..Default::default()
-                })
+            speaker.styles.into_iter().map(move |style| w::VoiceInfo {
+                id: style.id.to_string(),
+                label: style.name,
+                group: speaker.name.clone(),
+                ..Default::default()
+            })
         })
         .collect())
 }
 
-/// The style number `voice`, or else the model, names.
-fn speaker_of(model: &crate::model::Model, voice: &str) -> Result<u64> {
-    let id = |text: &str| text.split(':').next().unwrap_or("").trim().to_owned();
-    match id(voice).as_str() {
-        // The host's own engine is chosen by name, so a model that names no
-        // style speaks in the first one.
-        "" => Ok(id(&model.selection.model).parse().unwrap_or(3)),
-        style => style.parse().context("invalid VOICEVOX style"),
-    }
-}
-
-/// One sentence as 16-bit mono PCM and its rate, in the pieces the engine
-/// produces them in, held behind `gate` once the engine has answered its audio
-/// query: a caller lets the query run immediately and starts the synthesis
-/// itself later.
-pub(crate) fn synthesize_stream_gated<'a>(
-    model: &'a crate::model::Model,
-    text: &'a str,
-    params: crate::model::protocol::SpeechParams<'a>,
-    gate: Option<SynthGate>,
-    cancel: &'a CancellationToken,
-) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
-    async_stream::try_stream! {
-        let speaker = speaker_of(model, params.voice)?;
-        let query = audio_query(model, speaker, text, params.tuning, params.hints, cancel).await?;
-        if let Some(gate) = gate {
-            crate::model::protocol::await_gate(Some(gate), cancel).await?;
-        }
-        let body = bytes::Bytes::from(serde_json::to_vec(&query)?);
-        let answer = synthesis_response(model, speaker, &body, cancel).await?;
-        let mut chunks = answer.into_body();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut rate = None;
-        while let Some(chunk) = next_chunk(&mut chunks, cancel).await? {
-            buffer.extend_from_slice(&chunk);
-            if rate.is_none() {
-                match super::wav::parse_wav_header(&buffer)? {
-                    Some(header) => {
-                        buffer = buffer.split_off(header.data_offset);
-                        rate = Some(header.sample_rate);
-                    }
-                    // The rest of the header is still arriving.
-                    None => continue,
-                }
-            }
-            let Some(sample_rate) = rate else { continue };
-            let pcm = super::wav::take_aligned(&mut buffer);
-            if !pcm.is_empty() {
-                yield (pcm, sample_rate);
-            }
-        }
-        if !buffer.is_empty() {
-            Err(anyhow::anyhow!(
-                "the speech engine's audio ended inside a sample"
-            ))?;
-        }
-        if rate.is_none() {
-            Err(anyhow::anyhow!("the speech engine returned no audio"))?;
-        }
-    }
-}
-
-/// The engine's answer to one synthesis request, streamed.
+/// One sentence, spoken as the engine synthesizes it.
 ///
-/// A newer engine streams the sentence as it synthesizes it; one that does not
-/// serve that route is asked for the whole sentence instead, which is the only
-/// difference the caller sees.
-async fn synthesis_response(
-    model: &crate::model::Model,
-    speaker: u64,
-    body: &bytes::Bytes,
-    cancel: &CancellationToken,
-) -> Result<rig_core::http_client::StreamingResponse> {
-    if !streaming_unsupported()
-        .lock()
-        .contains_key(model.endpoint.as_str())
-    {
-        let url = format!(
-            "{}/streaming_synthesis?speaker={speaker}&segment_length={SEGMENT_LENGTH}",
-            model.endpoint
-        );
-        if let Some(answer) = post_stream(model, url, body.clone(), cancel).await? {
-            return Ok(answer);
-        }
-        // An older engine answers `404` here, so the route costs one request
-        // once per endpoint and never again.
-        streaming_unsupported()
-            .lock()
-            .insert(model.endpoint.clone(), false);
-    }
-    let url = format!("{}/synthesis?speaker={speaker}", model.endpoint);
-    post_stream(model, url, body.clone(), cancel)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("the speech engine does not serve synthesis"))
-}
-
-/// The endpoints known not to serve `/streaming_synthesis`.
-fn streaming_unsupported() -> &'static Mutex<HashMap<String, bool>> {
-    static KNOWN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    KNOWN.get_or_init(Mutex::default)
-}
-
-/// Posts `body` and returns the answer's own byte stream, or `None` when the
-/// engine does not serve that route at all.
-async fn post_stream(
-    model: &crate::model::Model,
-    url: String,
-    body: bytes::Bytes,
-    cancel: &CancellationToken,
-) -> Result<Option<rig_core::http_client::StreamingResponse>> {
-    use rig_core::http_client::HttpClientExt as _;
-    let request = http::Request::post(url)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(body)?;
-    let answer = tokio::select! {
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled"))?,
-        answer = model.http.send_streaming(request) => answer,
-    };
-    let response = match answer {
-        Ok(response) => response,
-        // An older engine answers the route it does not serve with `404`, and
-        // the transport reports that as a failure rather than a reply.
-        Err(error) if missing_route(&error) => return Ok(None),
-        Err(_error) => return Err(anyhow::anyhow!("the speech engine is unreachable")),
-    };
-    let status = response.status();
-    ensure!(
-        status.is_success(),
-        "the speech engine refused the request: {status}"
-    );
-    Ok(Some(response))
-}
-
-/// Whether `error` is an engine saying it does not serve the route at all.
-fn missing_route(error: &rig_core::http_client::Error) -> bool {
-    error
-        .non_success_status()
-        .is_some_and(|status| matches!(status.as_u16(), 404 | 405 | 501))
-}
-
-/// The voice settings VOICEVOX reads: the key in `params`, the audio query's
-/// field and the range the engine accepts.
-const PARAMS: [(&str, &str, std::ops::RangeInclusive<f32>); 3] = [
-    ("pitch", "pitchScale", -0.15..=0.15),
-    ("intonation", "intonationScale", 0.0..=2.0),
-    ("volume", "volumeScale", 0.0..=2.0),
-];
-
-/// The settings `PARAMS` reads, as the settings page shows them.
-pub(crate) fn settings() -> Vec<ene_rpc::SettingField> {
-    [
-        ("pitch", "音高（-0.15〜0.15）", "0"),
-        ("intonation", "抑揚（0〜2）", "1"),
-        ("volume", "音量（0〜2）", "1"),
-    ]
-    .into_iter()
-    .map(|(key, label, default)| ene_rpc::SettingField {
-        key: key.into(),
-        label: label.into(),
-        r#type: ene_rpc::setting_field::Type::Number.into(),
-        default_value: default.into(),
-        ..Default::default()
-    })
-    .collect()
-}
-
-/// The engine's own audio query, with the character's tuning and the silence a
-/// chunk of an utterance needs.
-async fn audio_query(
-    model: &crate::model::Model,
-    speaker: u64,
+/// An older engine does not serve the streaming route, and answers the whole
+/// sentence at once instead.
+pub(crate) async fn synthesize(
+    server: &Server,
     text: &str,
-    tuning: &super::Tuning,
-    hints: SynthHints,
-    cancel: &CancellationToken,
-) -> Result<serde_json::Value> {
-    let query = form_urlencoded_query(speaker, text);
-    let request = http::Request::post(format!("{}/audio_query?{query}", model.endpoint))
-        .body(bytes::Bytes::new())?;
-    let body = tokio::select! {
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled"))?,
-        body = exchange(model, request) => body?,
+    voice: &Voice,
+) -> Result<StreamingResponse> {
+    let speaker = ("speaker", voice.speaker_or(DEFAULT_STYLE));
+    let sentence = Bytes::from(audio_query(server, speaker, text, voice).await?.to_string());
+    let ask = |route, query: &[(&str, &str)]| -> Result<_> {
+        Ok(post(server, route, query)?
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(sentence.clone())?)
     };
-    let mut query: serde_json::Value = serde_json::from_slice(&body)?;
+    let pieces = [("segment_length", SEGMENT_LENGTH), speaker];
+    let streaming = ask("streaming_synthesis", &pieces)?;
+    match server.client().send_streaming(streaming).await {
+        Err(error) if error.non_success_status() == Some(http::StatusCode::NOT_FOUND) => {
+            server.send(ask("synthesis", &[speaker])?).await
+        }
+        answer => answer.map_err(provider_error),
+    }
+}
+
+/// A request to one route of the engine, which takes everything but a sentence's
+/// audio query in the address.
+fn post(server: &Server, route: &str, query: &[(&str, &str)]) -> Result<http::request::Builder> {
+    let url = url::Url::parse_with_params(&format!("{}/{route}", server.base()), query)?;
+    Ok(http::Request::post(url.as_str()))
+}
+
+/// The engine's own audio query, with the character's tuning.
+async fn audio_query(
+    server: &Server,
+    speaker: (&str, &str),
+    text: &str,
+    voice: &Voice,
+) -> Result<Value> {
+    let request = post(server, "audio_query", &[speaker, ("text", text)])?.body(Bytes::new())?;
+    let mut query: Value = serde_json::from_slice(&server.fetch(request, MAX_ANSWER).await?)?;
     let fields = query
         .as_object_mut()
         .context("invalid VOICEVOX audio query")?;
-    fields.insert("speedScale".into(), tuning.speed.into());
     fields.insert("outputStereo".into(), false.into());
-    for (key, field, range) in PARAMS {
-        if let Some(value) = tuning.number(key, range) {
+    let declared = self::settings();
+    let values = Values::of(&declared, &voice.settings);
+    for (key, .., field) in TUNING {
+        if let Some(value) = values.number(key) {
             fields.insert(field.into(), value.into());
         }
     }
-    // The engine pads every chunk with silence; only the first and the last of
-    // an utterance need it, and each one costs the listener a pause.
-    if hints.first_chunk {
-        fields.insert("prePhonemeLength".into(), PRE_PHONEME_LENGTH.into());
-    }
-    if !hints.final_chunk {
-        fields.insert("postPhonemeLength".into(), POST_PHONEME_LENGTH.into());
-    }
+    // Every sentence follows silence of its own: the engine's trailing silence
+    // is the pause between two sentences and at the end of the utterance.
+    fields.insert("prePhonemeLength".into(), PRE_PHONEME_LENGTH.into());
     Ok(query)
-}
-
-/// Waits for the next piece of the answer, unless the turn is cancelled first.
-async fn next_chunk(
-    chunks: &mut rig_core::http_client::BoxedStream,
-    cancel: &CancellationToken,
-) -> Result<Option<bytes::Bytes>> {
-    tokio::select! {
-        () = cancel.cancelled() => Err(crate::error::denied("speech cancelled")),
-        chunk = chunks.next() => match chunk {
-            Some(chunk) => Ok(Some(chunk.map_err(|_| {
-                anyhow::anyhow!("the speech engine's audio stopped early")
-            })?)),
-            None => Ok(None),
-        },
-    }
-}
-
-fn form_urlencoded_query(speaker: u64, text: &str) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("speaker", &speaker.to_string())
-        .append_pair("text", text)
-        .finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::{Pcm, wav};
     use axum::{Json, Router, body::Body, extract::State, response::IntoResponse};
-    use bytes::Bytes;
+    use futures_util::StreamExt as _;
     use http::StatusCode;
-    use serde_json::{Value, json};
+    use serde_json::json;
+    use std::sync::Arc;
 
     /// What a fixture engine was asked to do.
     #[derive(Default)]
@@ -379,8 +173,14 @@ mod tests {
 
     struct Fixture {
         endpoint: String,
-        calls: Arc<Mutex<Calls>>,
-        task: tokio::task::JoinHandle<()>,
+        calls: Arc<parking_lot::Mutex<Calls>>,
+        task: tokio::task::AbortHandle,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
     }
 
     /// The PCM a fixture speaks, and the WAV it answers with.
@@ -388,8 +188,8 @@ mod tests {
         (0..64u8).collect()
     }
 
-    fn wav() -> Vec<u8> {
-        super::super::wav::encode_wav(24_000, &pcm()).expect("wav")
+    fn clip() -> Vec<u8> {
+        wav::encode_wav(24_000, &pcm())
     }
 
     async fn audio_query() -> Json<Value> {
@@ -403,14 +203,7 @@ mod tests {
         }))
     }
 
-    /// An engine that takes seconds to plan a sentence, so a cancelled turn has
-    /// to stop waiting for it.
-    async fn slow_audio_query() -> Json<Value> {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        audio_query().await
-    }
-
-    fn record(calls: &Arc<Mutex<Calls>>, body: &Bytes) {
+    fn record(calls: &Arc<parking_lot::Mutex<Calls>>, body: &Bytes) {
         let mut calls = calls.lock();
         calls.bodies.push(
             serde_json::from_slice(body).unwrap_or_else(|_| Value::Object(Default::default())),
@@ -419,17 +212,23 @@ mod tests {
 
     /// Answers with the whole sentence at once, as an engine without
     /// `/streaming_synthesis` does.
-    async fn synthesis(State(calls): State<Arc<Mutex<Calls>>>, body: Bytes) -> impl IntoResponse {
+    async fn synthesis(
+        State(calls): State<Arc<parking_lot::Mutex<Calls>>>,
+        body: Bytes,
+    ) -> impl IntoResponse {
         calls.lock().synthesis += 1;
         record(&calls, &body);
-        wav()
+        clip()
     }
 
     /// Answers with the sentence in several pieces, each a separate HTTP chunk.
-    async fn streaming(State(calls): State<Arc<Mutex<Calls>>>, body: Bytes) -> impl IntoResponse {
+    async fn streaming(
+        State(calls): State<Arc<parking_lot::Mutex<Calls>>>,
+        body: Bytes,
+    ) -> impl IntoResponse {
         calls.lock().streaming += 1;
         record(&calls, &body);
-        let wav = wav();
+        let wav = clip();
         let parts = [
             wav[..20].to_vec(),
             wav[20..44].to_vec(),
@@ -446,14 +245,17 @@ mod tests {
 
     /// An engine of an older version, which does not serve the streamed route
     /// at all.
-    async fn no_streaming(State(calls): State<Arc<Mutex<Calls>>>, body: Bytes) -> StatusCode {
+    async fn no_streaming(
+        State(calls): State<Arc<parking_lot::Mutex<Calls>>>,
+        body: Bytes,
+    ) -> StatusCode {
         calls.lock().streaming += 1;
         drop(body);
         StatusCode::NOT_FOUND
     }
 
     async fn initialize_speaker(
-        State(calls): State<Arc<Mutex<Calls>>>,
+        State(calls): State<Arc<parking_lot::Mutex<Calls>>>,
         uri: http::Uri,
     ) -> StatusCode {
         calls
@@ -463,59 +265,29 @@ mod tests {
         StatusCode::NO_CONTENT
     }
 
-    /// One sentence as the engine is asked for it, held behind no gate.
-    fn ungated<'a>(
-        model: &'a crate::model::Model,
-        text: &'a str,
-        voice: &'a str,
-        tuning: &'a super::super::Tuning,
-        hints: SynthHints,
-        cancel: &'a CancellationToken,
-    ) -> impl Stream<Item = Result<(Vec<u8>, u32)>> + 'a {
-        synthesize_stream_gated(
-            model,
-            text,
-            crate::model::protocol::SpeechParams {
-                voice,
-                tuning,
-                hints,
-            },
-            None,
-            cancel,
-        )
-    }
-
     /// A local engine, with `/streaming_synthesis` only when `streaming`.
     async fn fixture(streaming_supported: bool) -> Result<Fixture> {
-        fixture_with(streaming_supported, false).await
-    }
-
-    /// The same engine, with an audio query that takes seconds when
-    /// `slow_query`.
-    async fn fixture_with(streaming_supported: bool, slow_query: bool) -> Result<Fixture> {
-        let calls = Arc::new(Mutex::new(Calls::default()));
-        let mut router = Router::new()
+        let calls = Arc::new(parking_lot::Mutex::new(Calls::default()));
+        let route = if streaming_supported {
+            axum::routing::post(streaming)
+        } else {
+            axum::routing::post(no_streaming)
+        };
+        let router = Router::new()
             .route("/synthesis", axum::routing::post(synthesis))
+            .route("/streaming_synthesis", route)
             .route(
                 "/initialize_speaker",
                 axum::routing::post(initialize_speaker),
-            );
-        router = if slow_query {
-            router.route("/audio_query", axum::routing::post(slow_audio_query))
-        } else {
-            router.route("/audio_query", axum::routing::post(audio_query))
-        };
-        router = if streaming_supported {
-            router.route("/streaming_synthesis", axum::routing::post(streaming))
-        } else {
-            router.route("/streaming_synthesis", axum::routing::post(no_streaming))
-        };
-        let router = router.with_state(Arc::clone(&calls));
+            )
+            .route("/audio_query", axum::routing::post(audio_query))
+            .with_state(Arc::clone(&calls));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let task = tokio::spawn(async move {
             let _served = axum::serve(listener, router).await;
-        });
+        })
+        .abort_handle();
         Ok(Fixture {
             endpoint,
             calls,
@@ -523,258 +295,104 @@ mod tests {
         })
     }
 
-    fn connection(endpoint: &str) -> ene_rpc::Connection {
-        ene_rpc::Connection {
-            id: "voicevox".into(),
-            name: "fixture".into(),
-            endpoint: endpoint.into(),
-            kind: ene_rpc::ProviderKind::Model.into(),
-            adapter: "voicevox".into(),
-            enabled: true,
-            ..Default::default()
+    /// The server a VOICEVOX connection reaches, at `endpoint`.
+    fn server(endpoint: &str) -> Result<Server> {
+        Server::new(
+            crate::model::adapters::VOICEVOX,
+            endpoint,
+            None,
+            crate::net::client_builder().build()?,
+            None,
+        )
+    }
+
+    /// One sentence read as the whole clip it makes up.
+    async fn sentence(server: &Server, text: &str, voice: &Voice) -> Result<Pcm> {
+        let mut parts = wav::stream(synthesize(server, text, voice));
+        let mut clip = Pcm::default();
+        while let Some(part) = parts.next().await {
+            let piece = part?;
+            clip.rate = piece.rate;
+            clip.bytes.extend(piece.bytes);
         }
-    }
-
-    async fn model(state: &std::path::Path, endpoint: &str) -> Result<crate::model::Model> {
-        let db = crate::store::open(state).await?;
-        let models = crate::model::Models::new(db, state.to_owned())?;
-        let connection = connection(endpoint);
-        let selection = ene_rpc::ModelSelection {
-            role: ene_rpc::model_selection::Role::Synthesis.into(),
-            connection_id: connection.id.clone(),
-            model: "3".into(),
-            ..Default::default()
-        };
-        models.model(selection, connection).await
-    }
-
-    fn engine() -> Result<Engine> {
-        Ok(Engine::new(crate::net::client_builder().build()?))
+        Ok(clip)
     }
 
     #[tokio::test]
     async fn a_streamed_sentence_arrives_before_it_is_finished() -> Result<()> {
-        let state = tempfile::tempdir()?;
         let fixture = fixture(true).await?;
-        let model = model(state.path(), &fixture.endpoint).await?;
-        let cancel = CancellationToken::new();
-        let tuning = super::super::Tuning::default();
-        let mut stream = Box::pin(ungated(
-            &model,
-            "こんにちは",
-            "3:ずんだもん（ノーマル）",
-            &tuning,
-            SynthHints::default(),
-            &cancel,
-        ));
-        let mut audio = Vec::new();
-        let mut rate = 0;
-        while let Some(part) = stream.next().await {
-            let (pcm, source_rate) = part?;
-            rate = source_rate;
-            audio.extend(pcm);
-        }
-        assert_eq!(audio, pcm(), "every sample arrives, in order");
-        assert_eq!(rate, 24_000);
+        let server = server(&fixture.endpoint)?;
+        let voice = Voice {
+            speaker: "3".into(),
+            ..Default::default()
+        };
+        let clip = sentence(&server, "こんにちは", &voice).await?;
+        assert_eq!(clip.bytes, pcm(), "every sample arrives, in order");
+        assert_eq!(clip.rate, 24_000);
         let calls = fixture.calls.lock();
         assert_eq!(calls.streaming, 1, "the streamed route answers");
         assert_eq!(calls.synthesis, 0, "the whole sentence is not asked for");
-        drop(calls);
-        fixture.task.abort();
         Ok(())
     }
 
     #[tokio::test]
-    async fn an_engine_without_streaming_is_asked_for_the_whole_sentence_once() -> Result<()> {
-        let state = tempfile::tempdir()?;
+    async fn an_engine_without_streaming_is_asked_for_the_whole_sentence() -> Result<()> {
         let fixture = fixture(false).await?;
-        let model = model(state.path(), &fixture.endpoint).await?;
-        let tuning = super::super::Tuning::default();
-        let cancel = CancellationToken::new();
+        let server = server(&fixture.endpoint)?;
+        let voice = Voice::default();
         for _ in 0..2 {
-            let stream = ungated(
-                &model,
-                "こんにちは",
-                "",
-                &tuning,
-                SynthHints::default(),
-                &cancel,
-            );
-            tokio::pin!(stream);
-            let mut audio = Vec::new();
-            let mut rate = 0;
-            while let Some(part) = stream.next().await {
-                let (piece, source_rate) = part?;
-                rate = source_rate;
-                audio.extend(piece);
-            }
-            assert_eq!(audio, pcm());
-            assert_eq!(rate, 24_000);
+            let clip = sentence(&server, "こんにちは", &voice).await?;
+            assert_eq!(clip.bytes, pcm());
+            assert_eq!(clip.rate, 24_000);
         }
         let calls = fixture.calls.lock();
-        assert_eq!(calls.synthesis, 2);
+        assert_eq!(calls.synthesis, 2, "the whole sentence answers each time");
         assert_eq!(
-            calls.streaming, 1,
-            "the unsupported route is remembered per endpoint"
+            calls.streaming, 2,
+            "the route the engine does not serve costs one request per sentence"
         );
-        drop(calls);
-        fixture.task.abort();
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_cancelled_turn_stops_waiting_for_the_audio_query() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let fixture = fixture_with(false, true).await?;
-        let model = model(state.path(), &fixture.endpoint).await?;
-        let tuning = super::super::Tuning::default();
-        let cancel = CancellationToken::new();
-        let mut stream = Box::pin(ungated(
-            &model,
-            "こんにちは",
-            "",
-            &tuning,
-            SynthHints::default(),
-            &cancel,
-        ));
-        let canceller = cancel.clone();
-        let waiter = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            canceller.cancel();
-        });
-        // The fixture's query takes seconds, so only the cancellation can end
-        // the stream this quickly.
-        let part = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .context("the cancelled query did not end the stream")?;
-        let error = part
-            .context("the stream ended without an answer")?
-            .expect_err("the cancelled sentence has no audio");
-        assert_eq!(error.to_string(), "speech cancelled");
-        waiter.await?;
-        fixture.task.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_gate_holds_the_synthesis_until_it_is_released() -> Result<()> {
-        let state = tempfile::tempdir()?;
+    async fn every_sentence_asks_for_its_own_leading_silence_only() -> Result<()> {
         let fixture = fixture(true).await?;
-        let model = model(state.path(), &fixture.endpoint).await?;
-        let tuning = super::super::Tuning::default();
-        let cancel = CancellationToken::new();
-        let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let gate: SynthGate = Box::pin(async move {
-            let _released = released.await;
-        });
-        let mut stream = Box::pin(synthesize_stream_gated(
-            &model,
-            "こんにちは",
-            crate::model::protocol::SpeechParams {
-                voice: "",
-                tuning: &tuning,
-                hints: SynthHints::default(),
-            },
-            Some(gate),
-            &cancel,
-        ));
-        // The query runs while the gate is shut, but no synthesis is asked for.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), stream.next())
-                .await
-                .is_err(),
-            "a shut gate holds the sentence"
-        );
-        {
-            let calls = fixture.calls.lock();
-            assert_eq!(calls.streaming, 0, "nothing is synthesized behind the gate");
-            assert_eq!(calls.synthesis, 0, "nor is the whole sentence asked for");
-        }
-        release.send(()).expect("the gate is still held");
-        let mut audio = Vec::new();
-        let mut rate = 0;
-        while let Some(part) = stream.next().await {
-            let (pcm, source_rate) = part?;
-            rate = source_rate;
-            audio.extend(pcm);
-        }
-        assert_eq!(audio, pcm(), "the released sentence arrives as a whole");
-        assert_eq!(rate, 24_000);
-        let calls = fixture.calls.lock();
-        assert_eq!(calls.streaming, 1, "the gate held exactly one request");
-        assert_eq!(calls.synthesis, 0);
-        drop(calls);
-        fixture.task.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_silence_around_a_chunk_follows_its_place_in_the_sentence() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let fixture = fixture(true).await?;
-        let model = model(state.path(), &fixture.endpoint).await?;
-        let cancel = CancellationToken::new();
-        let tuning = super::super::Tuning::default();
-        let hints = SynthHints {
-            first_chunk: true,
-            final_chunk: false,
-        };
+        let server = server(&fixture.endpoint)?;
+        let voice = Voice::default();
         for _ in 0..2 {
-            let stream = ungated(&model, "こんにちは", "", &tuning, hints, &cancel);
-            tokio::pin!(stream);
-            while let Some(part) = stream.next().await {
-                drop(part?);
-            }
+            sentence(&server, "こんにちは", &voice).await?;
         }
-        {
-            let calls = fixture.calls.lock();
-            for body in &calls.bodies {
-                assert_eq!(body["prePhonemeLength"], PRE_PHONEME_LENGTH);
-                assert_eq!(body["postPhonemeLength"], POST_PHONEME_LENGTH);
-            }
+        let calls = fixture.calls.lock();
+        assert_eq!(calls.bodies.len(), 2, "one request per sentence");
+        for body in &calls.bodies {
+            assert_eq!(body["prePhonemeLength"], PRE_PHONEME_LENGTH);
+            // The engine's own trailing silence is the pause the listener
+            // hears, so it is left exactly as the engine asked for it.
+            assert_eq!(body["postPhonemeLength"], 0.1);
         }
-        // A last chunk keeps the engine's own trailing silence.
-        let hints = SynthHints {
-            first_chunk: false,
-            final_chunk: true,
-        };
-        let stream = ungated(&model, "こんにちは", "", &tuning, hints, &cancel);
-        tokio::pin!(stream);
-        while let Some(part) = stream.next().await {
-            drop(part?);
-        }
-        {
-            let calls = fixture.calls.lock();
-            let last = calls.bodies.last().expect("a request");
-            assert_eq!(last["prePhonemeLength"], 0.1);
-            assert_eq!(last["postPhonemeLength"], 0.1);
-        }
-        fixture.task.abort();
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_style_is_loaded_once_and_remembered() -> Result<()> {
-        let state = tempfile::tempdir()?;
+    async fn a_style_is_loaded_through_the_connections_client_every_time() -> Result<()> {
         let fixture = fixture(false).await?;
-        let model = model(state.path(), &fixture.endpoint).await?;
-        let engine = engine()?;
-        engine
-            .warm_speaker(&model, "8:春日部つむぎ（ノーマル）")
-            .await?;
-        engine
-            .warm_speaker(&model, "8:春日部つむぎ（ノーマル）")
-            .await?;
-        assert!(engine.warm_speaker(&model, "3:ずんだもん").await.is_ok());
-        let initialized = fixture.calls.lock().initialized.clone();
+        let server = server(&fixture.endpoint)?;
+        let voice = Voice {
+            speaker: "8".into(),
+            ..Default::default()
+        };
+        warm(&server, &voice).await?;
+        warm(&server, &voice).await?;
+        warm(&server, &Voice::default()).await?;
         assert_eq!(
-            initialized,
+            fixture.calls.lock().initialized,
             [
                 "speaker=8&skip_reinit=true".to_owned(),
+                "speaker=8&skip_reinit=true".to_owned(),
                 "speaker=3&skip_reinit=true".to_owned()
-            ]
+            ],
+            "the request is repeatable, so nothing remembers the styles"
         );
-        fixture.task.abort();
         Ok(())
     }
 }

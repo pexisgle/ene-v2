@@ -1,12 +1,6 @@
-// Camera-facing particle quads. A plugin may replace `shade` (appended after
-// this prelude) to color each particle; it returns straight-alpha sRGB.
-
-struct View {
-    size: vec2f,
-    time: f32,
-    front: f32,
-    encode_srgb: f32,
-}
+// Camera-facing particle quads, on top of `stage.wgsl`. A plugin may replace
+// `shade` (appended after this) to color each particle; it returns straight-alpha
+// sRGB.
 
 struct Instance {
     position: vec3f,
@@ -15,12 +9,6 @@ struct Instance {
     age: f32,
     seed: f32,
     _padding: vec2f,
-}
-
-struct Placement {
-    origin: vec2f,
-    scale: f32,
-    depth: f32,
 }
 
 /// What `shade` gets: `uv` spans the quad from (0, 0) to (1, 1), `color` is
@@ -35,7 +23,6 @@ struct Particle {
     time: f32,
 }
 
-@group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> instances: array<Instance>;
 @group(1) @binding(1) var<uniform> placement: Placement;
 
@@ -54,16 +41,9 @@ struct Out {
     );
     let at = corners[corner];
     let particle = instances[index];
-    let xy = (particle.position.xy + at * particle.size * 0.5) * placement.scale;
-    let local = vec2f(xy.x, -xy.y) + placement.origin;
-    let clip = (local / view.size * 2.0 - 1.0) * vec2f(1.0, -1.0);
-    // The same depth bands as the avatars, so particles sort with their own
-    // character and never with another one.
-    let band = 1.0 / (max(view.front, 0.0) + 1.0);
-    let slot = max(view.front - placement.depth, 0.0);
-    let within = clamp(0.5 - particle.position.z * 2.0, 0.0, 1.0);
+    let xy = particle.position.xy + at * particle.size * 0.5;
     return Out(
-        vec4f(clip, (slot + within) * band, 1.0),
+        on_output(placement, xy * placement.scale, particle.position.z),
         vec2f(at.x, -at.y) * 0.5 + 0.5,
         particle.color,
         particle.age,
@@ -81,7 +61,7 @@ fn linear(color: vec3f) -> vec3f {
     let shaded = shade(Particle(input.uv, input.color, input.age, input.seed, view.time));
     var color = saturate(shaded.rgb);
     // Surfaces that store sRGB take linear color and encode it themselves.
-    if view.encode_srgb <= 0.0 {
+    if view.encode_srgb == 0u {
         color = linear(color);
     }
     let alpha = saturate(shaded.a);

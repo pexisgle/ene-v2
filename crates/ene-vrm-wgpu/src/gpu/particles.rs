@@ -1,11 +1,12 @@
 //! GPU state and pipelines for particles.
-use super::{Graphics, binding, group, model::init, pipeline::DEPTH};
+
+use super::{Graphics, binding, checked, group, model::init, pipeline::DEPTH};
 use crate::character::MAX_PARTICLES;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use std::collections::HashMap;
 use wgpu::*;
 
-const PRELUDE: &str = include_str!("particles.wgsl");
+const PRELUDE: &str = concat!(include_str!("stage.wgsl"), include_str!("particles.wgsl"));
 const ROUND: &str = "fn shade(p: Particle) -> vec4f {
     let edge = 1.0 - smoothstep(0.0, 1.0, length(p.uv * 2.0 - 1.0));
     return vec4f(p.color.rgb, p.color.a * edge);
@@ -79,52 +80,51 @@ pub fn check_shader(shade: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Particle pipelines by the plugin shader they use; `None` failed to
-/// compile and falls back to round dots.
+/// Particle pipelines by the code that shades them; `None` failed to compile.
 #[derive(Debug)]
 pub(super) struct ParticlePipelines {
     format: TextureFormat,
-    round: Option<RenderPipeline>,
-    custom: HashMap<String, Option<RenderPipeline>>,
+    pipelines: HashMap<String, Option<RenderPipeline>>,
 }
 
 impl ParticlePipelines {
     pub(super) fn new(format: TextureFormat) -> Self {
         Self {
             format,
-            round: None,
-            custom: HashMap::new(),
+            pipelines: HashMap::new(),
         }
     }
 
-    pub(super) fn get(&mut self, gpu: &Graphics, shader: Option<&str>) -> Option<&RenderPipeline> {
-        let format = self.format;
-        if let Some(shader) = shader {
-            let compiled = self
-                .custom
-                .entry(shader.to_owned())
-                .or_insert_with(|| compile(gpu, format, shader));
-            if compiled.is_some() {
-                return compiled.as_ref();
-            }
-        }
-        if self.round.is_none() {
-            self.round = compile(gpu, format, ROUND);
-        }
-        self.round.as_ref()
+    /// The pipeline for `shader`. Round dots stand in for one that is not given
+    /// or does not compile.
+    pub(super) fn get(&mut self, gpu: &Graphics, shader: Option<&str>) -> Option<RenderPipeline> {
+        let mut compiled = |shade: &str| {
+            let known = self.pipelines.entry(shade.to_owned());
+            known
+                .or_insert_with(|| compile(gpu, self.format, shade))
+                .clone()
+        };
+        shader.and_then(&mut compiled).or_else(|| compiled(ROUND))
     }
 }
 
 /// Builds a pipeline for the prelude and `shade`, or `None` with a warning
 /// when the WGSL does not compile.
 fn compile(gpu: &Graphics, format: TextureFormat, shade: &str) -> Option<RenderPipeline> {
-    let scope = gpu.device.push_error_scope(ErrorFilter::Validation);
+    let built = checked(&gpu.device, ErrorFilter::Validation, || {
+        pipeline(gpu, format, shade)
+    });
+    built
+        .inspect_err(|error| tracing::warn!(%error, "a particle shader does not compile"))
+        .ok()
+}
+
+fn pipeline(gpu: &Graphics, format: TextureFormat, shade: &str) -> RenderPipeline {
     let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
         label: Some("particles"),
         source: ShaderSource::Wgsl(format!("{PRELUDE}\n{shade}\n").into()),
     });
-    let pipeline = gpu
-        .device
+    gpu.device
         .create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("particles"),
             layout: Some(&gpu.particle_layout),
@@ -155,18 +155,13 @@ fn compile(gpu: &Graphics, format: TextureFormat, shade: &str) -> Option<RenderP
             multisample: MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        });
-    // Vulkan and DX12 report validation during the call, so this returns at once.
-    if let Some(error) = pollster::block_on(scope.pop()) {
-        tracing::warn!(%error, "a particle shader does not compile");
-        return None;
-    }
-    Some(pipeline)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::graphics;
 
     #[test]
     fn the_round_dot_and_a_plugin_shader_compile_and_a_typo_does_not() {
@@ -183,21 +178,14 @@ mod tests {
 
     #[test]
     fn pipelines_build_and_a_broken_shader_falls_back_to_round_dots() {
-        // Runs wherever an adapter exists, such as Mesa's software Vulkan.
-        let Ok(gpu) = Graphics::open(&super::super::instance(), None) else {
-            assert!(
-                std::env::var_os("ENE_REQUIRE_GPU").is_none(),
-                "no GPU adapter"
-            );
-            return;
-        };
+        let Some(gpu) = graphics() else { return };
         let mut pipelines = ParticlePipelines::new(TextureFormat::Bgra8Unorm);
         assert!(pipelines.get(&gpu, None).is_some());
         let custom = "fn shade(p: Particle) -> vec4f { return p.color; }";
         assert!(pipelines.get(&gpu, Some(custom)).is_some());
-        assert!(pipelines.custom[custom].is_some());
+        assert!(pipelines.pipelines[custom].is_some());
         assert!(pipelines.get(&gpu, Some("fn nope() {}")).is_some());
-        assert!(pipelines.custom["fn nope() {}"].is_none());
+        assert!(pipelines.pipelines["fn nope() {}"].is_none());
         let particles = GpuParticles::new(&gpu);
         particles.write(&gpu.queue, &[ParticleInstance::zeroed(); 4]);
     }

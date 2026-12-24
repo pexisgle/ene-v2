@@ -1,14 +1,33 @@
+//! The single actor: it owns the state of the host, and nothing else changes it.
+//!
+//! Everything that touches the state is a job sent through [`Host::call`], and the
+//! actor runs one at a time on a thread of its own. What waits on a model, a plugin
+//! or the network runs beside it, and comes back as another job that checks its
+//! subject is still there.
+
 use crate::{
-    error::{ApiError, denied, missing},
-    model::Models,
-    state::{Approvals, Conversations, Speech},
+    approval::Approvals,
+    chat::Conversations,
+    companion::bundled::{self, Bundled},
+    connection::Key,
+    credentials::Credentials,
+    device::{Devices, grants, operations::Operations},
+    error::{ApiError, Reason, missing, reject},
+    keyring::Keychain,
+    local::Local,
+    mcp,
+    model::{Assignment, Models},
+    plugins::Plugins,
+    running::Slots,
     store,
+    voice::{AudioPacket, Floor, PhraseCache},
+    workspace::Workspace,
 };
 use anyhow::{Context, Result};
 use connectrpc::ErrorCode;
-use ene_core::id::{ClientId, CompanionId};
+use ene_core::id::CompanionId;
 use ene_rpc::{self as w, event::Payload, model_selection::Role};
-use futures_util::future::BoxFuture;
+use futures_util::future::LocalBoxFuture;
 use sqlx::SqlitePool;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,79 +36,44 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use crate::state::Turn;
+pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Actor) -> LocalBoxFuture<'a, ()> + Send>;
 
-pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, ()> + Send>;
-
-/// Who may speak and over what, as the last actor transition left it.
-///
-/// A snapshot lets the two hot paths of playback - the packets one utterance
-/// sends and the packets one device subscribes to - read the floor and the
-/// active devices without a round-trip through the actor. Every transition
-/// still happens on the single actor, which publishes the next snapshot as it
-/// finishes the job that changed it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AudioRoute {
-    pub floor: Option<(String, String)>,
-    /// `(companion_id, device_id, generation)` for each currently active companion.
-    pub activations: Vec<(String, String, u64)>,
-    /// The devices whose speaker is talking, where no voice starts yet.
-    pub listening: Vec<String>,
-}
-
-impl AudioRoute {
-    /// Whether `companion`'s `utterance_id` still holds the floor on the very
-    /// device and generation it started on.
-    pub(crate) fn holds_floor(
-        &self,
-        companion: &str,
-        utterance_id: &str,
-        device_id: &str,
-        generation: u64,
-    ) -> bool {
-        let holds = self
-            .floor
-            .as_ref()
-            .is_some_and(|(floor, id)| floor == companion && id == utterance_id);
-        holds
-            && self
-                .activations
-                .iter()
-                .any(|(active, device, active_generation)| {
-                    active == companion && device == device_id && *active_generation == generation
-                })
-    }
-
-    /// Whether `device_id` is still active at `generation`.
-    pub(crate) fn device_active(&self, device_id: &str, generation: u64) -> bool {
-        self.activations
-            .iter()
-            .any(|(_, device, active_generation)| {
-                device == device_id && *active_generation == generation
-            })
-    }
-}
-
+/// The host as everything off the actor reaches it: the way to the actor, which
+/// owns its state, and the services that work beside it.
 #[derive(Clone)]
 pub(crate) struct Host {
     send: mpsc::Sender<Job>,
     pub shutdown: CancellationToken,
-    pub workspace: Option<Arc<crate::workspace::Workspace>>,
-    /// The floor and the active devices as the actor last published them.
-    pub audio_route: tokio::sync::watch::Receiver<Arc<AudioRoute>>,
+    pub workspace: Option<Workspace>,
+    pub avatars: crate::companion::avatars::Avatars,
+    /// The keys of the connections, and the store they are kept in.
+    pub credentials: Credentials,
+    /// The plugins on disk, what a person decided about each, and what they run.
+    pub plugins: Plugins,
+    /// The models the host runs itself.
+    pub local: Local,
+    /// Every model it reaches, its own among them.
+    pub models: Models,
+    /// The MCP sessions it keeps open, one per server it reached.
+    pub mcp: Slots<mcp::Open>,
+    /// How many input streams are open on each device: a voice that has not
+    /// started there waits until the speaker is done.
+    pub listening: watch::Sender<HashMap<String, usize>>,
     /// The packets every audio subscriber reads.
-    pub audio: broadcast::Sender<crate::voice::AudioPacket>,
+    pub audio: broadcast::Sender<AudioPacket>,
+    /// The short phrases already spoken, which outlive any one utterance.
+    pub phrases: Arc<PhraseCache>,
 }
 
 impl Host {
     pub(crate) async fn call<T: Send + 'static>(
         &self,
-        job: impl for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, Result<T>> + Send + 'static,
+        job: impl AsyncFnOnce(&mut Actor) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (reply, receive) = oneshot::channel();
         self.send
@@ -99,46 +83,10 @@ impl Host {
                 })
             }))
             .await
-            .map_err(|_| ApiError(ErrorCode::Unavailable, "host is stopped"))?;
+            .map_err(|_| ApiError(ErrorCode::Unavailable, "host is stopped".into()))?;
         receive
             .await
             .context("actor stopped while handling the request")?
-    }
-
-    pub(crate) async fn search_memories(
-        &self,
-        request: w::MemoryQuery,
-        cancel: &CancellationToken,
-    ) -> Result<w::Memories> {
-        let search = async {
-            let companion = request.companion_id.clone();
-            let (db, models) = self
-                .call(move |actor| {
-                    Box::pin(async move {
-                        actor.companion(&companion).await?;
-                        Ok((actor.db.clone(), actor.models.clone()))
-                    })
-                })
-                .await?;
-            let items = crate::memory::search_memories(&db, &models, &request, cancel).await?;
-            self.call(move |actor| {
-                Box::pin(async move {
-                    let companion = &request.companion_id;
-                    actor.companion(companion).await?;
-                    Ok(w::Memories {
-                        items: crate::memory::visible_memories(actor, companion, items, true)
-                            .await?,
-                        ..Default::default()
-                    })
-                })
-            })
-            .await
-        };
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(denied("memory search cancelled")),
-            result = search => result,
-        }
     }
 }
 
@@ -146,157 +94,177 @@ pub(crate) struct Actor {
     pub host: Host,
     pub db: SqlitePool,
     pub state: PathBuf,
-    pub models: Models,
     pub jobs: JoinSet<()>,
-    /// Journals, turns and group claims in flight.
+    /// What every companion is in the middle of.
     pub conversations: Conversations,
-    pub(crate) character_reactions: HashMap<String, crate::character::reactions::Pending>,
-    pub work: HashMap<String, crate::work::Work>,
+    pub work: HashMap<String, crate::work::InFlight>,
     /// The approval cards a client may answer and the revision they belong to.
     pub approvals: Approvals,
     pub events: broadcast::Sender<w::Event>,
     pub activations: BTreeMap<CompanionId, w::Activation>,
-    pub audio: broadcast::Sender<crate::voice::AudioPacket>,
-    /// The floor and the active devices, published for the audio hot paths.
-    pub audio_route: tokio::sync::watch::Sender<Arc<AudioRoute>>,
-    /// Who may speak and over what.
-    pub speech: Speech,
-    pub devices: HashMap<ClientId, crate::device::Device>,
-    pub device_ops: HashMap<String, crate::device::Dispatch>,
+    /// Who is speaking, when anybody is.
+    pub floor: Option<Floor>,
+    pub devices: Devices,
+    /// What the devices were asked to do and have not answered.
+    pub operations: Operations,
     /// The newest screen report of each device.
     pub observations: HashMap<String, crate::device::perception::Observation>,
-    /// When the person last spoke to each companion.
-    pub talked: HashMap<String, tokio::time::Instant>,
-    /// When each companion last reacted to a touch.
-    pub touched: HashMap<String, tokio::time::Instant>,
-    pub eye_generation: u64,
-    pub device_grants: Vec<String>,
-    pub managed_device: Option<ClientId>,
-    /// The bundled records as `<kind>:<id>`, so deleting one is remembered and
-    /// the next start leaves it out.
-    pub bundled_ids: std::collections::HashSet<String>,
+    pub grants: grants::Defaults,
+}
+
+/// What a host starts from. Everything a start decides is in here, so nothing
+/// past this looks at how the host was started.
+pub(crate) struct Setup {
+    /// The private folder of everything it keeps.
+    pub state: PathBuf,
+    /// The characters it comes with.
+    pub characters: Vec<Bundled>,
+    /// The one place its secrets live.
+    pub keychain: Keychain,
+    /// The runtime of its own models.
+    pub local: Local,
+    /// The folder its own file tools work in.
+    pub workspace: Option<Workspace>,
+    pub grants: grants::Defaults,
+}
+
+fn event(payload: Payload) -> w::Event {
+    w::Event {
+        payload: Some(payload),
+        ..Default::default()
+    }
 }
 
 impl Actor {
-    /// Starts a host that keeps its state in line with this repository's
-    /// bundled characters.
-    #[cfg(test)]
-    pub(crate) async fn start(state: PathBuf) -> Result<(Host, tokio::task::JoinHandle<()>)> {
-        Self::start_with(state, crate::character::bundled::repository()).await
-    }
-
-    /// Reads the state of a host nothing runs yet. `seeds` are written into it,
-    /// or complete it where the person has not set anything yet.
-    pub(crate) async fn open(
-        state: PathBuf,
-        seeds: Vec<crate::character::bundled::Seed>,
-    ) -> Result<(Self, mpsc::Receiver<Job>)> {
+    /// Reads the state of a host nothing runs yet.
+    pub(crate) async fn open(setup: Setup) -> Result<(Self, mpsc::Receiver<Job>)> {
+        let Setup {
+            state,
+            characters,
+            keychain,
+            local,
+            workspace,
+            grants,
+        } = setup;
         let db = store::open(&state).await?;
         let (send, receive) = mpsc::channel::<Job>(128);
-        let (route, audio_route) = tokio::sync::watch::channel(Arc::new(AudioRoute::default()));
-        let audio = broadcast::channel(64).0;
+        let credentials = Credentials::new(db.clone(), keychain);
+        let plugins = Plugins::new(db.clone(), state.clone());
         let host = Host {
             send,
             shutdown: CancellationToken::new(),
-            workspace: crate::workspace::Workspace::from_env()?.map(Arc::new),
-            audio_route,
-            audio: audio.clone(),
+            workspace,
+            avatars: crate::companion::avatars::Avatars::open(&state)?,
+            models: Models::new(credentials.clone(), plugins.clone(), local.clone())?,
+            mcp: Slots::default(),
+            credentials,
+            plugins,
+            local,
+            listening: watch::channel(HashMap::new()).0,
+            audio: broadcast::channel(64).0,
+            phrases: Arc::default(),
         };
-        let models = Models::new(db.clone(), state.clone())?;
         let mut actor = Self {
             host,
             db,
             state,
-            models,
             jobs: JoinSet::new(),
             conversations: Conversations::default(),
-            character_reactions: HashMap::new(),
             work: HashMap::new(),
             approvals: Approvals::default(),
             events: broadcast::channel(256).0,
             activations: BTreeMap::new(),
-            audio,
-            audio_route: route,
-            speech: Speech::default(),
+            floor: None,
             devices: HashMap::new(),
-            device_ops: HashMap::new(),
+            operations: Operations::default(),
             observations: HashMap::new(),
-            talked: HashMap::new(),
-            touched: HashMap::new(),
-            eye_generation: 0,
-            managed_device: std::env::var("ENE_HOST_LOCAL_DEVICE_ID")
-                .ok()
-                .and_then(|text| ClientId::try_from(text).ok()),
-            device_grants: std::env::var("ENE_HOST_DEVICE_CAPABILITIES")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            bundled_ids: std::collections::HashSet::new(),
+            grants,
         };
-        actor.restore(seeds).await?;
-        crate::plugins::forget_vanished(&actor.db, &actor.state).await?;
+        actor.restore(characters).await?;
+        let unused = actor.host.plugins.forget_vanished().await?;
+        let credentials = actor.host.credentials.clone();
+        actor
+            .jobs
+            .spawn(async move { credentials.discard(unused).await });
         Ok((actor, receive))
     }
 
-    /// Starts the host on `state`.
-    pub(crate) async fn start_with(
-        state: PathBuf,
-        seeds: Vec<crate::character::bundled::Seed>,
-    ) -> Result<(Host, tokio::task::JoinHandle<()>)> {
-        let (mut actor, mut receive) = Self::open(state, seeds).await?;
+    /// Opens the state and runs the actor on a thread of its own, so its jobs
+    /// may hold it while they wait and never move between threads. The receiver
+    /// answers once the actor has stopped.
+    pub(crate) async fn start(setup: Setup) -> Result<(Host, oneshot::Receiver<()>)> {
+        let (actor, receive) = Self::open(setup).await?;
         let host = actor.host.clone();
-        let shutdown = host.shutdown.clone();
-        let running = tokio::spawn(async move {
-            actor.start_background().await;
-            let mut timer = tokio::time::interval(Duration::from_secs(1));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    job = receive.recv() => match job {
-                        Some(job) => {
-                            job(&mut actor).await;
-                            actor.sync_audio_route();
-                        }
-                        None => break,
-                    },
-                    outcome = actor.jobs.join_next(), if !actor.jobs.is_empty() => {
-                        if outcome.is_some_and(|result| result.is_err()) {
-                            tracing::error!("background worker failed");
-                        }
-                    }
-                    _ = timer.tick() => {
-                        actor.tick().await;
-                    }
-                }
-            }
-            drop(receive);
-            actor.approvals.pending.clear();
-            actor.device_ops.clear();
-            actor.models.mcp.clear().await;
-            if tokio::time::timeout(Duration::from_secs(5), async {
-                while actor.jobs.join_next().await.is_some() {}
-            })
-            .await
-            .is_err()
-            {
-                actor.jobs.shutdown().await;
-            }
-        });
+        let (stopped, running) = oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("ene-host-actor".into())
+            .spawn(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "this thread runs nothing but the actor"
+                )]
+                runtime.block_on(actor.run(receive));
+                let _waiting = stopped.send(());
+            })?;
         Ok((host, running))
     }
 
-    async fn start_background(&mut self) {
+    async fn run(mut self, mut receive: mpsc::Receiver<Job>) {
+        let shutdown = self.host.shutdown.clone();
+        self.start_background();
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            // A shutdown that has started wins over every queued job, so a
+            // stopping host never writes.
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                job = receive.recv() => match job {
+                    Some(job) => {
+                        job(&mut self).await;
+                    }
+                    None => break,
+                },
+                outcome = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                    if outcome.is_some_and(|result| result.is_err()) {
+                        tracing::error!("background worker failed");
+                    }
+                }
+                _ = timer.tick() => {
+                    self.tick().await;
+                }
+            }
+        }
+        drop(receive);
+        self.close().await;
+    }
+
+    async fn close(&mut self) {
+        self.approvals.clear();
+        self.operations.close(&self.devices);
+        self.host.mcp.clear();
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            while self.jobs.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            self.jobs.shutdown().await;
+        }
+    }
+
+    fn start_background(&mut self) {
         self.jobs.spawn(crate::memory::backfill(
-            self.models.clone(),
+            self.host.models.clone(),
             self.db.clone(),
             self.host.shutdown.clone(),
         ));
-        let local = self.models.local.clone();
+        let local = self.host.local.clone();
         let stop = self.host.shutdown.clone();
+        let updating = local.clone().update_engines(stop.clone());
+        self.jobs.spawn(updating);
         self.jobs.spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_secs(60));
             loop {
@@ -307,180 +275,89 @@ impl Actor {
             }
             local.stop_all().await;
         });
-        if !cfg!(test) {
-            let models = self.models.clone();
-            let stop = self.host.shutdown.clone();
-            self.jobs.spawn(async move {
-                models.catalog.refresh(models.http, stop).await;
-            });
-        }
-        // A character plugin learns which companions the host restored before
-        // the first turn, so its own state is ready when the dialogue starts.
-        for companion in self.conversations.companions() {
-            if let Err(error) =
-                crate::character::reactions::activate_character_plugins(self, &companion).await
-            {
-                tracing::debug!(%error, %companion, "character activation was not delivered");
-            }
-        }
     }
 
-    /// Brings the state in line with the bundled characters.
-    ///
-    /// The bundled material is written from `assets/` on every start, and a
-    /// bundled companion is created when it is missing. A record the person
-    /// deleted is left out.
-    async fn seed(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        self.bundled_ids = seeds
-            .iter()
-            .flat_map(crate::character::bundled::Seed::dismissals)
-            .collect();
-        crate::character::refresh_bundled(self, seeds).await
+    /// Keeps the public catalog of models up to date from the network, which only a
+    /// host someone uses needs.
+    pub(crate) fn follow_catalog(&mut self) {
+        let models = self.host.models.clone();
+        let stop = self.host.shutdown.clone();
+        self.jobs
+            .spawn(async move { models.follow_catalog(stop).await });
     }
 
-    async fn restore(&mut self, seeds: Vec<crate::character::bundled::Seed>) -> Result<()> {
-        self.seed(seeds).await?;
-        std::fs::create_dir_all(self.state.join("avatars"))?;
-        crate::character::settle_avatars(self).await?;
+    async fn restore(&mut self, characters: Vec<Bundled>) -> Result<()> {
+        bundled::offer(&self.db, &self.host.avatars, characters).await?;
         let mut db = self.db.acquire().await?;
-        let companions = store::list::<w::Companion>(&mut db, "companion").await?;
-        let activations: Vec<w::Activation> = store::list(&mut db, "activation").await?;
-        let local =
-            store::get::<w::Connection>(&mut db, "connection", crate::local::CONNECTION_ID).await?;
+        let activations: Vec<w::Activation> = store::list(&mut db).await?;
+        let local = store::get::<w::Connection>(&mut db, crate::local::CONNECTION_ID).await?;
+        let level = store::assignments(&mut db).await?.resource_level;
         drop(db);
+        let level = level.as_known().unwrap_or_default();
+        self.host.local.limit(level).await;
         // The host's own runtime is a provider from the start.
         if local.is_none() {
-            self.put_connection(crate::local::connection()).await?;
+            self.save_connection(crate::local::connection(), Key::Keep)
+                .await?;
         }
         for active in activations {
             self.activations
                 .insert(CompanionId::try_from(active.companion_id.clone())?, active);
         }
-        // The restored activations are the first route an audio subscriber reads.
-        self.sync_audio_route();
-        for companion in companions {
-            self.journal(&companion.id).await?;
-        }
         self.restore_work().await
-    }
-
-    pub(crate) async fn journal(
-        &mut self,
-        companion: &str,
-    ) -> Result<&mut crate::journal::Journal> {
-        self.conversations
-            .journal(companion, &self.db, self.host.shutdown.clone())
-            .await
     }
 
     pub(crate) async fn companion(&self, id: &str) -> Result<w::Companion> {
         let mut db = self.db.acquire().await?;
-        store::get(&mut db, "companion", id)
+        store::get::<w::Companion>(&mut db, id)
             .await?
             .ok_or_else(|| missing("companion not found"))
     }
 
     pub(crate) async fn connection(&self, id: &str) -> Result<w::Connection> {
         let mut db = self.db.acquire().await?;
-        store::get(&mut db, "connection", id)
+        store::get::<w::Connection>(&mut db, id)
             .await?
-            .ok_or_else(|| missing("connection not found"))
+            .ok_or_else(|| reject(Reason::ProviderNotFound))
     }
 
-    pub(crate) async fn selection(
+    /// The companions activated on one device, which are the ones that hear it.
+    pub(crate) fn on_device<'a>(&'a self, device: &'a str) -> impl Iterator<Item = &'a str> {
+        self.activations
+            .values()
+            .filter(move |active| active.device_id == device)
+            .map(|active| active.companion_id.as_str())
+    }
+
+    /// Who serves one role of a companion, or of the host on nobody's behalf, read
+    /// here so a job can carry it.
+    pub(crate) async fn assigned(
         &self,
-        companion: &w::Companion,
+        companion: Option<&w::Companion>,
         role: Role,
-    ) -> Result<(w::ModelSelection, w::Connection)> {
-        let mut candidates = std::iter::once(role).chain(role.fallbacks().iter().copied());
-        let mut selection = candidates
-            .find_map(|candidate| {
-                companion
-                    .models
-                    .iter()
-                    .find(|model| model.role == candidate)
-            })
-            .cloned()
-            .ok_or(ApiError(
-                ErrorCode::FailedPrecondition,
-                "model role has no provider",
-            ))?;
-        selection.role = role.into();
-        let connection = self.connection(&selection.connection_id).await?;
-        if !connection.enabled {
-            return Err(ApiError(ErrorCode::FailedPrecondition, "provider disabled").into());
-        }
-        Ok((selection, connection))
+    ) -> Result<Assignment> {
+        let mut db = self.db.acquire().await?;
+        self.host.models.assigned(&mut db, companion, role).await
     }
 
-    /// Publishes the floor and the active devices for the audio hot paths.
-    ///
-    /// Every job that changes either is followed by this call, so a snapshot
-    /// only ever lags the actor by the transition that is running right now.
-    pub(crate) fn sync_audio_route(&self) {
-        let next = Arc::new(AudioRoute {
-            floor: self.speech.floor.clone(),
-            activations: self
-                .activations
-                .iter()
-                .map(|(companion, active)| {
-                    (
-                        companion.as_str().to_owned(),
-                        active.device_id.clone(),
-                        active.generation,
-                    )
-                })
-                .collect(),
-            listening: self.speech.listening.keys().cloned().collect(),
-        });
-        {
-            let current = self.audio_route.borrow();
-            if **current == *next {
-                return;
-            }
-        }
-        let _no_receivers = self.audio_route.send(next);
+    pub(crate) fn emit(&self, payload: Payload) {
+        let _no_receivers = self.events.send(event(payload));
     }
 
-    pub(crate) fn emit(&mut self, payload: Payload) {
-        let _no_receivers = self.events.send(w::Event {
-            payload: Some(payload),
-            ..Default::default()
-        });
-    }
-
-    /// Subscribes to the events that follow a snapshot taken in the same step,
-    /// so no change between the two is lost.
-    pub(crate) async fn subscribe(&self) -> Result<(w::Event, broadcast::Receiver<w::Event>)> {
+    /// The whole state, and the events that follow it. Both are taken in the same
+    /// step, so no change between the two is lost.
+    pub(crate) async fn subscribe(&self) -> Result<([w::Event; 2], broadcast::Receiver<w::Event>)> {
         let receiver = self.events.subscribe();
         let snapshot = Payload::Snapshot(Box::new(self.snapshot().await?));
-        Ok((
-            w::Event {
-                payload: Some(snapshot),
-                ..Default::default()
-            },
-            receiver,
-        ))
+        let settings = Payload::Settings(Box::new(self.settings().await?));
+        Ok(([event(snapshot), event(settings)], receiver))
     }
 
     pub(crate) async fn snapshot(&self) -> Result<w::Snapshot> {
         let mut db = self.db.acquire().await?;
         Ok(w::Snapshot {
-            characters: store::list(&mut db, "character").await?,
-            companions: store::list(&mut db, "companion").await?,
-            approvals: self
-                .approvals
-                .pending
-                .values()
-                .filter(|pending| {
-                    pending.card.device_id.is_empty()
-                        || self
-                            .activations
-                            .get(pending.card.companion_id.as_str())
-                            .is_some_and(|active| active.device_id == pending.card.device_id)
-                })
-                .map(|pending| pending.card.clone())
-                .collect(),
+            companions: store::list::<w::Companion>(&mut db).await?,
+            approvals: self.approvals.cards().cloned().collect(),
             devices: self
                 .devices
                 .iter()
@@ -499,13 +376,10 @@ impl Actor {
         Ok(())
     }
 
-    /// Tells the client something without asking the companion to answer it.
-    pub(crate) fn notice(&mut self, companion_id: String, text: String) {
-        self.emit(Payload::Notice(Box::new(w::Notice {
-            companion_id,
-            text,
-            ..Default::default()
-        })));
+    pub(crate) async fn announce_settings(&self) -> Result<()> {
+        let settings = self.settings().await?;
+        self.emit(Payload::Settings(Box::new(settings)));
+        Ok(())
     }
 
     /// A step that fails is tried again on the next tick, and never keeps the
@@ -518,8 +392,8 @@ impl Actor {
             ("devices", crate::device::expire(self).await),
         ];
         for (step, result) in steps {
-            if result.is_err() {
-                tracing::warn!(step, "a tick step failed");
+            if let Err(error) = result {
+                tracing::warn!(step, %error, "a tick step failed");
             }
         }
         let now = tokio::time::Instant::now();

@@ -1,5 +1,5 @@
-//! The shared contract generated from `host.proto`, plus the PCM helpers the
-//! host and the desktop share.
+//! The contract generated from `host.proto`, and what the host and the desktop
+//! must agree on beside it.
 
 /// The generated v2 contract.
 // Generated code is not held to the workspace lints. A lint the workspace sets
@@ -27,17 +27,19 @@ pub use wire::*;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "client")]
-pub use client::connect;
-#[cfg(feature = "client-tls")]
-pub use client::{connect_remote, validate_remote_endpoint};
+pub use client::{connect, is_remote_endpoint};
 
+pub mod device;
 pub mod pcm;
 
+mod character;
 mod roles;
+mod targets;
 pub use roles::ModelKind;
 
-mod params;
-pub use params::{CONTEXT_WINDOW_RANGE, ModelParams};
+/// What the settings of one thing hold: the values saved under the keys its
+/// `SettingField`s declare.
+pub type SettingValues = buffa::Map<String, String>;
 
 /// The type name a refused call's `ErrorDetail` carries.
 pub const ERROR_DETAIL: &str = "ene.host.v2.ErrorDetail";
@@ -63,7 +65,7 @@ pub fn error_reason(error: &connectrpc::ConnectError) -> ErrorReason {
 }
 
 /// The JSON record for protected host discovery and remote settings.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct HostTarget {
     pub endpoint: String,
     pub token: String,

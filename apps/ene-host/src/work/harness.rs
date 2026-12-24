@@ -1,9 +1,10 @@
+//! Work done by an external agent, reached over the Agent Client Protocol.
+
 use crate::{
     actor::{Actor, Host},
+    agent::ToolOutput,
     approval::Operation,
     error::{conflict, denied},
-    model::truncate,
-    store,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client,
@@ -11,48 +12,28 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema::*},
 };
 use anyhow::{Context, Result, ensure};
-use ene_core::policy::{PermissionIntent, Subject};
+use ene_core::{
+    policy::{PermissionIntent, Subject},
+    text::truncate,
+};
 use ene_rpc::Connection;
+use ene_sidecar::process;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::{Arc, LazyLock},
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use tokio::process::Command;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
-static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
-
-struct Slot(String);
-
-impl Slot {
-    fn acquire(id: String) -> Result<Self> {
-        if !RUNNING.lock().insert(id.clone()) {
-            return Err(conflict(
-                "the external harness already has an active session",
-            ));
-        }
-        Ok(Self(id))
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        RUNNING.lock().remove(&self.0);
-    }
-}
-
 /// Runs the work instruction on the connection's ACP agent and returns its report.
+/// `history` is what the agent was already told in the session.
 pub(crate) async fn run(
     host: &Host,
     operation: &Operation,
     connection: &Connection,
+    command: &ene_rpc::Command,
+    session: &str,
     history: &str,
-    session_id: &str,
 ) -> Result<String> {
-    let _slot = Slot::acquire(connection.id.clone())?;
-    let session_key = store::fingerprint(&(session_id, &connection.id, connection.revision))?;
     let permission = HarnessPermission {
         host: host.clone(),
         operation: operation.clone(),
@@ -61,27 +42,25 @@ pub(crate) async fn run(
     let action = permission
         .action(
             "harness.prompt",
-            serde_json::from_value(json!({"instruction":operation.brief,"session":session_id}))?,
+            serde_json::from_value(json!({"instruction": operation.brief, "session": session}))?,
         )?
-        .title("作業を依頼");
-    let cwd = if connection.cwd.trim().is_empty() {
-        let work = host
-            .call(|actor| Box::pin(async { Ok(actor.state.join("work")) }))
-            .await?;
-        tokio::fs::create_dir_all(&work).await?;
-        work
-    } else {
-        PathBuf::from(connection.cwd.trim())
+        .titled("作業を依頼");
+    let cwd = match command.cwd.trim() {
+        "" => {
+            let work = host
+                .call(async |actor| Ok(actor.state.join("work")))
+                .await?;
+            tokio::fs::create_dir_all(&work).await?;
+            work
+        }
+        cwd => PathBuf::from(cwd),
     };
     let cwd = tokio::fs::canonicalize(cwd).await?;
-    let env: Vec<_> = connection
-        .env
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let command: Vec<String> = std::iter::once(connection.command.clone())
-        .chain(connection.args.iter().cloned())
-        .collect();
+    // An agent's key arrives in the variable it names, like that of any other
+    // program the host starts.
+    let env = host.credentials.environment(connection, command).await?;
+    let mut program = crate::connection::program(command, env);
+    program.current_dir(&cwd);
     let prompt = if history.is_empty() {
         operation.brief.clone()
     } else {
@@ -90,46 +69,38 @@ pub(crate) async fn run(
             operation.brief
         )
     };
+    let session = session.to_owned();
+    let saved = {
+        let (session, connection) = (session.clone(), connection.clone());
+        host.call(async move |actor| {
+            super::runs::agent(&mut *actor.db.acquire().await?, &session, &connection).await
+        })
+        .await?
+    };
     // The approval covers this connection as it was: a disabled or changed
     // connection is a different receiver, checked in the same turn.
     let binding = permission.clone();
     let finish = move |()| async move {
-        let saved = host
-            .call({
-                let key = session_key.clone();
-                move |actor| {
-                    Box::pin(async move {
-                        let mut db = actor.db.acquire().await?;
-                        store::get::<String>(&mut db, "acp_session", &key).await
-                    })
-                }
-            })
-            .await?;
-        let (report, resumable) =
-            acp(permission, cwd, &command, &env, prompt, saved.clone()).await?;
+        let connection = permission.connection.clone();
+        let (report, resumable) = acp(permission, cwd, program, prompt, saved.clone()).await?;
         if saved.is_none()
             && let Some(resumable) = resumable
         {
-            host.call(move |actor| {
-                Box::pin(async move {
-                    let mut db = actor.db.acquire().await?;
-                    store::put(&mut db, "acp_session", &session_key, &resumable).await
-                })
+            host.call(async move |actor| {
+                let mut db = actor.db.acquire().await?;
+                super::runs::keep_agent(&mut db, &session, &connection, &resumable).await
             })
             .await?;
         }
-        Ok(report)
+        Ok(ToolOutput::from(report))
     };
-    tokio::select! {
-        biased;
-        () = operation.cancel.cancelled() => Err(denied("harness cancelled")),
-        result = crate::approval::guarded(
-            host,
-            operation,
-            action,
-            move |actor, _| Box::pin(async move { binding.unchanged(actor).await }),
-            finish,
-        ) => result,
+    let bound = async move |actor: &mut Actor, _: &PermissionIntent| binding.unchanged(actor).await;
+    let work = Box::pin(crate::approval::guarded(
+        host, operation, action, bound, finish,
+    ));
+    match operation.cancel.run_until_cancelled(work).await {
+        Some(answered) => Ok(answered?.text),
+        None => Err(denied("harness cancelled")),
     }
 }
 
@@ -146,7 +117,7 @@ impl HarnessPermission {
         Ok(
             PermissionIntent::new(format!("agent/{}", self.connection.id), name, arguments)?
                 // Presentation only: the connection as a person named it.
-                .receiver_label(self.connection.name.clone()),
+                .known_as(self.connection.name.clone()),
         )
     }
 
@@ -161,9 +132,9 @@ impl HarnessPermission {
     }
 
     fn call_intent(&self, name: &str, call: &ToolCallUpdate) -> Result<PermissionIntent> {
-        let mut intent = self.action(name, arguments_of(call))?;
+        let mut intent = self.action(name, arguments_of(call)?)?;
         if let Some(title) = &call.fields.title {
-            intent = intent.title(title.clone());
+            intent = intent.titled(title.clone());
         }
         for subject in subjects_of(call) {
             intent = intent.subject(subject);
@@ -173,10 +144,10 @@ impl HarnessPermission {
 
     /// Keeps the stall timer of the running work fresh while the harness streams updates.
     async fn touch(&self) {
-        let run = self.operation.run.clone();
+        let scope = self.operation.scope.clone();
         let _touched = self
             .host
-            .call(move |actor| Box::pin(async move { Ok(actor.touch_work(&run)) }))
+            .call(async move |actor| Ok(actor.touch_work(&scope)))
             .await;
     }
 
@@ -201,8 +172,8 @@ impl HarnessPermission {
                 &self.host,
                 &self.operation,
                 action,
-                move |actor, _| Box::pin(async move { binding.unchanged(actor).await }),
-                |()| async { Ok(()) },
+                async move |actor, _| binding.unchanged(actor).await,
+                |()| async { Ok(ToolOutput::from(String::new())) },
             )
             .await
         }
@@ -223,16 +194,17 @@ impl HarnessPermission {
     }
 }
 
+/// Gives the agent `program` starts one prompt, and answers with its report and
+/// the conversation it can go on with, when it can. It goes on with `saved` where
+/// one is kept, which has heard everything but the new instruction.
 async fn acp(
     permission: HarnessPermission,
     cwd: PathBuf,
-    command: &[String],
-    env: &[(String, String)],
+    program: Command,
     prompt: String,
     saved: Option<String>,
 ) -> Result<(String, Option<String>)> {
-    let (executable, args) = command.split_first().context("harness command required")?;
-    let (_child, input, output) = crate::process::spawn_with(executable, args, Some(&cwd), env)?;
+    let (_child, input, output) = process::spawn(program)?;
     let transport = ByteStreams::new(input.compat_write(), output.compat());
     let collected = Arc::new(Mutex::new(Progress::default()));
     let target = collected.clone();
@@ -298,6 +270,9 @@ async fn acp(
             Ok((std::mem::take(&mut *collected.lock()).report, resume))
         })
 }
+
+/// How long a work report may grow.
+const REPORT_CHARS: usize = 24_000;
 
 /// Streams ACP session updates into the work report and remembers the tool call
 /// each later update or permission request belongs to.
@@ -375,52 +350,21 @@ impl Progress {
     }
 
     fn push(&mut self, text: &str) {
-        let room = 24_000usize.saturating_sub(self.report.chars().count());
+        let room = REPORT_CHARS.saturating_sub(self.report.chars().count());
         if room > 0 {
             self.report.push_str(truncate(text, room));
         }
     }
 }
 
-/// What an approval of an ACP tool call is bound to: every field the agent sent,
-/// since only some send `raw_input`, but not the call id, which is new each time
-/// and would keep a standing allow from ever matching.
-fn arguments_of(call: &ToolCallUpdate) -> Map<String, Value> {
-    let mut object = Map::new();
-    if let Some(title) = &call.fields.title {
-        object.insert("title".into(), json!(title));
-    }
-    if let Some(name) = &call.fields.name {
-        object.insert("name".into(), json!(name));
-    }
-    if let Some(content) = &call.fields.content {
-        let text = content
-            .iter()
-            .filter_map(|item| match item {
-                ToolCallContent::Content(content) => match &content.content {
-                    ContentBlock::Text(text) => Some(text.text.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        object.insert("content".into(), json!(text));
-    }
-    if let Some(locations) = &call.fields.locations {
-        let paths = locations
-            .iter()
-            .map(|location| location.path.display().to_string())
-            .collect::<Vec<_>>();
-        object.insert("locations".into(), json!(paths));
-    }
-    if let Some(raw) = &call.fields.raw_input {
-        object.insert("raw_input".into(), raw.clone());
-    }
-    if let Some(raw) = &call.fields.raw_output {
-        object.insert("raw_output".into(), raw.clone());
-    }
-    object
+/// What an approval of an ACP tool call is bound to: all the agent said of the
+/// call, but not how far it has come, nor its id, which is new each time and would
+/// keep a standing allow from ever matching.
+fn arguments_of(call: &ToolCallUpdate) -> Result<Map<String, Value>> {
+    let mut said = call.fields.clone();
+    said.status = None;
+    said.raw_output = None;
+    Ok(serde_json::from_value(serde_json::to_value(said)?)?)
 }
 
 /// What an ACP tool call acts on: the paths it names, and the command it runs as
@@ -451,11 +395,18 @@ fn subjects_of(call: &ToolCallUpdate) -> Vec<Subject> {
 }
 
 #[cfg(test)]
-mod progress_tests {
+mod tests {
     use super::*;
-    use crate::testing::{TestHost, operation};
+    use crate::testing::{TestHost, child, run, running};
     use ene_rpc::{self as w, approval_answer::Choice};
     use std::time::Duration;
+
+    /// The connection to the agent these tests start, saved.
+    async fn agent_connection(host: &TestHost) -> Result<w::Connection> {
+        let connection = crate::testing::agent("agent", "agent", &[]);
+        host.call(async move |actor| actor.put_connection(connection).await)
+            .await
+    }
 
     #[test]
     fn tool_calls_keep_their_name_across_updates_and_plans_are_reported() {
@@ -527,27 +478,36 @@ mod progress_tests {
         assert_eq!(progress.report.chars().count(), 24_000);
     }
 
+    /// Everything the agent said of a call is on the card and in the approval, a
+    /// change to a file included, and nothing that only tells one call from the
+    /// next.
     #[test]
-    fn arguments_are_synthesized_when_the_agent_sends_no_raw_input() {
+    fn an_approval_is_bound_to_all_the_agent_said_of_the_call() -> Result<()> {
         let fields = ToolCallUpdateFields::new()
             .title("Write the report")
             .name("fs.write")
-            .content(vec![ToolCallContent::from("hello")])
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .content(vec![ToolCallContent::Diff(
+                Diff::new("/tmp/out.txt", "after").old_text("before".to_owned()),
+            )])
             .locations(vec![ToolCallLocation::new("/tmp/out.txt")]);
-        let args = arguments_of(&ToolCallUpdate::new("tc-2", fields));
-        assert_eq!(args["title"], "Write the report");
-        assert_eq!(args["name"], "fs.write");
-        assert_eq!(args["content"], "hello");
-        assert_eq!(args["locations"], json!(["/tmp/out.txt"]));
-        assert!(
-            !args.contains_key("tool_call_id"),
-            "it names one call, not what runs"
+        assert_eq!(
+            Value::Object(arguments_of(&ToolCallUpdate::new("tc-2", fields))?),
+            json!({
+                "title": "Write the report",
+                "name": "fs.write",
+                "kind": "edit",
+                "content": [{
+                    "type": "diff",
+                    "path": "/tmp/out.txt",
+                    "oldText": "before",
+                    "newText": "after",
+                }],
+                "locations": [{"path": "/tmp/out.txt"}],
+            })
         );
-        assert!(!args.contains_key("raw_input"));
-
-        let fields = ToolCallUpdateFields::new().raw_input(json!("plain text"));
-        let args = arguments_of(&ToolCallUpdate::new("tc-3", fields));
-        assert_eq!(args["raw_input"], "plain text");
+        Ok(())
     }
 
     #[test]
@@ -603,24 +563,10 @@ mod progress_tests {
     impl Asked {
         async fn start() -> Result<Self> {
             let host = TestHost::new().await?;
-            let connection = host
-                .call(|actor| {
-                    Box::pin(async move {
-                        let connection = w::Connection {
-                            name: "agent".into(),
-                            kind: w::ProviderKind::Agent.into(),
-                            command: "agent".into(),
-                            enabled: true,
-                            ..Default::default()
-                        };
-                        actor.put_connection(connection).await
-                    })
-                })
-                .await?;
             let permission = HarnessPermission {
                 host: host.host.clone(),
-                operation: operation(&host, ""),
-                connection,
+                operation: run(&host).await?,
+                connection: agent_connection(&host).await?,
             };
             Ok(Self { host, permission })
         }
@@ -694,93 +640,136 @@ mod progress_tests {
         assert!(!agent.answered(other, Choice::Deny).await?);
         Ok(())
     }
-}
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use tokio_util::sync::CancellationToken;
+    /// Two runs of one external agent may be in flight: every run starts its own
+    /// process, so each run's call reaches the card of its own run and is
+    /// answered on its own.
+    #[tokio::test]
+    async fn two_runs_of_one_agent_may_be_in_flight() -> Result<()> {
+        let mut host = TestHost::new().await?;
+        let connection = agent_connection(&host).await?;
+        let (first, second) = host
+            .call(async move |actor| {
+                Ok::<_, anyhow::Error>((
+                    running(actor, "first", "ene").await?,
+                    running(actor, "second", "ene").await?,
+                ))
+            })
+            .await?;
+        let permission = |operation| HarnessPermission {
+            host: host.host.clone(),
+            operation,
+            connection: connection.clone(),
+        };
+        let asking = [
+            tokio::spawn(outcome(
+                permission(first.clone()),
+                shell("call-1", "cargo test"),
+            )),
+            tokio::spawn(outcome(
+                permission(second.clone()),
+                shell("call-2", "cargo build"),
+            )),
+        ];
+        // Each run asks its own card, and a person answers both.
+        let expected = [
+            w::approval::Scope::RunId(first.scope.id().to_owned()),
+            w::approval::Scope::RunId(second.scope.id().to_owned()),
+        ];
+        let mut raised = Vec::new();
+        for _ in 0..2 {
+            let card = host.next_card().await?;
+            raised.push(card.scope.clone().expect("a card of a run or a turn"));
+            host.answer(&card, Choice::Allow).await?;
+        }
+        let counted = |scope: &w::approval::Scope| raised.iter().filter(|it| *it == scope).count();
+        assert!(
+            expected.iter().all(|scope| counted(scope) == 1),
+            "one card of its own for each run: {raised:?}"
+        );
+        for asked in asking {
+            assert!(asked.await?, "both runs were told they may");
+        }
+        Ok(())
+    }
+
+    /// An agent that keeps one session, and says what it is told.
+    #[tokio::test]
+    #[ignore = "the agent of another test"]
+    async fn agent() -> Result<()> {
+        const KEPT: &str = "retained-session";
+        fn say(
+            client: &ConnectionTo<Client>,
+            text: ContentBlock,
+        ) -> agent_client_protocol::Result<()> {
+            let text = SessionUpdate::AgentMessageChunk(ContentChunk::new(text));
+            client.send_notification(SessionNotification::new(KEPT, text))
+        }
+        if child::told().is_none() {
+            return Ok(());
+        }
+        let agent = Agent
+            .v1()
+            .on_receive_request(
+                async |_: InitializeRequest, responder, _| {
+                    let able = AgentCapabilities::new().load_session(true);
+                    let ready = InitializeResponse::new(ProtocolVersion::V1);
+                    responder.respond(ready.agent_capabilities(able))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async |_: NewSessionRequest, responder, _| {
+                    responder.respond(NewSessionResponse::new(KEPT))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async |asked: LoadSessionRequest, responder, client| {
+                    assert_eq!(asked.session_id, KEPT.into());
+                    say(&client, "old reply, not this run".into())?;
+                    responder.respond(LoadSessionResponse::new())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async |asked: PromptRequest, responder, client| {
+                    assert_eq!(asked.session_id, KEPT.into());
+                    for told in asked.prompt {
+                        say(&client, told)?;
+                    }
+                    responder.respond(PromptResponse::new(StopReason::EndTurn))
+                },
+                agent_client_protocol::on_receive_request!(),
+            );
+        Ok(agent
+            .connect_to(agent_client_protocol::Stdio::new())
+            .await?)
+    }
 
     #[tokio::test]
-    #[ignore = "runs a Python ACP fixture as an external process"]
-    async fn acp_resumes_the_same_session_and_excludes_replayed_output() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let (host, actor) = crate::actor::Actor::start(home.path().to_owned()).await?;
-        let command: Vec<String> = [
-            "python3",
-            "-u",
-            "-c",
-            r#"
-import json, sys
-def send(message):
-    print(json.dumps(dict(jsonrpc='2.0', **message)), flush=True)
-def delta(session, text):
-    send(dict(method='session/update', params=dict(sessionId=session, update=dict(
-        sessionUpdate='agent_message_chunk', content=dict(type='text', text=text)))))
-session = None
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
-    params = request.get('params', {})
-    if method == 'initialize':
-        result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True))
-    elif method == 'session/new':
-        session = 'retained-session'
-        result = dict(sessionId=session)
-    elif method == 'session/load':
-        session = params['sessionId']
-        assert session == 'retained-session'
-        delta(session, 'old reply, not this run')
-        result = {}
-    elif method == 'session/prompt':
-        assert session == params['sessionId']
-        delta(session, params['prompt'][0]['text'])
-        result = dict(stopReason='end_turn')
-    else:
-        raise RuntimeError(method)
-    send(dict(id=request['id'], result=result))
-"#,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    async fn an_agent_resumes_its_session_and_its_old_replies_are_no_report() -> Result<()> {
+        let host = TestHost::new().await?;
+        let mut operation = run(&host).await?;
+        operation.brief = "new instruction only".into();
         let permission = HarnessPermission {
-            host: host.clone(),
-            operation: Operation {
-                companion: "ene".into(),
-                run: "second-run".into(),
-                brief: "new instruction only".into(),
-                cancel: CancellationToken::new(),
-            },
-            connection: Connection {
-                id: "fixture".into(),
-                ..Default::default()
-            },
+            host: host.host.clone(),
+            operation,
+            connection: Connection::default(),
         };
-        let cwd = home.path().canonicalize()?;
-        let (first, saved) = acp(
-            permission.clone(),
-            cwd.clone(),
-            &command,
-            &[],
-            "first prompt".into(),
-            None,
-        )
-        .await?;
+        let folder = tempfile::tempdir()?;
+        let line = child::command(concat!(module_path!(), "::agent"));
+        let ask = |prompt: &str, saved| {
+            let mut program = process::prepare(&line[0], None);
+            program.args(&line[1..]);
+            let folder = folder.path().to_owned();
+            acp(permission.clone(), folder, program, prompt.into(), saved)
+        };
+        let (first, saved) = ask("first prompt", None).await?;
         assert_eq!(first, "first prompt");
         assert_eq!(saved.as_deref(), Some("retained-session"));
-        let (second, _) = acp(
-            permission,
-            cwd,
-            &command,
-            &[],
-            "previous context plus new instructions".into(),
-            saved,
-        )
-        .await?;
+        let (second, _) = ask("previous context plus new instructions", saved).await?;
         assert_eq!(second, "new instruction only");
-        host.shutdown.cancel();
-        actor.await?;
         Ok(())
     }
 }

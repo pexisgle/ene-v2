@@ -6,68 +6,68 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-url.workspace = true
 anyhow.workspace = true
-buffa.workspace = true
 base64.workspace = true
-hex.workspace = true
-parking_lot.workspace = true
-regex = "1"
+buffa.workspace = true
 clap.workspace = true
 connectrpc.workspace = true
-cpal = "0.18"
-directories = "6"
-earshot = "2.0.0"
-private-fs = "0.2.1"
-dunce = "1"
-flate2 = "1.1"
-ene-core.workspace = true
-ene-vrm-wgpu.workspace = true
+cpal.workspace = true
+directories.workspace = true
+dunce.workspace = true
+earshot.workspace = true
 ene-platform-os.workspace = true
-ene-rpc = { workspace = true, features = ["client-tls"] }
+ene-rpc = { workspace = true, features = ["client"] }
+ene-sidecar.workspace = true
+ene-vrm-wgpu.workspace = true
 ene-workspace.workspace = true
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
-reqwest.workspace = true
-rmcp.workspace = true
 flume.workspace = true
-glam = "0.34"
+futures-util.workspace = true
+glam.workspace = true
 gpui.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-rtrb.workspace = true
-wgpu = { workspace = true, features = ["std", "wgsl"] }
+hex.workspace = true
+ort = { workspace = true, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+parking_lot.workspace = true
+private-fs.workspace = true
+realfft.workspace = true
+regex.workspace = true
+rmcp.workspace = true
+rquickjs = { workspace = true, features = ["loader"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sonora-aec3 = "0.3.0"
-tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
+sonora.workspace = true
+sysinfo = { workspace = true, features = ["system"] }
 tempfile.workspace = true
-tar = "0.4"
+tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid.workspace = true
-zip = { version = "9", default-features = false, features = ["deflate"] }
-rquickjs = { version = "0.15", features = ["loader"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
+zip = { workspace = true, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+exwlshellev.workspace = true
+url.workspace = true
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging"] }
+wayland-protocols-wlr = { workspace = true, features = ["client"] }
+winit = { workspace = true, features = ["rwh_06", "wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+winit = { workspace = true, features = ["rwh_06"] }
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[dev-dependencies]
+connectrpc = { workspace = true, features = ["server"] }
+gpui = { workspace = true, features = ["test-support"] }
+image = { workspace = true, features = ["png"] }
+jsonschema.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-io"] }
+tokio = { workspace = true, features = ["net", "test-util"] }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-jsonschema.workspace = true
-connectrpc = { workspace = true, features = ["server"] }
-futures-util.workspace = true
-
-[build-dependencies]
-embed-resource = "3"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-exwlshellev = "0.21.4"
-rustix.workspace = true
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland"] }
-
-[target.'cfg(windows)'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

@@ -1,131 +1,139 @@
-//! Platform keychain access plus explicit headless / session credential stores.
+//! Where the host keeps secrets: the signed-in person's system keychain, one
+//! private JSON file for a host without a desktop session, or this process's
+//! memory. Every reader and writer of a secret shares the one store the host was
+//! started with.
 
+use crate::error::{Reason, reject};
 use anyhow::{Context, Result};
 #[cfg(target_os = "macos")]
 use apple_native_keyring_store::keychain::Store as PlatformStore;
 use keyring_core::api::CredentialStoreApi as _;
 use keyring_core::{Entry, Error};
 use parking_lot::Mutex;
+use private_fs::PrivateDir;
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::Arc,
 };
 #[cfg(windows)]
 use windows_native_keyring_store::Store as PlatformStore;
 #[cfg(target_os = "linux")]
 use zbus_secret_service_keyring_store::Store as PlatformStore;
 
-static SESSION_SECRETS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Whether a test asked for this process's in-memory store instead of the
-/// owner's keychain.
-#[cfg(test)]
-static SESSION_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static HEADLESS_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-fn env_truthy(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        let trimmed = value.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-    })
+/// Where the host keeps secrets.
+#[derive(Clone)]
+pub(crate) enum Keychain {
+    /// The signed-in person's system keychain.
+    System,
+    /// One private JSON file, for a host without a desktop session.
+    File(Arc<SecretFile>),
+    /// This process's memory.
+    Memory(Arc<Mutex<HashMap<String, String>>>),
 }
 
-/// Keeps this process's credentials in memory, so a test never reads or writes
-/// the owner's system keychain.
-#[cfg(test)]
-pub(crate) fn use_session_store() {
-    SESSION_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+/// The private file the host keeps its secrets in, and the lock that serializes
+/// its rewrite.
+pub(crate) struct SecretFile {
+    path: PathBuf,
+    lock: Mutex<()>,
 }
 
-/// Whether credentials of this process live in its memory: headless runs and
-/// tests ask for that.
-fn session_store() -> bool {
-    #[cfg(test)]
-    if SESSION_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
+impl Keychain {
+    /// The store in the private file at `path`, which is made when it first holds
+    /// something.
+    pub(crate) fn file(path: PathBuf) -> Self {
+        Self::File(Arc::new(SecretFile {
+            path,
+            lock: Mutex::new(()),
+        }))
     }
-    env_truthy("ENE_HOST_SESSION_CREDENTIALS")
+
+    /// Reads the secret kept under `account`.
+    pub(crate) async fn get(&self, account: String) -> Result<String> {
+        self.run(move |keychain| match keychain {
+            Self::System => entry(&account)
+                .and_then(|entry| entry.get_password())
+                .map_err(native),
+            Self::File(file) => file.read()?.remove(&account).context("secret not found"),
+            Self::Memory(secrets) => {
+                let secrets = secrets.lock();
+                secrets.get(&account).cloned().context("secret not found")
+            }
+        })
+        .await
+    }
+
+    /// Keeps `secret` under `account`, or forgets the account when it is `None`.
+    pub(crate) async fn set(&self, account: String, secret: Option<String>) -> Result<()> {
+        self.run(move |keychain| match keychain {
+            Self::System => set_system(&account, secret.as_deref()),
+            Self::File(file) => file.write(account, secret),
+            Self::Memory(secrets) => {
+                put(&mut secrets.lock(), account, secret);
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    /// Runs `job` off the async threads, since a keychain may wait for the person.
+    async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let keychain = self.clone();
+        tokio::task::spawn_blocking(move || job(&keychain)).await?
+    }
 }
 
-fn headless_file(state_dir: &Path) -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("ENE_HOST_CREDENTIAL_FILE")
-        && !path.trim().is_empty()
-    {
-        return Some(PathBuf::from(path));
+impl SecretFile {
+    /// The directory that holds the file, and the file's name in it.
+    fn place(&self) -> Result<(&Path, &OsStr)> {
+        let place = self.path.parent().zip(self.path.file_name());
+        place.context("no credential file name")
     }
-    if env_truthy("ENE_HOST_HEADLESS_CREDENTIALS") {
-        return Some(state_dir.join("credentials.json"));
+
+    fn read(&self) -> Result<HashMap<String, String>> {
+        let (parent, name) = self.place()?;
+        let file = PrivateDir::open(parent)?.open_file(name)?;
+        Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
     }
-    None
+
+    /// Rewrites the file with `account` holding `secret`, one rewrite at a time.
+    fn write(&self, account: String, secret: Option<String>) -> Result<()> {
+        let _one_at_a_time = self.lock.lock();
+        let mut secrets = if self.path.exists() {
+            self.read()?
+        } else {
+            HashMap::new()
+        };
+        put(&mut secrets, account, secret);
+        let (parent, name) = self.place()?;
+        PrivateDir::ensure(parent)?.write_atomic_durable(name, &serde_json::to_vec(&secrets)?)?;
+        Ok(())
+    }
 }
 
-pub(crate) fn entry(account: &str) -> Result<Entry, Error> {
+fn entry(account: &str) -> Result<Entry, Error> {
     // The entry retains the native connection. Dropping it may also block.
     PlatformStore::new()?.build("ene-host", account, None)
 }
 
 /// Reports a missing or locked system keychain as such, so the owner learns
-/// why a key could not be saved instead of seeing a generic failure. The
-/// client matches this exact message.
+/// why a key could not be saved instead of seeing a generic failure.
 fn native(error: Error) -> anyhow::Error {
     match error {
         Error::NoStorageAccess(_) | Error::PlatformFailure(_) | Error::NoDefaultStore => {
-            crate::error::reject(ene_rpc::ErrorReason::KeychainUnavailable)
+            reject(Reason::KeychainUnavailable)
         }
         other => other.into(),
     }
 }
 
-/// Stores `secret` under `account`, or forgets the account when it is `None`.
-fn put(map: &mut HashMap<String, String>, account: &str, secret: Option<&str>) {
-    match secret {
-        Some(value) => {
-            map.insert(account.to_owned(), value.to_owned());
-        }
-        None => {
-            map.remove(account);
-        }
-    }
-}
-
-pub(crate) fn get_secret(state_dir: &Path, account: &str) -> Result<String> {
-    if session_store() {
-        return SESSION_SECRETS
-            .lock()
-            .get(account)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("session credential not found"));
-    }
-    if let Some(path) = headless_file(state_dir) {
-        let _guard = HEADLESS_FILE_LOCK.lock();
-        let map = read_headless_file(&path)?;
-        return map
-            .get(account)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("headless credential not found"));
-    }
-    entry(account)
-        .and_then(|entry| entry.get_password())
-        .map_err(native)
-}
-
-pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) -> Result<()> {
-    if session_store() {
-        put(&mut SESSION_SECRETS.lock(), account, secret);
-        return Ok(());
-    }
-    if let Some(path) = headless_file(state_dir) {
-        let _guard = HEADLESS_FILE_LOCK.lock();
-        let mut map = match read_headless_file(&path) {
-            Ok(existing) => existing,
-            Err(_) if !path.exists() => HashMap::new(),
-            Err(error) => return Err(error),
-        };
-        put(&mut map, account, secret);
-        write_headless_file(&path, &map)?;
-        return Ok(());
-    }
+/// Writes one account of the system keychain.
+fn set_system(account: &str, secret: Option<&str>) -> Result<()> {
     let entry = entry(account).map_err(native)?;
     if let Some(secret) = secret {
         entry.set_password(secret).map_err(native)?;
@@ -137,50 +145,53 @@ pub(crate) fn set_secret(state_dir: &Path, account: &str, secret: Option<&str>) 
     Ok(())
 }
 
-/// The directory holding the credential file; a bare file name such as
-/// `credentials.json` lives in the working directory.
-fn credential_parent(path: &Path) -> Result<&Path> {
-    let parent = path.parent().context("credential file parent missing")?;
-    Ok(if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    })
-}
-
-fn read_headless_file(path: &Path) -> Result<HashMap<String, String>> {
-    use private_fs::PrivateDir;
-    let parent = credential_parent(path)?;
-    let name = path.file_name().context("credential file name missing")?;
-    let dir = PrivateDir::open(parent)?;
-    Ok(serde_json::from_reader(std::io::BufReader::new(
-        dir.open_file(name)?,
-    ))?)
-}
-
-fn write_headless_file(path: &Path, map: &HashMap<String, String>) -> Result<()> {
-    use private_fs::PrivateDir;
-    let parent = credential_parent(path)?;
-    let name = path.file_name().context("credential file name missing")?;
-    let dir = PrivateDir::ensure(parent)?;
-    let payload = serde_json::to_vec(map)?;
-    dir.write_atomic_durable(name, &payload)?;
-    Ok(())
+/// Keeps `secret` under `account`, or forgets the account when it is `None`.
+fn put(secrets: &mut HashMap<String, String>, account: String, secret: Option<String>) {
+    match secret {
+        Some(secret) => secrets.insert(account, secret),
+        None => secrets.remove(&account),
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Whichever store it is, a secret stays until it is forgotten, and forgetting
+    /// one that is not there is no error.
+    #[tokio::test]
+    async fn a_secret_stays_until_it_is_forgotten() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        // The host makes the folder of the file, which is private to the person.
+        let path = state.path().join("private/credentials.json");
+        for keychain in [Keychain::Memory(Arc::default()), Keychain::file(path)] {
+            keychain.set("key".into(), None).await?;
+            assert!(keychain.get("key".into()).await.is_err());
+            keychain.set("key".into(), Some("secret".into())).await?;
+            assert_eq!(keychain.get("key".into()).await?, "secret");
+            keychain.set("key".into(), None).await?;
+            assert!(keychain.get("key".into()).await.is_err());
+        }
+        Ok(())
+    }
+
+    /// The system keychain keeps its native connection across the runtimes of two
+    /// hosts.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_bare_credential_file_name_lives_in_the_working_directory() {
-        assert_eq!(
-            credential_parent(Path::new("credentials.json")).ok(),
-            Some(Path::new("."))
-        );
-        assert_eq!(
-            credential_parent(Path::new("dir/credentials.json")).ok(),
-            Some(Path::new("dir"))
-        );
+    #[ignore = "requires an unlocked, isolated Linux Secret Service"]
+    fn the_system_keychain_outlives_a_host() -> Result<()> {
+        let account = crate::actor::id();
+        let run = |job: std::pin::Pin<Box<dyn Future<Output = Result<()>>>>| {
+            tokio::runtime::Runtime::new()?.block_on(job)
+        };
+        let first = account.clone();
+        run(Box::pin(async move {
+            Keychain::System.set(first, Some("secret".into())).await
+        }))?;
+        run(Box::pin(async move {
+            assert_eq!(Keychain::System.get(account.clone()).await?, "secret");
+            Keychain::System.set(account, None).await
+        }))
     }
 }

@@ -1,4 +1,6 @@
-use gpui::{AssetSource, Hsla, Result, SharedString, Styled, Svg, px, svg};
+//! The icons of the interface.
+
+use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
 pub(crate) use gpui::assets::IconName as Icon;
@@ -8,13 +10,10 @@ gpui::assets::icon_assets!(
     ExtraIcons,
     [
         BookUser,
-        CircleStop,
         Crosshair,
         Download,
         Gauge,
-        Keyboard,
         Lock,
-        Maximize2,
         MessageCircle,
         MicOff,
         Minimize2,
@@ -46,14 +45,6 @@ impl AssetSource for EmbeddedAssets {
         assets.dedup();
         Ok(assets)
     }
-}
-
-pub(crate) fn icon(kind: Icon, px_size: f32, color: impl Into<Hsla>) -> Svg {
-    svg()
-        .path(kind.path())
-        .size(px(px_size.max(8.)))
-        .flex_none()
-        .text_color(color.into())
 }
 
 #[cfg(test)]

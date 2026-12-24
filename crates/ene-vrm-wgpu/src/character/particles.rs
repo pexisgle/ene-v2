@@ -1,15 +1,14 @@
 //! Particles that stream from a point on a character. They are simulated on
 //! the CPU in the character's model space and drawn as camera-facing quads.
+
 use crate::{
     EmitterConfig,
     gpu::{GpuParticles, Graphics, ParticleInstance},
 };
 use glam::{Mat4, Vec3};
 
-/// At most this many emitters per character.
-pub const MAX_EMITTERS: usize = 16;
 /// At most this many live particles per emitter.
-pub const MAX_PARTICLES: usize = 512;
+pub(crate) const MAX_PARTICLES: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
 struct Particle {
@@ -20,25 +19,15 @@ struct Particle {
     seed: f32,
 }
 
-pub struct Emitter {
+pub(crate) struct Emitter {
     pub id: String,
     pub config: EmitterConfig,
     particles: Vec<Particle>,
-    /// Particles owed by `rate` that have not been released yet.
+    /// Particles that are due and have not been released yet.
     owed: f32,
-    started: bool,
     random: u32,
-    pub(crate) instances: Vec<ParticleInstance>,
-    pub(crate) gpu: Option<GpuParticles>,
-}
-
-impl std::fmt::Debug for Emitter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Emitter")
-            .field("id", &self.id)
-            .field("particles", &self.particles.len())
-            .finish_non_exhaustive()
-    }
+    pub instances: Vec<ParticleInstance>,
+    pub gpu: Option<GpuParticles>,
 }
 
 impl Emitter {
@@ -48,10 +37,9 @@ impl Emitter {
         }) | 1;
         Self {
             id,
+            owed: config.burst as f32,
             config,
             particles: Vec::new(),
-            owed: 0.,
-            started: false,
             random,
             instances: Vec::new(),
             gpu: None,
@@ -103,10 +91,6 @@ impl Emitter {
             particle.position += particle.velocity * dt;
         }
         self.particles.retain(|particle| particle.age < 1.);
-        if !self.started {
-            self.started = true;
-            self.emit(self.config.burst as usize, origin, direction);
-        }
         self.owed += self.config.rate * dt;
         let due = self.owed.floor();
         self.owed -= due;
@@ -130,10 +114,6 @@ impl Emitter {
                 .write(&gpu.queue, &self.instances);
         }
     }
-
-    pub fn live(&self) -> usize {
-        self.particles.len()
-    }
 }
 
 #[cfg(test)]
@@ -155,7 +135,11 @@ mod tests {
         );
         let bone = Mat4::from_translation(Vec3::new(0., 1.5, 0.));
         emitter.update(0.1, bone, None);
-        assert_eq!(emitter.live(), 6, "the burst and one particle owed by rate");
+        assert_eq!(
+            emitter.particles.len(),
+            6,
+            "the burst and one particle owed by rate"
+        );
         assert!(emitter.instances.iter().all(|i| i.position[1] <= 1.5));
         for _ in 0..4 {
             emitter.update(0.1, bone, None);
@@ -164,7 +148,7 @@ mod tests {
         // A particle lives under half a second, so the burst is gone and
         // only the steady flow of ten a second is left.
         emitter.update(0.1, bone, None);
-        assert_eq!(emitter.live(), 5);
+        assert_eq!(emitter.particles.len(), 5);
     }
 
     #[test]
@@ -181,6 +165,6 @@ mod tests {
         for _ in 0..10 {
             emitter.update(0.1, Mat4::IDENTITY, None);
         }
-        assert_eq!(emitter.live(), MAX_PARTICLES);
+        assert_eq!(emitter.particles.len(), MAX_PARTICLES);
     }
 }

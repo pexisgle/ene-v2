@@ -7,8 +7,11 @@
 //! bounded in size and time. The host and the desktop share this crate so both
 //! sides of the approval boundary enforce the same rules.
 
-pub mod process;
+pub mod picture;
+mod search;
 pub mod tools;
+
+pub use search::{Browse, FindArgs, GrepArgs, Pattern, Search, SearchEntry, SearchOutput};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
@@ -17,7 +20,6 @@ use cap_std::{
     fs::{Dir, OpenOptions},
 };
 use cap_tempfile::TempFile;
-use globset::{GlobBuilder, GlobMatcher};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -31,23 +33,11 @@ use std::{
 };
 
 /// Largest file the workspace will read or write.
-pub const FILE_LIMIT: usize = 4 * 1024 * 1024;
-/// Largest image the workspace will decode.
-const IMAGE_LIMIT: usize = 512 * 1024;
+const FILE_LIMIT: usize = 4 * 1024 * 1024;
 /// Largest single tool result the workspace will return.
-pub const OUTPUT_LIMIT: usize = 24 * 1024;
-/// Most directory entries one search will visit.
-const SCAN_LIMIT: usize = 20_000;
-/// Most file bytes one grep will charge before it stops.
-const GREP_BYTES: usize = 16 * 1024 * 1024;
+const OUTPUT_LIMIT: usize = 24 * 1024;
 /// Most results one search will report.
-const MAX_RESULTS: usize = 500;
-/// Bytes inspected before a file is judged text or binary.
-const TEXT_HEAD: usize = 8 * 1024;
-/// Most bytes one matched grep line contributes to a result.
-const LINE_LIMIT: usize = 2048;
-/// Deepest directory recursion a find or grep performs.
-const SEARCH_DEPTH: usize = 64;
+const MAX_RESULTS: NonZeroUsize = NonZeroUsize::new(500).unwrap();
 
 /// The byte range of a single nonempty match, counting overlapping occurrences.
 fn unique_edit_range(text: &str, old: &str) -> Option<Range<usize>> {
@@ -64,7 +54,7 @@ pub fn revision(bytes: &[u8]) -> String {
 }
 
 /// Reject any path that could leave the workspace or name a protected file.
-pub fn safe_path(path: &Path) -> Result<()> {
+fn safe_path(path: &Path) -> Result<()> {
     ensure!(!path.as_os_str().is_empty(), "path missing");
     for component in path.components() {
         let name = match component {
@@ -115,32 +105,6 @@ fn open_parent(dir: &Dir, path: &Path) -> Result<(Dir, OsString)> {
     ))
 }
 
-/// Decode a PNG, JPEG, GIF or WebP image under an allocation ceiling.
-pub fn decode_bounded_image(bytes: &[u8]) -> Result<image::DynamicImage> {
-    ensure!(
-        bytes.len() <= IMAGE_LIMIT,
-        "image exceeds the 512 KiB limit"
-    );
-    let format = image::guess_format(bytes).context("unsupported image format")?;
-    ensure!(
-        matches!(
-            format,
-            image::ImageFormat::Png
-                | image::ImageFormat::Jpeg
-                | image::ImageFormat::Gif
-                | image::ImageFormat::WebP
-        ),
-        "unsupported image format"
-    );
-    let mut reader = image::ImageReader::with_format(io::Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(192 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader.decode()?)
-}
-
 /// A workspace opened once and reused for every tool call.
 #[derive(Debug)]
 pub struct Workspace {
@@ -179,7 +143,7 @@ impl Workspace {
         let mut lines = text.split_inclusive('\n').skip(offset - 1).peekable();
         let mut content = String::new();
         let mut next_line = offset;
-        for _ in 0..args.limit.get().min(MAX_RESULTS) {
+        for _ in 0..args.limit.min(MAX_RESULTS).get() {
             let Some(&line) = lines.peek() else { break };
             if content.len() + line.len() > OUTPUT_LIMIT {
                 ensure!(
@@ -245,61 +209,6 @@ impl Workspace {
             path: display(&args.path),
             bytes: content.len(),
         })
-    }
-
-    /// List, find or grep inside the workspace, charging a byte budget to text
-    /// files only and never following a link out of the tree.
-    pub fn search(&self, browse: &Browse, search: Search<'_>) -> Result<SearchOutput> {
-        safe_path(&browse.path)?;
-        let base = if browse.path.components().all(|c| c == Component::CurDir) {
-            self.root.clone()
-        } else {
-            // The walker resolves its start by path, which follows links; open
-            // every component without following one first so a link in the
-            // start path cannot list a tree outside the workspace.
-            let (parent, name) = open_parent(&self.dir, &browse.path)?;
-            let meta = parent.symlink_metadata(&name)?;
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "refusing to search through a link"
-            );
-            self.root.join(&browse.path)
-        };
-        let depth = match search {
-            Search::List => 1,
-            Search::Find(_) | Search::Grep { .. } => SEARCH_DEPTH,
-        };
-        let mut scanner = Scanner {
-            dir: &self.dir,
-            root: &self.root,
-            search,
-            limit: browse.limit.get().min(MAX_RESULTS),
-            output_bytes: 0,
-            remaining_bytes: GREP_BYTES,
-            scanned_bytes: 0,
-            skipped: 0,
-            truncated: false,
-            entries: Vec::new(),
-        };
-        let mut walk = ignore::WalkBuilder::new(&base);
-        walk.follow_links(false)
-            .max_depth(Some(depth))
-            .max_filesize(Some(FILE_LIMIT as u64));
-        for (visited, entry) in walk.build().enumerate() {
-            if visited == SCAN_LIMIT {
-                scanner.truncated = true;
-                break;
-            }
-            let Ok(entry) = entry else {
-                // An unreadable directory is reported by the walker, never fatal.
-                scanner.skipped += 1;
-                continue;
-            };
-            if !scanner.visit(&entry) {
-                break;
-            }
-        }
-        scanner.finish()
     }
 
     fn edits(&self) -> MutexGuard<'_, ()> {
@@ -394,24 +303,7 @@ fn first_line() -> NonZeroUsize {
 }
 
 fn max_results() -> NonZeroUsize {
-    NonZeroUsize::new(MAX_RESULTS).unwrap_or(NonZeroUsize::MIN)
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(".")
-}
-
-/// A glob matcher plus whether the pattern contained a separator.
-pub type Pattern = (GlobMatcher, bool);
-
-pub fn glob(pattern: &str) -> Result<Pattern> {
-    Ok((
-        GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()?
-            .compile_matcher(),
-        pattern.contains('/'),
-    ))
+    MAX_RESULTS
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -421,7 +313,7 @@ pub struct ReadArgs {
     #[serde(default = "first_line")]
     pub offset: NonZeroUsize,
     #[serde(default = "max_results")]
-    #[schemars(range(max = MAX_RESULTS))]
+    #[schemars(range(max = MAX_RESULTS.get()))]
     pub limit: NonZeroUsize,
 }
 
@@ -452,37 +344,6 @@ pub struct Edit {
     pub new_text: String,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct Browse {
-    /// Path relative to the workspace, using / between components.
-    #[serde(default = "workspace_root")]
-    pub path: PathBuf,
-    #[serde(default = "max_results")]
-    #[schemars(range(max = MAX_RESULTS))]
-    pub limit: NonZeroUsize,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GrepArgs {
-    #[serde(flatten)]
-    pub browse: Browse,
-    pub pattern: String,
-    #[serde(default, rename = "ignoreCase")]
-    pub ignore_case: bool,
-    #[serde(default)]
-    pub literal: bool,
-    #[serde(default)]
-    #[schemars(with = "Option<String>")]
-    pub glob: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct FindArgs {
-    #[serde(flatten)]
-    pub browse: Browse,
-    pub pattern: String,
-}
-
 #[derive(Debug, Serialize)]
 pub struct ReadOutput {
     pub path: String,
@@ -497,228 +358,58 @@ pub struct Written {
     pub bytes: usize,
 }
 
-#[derive(Debug, Serialize)]
-pub struct SearchOutput {
-    pub entries: Vec<SearchEntry>,
-    pub truncated: bool,
-    pub skipped_files: usize,
-    /// Bytes charged to the grep budget; binary files cost nothing.
-    pub scanned_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SearchEntry {
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub directory: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub clipped: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Search<'a> {
-    List,
-    Find(&'a Pattern),
-    Grep {
-        regex: &'a regex::Regex,
-        glob: Option<&'a Pattern>,
-    },
-}
-
-struct Scanner<'a> {
-    dir: &'a Dir,
-    root: &'a Path,
-    search: Search<'a>,
-    limit: usize,
-    entries: Vec<SearchEntry>,
-    output_bytes: usize,
-    remaining_bytes: usize,
-    scanned_bytes: usize,
-    skipped: usize,
-    truncated: bool,
-}
-
-impl Scanner<'_> {
-    /// Visit one walked entry, returning false once no more work is useful.
-    fn visit(&mut self, entry: &ignore::DirEntry) -> bool {
-        let Some(kind) = entry.file_type() else {
-            return true;
-        };
-        if entry.depth() == 0 && kind.is_dir() {
-            return true;
-        }
-        let Ok(path) = entry.path().strip_prefix(self.root) else {
-            return true;
-        };
-        if safe_path(path).is_err() {
-            return true;
-        }
-        let pattern = match self.search {
-            Search::List => None,
-            Search::Find(pattern) => Some(pattern),
-            Search::Grep { glob, .. } => glob,
-        };
-        if let Some((matcher, nested)) = pattern {
-            let candidate = if *nested {
-                path
-            } else {
-                Path::new(path.file_name().unwrap_or_default())
-            };
-            if !matcher.is_match(candidate) {
-                return true;
-            }
-        }
-        match self.search {
-            Search::List | Search::Find(_) => {
-                // The walker descends by path, so a directory swapped for a
-                // link after the start check could still be listed; report a
-                // name only when it is reachable from the root without a link.
-                if !reachable(self.dir, path) {
-                    self.skipped += 1;
-                    return true;
-                }
-                self.push(SearchEntry {
-                    path: display(path),
-                    line: None,
-                    text: None,
-                    directory: kind.is_dir(),
-                    clipped: false,
-                })
-            }
-            Search::Grep { regex, .. } => {
-                if !kind.is_file() {
-                    return true;
-                }
-                self.grep(path, regex)
-            }
-        }
-    }
-
-    fn grep(&mut self, path: &Path, regex: &regex::Regex) -> bool {
-        let Ok(Some(bytes)) = read_grep_file(self.dir, path) else {
-            // A binary, oversized or unreadable file costs no grep budget.
-            self.skipped += 1;
-            return true;
-        };
-        let Some(remaining) = self.remaining_bytes.checked_sub(bytes.len()) else {
-            self.truncated = true;
-            return false;
-        };
-        self.remaining_bytes = remaining;
-        self.scanned_bytes += bytes.len();
-        let Ok(text) = text(&bytes) else {
-            self.skipped += 1;
-            return true;
-        };
-        for (index, line) in text.lines().enumerate() {
-            if !regex.is_match(line) {
-                continue;
-            }
-            let clipped = &line[..line.floor_char_boundary(LINE_LIMIT)];
-            let clipped_flag = clipped.len() < line.len();
-            let entry = SearchEntry {
-                path: display(path),
-                line: Some(index + 1),
-                text: Some(clipped.to_owned()),
-                directory: false,
-                clipped: clipped_flag,
-            };
-            if !self.push(entry) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn push(&mut self, entry: SearchEntry) -> bool {
-        let size = entry.path.len() + entry.text.as_ref().map_or(0, String::len);
-        if self.entries.len() >= self.limit || self.output_bytes + size > OUTPUT_LIMIT {
-            self.truncated = true;
-            return false;
-        }
-        self.output_bytes += size;
-        self.entries.push(entry);
-        true
-    }
-
-    fn finish(mut self) -> Result<SearchOutput> {
-        self.entries.sort_by(|left, right| {
-            left.path
-                .cmp(&right.path)
-                .then_with(|| left.line.cmp(&right.line))
-        });
-        Ok(SearchOutput {
-            entries: self.entries,
-            truncated: self.truncated,
-            skipped_files: self.skipped,
-            scanned_bytes: self.scanned_bytes,
-        })
-    }
-}
-
-/// Whether `path` names an entry reached from the workspace root without
-/// following a single link.
-fn reachable(dir: &Dir, path: &Path) -> bool {
-    open_parent(dir, path).is_ok_and(|(parent, name)| parent.symlink_metadata(name).is_ok())
-}
-
-/// Read a file for grep: the header decides text or binary before any byte is
-/// charged to the caller's budget.
-fn read_grep_file(dir: &Dir, path: &Path) -> Result<Option<Vec<u8>>> {
-    let (parent, name) = open_parent(dir, path)?;
-    let mut file = open_regular(&parent, Path::new(&name))?;
-    let mut head = vec![0_u8; TEXT_HEAD];
-    let mut filled = 0;
-    while filled < head.len() {
-        let read = file.read(&mut head[filled..])?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-    }
-    head.truncate(filled);
-    if is_binary(&head) {
-        return Ok(None);
-    }
-    let mut bytes = head;
-    (&mut file)
-        .take(FILE_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= FILE_LIMIT, "file exceeds the 4 MiB limit");
-    Ok(Some(bytes))
-}
-
-/// A NUL byte or invalid UTF-8 in the header marks a file as binary. A
-/// truncated trailing character is expected at the header boundary.
-fn is_binary(head: &[u8]) -> bool {
-    if head.contains(&0) {
-        return true;
-    }
-    match std::str::from_utf8(head) {
-        Ok(_) => false,
-        Err(error) => error.error_len().is_some(),
-    }
-}
-
 #[cfg(test)]
-mod tests {
+mod testing {
     use super::*;
 
-    fn workspace() -> Result<(tempfile::TempDir, Workspace)> {
+    /// A folder of its own to work in.
+    pub(crate) fn workspace() -> Result<(tempfile::TempDir, Workspace)> {
         let directory = tempfile::tempdir()?;
         let workspace = Workspace::open(directory.path())?;
         Ok((directory, workspace))
     }
 
-    fn read_args(path: &str) -> ReadArgs {
+    /// Writes a file of the folder, with the folders above it.
+    pub(crate) fn put_file(
+        directory: &tempfile::TempDir,
+        path: &str,
+        content: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let full = directory.path().join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(full, content)?;
+        Ok(())
+    }
+
+    /// Makes `path` in the folder a symbolic link to `target`.
+    pub(crate) fn link(directory: &tempfile::TempDir, target: &Path, path: &str) -> Result<()> {
+        let link = directory.path().join(path);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &link)?;
+        #[cfg(windows)]
+        {
+            let made = if target.is_dir() {
+                std::os::windows::fs::symlink_dir(target, &link)
+            } else {
+                std::os::windows::fs::symlink_file(target, &link)
+            };
+            made.context("a link on Windows needs Developer Mode")?;
+        }
+        Ok(())
+    }
+
+    /// A browse of `path` with the default limit.
+    pub(crate) fn browse(path: &str) -> Browse {
+        Browse {
+            path: PathBuf::from(path),
+            limit: max_results(),
+        }
+    }
+
+    /// Read arguments for `path` with the defaults.
+    pub(crate) fn read(path: &str) -> ReadArgs {
         ReadArgs {
             path: PathBuf::from(path),
             offset: first_line(),
@@ -726,13 +417,31 @@ mod tests {
         }
     }
 
-    fn write_args(path: &str, content: &str, revision: Option<&str>) -> WriteArgs {
+    /// Write arguments for `path` with `content` and an optional revision.
+    pub(crate) fn write(path: &str, content: &str, revision: Option<&str>) -> WriteArgs {
         WriteArgs {
             path: PathBuf::from(path),
             content: content.into(),
             revision: revision.map(str::to_owned),
         }
     }
+
+    /// Edit arguments replacing `old` with `new` at `revision`.
+    pub(crate) fn edit(path: &str, old: &str, new: &str, revision: &str) -> EditArgs {
+        EditArgs {
+            path: PathBuf::from(path),
+            edits: vec![Edit {
+                old_text: old.into(),
+                new_text: new.into(),
+            }],
+            revision: revision.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
 
     #[test]
     fn edits_require_one_nonempty_match_including_overlaps() {
@@ -755,6 +464,10 @@ mod tests {
             "../outside",
             "a/../../outside",
             "/etc/hosts",
+            r"C:\Windows\win.ini",
+            "C:notes.txt",
+            #[cfg(windows)]
+            r"\\server\share\x",
             ".git/config",
             ".env",
             ".env.local",
@@ -780,88 +493,45 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_absolute_and_stream_paths_are_refused() {
-        for path in [r"C:\Windows\win.ini", r"C:notes.txt", r"\\server\share\x"] {
-            assert!(
-                safe_path(Path::new(path)).is_err(),
-                "{path} must be refused"
-            );
-        }
-        // The stream separator is refused even though it is a valid file name.
-        assert!(safe_path(Path::new("report.txt:hidden")).is_err());
-        assert!(safe_path(Path::new("report.txt")).is_ok());
-    }
-
     #[test]
     fn dotenv_and_git_files_are_never_read_even_when_they_exist() -> Result<()> {
         let (directory, workspace) = workspace()?;
-        std::fs::write(directory.path().join(".env"), "TOKEN=secret")?;
-        std::fs::create_dir_all(directory.path().join(".git"))?;
-        std::fs::write(directory.path().join(".git").join("config"), "[core]")?;
+        put_file(&directory, ".env", "TOKEN=secret")?;
+        put_file(&directory, ".git/config", "[core]")?;
         for path in [".env", ".git/config"] {
             assert!(workspace.load(Path::new(path)).is_err(), "{path} must fail");
         }
         Ok(())
     }
 
-    #[cfg(unix)]
+    /// A link out of the workspace is never followed, whether it names a file
+    /// or a folder.
     #[test]
     fn symlinks_out_of_the_workspace_are_never_followed() -> Result<()> {
         let (directory, workspace) = workspace()?;
-        std::os::unix::fs::symlink("/etc/hosts", directory.path().join("outside"))?;
+        let outside = tempfile::tempdir()?;
+        put_file(&outside, "secret.txt", "x")?;
+        link(&directory, &outside.path().join("secret.txt"), "outside")?;
         assert!(workspace.load(Path::new("outside")).is_err());
-        std::fs::create_dir(directory.path().join("linked"))?;
-        std::os::unix::fs::symlink("/etc", directory.path().join("linked").join("etc"))?;
-        assert!(workspace.load(Path::new("linked/etc/hosts")).is_err());
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_symlinks_out_of_the_workspace_are_never_followed() -> Result<()> {
-        let (directory, workspace) = workspace()?;
-        let outside = directory
-            .path()
-            .parent()
-            .context("parent")?
-            .join("ene-outside");
-        std::fs::write(&outside, "outside")?;
-        std::os::windows::fs::symlink_file(&outside, directory.path().join("outside"))?;
-        assert!(workspace.load(Path::new("outside")).is_err());
-        drop(std::fs::remove_file(outside));
+        link(&directory, outside.path(), "linked")?;
+        assert!(workspace.load(Path::new("linked/secret.txt")).is_err());
         Ok(())
     }
 
     #[test]
     fn atomic_edit_replaces_the_file_and_checks_the_revision() -> Result<()> {
         let (directory, workspace) = workspace()?;
-        workspace.write(&write_args("notes.txt", "one\ntwo\n", None))?;
-        let read = workspace.read(&read_args("notes.txt"))?;
-        let edited = workspace.edit(&EditArgs {
-            path: PathBuf::from("notes.txt"),
-            edits: vec![Edit {
-                old_text: "two".into(),
-                new_text: "three".into(),
-            }],
-            revision: read.revision.clone(),
-        })?;
+        workspace.write(&write("notes.txt", "one\ntwo\n", None))?;
+        let read = workspace.read(&read("notes.txt"))?;
+        let edited = workspace.edit(&edit("notes.txt", "two", "three", &read.revision))?;
         assert_eq!(edited.bytes, "one\nthree\n".len());
         assert_eq!(
             std::fs::read_to_string(directory.path().join("notes.txt"))?,
             "one\nthree\n"
         );
-        let stale = workspace.edit(&EditArgs {
-            path: PathBuf::from("notes.txt"),
-            edits: vec![Edit {
-                old_text: "three".into(),
-                new_text: "four".into(),
-            }],
-            revision: read.revision,
-        });
+        let stale = workspace.edit(&edit("notes.txt", "three", "four", &read.revision));
         assert_eq!(
-            stale.map(|_| ()).unwrap_err().to_string(),
+            stale.unwrap_err().to_string(),
             "file contents changed since the last read"
         );
         assert_eq!(
@@ -874,21 +544,10 @@ mod tests {
     #[test]
     fn write_refuses_to_clobber_and_edit_requires_one_match() -> Result<()> {
         let (_directory, workspace) = workspace()?;
-        workspace.write(&write_args("notes.txt", "a", None))?;
-        assert!(
-            workspace
-                .write(&write_args("notes.txt", "b", None))
-                .is_err()
-        );
-        let read = workspace.read(&read_args("notes.txt"))?;
-        let ambiguous = workspace.edit(&EditArgs {
-            path: PathBuf::from("notes.txt"),
-            edits: vec![Edit {
-                old_text: "missing".into(),
-                new_text: "x".into(),
-            }],
-            revision: read.revision,
-        });
+        workspace.write(&write("notes.txt", "a", None))?;
+        assert!(workspace.write(&write("notes.txt", "b", None)).is_err());
+        let read = workspace.read(&read("notes.txt"))?;
+        let ambiguous = workspace.edit(&edit("notes.txt", "missing", "x", &read.revision));
         assert!(ambiguous.is_err());
         Ok(())
     }
@@ -901,10 +560,7 @@ mod tests {
         let (directory, workspace) = workspace()?;
         for path in [".env", ".env.local", ".git/hooks/x", "keys/server.pem"] {
             assert!(
-                workspace
-                    .write(&write_args(path, "x", None))
-                    .map(|_| ())
-                    .is_err(),
+                workspace.write(&write(path, "x", None)).is_err(),
                 "{path} must be refused"
             );
         }
@@ -912,7 +568,7 @@ mod tests {
         assert!(!directory.path().join(".git").exists());
         assert!(!directory.path().join("keys").exists());
         // A name the workspace writes is still written.
-        workspace.write(&write_args("notes.txt", "a", None))?;
+        workspace.write(&write("notes.txt", "a", None))?;
         assert_eq!(
             std::fs::read_to_string(directory.path().join("notes.txt"))?,
             "a"
@@ -921,182 +577,16 @@ mod tests {
     }
 
     #[test]
-    fn binary_files_cost_no_grep_budget_and_keep_text_results() -> Result<()> {
-        let (directory, workspace) = workspace()?;
-        for index in 0..4 {
-            std::fs::write(
-                directory.path().join(format!("binary{index}.bin")),
-                vec![0_u8; 64 * 1024],
-            )?;
-        }
-        std::fs::write(directory.path().join("notes.txt"), "needle\nsecond\n")?;
-        let browse = Browse {
-            path: PathBuf::from("."),
-            limit: max_results(),
-        };
-        let regex = regex::Regex::new("needle")?;
-        let found = workspace.search(
-            &browse,
-            Search::Grep {
-                regex: &regex,
-                glob: None,
-            },
-        )?;
-        assert_eq!(found.skipped_files, 4);
-        assert_eq!(found.scanned_bytes, "needle\nsecond\n".len());
-        assert_eq!(found.entries.len(), 1);
-        assert_eq!(found.entries[0].path, "notes.txt");
-        assert_eq!(found.entries[0].line, Some(1));
-        Ok(())
-    }
-
-    #[test]
-    fn search_lists_and_finds_without_leaving_the_workspace() -> Result<()> {
-        let (directory, workspace) = workspace()?;
-        std::fs::create_dir_all(directory.path().join("src"))?;
-        std::fs::write(
-            directory.path().join("src").join("main.rs"),
-            "fn main() {}\n",
-        )?;
-        let browse = Browse {
-            path: PathBuf::from("."),
-            limit: max_results(),
-        };
-        let listed = workspace.search(&browse, Search::List)?;
-        assert!(
-            listed
-                .entries
-                .iter()
-                .any(|entry| entry.path == "src" && entry.directory)
-        );
-        let pattern = glob("**/*.rs")?;
-        let found = workspace.search(&browse, Search::Find(&pattern))?;
-        assert_eq!(found.entries.len(), 1);
-        assert_eq!(found.entries[0].path, "src/main.rs");
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_name_behind_a_link_is_not_reachable() -> Result<()> {
-        let (directory, workspace) = workspace()?;
-        let outside = tempfile::tempdir()?;
-        std::fs::write(outside.path().join("secret.txt"), "x")?;
-        std::fs::create_dir_all(directory.path().join("inside"))?;
-        std::fs::write(directory.path().join("inside").join("a.txt"), "a")?;
-        std::os::unix::fs::symlink(outside.path(), directory.path().join("link"))?;
-        assert!(reachable(&workspace.dir, Path::new("inside/a.txt")));
-        assert!(!reachable(&workspace.dir, Path::new("link/secret.txt")));
-        // A directory swapped for a link after the walk began is refused too.
-        std::fs::remove_dir_all(directory.path().join("inside"))?;
-        std::os::unix::fs::symlink(outside.path(), directory.path().join("inside"))?;
-        assert!(!reachable(&workspace.dir, Path::new("inside/secret.txt")));
-        Ok(())
-    }
-
-    #[test]
-    fn search_refuses_a_start_path_through_a_link_out_of_the_workspace() -> Result<()> {
-        let (directory, workspace) = workspace()?;
-        let outside = tempfile::tempdir()?;
-        std::fs::create_dir_all(outside.path().join("subdir"))?;
-        std::fs::write(outside.path().join("subdir").join("secret.txt"), "x")?;
-        std::fs::create_dir_all(directory.path().join("inside"))?;
-        std::fs::write(directory.path().join("inside").join("a.txt"), "a")?;
-        let link = directory.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path(), &link)?;
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_dir(outside.path(), &link).is_err() {
-            // Creating a directory symlink needs Developer Mode or elevation.
-            return Ok(());
-        }
-        let pattern = glob("**/*")?;
-        for path in ["link", "link/subdir", "./link/subdir", "inside/../link"] {
-            let browse = Browse {
-                path: PathBuf::from(path),
-                limit: max_results(),
-            };
-            assert!(
-                workspace.search(&browse, Search::List).is_err(),
-                "ls {path} must be refused"
-            );
-            assert!(
-                workspace.search(&browse, Search::Find(&pattern)).is_err(),
-                "find {path} must be refused"
-            );
-        }
-        let browse = Browse {
-            path: PathBuf::from("inside"),
-            limit: max_results(),
-        };
-        let listed = workspace.search(&browse, Search::List)?;
-        assert_eq!(listed.entries.len(), 1);
-        assert_eq!(listed.entries[0].path, "inside/a.txt");
-        // Listing the root never descends into the link either.
-        let root = Browse {
-            path: PathBuf::from("."),
-            limit: max_results(),
-        };
-        let found = workspace.search(&root, Search::Find(&pattern))?;
-        assert!(found.entries.iter().all(|e| !e.path.contains("secret")));
-        Ok(())
-    }
-
-    #[test]
-    fn a_search_that_hits_the_scan_limit_reports_truncation() -> Result<()> {
-        let (directory, workspace) = workspace()?;
-        let browse = Browse {
-            path: PathBuf::from("."),
-            limit: max_results(),
-        };
-        let pattern = glob("no-match")?;
-        // The walker yields the root first, so this many files fill the limit.
-        for index in 1..SCAN_LIMIT {
-            std::fs::write(directory.path().join(format!("f{index}")), "")?;
-        }
-        assert!(!workspace.search(&browse, Search::Find(&pattern))?.truncated);
-        std::fs::write(directory.path().join("one-more"), "")?;
-        assert!(workspace.search(&browse, Search::Find(&pattern))?.truncated);
-        Ok(())
-    }
-
-    #[test]
-    fn the_header_check_separates_text_from_binary() {
-        assert!(!is_binary(b"plain text"));
-        assert!(!is_binary("あ".as_bytes()));
-        assert!(is_binary(&[0x00, 0x01]));
-        assert!(is_binary(&[0xff, 0xfe, 0xfd]));
-        // A character cut by the header boundary is not binary.
-        assert!(!is_binary(&"あい".as_bytes()[..4]));
-    }
-
-    #[test]
-    fn bounded_image_decoding_rejects_other_formats() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        image::RgbImage::new(2, 3).save(directory.path().join("tiny.png"))?;
-        let bytes = std::fs::read(directory.path().join("tiny.png"))?;
-        let decoded = decode_bounded_image(&bytes)?;
-        assert_eq!((decoded.width(), decoded.height()), (2, 3));
-        assert!(decode_bounded_image(b"not an image").is_err());
-        Ok(())
-    }
-
-    #[test]
     fn read_paginates_when_multiple_lines_exceed_output_limit() -> Result<()> {
         let (directory, workspace) = workspace()?;
         let line = format!("{}\n", "a".repeat(OUTPUT_LIMIT / 2 + 16));
-        std::fs::write(directory.path().join("long.txt"), format!("{line}{line}"))?;
-        let first = workspace.read(&ReadArgs {
-            path: PathBuf::from("long.txt"),
-            offset: NonZeroUsize::MIN,
-            limit: max_results(),
-        })?;
+        put_file(&directory, "long.txt", format!("{line}{line}"))?;
+        let first = workspace.read(&read("long.txt"))?;
         assert_eq!(first.text, line);
         assert_eq!(first.next_offset, Some(2));
         let second = workspace.read(&ReadArgs {
-            path: PathBuf::from("long.txt"),
             offset: NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
-            limit: max_results(),
+            ..read("long.txt")
         })?;
         assert_eq!(second.text, line);
         assert_eq!(second.next_offset, None);

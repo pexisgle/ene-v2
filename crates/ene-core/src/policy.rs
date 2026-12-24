@@ -1,5 +1,6 @@
 //! Approval rules and the answers a person may give in conversation. An
 //! approval is bound to the exact [`PermissionIntent`] a tool declares.
+
 pub mod assessment;
 
 use anyhow::{Result, ensure};
@@ -27,15 +28,34 @@ pub enum Mode {
     Full,
 }
 
-/// What a call can change, declared by the tool that offers it.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// What a call may do, from what its tool declares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Risk {
     /// The call changes nothing, so no rule needs to match it.
     ReadOnly,
     /// The call may change something, so the mode decides.
-    #[default]
-    Write,
+    Change,
+    /// The call runs a command, which is approved per command.
+    Command,
+}
+
+/// What a call belongs to. Its approval and what a person allowed for it end
+/// with it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Scope {
+    /// The dialogue turn that answers one utterance, and nothing after it.
+    Turn(String),
+    /// One instruction of a work run.
+    Run(String),
+}
+
+impl Scope {
+    /// The id of the turn or the run, as the host keeps it.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Turn(id) | Self::Run(id) => id,
+        }
+    }
 }
 
 /// One thing a call acts on, declared by the tool; a rule pattern never sees
@@ -61,34 +81,22 @@ impl Subject {
     }
 }
 
-/// One call as it will be executed, with what its tool declares; equality is
-/// the call's identity.
-#[derive(Clone, Debug, Serialize)]
+/// One call as it will be executed, with what its tool declares: two intents of
+/// one call are equal, so the approval bound to one covers the other.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PermissionIntent {
     receiver: String,
     operation: String,
     arguments: Map<String, Value>,
-    risk: Risk,
+    read_only: bool,
     subjects: Vec<Subject>,
     device: Option<(String, u64)>,
     /// Presentation only: never matched, and left out of the policy model's
-    /// payload.
+    /// payload, since the receiver writes it.
     #[serde(skip)]
     title: String,
     #[serde(skip)]
     receiver_label: String,
-}
-
-impl PartialEq for PermissionIntent {
-    /// The call's identity, without its title or receiver label.
-    fn eq(&self, other: &Self) -> bool {
-        self.receiver == other.receiver
-            && self.operation == other.operation
-            && self.arguments == other.arguments
-            && self.risk == other.risk
-            && self.subjects == other.subjects
-            && self.device == other.device
-    }
 }
 
 impl PermissionIntent {
@@ -101,7 +109,7 @@ impl PermissionIntent {
             receiver: receiver.into(),
             operation: operation.into(),
             arguments,
-            risk: Risk::Write,
+            read_only: false,
             subjects: Vec::new(),
             device: None,
             title: String::new(),
@@ -118,9 +126,10 @@ impl PermissionIntent {
         Ok(intent)
     }
 
+    /// Declares that the call changes nothing, unless it also carries a command.
     #[must_use]
-    pub const fn risk(mut self, risk: Risk) -> Self {
-        self.risk = risk;
+    pub const fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -142,14 +151,14 @@ impl PermissionIntent {
 
     /// The card's title; presentation only.
     #[must_use]
-    pub fn title(mut self, title: impl Into<String>) -> Self {
+    pub fn titled(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
     }
 
     /// The receiver as a person knows it, where its identity would say nothing.
     #[must_use]
-    pub fn receiver_label(mut self, label: impl Into<String>) -> Self {
+    pub fn known_as(mut self, label: impl Into<String>) -> Self {
         self.receiver_label = label.into();
         self
     }
@@ -166,8 +175,16 @@ impl PermissionIntent {
         &self.arguments
     }
 
-    pub const fn is_read_only(&self) -> bool {
-        matches!(self.risk, Risk::ReadOnly)
+    /// A call that carries a command is a command, whatever its tool declared.
+    pub fn risk(&self) -> Risk {
+        let runs = |subject: &Subject| matches!(subject, Subject::Command(_));
+        if self.subjects.iter().any(runs) {
+            Risk::Command
+        } else if self.read_only {
+            Risk::ReadOnly
+        } else {
+            Risk::Change
+        }
     }
 
     pub fn subjects(&self) -> &[Subject] {
@@ -178,19 +195,11 @@ impl PermissionIntent {
         self.device.as_ref()
     }
 
-    /// Whether the call runs a command, which is approved per command, not per
-    /// tool.
-    pub fn runs_command(&self) -> bool {
-        self.subjects
-            .iter()
-            .any(|subject| matches!(subject, Subject::Command(_)))
-    }
-
-    pub fn title_text(&self) -> &str {
+    pub fn title(&self) -> &str {
         &self.title
     }
 
-    pub fn receiver_label_text(&self) -> &str {
+    pub fn receiver_label(&self) -> &str {
         &self.receiver_label
     }
 }
@@ -256,7 +265,10 @@ impl Rule {
     /// allowed only by an allow bound to its exact arguments: an allow for the
     /// tool alone would cover every command.
     pub fn matches(&self, intent: &PermissionIntent) -> bool {
-        if self.effect == RuleEffect::Allow && self.arguments.is_none() && intent.runs_command() {
+        if self.effect == RuleEffect::Allow
+            && self.arguments.is_none()
+            && intent.risk() == Risk::Command
+        {
             return false;
         }
         if !operation_matches(&self.operation, &intent.operation)
@@ -345,46 +357,46 @@ pub fn evaluate(intent: &PermissionIntent, rules: &[Rule], mode: Mode) -> Gate {
         Some(RuleEffect::Ask) => Gate::Ask,
         Some(RuleEffect::Allow) => Gate::Allow,
         None if mode == Mode::Full => Gate::Allow,
-        // A command is approved per command, so a call running one is never
-        // read-only, whatever the tool offering it declares.
-        None if intent.is_read_only() && !intent.runs_command() => Gate::Allow,
+        None if intent.risk() == Risk::ReadOnly => Gate::Allow,
         None if mode == Mode::Auto => Gate::Assess,
         None => Gate::Ask,
     }
 }
 
-/// "Allow for this run": one call of one run, until a receiver or device
-/// changes.
+/// "Allow for this scope": one call of one dialogue turn or work run, until a
+/// receiver changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RunGrant {
+pub struct Grant {
     pub companion: String,
-    pub run: String,
+    pub scope: Scope,
     pub receiver: String,
     pub operation: String,
-    pub device: String,
-    pub revision: u64,
+    /// The device activation the call was bound to, when it was one.
+    pub device: Option<String>,
 }
 
-impl RunGrant {
+impl Grant {
     #[must_use]
-    pub fn of(companion: &str, run: &str, revision: u64, intent: &PermissionIntent) -> Self {
+    pub fn of(companion: &str, scope: &Scope, intent: &PermissionIntent) -> Self {
         Self {
             companion: companion.to_owned(),
-            run: run.to_owned(),
+            scope: scope.clone(),
             receiver: intent.receiver().to_owned(),
             operation: intent.operation().to_owned(),
-            device: intent
-                .device()
-                .map_or_else(String::new, |(device, _)| device.clone()),
-            revision,
+            device: intent.device().map(|(device, _)| device.clone()),
         }
+    }
+
+    /// Whether the call belongs to this turn or run of `companion`.
+    pub fn belongs_to(&self, companion: &str, scope: &Scope) -> bool {
+        self.companion == companion && self.scope == *scope
     }
 }
 
-/// Whether a run grant covers `intent` in `run`: never a command (approved per
-/// command), never where an ask rule still asks, never outside a run.
-pub fn run_grant_applies(intent: &PermissionIntent, rules: &[Rule], run: &str) -> bool {
-    !run.is_empty() && !intent.runs_command() && ruled(intent, rules) != Some(RuleEffect::Ask)
+/// Whether a grant may cover `intent`: never a command (approved per command),
+/// and never where an ask rule still asks.
+pub fn grant_applies(intent: &PermissionIntent, rules: &[Rule]) -> bool {
+    intent.risk() != Risk::Command && ruled(intent, rules) != Some(RuleEffect::Ask)
 }
 
 /// Whether withdrawing `prefix` covers `receiver`, and the tool servers under it.
@@ -582,12 +594,12 @@ mod tests {
 
     /// A command is approved per command, not per tool: an allow for the tool
     /// covers no command, only one bound to the exact arguments does, and a
-    /// call that runs a command is never read-only.
+    /// call that runs a command is a command whatever its tool declared.
     #[test]
     fn a_command_is_approved_per_command() {
         // An argument named `command` is no command: the tool declares them.
         let guessed = intent("workspace/local", "work.run", json!({"command": "ls"}));
-        assert!(!guessed.runs_command());
+        assert_eq!(guessed.risk(), Risk::Change);
         assert!(rule("work.run", "", RuleEffect::Allow).matches(&guessed));
         let ls = cmd(&["ls"]);
         let bare = rule("work.run", "", RuleEffect::Allow);
@@ -598,11 +610,12 @@ mod tests {
         };
         assert_eq!(one(&ls, &bound), Gate::Allow);
         assert_eq!(one(&cmd(&["rm", "-rf", "."]), &bound), Gate::Ask);
-        let running = cmd(&["rm", "-rf", "build"]).risk(Risk::ReadOnly);
-        assert!(running.is_read_only() && running.runs_command());
+        let running = cmd(&["rm", "-rf", "build"]).read_only(true);
+        assert_eq!(running.risk(), Risk::Command);
         assert_eq!(gate(&running, &[]), Gate::Ask);
         assert_eq!(evaluate(&running, &[], Mode::Auto), Gate::Assess);
-        let reading = path(&["notes.md"]).risk(Risk::ReadOnly);
+        let reading = path(&["notes.md"]).read_only(true);
+        assert_eq!(reading.risk(), Risk::ReadOnly);
         assert_eq!(gate(&reading, &[]), Gate::Allow);
     }
 
@@ -612,7 +625,7 @@ mod tests {
         let write = write.subject(Subject::Path("notes.md".into()));
         let read = intent("workspace/local", "work.read", json!({}))
             .subject(Subject::Path("notes.md".into()))
-            .risk(Risk::ReadOnly);
+            .read_only(true);
         for (mode, expected) in [
             (Mode::Standard, Gate::Ask),
             (Mode::Auto, Gate::Assess),
@@ -664,41 +677,34 @@ mod tests {
         assert_eq!(gate(&call, &[empty]), Gate::Allow);
     }
 
-    /// A run grant repeats one call of one run: never another run, operation,
-    /// receiver or device, never a call that carries a command, and never
-    /// where an ask rule still asks.
+    /// A grant repeats one call of one turn or run: never another scope,
+    /// operation, receiver or device, never a call that carries a command, and
+    /// never where an ask rule still asks.
     #[test]
-    fn a_run_grant_applies_to_one_call_of_one_run() {
+    fn a_grant_applies_to_one_call_of_one_scope() {
         let click = intent("mcp/server-a", "click", json!({}));
         let script = cmd(&["rm", "-rf", "/"]);
         let ask = [rule("click", "", RuleEffect::Ask)];
-        for (call, rules, run, applies) in [
-            (&click, &[][..], "run", true),
-            (&script, &[][..], "run", false),
-            (&click, &ask[..], "run", false),
-            (&click, &[][..], "", false),
+        for (call, rules, applies) in [
+            (&click, &[][..], true),
+            (&script, &[][..], false),
+            (&click, &ask[..], false),
         ] {
-            assert_eq!(run_grant_applies(call, rules, run), applies, "{call:?}");
+            assert_eq!(grant_applies(call, rules), applies, "{call:?}");
         }
-        let grant = RunGrant::of("ene", "run", 7, &click);
-        assert_eq!(
-            (grant.companion.as_str(), grant.run.as_str()),
-            ("ene", "run")
-        );
-        assert_eq!(grant.revision, 7);
-        assert_eq!(grant.receiver, "mcp/server-a");
-        assert_eq!(grant.operation, "click");
-        assert_eq!(grant.device, "");
+        let run = Scope::Run("run".into());
+        let grant = Grant::of("ene", &run, &click);
+        assert_eq!(grant, Grant::of("ene", &run, &click));
         let typed = intent("mcp/server-a", "type", json!({}));
         let elsewhere = intent("mcp/other", "click", json!({}));
         let on_laptop = click.clone().on_device("laptop", 1);
         for other in [
-            RunGrant::of("ene", "other", 7, &click),
-            RunGrant::of("ene", "run", 7, &typed),
-            RunGrant::of("ene", "run", 7, &elsewhere),
-            RunGrant::of("ene", "run", 7, &on_laptop),
-            RunGrant::of("other", "run", 7, &click),
-            RunGrant::of("ene", "run", 6, &click),
+            Grant::of("ene", &Scope::Run("other".into()), &click),
+            Grant::of("ene", &Scope::Turn("run".into()), &click),
+            Grant::of("ene", &run, &typed),
+            Grant::of("ene", &run, &elsewhere),
+            Grant::of("ene", &run, &on_laptop),
+            Grant::of("other", &run, &click),
         ] {
             assert_ne!(grant, other);
         }
@@ -721,12 +727,11 @@ mod tests {
         let plain = path(&["a.md"]);
         let dressed = plain
             .clone()
-            .title("ファイルを編集")
-            .receiver_label("ホストの作業フォルダー");
-        assert_eq!(plain, dressed);
-        assert_eq!(plain.title_text(), "");
-        assert_eq!(dressed.title_text(), "ファイルを編集");
-        assert_eq!(dressed.receiver_label_text(), "ホストの作業フォルダー");
+            .titled("ファイルを編集")
+            .known_as("ホストの作業フォルダー");
+        assert_eq!(plain.title(), "");
+        assert_eq!(dressed.title(), "ファイルを編集");
+        assert_eq!(dressed.receiver_label(), "ホストの作業フォルダー");
         let deny = [rule("work.*", "*.md", RuleEffect::Deny)];
         for mode in [Mode::Standard, Mode::Auto, Mode::Full] {
             assert_eq!(
@@ -734,8 +739,11 @@ mod tests {
                 evaluate(&dressed, &deny, mode)
             );
         }
-        let grant = |call: &PermissionIntent| RunGrant::of("ene", "run", 7, call);
-        assert_eq!(grant(&plain), grant(&dressed));
+        let run = Scope::Run("run".into());
+        assert_eq!(
+            Grant::of("ene", &run, &plain),
+            Grant::of("ene", &run, &dressed)
+        );
         // The policy model never sees display text.
         let payload = |call: &PermissionIntent| assessment::payload(call, "request", "policy");
         assert_eq!(payload(&plain)?, payload(&dressed)?);

@@ -4,43 +4,42 @@
 //! folder beside the executable (bundled, on unless turned off), the data
 //! folder (added by the user, on once they enable it) and `--plugin` flags
 //! (on for this launch only, never saved).
+
 use super::{
-    Awaited, ClientPlugin, Context, Effects, Processes, download,
+    ClientPlugin, Context, Running,
+    download::megabytes,
     manifest::{self, Manifest},
 };
-use anyhow::{Context as _, Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::{network::Update, preferences::PreferenceFile};
+use anyhow::{Context as _, Result, bail, ensure};
+use ene_sidecar::staged::{self, Staged};
+use futures_util::future::join_all;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
 };
-use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{mpsc, watch};
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub(crate) struct Preferences {
-    enabled: BTreeSet<String>,
-    disabled: BTreeSet<String>,
-}
-
+/// A plugin as the settings list it.
 #[derive(Clone)]
 pub(crate) struct Row {
     pub id: String,
     pub name: String,
     pub version: String,
-    pub bundled: bool,
-    pub enabled: bool,
-    pub active: bool,
-    pub removable: bool,
-    /// Why the plugin cannot run, when it cannot.
-    pub status: Option<String>,
-    /// What enabling this plugin would fetch here, and where its results go,
-    /// so the person can agree before anything is downloaded.
-    pub to_enable: Option<String>,
-    /// What this plugin is fetching now, so the window can say so.
-    pub download: download::Progress,
+    pub source: Source,
+    pub standing: Standing,
+}
+
+/// Whether a plugin runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// It is switched off. What switching it on would fetch and where its
+    /// results would go, so the person can agree before that happens.
+    Off(Option<String>),
+    /// It runs, unless something it needs gave up: then this says what.
+    On(Option<String>),
+    /// It is switched on but did not start, for this reason.
+    Failed(String),
 }
 
 #[derive(Clone)]
@@ -50,15 +49,9 @@ pub(crate) enum Change {
     Remove(String),
 }
 
-#[derive(Default)]
-pub(crate) struct Selection {
-    pub rows: Vec<Row>,
-    pub plugins: Vec<ClientPlugin>,
-    pub unavailable: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
+/// Where a plugin comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
     Bundled,
     User,
     Launch,
@@ -70,274 +63,234 @@ struct Found {
     source: Source,
 }
 
+/// Where plugin folders are looked for.
 #[derive(Clone)]
-pub(crate) struct Catalog {
-    bundled: PathBuf,
-    user: PathBuf,
-    /// The desktop's data folder, where downloads are installed.
-    data: PathBuf,
-    launch: Vec<PathBuf>,
-    pub preferences: Preferences,
-    effects: Effects,
-    processes: Processes,
-    awaiting: Awaited,
-    progress: download::Progress,
-    /// Stops the download a start is waiting for.
-    cancel: Arc<Mutex<CancellationToken>>,
-    running: Arc<Mutex<BTreeMap<String, ClientPlugin>>>,
+pub(super) struct Folders {
+    pub bundled: PathBuf,
+    pub user: PathBuf,
+    /// The folders `--plugin` names.
+    pub launch: Vec<PathBuf>,
 }
 
-impl Catalog {
-    pub fn new(data: &Path, preferences: Preferences, effects: Effects) -> Result<Self> {
+impl Folders {
+    pub(super) fn new(data: &Path, launch: Vec<PathBuf>) -> Result<Self> {
         let packaged = std::env::current_exe()?.with_file_name("plugins");
-        // A debug build finds this repository's bundled plugins, so it runs
-        // with them from any folder, as it does with the assets.
-        let bundled = if cfg!(debug_assertions) && !packaged.is_dir() {
-            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-            manifest
-                .ancestors()
-                .nth(2)
-                .unwrap_or(manifest)
-                .join("plugins")
-        } else {
-            packaged
+        // A debug build runs from this repository, as it does with the assets.
+        let bundled = match crate::repository() {
+            Some(repository) if !packaged.is_dir() => repository.join("plugins"),
+            _ => packaged,
         };
-        Ok(Self::with_roots(
-            bundled,
-            std::path::absolute(data)?,
-            preferences,
-            effects,
-        ))
-    }
-
-    /// A catalog over `bundled`, with `data` as the desktop's data folder: user
-    /// plugins live in its `plugins/` and downloads in its `downloads/`.
-    pub(in crate::plugins) fn with_roots(
-        bundled: PathBuf,
-        data: PathBuf,
-        preferences: Preferences,
-        effects: Effects,
-    ) -> Self {
-        Self {
+        Ok(Self {
             bundled,
             user: data.join("plugins"),
-            data,
-            launch: Vec::new(),
-            preferences,
-            effects,
-            processes: Processes::default(),
-            awaiting: Awaited::default(),
-            progress: download::Progress::default(),
-            cancel: Arc::new(Mutex::new(CancellationToken::new())),
-            running: Arc::default(),
-        }
-    }
-
-    /// The card or settings state a plugin's guard reads, so the host can stop
-    /// operations while the user is being asked. The window holds the same
-    /// handle and keeps it in step with what it shows.
-    pub(crate) fn awaiting_user(&self) -> Awaited {
-        self.awaiting.clone()
-    }
-
-    /// The download in flight, so a caller waiting for [`Catalog::change`] can
-    /// show how far it got and stop it.
-    pub(crate) fn progress(&self) -> download::Progress {
-        self.progress.clone()
-    }
-
-    /// Adds the folders a launch flag names, returning those without a
-    /// readable `plugin.json`.
-    pub fn restore(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        let (usable, missing) = paths
-            .iter()
-            .cloned()
-            .partition(|path| Manifest::read(path).is_ok());
-        self.launch = usable;
-        missing
+            launch,
+        })
     }
 
     fn discover(&self) -> BTreeMap<String, Found> {
-        let mut found = BTreeMap::new();
-        let folders = |root: &Path| -> Vec<PathBuf> {
-            std::fs::read_dir(root).map_or_else(
-                |_| Vec::new(),
-                |entries| entries.flatten().map(|entry| entry.path()).collect(),
-            )
+        let inside = |root: &Path| -> Vec<PathBuf> {
+            let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+            entries.map(|entry| entry.path()).collect()
         };
-        let sources = folders(&self.bundled)
-            .into_iter()
-            .map(|dir| (dir, Source::Bundled))
-            .chain(
-                folders(&self.user)
-                    .into_iter()
-                    .map(|dir| (dir, Source::User)),
-            )
-            .chain(self.launch.iter().map(|dir| (dir.clone(), Source::Launch)));
-        for (dir, source) in sources {
-            match Manifest::read(&dir) {
-                Ok(manifest) => {
-                    found.insert(
-                        manifest.id.clone(),
-                        Found {
+        let mut found = BTreeMap::new();
+        for (source, dirs) in [
+            (Source::Bundled, inside(&self.bundled)),
+            (Source::User, inside(&self.user)),
+            (Source::Launch, self.launch.clone()),
+        ] {
+            for dir in dirs {
+                match Manifest::read(&dir) {
+                    Ok(manifest) => {
+                        let found_here = Found {
                             dir,
                             manifest,
                             source,
-                        },
-                    );
+                        };
+                        found.insert(found_here.manifest.id.clone(), found_here);
+                    }
+                    // A folder nobody called a plugin is no mistake.
+                    Err(_) if source != Source::Launch && !dir.join("plugin.json").exists() => {}
+                    Err(error) => {
+                        tracing::warn!(dir = %dir.display(), %error, "ignoring desktop plugin");
+                    }
                 }
-                Err(error) if dir.join("plugin.json").exists() => {
-                    tracing::warn!(dir = %dir.display(), %error, "ignoring desktop plugin");
-                }
-                Err(_) => {}
             }
         }
         found
     }
+}
 
-    fn enabled(&self, found: &Found) -> bool {
-        let id = &found.manifest.id;
-        if self.preferences.disabled.contains(id) {
-            return false;
+/// The plugins of this desktop, and which of them run.
+pub(super) struct Catalog {
+    folders: Folders,
+    context: Context,
+    preferences: PreferenceFile,
+    /// Whether the person turned a plugin on or off, by its id.
+    chosen: BTreeMap<String, bool>,
+    running: BTreeMap<String, ClientPlugin>,
+    rows: Vec<Row>,
+}
+
+impl Catalog {
+    pub(super) fn new(folders: Folders, context: Context, preferences: PreferenceFile) -> Self {
+        let chosen = preferences.get().desktop_plugins.clone();
+        Self {
+            folders,
+            context,
+            preferences,
+            chosen,
+            running: BTreeMap::new(),
+            rows: Vec::new(),
         }
-        match found.source {
-            Source::Launch => true,
-            // A plugin the user added runs once they enable it.
-            Source::User => self.preferences.enabled.contains(id),
-            // A bundled plugin runs unless it says it waits to be enabled,
-            // which keeps its downloads off the disk until the user agrees.
-            Source::Bundled => {
-                found.manifest.enabled_by_default || self.preferences.enabled.contains(id)
+    }
+
+    /// Starts the enabled plugins, then makes one change after another and hears of
+    /// a plugin that gave up. The rows show what came of each.
+    pub(super) async fn serve(
+        mut self,
+        mut changes: mpsc::UnboundedReceiver<Change>,
+        running: watch::Sender<Running>,
+        rows: watch::Sender<Vec<Row>>,
+        updates: mpsc::Sender<Update>,
+    ) {
+        self.resolve().await;
+        loop {
+            running.send_replace(self.running.values().cloned().collect());
+            rows.send_replace(self.rows.clone());
+            let change = tokio::select! {
+                change = changes.recv() => change,
+                () = self.context.gave_up.notified() => {
+                    self.resolve().await;
+                    continue;
+                }
+            };
+            let Some(change) = change else {
+                return;
+            };
+            if let Err(error) = self.change(change).await {
+                tracing::warn!(%error, "a desktop plugin was not changed");
+                let notice = format!("端末プラグインを変更できませんでした: {error:#}");
+                let _closed = updates.send(Update::Notice(notice)).await;
             }
         }
+    }
+
+    fn enabled(&self, found: &Found) -> bool {
+        let chosen = self.chosen.get(&found.manifest.id).copied();
+        chosen.unwrap_or(match found.source {
+            Source::Launch => true,
+            // A plugin the user added runs once they enable it.
+            Source::User => false,
+            // A bundled plugin runs unless it says it waits to be enabled,
+            // which keeps its downloads off the disk until the user agrees.
+            Source::Bundled => found.manifest.enabled_by_default,
+        })
     }
 
     /// Starts the enabled plugins that are not running yet and stops the rest.
-    pub async fn resolve(&self) -> Selection {
-        let found = {
-            let this = self.clone();
-            tokio::task::spawn_blocking(move || this.discover())
-                .await
-                .unwrap_or_default()
-        };
-        let cancel = {
-            let mut current = self.cancel.lock().await;
-            if current.is_cancelled() {
-                *current = CancellationToken::new();
-            }
-            current.clone()
-        };
-        let context = Context {
-            data: self.data.clone(),
-            effects: self.effects.clone(),
-            processes: self.processes.clone(),
-            awaiting: self.awaiting.clone(),
-            progress: self.progress.clone(),
-            cancel,
-        };
-        let mut running = self.running.lock().await;
-        let mut selected = Selection::default();
-        let mut kept = BTreeMap::new();
-        for (id, found) in found {
-            let enabled = self.enabled(&found);
-            let mut active = false;
-            let mut status = None;
-            if enabled {
-                let revision = {
-                    let dir = found.dir.clone();
-                    tokio::task::spawn_blocking(move || super::manifest::revision(&dir))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                };
-                let current = running.remove(&id).filter(|plugin| {
-                    plugin.0.dir == found.dir && Some(&plugin.0.revision) == revision.as_ref()
-                });
-                let plugin = match current {
-                    Some(plugin) => Ok(plugin),
-                    None => ClientPlugin::start(found.dir.clone(), context.clone()).await,
-                };
-                match plugin {
+    async fn resolve(&mut self) {
+        let folders = self.folders.clone();
+        let found = tokio::task::spawn_blocking(move || folders.discover()).await;
+        let mut before = std::mem::take(&mut self.running);
+        self.rows.clear();
+        for (id, found) in found.unwrap_or_default() {
+            let standing = if self.enabled(&found) {
+                match self.start(before.remove(&id), found.dir).await {
                     Ok(plugin) => {
-                        active = true;
-                        status = plugin.unusable();
-                        selected.plugins.push(plugin.clone());
-                        kept.insert(id.clone(), plugin);
+                        let unusable = plugin.unusable();
+                        self.running.insert(id.clone(), plugin);
+                        Standing::On(unusable)
                     }
                     Err(error) => {
                         tracing::warn!(plugin = id, %error, "desktop plugin failed to start");
-                        selected.unavailable = true;
-                        status = Some(error.to_string());
+                        Standing::Failed(format!("{error:#}"))
                     }
                 }
-            }
-            let to_enable = if enabled {
-                None
             } else {
-                enabling(&found.manifest)
+                Standing::Off(enabling(&found.manifest))
             };
-            selected.rows.push(Row {
+            self.rows.push(Row {
                 id,
                 name: found.manifest.name,
                 version: found.manifest.version,
-                bundled: found.source == Source::Bundled,
-                enabled,
-                active,
-                removable: found.source == Source::User,
-                status,
-                to_enable,
-                download: self.progress.clone(),
+                source: found.source,
+                standing,
             });
         }
-        *running = kept;
-        selected
+        join_all(before.values().map(ClientPlugin::stop)).await;
     }
 
-    /// Passes a desktop event to every running plugin's `ene.on` handlers.
-    pub async fn emit(&self, name: &str, data: &serde_json::Value) {
-        for plugin in self.running.lock().await.values() {
-            plugin.emit(name, data.clone());
+    /// The plugin in `dir`: the one that runs already, unless its files changed.
+    async fn start(&self, running: Option<ClientPlugin>, dir: PathBuf) -> Result<ClientPlugin> {
+        let folder = dir.clone();
+        let revision = tokio::task::spawn_blocking(move || manifest::revision(&folder)).await??;
+        if let Some(plugin) = running {
+            if plugin.0.dir == dir && plugin.0.revision == revision {
+                return Ok(plugin);
+            }
+            plugin.stop().await;
         }
+        ClientPlugin::start(dir, self.context.clone()).await
     }
 
-    pub async fn change(&mut self, change: Change) -> Result<Selection> {
-        let expected = match change {
+    /// Makes one change. A plugin that cannot start stays off.
+    async fn change(&mut self, change: Change) -> Result<()> {
+        let before = self.chosen.clone();
+        let changed = self.make(change).await;
+        self.resolve().await;
+        let started = changed?;
+        let failed = self.rows.iter().find_map(|row| match &row.standing {
+            Standing::Failed(reason) if started.as_ref() == Some(&row.id) => Some(reason.clone()),
+            _ => None,
+        });
+        if let Some(reason) = failed {
+            self.chosen = before;
+            self.resolve().await;
+            bail!("{reason}");
+        }
+        let chosen = self.chosen.clone();
+        self.preferences.change(|now| now.desktop_plugins = chosen)
+    }
+
+    /// Puts the folders and the choices as `change` asks, and says which plugin has
+    /// to start for it.
+    async fn make(&mut self, change: Change) -> Result<Option<String>> {
+        Ok(match change {
             Change::Install(source) => {
-                let user = self.user.clone();
-                let id = tokio::task::spawn_blocking(move || install(&source, &user)).await??;
-                self.preferences.disabled.remove(&id);
-                self.preferences.enabled.insert(id.clone());
+                let user = self.folders.user.clone();
+                let copying = tokio::task::spawn_blocking(move || copied(&source, &user));
+                let (id, copy) = copying.await??;
+                self.stop(&id).await;
+                let putting = copy.put(self.folders.user.join(&id));
+                putting.await.context("cannot install the plugin")?;
+                self.chosen.insert(id.clone(), true);
                 Some(id)
             }
             Change::Enable(id, enable) => {
-                if enable {
-                    self.preferences.disabled.remove(&id);
-                    self.preferences.enabled.insert(id.clone());
-                } else {
-                    self.preferences.enabled.remove(&id);
-                    self.preferences.disabled.insert(id.clone());
-                }
+                self.chosen.insert(id.clone(), enable);
                 enable.then_some(id)
             }
             Change::Remove(id) => {
-                let folder = self.user.join(&id);
+                let folder = self.folders.user.join(&id);
                 ensure!(
                     Manifest::read(&folder).is_ok_and(|manifest| manifest.id == id),
                     "only plugins added by the user can be removed"
                 );
-                tokio::fs::remove_dir_all(folder).await?;
-                self.preferences.enabled.remove(&id);
+                self.stop(&id).await;
+                let removing = staged::remove(folder);
+                removing.await.context("cannot remove the plugin")?;
+                self.chosen.remove(&id);
                 None
             }
-        };
-        let selected = self.resolve().await;
-        if let Some(id) = expected {
-            ensure!(
-                selected.rows.iter().any(|row| row.id == id && row.active),
-                "the plugin could not start"
-            );
+        })
+    }
+
+    /// Stops the plugin `id` when it runs, before its folder goes: Windows keeps the
+    /// folder a process runs in.
+    async fn stop(&mut self, id: &str) {
+        if let Some(plugin) = self.running.remove(id) {
+            plugin.stop().await;
         }
-        Ok(selected)
     }
 }
 
@@ -345,68 +298,49 @@ impl Catalog {
 /// of its tools go, or why it cannot run on this desktop at all.
 fn enabling(manifest: &Manifest) -> Option<String> {
     let platform = manifest::platform();
-    let mut parts = Vec::new();
-    let mut licences = Vec::new();
-    let mut missing = Vec::new();
-    for name in manifest.downloads_used() {
-        let Some(download) = manifest.downloads.get(&name) else {
-            continue;
-        };
-        let Some(release) = download.releases.get(&platform) else {
-            missing.push(name);
-            continue;
-        };
-        parts.push(format!(
-            "{} {}（{:.1} MB）",
-            name,
-            download.version,
-            release.size as f64 / 1_048_576.
-        ));
-        if let Some(license) = &download.license {
-            licences.push(license.clone());
+    let (mut fetched, mut licences, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, download) in manifest.needed() {
+        if let Some(release) = download.releases.get(&platform) {
+            let (version, size) = (&download.version, megabytes(release.size));
+            fetched.push(format!("{name} {version}（{size:.1} MB）"));
+            licences.extend(download.license.clone());
+        } else {
+            missing.push(name.as_str());
         }
     }
-    let mut text = String::new();
-    if !parts.is_empty() {
-        text.push_str(&format!("有効にすると {} を取得します", parts.join("、")));
-        if !licences.is_empty() {
-            text.push_str(&format!("。ライセンス: {}", licences.join("、")));
-        }
+    let mut sentences = Vec::new();
+    if !fetched.is_empty() {
+        sentences.push(format!(
+            "有効にすると {} を取得します。",
+            fetched.join("、")
+        ));
+    }
+    if !licences.is_empty() {
+        sentences.push(format!("ライセンス: {}。", licences.join("、")));
     }
     if !missing.is_empty() {
-        if !text.is_empty() {
-            text.push('。');
-        }
-        text.push_str(&format!(
-            "{} はこの端末（{platform}）向けの版がないため、有効にしても使えません",
+        sentences.push(format!(
+            "{} はこの端末（{platform}）向けの版がないため、有効にしても使えません。",
             missing.join("、")
         ));
     }
     if !manifest.mcp_servers.is_empty() {
-        if !text.is_empty() {
-            text.push('。');
-        }
-        text.push_str("ツールの結果（画面の画像を含む）は作業モデルの提供元へ送られます");
+        sentences.push("ツールの結果（画面の画像を含む）は作業モデルの提供元へ送られます。".into());
     }
-    (!text.is_empty()).then_some(text)
+    (!sentences.is_empty()).then(|| sentences.concat())
 }
 
-/// Copies a plugin folder into the data folder, replacing an older copy.
-fn install(source: &Path, user: &Path) -> Result<String> {
+/// The id of the plugin in `source`, and a copy of it beside the plugins in `user`.
+fn copied(source: &Path, user: &Path) -> Result<(String, Staged)> {
     let manifest = Manifest::read(source)?;
-    std::fs::create_dir_all(user)?;
     let target = user.join(&manifest.id);
     ensure!(
         dunce::canonicalize(source).ok() != dunce::canonicalize(&target).ok(),
         "the plugin is already installed from this folder"
     );
-    let staging = tempfile::tempdir_in(user)?;
-    copy(source, staging.path())?;
-    if target.exists() {
-        std::fs::remove_dir_all(&target)?;
-    }
-    std::fs::rename(staging.keep(), &target).context("cannot install the plugin")?;
-    Ok(manifest.id)
+    let staged = Staged::new_in(user)?;
+    copy(source, &staged.path())?;
+    Ok((manifest.id, staged))
 }
 
 fn copy(from: &Path, to: &Path) -> Result<()> {

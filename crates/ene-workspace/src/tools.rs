@@ -1,11 +1,11 @@
 //! The one table of workspace tools, offered identically to model and host.
 
 use crate::{
-    Browse, EditArgs, FindArgs, GrepArgs, OUTPUT_LIMIT, ReadArgs, Search, Workspace, WriteArgs,
-    decode_bounded_image, glob, process,
+    Browse, EditArgs, FindArgs, GrepArgs, OUTPUT_LIMIT, Pattern, ReadArgs, Search, Workspace,
+    WriteArgs, display, picture,
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use image::{ExtendedColorType, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use ene_sidecar::process;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -13,10 +13,6 @@ use std::{sync::Arc, time::Duration};
 
 /// A hung command must not hold the caller, so every call is bounded.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-/// Longest edge of a picture the workspace returns.
-const EDGE: u32 = 1280;
-/// Largest JPEG the workspace returns.
-const JPEG_LIMIT: usize = 512 * 1024;
 
 /// What a call acts on; a rule pattern only ever sees the argument named here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,10 +23,9 @@ pub enum Subject {
 
 impl Subject {
     pub fn argument(self) -> &'static str {
-        if self == Self::Path {
-            "path"
-        } else {
-            "command"
+        match self {
+            Self::Path => "path",
+            Self::Command => "command",
         }
     }
 }
@@ -73,19 +68,12 @@ impl Tool {
     }
 }
 
-/// What a call returned: JSON metadata, and the one picture a read may carry.
+/// What a call returned: JSON metadata, and the one picture a read may carry,
+/// as a JPEG.
 #[derive(Debug)]
 pub struct Output {
     pub metadata: Value,
-    pub image: Option<Image>,
-}
-
-/// A JPEG picture, sized as the desktop shows it or the host hands it on.
-#[derive(Debug)]
-pub struct Image {
-    pub jpeg: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
+    pub picture: Option<Vec<u8>>,
 }
 
 impl Output {
@@ -98,39 +86,79 @@ impl From<Value> for Output {
     fn from(metadata: Value) -> Self {
         Self {
             metadata,
-            image: None,
+            picture: None,
         }
     }
 }
 
-// Declares each tool's schema, parser and runner together; `(read_only)` marks
-// a tool the host runs without approval.
-macro_rules! file_tool {
-    (@read_only) => { false };
-    (@read_only read_only) => { true };
-    ($name:literal $(($read_only:ident))?: $title:literal, $description:literal, $args:ty, $run:expr) => {
-        Tool {
-            name: $name,
-            title: $title,
-            description: $description,
-            read_only: file_tool!(@read_only $($read_only)?),
-            subject: Subject::Path,
-            schema: || schema::<$args>(),
-            check: |arguments| parse::<$args>(arguments).map(|_| ()),
-            run: Run::Files($run),
-        }
-    };
+/// A tool that works on files: its argument type gives it a schema and a check.
+/// A read-only one runs without approval.
+const fn file_tool<Args: JsonSchema + DeserializeOwned>(
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    read_only: bool,
+    run: fn(&Workspace, Value) -> Result<Output>,
+) -> Tool {
+    Tool {
+        name,
+        title,
+        description,
+        read_only,
+        subject: Subject::Path,
+        schema: schema::<Args>,
+        check: |arguments| parse::<Args>(arguments).map(drop),
+        run: Run::Files(run),
+    }
 }
 
 /// Every workspace tool, in the order both sides offer them.
 pub fn tools() -> &'static [Tool] {
     static TOOLS: &[Tool] = &[
-        file_tool! { "read" (read_only): "ファイルを読む", "Read text by line or a PNG, JPEG, GIF or WebP image.", ReadArgs, |workspace, arguments| read(workspace, &parse(arguments)?) },
-        file_tool! { "write": "ファイルを作成・上書きする", "Create a UTF-8 file in an existing folder, or replace one whose revision was read.", WriteArgs, |workspace, arguments| Output::json(workspace.write(&parse(arguments)?)?) },
-        file_tool! { "edit": "ファイルの一部を書き換える", "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.", EditArgs, |workspace, arguments| Output::json(workspace.edit(&parse(arguments)?)?) },
-        file_tool! { "grep" (read_only): "ファイル内の文字を検索する", "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.", GrepArgs, |workspace, arguments| grep(workspace, &parse(arguments)?) },
-        file_tool! { "find" (read_only): "ファイルを名前で探す", "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.", FindArgs, |workspace, arguments| find(workspace, &parse(arguments)?) },
-        file_tool! { "ls" (read_only): "フォルダーの中身を一覧する", "List a directory. Path defaults to the workspace.", Browse, |workspace, arguments| Output::json(workspace.search(&parse(arguments)?, Search::List)?) },
+        file_tool::<ReadArgs>(
+            "read",
+            "ファイルを読む",
+            "Read text by line or a PNG, JPEG, GIF or WebP image.",
+            true,
+            |workspace, arguments| read(workspace, &parse(arguments)?),
+        ),
+        file_tool::<WriteArgs>(
+            "write",
+            "ファイルを作成・上書きする",
+            "Create a UTF-8 file in an existing folder, or replace one whose revision was read.",
+            false,
+            |workspace, arguments| Output::json(workspace.write(&parse(arguments)?)?),
+        ),
+        file_tool::<EditArgs>(
+            "edit",
+            "ファイルの一部を書き換える",
+            "Apply exact replacements in order. Each oldText must match exactly once. Save only if all replacements succeed.",
+            false,
+            |workspace, arguments| Output::json(workspace.edit(&parse(arguments)?)?),
+        ),
+        file_tool::<GrepArgs>(
+            "grep",
+            "ファイル内の文字を検索する",
+            "Search UTF-8 files for matching lines. Pattern is a Rust regular expression. Path defaults to the workspace.",
+            true,
+            |workspace, arguments| grep(workspace, &parse(arguments)?),
+        ),
+        file_tool::<FindArgs>(
+            "find",
+            "ファイルを名前で探す",
+            "Find paths matching a glob, for example **/*.rs. Path defaults to the workspace.",
+            true,
+            |workspace, arguments| find(workspace, &parse(arguments)?),
+        ),
+        file_tool::<Browse>(
+            "ls",
+            "フォルダーの中身を一覧する",
+            "List a directory. Path defaults to the workspace.",
+            true,
+            |workspace, arguments| {
+                Output::json(workspace.search(&parse(arguments)?, Search::List)?)
+            },
+        ),
         SHELL_TOOL,
     ];
     TOOLS
@@ -151,41 +179,14 @@ pub async fn run(workspace: &Arc<Workspace>, tool: &Tool, arguments: Value) -> R
     }
 }
 
-/// Encodes pixels as a JPEG within the frame and size limits.
-pub fn encode_image(mut pixels: image::RgbImage) -> Result<Image> {
-    let size = pixels.dimensions();
-    let edge = size.0.max(size.1);
-    if edge > EDGE {
-        let scale = |v| (u64::from(v) * u64::from(EDGE) / u64::from(edge)).max(1) as u32;
-        let (width, height) = (scale(size.0), scale(size.1));
-        pixels = image::imageops::resize(&pixels, width, height, FilterType::Triangle);
-    }
-    let (width, height) = pixels.dimensions();
-    let mut jpeg = Vec::new();
-    for quality in [75, 55, 35] {
-        jpeg.clear();
-        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, quality);
-        encoder.encode(pixels.as_raw(), width, height, ExtendedColorType::Rgb8)?;
-        if jpeg.len() <= JPEG_LIMIT {
-            break;
-        }
-    }
-    if jpeg.len() > JPEG_LIMIT {
-        bail!("picture exceeds the supported size");
-    }
-    Ok(Image {
-        jpeg,
-        width,
-        height,
-    })
-}
-
 fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T> {
     serde_json::from_value(arguments).context("invalid workspace tool arguments")
 }
 
-/// The JSON schema of a tool's arguments, inline and without a meta schema.
-fn schema<T: JsonSchema>() -> Value {
+/// The JSON schema of a tool's arguments, inline and without a meta schema. This
+/// is the only place schemars is configured, so every tool of the host reads the
+/// same way.
+pub fn schema<T: JsonSchema>() -> Value {
     let mut settings = schemars::generate::SchemaSettings::draft2020_12();
     settings.inline_subschemas = true;
     settings.meta_schema = None;
@@ -197,10 +198,10 @@ fn read(workspace: &Workspace, args: &ReadArgs) -> Result<Output> {
     // Only the bytes say whether the file is text or an image.
     let bytes = workspace.load(&args.path)?;
     if image::guess_format(&bytes).is_ok_and(|format| format.can_read()) {
-        let pixels = decode_bounded_image(&bytes)?.into_rgb8();
-        let mut output = Output::from(json!({"path": args.path}));
-        output.image = Some(encode_image(pixels)?);
-        return Ok(output);
+        return Ok(Output {
+            metadata: json!({"path": display(&args.path)}),
+            picture: Some(picture::shown(&bytes)?),
+        });
     }
     Output::json(workspace.read(args)?)
 }
@@ -211,7 +212,7 @@ fn grep(workspace: &Workspace, arguments: &GrepArgs) -> Result<Output> {
     let regex = regex::RegexBuilder::new(pattern)
         .case_insensitive(arguments.ignore_case)
         .build()?;
-    let filter = arguments.glob.as_deref().map(glob).transpose()?;
+    let filter = arguments.glob.as_deref().map(Pattern::new).transpose()?;
     let search = Search::Grep {
         regex: &regex,
         glob: filter.as_ref(),
@@ -220,7 +221,7 @@ fn grep(workspace: &Workspace, arguments: &GrepArgs) -> Result<Output> {
 }
 
 fn find(workspace: &Workspace, arguments: &FindArgs) -> Result<Output> {
-    let pattern = glob(&arguments.pattern)?;
+    let pattern = Pattern::new(&arguments.pattern)?;
     Output::json(workspace.search(&arguments.browse, Search::Find(&pattern))?)
 }
 
@@ -230,27 +231,37 @@ struct ShellArgs {
     command: String,
 }
 
-/// The platform shell: name, program and card text.
-#[cfg(windows)]
-const SHELL: (&str, &str, &str) = ("powershell", "powershell.exe", SHELL_CARD);
-#[cfg(windows)]
-const SHELL_CARD: &str = "Run a PowerShell command inside the workspace. Every command is \
-     visible to the host and passes the approval boundary.";
-#[cfg(not(windows))]
-const SHELL: (&str, &str, &str) = ("bash", "bash", SHELL_CARD);
-#[cfg(not(windows))]
-const SHELL_CARD: &str = "Run a bash command inside the workspace. Every command is visible \
-     to the host and passes the approval boundary.";
+/// The platform shell.
+struct Shell {
+    /// The name of its tool.
+    name: &'static str,
+    program: &'static str,
+    description: &'static str,
+}
+
+const SHELL: Shell = if cfg!(windows) {
+    Shell {
+        name: "powershell",
+        program: "powershell.exe",
+        description: "Run a PowerShell command inside the workspace. Every command is visible to the host and passes the approval boundary.",
+    }
+} else {
+    Shell {
+        name: "bash",
+        program: "bash",
+        description: "Run a bash command inside the workspace. Every command is visible to the host and passes the approval boundary.",
+    }
+};
 
 /// Approved per command, so `command` is the subject a rule pattern sees.
 const SHELL_TOOL: Tool = Tool {
-    name: SHELL.0,
+    name: SHELL.name,
     title: "作業フォルダーでコマンドを実行する",
-    description: SHELL.2,
+    description: SHELL.description,
     read_only: false,
     subject: Subject::Command,
-    schema: || schema::<ShellArgs>(),
-    check: |arguments| command(arguments).map(|_| ()),
+    schema: schema::<ShellArgs>,
+    check: |arguments| command(arguments).map(drop),
     run: Run::Shell,
 };
 
@@ -261,12 +272,10 @@ fn command(arguments: Value) -> Result<String> {
 }
 
 async fn shell(workspace: &Workspace, command: &str, timeout: Duration) -> Result<Output> {
-    let mut prepared = process::prepare(SHELL.1, Some(workspace.path()));
+    let mut prepared = process::prepare(SHELL.program, Some(workspace.path()));
     arguments(&mut prepared, command);
-    // `output_bounded` owns a `KillOnDrop` child, so a dropped run reaps it.
-    let output = tokio::time::timeout(timeout, process::output_bounded(prepared, OUTPUT_LIMIT))
-        .await
-        .map_err(|_| anyhow::anyhow!("the command exceeded the 60 second limit"))??;
+    // A dropped run takes its processes with it.
+    let output = process::output(prepared, b"", OUTPUT_LIMIT, timeout).await?;
     Ok(json!({
         "success": output.status.success(),
         "exit_code": output.status.code(),
@@ -296,10 +305,10 @@ fn arguments(child: &mut tokio::process::Command, command: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::put_file;
 
     fn workspace() -> Result<(tempfile::TempDir, Arc<Workspace>)> {
-        let directory = tempfile::tempdir()?;
-        let workspace = Workspace::open(directory.path())?;
+        let (directory, workspace) = crate::testing::workspace()?;
         Ok((directory, Arc::new(workspace)))
     }
 
@@ -321,7 +330,7 @@ mod tests {
             ("find", "ファイルを名前で探す", true, Subject::Path),
             ("ls", "フォルダーの中身を一覧する", true, Subject::Path),
             (
-                SHELL.0,
+                SHELL.name,
                 "作業フォルダーでコマンドを実行する",
                 false,
                 Subject::Command,
@@ -336,7 +345,7 @@ mod tests {
             let schema = (tool.schema)();
             assert!(schema["properties"].get(subject.argument()).is_some());
         }
-        let shell = tool(SHELL.0).expect("the platform shell");
+        let shell = tool(SHELL.name).expect("the platform shell");
         for (arguments, validate_err, subject_err) in [
             (json!({}), true, true),
             (json!({"command": 7}), true, true),
@@ -366,9 +375,8 @@ mod tests {
         let args = json!({"path": "tiny.png"});
         let output = run_named(&workspace, "read", args).await?;
         assert_eq!(output.metadata, json!({"path": "tiny.png"}));
-        let picture = output.image.expect("an image read must carry a picture");
-        assert_eq!((picture.width, picture.height), (2, 3));
-        assert!(picture.jpeg.starts_with(&[0xff, 0xd8]));
+        let picture = output.picture.expect("an image read must carry a picture");
+        assert_eq!(picture::decode(&picture)?.dimensions(), (2, 3));
         Ok(())
     }
 
@@ -396,27 +404,29 @@ mod tests {
     #[tokio::test]
     async fn a_command_runs_in_the_workspace_and_stops_at_the_deadline() -> Result<()> {
         let (directory, workspace) = workspace()?;
-        std::fs::write(directory.path().join("marker.txt"), "inside")?;
+        put_file(&directory, "marker.txt", "inside")?;
         #[cfg(windows)]
         let (read_marker, sleep) = ("Get-Content -Raw marker.txt", "Start-Sleep -Seconds 30");
         #[cfg(unix)]
         let (read_marker, sleep) = ("cat marker.txt", "sleep 30");
         let args = json!({"command": read_marker});
-        let output = run_named(&workspace, SHELL.0, args).await?;
+        let output = run_named(&workspace, SHELL.name, args).await?;
         let stdout = output.metadata["stdout"].as_str().unwrap_or_default();
         assert!(stdout.contains("inside"), "{}", output.metadata);
         assert_eq!(output.metadata["exit_code"], 0);
         assert_eq!(output.metadata["success"], true);
         let stopped = shell(&workspace, sleep, Duration::from_millis(300)).await;
         let error = stopped.unwrap_err().to_string();
-        assert_eq!(error, "the command exceeded the 60 second limit");
-        Ok(())
+        assert_eq!(error, "the command took longer than 300ms");
+        // Windows keeps a folder that something holds open or runs in.
+        drop(workspace);
+        Ok(directory.close()?)
     }
 
     #[tokio::test]
     async fn a_search_reports_matches_and_a_read_numbers_its_lines() -> Result<()> {
         let (directory, workspace) = workspace()?;
-        std::fs::write(directory.path().join("notes.txt"), "one\ntwo\n")?;
+        put_file(&directory, "notes.txt", "one\ntwo\n")?;
         let args = json!({"pattern": "two"});
         let found = run_named(&workspace, "grep", args).await?;
         assert_eq!(found.metadata["entries"][0]["line"], 2);

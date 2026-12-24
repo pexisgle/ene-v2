@@ -1,1363 +1,505 @@
-//! The spawned half of a dialogue turn: generation, delta streaming and the
-//! embedding recall that narrows the prompt.
+//! One turn from its start to what the history keeps of it.
 //!
-//! Nothing here touches the actor directly. The runner owns clones of what it
-//! needs and reaches the single actor through `Host::call`, which is what keeps
-//! a long generation off the actor thread.
+//! Nothing here touches the actor directly. A turn owns clones of what it needs
+//! and reaches the single actor through `Host::call`, which is what keeps a long
+//! generation off the actor thread.
 
-use super::dialogue::{
-    DraftPlan, HEAD_AFTER_QUICK_REPLY_INSTRUCTION, QUICK_REPLY_ECHO, QUICK_REPLY_INSTRUCTION,
-    draft_plan, dynamic,
+use super::{
+    Cause, Dialogue, Turn,
+    delivery::Delivery,
+    draft::{Draft, QuickReply},
+    new_message,
+    plan::{Plan, head_input},
+    tools::{dialogue_tools, execute_tool},
 };
-use super::*;
-use crate::voice::PreparedSpeech;
-use crate::voice::latency::TurnTrace;
-use anyhow::Context as _;
-use ene_core::speech_chunker::SpeechChunker;
-use futures_util::FutureExt as _;
-use rig_core::completion::{CompletionRequest, CompletionResponse};
-use std::borrow::Cow;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use crate::{
+    actor::{Actor, Host},
+    agent::{Agent, Ask, Step, TurnUsage},
+    error::{Reason, rejection},
+    inbox, journal,
+    memory::{self, Meaning},
+    model::Model,
+    tools::Toolset,
+    voice::latency::Milestone,
+};
+use anyhow::{Context as _, Result};
+use ene_core::{conversation::Role, text::truncate};
+use ene_rpc as w;
+use rig_core::message::ToolCall;
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_util::task::AbortOnDropHandle;
 
-/// How long a turn waits for the embedding recall before it answers from the
-/// lexical memories it already has.
-const RECALL_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// The recall answer a draft hands the committed turn.
-type RecallRx = tokio::sync::oneshot::Receiver<Option<Vec<w::Memory>>>;
-
-/// The speech engine a turn is warming, which the first clause awaits.
-///
-/// The warm-up is one future both stages of a turn await: the quick reply opens
-/// its utterance with it, and the head still has the same answer when the quick
-/// reply never spoke, so neither pays for an engine of its own.
-type PrepareRx =
-    futures_util::future::Shared<futures_util::future::BoxFuture<'static, Option<PreparedSpeech>>>;
-
-/// How many deltas a reply may queue for its publisher, so a model that streams
-/// faster than the actor answers never stalls the turn.
-const DELTA_QUEUE: usize = 32;
-
-/// The character sequence a grouped companion opens with to stay silent.
-const SILENT_PREFIX: &str = "<silent/>";
-
-/// How much of a reply a grouped companion must write before the host knows it
-/// is not opening with [`SILENT_PREFIX`].
-const SILENT_PREFIX_LEN: usize = 9;
-
-/// How long the quick reply may take before the head answers without it. A
-/// quick reply that misses this budget is no longer a quick reply, so it is
-/// discarded.
+/// The tool rounds a dialogue turn may take before it must answer: a turn that
+/// acts on the screen needs a few, and one that only talks needs none.
+const TOOL_ROUNDS: usize = 8;
+/// How long the quick reply may take. One that misses this is no longer quick,
+/// so the head answers without it.
 const QUICK_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the head waits to learn what its input means before it recalls by
+/// the words alone.
+const MEANING_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// The most tokens one quick reply utterance may spend: a clause or two,
-/// answered at once rather than composed.
-const QUICK_REPLY_MAX_TOKENS: u64 = 80;
-
-/// Which of a turn's two stages a streamed reply belongs to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    /// The head, which always answers and may use every tool.
-    Head,
-    /// The quick reply, which answers first and is never waited for.
-    QuickReply,
-}
-
-/// What a spawned dialogue turn needs from the actor it was started on. It owns
-/// clones, and the model roles resolved before it was spawned, so the turn can
-/// retrieve, generate and report without holding the actor, whose single
-/// thread must stay free.
-pub(super) struct TurnRunner {
-    pub(super) host: Host,
-    pub(super) models: crate::model::Models,
-    pub(super) db: sqlx::SqlitePool,
-    pub(super) dialogue: (w::ModelSelection, w::Connection),
-    pub(super) embedding: Option<(w::ModelSelection, w::Connection)>,
-    /// The fast model this turn opens with, when the companion has one.
-    pub(super) quick_reply: Option<(w::ModelSelection, w::Connection)>,
-    /// The engine this turn speaks through, resolved on the actor before the
-    /// turn was spawned, so no stage of the turn resolves it again.
-    pub(super) speech: Option<crate::voice::SpeechSetup>,
-}
-
-impl TurnRunner {
-    /// Answers one spoken turn: the quick reply when this turn has one, then
-    /// the head, which always answers.
-    ///
-    /// Both stages run in this one job, so the order the listener reads and
-    /// hears them in is the order they ran in, and the turn's cancel token ends
-    /// them both. The head's own preparation - its model, its tools and the
-    /// embedding recall - runs while the quick reply answers, so the two stages
-    /// share the wait instead of adding it; only its request waits for the
-    /// quick reply's text.
-    pub(super) async fn answer(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        context: &mut Conversation,
-        trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        draft: Option<Draft>,
-    ) -> Result<(String, bool, crate::model::TurnUsage)> {
-        // A draft answers only the companion and the words it was made for. It
-        // stays alive until the turn ends, so a reply it is still writing is
-        // never cancelled under the quick reply that awaits it.
-        let mut draft = draft.filter(|draft| {
-            draft.companion_id == dialogue.companion && draft.text == context.input
-        });
-        let (recalled, drafted) = draft.as_mut().map_or((None, None), |draft| {
-            (draft.recall.take(), draft.reply.take())
-        });
-        if let Some(trace) = &trace {
-            trace.lock().draft_used(drafted.is_some());
-        }
-        // The quick reply reads a snapshot of the conversation as it stands,
-        // while the head's recall rewrites the live memories beside it. A turn
-        // the head answers alone takes no snapshot at all.
-        let answering = self.quick_reply.as_ref().map(|_| context.clone());
-        // The engine both stages speak through is warmed here, once, before
-        // either starts working: the quick reply's first clause and the head's
-        // await the same warm-up instead of paying for one each. The head keeps
-        // its own handle on it, so a quick reply that never speaks leaves the
-        // engine it was warmed for in the head's hands.
-        let warm = self.start_speech(dialogue);
-        let (quick_reply, resolved) = tokio::join!(
-            self.quick_reply_stage(dialogue, answering.as_ref(), &trace, warm.clone(), drafted),
-            self.prepare(dialogue, context, recalled, &trace),
-        );
-        let resolved = resolved?;
-        let mut speech = None;
-        if let Some(spoken) = quick_reply {
-            // The quick reply is carried beside the history, not in it: the
-            // head answers the input the quick reply answered, and the quick
-            // reply it already spoke follows that input inside the same
-            // message.
-            context.quick_reply = Some(spoken.text);
-            speech = spoken.speech;
-        }
-        let head = HeadAsk {
-            resolved,
-            speech,
-            warm,
-        };
-        self.head(dialogue, context, trace, head).await
-    }
-
-    /// Runs the quick reply stage and answers what it left for the head.
-    ///
-    /// The quick reply's text is persisted with the turn's own id and left in
-    /// the head's history, so the head answers what the companion just said
-    /// instead of repeating it.
-    ///
-    /// `warm` is the turn's one speech warm-up: the quick reply opens its
-    /// utterance with it, and one the quick reply never opened stays with the
-    /// head, which holds a handle of its own on the same warm-up.
-    async fn quick_reply_stage(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        snapshot: Option<&Conversation>,
-        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        warm: Option<PrepareRx>,
-        drafted: Option<DraftReply>,
-    ) -> Option<QuickReplySpoken> {
-        // A turn the head answers alone has no quick reply to run.
-        let context = snapshot?;
-        let Some((text, speech)) =
-            Box::pin(self.quick_reply(dialogue, context, trace, warm, drafted)).await
-        else {
-            // Nothing of a quick reply the turn gave up on stays: the text it
-            // already streamed is cleared, and the audio it queued stops where
-            // it is.
-            self.discard_quick_reply(dialogue).await;
-            return None;
-        };
-        // The quick reply has been read and heard: the head opens a bubble of
-        // its own rather than growing the one the quick reply streamed into.
-        let _reset = follows(&self.host, dialogue, String::new(), true).await;
-        Some(QuickReplySpoken { text, speech })
-    }
-
-    /// Drops what a quick reply that will not answer streamed before it was
-    /// given up on: the bubble it grew and the utterance it opened.
-    async fn discard_quick_reply(&self, dialogue: &Arc<Dialogue>) {
-        let _reset = follows(&self.host, dialogue, String::new(), true).await;
-        let companion = dialogue.companion.clone();
-        let _stopped = self
-            .host
-            .call(move |actor| {
-                Box::pin(async move {
-                    crate::voice::stop_speech(actor, &companion);
-                    Ok::<(), anyhow::Error>(())
-                })
+/// Replaces the companion's turn with `dialogue`. It cannot fail: whatever goes
+/// wrong afterwards ends the turn it started.
+pub(super) async fn start(actor: &mut Actor, dialogue: Dialogue, draft: Option<Draft>) {
+    actor.cancel_turn(&dialogue.companion).await;
+    let dialogue = Arc::new(dialogue);
+    actor
+        .conversations
+        .turns
+        .insert(dialogue.companion.clone(), Turn::new(Arc::clone(&dialogue)));
+    actor.turn_state(&dialogue, w::Outcome::Running, None);
+    let host = actor.host.clone();
+    actor.jobs.spawn(async move {
+        let answer = Box::pin(answer(&host, &dialogue, draft)).await;
+        let _stopping = host
+            .call(async move |actor| {
+                finish(actor, &dialogue, answer).await;
+                Ok(())
             })
             .await;
-    }
-
-    /// Answers at once with the quick reply model, streaming its text and
-    /// speech, or with the draft that model already wrote while the speaker
-    /// was still talking.
-    ///
-    /// Answers the text it persisted and the utterance the head continues, or
-    /// `None` when the quick reply had nothing to say, failed, or missed
-    /// [`QUICK_REPLY_TIMEOUT`]: the head then answers on its own.
-    async fn quick_reply(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        context: &Conversation,
-        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        warm: Option<PrepareRx>,
-        drafted: Option<DraftReply>,
-    ) -> Option<(String, Option<tokio::sync::mpsc::Sender<String>>)> {
-        let (selection, connection) = self.quick_reply.clone()?;
-        let answer = match drafted {
-            Some(reply) => QuickAnswer::Drafted(reply),
-            None => {
-                let model = self
-                    .quick_reply_model(dialogue, (selection, connection))
-                    .await?;
-                let tools = quick_reply_tools(&self.host, &dialogue.companion).await;
-                let request = quick_reply_request(&model, context, &tools)?;
-                QuickAnswer::Ask(Box::new((model, request)))
-            }
-        };
-        let streamed = self
-            .quick_reply_output(dialogue, trace, answer, warm)
-            .await?;
-        let text = quick_reply_text(&streamed.text)?;
-        // A quick reply that wrote a call out as words has nothing to say: the
-        // head answers instead, and what it streamed is dropped with it.
-        if crate::model::leaks_tool_call_markup(&text) {
-            tracing::warn!(len = text.len(), "the quick reply held a tool call as text");
-            return None;
-        }
-        // The quick reply becomes the companion's own message only while this
-        // turn is still the companion's current one.
-        if !self.keep_quick_reply(dialogue, &text).await {
-            return None;
-        }
-        Some((text, streamed.speech))
-    }
-
-    /// The quick reply's own model, resolved before its budget runs out.
-    async fn quick_reply_model(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        selection: (w::ModelSelection, w::Connection),
-    ) -> Option<crate::model::Model> {
-        let (selection, connection) = selection;
-        let model = tokio::select! {
-            () = dialogue.cancel.cancelled() => return None,
-            model = self.models.model(selection, connection) => model,
-        };
-        match model {
-            Ok(model) => Some(model.cached_for(&dialogue.companion)),
-            Err(error) => {
-                tracing::debug!(%error, "the quick reply model was not resolved");
-                None
-            }
-        }
-    }
-
-    /// Streams the quick reply's single answer to the listener, text and
-    /// speech.
-    ///
-    /// The answer is dropped where it stands when it misses
-    /// [`QUICK_REPLY_TIMEOUT`]: nothing of it is kept, and the head answers at
-    /// once.
-    async fn quick_reply_output(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        answer: QuickAnswer,
-        warm: Option<PrepareRx>,
-    ) -> Option<Streamed> {
-        let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
-        let speaker = Speaker::new(warm, trace.clone(), Stage::QuickReply);
-        let stage = async {
-            tokio::join!(
-                generate_quick_reply(dialogue, &self.host, answer, output),
-                observe_reply(&self.host, dialogue, receive, speaker),
-            )
-        };
-        let (generation, observed) = tokio::select! {
-            () = dialogue.cancel.cancelled() => return None,
-            () = tokio::time::sleep(QUICK_REPLY_TIMEOUT) => {
-                // Too slow to be a quick reply: what it streamed is left for
-                // the turn to clear, and nothing of it is kept.
-                tracing::debug!("the quick reply missed its budget and was discarded");
-                return None;
-            }
-            answered = stage => answered,
-        };
-        match generation {
-            Ok(text) => Some(Streamed {
-                text,
-                speech: observed.speech,
-            }),
-            Err(error) => {
-                tracing::debug!(%error, "the quick reply failed to answer");
-                None
-            }
-        }
-    }
-
-    /// Journals the quick reply on the actor, identity-checked like any other
-    /// completion of this turn.
-    async fn keep_quick_reply(&self, dialogue: &Arc<Dialogue>, text: &str) -> bool {
-        let dialogue = dialogue.clone();
-        let message = Message {
-            id: id(),
-            turn_id: dialogue.turn.clone(),
-            role: Role::Assistant,
-            text: text.to_owned(),
-            time: now(),
-        };
-        self.host
-            .call(move |actor| {
-                Box::pin(async move {
-                    if !actor.is_current_turn(&dialogue) {
-                        return Ok(false);
-                    }
-                    actor
-                        .append_message(&dialogue.companion, message, None)
-                        .await?;
-                    Ok(true)
-                })
-            })
-            .await
-            .unwrap_or_else(|error| {
-                tracing::debug!(%error, "the quick reply was not appended");
-                false
-            })
-    }
-
-    /// Runs the head: every tool, the configured effort, and the whole answer.
-    async fn head(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        context: &mut Conversation,
-        trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        ask: HeadAsk,
-    ) -> Result<(String, bool, crate::model::TurnUsage)> {
-        let HeadAsk {
-            resolved,
-            speech,
-            warm,
-        } = ask;
-        let Resolved { model, tools } = resolved;
-        let input = head_input(context);
-        let dynamic = dynamic(
-            &context.state,
-            &context.memories,
-            context.observation.as_ref(),
-            &context.notices,
-        )?;
-        let (output, receive) = tokio::sync::mpsc::channel::<Option<String>>(32);
-        let progress = (dialogue.trigger != Trigger::Schedule).then_some(output);
-        // An utterance the quick reply already opened needs no warm-up: the
-        // head speaks through the engine it is holding, and the handle it owns
-        // is never awaited, so the warm-up costs nothing twice.
-        let speaker = Speaker::new(warm, trace.clone(), Stage::Head).continuing(speech);
-        let (generation, observed) = tokio::join!(
-            generate(
-                dialogue,
-                Generation {
-                    host: &self.host,
-                    model: &model,
-                    tools: &tools,
-                    prompt: context.prompt(&dynamic, &input),
-                    progress,
-                },
-            ),
-            observe_reply(&self.host, dialogue, receive, speaker),
-        );
-        let (reply, usage) = generation?;
-        if dialogue.deferred.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(invalid("scheduled work needs a configured work model"));
-        }
-        if let Some(trace) = &trace {
-            trace.lock().emit();
-        }
-        Ok((reply, observed.streamed, usage))
-    }
-
-    /// Resolves everything the head's first clause waits for, concurrently.
-    ///
-    /// It runs beside the quick reply, so the head's request leaves as soon as
-    /// the quick reply's text is complete rather than after a resolution of its
-    /// own.
-    async fn prepare(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        context: &mut Conversation,
-        recalled: Option<RecallRx>,
-        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-    ) -> Result<Resolved> {
-        let (selection, connection) = self.dialogue.clone();
-        let (model, tools, retrieved) = tokio::join!(
-            self.models.model(selection, connection),
-            self.tools(dialogue),
-            self.retrieve(dialogue, context, recalled, trace),
-        );
-        retrieved?;
-        Ok(Resolved {
-            model: model?.cached_for(&dialogue.companion),
-            tools: tools?,
-        })
-    }
-
-    /// Starts warming the engine this turn speaks through, once, without
-    /// waiting for it.
-    ///
-    /// The setup was resolved on the actor before the turn was spawned, so all
-    /// that is left is the engine itself. A turn that will not speak starts
-    /// nothing, a companion without a synthesis model has no setup to warm, and
-    /// one whose engine cannot be prepared speaks through the ordinary path
-    /// instead. The warm-up stops with the turn, and its answer is shared by
-    /// every stage that speaks, so the reply never pays for a second engine.
-    fn start_speech(&self, dialogue: &Arc<Dialogue>) -> Option<PrepareRx> {
-        if dialogue.trigger == Trigger::Schedule {
-            return None;
-        }
-        let warmup = SpeechWarmup {
-            models: self.models.clone(),
-            db: self.db.clone(),
-            setup: self.speech.clone()?,
-            cancel: dialogue.cancel.clone(),
-        };
-        let (prepared, speech) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _closed = prepared.send(warmup.prepare().await);
-        });
-        let warm: futures_util::future::BoxFuture<'static, Option<PreparedSpeech>> =
-            Box::pin(speech.map(|prepared| prepared.ok().flatten()));
-        Some(warm.shared())
-    }
-
-    /// The dialogue's own tools, then the device capabilities it may call.
-    async fn tools(&self, dialogue: &Arc<Dialogue>) -> Result<crate::tools::Toolset> {
-        let mut tools = crate::tools::Toolset::new();
-        tools.extend(dialogue_tools(dialogue.trigger)?);
-        tools.extend(crate::tools::devices(&self.host, &dialogue.companion, true).await?);
-        Ok(tools)
-    }
-
-    /// Replaces the turn's memories with the ones the embedding role recalled.
-    /// A missing role, a provider error or a slow answer leaves the lexical
-    /// memories standing, so recall degrades instead of failing the turn.
-    async fn retrieve(
-        &self,
-        dialogue: &Arc<Dialogue>,
-        context: &mut Conversation,
-        recalled: Option<RecallRx>,
-        trace: &Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-    ) -> Result<()> {
-        let speculation = match recalled {
-            Some(receiver) => tokio::time::timeout(RECALL_TIMEOUT, receiver)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten(),
-            None => None,
-        };
-        let (memories, drafted) = match speculation {
-            Some(memories) => (memories, true),
-            None => (self.recall(dialogue, context).await, false),
-        };
-        if let Some(trace) = trace {
-            trace.lock().retrieve_done(drafted);
-        }
-        let companion = dialogue.companion.clone();
-        context.memories = self
-            .host
-            .call(move |actor| {
-                Box::pin(async move {
-                    crate::memory::visible_memories(actor, &companion, memories, false).await
-                })
-            })
-            .await?;
-        Ok(())
-    }
-
-    /// The embedding role's answer, or the lexical memories when the role is
-    /// missing, the provider fails or the answer comes too late.
-    async fn recall(&self, dialogue: &Arc<Dialogue>, context: &mut Conversation) -> Vec<w::Memory> {
-        let retrieval = async {
-            let (selection, connection) = self
-                .embedding
-                .clone()
-                .context("embedding role unavailable")?;
-            let model = self.models.model(selection, connection).await?;
-            crate::memory::vectors::recall(
-                &self.db,
-                &model,
-                &dialogue.companion,
-                &context.input,
-                &context.memories,
-                &dialogue.cancel,
-            )
-            .await
-        };
-        match tokio::time::timeout(RECALL_TIMEOUT, retrieval).await {
-            Ok(Ok(memories)) => memories,
-            _ => std::mem::take(&mut context.memories),
-        }
-    }
+    });
 }
 
-/// The answers the head's first clause waits for.
-struct Resolved {
-    model: crate::model::Model,
-    tools: crate::tools::Toolset,
+/// What a turn answered: what it said, the memories its prompt carried, and
+/// what it cost.
+struct Answer {
+    said: Option<String>,
+    memories: Vec<w::Memory>,
+    usage: TurnUsage,
 }
 
-/// What the head opens with: its resolved model and tools, the utterance a
-/// quick reply already opened for it, and the turn's one speech warm-up.
-struct HeadAsk {
-    resolved: Resolved,
-    speech: Option<tokio::sync::mpsc::Sender<String>>,
-    warm: Option<PrepareRx>,
+/// Everything the head answers with.
+struct Ready<'a> {
+    plan: Arc<Plan>,
+    delivery: Delivery<'a>,
+    opening: Opening,
+    model: Model,
+    tools: Toolset,
+    memories: Vec<w::Memory>,
 }
 
-/// What a completed quick reply left for the head.
-struct QuickReplySpoken {
-    text: String,
-    /// The utterance the quick reply spoke into, which the head continues.
-    speech: Option<tokio::sync::mpsc::Sender<String>>,
+/// What the quick reply leaves to the head: the words it said, and the calls it
+/// asked for with the tools they belong to.
+#[derive(Default)]
+struct Opening {
+    said: Option<String>,
+    calls: Vec<ToolCall>,
+    tools: Toolset,
 }
 
-/// The engine one turn speaks through, warmed in the background.
-///
-/// The companion's setup was resolved on the actor before the turn was spawned,
-/// so nothing here reaches the actor: it resolves the engine and its style off
-/// the turn's own path.
-struct SpeechWarmup {
-    models: crate::model::Models,
-    db: sqlx::SqlitePool,
-    setup: crate::voice::SpeechSetup,
-    cancel: CancellationToken,
-}
-
-impl SpeechWarmup {
-    async fn prepare(self) -> Option<PreparedSpeech> {
-        let Self {
-            models,
-            db,
-            setup,
-            cancel,
-        } = self;
-        let prepared = crate::voice::prepare_speech(&models, &db, setup, &cancel).await;
-        if let Err(error) = &prepared {
-            tracing::debug!(%error, "the speech engine was not prepared");
-        }
-        prepared.ok()
-    }
-}
-
-/// What one ordinary generation runs with.
-struct Generation<'a> {
-    host: &'a Host,
-    model: &'a crate::model::Model,
-    tools: &'a crate::tools::Toolset,
-    prompt: Prompt<'a>,
-    progress: Option<tokio::sync::mpsc::Sender<Option<String>>>,
-}
-
-/// What one quick reply answer streamed.
-struct Streamed {
-    text: String,
-    /// The utterance the quick reply spoke into, which the head continues.
-    speech: Option<tokio::sync::mpsc::Sender<String>>,
-}
-
-/// The quick reply's dynamic tail: the head's own dynamic context, and what the
-/// quick reply is told to do with it.
-///
-/// The instruction lives in the tail rather than in the system prompt, so the
-/// static prefix this prompt shares with the head's is unchanged and the
-/// provider's prompt cache keeps it.
-fn quick_reply_prompt(context: &Conversation) -> Option<String> {
-    let dynamic = match dynamic(
-        &context.state,
-        &context.memories,
-        context.observation.as_ref(),
-        &context.notices,
-    ) {
-        Ok(dynamic) => dynamic,
-        Err(error) => {
-            tracing::debug!(%error, "the quick reply prompt could not be built");
-            return None;
-        }
-    };
-    Some(format!("{dynamic}{QUICK_REPLY_INSTRUCTION}"))
-}
-
-/// The head's latest input, with what the companion already said after it.
-///
-/// The quick reply and the instruction that follows it ride in the same user
-/// message as the input, behind it: a trailing assistant turn reads as a
-/// prefill of the answer to some providers, and the companion already spoke
-/// what it says.
-fn head_input(context: &Conversation) -> Cow<'_, str> {
-    let Some(quick_reply) = &context.quick_reply else {
-        return Cow::Borrowed(&context.input);
-    };
-    Cow::Owned(format!(
-        "{}
-{QUICK_REPLY_ECHO}
-{quick_reply}{HEAD_AFTER_QUICK_REPLY_INSTRUCTION}",
-        context.input
-    ))
-}
-
-/// The quick reply's text when it said something the listener may keep: a reply
-/// that is empty or only opens with [`SILENT_PREFIX`] is nothing to answer.
-fn quick_reply_text(text: &str) -> Option<String> {
-    let text = text.trim();
-    (!text.is_empty() && text != SILENT_PREFIX).then(|| text.to_owned())
-}
-
-/// The tools a quick reply answer may use.
-///
-/// Only the device's dialogue capabilities reach the quick reply: work,
-/// schedules, memories and skills are the head's. An execution still runs
-/// through the head's own path, so the approval a gesture needs is bound to
-/// this turn exactly as it always was.
-async fn quick_reply_tools(host: &Host, companion: &str) -> crate::tools::Toolset {
-    let mut tools = crate::tools::Toolset::new();
-    match crate::tools::devices(host, companion, true).await {
-        Ok(devices) => tools.extend(devices),
-        Err(error) => {
-            tracing::debug!(%error, "the quick reply answered without device capabilities")
-        }
-    }
-    tools
-}
-
-/// The request one quick reply answer streams from: the head's own prompt, the
-/// instruction to answer at once in its tail, the gestures it may call and the
-/// cap that keeps it to a clause or two.
-fn quick_reply_request(
-    model: &crate::model::Model,
-    context: &Conversation,
-    tools: &crate::tools::Toolset,
-) -> Option<CompletionRequest> {
-    let dynamic = quick_reply_prompt(context)?;
-    model
-        .capped_request(
-            context.prompt(&dynamic, &context.input),
-            tools.definitions(),
-            Some(QUICK_REPLY_MAX_TOKENS),
-        )
-        .inspect_err(|error| tracing::debug!(%error, "the quick reply request was not built"))
-        .ok()
-        .map(|(request, _estimated)| request)
-}
-
-/// Where one quick reply answer comes from: its model, asked now, or the draft
-/// it wrote before the speaker finished.
-enum QuickAnswer {
-    Ask(Box<(crate::model::Model, CompletionRequest)>),
-    Drafted(DraftReply),
-}
-
-/// Streams the quick reply's single answer and takes at most one tool round.
-///
-/// A drafted answer is shown and spoken only now, as one piece: the draft wrote
-/// it before the turn existed, so nothing of it reached the listener. The calls
-/// one quick reply answer asks for, drafted or not, run here through the head's
-/// own invocation path, so a gesture needs the approval it always needs, bound
-/// to this turn; the quick reply never asks the model again, because the head
-/// answers for the result.
-async fn generate_quick_reply(
-    dialogue: &Arc<Dialogue>,
-    host: &Host,
-    answer: QuickAnswer,
-    progress: tokio::sync::mpsc::Sender<Option<String>>,
-) -> Result<String> {
-    let response = async {
-        match answer {
-            QuickAnswer::Ask(asked) => {
-                let (model, request) = *asked;
-                model.reply(&request, Some(&progress)).await
-            }
-            QuickAnswer::Drafted(reply) => {
-                let response = reply.await.context("the draft stopped")??;
-                let _closed = progress.send(Some(response.text())).await;
-                Ok(response)
-            }
-        }
-    };
-    let response = tokio::select! {
-        () = dialogue.cancel.cancelled() => return Err(invalid("turn cancelled")),
-        response = response => response?,
-    };
-    let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
-    if !calls.is_empty() {
-        // The listener drops what the quick reply streamed before it decided to
-        // act: the head is the one that reports what came of the act.
-        let _cleared = progress.send(None).await;
-        let tools = quick_reply_tools(host, &dialogue.companion).await;
-        for call in calls {
-            if let Err(error) = execute_tool(host.clone(), dialogue.clone(), &tools, call).await {
-                tracing::debug!(%error, "the quick reply tool call was refused");
-            }
-        }
-    }
-    Ok(response.text())
-}
-
-/// Streams one reply, forwarding its clauses to the listener as they arrive.
-async fn generate(
-    dialogue: &Arc<Dialogue>,
-    generation: Generation<'_>,
-) -> Result<(String, crate::model::TurnUsage)> {
-    let reply = generation
-        .model
-        .respond(
-            Ask {
-                prompt: generation.prompt,
-                tools: generation.tools.definitions(),
-                rounds: crate::model::DIALOGUE_TOOL_ROUNDS,
-            },
-            &dialogue.cancel,
-            generation.progress,
-            |call| {
-                execute_tool(
-                    generation.host.clone(),
-                    dialogue.clone(),
-                    generation.tools,
-                    call,
-                )
-            },
-        )
-        .await?;
-    Ok((reply.text, reply.usage))
-}
-
-/// What one reply's observation produced.
-struct Observed {
-    /// Whether any clause reached the speech engine.
-    streamed: bool,
-    /// The utterance the reply spoke into, which the head of a two-stage turn
-    /// continues when the quick reply opened one.
-    speech: Option<tokio::sync::mpsc::Sender<String>>,
-}
-
-async fn observe_reply(
-    host: &Host,
-    dialogue: &Arc<Dialogue>,
-    mut receive: tokio::sync::mpsc::Receiver<Option<String>>,
-    speaker: Speaker,
-) -> Observed {
-    let (queue, published) = tokio::sync::mpsc::channel::<Option<String>>(DELTA_QUEUE);
-    let mut publisher = Publisher {
-        queue,
-        lost: Arc::new(AtomicBool::new(false)),
-        claimed: false,
-    };
-    let publishing = tokio::spawn(publish_deltas(
-        host.clone(),
-        dialogue.clone(),
-        published,
-        publisher.lost.clone(),
-    ));
-    let observed = observe_stream(host, dialogue, &mut receive, speaker, &mut publisher).await;
-    // Closing the queue lets the publisher emit what is still in it, and the
-    // reply reports itself only once every delta has reached the client: the
-    // turn that follows the reply is written after all of them.
-    drop(publisher);
-    let _published = publishing.await;
-    observed
-}
-
-/// Streams one reply into the client and the speech engine.
-///
-/// The listener reads the reply as it streams while the audio follows clause by
-/// clause, so what is shown and what is spoken stay in the order the model
-/// wrote them.
-async fn observe_stream(
-    host: &Host,
-    dialogue: &Arc<Dialogue>,
-    receive: &mut tokio::sync::mpsc::Receiver<Option<String>>,
-    mut speaker: Speaker,
-    publisher: &mut Publisher,
-) -> Observed {
-    let mut chunker = SpeechChunker::new();
-    let mut markup = ene_core::speech_guide::MarkupFilter::new(&dialogue.guide);
-    let mut silent = String::new();
-    let mut first = true;
-    while let Some(delta) = receive.recv().await {
-        // The reply that lost its companion while a batch was being published
-        // has nothing left to say or to speak.
-        if publisher.lost() {
-            break;
-        }
-        let cleared = delta.is_none();
-        if cleared {
-            speaker.reset();
-            chunker.reset();
-            markup = ene_core::speech_guide::MarkupFilter::new(&dialogue.guide);
-        }
-        let text = visible_delta(
-            dialogue.trigger,
-            cleared,
-            &mut silent,
-            delta.unwrap_or_default(),
-        );
-        let Some(text) = text else { continue };
-        if first && !text.is_empty() {
-            first = false;
-            speaker.first_token();
-        }
-        // The listener reads the reply without the speech model's markup,
-        // while the engine hears all of it.
-        if !publisher
-            .publish(host, dialogue, &markup.push(&text), cleared)
-            .await
-        {
-            break;
-        }
-        if cleared {
-            continue;
-        }
-        if !speak(host, dialogue, &mut speaker, &mut chunker, &text, publisher).await {
-            return speaker.observed();
-        }
-    }
-    finish_stream(host, dialogue, (chunker, markup), &mut speaker, publisher).await;
-    speaker.observed()
-}
-
-/// Shows and speaks what a reply still held when it ended.
-///
-/// A reply that ended without punctuation still speaks: the listener hears
-/// the last clause instead of waiting for a boundary that never came. One
-/// whose turn was superseded speaks none of it, and none of the text it had
-/// not finished writing either.
-async fn finish_stream(
-    host: &Host,
-    dialogue: &Arc<Dialogue>,
-    (mut chunker, mut markup): (SpeechChunker, ene_core::speech_guide::MarkupFilter),
-    speaker: &mut Speaker,
-    publisher: &mut Publisher,
-) {
-    if publisher.lost() || dialogue.cancel.is_cancelled() {
-        return;
-    }
-    // A bracket that never closed was ordinary text after all.
-    let rest = markup.finish();
-    if !rest.is_empty() {
-        publisher.publish(host, dialogue, &rest, false).await;
-    }
-    if let Some(rest) = chunker.finish()
-        && !speaker.send(host, dialogue, rest).await
-    {
-        tracing::debug!("the speech queue closed before the last clause");
-    }
-}
-
-/// Speaks the clauses one delta completed, and answers whether the reply still
-/// has somebody to speak to.
-///
-/// The clause that follows a batch published for a reply that has since lost
-/// its companion is never spoken: the check runs before every clause, not once
-/// per delta.
-async fn speak(
-    host: &Host,
-    dialogue: &Arc<Dialogue>,
-    speaker: &mut Speaker,
-    chunker: &mut SpeechChunker,
-    text: &str,
-    publisher: &Publisher,
-) -> bool {
-    for chunk in chunker.push(text) {
-        if publisher.lost() || !speaker.send(host, dialogue, chunk).await {
-            return false;
-        }
-    }
-    true
-}
-
-/// How one reply publishes its deltas.
-///
-/// The first delta claims the companion on the turn's own path, before any
-/// speech opens; everything after it is handed to [`publish_deltas`], which
-/// shares one actor round trip between the deltas that arrived together.
-struct Publisher {
-    queue: tokio::sync::mpsc::Sender<Option<String>>,
-    /// Set by the publisher once the reply no longer owns its companion.
-    lost: Arc<AtomicBool>,
-    /// Whether the first delta has claimed the companion yet.
-    claimed: bool,
-}
-
-impl Publisher {
-    /// Whether the reply no longer owns its companion.
-    fn lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
-    }
-
-    /// Publishes one delta, awaiting the claim of the first one.
-    ///
-    /// `false` means the reply no longer owns its companion: the first delta
-    /// was refused, or the publisher stopped. Both the reply's text and its
-    /// audio stop there.
-    async fn publish(
-        &mut self,
-        host: &Host,
-        dialogue: &Arc<Dialogue>,
-        text: &str,
-        cleared: bool,
-    ) -> bool {
-        if !self.claimed {
-            if !follows(host, dialogue, text.to_owned(), cleared).await {
-                return false;
-            }
-            // A cleared delta resets what the client shows without claiming
-            // anything, so the claim stays for the first text that follows it.
-            self.claimed = !cleared && !text.is_empty();
-            return true;
-        }
-        self.queue
-            .send((!cleared).then(|| text.to_owned()))
-            .await
-            .is_ok()
-    }
-}
-
-/// Publishes one reply's deltas to the client, off the reply's own path.
-///
-/// Every delta still goes through the actor, but the ones that arrived together
-/// share a round trip: consecutive texts are concatenated, and a cleared delta
-/// is published on its own, because it resets what the client shows and nothing
-/// may be merged across it. A reply that lost its companion stops publishing,
-/// which is what tells the observation feeding the speech engine to stop too.
-async fn publish_deltas(
-    host: Host,
-    dialogue: Arc<Dialogue>,
-    mut queue: tokio::sync::mpsc::Receiver<Option<String>>,
-    lost: Arc<AtomicBool>,
-) {
-    loop {
-        let first = tokio::select! {
-            () = dialogue.cancel.cancelled() => return,
-            delta = queue.recv() => delta,
-        };
-        let Some(first) = first else { return };
-        // Everything already queued is published in this one round trip: the
-        // model streams faster than the actor answers, so a batch usually
-        // carries more than one delta.
-        let mut deltas = vec![first];
-        while let Ok(delta) = queue.try_recv() {
-            deltas.push(delta);
-        }
-        for batch in coalesce(deltas) {
-            let cleared = batch.is_none();
-            if !follows(&host, &dialogue, batch.unwrap_or_default(), cleared).await {
-                lost.store(true, Ordering::Relaxed);
-                return;
-            }
-        }
-    }
-}
-
-/// The batches one drain of a reply publishes.
-///
-/// Consecutive texts are concatenated into one delta, while a cleared delta is
-/// published on its own: it resets what the client shows, so nothing may be
-/// merged across it.
-fn coalesce(deltas: Vec<Option<String>>) -> Vec<Option<String>> {
-    let mut batches: Vec<Option<String>> = Vec::with_capacity(deltas.len());
-    for delta in deltas {
-        match delta {
-            None => batches.push(None),
-            Some(text) => match batches.last_mut() {
-                Some(Some(batch)) => batch.push_str(&text),
-                _ => batches.push(Some(text)),
-            },
-        }
-    }
-    batches
-}
-
-/// The text a client sees for one delta, after a grouped companion's silent
-/// prefix has been held back until it is known not to be one.
-fn visible_delta(
-    trigger: Trigger,
-    cleared: bool,
-    silent: &mut String,
-    text: String,
-) -> Option<String> {
-    if trigger != Trigger::Group || silent.len() >= SILENT_PREFIX_LEN {
-        return Some(text);
-    }
-    silent.push_str(&text);
-    if !cleared && SILENT_PREFIX.starts_with(silent.trim()) {
-        return None;
-    }
-    Some(silent.clone())
-}
-
-/// Publishes one delta, and reports whether the turn still owns its companion.
-async fn follows(host: &Host, dialogue: &Arc<Dialogue>, text: String, cleared: bool) -> bool {
-    let dialogue = dialogue.clone();
-    let result = host
-        .call(move |actor| {
-            Box::pin(async move {
-                if !actor.is_current_turn(&dialogue) || (!cleared && !actor.claim(&dialogue).await)
-                {
-                    return Ok(false);
-                }
-                actor.emit_delta(w::TextDelta {
-                    companion_id: dialogue.companion.clone(),
-                    turn_id: dialogue.turn.clone(),
-                    text,
-                    reset: cleared,
-                    ..Default::default()
-                });
-                Ok(true)
-            })
-        })
+/// Answers one turn. The head always answers, after the quick reply when the
+/// turn opens with one.
+async fn answer(host: &Host, dialogue: &Arc<Dialogue>, draft: Option<Draft>) -> Result<Answer> {
+    // Until the head's own request, a cancelled turn drops what it was doing.
+    let ready = dialogue
+        .cancel
+        .run_until_cancelled(prepare(host, dialogue, draft))
         .await;
-    matches!(result, Ok(true))
-}
-
-/// The speech side of one reply: the utterance it streams clauses to, opened
-/// with the engine the turn warmed while the model was answering.
-struct Speaker {
-    queue: Option<tokio::sync::mpsc::Sender<String>>,
-    /// The engine warm-up, awaited when the first clause needs it.
-    speech: Option<PrepareRx>,
-    trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-    /// Which stage of the turn this reply is, which its first text reports.
-    stage: Stage,
-    attempted: bool,
-    streamed: bool,
-}
-
-impl Speaker {
-    fn new(
-        speech: Option<PrepareRx>,
-        trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
-        stage: Stage,
-    ) -> Self {
-        Self {
-            queue: None,
-            speech,
-            trace,
-            stage,
-            attempted: false,
-            streamed: false,
-        }
-    }
-
-    /// Speaks through the utterance `queue` already opened.
-    ///
-    /// The head of a two-stage turn appends to the quick reply's utterance
-    /// instead of opening one of its own, which is what keeps the quick reply's
-    /// audio from being cut short when the head starts to speak.
-    fn continuing(mut self, queue: Option<tokio::sync::mpsc::Sender<String>>) -> Self {
-        if let Some(queue) = queue {
-            self.queue = Some(queue);
-            self.attempted = true;
-        }
-        self
-    }
-
-    /// Records the model's first text.
-    fn first_token(&self) {
-        let Some(trace) = &self.trace else { return };
-        let mut trace = trace.lock();
-        match self.stage {
-            // The quick reply's first text is its own milestone: the head's
-            // answer follows it, so a turn's model latency stays the head's.
-            Stage::QuickReply => trace.quick_reply_first_text(),
-            Stage::Head => trace.head_first_text(),
-        }
-    }
-
-    /// Hands `chunk` to the utterance, opening it on the first clause.
-    ///
-    /// `false` means the utterance closed, so the reply has nobody to speak to.
-    async fn send(&mut self, host: &Host, dialogue: &Arc<Dialogue>, chunk: String) -> bool {
-        if !self.attempted {
-            self.attempted = true;
-            let prepared = match self.speech.take() {
-                Some(warming) => warming.await,
-                None => None,
-            };
-            let trace = self.trace.clone();
-            let companion = dialogue.companion.clone();
-            self.queue = host
-                .call(move |actor| {
-                    let companion = companion.clone();
-                    Box::pin(async move {
-                        crate::voice::speech_queue_with(actor, &companion, prepared, trace).await
-                    })
-                })
-                .await
-                .ok()
-                .flatten();
-        }
-        let Some(queue) = &self.queue else {
-            return true;
-        };
-        if !self.streamed {
-            self.streamed = true;
-            if let Some(trace) = &self.trace {
-                trace.lock().first_clause_queued(chunk.chars().count());
-            }
-        }
-        queue.send(chunk).await.is_ok()
-    }
-
-    /// Takes what the listener answered from, leaving the utterance for a head
-    /// that continues it.
-    fn observed(mut self) -> Observed {
-        Observed {
-            streamed: self.streamed,
-            speech: self.queue.take(),
-        }
-    }
-
-    /// Drops the utterance whose reply a tool call replaced, so the next answer
-    /// opens one of its own.
-    fn reset(&mut self) {
-        self.queue = None;
-        self.attempted = false;
-    }
-}
-
-/// The quick reply a draft is writing.
-type DraftReply = tokio::task::JoinHandle<Result<CompletionResponse>>;
-
-/// The quick reply one spoken turn will open with, written while the speaker
-/// is still talking, and the recall its prompt was built from.
-///
-/// A draft is never shown, spoken or saved, and calls no tool: the turn it is
-/// handed to does all of that, so a gesture it asks for is bound to that turn
-/// and approved like any other. Dropping a draft stops it.
-pub(crate) struct Draft {
-    pub(crate) companion_id: String,
-    pub(crate) text: String,
-    recall: Option<RecallRx>,
-    reply: Option<DraftReply>,
-    _cancel: tokio_util::sync::DropGuard,
-}
-
-/// Starts the recall and the quick reply the turn for `text` would start with,
-/// before the speaker has finished.
-///
-/// A companion without a quick reply model gets only the recall: its turn is
-/// answered by the head alone, which a draft never writes.
-pub(crate) async fn start_draft(
-    host: &Host,
-    companion: w::Companion,
-    text: String,
-) -> Result<Draft> {
-    let companion_id = companion.id.clone();
-    let planned = text.clone();
-    let plan = host
-        .call(move |actor| Box::pin(async move { draft_plan(actor, &companion, planned).await }))
-        .await?;
-    let cancel = host.shutdown.child_token();
-    let (recall, recalled) = tokio::sync::oneshot::channel();
-    let quick_reply = plan.quick_reply.is_some();
-    let reply = tokio::spawn(write_draft(plan, host.clone(), cancel.clone(), recall));
-    Ok(Draft {
-        companion_id,
-        text,
-        recall: Some(recalled),
-        reply: quick_reply.then_some(reply),
-        _cancel: cancel.drop_guard(),
+    let Ready {
+        plan,
+        delivery,
+        opening,
+        model,
+        tools,
+        memories,
+    } = ready.context("the turn was cancelled")??;
+    let dynamic = plan.context.dynamic(&memories);
+    let input = head_input(&dialogue.input, opening.said.as_deref());
+    let ask = Ask {
+        prompt: plan.context.prompt(&dynamic, &input),
+        tools: tools.definitions(),
+        rounds: TOOL_ROUNDS,
+        max_tokens: None,
+    };
+    let agent = Agent::new(&model, ask)?;
+    let (answered, ()) = tokio::join!(
+        converse(host, dialogue, &tools, delivery, agent),
+        gesture(host, dialogue, &opening),
+    );
+    let (said, usage) = answered?;
+    Ok(Answer {
+        said,
+        memories,
+        usage,
     })
 }
 
-/// Recalls, then writes the quick reply a committed turn would open with.
-async fn write_draft(
-    mut plan: DraftPlan,
-    host: Host,
-    cancel: CancellationToken,
-    recall: tokio::sync::oneshot::Sender<Option<Vec<w::Memory>>>,
-) -> Result<CompletionResponse> {
-    let memories = draft_recall(&plan, &cancel).await;
-    let _closed = recall.send(memories.clone());
-    let (selection, connection) = plan.quick_reply.clone().context("no quick reply model")?;
-    let companion = plan.companion_id.clone();
-    let candidates = memories.unwrap_or_else(|| plan.context.memories.clone());
-    plan.context.memories = host
-        .call(move |actor| {
-            Box::pin(async move {
-                crate::memory::visible_memories(actor, &companion, candidates, false).await
-            })
-        })
-        .await?;
-    let model = plan
-        .models
-        .model(selection, connection)
-        .await?
-        .cached_for(&plan.companion_id);
-    let tools = quick_reply_tools(&host, &plan.companion_id).await;
-    let request = quick_reply_request(&model, &plan.context, &tools)
-        .context("the draft request was not built")?;
-    // The draft asks exactly as the turn would, streaming, and shows nobody
-    // what streams: the turn shows the answer once it takes it.
-    let (unseen, _) = tokio::sync::mpsc::channel(1);
-    tokio::select! {
-        () = cancel.cancelled() => Err(invalid("draft cancelled")),
-        response = model.reply(&request, Some(&unseen)) => response,
+/// Drives the head until it answers: what it says before a call is kept before
+/// the call runs, and its calls run in order.
+///
+/// It takes the delivery, so the utterance ends with the answer and waits for no
+/// gesture of the opening.
+async fn converse(
+    host: &Host,
+    dialogue: &Arc<Dialogue>,
+    tools: &Toolset,
+    mut delivery: Delivery<'_>,
+    mut agent: Agent<'_>,
+) -> Result<(Option<String>, TurnUsage)> {
+    loop {
+        let (written, deltas) = mpsc::unbounded_channel();
+        // Only the writing ends with a cancelled turn: a call that has started
+        // runs to its end.
+        let (step, said) = tokio::join!(
+            dialogue
+                .cancel
+                .run_until_cancelled(agent.step(Some(written))),
+            delivery.deliver(deltas, Milestone::HeadText),
+        );
+        match step.context("the turn was cancelled")?? {
+            Step::Answer(_) => return Ok((said, agent.usage())),
+            Step::Again => delivery.retract().await,
+            Step::Act(calls) => {
+                delivery.keep(said).await;
+                for call in calls {
+                    let output = execute_tool(host, dialogue, tools, &call).await;
+                    agent.result(&call, output);
+                }
+            }
+        }
     }
 }
 
-/// The memories the draft's prompt carries, or `None` when the recall is not
-/// worth waiting for and the committed turn should make its own.
-async fn draft_recall(plan: &DraftPlan, cancel: &CancellationToken) -> Option<Vec<w::Memory>> {
-    let (selection, connection) = plan.embedding.clone()?;
-    let recall = async {
-        let model = plan.models.model(selection, connection).await?;
-        crate::memory::vectors::recall(
-            &plan.db,
-            &model,
-            &plan.companion_id,
-            &plan.context.input,
-            &plan.context.memories,
-            cancel,
-        )
-        .await
+/// Reads the plan and takes the draft, then makes everything the head needs
+/// while the quick reply opens the turn.
+async fn prepare<'a>(
+    host: &'a Host,
+    dialogue: &'a Arc<Dialogue>,
+    draft: Option<Draft>,
+) -> Result<Ready<'a>> {
+    let plan = Arc::new(read_plan(host, dialogue).await?);
+    let drafted = draft.filter(|draft| draft.answers(dialogue));
+    dialogue
+        .clock
+        .reached(Milestone::Drafted(drafted.is_some()));
+    let draft = drafted.unwrap_or_else(|| Draft::start(host, &plan));
+    let mut delivery = Delivery::new(host, dialogue, &plan);
+    let (opening, model, tools, memories) = tokio::join!(
+        open(&mut delivery, draft.quick_reply),
+        plan.head.open(),
+        tools(host, dialogue),
+        remember(&plan, dialogue, draft.meaning),
+    );
+    Ok(Ready {
+        opening,
+        model: model?,
+        tools: tools?,
+        memories: memories?,
+        delivery,
+        plan,
+    })
+}
+
+async fn read_plan(host: &Host, dialogue: &Arc<Dialogue>) -> Result<Plan> {
+    let dialogue = Arc::clone(dialogue);
+    host.call(async move |actor| {
+        let Dialogue {
+            companion,
+            turn,
+            input,
+            cause,
+            ..
+        } = &*dialogue;
+        Plan::read(actor, companion, turn, input, *cause).await
+    })
+    .await
+}
+
+/// Opens the turn with the quick reply. One that is late, fails or writes a tool
+/// call as words is taken back and leaves nothing.
+async fn open(delivery: &mut Delivery<'_>, quick_reply: Option<QuickReply>) -> Opening {
+    let Some(QuickReply { deltas, written }) = quick_reply else {
+        return Opening::default();
     };
-    match tokio::time::timeout(RECALL_TIMEOUT, recall).await {
-        Ok(Ok(memories)) => Some(memories),
+    let answered = timeout(QUICK_REPLY_TIMEOUT, async {
+        let (said, written) =
+            tokio::join!(delivery.deliver(deltas, Milestone::QuickReplyText), written);
+        let (calls, tools) = written??;
+        Ok(Opening { said, calls, tools })
+    });
+    match answered.await.map_err(anyhow::Error::from).flatten() {
+        Ok(opening) => {
+            delivery.keep(opening.said.clone()).await;
+            opening
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the quick reply was taken back");
+            delivery.retract().await;
+            Opening::default()
+        }
+    }
+}
+
+/// The dialogue's own tools, then the device capabilities it may call.
+async fn tools(host: &Host, dialogue: &Dialogue) -> Result<Toolset> {
+    let mut tools = Toolset::default();
+    tools.extend(dialogue_tools(dialogue.cause)?);
+    tools.extend(crate::tools::devices(host, &dialogue.companion, true).await?);
+    Ok(tools)
+}
+
+/// What the head remembers: by what its input means when that is known in time,
+/// and by its words in any case.
+async fn remember(
+    plan: &Plan,
+    dialogue: &Dialogue,
+    meaning: AbortOnDropHandle<Option<Meaning>>,
+) -> Result<Vec<w::Memory>> {
+    let meaning = match timeout(MEANING_TIMEOUT, meaning).await {
+        Ok(Ok(meaning)) => meaning,
         _ => None,
+    };
+    let memories = memory::recall(
+        &plan.db,
+        &dialogue.companion,
+        &dialogue.input,
+        meaning.as_ref(),
+    )
+    .await?;
+    dialogue.clock.reached(Milestone::Recalled);
+    Ok(memories)
+}
+
+/// Runs the calls the quick reply asked for, through the path every call of the
+/// turn takes.
+async fn gesture(host: &Host, dialogue: &Arc<Dialogue>, opening: &Opening) {
+    for call in &opening.calls {
+        let run = execute_tool(host, dialogue, &opening.tools, call).await;
+        if let Err(error) = run {
+            tracing::debug!(%error, "the quick reply's tool call was refused");
+        }
+    }
+}
+
+/// Ends one turn: what it answered is journalled whole, or the person is told
+/// why it could not answer. The turn is over either way, so nothing here keeps
+/// the rest from happening. A turn something else replaced has ended already.
+async fn finish(actor: &mut Actor, dialogue: &Arc<Dialogue>, answer: Result<Answer>) {
+    if !actor.is_current_turn(dialogue) {
+        return;
+    }
+    let kept = match answer {
+        Ok(answer) => {
+            let usage = answer.usage;
+            persist(actor, dialogue, answer).await.map(|()| usage)
+        }
+        Err(error) => Err(error),
+    };
+    actor.conversations.turns.remove(&dialogue.companion);
+    actor.end_approvals(dialogue).await;
+    match kept {
+        Ok(usage) => {
+            actor.turn_state(dialogue, w::Outcome::Completed, None);
+            let reflected = memory::reflection::after_turn(actor, &dialogue.companion, usage).await;
+            if let Err(error) = reflected {
+                tracing::warn!(%error, "the reflection after a turn was not started");
+            }
+        }
+        Err(error) => {
+            let failure = failure(actor, dialogue, &error).await;
+            actor.turn_state(dialogue, w::Outcome::Failed, Some(failure));
+        }
+    }
+}
+
+/// Journals a finished turn whole: the memories its prompt carried, what it
+/// said, and the inbox entry it answered, in one transaction that nothing is
+/// published before. A silent answer answers its entry too.
+async fn persist(actor: &mut Actor, dialogue: &Dialogue, answer: Answer) -> Result<()> {
+    let companion = &dialogue.companion;
+    let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
+    journal::inject(&mut tx, companion, &dialogue.turn, &answer.memories).await?;
+    let entries = match &answer.said {
+        Some(said) => {
+            let reply = new_message(&dialogue.turn, Role::Assistant, said.clone());
+            journal::append_turn(&mut tx, companion, dialogue.trigger(), reply).await?
+        }
+        None => Vec::new(),
+    };
+    inbox::take(&mut tx, &dialogue.turn).await?;
+    tx.commit().await?;
+    actor.publish(companion, &entries);
+    if let Some(said) = &answer.said {
+        let line = truncate(said, 512).to_owned();
+        crate::companion::reactions::react(actor, companion, Some(line));
+    }
+    Ok(())
+}
+
+/// What a failed turn tells the person: why it failed, and the typed message it
+/// did not answer, which it takes back so they can send it again.
+///
+/// Another attempt at an inbox entry says nothing, since the first one did. The
+/// journal keeps a message that a reply, a tool call or a newer message follows.
+async fn failure(actor: &Actor, dialogue: &Dialogue, error: &anyhow::Error) -> w::TurnFailure {
+    tracing::warn!(%error, "a turn failed");
+    let reason = rejection(error).map_or(Reason::Unspecified, |rejected| rejected.0);
+    let read = async {
+        let mut db = actor.db.acquire().await?;
+        let told = inbox::retried(&mut db, &dialogue.turn).await?;
+        let retracted = match dialogue.cause {
+            Cause::Typed => journal::retract(&mut db, &dialogue.companion, &dialogue.turn).await?,
+            Cause::Spoken { .. } | Cause::Event | Cause::Schedule => None,
+        };
+        anyhow::Ok((told, retracted))
+    };
+    let (told, retracted_text) = read.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the message of a failed turn was not taken back");
+        (false, None)
+    });
+    w::TurnFailure {
+        reason: (!told).then(|| reason.into()),
+        retracted_text,
+        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{TestActor, accept_writes, column, heard, refuse_writes, turn, waiting};
+    use ene_core::policy::{Grant, PermissionIntent};
 
-    /// A voice turn that opens with [`SILENT_PREFIX`] shows the client none of
-    /// it, however the model streams the sequence; any other reply is shown
-    /// from its first delta on, and a turn that is not spoken never holds
-    /// anything back.
-    #[test]
-    fn visible_delta_holds_back_only_a_silent_prefix_on_a_voice_turn() {
-        let mut silent = String::new();
-        for piece in ["<sile", "nt", "/>"] {
-            assert_eq!(
-                visible_delta(Trigger::Group, false, &mut silent, (*piece).into()),
-                None,
-                "the silent prefix must stay invisible"
-            );
-        }
-        assert_eq!(silent.trim(), SILENT_PREFIX);
-        // The next reply through the same listener is not held back: the
-        // buffer only hides what could still become a silent prefix.
-        let after = visible_delta(Trigger::Group, false, &mut silent, "はい".into());
-        assert_eq!(after.as_deref(), Some("はい"));
-
-        let mut spoken = String::new();
-        let first = visible_delta(Trigger::Group, false, &mut spoken, "こんにちは".into());
-        assert_eq!(first.as_deref(), Some("こんにちは"));
-        let second = visible_delta(Trigger::Group, false, &mut spoken, "、えーと".into());
-        assert_eq!(second.as_deref(), Some("、えーと"));
-        let mut typed = String::new();
-        assert_eq!(
-            visible_delta(Trigger::User, false, &mut typed, "<silent".into()),
-            Some("<silent".into())
-        );
-    }
-
-    /// The deltas that arrived together are published in one round trip, while
-    /// a cleared delta keeps its own place: it resets the client, so no text is
-    /// ever merged across it.
-    #[test]
-    fn a_batch_coalesces_consecutive_text_and_never_across_a_clear() {
-        let batch = |deltas: &[Option<&str>]| {
-            coalesce(
-                deltas
-                    .iter()
-                    .map(|delta| delta.map(str::to_owned))
-                    .collect(),
-            )
-        };
-        assert_eq!(
-            batch(&[Some("こん"), Some("にちは"), Some("、元気？")]),
-            [Some("こんにちは、元気？".to_owned())]
-        );
-        assert_eq!(
-            batch(&[Some("一つ目"), None, Some("二つ目"), Some("の続き")]),
-            [
-                Some("一つ目".to_owned()),
-                None,
-                Some("二つ目の続き".to_owned())
-            ]
-        );
-        // A delta that follows a clear starts a batch of its own, and two
-        // clears in a row stay two.
-        assert_eq!(
-            batch(&[None, None, Some("あと"), None]),
-            [None, None, Some("あと".to_owned()), None]
-        );
-        assert_eq!(batch(&[]), []);
-    }
-
-    /// The turn's one speech warm-up is shared: a quick reply that never speaks
-    /// leaves the very engine the turn warmed in the head's hands, instead of
-    /// costing it a resolution and a style load of its own.
+    /// A finished turn takes its grant and its cards with it, whatever it
+    /// answered.
     #[tokio::test]
-    async fn a_warm_up_is_shared_by_both_stages_of_a_turn() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let db = crate::store::open(root.path()).await?;
-        let models = crate::model::Models::new(db.clone(), root.path().to_owned())?;
-        let connection = w::Connection {
-            id: "fixture".into(),
-            name: "fixture".into(),
-            endpoint: "http://127.0.0.1:9/v1".into(),
-            adapter: "openai-compatible".into(),
-            enabled: true,
-            kind: w::ProviderKind::Model.into(),
-            ..Default::default()
+    async fn a_finished_turn_takes_its_grant_and_its_cards_with_it() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let operation = turn(actor, "ene", "turn");
+        let intent = PermissionIntent::new("workspace/local", "work.write", Default::default())?;
+        let grant = Grant::of("ene", &operation.scope, &intent);
+        actor.approvals.allow(grant.clone());
+        let answered = crate::approval::ask(actor, &operation, intent).await?;
+        let dialogue = actor.conversations.turns["ene"].dialogue.clone();
+        // What a failed turn answers has nothing to withdraw, but its grants go
+        // all the same.
+        finish(actor, &dialogue, Err(anyhow::anyhow!("boom"))).await;
+        assert!(
+            !actor.conversations.turns.contains_key("ene"),
+            "the turn is over"
+        );
+        assert!(
+            !actor.approvals.allows(&grant),
+            "what it was allowed for goes with it"
+        );
+        assert!(
+            actor.approvals.cards().next().is_none(),
+            "a card for a finished turn is answered no"
+        );
+        // A withdrawn card falls shut: the wait reads that as a no.
+        assert!(
+            !answered.await.unwrap_or(false),
+            "the waiting card is refused"
+        );
+        Ok(())
+    }
+
+    /// Whatever fails while a turn ends, the turn is over and the clients hear it.
+    #[tokio::test]
+    async fn a_turn_ends_even_when_nothing_of_it_can_be_written() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let dialogue = heard(actor, "ene", "turn", Cause::Typed, "hello");
+        let mut events = actor.events.subscribe();
+        actor.db.close().await;
+        finish(actor, &dialogue, Ok(answer(Some("hi"), &[]))).await;
+        assert!(actor.conversations.turns.is_empty(), "the turn is over");
+        let ended = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event.payload, Some(w::event::Payload::Turn(turn))
+                if turn.turn_id == "turn" && turn.outcome == w::Outcome::Failed)
+        });
+        assert!(ended, "the clients were not told");
+        Ok(())
+    }
+
+    /// The turn of a scheduled request, whose id is its inbox entry's.
+    async fn scheduled(actor: &mut Actor) -> Result<Arc<Dialogue>> {
+        const REQUEST: &str = "look at the notes";
+        let event = ene_core::event::Event::ScheduleDue {
+            instruction: REQUEST.into(),
         };
-        let selection = w::ModelSelection {
-            role: w::model_selection::Role::Synthesis.into(),
-            connection_id: connection.id.clone(),
-            model: "fixture".into(),
-            ..Default::default()
-        };
-        let prepared = crate::voice::prepare_speech(
-            &models,
-            &db,
-            crate::voice::SpeechSetup {
-                companion: "ene".into(),
-                selection,
-                connection,
-                voice: "fixture-voice".into(),
-                tuning: crate::voice::Tuning::default(),
+        let turn = waiting(actor, "evening", event).await?;
+        Ok(heard(actor, "ene", &turn, Cause::Schedule, REQUEST))
+    }
+
+    fn answer(said: Option<&str>, memories: &[w::Memory]) -> Answer {
+        Answer {
+            said: said.map(Into::into),
+            memories: memories.to_vec(),
+            usage: TurnUsage {
+                budget: 1,
+                tokens: 1,
             },
-            &CancellationToken::new(),
+        }
+    }
+
+    /// What the history, the injections and the inbox hold.
+    async fn kept(actor: &Actor) -> Result<(i64, i64, i64)> {
+        let db = &actor.db;
+        Ok((
+            column(db, "SELECT count(*) FROM conversation_messages").await?[0],
+            column(db, "SELECT count(*) FROM conversation_injections").await?[0],
+            column(db, "SELECT count(*) FROM inbox").await?[0],
+        ))
+    }
+
+    /// A finished turn answers the inbox and is in the history with what the
+    /// prompt injected, or it is in none of it: the reply, its trigger, the
+    /// memories and the acknowledgement share one transaction.
+    #[tokio::test]
+    async fn a_finished_turn_is_journalled_whole_or_not_at_all() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let dialogue = scheduled(actor).await?;
+        let memories = [w::Memory {
+            id: "memory-a".into(),
+            revision: 3,
+            ..Default::default()
+        }];
+        let answered = || answer(Some("the reply"), &memories);
+        // One statement of the turn fails, so the transaction takes back what
+        // the earlier ones already wrote.
+        refuse_writes(
+            &actor.db,
+            "INSERT ON conversation_messages WHEN new.role='assistant'",
         )
         .await?;
-        // The warm-up as a turn builds it: one future, held by both stages.
-        let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
-        let warming: futures_util::future::BoxFuture<'static, Option<PreparedSpeech>> =
-            Box::pin(prepared_rx.map(|prepared| prepared.ok().flatten()));
-        let warm: PrepareRx = warming.shared();
-        let (quick_reply, head) = (warm.clone(), warm);
-        assert!(
-            prepared_tx.send(Some(prepared)).is_ok(),
-            "the turn still awaits its engine"
-        );
-        let (quick_reply, head) = tokio::join!(quick_reply, head);
-        let quick_reply = quick_reply.context("the quick reply lost the warm-up")?;
-        let head = head.context("the head lost the warm-up")?;
-        assert_eq!(quick_reply.voice, head.voice);
-        assert_eq!(quick_reply.model.protocol(), head.model.protocol());
-        assert_eq!(quick_reply.tuning.speed, head.tuning.speed);
+        assert!(persist(actor, &dialogue, answered()).await.is_err());
         assert_eq!(
-            quick_reply.model.selection.model,
-            head.model.selection.model
+            kept(actor).await?,
+            (0, 0, 1),
+            "no reply, no trigger and no memory, and the entry still waits"
         );
+
+        accept_writes(&actor.db).await?;
+        persist(actor, &dialogue, answered()).await?;
+        assert_eq!(
+            kept(actor).await?,
+            (2, 1, 0),
+            "the trigger, the reply and the memories arrive, and the entry goes"
+        );
+        let written: Vec<(String, String)> =
+            sqlx::query_as("SELECT role,text FROM conversation_messages ORDER BY position")
+                .fetch_all(&actor.db)
+                .await?;
+        assert_eq!(
+            written,
+            [
+                ("trigger".to_owned(), "look at the notes".to_owned()),
+                ("assistant".to_owned(), "the reply".to_owned())
+            ]
+        );
+        Ok(())
+    }
+
+    /// A turn that said nothing keeps no reply, and answers the inbox entry it
+    /// was started for all the same.
+    #[tokio::test]
+    async fn a_silent_reply_keeps_no_message_and_still_answers_the_inbox() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let dialogue = scheduled(actor).await?;
+        persist(actor, &dialogue, answer(None, &[])).await?;
+        assert_eq!(kept(actor).await?, (0, 0, 0), "a silent turn keeps nothing");
         Ok(())
     }
 }

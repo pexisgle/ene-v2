@@ -31,15 +31,13 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "allow"
 
-# `ene-rpc` is the wire protocol crate. Only the apps listed below may depend on it; every
-# other crate, including every L0 domain crate, is denied if it reaches
-# `ene-rpc` directly or through another crate. `deny.toml` reads the resolved
-# dependency graph, so this catches an indirect path that scraping `Cargo.toml`
-# files would miss.
+# The generated types of the wire belong to the two programs that speak over it.
+# This reads the resolved dependency graph, so it also refuses a crate that would
+# reach `ene-rpc` through another one.
 [[bans.deny]]
 name = "ene-rpc"
 wrappers = ["ene-client", "ene-host"]
-reason = "the wire protocol crate belongs to the transport and app layers only"
+reason = "only the two programs speak the wire protocol"
 
 [sources]
 unknown-registry = "deny"

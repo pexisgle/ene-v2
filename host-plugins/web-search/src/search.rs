@@ -3,8 +3,10 @@
 
 use std::time::Duration;
 
+use rmcp::model::JsonObject;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::{sync::Mutex, time::Instant};
 
 use crate::config::{Config, Provider};
@@ -24,19 +26,6 @@ const SNIPPET_KEYS: [&str; 6] = [
     "snippet",
     "text",
 ];
-
-/// mwmbl allows one request per second per client.
-static MWMBL_NEXT: Mutex<Option<Instant>> = Mutex::const_new(None);
-
-async fn wait_for_slot(provider: Provider, url: &url::Url) {
-    if matches!(provider, Provider::Mwmbl) && url.host_str() == Some("api.mwmbl.org") {
-        let mut next = MWMBL_NEXT.lock().await;
-        if let Some(deadline) = *next {
-            tokio::time::sleep_until(deadline).await;
-        }
-        *next = Some(Instant::now() + Duration::from_secs(1));
-    }
-}
 
 /// Drops resolved addresses that may not be contacted, so a public name that
 /// resolves to a link-local or metadata address is refused too.
@@ -59,85 +48,129 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
-/// A client with no redirects, no proxy and the address guard above.
-pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(GuardedResolver)
-}
-
-#[derive(Deserialize)]
+/// The arguments of one search, as the model writes them.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Search {
+pub(crate) struct Search {
+    #[schemars(length(min = 1, max = 500))]
     query: String,
-    limit: Option<u8>,
-}
-
-/// Validates the tool arguments: unknown fields refused, the query trimmed
-/// and 1..=500 characters, the limit defaulted to 5 and clamped to 1..=20.
-pub fn parse_arguments(
-    arguments: Option<Map<String, Value>>,
-) -> Result<(String, u8), &'static str> {
-    let mut search: Search = serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
-        .map_err(|_| INVALID_ARGUMENTS)?;
-    search.query = search.query.trim().to_owned();
-    if !(1..=500).contains(&search.query.chars().count()) {
-        return Err(INVALID_QUERY);
-    }
-    Ok((search.query, search.limit.unwrap_or(5).clamp(1, 20)))
-}
-
-/// Runs one search and returns the result JSON text.
-pub async fn search(
-    client: &reqwest::Client,
-    config: &Config,
-    query: &str,
+    #[serde(default = "default_limit")]
+    #[schemars(range(min = 1, max = 20))]
     limit: u8,
-) -> Result<String, &'static str> {
-    wait_for_slot(config.provider, &config.endpoint).await;
-    let mut url = config.endpoint.clone();
-    let key = config.api_key.as_deref().unwrap_or_default();
-    let request = match config.provider {
-        Provider::Mwmbl => {
-            if !url.path().ends_with('/') {
-                let mut segments = url.path_segments_mut().map_err(|_| REQUEST_FAILED)?;
-                segments.push("");
-            }
-            client.get(url).query(&[("q", query)])
+}
+
+fn default_limit() -> u8 {
+    5
+}
+
+impl Search {
+    /// Refuses unknown fields and an empty or overlong query. A limit out of
+    /// range is not worth a second call, so it is brought into it.
+    pub(crate) fn parse(arguments: JsonObject) -> Result<Self, &'static str> {
+        let given: Self =
+            serde_json::from_value(Value::Object(arguments)).map_err(|_| INVALID_ARGUMENTS)?;
+        let query = given.query.trim().to_owned();
+        if !(1..=500).contains(&query.chars().count()) {
+            return Err(INVALID_QUERY);
         }
-        Provider::Searxng => {
-            if !url.path().ends_with("/search") {
-                let mut segments = url.path_segments_mut().map_err(|_| REQUEST_FAILED)?;
-                segments.pop_if_empty().push("search");
-            }
-            client.get(url).query(&[("q", query), ("format", "json")])
+        let limit = given.limit.clamp(1, 20);
+        Ok(Self { query, limit })
+    }
+}
+
+/// The search service this process asks. Every error is fixed text, so none can
+/// quote the query, the endpoint or the key.
+#[derive(Debug)]
+pub(crate) struct Client {
+    config: Config,
+    http: reqwest::Client,
+    /// When the public mwmbl service, which allows one request a second, may be
+    /// asked again.
+    next: Mutex<Instant>,
+}
+
+impl Client {
+    /// Follows no redirect and uses no proxy, so [`GuardedResolver`] sees every
+    /// address it contacts.
+    pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(GuardedResolver)
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(25))
+            .build()
+            .map_err(|_| "the HTTP client could not be started")?;
+        Ok(Self {
+            config,
+            http,
+            next: Mutex::new(Instant::now()),
+        })
+    }
+
+    /// Runs one search and returns the result JSON text.
+    pub(crate) async fn search(&self, search: &Search) -> Result<String, &'static str> {
+        self.wait_for_turn().await;
+        let mut response = self
+            .request(search)?
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|_| REQUEST_FAILED)?
+            .error_for_status()
+            .map_err(|_| REQUEST_FAILED)?;
+        let bytes = bounded_body(&mut response).await?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_RESPONSE)?;
+        Ok(parse_hits(self.config.provider, &body, search.limit).to_string())
+    }
+
+    async fn wait_for_turn(&self) {
+        if self.config.endpoint.host_str() == Some("api.mwmbl.org") {
+            let mut next = self.next.lock().await;
+            tokio::time::sleep_until(*next).await;
+            *next = Instant::now() + Duration::from_secs(1);
         }
-        Provider::Brave => client
-            .get(url)
-            .header("X-Subscription-Token", key)
-            .query(&[("q", query), ("count", &limit.to_string())]),
-        Provider::Tavily => client
-            .post(url)
-            .bearer_auth(key)
-            .json(&json!({"query": query, "max_results": limit})),
-        Provider::Exa => client.post(url).header("x-api-key", key).json(&json!({
-            "query": query, "numResults": limit, "type": "auto",
-            "contents": {"highlights": {"maxCharacters": 500}}
-        })),
-    };
-    let mut response = request
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-        .map_err(|_| REQUEST_FAILED)?
-        .error_for_status()
-        .map_err(|_| REQUEST_FAILED)?;
-    let bytes = bounded_body(&mut response).await?;
-    let body: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_RESPONSE)?;
-    Ok(parse_hits(config.provider, &body, limit).to_string())
+    }
+
+    /// The request each service expects.
+    fn request(
+        &self,
+        Search { query, limit }: &Search,
+    ) -> Result<reqwest::RequestBuilder, &'static str> {
+        let mut url = self.config.endpoint.clone();
+        let key = self.config.api_key.as_deref().unwrap_or_default();
+        Ok(match self.config.provider {
+            Provider::Mwmbl => {
+                if !url.path().ends_with('/') {
+                    let mut segments = url.path_segments_mut().map_err(|()| REQUEST_FAILED)?;
+                    segments.push("");
+                }
+                self.http.get(url).query(&[("q", query)])
+            }
+            Provider::Searxng => {
+                if !url.path().ends_with("/search") {
+                    let mut segments = url.path_segments_mut().map_err(|()| REQUEST_FAILED)?;
+                    segments.pop_if_empty().push("search");
+                }
+                let query = [("q", query.as_str()), ("format", "json")];
+                self.http.get(url).query(&query)
+            }
+            Provider::Brave => self
+                .http
+                .get(url)
+                .header("X-Subscription-Token", key)
+                .query(&[("q", query), ("count", &limit.to_string())]),
+            Provider::Tavily => self
+                .http
+                .post(url)
+                .bearer_auth(key)
+                .json(&json!({"query": query, "max_results": limit})),
+            Provider::Exa => self.http.post(url).header("x-api-key", key).json(&json!({
+                "query": query, "numResults": limit, "type": "auto",
+                "contents": {"highlights": {"maxCharacters": 500}}
+            })),
+        })
+    }
 }
 
 /// Reads the response body, refusing it past `MAX_BODY` bytes so a broken or
@@ -161,16 +194,10 @@ fn parse_hits(provider: Provider, data: &Value, limit: u8) -> Value {
         Provider::Mwmbl => data.as_array().or_else(|| data["results"].as_array()),
         _ => data["results"].as_array(),
     };
-    let mut hits = Vec::new();
-    for hit in items.into_iter().flatten() {
-        let Some(url) = hit["url"].as_str().and_then(|u| url::Url::parse(u).ok()) else {
-            continue;
-        };
-        if hits.len() >= usize::from(limit)
-            || !ene_core::net::safe_http_url(&url)
-            || url.as_str().len() > 2048
-        {
-            continue;
+    let hits = items.into_iter().flatten().filter_map(|hit| {
+        let url = url::Url::parse(hit["url"].as_str()?).ok()?;
+        if !ene_core::net::safe_http_url(&url) || url.as_str().len() > 2048 {
+            return None;
         }
         let title = hit["title"].as_str().filter(|v| !v.trim().is_empty());
         let snippet = SNIPPET_KEYS
@@ -178,13 +205,14 @@ fn parse_hits(provider: Provider, data: &Value, limit: u8) -> Value {
             .find_map(|key| hit[key].as_str())
             .or_else(|| hit["highlights"].as_array()?.first()?.as_str())
             .unwrap_or_default();
-        hits.push(json!({
+        Some(json!({
             "title": truncate(title.unwrap_or(url.as_str()), 300),
             "url": url.as_str(),
             "snippet": truncate(snippet, 500)
-        }));
-    }
-    json!({"provider": provider.spec().0, "results": hits})
+        }))
+    });
+    let hits: Vec<_> = hits.take(usize::from(limit)).collect();
+    json!({"provider": provider, "results": hits})
 }
 
 fn truncate(text: &str, limit: usize) -> &str {
@@ -197,10 +225,11 @@ fn truncate(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{client, serve};
     use axum::{Json, body::to_bytes, extract::Request};
 
-    fn args(value: &Value) -> Option<Map<String, Value>> {
-        value.as_object().cloned()
+    fn parse(arguments: Value) -> anyhow::Result<Search> {
+        Search::parse(rmcp::model::object(arguments)).map_err(anyhow::Error::msg)
     }
 
     #[test]
@@ -211,22 +240,21 @@ mod tests {
             (json!({"query": "rust", "limit": 99}), "rust", 20),
             (json!({"query": "rust", "limit": 7}), "rust", 7),
         ] {
-            let (actual_query, actual_limit) = parse_arguments(args(&given)).expect("valid");
-            assert_eq!((actual_query.as_str(), actual_limit), (query, limit));
+            let search = parse(given).expect("valid");
+            assert_eq!((search.query.as_str(), search.limit), (query, limit));
         }
-        assert!(parse_arguments(args(&json!({"query": "x".repeat(500)}))).is_ok());
+        assert!(parse(json!({"query": "x".repeat(500)})).is_ok());
         for given in [
-            None,
-            args(&json!({})),
-            args(&json!({"query": ""})),
-            args(&json!({"query": "   "})),
-            args(&json!({"query": "x".repeat(501)})),
-            args(&json!({"query": 42})),
-            args(&json!({"query": "rust", "limit": 1.5})),
-            args(&json!({"query": "rust", "limit": 300})),
-            args(&json!({"query": "rust", "extra": true})),
+            json!({}),
+            json!({"query": ""}),
+            json!({"query": "   "}),
+            json!({"query": "x".repeat(501)}),
+            json!({"query": 42}),
+            json!({"query": "rust", "limit": 1.5}),
+            json!({"query": "rust", "limit": 300}),
+            json!({"query": "rust", "extra": true}),
         ] {
-            assert!(parse_arguments(given).is_err(), "arguments must be refused");
+            assert!(parse(given).is_err(), "arguments must be refused");
         }
     }
 
@@ -269,10 +297,7 @@ mod tests {
                 }
             }
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base = format!("http://{}", listener.local_addr()?);
-        let fixture = tokio::spawn(async move { axum::serve(listener, router).await });
-        let client = client_builder().build()?;
+        let base = serve(router).await?;
         for (provider, path) in [
             (Provider::Mwmbl, "mwmbl"),
             (Provider::Searxng, "searx"),
@@ -280,17 +305,13 @@ mod tests {
             (Provider::Tavily, "tavily"),
             (Provider::Exa, "exa"),
         ] {
-            let config = Config {
-                provider,
-                endpoint: format!("{base}/{path}").parse()?,
-                api_key: Some("fixture".into()),
-            };
-            let text = search(&client, &config, "rust", 1).await;
-            let hits: Value = serde_json::from_str(&text.map_err(anyhow::Error::msg)?)?;
+            let search = parse(json!({"query": "rust", "limit": 1}))?;
+            let client = client(provider, &format!("{base}/{path}"), Some("fixture"))?;
+            let text = client.search(&search).await.map_err(anyhow::Error::msg)?;
+            let hits: Value = serde_json::from_str(&text)?;
             assert_eq!(hits["results"][0]["url"], "https://ex.com/");
-            assert_eq!(hits["provider"], provider.spec().0);
+            assert_eq!(hits["provider"], json!(provider));
         }
-        fixture.abort();
         Ok(())
     }
 
@@ -302,20 +323,12 @@ mod tests {
         let router = axum::Router::new()
             .route("/large/search", large)
             .route("/broken/search", broken);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base = format!("http://{}", listener.local_addr()?);
-        let fixture = tokio::spawn(async move { axum::serve(listener, router).await });
-        let client = client_builder().build()?;
-        let config = |path: &str| Config {
-            provider: Provider::Searxng,
-            endpoint: format!("{base}/{path}").parse().expect("url"),
-            api_key: None,
-        };
-        let error = search(&client, &config("large"), "rust", 5).await;
-        assert_eq!(error, Err(RESPONSE_TOO_LARGE));
-        let error = search(&client, &config("broken"), "rust", 5).await;
-        assert_eq!(error, Err(INVALID_RESPONSE));
-        fixture.abort();
+        let base = serve(router).await?;
+        let search = parse(json!({"query": "rust"}))?;
+        for (path, refusal) in [("large", RESPONSE_TOO_LARGE), ("broken", INVALID_RESPONSE)] {
+            let client = client(Provider::Searxng, &format!("{base}/{path}"), None)?;
+            assert_eq!(client.search(&search).await, Err(refusal));
+        }
         Ok(())
     }
 
