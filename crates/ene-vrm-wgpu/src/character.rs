@@ -23,8 +23,7 @@ use std::{
 };
 
 pub use loader::Loader;
-pub(crate) use particles::Emitter;
-pub(crate) use particles::MAX_PARTICLES;
+pub(crate) use particles::{Emitter, MAX_PARTICLES};
 pub(crate) use prop::Prop;
 
 /// At most this many props, and this many emitters, per character.
